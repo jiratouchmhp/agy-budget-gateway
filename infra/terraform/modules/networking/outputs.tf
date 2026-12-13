@@ -1,0 +1,49 @@
+output "vpc_id" {
+  description = "Full resource ID of the private Antigravity VPC."
+  value       = google_compute_network.agy_vpc.id
+}
+
+output "vpc_name" {
+  description = "Name of the private Antigravity VPC (used by Cloud Run direct VPC egress)."
+  value       = google_compute_network.agy_vpc.name
+}
+
+output "subnet_id" {
+  description = "Full resource ID of the private gateway subnet."
+  value       = google_compute_subnetwork.agy_subnet.id
+}
+
+output "subnet_name" {
+  description = "Name of the private gateway subnet (used by Cloud Run direct VPC egress)."
+  value       = google_compute_subnetwork.agy_subnet.name
+}
+
+output "psa_network_id" {
+  description = "VPC network ID exported after Private Service Access peering completes (pass to Cloud SQL & Redis)."
+  value       = google_service_networking_connection.private_vpc_connection.network
+}
+
+output "gateway_neg_id" {
+  description = "Serverless NEG ID targeting the LiteLLM OSS Gateway Cloud Run service."
+  value       = google_compute_region_network_endpoint_group.gateway_neg.id
+}
+
+output "control_plane_neg_id" {
+  description = "Serverless NEG ID targeting the Control Plane & Admin UI Cloud Run service."
+  value       = google_compute_region_network_endpoint_group.control_plane_neg.id
+}
+
+output "internal_alb_url_map_id" {
+  description = "Regional Internal HTTPS ALB URL map ID routing /v1beta/*, /v1beta1/*, /v1beta:*, /v1/*, /api/*, and /."
+  value       = google_compute_region_url_map.internal_alb.id
+}
+
+output "internal_alb_ip" {
+  description = "Private IPv4 address of the Internal HTTPS ALB forwarding rule (populated once internal_alb_ssl_certificate_id is set or create_self_signed_internal_cert is true)."
+  value       = try(google_compute_address.internal_alb_ip[0].address, null)
+}
+
+output "internal_ca_cert_pem" {
+  description = "PEM-encoded self-signed Internal Root CA certificate (populated when create_self_signed_internal_cert is true and internal_alb_ssl_certificate_id is empty)."
+  value       = try(tls_self_signed_cert.internal_ca[0].cert_pem, "")
+}

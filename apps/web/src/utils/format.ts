@@ -1,0 +1,156 @@
+/**
+ * Formatting helpers for currency, tokens, percentages, latencies, and timestamps.
+ * All financial and telemetry strings are intended for JetBrains Mono tabular rendering.
+ */
+
+export function formatCurrency(usd: number | null | undefined, decimals?: number): string {
+  const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
+  const resolvedDecimals =
+    decimals !== undefined ? decimals : Math.abs(safe) > 0 && Math.abs(safe) < 1 ? 4 : 2;
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: resolvedDecimals,
+    maximumFractionDigits: resolvedDecimals,
+  }).format(safe);
+}
+
+export function formatCompactUsd(usd: number | null | undefined): string {
+  const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
+  if (Math.abs(safe) >= 1_000_000) return `$${(safe / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(safe) >= 10_000) return `$${(safe / 1_000).toFixed(1)}k`;
+  return formatCurrency(safe, 2);
+}
+
+export function formatTokens(count: number | null | undefined): string {
+  const safe = typeof count === 'number' && Number.isFinite(count) ? Math.round(count) : 0;
+  if (safe >= 1_000_000) return `${(safe / 1_000_000).toFixed(2)}M`;
+  if (safe >= 1_000) return `${(safe / 1_000).toFixed(1)}K`;
+  return safe.toLocaleString('en-US');
+}
+
+export function formatPercent(pct: number | null | undefined, decimals = 1): string {
+  const safe = typeof pct === 'number' && Number.isFinite(pct) ? pct : 0;
+  return `${safe.toFixed(decimals)}%`;
+}
+
+export function formatLatency(ms: number | null | undefined): string {
+  const safe = typeof ms === 'number' && Number.isFinite(ms) ? Math.round(ms) : 0;
+  if (safe >= 1000) return `${(safe / 1000).toFixed(2)}s`;
+  return `${safe}ms`;
+}
+
+export function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(d);
+}
+
+export function formatShortDate(isoOrDate: string | null | undefined): string {
+  if (!isoOrDate) return '—';
+  const normalized = isoOrDate.length === 10 ? `${isoOrDate}T00:00:00Z` : isoOrDate;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return isoOrDate;
+  return new Intl.DateTimeFormat('en-US', {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC',
+  }).format(d);
+}
+
+export function formatRelativeTime(iso: string | null | undefined): string {
+  if (!iso) return 'Never';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const diffSec = Math.round((Date.now() - ts) / 1000);
+  if (diffSec < 0) {
+    const abs = Math.abs(diffSec);
+    if (abs < 3600) return `in ${Math.max(1, Math.round(abs / 60))}m`;
+    if (abs < 86400) return `in ${Math.round(abs / 3600)}h`;
+    return `in ${Math.round(abs / 86400)}d`;
+  }
+  if (diffSec < 45) return 'just now';
+  if (diffSec < 3600) return `${Math.round(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.round(diffSec / 3600)}h ago`;
+  return `${Math.round(diffSec / 86400)}d ago`;
+}
+
+export function formatProviderLabel(provider: string): string {
+  switch (provider) {
+    case 'google':
+      return 'Google (1P)';
+    case 'anthropic':
+      return 'Anthropic (3P)';
+    case 'openai':
+      return 'OpenAI (3P)';
+    case 'xai':
+      return 'xAI (3P)';
+    default:
+      return provider;
+  }
+}
+
+export function formatTierLabel(tier: string): string {
+  switch (tier) {
+    case 'flash_lite':
+      return 'Flash-Lite';
+    case 'flash':
+      return 'Flash';
+    case 'pro':
+      return 'Pro';
+    case 'frontier':
+      return 'Frontier';
+    default:
+      return tier;
+  }
+}
+
+export function formatScopeLabel(scope: string): string {
+  switch (scope) {
+    case 'user_daily':
+      return 'User Daily';
+    case 'user_monthly':
+      return 'User Monthly';
+    case 'team_monthly':
+      return 'Team Monthly';
+    case 'bu_monthly':
+      return 'BU Monthly';
+    case 'org_monthly':
+      return 'Org Monthly';
+    case 'org':
+      return 'Organization';
+    case 'bu':
+      return 'Business Unit';
+    case 'team':
+      return 'Team';
+    case 'user':
+      return 'User';
+    default:
+      return scope;
+  }
+}
+
+export function formatRoleLabel(role: string): string {
+  switch (role) {
+    case 'org_admin':
+      return 'Org Admin';
+    case 'bu_admin':
+      return 'BU Admin';
+    case 'team_manager':
+      return 'Team Manager';
+    case 'finops_viewer':
+      return 'FinOps Viewer';
+    case 'developer':
+      return 'Developer';
+    default:
+      return role;
+  }
+}

@@ -1,0 +1,602 @@
+import { useCallback, useEffect, useState } from 'react';
+import type { ModelArmorMode, OpsSettings } from '@agy/shared';
+import { Check, Copy, Download, RefreshCw, Save, ShieldCheck } from 'lucide-react';
+import { getMdmConfig, getOpsSettings, updateOpsSettings } from '../api/client';
+import { ErrorBanner, LoadingLedger } from '../components/PageState';
+import { StatusTag } from '../components/StatusTag';
+import { useToast } from '../components/ToastProvider';
+import { formatDateTime } from '../utils/format';
+
+type MdmPhase = 'phase1' | 'phase2';
+type OsTab = 'macos' | 'linux' | 'windows';
+
+const OS_INSTALL_COMMANDS: Record<OsTab, { path: string; command: string }> = {
+  macos: {
+    path: '/Library/Application Support/Antigravity/admin_settings.json',
+    command: `sudo mkdir -p "/Library/Application Support/Antigravity"
+sudo install -m 644 -o root -g wheel admin_settings.json \\
+  "/Library/Application Support/Antigravity/admin_settings.json"`,
+  },
+  linux: {
+    path: '/etc/antigravity/admin_settings.json',
+    command: `sudo install -D -m 644 -o root -g root admin_settings.json \\
+  /etc/antigravity/admin_settings.json`,
+  },
+  windows: {
+    path: 'C:\\ProgramData\\Antigravity\\admin_settings.json',
+    command: `New-Item -ItemType Directory -Force -Path "C:\\ProgramData\\Antigravity" | Out-Null
+Copy-Item .\\admin_settings.json "C:\\ProgramData\\Antigravity\\admin_settings.json" -Force
+icacls "C:\\ProgramData\\Antigravity\\admin_settings.json" /inheritance:r /grant:r "BUILTIN\\Administrators:(F)" "BUILTIN\\Users:(R)"`,
+  },
+};
+
+export function OpsSettingsPage() {
+  const { pushToast } = useToast();
+  const [settings, setSettings] = useState<OpsSettings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // Form controls
+  const [modelArmorMode, setModelArmorMode] = useState<ModelArmorMode>('enforce_mask');
+  const [modelArmorTemplateId, setModelArmorTemplateId] = useState('');
+  const [failClosedOnRedisError, setFailClosedOnRedisError] = useState(true);
+  const [autoDowngradeEnabled, setAutoDowngradeEnabled] = useState(true);
+  const [slackWebhookUrl, setSlackWebhookUrl] = useState('');
+  const [teamsWebhookUrl, setTeamsWebhookUrl] = useState('');
+  const [alertEmailsRaw, setAlertEmailsRaw] = useState('');
+  const [promptAuditRetentionDays, setPromptAuditRetentionDays] = useState('90');
+  const [gatewayPublicHost, setGatewayPublicHost] = useState('');
+  const [controlPlaneHost, setControlPlaneHost] = useState('');
+  const [defaultResetTimezone, setDefaultResetTimezone] = useState('UTC');
+
+  // Live MDM Generator state
+  const [mdmPhase, setMdmPhase] = useState<MdmPhase>('phase1');
+  const [mdmJson, setMdmJson] = useState<string>('');
+  const [loadingMdm, setLoadingMdm] = useState(false);
+  const [copiedJson, setCopiedJson] = useState(false);
+  const [osTab, setOsTab] = useState<OsTab>('macos');
+  const [copiedCmd, setCopiedCmd] = useState(false);
+
+  const loadMdm = useCallback(async (phase: MdmPhase) => {
+    setLoadingMdm(true);
+    try {
+      const cfg = await getMdmConfig(phase);
+      setMdmJson(JSON.stringify(cfg, null, 2));
+    } catch (err) {
+      setMdmJson(`// Failed to load MDM config: ${err instanceof Error ? err.message : 'error'}`);
+    } finally {
+      setLoadingMdm(false);
+    }
+  }, []);
+
+  const loadSettings = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const s = await getOpsSettings();
+      setSettings(s);
+      setModelArmorMode(s.modelArmorMode);
+      setModelArmorTemplateId(s.modelArmorTemplateId);
+      setFailClosedOnRedisError(s.failClosedOnRedisError);
+      setAutoDowngradeEnabled(s.autoDowngradeEnabled);
+      setSlackWebhookUrl(s.slackWebhookUrl ?? '');
+      setTeamsWebhookUrl(s.teamsWebhookUrl ?? '');
+      setAlertEmailsRaw(s.alertEmailRecipients.join(', '));
+      setPromptAuditRetentionDays(String(s.promptAuditRetentionDays));
+      setGatewayPublicHost(s.gatewayPublicHost);
+      setControlPlaneHost(s.controlPlaneHost);
+      setDefaultResetTimezone(s.defaultResetTimezone);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load Ops settings');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSettings();
+  }, [loadSettings]);
+
+  useEffect(() => {
+    void loadMdm(mdmPhase);
+  }, [mdmPhase, loadMdm]);
+
+  async function handleSave(e: React.FormEvent) {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const recipients = alertEmailsRaw
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const updated = await updateOpsSettings({
+        modelArmorMode,
+        modelArmorTemplateId: modelArmorTemplateId.trim(),
+        failClosedOnRedisError,
+        autoDowngradeEnabled,
+        slackWebhookUrl: slackWebhookUrl.trim() || null,
+        teamsWebhookUrl: teamsWebhookUrl.trim() || null,
+        alertEmailRecipients: recipients,
+        promptAuditRetentionDays: Math.max(1, Math.round(Number(promptAuditRetentionDays) || 90)),
+        gatewayPublicHost: gatewayPublicHost.trim(),
+        controlPlaneHost: controlPlaneHost.trim(),
+        defaultResetTimezone,
+        updatedBy: 'ops-console@acme-enterprise.internal',
+      });
+      setSettings(updated);
+      pushToast({
+        variant: 'success',
+        title: 'Operations & Guardrail settings saved',
+        description: 'Model Armor mode, circuit breakers, and MDM endpoints updated live.',
+      });
+      await loadMdm(mdmPhase);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Save failed',
+        description: err instanceof Error ? err.message : 'Unable to save settings',
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function handleCopyJson() {
+    void navigator.clipboard.writeText(mdmJson);
+    setCopiedJson(true);
+    pushToast({ variant: 'info', title: 'Copied admin_settings.json to clipboard' });
+    window.setTimeout(() => setCopiedJson(false), 1800);
+  }
+
+  function handleDownloadJson() {
+    const blob = new Blob([mdmJson], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `admin_settings.${mdmPhase}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function handleCopyOsCommand() {
+    void navigator.clipboard.writeText(OS_INSTALL_COMMANDS[osTab].command);
+    setCopiedCmd(true);
+    window.setTimeout(() => setCopiedCmd(false), 1800);
+  }
+
+  if (loading && !settings) return <LoadingLedger rows={6} />;
+  if (error && !settings) return <ErrorBanner message={error} onRetry={() => void loadSettings()} />;
+  if (!settings) return null;
+
+  const armorOptions: Array<{ id: ModelArmorMode; label: string; hint: string }> = [
+    {
+      id: 'enforce_mask',
+      label: 'Enforce + SDP Mask',
+      hint: 'Redacts PII/secrets inline before upstream inference & SOC storage',
+    },
+    {
+      id: 'observe_only',
+      label: 'Observe Only',
+      hint: 'Logs findings to SOC audit without modifying request payloads',
+    },
+    {
+      id: 'disabled',
+      label: 'Disabled',
+      hint: 'Bypass Model Armor inspection (non-production debugging only)',
+    },
+  ];
+
+  return (
+    <div className="grid grid-cols-1 gap-6 xl:grid-cols-12" data-testid="ops-settings-page">
+      {/* LEFT COLUMN: Guardrails, Circuit Breakers & Alert Routing */}
+      <form onSubmit={handleSave} className="space-y-5 xl:col-span-6">
+        {/* Model Armor Guardrail */}
+        <section className="ledger-surface space-y-4 p-5">
+          <div className="flex items-start justify-between border-b border-border pb-3">
+            <div>
+              <h2 className="text-[14.5px] font-semibold text-ink-primary">
+                Google Cloud Model Armor &amp; SDP
+              </h2>
+              <p className="mt-0.5 text-xs text-ink-secondary">
+                Inline prompt injection defense and Sensitive Data Protection redaction.
+              </p>
+            </div>
+            <StatusTag
+              label={
+                modelArmorMode === 'enforce_mask'
+                  ? 'ENFORCING'
+                  : modelArmorMode === 'observe_only'
+                    ? 'OBSERVING'
+                    : 'OFF'
+              }
+              tone={
+                modelArmorMode === 'enforce_mask'
+                  ? 'healthy'
+                  : modelArmorMode === 'observe_only'
+                    ? 'alert'
+                    : 'blocked'
+              }
+              mono
+            />
+          </div>
+
+          <div
+            role="radiogroup"
+            aria-label="Model Armor enforcement mode"
+            className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+          >
+            {armorOptions.map((opt) => {
+              const selected = modelArmorMode === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  id={`armor-mode-${opt.id}`}
+                  data-testid={`armor-mode-${opt.id}`}
+                  onClick={() => setModelArmorMode(opt.id)}
+                  className={`rounded-lg border p-3 text-left transition-colors ${
+                    selected
+                      ? 'border-accent bg-accent-subtle/60'
+                      : 'border-border bg-surface hover:bg-surface-hover'
+                  }`}
+                >
+                  <p className="text-xs font-semibold text-ink-primary">{opt.label}</p>
+                  <p className="mt-1 text-[11px] leading-snug text-ink-muted">{opt.hint}</p>
+                </button>
+              );
+            })}
+          </div>
+
+          <div>
+            <label htmlFor="ops-armor-template" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+              Model Armor Template ID
+            </label>
+            <input
+              id="ops-armor-template"
+              type="text"
+              required
+              value={modelArmorTemplateId}
+              onChange={(e) => setModelArmorTemplateId(e.target.value)}
+              className="ledger-input font-mono-tabular text-xs"
+            />
+          </div>
+        </section>
+
+        {/* Emergency Circuit Breakers */}
+        <section className="ledger-surface space-y-4 p-5">
+          <div className="border-b border-border pb-3">
+            <h2 className="text-[14.5px] font-semibold text-ink-primary">
+              Emergency Circuit Breakers
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-secondary">
+              Global safety toggles executed atomically across LiteLLM Gateway workers.
+            </p>
+          </div>
+
+          <div className="divide-y divide-border rounded-lg border border-border">
+            <div className="flex items-center justify-between gap-4 p-3.5">
+              <div>
+                <p className="text-xs font-semibold text-ink-primary">
+                  Fail-Closed on Redis Outage
+                </p>
+                <p className="mt-0.5 text-[11.5px] text-ink-muted">
+                  Reject requests (HTTP 503) if Memorystore Redis cannot confirm budget headroom.
+                </p>
+              </div>
+              <button
+                type="button"
+                id="toggle-fail-closed"
+                data-testid="toggle-fail-closed"
+                role="switch"
+                aria-checked={failClosedOnRedisError}
+                onClick={() => setFailClosedOnRedisError((v) => !v)}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                  failClosedOnRedisError
+                    ? 'border-accent bg-accent'
+                    : 'border-border-strong bg-surface-subtle'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                    failClosedOnRedisError ? 'translate-x-4.5' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-4 p-3.5">
+              <div>
+                <p className="text-xs font-semibold text-ink-primary">
+                  Enable 90% Auto-Downgrade to Flash
+                </p>
+                <p className="mt-0.5 text-[11.5px] text-ink-muted">
+                  Automatically rewrite Opus / Argon / Pro traffic to Flash between 90% and 100%.
+                </p>
+              </div>
+              <button
+                type="button"
+                id="toggle-auto-downgrade"
+                data-testid="toggle-auto-downgrade"
+                role="switch"
+                aria-checked={autoDowngradeEnabled}
+                onClick={() => setAutoDowngradeEnabled((v) => !v)}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                  autoDowngradeEnabled
+                    ? 'border-accent bg-accent'
+                    : 'border-border-strong bg-surface-subtle'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                    autoDowngradeEnabled ? 'translate-x-4.5' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Alert Routing & CMEK Retention */}
+        <section className="ledger-surface space-y-4 p-5">
+          <div className="border-b border-border pb-3">
+            <h2 className="text-[14.5px] font-semibold text-ink-primary">
+              Alert Routing &amp; Audit Retention
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-secondary">
+              Pub/Sub fan-out targets for 70/85/90/100% budget alerts and BigQuery CMEK TTL.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            <div>
+              <label htmlFor="ops-slack" className="mb-1 block text-xs font-medium text-ink-secondary">
+                Slack Incoming Webhook
+              </label>
+              <input
+                id="ops-slack"
+                type="url"
+                placeholder="https://hooks.slack.com/services/…"
+                value={slackWebhookUrl}
+                onChange={(e) => setSlackWebhookUrl(e.target.value)}
+                className="ledger-input font-mono-tabular text-xs"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="ops-teams" className="mb-1 block text-xs font-medium text-ink-secondary">
+                Microsoft Teams Webhook
+              </label>
+              <input
+                id="ops-teams"
+                type="url"
+                placeholder="https://outlook.office.com/webhook/…"
+                value={teamsWebhookUrl}
+                onChange={(e) => setTeamsWebhookUrl(e.target.value)}
+                className="ledger-input font-mono-tabular text-xs"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="ops-emails" className="mb-1 block text-xs font-medium text-ink-secondary">
+              FinOps &amp; SOC Email Recipients (comma-separated)
+            </label>
+            <input
+              id="ops-emails"
+              type="text"
+              value={alertEmailsRaw}
+              onChange={(e) => setAlertEmailsRaw(e.target.value)}
+              className="ledger-input font-mono-tabular text-xs"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+            <div>
+              <label htmlFor="ops-retention" className="mb-1 block text-xs font-medium text-ink-secondary">
+                CMEK Retention (Days)
+              </label>
+              <input
+                id="ops-retention"
+                data-testid="ops-retention"
+                type="number"
+                min="1"
+                max="3650"
+                value={promptAuditRetentionDays}
+                onChange={(e) => setPromptAuditRetentionDays(e.target.value)}
+                className="ledger-input font-mono-tabular text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="ops-gateway-host" className="mb-1 block text-xs font-medium text-ink-secondary">
+                Gateway Public Host
+              </label>
+              <input
+                id="ops-gateway-host"
+                type="text"
+                value={gatewayPublicHost}
+                onChange={(e) => setGatewayPublicHost(e.target.value)}
+                className="ledger-input font-mono-tabular text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="ops-reset-tz" className="mb-1 block text-xs font-medium text-ink-secondary">
+                Reset Timezone
+              </label>
+              <input
+                id="ops-reset-tz"
+                type="text"
+                value={defaultResetTimezone}
+                onChange={(e) => setDefaultResetTimezone(e.target.value)}
+                className="ledger-input font-mono-tabular text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
+            <span className="font-mono-tabular text-[11px] text-ink-muted">
+              Last saved {formatDateTime(settings.updatedAt)}
+            </span>
+            <button
+              type="submit"
+              id="btn-save-ops-settings"
+              data-testid="btn-save-ops-settings"
+              disabled={saving}
+              className="ledger-btn-primary"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {saving ? 'Saving…' : 'Save Guardrails & Settings'}
+            </button>
+          </div>
+        </section>
+      </form>
+
+      {/* RIGHT COLUMN: Live MDM admin_settings.json Generator */}
+      <div className="space-y-5 xl:col-span-6">
+        <section className="ledger-surface overflow-hidden" data-testid="mdm-generator-panel">
+          <div className="border-b border-border p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="h-4 w-4 text-accent" />
+                  <h2 className="text-[14.5px] font-semibold text-ink-primary">
+                    Live MDM <code className="font-mono-tabular">admin_settings.json</code> Generator
+                  </h2>
+                </div>
+                <p className="mt-0.5 text-xs text-ink-secondary">
+                  Schema-validated endpoint configuration reflecting currently enabled Model Garden
+                  models.
+                </p>
+              </div>
+              <button
+                type="button"
+                id="mdm-refresh-btn"
+                onClick={() => void loadMdm(mdmPhase)}
+                className="ledger-btn-secondary px-2 py-1 text-xs"
+              >
+                <RefreshCw className={`h-3 w-3 ${loadingMdm ? 'animate-spin' : ''}`} />
+                Regenerate
+              </button>
+            </div>
+
+            {/* Phase 1 vs Phase 2 Switch */}
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+              <div
+                role="tablist"
+                aria-label="MDM auth phase"
+                className="inline-flex rounded-lg border border-border bg-surface-subtle p-0.5"
+              >
+                <button
+                  type="button"
+                  id="mdm-phase1-tab"
+                  data-testid="mdm-phase1-tab"
+                  role="tab"
+                  aria-selected={mdmPhase === 'phase1'}
+                  onClick={() => setMdmPhase('phase1')}
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    mdmPhase === 'phase1'
+                      ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                      : 'text-ink-secondary hover:text-ink-primary'
+                  }`}
+                >
+                  Phase 1 (Portal + Personal Key)
+                </button>
+                <button
+                  type="button"
+                  id="mdm-phase2-tab"
+                  data-testid="mdm-phase2-tab"
+                  role="tab"
+                  aria-selected={mdmPhase === 'phase2'}
+                  onClick={() => setMdmPhase('phase2')}
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    mdmPhase === 'phase2'
+                      ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                      : 'text-ink-secondary hover:text-ink-primary'
+                  }`}
+                >
+                  Phase 2 (127.0.0.1 Loopback SSO)
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  id="mdm-copy-btn"
+                  data-testid="mdm-copy-btn"
+                  onClick={handleCopyJson}
+                  className="ledger-btn-secondary px-2.5 py-1.5 text-xs"
+                >
+                  {copiedJson ? <Check className="h-3.5 w-3.5 text-status-healthy" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedJson ? 'Copied' : 'Copy JSON'}
+                </button>
+                <button
+                  type="button"
+                  id="mdm-download-btn"
+                  data-testid="mdm-download-btn"
+                  onClick={handleDownloadJson}
+                  className="ledger-btn-primary px-2.5 py-1.5 text-xs"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download .json
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <pre
+            data-testid="mdm-json-preview"
+            className="max-h-[380px] overflow-auto bg-[#FCFBF9] p-4 font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary"
+          >
+            {loadingMdm ? 'Generating schema-compliant JSON…' : mdmJson}
+          </pre>
+        </section>
+
+        {/* OS MDM Install Commands (0644) */}
+        <section className="ledger-surface overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-ink-primary">
+                MDM Endpoint Install (chmod 0644)
+              </span>
+              <div className="inline-flex rounded-md border border-border bg-surface-subtle p-0.5">
+                {(['macos', 'linux', 'windows'] as OsTab[]).map((os) => (
+                  <button
+                    key={os}
+                    type="button"
+                    id={`mdm-os-${os}`}
+                    onClick={() => setOsTab(os)}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                      osTab === os
+                        ? 'bg-surface text-ink-primary shadow-xs'
+                        : 'text-ink-secondary hover:text-ink-primary'
+                    }`}
+                  >
+                    {os === 'macos' ? 'macOS' : os === 'linux' ? 'Linux' : 'Windows'}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <button
+              type="button"
+              id="mdm-copy-cmd"
+              onClick={handleCopyOsCommand}
+              className="ledger-btn-secondary px-2 py-1 text-[11px]"
+            >
+              {copiedCmd ? <Check className="h-3 w-3 text-status-healthy" /> : <Copy className="h-3 w-3" />}
+              {copiedCmd ? 'Copied' : 'Copy'}
+            </button>
+          </div>
+          <div className="bg-[#FCFBF9] p-4">
+            <p className="mb-2 font-mono-tabular text-[11px] text-ink-muted">
+              Target path: {OS_INSTALL_COMMANDS[osTab].path}
+            </p>
+            <pre className="overflow-x-auto font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary">
+              {OS_INSTALL_COMMANDS[osTab].command}
+            </pre>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

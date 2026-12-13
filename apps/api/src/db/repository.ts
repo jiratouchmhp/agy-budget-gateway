@@ -1,0 +1,2306 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  DEFAULT_BUDGET_THRESHOLDS,
+  DEFAULT_DOWNGRADE_MAP,
+  DEFAULT_OPS_SETTINGS,
+  computeActiveTopupUsd,
+  type AuthPhase,
+  type BudgetAlertEvent,
+  type BudgetDecision,
+  type BudgetPolicy,
+  type BusinessUnit,
+  type CreateBUInput,
+  type CreateIdpGroupMappingInput,
+  type CreateModelCatalogInput,
+  type CreateOrgInput,
+  type CreateTeamInput,
+  type CreateUserInput,
+  type EnforcementScope,
+  type FinOpsEvent,
+  type IdpConfig,
+  type IdpGroupMapping,
+  type IdpProvider,
+  type IssuedKey,
+  type ModelArmorVerdict,
+  type ModelCatalogEntry,
+  type ModelProvider,
+  type OpsSettings,
+  type Organization,
+  type ScopeType,
+  type SocAuditEvent,
+  type Team,
+  type TopUpRequest,
+  type TopUpScopeType,
+  type TopUpStatus,
+  type TraceSpan,
+  type UpdateBUInput,
+  type UpdateIdpConfigInput,
+  type UpdateIdpGroupMappingInput,
+  type UpdateModelCatalogInput,
+  type UpdateOpsSettingsInput,
+  type UpdateOrgInput,
+  type UpdateTeamInput,
+  type UpdateUserInput,
+  type UpsertBudgetPolicyInput,
+  type User,
+  type UserRole,
+  type UserStatus,
+} from '@agy/shared';
+
+export interface ScopeAggregate {
+  spendMicroUsd: number;
+  requestCount: number;
+  downgradedCount: number;
+  blockedCount: number;
+}
+
+export interface ScopeSpendRollup {
+  monthlyByUser: Map<string, ScopeAggregate>;
+  dailyByUser: Map<string, number>;
+  monthlyByTeam: Map<string, ScopeAggregate>;
+  monthlyByBu: Map<string, ScopeAggregate>;
+  monthlyByOrg: Map<string, ScopeAggregate>;
+}
+
+export interface DailySpendAggregateRow {
+  date: string;
+  provider: string;
+  costMicroUsd: number;
+  cacheSavingsUsd: number;
+  requestCount: number;
+}
+
+export interface ModelSpendAggregateRow {
+  modelId: string;
+  provider: ModelProvider;
+  requestCount: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  costMicroUsd: number;
+  cacheSavingsUsd: number;
+}
+
+export interface CreateTopUpRecordInput {
+  requestId?: string;
+  requesterUserId: string;
+  scopeType: TopUpScopeType;
+  scopeId: string;
+  requestedUsd: number;
+  durationDays: number;
+  justification: string;
+  status?: TopUpStatus;
+  approverEmail?: string | null;
+  decisionNote?: string | null;
+  decidedAt?: string | null;
+  expiresAt?: string | null;
+  createdAt?: string;
+}
+
+export interface CreateIssuedKeyRecordInput {
+  keyId?: string;
+  userId: string;
+  keyPrefix: string;
+  litellmKeyHash: string;
+  keyAlias: string;
+  authPhase: AuthPhase;
+  expiresAt: string;
+  revokedAt?: string | null;
+  revokedReason?: string | null;
+  createdAt?: string;
+}
+
+export interface ControlPlaneRepository {
+  readonly driver: 'sqlite' | 'postgres';
+  init(): Promise<void>;
+  close(): Promise<void>;
+  isEmpty(): Promise<boolean>;
+
+  // Organizations
+  listOrganizations(): Promise<Organization[]>;
+  getOrganization(orgId: string): Promise<Organization | null>;
+  createOrganization(input: CreateOrgInput): Promise<Organization>;
+  updateOrganization(orgId: string, input: UpdateOrgInput): Promise<Organization | null>;
+
+  // Business Units
+  listBusinessUnits(orgId?: string): Promise<BusinessUnit[]>;
+  getBusinessUnit(buId: string): Promise<BusinessUnit | null>;
+  createBusinessUnit(input: CreateBUInput): Promise<BusinessUnit>;
+  updateBusinessUnit(buId: string, input: UpdateBUInput): Promise<BusinessUnit | null>;
+
+  // Teams
+  listTeams(buId?: string): Promise<Team[]>;
+  getTeam(teamId: string): Promise<Team | null>;
+  createTeam(input: CreateTeamInput): Promise<Team>;
+  updateTeam(teamId: string, input: UpdateTeamInput): Promise<Team | null>;
+
+  // Users
+  listUsers(filter?: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    status?: UserStatus;
+  }): Promise<User[]>;
+  getUser(userId: string): Promise<User | null>;
+  getUserByEmail(email: string): Promise<User | null>;
+  getUserByIdpSubject(provider: IdpProvider, subject: string): Promise<User | null>;
+  createUser(
+    input: CreateUserInput & { userId?: string; lastIdpSyncAt?: string },
+  ): Promise<User>;
+  updateUser(
+    userId: string,
+    input: UpdateUserInput & { lastIdpSyncAt?: string },
+  ): Promise<User | null>;
+
+  // Budget Policies
+  listBudgetPolicies(): Promise<BudgetPolicy[]>;
+  getBudgetPolicy(scopeType: ScopeType, scopeId: string): Promise<BudgetPolicy | null>;
+  upsertBudgetPolicy(
+    scopeType: ScopeType,
+    scopeId: string,
+    input: UpsertBudgetPolicyInput & { policyId?: string },
+  ): Promise<BudgetPolicy>;
+  applyTopUpToPolicy(
+    scopeType: ScopeType,
+    scopeId: string,
+    amountUsd: number,
+    expiresAt: string,
+    updatedBy: string,
+  ): Promise<BudgetPolicy | null>;
+
+  // Model Catalog
+  listModels(): Promise<ModelCatalogEntry[]>;
+  getModel(modelId: string): Promise<ModelCatalogEntry | null>;
+  createModel(input: CreateModelCatalogInput): Promise<ModelCatalogEntry>;
+  updateModel(
+    modelId: string,
+    input: UpdateModelCatalogInput,
+  ): Promise<ModelCatalogEntry | null>;
+
+  // Ops Settings
+  getOpsSettings(): Promise<OpsSettings>;
+  upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings>;
+
+  // Top-Up Requests
+  listTopUpRequests(filter?: {
+    status?: TopUpStatus;
+    scopeType?: TopUpScopeType;
+    requesterUserId?: string;
+  }): Promise<TopUpRequest[]>;
+  getTopUpRequest(requestId: string): Promise<TopUpRequest | null>;
+  createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest>;
+  updateTopUpDecision(
+    requestId: string,
+    input: {
+      status: 'approved' | 'rejected';
+      approverEmail: string;
+      decisionNote: string | null;
+      decidedAt: string;
+      expiresAt: string | null;
+    },
+  ): Promise<TopUpRequest | null>;
+
+  // Identity Config & Mappings
+  getIdpConfig(): Promise<IdpConfig>;
+  upsertIdpConfig(
+    input: UpdateIdpConfigInput & { lastSyncAt?: string | null },
+  ): Promise<IdpConfig>;
+  listIdpGroupMappings(): Promise<IdpGroupMapping[]>;
+  getIdpGroupMapping(mappingId: string): Promise<IdpGroupMapping | null>;
+  createIdpGroupMapping(
+    input: CreateIdpGroupMappingInput & { mappingId?: string },
+  ): Promise<IdpGroupMapping>;
+  updateIdpGroupMapping(
+    mappingId: string,
+    input: UpdateIdpGroupMappingInput,
+  ): Promise<IdpGroupMapping | null>;
+  deleteIdpGroupMapping(mappingId: string): Promise<boolean>;
+
+  // Issued Virtual Keys
+  listIssuedKeys(filter?: { userId?: string; activeOnly?: boolean }): Promise<IssuedKey[]>;
+  getIssuedKeyById(keyId: string): Promise<IssuedKey | null>;
+  getIssuedKeyByHash(keyHash: string): Promise<IssuedKey | null>;
+  createIssuedKey(input: CreateIssuedKeyRecordInput): Promise<IssuedKey>;
+  revokeIssuedKey(keyId: string, reason: string, revokedAt?: string): Promise<IssuedKey | null>;
+  revokeAllUserKeys(userId: string, reason: string, revokedAt?: string): Promise<IssuedKey[]>;
+
+  // Plane A FinOps Events & Spend Aggregations
+  insertFinOpsEvent(event: FinOpsEvent): Promise<void>;
+  listFinOpsEvents(filter?: {
+    buId?: string;
+    teamId?: string;
+    userId?: string;
+    modelId?: string;
+    budgetAction?: BudgetDecision;
+    search?: string;
+    limit?: number;
+    sinceIso?: string;
+  }): Promise<{ events: FinOpsEvent[]; total: number }>;
+  getScopeSpendSummary(params: {
+    monthStartIso: string;
+    dayStartIso: string;
+  }): Promise<ScopeSpendRollup>;
+  getSingleScopeSpendMicroUsd(
+    scope: EnforcementScope,
+    scopeId: string,
+    sinceIso: string,
+  ): Promise<number>;
+  getDailySpendSeries(sinceIso: string): Promise<DailySpendAggregateRow[]>;
+  getModelSpendBreakdown(monthStartIso: string): Promise<ModelSpendAggregateRow[]>;
+
+  // Plane B SOC Audit Events
+  insertSocAuditEvent(event: SocAuditEvent): Promise<void>;
+  listSocAuditEvents(filter?: {
+    buId?: string;
+    verdict?: ModelArmorVerdict;
+    search?: string;
+    limit?: number;
+  }): Promise<{ events: SocAuditEvent[]; total: number }>;
+
+  // OTel Trace Spans
+  insertTraceSpans(requestId: string, spans: TraceSpan[]): Promise<void>;
+  getTraceById(traceId: string): Promise<{
+    traceId: string;
+    requestId: string;
+    spans: TraceSpan[];
+  } | null>;
+
+  // Deduplicated Budget Alerts
+  recordBudgetAlertIfNew(
+    dedupKey: string,
+    alert: BudgetAlertEvent,
+  ): Promise<BudgetAlertEvent | null>;
+  listBudgetAlerts(filter?: {
+    limit?: number;
+    acknowledged?: boolean;
+  }): Promise<{ alerts: BudgetAlertEvent[]; total: number }>;
+  acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent | null>;
+}
+
+export function slugify(prefix: string, name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  const suffix = crypto.randomBytes(2).toString('hex');
+  return `${prefix}-${base || 'item'}-${suffix}`;
+}
+
+export function makeDefaultIdpConfig(nowIso: string): IdpConfig {
+  return {
+    activeProvider: 'entra_id',
+    entraTenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47',
+    entraClientId: '4c8e9b20-1a3f-48d2-9c71-8f2a903e1b44',
+    entraIssuerUrl:
+      'https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0',
+    gcpClientId: '948102938471-acme-agy-portal.apps.googleusercontent.com',
+    gcpDomain: 'acme-fin.internal',
+    syncIntervalMinutes: 15,
+    lastSyncAt: nowIso,
+    autoOffboardEnabled: true,
+    updatedAt: nowIso,
+  };
+}
+
+export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
+  return {
+    ...DEFAULT_OPS_SETTINGS,
+    alertEmailRecipients: [...DEFAULT_OPS_SETTINGS.alertEmailRecipients],
+    updatedAt: nowIso,
+  };
+}
+
+type SqlRow = Record<string, unknown>;
+
+function toBool(v: unknown): boolean {
+  return v === true || v === 1 || v === '1' || v === 'true';
+}
+
+function toNum(v: unknown, fallback = 0): number {
+  if (v === null || v === undefined) return fallback;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function toStr(v: unknown, fallback = ''): string {
+  if (v === null || v === undefined) return fallback;
+  return String(v);
+}
+
+function toNullStr(v: unknown): string | null {
+  if (v === null || v === undefined || v === '') return null;
+  return String(v);
+}
+
+function parseJson<T>(raw: unknown, fallback: T): T {
+  if (raw === null || raw === undefined) return fallback;
+  if (typeof raw === 'object') return raw as T;
+  try {
+    return JSON.parse(String(raw)) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapOrgRow(r: SqlRow): Organization {
+  return {
+    orgId: toStr(r.org_id),
+    name: toStr(r.name),
+    costCenter: toNullStr(r.cost_center),
+    active: toBool(r.active),
+    createdAt: toStr(r.created_at),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapBuRow(r: SqlRow): BusinessUnit {
+  return {
+    buId: toStr(r.bu_id),
+    orgId: toStr(r.org_id),
+    name: toStr(r.name),
+    costCenter: toNullStr(r.cost_center),
+    buAdminEmail: toNullStr(r.bu_admin_email),
+    active: toBool(r.active),
+    createdAt: toStr(r.created_at),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapTeamRow(r: SqlRow): Team {
+  return {
+    teamId: toStr(r.team_id),
+    buId: toStr(r.bu_id),
+    orgId: toStr(r.org_id),
+    name: toStr(r.name),
+    managerEmail: toStr(r.manager_email),
+    litellmTeamId: toNullStr(r.litellm_team_id),
+    active: toBool(r.active),
+    createdAt: toStr(r.created_at),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapUserRow(r: SqlRow): User {
+  return {
+    userId: toStr(r.user_id),
+    idpProvider: toStr(r.idp_provider) as IdpProvider,
+    idpSubject: toStr(r.idp_subject),
+    email: toStr(r.email),
+    displayName: toStr(r.display_name),
+    orgId: toStr(r.org_id),
+    buId: toStr(r.bu_id),
+    teamId: toStr(r.team_id),
+    role: toStr(r.role) as UserRole,
+    status: toStr(r.status) as UserStatus,
+    lastIdpSyncAt: toStr(r.last_idp_sync_at),
+    createdAt: toStr(r.created_at),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapPolicyRow(r: SqlRow): BudgetPolicy {
+  return {
+    policyId: toStr(r.policy_id),
+    scopeType: toStr(r.scope_type) as ScopeType,
+    scopeId: toStr(r.scope_id),
+    monthlyUsdLimit: toNum(r.monthly_usd_limit),
+    dailyUsdLimit: r.daily_usd_limit === null || r.daily_usd_limit === undefined ? null : toNum(r.daily_usd_limit),
+    alertPct1: toNum(r.alert_pct_1, DEFAULT_BUDGET_THRESHOLDS.alertPct1),
+    alertPct2: toNum(r.alert_pct_2, DEFAULT_BUDGET_THRESHOLDS.alertPct2),
+    downgradePct: toNum(r.downgrade_pct, DEFAULT_BUDGET_THRESHOLDS.downgradePct),
+    hardStopPct: toNum(r.hard_stop_pct, DEFAULT_BUDGET_THRESHOLDS.hardStopPct),
+    downgradeMap: parseJson<Record<string, string>>(r.downgrade_map_json, {
+      ...DEFAULT_DOWNGRADE_MAP,
+    }),
+    tempTopupUsd: toNum(r.temp_topup_usd, 0),
+    tempTopupExpiresAt: toNullStr(r.temp_topup_expires_at),
+    resetTimezone: toStr(r.reset_timezone, 'UTC'),
+    updatedBy: toNullStr(r.updated_by),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapModelRow(r: SqlRow): ModelCatalogEntry {
+  return {
+    modelId: toStr(r.model_id),
+    displayName: toStr(r.display_name),
+    provider: toStr(r.provider) as ModelProvider,
+    tier: toStr(r.tier) as ModelCatalogEntry['tier'],
+    enabled: toBool(r.enabled),
+    inputUsdPer1m: toNum(r.input_usd_per_1m),
+    outputUsdPer1m: toNum(r.output_usd_per_1m),
+    cachedInputUsdPer1m: toNum(r.cached_input_usd_per_1m),
+    thinkingOutputUsdPer1m: toNum(r.thinking_output_usd_per_1m),
+    longContextThreshold: toNum(r.long_context_threshold, 200_000),
+    longContextMultiplier: toNum(r.long_context_multiplier, 1.0),
+    downgradeTargetModelId: toNullStr(r.downgrade_target_model_id),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapOpsRow(r: SqlRow): OpsSettings {
+  return {
+    modelArmorMode: toStr(r.model_armor_mode) as OpsSettings['modelArmorMode'],
+    modelArmorTemplateId: toStr(r.model_armor_template_id),
+    failClosedOnRedisError: toBool(r.fail_closed_on_redis_error),
+    slackWebhookUrl: toNullStr(r.slack_webhook_url),
+    teamsWebhookUrl: toNullStr(r.teams_webhook_url),
+    alertEmailRecipients: parseJson<string[]>(r.alert_email_recipients_json, []),
+    defaultResetTimezone: toStr(r.default_reset_timezone, 'UTC'),
+    gatewayPublicHost: toStr(r.gateway_public_host),
+    controlPlaneHost: toStr(r.control_plane_host),
+    promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
+    autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
+    updatedBy: toNullStr(r.updated_by),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapIdpConfigRow(r: SqlRow): IdpConfig {
+  return {
+    activeProvider: toStr(r.active_provider) as IdpProvider,
+    entraTenantId: toStr(r.entra_tenant_id),
+    entraClientId: toStr(r.entra_client_id),
+    entraIssuerUrl: toStr(r.entra_issuer_url),
+    gcpClientId: toStr(r.gcp_client_id),
+    gcpDomain: toStr(r.gcp_domain),
+    syncIntervalMinutes: toNum(r.sync_interval_minutes, 15),
+    lastSyncAt: toNullStr(r.last_sync_at),
+    autoOffboardEnabled: toBool(r.auto_offboard_enabled),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapMappingRow(r: SqlRow): IdpGroupMapping {
+  return {
+    mappingId: toStr(r.mapping_id),
+    idpProvider: toStr(r.idp_provider) as IdpProvider,
+    idpGroupId: toStr(r.idp_group_id),
+    idpGroupName: toStr(r.idp_group_name),
+    orgId: toStr(r.org_id),
+    buId: toStr(r.bu_id),
+    buName: r.bu_name ? toStr(r.bu_name) : undefined,
+    teamId: toStr(r.team_id),
+    teamName: r.team_name ? toStr(r.team_name) : undefined,
+    assignedRole: toStr(r.assigned_role) as UserRole,
+    priority: toNum(r.priority, 100),
+    createdAt: r.created_at ? toStr(r.created_at) : undefined,
+  };
+}
+
+function mapIssuedKeyRow(r: SqlRow): IssuedKey {
+  return {
+    keyId: toStr(r.key_id),
+    userId: toStr(r.user_id),
+    userEmail: r.user_email ? toStr(r.user_email) : undefined,
+    keyPrefix: toStr(r.key_prefix),
+    litellmKeyHash: toStr(r.litellm_key_hash),
+    keyAlias: toStr(r.key_alias),
+    authPhase: toStr(r.auth_phase) as AuthPhase,
+    expiresAt: toStr(r.expires_at),
+    revokedAt: toNullStr(r.revoked_at),
+    revokedReason: toNullStr(r.revoked_reason),
+    createdAt: toStr(r.created_at),
+  };
+}
+
+function mapFinOpsRow(r: SqlRow): FinOpsEvent {
+  return {
+    eventId: toStr(r.event_id),
+    requestId: toStr(r.request_id),
+    traceId: toStr(r.trace_id),
+    eventTs: toStr(r.event_ts),
+    orgId: toStr(r.org_id),
+    buId: toStr(r.bu_id),
+    teamId: toStr(r.team_id),
+    userId: toStr(r.user_id),
+    userEmail: toStr(r.user_email),
+    clientSurface: toStr(r.client_surface),
+    requestedModel: toStr(r.requested_model),
+    servedModel: toStr(r.served_model),
+    provider: toStr(r.provider) as ModelProvider,
+    budgetAction: toStr(r.budget_action) as BudgetDecision,
+    triggeredScope: toNullStr(r.triggered_scope) as EnforcementScope | null,
+    wasDowngraded: toBool(r.was_downgraded),
+    inputTokens: toNum(r.input_tokens),
+    cachedInputTokens: toNum(r.cached_input_tokens),
+    outputTokens: toNum(r.output_tokens),
+    thinkingTokens: toNum(r.thinking_tokens),
+    costMicroUsd: toNum(r.cost_micro_usd),
+    estimatedUsd: toNum(r.estimated_usd),
+    cacheSavingsUsd: toNum(r.cache_savings_usd),
+    latencyMs: toNum(r.latency_ms),
+    httpStatus: toNum(r.http_status),
+  };
+}
+
+function mapSocRow(r: SqlRow): SocAuditEvent {
+  return {
+    auditId: toStr(r.audit_id),
+    requestId: toStr(r.request_id),
+    traceId: toStr(r.trace_id),
+    eventTs: toStr(r.event_ts),
+    userEmail: toStr(r.user_email),
+    buId: toStr(r.bu_id),
+    teamId: toStr(r.team_id),
+    servedModel: toStr(r.served_model),
+    modelArmorVerdict: toStr(r.model_armor_verdict) as ModelArmorVerdict,
+    detectedFindings: parseJson<string[]>(r.detected_findings_json, []),
+    redactedPromptJson: toStr(r.redacted_prompt_json),
+    redactedResponseText: toStr(r.redacted_response_text),
+    clientIpHash: toNullStr(r.client_ip_hash),
+  };
+}
+
+function mapSpanRow(r: SqlRow): TraceSpan {
+  return {
+    spanId: toStr(r.span_id),
+    traceId: toStr(r.trace_id),
+    parentSpanId: toNullStr(r.parent_span_id),
+    name: toStr(r.name),
+    service: toStr(r.service),
+    startOffsetMs: toNum(r.start_offset_ms),
+    durationMs: toNum(r.duration_ms),
+    status: toStr(r.status) as TraceSpan['status'],
+    attributes: parseJson<Record<string, string | number | boolean>>(r.attributes_json, {}),
+  };
+}
+
+function mapAlertRow(r: SqlRow): BudgetAlertEvent {
+  return {
+    alertId: toStr(r.alert_id),
+    eventTs: toStr(r.event_ts),
+    scopeType: toStr(r.scope_type) as EnforcementScope,
+    scopeId: toStr(r.scope_id),
+    scopeName: toStr(r.scope_name),
+    thresholdPct: toNum(r.threshold_pct),
+    actualPct: toNum(r.actual_pct),
+    spendUsd: toNum(r.spend_usd),
+    effectiveLimitUsd: toNum(r.effective_limit_usd),
+    requestedModel: toStr(r.requested_model),
+    actionTaken: toStr(r.action_taken) as BudgetAlertEvent['actionTaken'],
+    userEmail: toNullStr(r.user_email),
+    acknowledged: toBool(r.acknowledged),
+  };
+}
+
+/**
+ * Local persistent repository backed by Node 24's built-in `node:sqlite` (`DatabaseSync`).
+ * Zero native compilation required; provides 100% real SQL persistence across restarts.
+ */
+export class SqliteControlPlaneRepository implements ControlPlaneRepository {
+  public readonly driver = 'sqlite' as const;
+  private db: DatabaseSync | null = null;
+
+  constructor(private readonly dbPath: string) {}
+
+  private conn(): DatabaseSync {
+    if (!this.db) {
+      throw new Error('SqliteControlPlaneRepository has not been initialized. Call init() first.');
+    }
+    return this.db;
+  }
+
+  public async init(): Promise<void> {
+    if (this.db) return;
+    if (this.dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(this.dbPath);
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    if (this.dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS organizations (
+        org_id        TEXT PRIMARY KEY,
+        name          TEXT NOT NULL,
+        cost_center   TEXT,
+        active        INTEGER NOT NULL DEFAULT 1,
+        created_at    TEXT NOT NULL,
+        updated_at    TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS business_units (
+        bu_id           TEXT PRIMARY KEY,
+        org_id          TEXT NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+        name            TEXT NOT NULL,
+        cost_center     TEXT,
+        bu_admin_email  TEXT,
+        active          INTEGER NOT NULL DEFAULT 1,
+        created_at      TEXT NOT NULL,
+        updated_at      TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS teams (
+        team_id          TEXT PRIMARY KEY,
+        bu_id            TEXT NOT NULL REFERENCES business_units(bu_id) ON DELETE CASCADE,
+        org_id           TEXT NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+        name             TEXT NOT NULL,
+        manager_email    TEXT NOT NULL,
+        litellm_team_id  TEXT UNIQUE,
+        active           INTEGER NOT NULL DEFAULT 1,
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS users (
+        user_id           TEXT PRIMARY KEY,
+        idp_provider      TEXT NOT NULL,
+        idp_subject       TEXT NOT NULL,
+        email             TEXT NOT NULL UNIQUE,
+        display_name      TEXT NOT NULL,
+        org_id            TEXT NOT NULL REFERENCES organizations(org_id),
+        bu_id             TEXT NOT NULL REFERENCES business_units(bu_id),
+        team_id           TEXT NOT NULL REFERENCES teams(team_id),
+        role              TEXT NOT NULL DEFAULT 'developer',
+        status            TEXT NOT NULL DEFAULT 'active',
+        last_idp_sync_at  TEXT NOT NULL,
+        created_at        TEXT NOT NULL,
+        updated_at        TEXT NOT NULL,
+        UNIQUE (idp_provider, idp_subject)
+      );
+
+      CREATE TABLE IF NOT EXISTS idp_config (
+        id                     TEXT PRIMARY KEY,
+        active_provider        TEXT NOT NULL,
+        entra_tenant_id        TEXT NOT NULL,
+        entra_client_id        TEXT NOT NULL,
+        entra_issuer_url       TEXT NOT NULL,
+        gcp_client_id          TEXT NOT NULL,
+        gcp_domain             TEXT NOT NULL,
+        sync_interval_minutes  INTEGER NOT NULL DEFAULT 15,
+        last_sync_at           TEXT,
+        auto_offboard_enabled  INTEGER NOT NULL DEFAULT 1,
+        updated_at             TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS idp_group_mappings (
+        mapping_id      TEXT PRIMARY KEY,
+        idp_provider    TEXT NOT NULL,
+        idp_group_id    TEXT NOT NULL,
+        idp_group_name  TEXT NOT NULL,
+        org_id          TEXT NOT NULL REFERENCES organizations(org_id),
+        bu_id           TEXT NOT NULL REFERENCES business_units(bu_id),
+        team_id         TEXT NOT NULL REFERENCES teams(team_id),
+        assigned_role   TEXT NOT NULL DEFAULT 'developer',
+        priority        INTEGER NOT NULL DEFAULT 100,
+        created_at      TEXT NOT NULL,
+        UNIQUE (idp_provider, idp_group_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS budget_policies (
+        policy_id              TEXT PRIMARY KEY,
+        scope_type             TEXT NOT NULL,
+        scope_id               TEXT NOT NULL,
+        monthly_usd_limit      REAL NOT NULL,
+        daily_usd_limit        REAL,
+        alert_pct_1            INTEGER NOT NULL DEFAULT 70,
+        alert_pct_2            INTEGER NOT NULL DEFAULT 85,
+        downgrade_pct          INTEGER NOT NULL DEFAULT 90,
+        hard_stop_pct          INTEGER NOT NULL DEFAULT 100,
+        downgrade_map_json     TEXT NOT NULL,
+        temp_topup_usd         REAL NOT NULL DEFAULT 0,
+        temp_topup_expires_at  TEXT,
+        reset_timezone         TEXT NOT NULL DEFAULT 'UTC',
+        updated_by             TEXT,
+        updated_at             TEXT NOT NULL,
+        UNIQUE (scope_type, scope_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS model_catalog (
+        model_id                   TEXT PRIMARY KEY,
+        display_name               TEXT NOT NULL,
+        provider                   TEXT NOT NULL,
+        tier                       TEXT NOT NULL,
+        enabled                    INTEGER NOT NULL DEFAULT 1,
+        input_usd_per_1m           REAL NOT NULL,
+        output_usd_per_1m          REAL NOT NULL,
+        cached_input_usd_per_1m    REAL NOT NULL DEFAULT 0,
+        thinking_output_usd_per_1m REAL NOT NULL DEFAULT 0,
+        long_context_threshold     INTEGER NOT NULL DEFAULT 200000,
+        long_context_multiplier    REAL NOT NULL DEFAULT 1.0,
+        downgrade_target_model_id  TEXT,
+        updated_at                 TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS ops_settings (
+        id                           TEXT PRIMARY KEY,
+        model_armor_mode             TEXT NOT NULL,
+        model_armor_template_id      TEXT NOT NULL,
+        fail_closed_on_redis_error   INTEGER NOT NULL DEFAULT 1,
+        slack_webhook_url            TEXT,
+        teams_webhook_url            TEXT,
+        alert_email_recipients_json  TEXT NOT NULL,
+        default_reset_timezone       TEXT NOT NULL DEFAULT 'UTC',
+        gateway_public_host          TEXT NOT NULL,
+        control_plane_host           TEXT NOT NULL,
+        prompt_audit_retention_days  INTEGER NOT NULL DEFAULT 90,
+        auto_downgrade_enabled       INTEGER NOT NULL DEFAULT 1,
+        updated_by                   TEXT,
+        updated_at                   TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS issued_keys (
+        key_id            TEXT PRIMARY KEY,
+        user_id           TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        key_prefix        TEXT NOT NULL,
+        litellm_key_hash  TEXT NOT NULL UNIQUE,
+        key_alias         TEXT NOT NULL,
+        auth_phase        TEXT NOT NULL,
+        expires_at        TEXT NOT NULL,
+        revoked_at        TEXT,
+        revoked_reason    TEXT,
+        created_at        TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS topup_requests (
+        request_id         TEXT PRIMARY KEY,
+        requester_user_id  TEXT NOT NULL REFERENCES users(user_id),
+        scope_type         TEXT NOT NULL,
+        scope_id           TEXT NOT NULL,
+        requested_usd      REAL NOT NULL,
+        duration_days      INTEGER NOT NULL DEFAULT 7,
+        justification      TEXT NOT NULL,
+        status             TEXT NOT NULL DEFAULT 'pending',
+        approver_email     TEXT,
+        decision_note      TEXT,
+        decided_at         TEXT,
+        expires_at         TEXT,
+        created_at         TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS finops_events (
+        event_id             TEXT PRIMARY KEY,
+        request_id           TEXT NOT NULL UNIQUE,
+        trace_id             TEXT NOT NULL,
+        event_ts             TEXT NOT NULL,
+        org_id               TEXT NOT NULL,
+        bu_id                TEXT NOT NULL,
+        team_id              TEXT NOT NULL,
+        user_id              TEXT NOT NULL,
+        user_email           TEXT NOT NULL,
+        client_surface       TEXT NOT NULL,
+        requested_model      TEXT NOT NULL,
+        served_model         TEXT NOT NULL,
+        provider             TEXT NOT NULL,
+        budget_action        TEXT NOT NULL,
+        triggered_scope      TEXT,
+        was_downgraded       INTEGER NOT NULL DEFAULT 0,
+        input_tokens         INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens  INTEGER NOT NULL DEFAULT 0,
+        output_tokens        INTEGER NOT NULL DEFAULT 0,
+        thinking_tokens      INTEGER NOT NULL DEFAULT 0,
+        cost_micro_usd       INTEGER NOT NULL DEFAULT 0,
+        estimated_usd        REAL NOT NULL DEFAULT 0,
+        cache_savings_usd    REAL NOT NULL DEFAULT 0,
+        latency_ms           INTEGER NOT NULL DEFAULT 0,
+        http_status          INTEGER NOT NULL DEFAULT 200
+      );
+
+      CREATE TABLE IF NOT EXISTS soc_audit_events (
+        audit_id                TEXT PRIMARY KEY,
+        request_id              TEXT NOT NULL,
+        trace_id                TEXT NOT NULL,
+        event_ts                TEXT NOT NULL,
+        user_email              TEXT NOT NULL,
+        bu_id                   TEXT NOT NULL,
+        team_id                 TEXT NOT NULL,
+        served_model            TEXT NOT NULL,
+        model_armor_verdict     TEXT NOT NULL,
+        detected_findings_json  TEXT NOT NULL,
+        redacted_prompt_json    TEXT NOT NULL,
+        redacted_response_text  TEXT NOT NULL,
+        client_ip_hash          TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS trace_spans (
+        span_id          TEXT PRIMARY KEY,
+        trace_id         TEXT NOT NULL,
+        request_id       TEXT NOT NULL,
+        parent_span_id   TEXT,
+        name             TEXT NOT NULL,
+        service          TEXT NOT NULL,
+        start_offset_ms  REAL NOT NULL,
+        duration_ms      REAL NOT NULL,
+        status           TEXT NOT NULL,
+        attributes_json  TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS budget_alerts (
+        alert_id             TEXT PRIMARY KEY,
+        dedup_key            TEXT NOT NULL UNIQUE,
+        event_ts             TEXT NOT NULL,
+        scope_type           TEXT NOT NULL,
+        scope_id             TEXT NOT NULL,
+        scope_name           TEXT NOT NULL,
+        threshold_pct        INTEGER NOT NULL,
+        actual_pct           REAL NOT NULL,
+        spend_usd            REAL NOT NULL,
+        effective_limit_usd  REAL NOT NULL,
+        requested_model      TEXT NOT NULL,
+        action_taken         TEXT NOT NULL,
+        user_email           TEXT,
+        acknowledged         INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_finops_ts ON finops_events (event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_user_ts ON finops_events (user_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_team_ts ON finops_events (team_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_bu_ts ON finops_events (bu_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_finops_org_ts ON finops_events (org_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_soc_ts ON soc_audit_events (event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
+      CREATE INDEX IF NOT EXISTS idx_alerts_ts ON budget_alerts (event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_keys_user ON issued_keys (user_id);
+    `);
+  }
+
+  public async close(): Promise<void> {
+    if (this.db) {
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  public async isEmpty(): Promise<boolean> {
+    const row = this.conn().prepare('SELECT COUNT(*) AS cnt FROM organizations').get() as SqlRow;
+    return toNum(row?.cnt, 0) === 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Organizations
+  // -------------------------------------------------------------------------
+
+  public async listOrganizations(): Promise<Organization[]> {
+    const rows = this.conn()
+      .prepare('SELECT * FROM organizations ORDER BY created_at ASC')
+      .all() as SqlRow[];
+    return rows.map(mapOrgRow);
+  }
+
+  public async getOrganization(orgId: string): Promise<Organization | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM organizations WHERE org_id = ?')
+      .get(orgId) as SqlRow | undefined;
+    return row ? mapOrgRow(row) : null;
+  }
+
+  public async createOrganization(input: CreateOrgInput): Promise<Organization> {
+    const now = new Date().toISOString();
+    const orgId = input.orgId?.trim() || slugify('org', input.name);
+    this.conn()
+      .prepare(
+        `INSERT INTO organizations (org_id, name, cost_center, active, created_at, updated_at)
+         VALUES (?, ?, ?, 1, ?, ?)`,
+      )
+      .run(orgId, input.name, input.costCenter ?? null, now, now);
+    return (await this.getOrganization(orgId))!;
+  }
+
+  public async updateOrganization(
+    orgId: string,
+    input: UpdateOrgInput,
+  ): Promise<Organization | null> {
+    const existing = await this.getOrganization(orgId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        `UPDATE organizations
+         SET name = ?, cost_center = ?, active = ?, updated_at = ?
+         WHERE org_id = ?`,
+      )
+      .run(
+        input.name ?? existing.name,
+        input.costCenter !== undefined ? input.costCenter : existing.costCenter,
+        (input.active ?? existing.active) ? 1 : 0,
+        now,
+        orgId,
+      );
+    return this.getOrganization(orgId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Business Units
+  // -------------------------------------------------------------------------
+
+  public async listBusinessUnits(orgId?: string): Promise<BusinessUnit[]> {
+    const rows = orgId
+      ? (this.conn()
+          .prepare('SELECT * FROM business_units WHERE org_id = ? ORDER BY created_at ASC')
+          .all(orgId) as SqlRow[])
+      : (this.conn()
+          .prepare('SELECT * FROM business_units ORDER BY created_at ASC')
+          .all() as SqlRow[]);
+    return rows.map(mapBuRow);
+  }
+
+  public async getBusinessUnit(buId: string): Promise<BusinessUnit | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM business_units WHERE bu_id = ?')
+      .get(buId) as SqlRow | undefined;
+    return row ? mapBuRow(row) : null;
+  }
+
+  public async createBusinessUnit(input: CreateBUInput): Promise<BusinessUnit> {
+    const now = new Date().toISOString();
+    const buId = input.buId?.trim() || slugify('bu', input.name);
+    this.conn()
+      .prepare(
+        `INSERT INTO business_units (bu_id, org_id, name, cost_center, bu_admin_email, active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        buId,
+        input.orgId,
+        input.name,
+        input.costCenter ?? null,
+        input.buAdminEmail ?? null,
+        now,
+        now,
+      );
+    return (await this.getBusinessUnit(buId))!;
+  }
+
+  public async updateBusinessUnit(
+    buId: string,
+    input: UpdateBUInput,
+  ): Promise<BusinessUnit | null> {
+    const existing = await this.getBusinessUnit(buId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        `UPDATE business_units
+         SET name = ?, cost_center = ?, bu_admin_email = ?, active = ?, updated_at = ?
+         WHERE bu_id = ?`,
+      )
+      .run(
+        input.name ?? existing.name,
+        input.costCenter !== undefined ? input.costCenter : existing.costCenter,
+        input.buAdminEmail !== undefined ? input.buAdminEmail : existing.buAdminEmail,
+        (input.active ?? existing.active) ? 1 : 0,
+        now,
+        buId,
+      );
+    return this.getBusinessUnit(buId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Teams
+  // -------------------------------------------------------------------------
+
+  public async listTeams(buId?: string): Promise<Team[]> {
+    const rows = buId
+      ? (this.conn()
+          .prepare('SELECT * FROM teams WHERE bu_id = ? ORDER BY created_at ASC')
+          .all(buId) as SqlRow[])
+      : (this.conn()
+          .prepare('SELECT * FROM teams ORDER BY created_at ASC')
+          .all() as SqlRow[]);
+    return rows.map(mapTeamRow);
+  }
+
+  public async getTeam(teamId: string): Promise<Team | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM teams WHERE team_id = ?')
+      .get(teamId) as SqlRow | undefined;
+    return row ? mapTeamRow(row) : null;
+  }
+
+  public async createTeam(input: CreateTeamInput): Promise<Team> {
+    const now = new Date().toISOString();
+    const teamId = input.teamId?.trim() || slugify('team', input.name);
+    this.conn()
+      .prepare(
+        `INSERT INTO teams (team_id, bu_id, org_id, name, manager_email, litellm_team_id, active, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        teamId,
+        input.buId,
+        input.orgId,
+        input.name,
+        input.managerEmail,
+        input.litellmTeamId ?? `lt-${teamId}`,
+        now,
+        now,
+      );
+    return (await this.getTeam(teamId))!;
+  }
+
+  public async updateTeam(teamId: string, input: UpdateTeamInput): Promise<Team | null> {
+    const existing = await this.getTeam(teamId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    const nextBuId = input.buId ?? existing.buId;
+    this.conn()
+      .prepare(
+        `UPDATE teams
+         SET bu_id = ?, name = ?, manager_email = ?, litellm_team_id = ?, active = ?, updated_at = ?
+         WHERE team_id = ?`,
+      )
+      .run(
+        nextBuId,
+        input.name ?? existing.name,
+        input.managerEmail ?? existing.managerEmail,
+        input.litellmTeamId !== undefined ? input.litellmTeamId : existing.litellmTeamId,
+        (input.active ?? existing.active) ? 1 : 0,
+        now,
+        teamId,
+      );
+    if (nextBuId !== existing.buId) {
+      this.conn()
+        .prepare('UPDATE users SET bu_id = ?, updated_at = ? WHERE team_id = ?')
+        .run(nextBuId, now, teamId);
+    }
+    return this.getTeam(teamId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Users
+  // -------------------------------------------------------------------------
+
+  public async listUsers(filter?: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    status?: UserStatus;
+  }): Promise<User[]> {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter?.orgId) {
+      clauses.push('org_id = ?');
+      params.push(filter.orgId);
+    }
+    if (filter?.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter?.teamId) {
+      clauses.push('team_id = ?');
+      params.push(filter.teamId);
+    }
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.conn()
+      .prepare(`SELECT * FROM users ${where} ORDER BY display_name ASC`)
+      .all(...params) as SqlRow[];
+    return rows.map(mapUserRow);
+  }
+
+  public async getUser(userId: string): Promise<User | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM users WHERE user_id = ?')
+      .get(userId) as SqlRow | undefined;
+    return row ? mapUserRow(row) : null;
+  }
+
+  public async getUserByEmail(email: string): Promise<User | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)')
+      .get(email.trim()) as SqlRow | undefined;
+    return row ? mapUserRow(row) : null;
+  }
+
+  public async getUserByIdpSubject(
+    provider: IdpProvider,
+    subject: string,
+  ): Promise<User | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM users WHERE idp_provider = ? AND idp_subject = ?')
+      .get(provider, subject) as SqlRow | undefined;
+    return row ? mapUserRow(row) : null;
+  }
+
+  public async createUser(
+    input: CreateUserInput & { userId?: string; lastIdpSyncAt?: string },
+  ): Promise<User> {
+    const now = new Date().toISOString();
+    const userId = input.userId ?? crypto.randomUUID();
+    const provider: IdpProvider = input.idpProvider ?? 'entra_id';
+    const subject = input.idpSubject?.trim() || `${provider}:${crypto.randomUUID()}`;
+    this.conn()
+      .prepare(
+        `INSERT INTO users (
+           user_id, idp_provider, idp_subject, email, display_name,
+           org_id, bu_id, team_id, role, status, last_idp_sync_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        userId,
+        provider,
+        subject,
+        input.email.toLowerCase(),
+        input.displayName,
+        input.orgId,
+        input.buId,
+        input.teamId,
+        input.role ?? 'developer',
+        input.status ?? 'active',
+        input.lastIdpSyncAt ?? now,
+        now,
+        now,
+      );
+    return (await this.getUser(userId))!;
+  }
+
+  public async updateUser(
+    userId: string,
+    input: UpdateUserInput & { lastIdpSyncAt?: string },
+  ): Promise<User | null> {
+    const existing = await this.getUser(userId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        `UPDATE users
+         SET display_name = ?, bu_id = ?, team_id = ?, role = ?, status = ?, last_idp_sync_at = ?, updated_at = ?
+         WHERE user_id = ?`,
+      )
+      .run(
+        input.displayName ?? existing.displayName,
+        input.buId ?? existing.buId,
+        input.teamId ?? existing.teamId,
+        input.role ?? existing.role,
+        input.status ?? existing.status,
+        input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
+        now,
+        userId,
+      );
+    return this.getUser(userId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Budget Policies
+  // -------------------------------------------------------------------------
+
+  public async listBudgetPolicies(): Promise<BudgetPolicy[]> {
+    const rows = this.conn().prepare('SELECT * FROM budget_policies').all() as SqlRow[];
+    return rows.map(mapPolicyRow);
+  }
+
+  public async getBudgetPolicy(
+    scopeType: ScopeType,
+    scopeId: string,
+  ): Promise<BudgetPolicy | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM budget_policies WHERE scope_type = ? AND scope_id = ?')
+      .get(scopeType, scopeId) as SqlRow | undefined;
+    return row ? mapPolicyRow(row) : null;
+  }
+
+  public async upsertBudgetPolicy(
+    scopeType: ScopeType,
+    scopeId: string,
+    input: UpsertBudgetPolicyInput & { policyId?: string },
+  ): Promise<BudgetPolicy> {
+    const existing = await this.getBudgetPolicy(scopeType, scopeId);
+    const now = new Date().toISOString();
+    const policyId = existing?.policyId ?? input.policyId ?? crypto.randomUUID();
+    const dailyLimit =
+      input.dailyUsdLimit !== undefined
+        ? input.dailyUsdLimit
+        : (existing?.dailyUsdLimit ?? null);
+    const alert1 = input.alertPct1 ?? existing?.alertPct1 ?? DEFAULT_BUDGET_THRESHOLDS.alertPct1;
+    const alert2 = input.alertPct2 ?? existing?.alertPct2 ?? DEFAULT_BUDGET_THRESHOLDS.alertPct2;
+    const downgrade =
+      input.downgradePct ?? existing?.downgradePct ?? DEFAULT_BUDGET_THRESHOLDS.downgradePct;
+    const hardStop =
+      input.hardStopPct ?? existing?.hardStopPct ?? DEFAULT_BUDGET_THRESHOLDS.hardStopPct;
+    const downgradeMap = input.downgradeMap ?? existing?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP };
+    const tempTopup = input.tempTopupUsd !== undefined ? input.tempTopupUsd : (existing?.tempTopupUsd ?? 0);
+    const tempTopupExp =
+      input.tempTopupExpiresAt !== undefined
+        ? input.tempTopupExpiresAt
+        : (existing?.tempTopupExpiresAt ?? null);
+    const resetTz = input.resetTimezone ?? existing?.resetTimezone ?? 'UTC';
+    const updatedBy = input.updatedBy ?? existing?.updatedBy ?? 'ops-admin';
+
+    this.conn()
+      .prepare(
+        `INSERT INTO budget_policies (
+           policy_id, scope_type, scope_id, monthly_usd_limit, daily_usd_limit,
+           alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
+           temp_topup_usd, temp_topup_expires_at, reset_timezone, updated_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(scope_type, scope_id) DO UPDATE SET
+           monthly_usd_limit = excluded.monthly_usd_limit,
+           daily_usd_limit = excluded.daily_usd_limit,
+           alert_pct_1 = excluded.alert_pct_1,
+           alert_pct_2 = excluded.alert_pct_2,
+           downgrade_pct = excluded.downgrade_pct,
+           hard_stop_pct = excluded.hard_stop_pct,
+           downgrade_map_json = excluded.downgrade_map_json,
+           temp_topup_usd = excluded.temp_topup_usd,
+           temp_topup_expires_at = excluded.temp_topup_expires_at,
+           reset_timezone = excluded.reset_timezone,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        policyId,
+        scopeType,
+        scopeId,
+        input.monthlyUsdLimit,
+        dailyLimit,
+        alert1,
+        alert2,
+        downgrade,
+        hardStop,
+        JSON.stringify(downgradeMap),
+        tempTopup,
+        tempTopupExp,
+        resetTz,
+        updatedBy,
+        now,
+      );
+
+    return (await this.getBudgetPolicy(scopeType, scopeId))!;
+  }
+
+  public async applyTopUpToPolicy(
+    scopeType: ScopeType,
+    scopeId: string,
+    amountUsd: number,
+    expiresAt: string,
+    updatedBy: string,
+  ): Promise<BudgetPolicy | null> {
+    const existing = await this.getBudgetPolicy(scopeType, scopeId);
+    if (!existing) return null;
+    const activeExisting = computeActiveTopupUsd(existing);
+    const nextTopup = Number((activeExisting + amountUsd).toFixed(4));
+    const existingExpMs = existing.tempTopupExpiresAt
+      ? Date.parse(existing.tempTopupExpiresAt)
+      : 0;
+    const newExpMs = Date.parse(expiresAt);
+    const nextExpiry =
+      activeExisting > 0 && existingExpMs > newExpMs
+        ? existing.tempTopupExpiresAt!
+        : expiresAt;
+
+    return this.upsertBudgetPolicy(scopeType, scopeId, {
+      monthlyUsdLimit: existing.monthlyUsdLimit,
+      dailyUsdLimit: existing.dailyUsdLimit,
+      alertPct1: existing.alertPct1,
+      alertPct2: existing.alertPct2,
+      downgradePct: existing.downgradePct,
+      hardStopPct: existing.hardStopPct,
+      downgradeMap: existing.downgradeMap,
+      tempTopupUsd: nextTopup,
+      tempTopupExpiresAt: nextExpiry,
+      resetTimezone: existing.resetTimezone,
+      updatedBy,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Model Catalog
+  // -------------------------------------------------------------------------
+
+  public async listModels(): Promise<ModelCatalogEntry[]> {
+    const rows = this.conn()
+      .prepare('SELECT * FROM model_catalog ORDER BY provider ASC, input_usd_per_1m ASC')
+      .all() as SqlRow[];
+    return rows.map(mapModelRow);
+  }
+
+  public async getModel(modelId: string): Promise<ModelCatalogEntry | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM model_catalog WHERE model_id = ?')
+      .get(modelId) as SqlRow | undefined;
+    return row ? mapModelRow(row) : null;
+  }
+
+  public async createModel(input: CreateModelCatalogInput): Promise<ModelCatalogEntry> {
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        `INSERT INTO model_catalog (
+           model_id, display_name, provider, tier, enabled,
+           input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m,
+           thinking_output_usd_per_1m, long_context_threshold, long_context_multiplier,
+           downgrade_target_model_id, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.modelId,
+        input.displayName,
+        input.provider,
+        input.tier,
+        (input.enabled ?? true) ? 1 : 0,
+        input.inputUsdPer1m,
+        input.outputUsdPer1m,
+        input.cachedInputUsdPer1m ?? 0,
+        input.thinkingOutputUsdPer1m ?? input.outputUsdPer1m,
+        input.longContextThreshold ?? 200_000,
+        input.longContextMultiplier ?? 1.0,
+        input.downgradeTargetModelId ?? null,
+        now,
+      );
+    return (await this.getModel(input.modelId))!;
+  }
+
+  public async updateModel(
+    modelId: string,
+    input: UpdateModelCatalogInput,
+  ): Promise<ModelCatalogEntry | null> {
+    const existing = await this.getModel(modelId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        `UPDATE model_catalog
+         SET display_name = ?, provider = ?, tier = ?, enabled = ?,
+             input_usd_per_1m = ?, output_usd_per_1m = ?, cached_input_usd_per_1m = ?,
+             thinking_output_usd_per_1m = ?, long_context_threshold = ?,
+             long_context_multiplier = ?, downgrade_target_model_id = ?, updated_at = ?
+         WHERE model_id = ?`,
+      )
+      .run(
+        input.displayName ?? existing.displayName,
+        input.provider ?? existing.provider,
+        input.tier ?? existing.tier,
+        (input.enabled ?? existing.enabled) ? 1 : 0,
+        input.inputUsdPer1m ?? existing.inputUsdPer1m,
+        input.outputUsdPer1m ?? existing.outputUsdPer1m,
+        input.cachedInputUsdPer1m ?? existing.cachedInputUsdPer1m,
+        input.thinkingOutputUsdPer1m ?? existing.thinkingOutputUsdPer1m,
+        input.longContextThreshold ?? existing.longContextThreshold,
+        input.longContextMultiplier ?? existing.longContextMultiplier,
+        input.downgradeTargetModelId !== undefined
+          ? input.downgradeTargetModelId
+          : existing.downgradeTargetModelId,
+        now,
+        modelId,
+      );
+    return this.getModel(modelId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Ops Settings
+  // -------------------------------------------------------------------------
+
+  public async getOpsSettings(): Promise<OpsSettings> {
+    const row = this.conn()
+      .prepare("SELECT * FROM ops_settings WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    if (row) return mapOpsRow(row);
+    return this.upsertOpsSettings({});
+  }
+
+  public async upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings> {
+    const row = this.conn()
+      .prepare("SELECT * FROM ops_settings WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    const now = new Date().toISOString();
+    const current = row ? mapOpsRow(row) : makeDefaultOpsSettings(now);
+
+    const next: OpsSettings = {
+      modelArmorMode: input.modelArmorMode ?? current.modelArmorMode,
+      modelArmorTemplateId: input.modelArmorTemplateId ?? current.modelArmorTemplateId,
+      failClosedOnRedisError: input.failClosedOnRedisError ?? current.failClosedOnRedisError,
+      slackWebhookUrl:
+        input.slackWebhookUrl !== undefined ? input.slackWebhookUrl : current.slackWebhookUrl,
+      teamsWebhookUrl:
+        input.teamsWebhookUrl !== undefined ? input.teamsWebhookUrl : current.teamsWebhookUrl,
+      alertEmailRecipients: input.alertEmailRecipients ?? current.alertEmailRecipients,
+      defaultResetTimezone: input.defaultResetTimezone ?? current.defaultResetTimezone,
+      gatewayPublicHost: input.gatewayPublicHost ?? current.gatewayPublicHost,
+      controlPlaneHost: input.controlPlaneHost ?? current.controlPlaneHost,
+      promptAuditRetentionDays:
+        input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
+      autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
+      updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
+      updatedAt: now,
+    };
+
+    this.conn()
+      .prepare(
+        `INSERT INTO ops_settings (
+           id, model_armor_mode, model_armor_template_id, fail_closed_on_redis_error,
+           slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
+           default_reset_timezone, gateway_public_host, control_plane_host,
+           prompt_audit_retention_days, auto_downgrade_enabled, updated_by, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           model_armor_mode = excluded.model_armor_mode,
+           model_armor_template_id = excluded.model_armor_template_id,
+           fail_closed_on_redis_error = excluded.fail_closed_on_redis_error,
+           slack_webhook_url = excluded.slack_webhook_url,
+           teams_webhook_url = excluded.teams_webhook_url,
+           alert_email_recipients_json = excluded.alert_email_recipients_json,
+           default_reset_timezone = excluded.default_reset_timezone,
+           gateway_public_host = excluded.gateway_public_host,
+           control_plane_host = excluded.control_plane_host,
+           prompt_audit_retention_days = excluded.prompt_audit_retention_days,
+           auto_downgrade_enabled = excluded.auto_downgrade_enabled,
+           updated_by = excluded.updated_by,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        next.modelArmorMode,
+        next.modelArmorTemplateId,
+        next.failClosedOnRedisError ? 1 : 0,
+        next.slackWebhookUrl,
+        next.teamsWebhookUrl,
+        JSON.stringify(next.alertEmailRecipients),
+        next.defaultResetTimezone,
+        next.gatewayPublicHost,
+        next.controlPlaneHost,
+        next.promptAuditRetentionDays,
+        next.autoDowngradeEnabled ? 1 : 0,
+        next.updatedBy ?? null,
+        next.updatedAt,
+      );
+
+    return next;
+  }
+
+  // -------------------------------------------------------------------------
+  // Top-Up Requests
+  // -------------------------------------------------------------------------
+
+  private async resolveScopeName(scopeType: ScopeType, scopeId: string): Promise<string> {
+    if (scopeType === 'user') {
+      const u = await this.getUser(scopeId);
+      return u ? `${u.displayName} (${u.email})` : scopeId;
+    }
+    if (scopeType === 'team') {
+      const t = await this.getTeam(scopeId);
+      return t?.name ?? scopeId;
+    }
+    if (scopeType === 'bu') {
+      const b = await this.getBusinessUnit(scopeId);
+      return b?.name ?? scopeId;
+    }
+    const o = await this.getOrganization(scopeId);
+    return o?.name ?? scopeId;
+  }
+
+  private async hydrateTopUpRow(r: SqlRow): Promise<TopUpRequest> {
+    const scopeType = toStr(r.scope_type) as TopUpScopeType;
+    const scopeId = toStr(r.scope_id);
+    const scopeName = await this.resolveScopeName(scopeType, scopeId);
+    return {
+      requestId: toStr(r.request_id),
+      requesterUserId: toStr(r.requester_user_id),
+      requesterEmail: toStr(r.requester_email, 'unknown@acme-fin.internal'),
+      requesterName: toStr(r.requester_name, 'Unknown User'),
+      scopeType,
+      scopeId,
+      scopeName,
+      requestedUsd: toNum(r.requested_usd),
+      durationDays: toNum(r.duration_days, 7),
+      justification: toStr(r.justification),
+      status: toStr(r.status) as TopUpStatus,
+      approverEmail: toNullStr(r.approver_email),
+      decisionNote: toNullStr(r.decision_note),
+      decidedAt: toNullStr(r.decided_at),
+      expiresAt: toNullStr(r.expires_at),
+      createdAt: toStr(r.created_at),
+    };
+  }
+
+  public async listTopUpRequests(filter?: {
+    status?: TopUpStatus;
+    scopeType?: TopUpScopeType;
+    requesterUserId?: string;
+  }): Promise<TopUpRequest[]> {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter?.status) {
+      clauses.push('t.status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.scopeType) {
+      clauses.push('t.scope_type = ?');
+      params.push(filter.scopeType);
+    }
+    if (filter?.requesterUserId) {
+      clauses.push('t.requester_user_id = ?');
+      params.push(filter.requesterUserId);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.conn()
+      .prepare(
+        `SELECT t.*, u.email AS requester_email, u.display_name AS requester_name
+         FROM topup_requests t
+         LEFT JOIN users u ON u.user_id = t.requester_user_id
+         ${where}
+         ORDER BY CASE t.status WHEN 'pending' THEN 0 ELSE 1 END, t.created_at DESC`,
+      )
+      .all(...params) as SqlRow[];
+    return Promise.all(rows.map((r) => this.hydrateTopUpRow(r)));
+  }
+
+  public async getTopUpRequest(requestId: string): Promise<TopUpRequest | null> {
+    const row = this.conn()
+      .prepare(
+        `SELECT t.*, u.email AS requester_email, u.display_name AS requester_name
+         FROM topup_requests t
+         LEFT JOIN users u ON u.user_id = t.requester_user_id
+         WHERE t.request_id = ?`,
+      )
+      .get(requestId) as SqlRow | undefined;
+    return row ? this.hydrateTopUpRow(row) : null;
+  }
+
+  public async createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest> {
+    const requestId = input.requestId ?? crypto.randomUUID();
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    this.conn()
+      .prepare(
+        `INSERT INTO topup_requests (
+           request_id, requester_user_id, scope_type, scope_id, requested_usd,
+           duration_days, justification, status, approver_email, decision_note,
+           decided_at, expires_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        requestId,
+        input.requesterUserId,
+        input.scopeType,
+        input.scopeId,
+        input.requestedUsd,
+        input.durationDays,
+        input.justification,
+        input.status ?? 'pending',
+        input.approverEmail ?? null,
+        input.decisionNote ?? null,
+        input.decidedAt ?? null,
+        input.expiresAt ?? null,
+        createdAt,
+      );
+    return (await this.getTopUpRequest(requestId))!;
+  }
+
+  public async updateTopUpDecision(
+    requestId: string,
+    input: {
+      status: 'approved' | 'rejected';
+      approverEmail: string;
+      decisionNote: string | null;
+      decidedAt: string;
+      expiresAt: string | null;
+    },
+  ): Promise<TopUpRequest | null> {
+    const existing = await this.getTopUpRequest(requestId);
+    if (!existing) return null;
+    this.conn()
+      .prepare(
+        `UPDATE topup_requests
+         SET status = ?, approver_email = ?, decision_note = ?, decided_at = ?, expires_at = ?
+         WHERE request_id = ?`,
+      )
+      .run(
+        input.status,
+        input.approverEmail,
+        input.decisionNote,
+        input.decidedAt,
+        input.expiresAt,
+        requestId,
+      );
+    return this.getTopUpRequest(requestId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Identity Config & Mappings
+  // -------------------------------------------------------------------------
+
+  public async getIdpConfig(): Promise<IdpConfig> {
+    const row = this.conn()
+      .prepare("SELECT * FROM idp_config WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    if (row) return mapIdpConfigRow(row);
+    const now = new Date().toISOString();
+    return this.upsertIdpConfig(makeDefaultIdpConfig(now));
+  }
+
+  public async upsertIdpConfig(
+    input: UpdateIdpConfigInput & { lastSyncAt?: string | null },
+  ): Promise<IdpConfig> {
+    const row = this.conn()
+      .prepare("SELECT * FROM idp_config WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    const now = new Date().toISOString();
+    const current = row ? mapIdpConfigRow(row) : makeDefaultIdpConfig(now);
+    const next: IdpConfig = {
+      activeProvider: input.activeProvider ?? current.activeProvider,
+      entraTenantId: input.entraTenantId ?? current.entraTenantId,
+      entraClientId: input.entraClientId ?? current.entraClientId,
+      entraIssuerUrl: input.entraIssuerUrl ?? current.entraIssuerUrl,
+      gcpClientId: input.gcpClientId ?? current.gcpClientId,
+      gcpDomain: input.gcpDomain ?? current.gcpDomain,
+      syncIntervalMinutes: input.syncIntervalMinutes ?? current.syncIntervalMinutes,
+      lastSyncAt: input.lastSyncAt !== undefined ? input.lastSyncAt : current.lastSyncAt,
+      autoOffboardEnabled: input.autoOffboardEnabled ?? current.autoOffboardEnabled,
+      updatedAt: now,
+    };
+
+    this.conn()
+      .prepare(
+        `INSERT INTO idp_config (
+           id, active_provider, entra_tenant_id, entra_client_id, entra_issuer_url,
+           gcp_client_id, gcp_domain, sync_interval_minutes, last_sync_at,
+           auto_offboard_enabled, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           active_provider = excluded.active_provider,
+           entra_tenant_id = excluded.entra_tenant_id,
+           entra_client_id = excluded.entra_client_id,
+           entra_issuer_url = excluded.entra_issuer_url,
+           gcp_client_id = excluded.gcp_client_id,
+           gcp_domain = excluded.gcp_domain,
+           sync_interval_minutes = excluded.sync_interval_minutes,
+           last_sync_at = excluded.last_sync_at,
+           auto_offboard_enabled = excluded.auto_offboard_enabled,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        next.activeProvider,
+        next.entraTenantId,
+        next.entraClientId,
+        next.entraIssuerUrl,
+        next.gcpClientId,
+        next.gcpDomain,
+        next.syncIntervalMinutes,
+        next.lastSyncAt,
+        next.autoOffboardEnabled ? 1 : 0,
+        next.updatedAt,
+      );
+    return next;
+  }
+
+  public async listIdpGroupMappings(): Promise<IdpGroupMapping[]> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT m.*, b.name AS bu_name, t.name AS team_name
+         FROM idp_group_mappings m
+         LEFT JOIN business_units b ON b.bu_id = m.bu_id
+         LEFT JOIN teams t ON t.team_id = m.team_id
+         ORDER BY m.priority ASC, m.idp_group_name ASC`,
+      )
+      .all() as SqlRow[];
+    return rows.map(mapMappingRow);
+  }
+
+  public async getIdpGroupMapping(mappingId: string): Promise<IdpGroupMapping | null> {
+    const row = this.conn()
+      .prepare(
+        `SELECT m.*, b.name AS bu_name, t.name AS team_name
+         FROM idp_group_mappings m
+         LEFT JOIN business_units b ON b.bu_id = m.bu_id
+         LEFT JOIN teams t ON t.team_id = m.team_id
+         WHERE m.mapping_id = ?`,
+      )
+      .get(mappingId) as SqlRow | undefined;
+    return row ? mapMappingRow(row) : null;
+  }
+
+  public async createIdpGroupMapping(
+    input: CreateIdpGroupMappingInput & { mappingId?: string },
+  ): Promise<IdpGroupMapping> {
+    const mappingId = input.mappingId ?? crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        `INSERT INTO idp_group_mappings (
+           mapping_id, idp_provider, idp_group_id, idp_group_name,
+           org_id, bu_id, team_id, assigned_role, priority, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        mappingId,
+        input.idpProvider,
+        input.idpGroupId,
+        input.idpGroupName,
+        input.orgId,
+        input.buId,
+        input.teamId,
+        input.assignedRole ?? 'developer',
+        input.priority ?? 100,
+        now,
+      );
+    return (await this.getIdpGroupMapping(mappingId))!;
+  }
+
+  public async updateIdpGroupMapping(
+    mappingId: string,
+    input: UpdateIdpGroupMappingInput,
+  ): Promise<IdpGroupMapping | null> {
+    const existing = await this.getIdpGroupMapping(mappingId);
+    if (!existing) return null;
+    this.conn()
+      .prepare(
+        `UPDATE idp_group_mappings
+         SET idp_group_name = ?, bu_id = ?, team_id = ?, assigned_role = ?, priority = ?
+         WHERE mapping_id = ?`,
+      )
+      .run(
+        input.idpGroupName ?? existing.idpGroupName,
+        input.buId ?? existing.buId,
+        input.teamId ?? existing.teamId,
+        input.assignedRole ?? existing.assignedRole,
+        input.priority ?? existing.priority,
+        mappingId,
+      );
+    return this.getIdpGroupMapping(mappingId);
+  }
+
+  public async deleteIdpGroupMapping(mappingId: string): Promise<boolean> {
+    const result = this.conn()
+      .prepare('DELETE FROM idp_group_mappings WHERE mapping_id = ?')
+      .run(mappingId);
+    return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Issued Virtual Keys
+  // -------------------------------------------------------------------------
+
+  public async listIssuedKeys(filter?: {
+    userId?: string;
+    activeOnly?: boolean;
+  }): Promise<IssuedKey[]> {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter?.userId) {
+      clauses.push('k.user_id = ?');
+      params.push(filter.userId);
+    }
+    if (filter?.activeOnly) {
+      clauses.push('k.revoked_at IS NULL AND k.expires_at > ?');
+      params.push(new Date().toISOString());
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.conn()
+      .prepare(
+        `SELECT k.*, u.email AS user_email
+         FROM issued_keys k
+         LEFT JOIN users u ON u.user_id = k.user_id
+         ${where}
+         ORDER BY k.created_at DESC`,
+      )
+      .all(...params) as SqlRow[];
+    return rows.map(mapIssuedKeyRow);
+  }
+
+  public async getIssuedKeyById(keyId: string): Promise<IssuedKey | null> {
+    const row = this.conn()
+      .prepare(
+        `SELECT k.*, u.email AS user_email
+         FROM issued_keys k
+         LEFT JOIN users u ON u.user_id = k.user_id
+         WHERE k.key_id = ?`,
+      )
+      .get(keyId) as SqlRow | undefined;
+    return row ? mapIssuedKeyRow(row) : null;
+  }
+
+  public async getIssuedKeyByHash(keyHash: string): Promise<IssuedKey | null> {
+    const row = this.conn()
+      .prepare(
+        `SELECT k.*, u.email AS user_email
+         FROM issued_keys k
+         LEFT JOIN users u ON u.user_id = k.user_id
+         WHERE k.litellm_key_hash = ?`,
+      )
+      .get(keyHash) as SqlRow | undefined;
+    return row ? mapIssuedKeyRow(row) : null;
+  }
+
+  public async createIssuedKey(input: CreateIssuedKeyRecordInput): Promise<IssuedKey> {
+    const keyId = input.keyId ?? crypto.randomUUID();
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    this.conn()
+      .prepare(
+        `INSERT INTO issued_keys (
+           key_id, user_id, key_prefix, litellm_key_hash, key_alias,
+           auth_phase, expires_at, revoked_at, revoked_reason, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        keyId,
+        input.userId,
+        input.keyPrefix,
+        input.litellmKeyHash,
+        input.keyAlias,
+        input.authPhase,
+        input.expiresAt,
+        input.revokedAt ?? null,
+        input.revokedReason ?? null,
+        createdAt,
+      );
+    return (await this.getIssuedKeyById(keyId))!;
+  }
+
+  public async revokeIssuedKey(
+    keyId: string,
+    reason: string,
+    revokedAt = new Date().toISOString(),
+  ): Promise<IssuedKey | null> {
+    const existing = await this.getIssuedKeyById(keyId);
+    if (!existing) return null;
+    this.conn()
+      .prepare('UPDATE issued_keys SET revoked_at = ?, revoked_reason = ? WHERE key_id = ?')
+      .run(revokedAt, reason, keyId);
+    return this.getIssuedKeyById(keyId);
+  }
+
+  public async revokeAllUserKeys(
+    userId: string,
+    reason: string,
+    revokedAt = new Date().toISOString(),
+  ): Promise<IssuedKey[]> {
+    const active = await this.listIssuedKeys({ userId, activeOnly: false });
+    const unrevoked = active.filter((k) => k.revokedAt === null);
+    if (unrevoked.length === 0) return [];
+    this.conn()
+      .prepare(
+        'UPDATE issued_keys SET revoked_at = ?, revoked_reason = ? WHERE user_id = ? AND revoked_at IS NULL',
+      )
+      .run(revokedAt, reason, userId);
+    return unrevoked.map((k) => ({ ...k, revokedAt, revokedReason: reason }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Plane A FinOps Events & Spend Aggregations
+  // -------------------------------------------------------------------------
+
+  public async insertFinOpsEvent(event: FinOpsEvent): Promise<void> {
+    this.conn()
+      .prepare(
+        `INSERT INTO finops_events (
+           event_id, request_id, trace_id, event_ts, org_id, bu_id, team_id,
+           user_id, user_email, client_surface, requested_model, served_model,
+           provider, budget_action, triggered_scope, was_downgraded,
+           input_tokens, cached_input_tokens, output_tokens, thinking_tokens,
+           cost_micro_usd, estimated_usd, cache_savings_usd, latency_ms, http_status
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        event.eventId,
+        event.requestId,
+        event.traceId,
+        event.eventTs,
+        event.orgId,
+        event.buId,
+        event.teamId,
+        event.userId,
+        event.userEmail,
+        event.clientSurface,
+        event.requestedModel,
+        event.servedModel,
+        event.provider,
+        event.budgetAction,
+        event.triggeredScope,
+        event.wasDowngraded ? 1 : 0,
+        event.inputTokens,
+        event.cachedInputTokens,
+        event.outputTokens,
+        event.thinkingTokens,
+        event.costMicroUsd,
+        event.estimatedUsd,
+        event.cacheSavingsUsd,
+        event.latencyMs,
+        event.httpStatus,
+      );
+  }
+
+  public async listFinOpsEvents(filter?: {
+    buId?: string;
+    teamId?: string;
+    userId?: string;
+    modelId?: string;
+    budgetAction?: BudgetDecision;
+    search?: string;
+    limit?: number;
+    sinceIso?: string;
+  }): Promise<{ events: FinOpsEvent[]; total: number }> {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter?.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter?.teamId) {
+      clauses.push('team_id = ?');
+      params.push(filter.teamId);
+    }
+    if (filter?.userId) {
+      clauses.push('user_id = ?');
+      params.push(filter.userId);
+    }
+    if (filter?.modelId) {
+      clauses.push('(served_model = ? OR requested_model = ?)');
+      params.push(filter.modelId, filter.modelId);
+    }
+    if (filter?.budgetAction) {
+      clauses.push('budget_action = ?');
+      params.push(filter.budgetAction);
+    }
+    if (filter?.sinceIso) {
+      clauses.push('event_ts >= ?');
+      params.push(filter.sinceIso);
+    }
+    if (filter?.search) {
+      const q = `%${filter.search.toLowerCase()}%`;
+      clauses.push(
+        '(LOWER(user_email) LIKE ? OR LOWER(requested_model) LIKE ? OR LOWER(served_model) LIKE ? OR LOWER(trace_id) LIKE ? OR LOWER(request_id) LIKE ?)',
+      );
+      params.push(q, q, q, q, q);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRow = this.conn()
+      .prepare(`SELECT COUNT(*) AS cnt FROM finops_events ${where}`)
+      .get(...params) as SqlRow;
+    const limit = filter?.limit ?? 100;
+    const rows = this.conn()
+      .prepare(`SELECT * FROM finops_events ${where} ORDER BY event_ts DESC LIMIT ?`)
+      .all(...params, limit) as SqlRow[];
+
+    return {
+      events: rows.map(mapFinOpsRow),
+      total: toNum(countRow?.cnt, 0),
+    };
+  }
+
+  public async getScopeSpendSummary(params: {
+    monthStartIso: string;
+    dayStartIso: string;
+  }): Promise<ScopeSpendRollup> {
+    const monthlyByUser = new Map<string, ScopeAggregate>();
+    const dailyByUser = new Map<string, number>();
+    const monthlyByTeam = new Map<string, ScopeAggregate>();
+    const monthlyByBu = new Map<string, ScopeAggregate>();
+    const monthlyByOrg = new Map<string, ScopeAggregate>();
+
+    const addAgg = (map: Map<string, ScopeAggregate>, key: string, r: SqlRow) => {
+      const prev = map.get(key) ?? {
+        spendMicroUsd: 0,
+        requestCount: 0,
+        downgradedCount: 0,
+        blockedCount: 0,
+      };
+      prev.spendMicroUsd += toNum(r.spend_micro);
+      prev.requestCount += toNum(r.req_count);
+      prev.downgradedCount += toNum(r.downgraded_count);
+      prev.blockedCount += toNum(r.blocked_count);
+      map.set(key, prev);
+    };
+
+    const monthlyRows = this.conn()
+      .prepare(
+        `SELECT org_id, bu_id, team_id, user_id,
+                SUM(cost_micro_usd) AS spend_micro,
+                COUNT(*) AS req_count,
+                SUM(CASE WHEN was_downgraded = 1 THEN 1 ELSE 0 END) AS downgraded_count,
+                SUM(CASE WHEN budget_action = 'BLOCK' THEN 1 ELSE 0 END) AS blocked_count
+         FROM finops_events
+         WHERE event_ts >= ?
+         GROUP BY org_id, bu_id, team_id, user_id`,
+      )
+      .all(params.monthStartIso) as SqlRow[];
+
+    for (const r of monthlyRows) {
+      addAgg(monthlyByUser, toStr(r.user_id), r);
+      addAgg(monthlyByTeam, toStr(r.team_id), r);
+      addAgg(monthlyByBu, toStr(r.bu_id), r);
+      addAgg(monthlyByOrg, toStr(r.org_id), r);
+    }
+
+    const dailyRows = this.conn()
+      .prepare(
+        `SELECT user_id, SUM(cost_micro_usd) AS spend_micro
+         FROM finops_events
+         WHERE event_ts >= ?
+         GROUP BY user_id`,
+      )
+      .all(params.dayStartIso) as SqlRow[];
+
+    for (const r of dailyRows) {
+      dailyByUser.set(toStr(r.user_id), toNum(r.spend_micro));
+    }
+
+    return {
+      monthlyByUser,
+      dailyByUser,
+      monthlyByTeam,
+      monthlyByBu,
+      monthlyByOrg,
+    };
+  }
+
+  public async getSingleScopeSpendMicroUsd(
+    scope: EnforcementScope,
+    scopeId: string,
+    sinceIso: string,
+  ): Promise<number> {
+    const colMap: Record<EnforcementScope, string> = {
+      user_daily: 'user_id',
+      user_monthly: 'user_id',
+      team_monthly: 'team_id',
+      bu_monthly: 'bu_id',
+      org_monthly: 'org_id',
+    };
+    const col = colMap[scope];
+    const row = this.conn()
+      .prepare(
+        `SELECT COALESCE(SUM(cost_micro_usd), 0) AS spend_micro
+         FROM finops_events
+         WHERE ${col} = ? AND event_ts >= ?`,
+      )
+      .get(scopeId, sinceIso) as SqlRow;
+    return toNum(row?.spend_micro, 0);
+  }
+
+  public async getDailySpendSeries(sinceIso: string): Promise<DailySpendAggregateRow[]> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT substr(event_ts, 1, 10) AS usage_date,
+                provider,
+                SUM(cost_micro_usd) AS cost_micro,
+                SUM(cache_savings_usd) AS cache_savings_usd,
+                COUNT(*) AS req_count
+         FROM finops_events
+         WHERE event_ts >= ?
+         GROUP BY substr(event_ts, 1, 10), provider
+         ORDER BY usage_date ASC`,
+      )
+      .all(sinceIso) as SqlRow[];
+    return rows.map((r) => ({
+      date: toStr(r.usage_date),
+      provider: toStr(r.provider),
+      costMicroUsd: toNum(r.cost_micro),
+      cacheSavingsUsd: toNum(r.cache_savings_usd),
+      requestCount: toNum(r.req_count),
+    }));
+  }
+
+  public async getModelSpendBreakdown(monthStartIso: string): Promise<ModelSpendAggregateRow[]> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT served_model AS model_id,
+                provider,
+                COUNT(*) AS req_count,
+                SUM(input_tokens) AS input_tokens,
+                SUM(cached_input_tokens) AS cached_tokens,
+                SUM(output_tokens) AS output_tokens,
+                SUM(cost_micro_usd) AS cost_micro,
+                SUM(cache_savings_usd) AS cache_savings_usd
+         FROM finops_events
+         WHERE event_ts >= ?
+         GROUP BY served_model, provider
+         ORDER BY cost_micro DESC`,
+      )
+      .all(monthStartIso) as SqlRow[];
+    return rows.map((r) => ({
+      modelId: toStr(r.model_id),
+      provider: toStr(r.provider) as ModelProvider,
+      requestCount: toNum(r.req_count),
+      inputTokens: toNum(r.input_tokens),
+      cachedTokens: toNum(r.cached_tokens),
+      outputTokens: toNum(r.output_tokens),
+      costMicroUsd: toNum(r.cost_micro),
+      cacheSavingsUsd: toNum(r.cache_savings_usd),
+    }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Plane B SOC Audit Events
+  // -------------------------------------------------------------------------
+
+  public async insertSocAuditEvent(event: SocAuditEvent): Promise<void> {
+    this.conn()
+      .prepare(
+        `INSERT INTO soc_audit_events (
+           audit_id, request_id, trace_id, event_ts, user_email, bu_id, team_id,
+           served_model, model_armor_verdict, detected_findings_json,
+           redacted_prompt_json, redacted_response_text, client_ip_hash
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        event.auditId,
+        event.requestId,
+        event.traceId,
+        event.eventTs,
+        event.userEmail,
+        event.buId,
+        event.teamId,
+        event.servedModel,
+        event.modelArmorVerdict,
+        JSON.stringify(event.detectedFindings),
+        event.redactedPromptJson,
+        event.redactedResponseText,
+        event.clientIpHash,
+      );
+  }
+
+  public async listSocAuditEvents(filter?: {
+    buId?: string;
+    verdict?: ModelArmorVerdict;
+    search?: string;
+    limit?: number;
+  }): Promise<{ events: SocAuditEvent[]; total: number }> {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter?.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter?.verdict) {
+      clauses.push('model_armor_verdict = ?');
+      params.push(filter.verdict);
+    }
+    if (filter?.search) {
+      const q = `%${filter.search.toLowerCase()}%`;
+      clauses.push(
+        '(LOWER(user_email) LIKE ? OR LOWER(served_model) LIKE ? OR LOWER(redacted_prompt_json) LIKE ? OR LOWER(trace_id) LIKE ?)',
+      );
+      params.push(q, q, q, q);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRow = this.conn()
+      .prepare(`SELECT COUNT(*) AS cnt FROM soc_audit_events ${where}`)
+      .get(...params) as SqlRow;
+    const limit = filter?.limit ?? 100;
+    const rows = this.conn()
+      .prepare(`SELECT * FROM soc_audit_events ${where} ORDER BY event_ts DESC LIMIT ?`)
+      .all(...params, limit) as SqlRow[];
+
+    return {
+      events: rows.map(mapSocRow),
+      total: toNum(countRow?.cnt, 0),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // OTel Trace Spans
+  // -------------------------------------------------------------------------
+
+  public async insertTraceSpans(requestId: string, spans: TraceSpan[]): Promise<void> {
+    const stmt = this.conn().prepare(
+      `INSERT INTO trace_spans (
+         span_id, trace_id, request_id, parent_span_id, name, service,
+         start_offset_ms, duration_ms, status, attributes_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const s of spans) {
+      stmt.run(
+        s.spanId,
+        s.traceId,
+        requestId,
+        s.parentSpanId,
+        s.name,
+        s.service,
+        s.startOffsetMs,
+        s.durationMs,
+        s.status,
+        JSON.stringify(s.attributes),
+      );
+    }
+  }
+
+  public async getTraceById(traceId: string): Promise<{
+    traceId: string;
+    requestId: string;
+    spans: TraceSpan[];
+  } | null> {
+    const rows = this.conn()
+      .prepare('SELECT * FROM trace_spans WHERE trace_id = ? ORDER BY start_offset_ms ASC')
+      .all(traceId) as SqlRow[];
+    if (rows.length === 0) return null;
+    return {
+      traceId,
+      requestId: toStr(rows[0].request_id),
+      spans: rows.map(mapSpanRow),
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Deduplicated Budget Alerts
+  // -------------------------------------------------------------------------
+
+  public async recordBudgetAlertIfNew(
+    dedupKey: string,
+    alert: BudgetAlertEvent,
+  ): Promise<BudgetAlertEvent | null> {
+    const result = this.conn()
+      .prepare(
+        `INSERT OR IGNORE INTO budget_alerts (
+           alert_id, dedup_key, event_ts, scope_type, scope_id, scope_name,
+           threshold_pct, actual_pct, spend_usd, effective_limit_usd,
+           requested_model, action_taken, user_email, acknowledged
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        alert.alertId,
+        dedupKey,
+        alert.eventTs,
+        alert.scopeType,
+        alert.scopeId,
+        alert.scopeName,
+        alert.thresholdPct,
+        alert.actualPct,
+        alert.spendUsd,
+        alert.effectiveLimitUsd,
+        alert.requestedModel,
+        alert.actionTaken,
+        alert.userEmail,
+        alert.acknowledged ? 1 : 0,
+      );
+    if (Number(result.changes) === 0) {
+      return null;
+    }
+    return alert;
+  }
+
+  public async listBudgetAlerts(filter?: {
+    limit?: number;
+    acknowledged?: boolean;
+  }): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.acknowledged !== undefined) {
+      clauses.push('acknowledged = ?');
+      params.push(filter.acknowledged ? 1 : 0);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRow = this.conn()
+      .prepare(`SELECT COUNT(*) AS cnt FROM budget_alerts ${where}`)
+      .get(...params) as SqlRow;
+    const limit = filter?.limit ?? 50;
+    const rows = this.conn()
+      .prepare(`SELECT * FROM budget_alerts ${where} ORDER BY event_ts DESC LIMIT ?`)
+      .all(...params, limit) as SqlRow[];
+    return {
+      alerts: rows.map(mapAlertRow),
+      total: toNum(countRow?.cnt, 0),
+    };
+  }
+
+  public async acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent | null> {
+    const result = this.conn()
+      .prepare('UPDATE budget_alerts SET acknowledged = 1 WHERE alert_id = ?')
+      .run(alertId);
+    if (Number(result.changes) === 0) return null;
+    const row = this.conn()
+      .prepare('SELECT * FROM budget_alerts WHERE alert_id = ?')
+      .get(alertId) as SqlRow | undefined;
+    return row ? mapAlertRow(row) : null;
+  }
+}

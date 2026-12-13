@@ -1,0 +1,251 @@
+@import "tailwindcss";
+
+@theme {
+  /* Editorial Light-Mode Financial Ledger Palette */
+  --color-canvas: #F8F7F4;
+  --color-surface: #FFFFFF;
+  --color-surface-subtle: #F3F2EE;
+  --color-surface-hover: #FAF9F6;
+  --color-border: #E5E3DC;
+  --color-border-strong: #D4D1C7;
+
+  /* Ink Hierarchy */
+  --color-ink-primary: #18181B;
+  --color-ink-secondary: #52525B;
+  --color-ink-muted: #71717A;
+
+  /* Primary Brand Accent — Deep Forest Teal */
+  --color-accent: #0F766E;
+  --color-accent-hover: #115E59;
+  --color-accent-subtle: #F0FDFA;
+  --color-accent-border: #99F6E4;
+
+  /* Quiet Semantic Status Tokens */
+  --color-status-healthy: #0F766E;
+  --color-status-healthy-bg: #F0FDFA;
+  --color-status-healthy-border: #99F6E4;
+
+  --color-status-alert: #B45309;
+  --color-status-alert-bg: #FEF3C7;
+  --color-status-alert-border: #FDE68A;
+
+  --color-status-downgraded: #C2410C;
+  --color-status-downgraded-bg: #FFEDD5;
+  --color-status-downgraded-border: #FED7AA;
+
+  --color-status-blocked: #B91C1C;
+  --color-status-blocked-bg: #FEE2E2;
+  --color-status-blocked-border: #FECACA;
+
+  /* Chart Series */
+  --color-chart-first-party: #0F766E;
+  --color-chart-third-party: #2563EB;
+  --color-chart-cache: #A8A29E;
+
+  /* Typography */
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Restrained Ledger Shadows */
+  --shadow-ledger: 0 1px 2px rgba(24, 24, 27, 0.04), 0 1px 1px rgba(24, 24, 27, 0.02);
+  --shadow-drawer: -12px 0 36px rgba(24, 24, 27, 0.08), -1px 0 0 rgba(229, 227, 220, 1);
+  --shadow-popover: 0 8px 24px rgba(24, 24, 27, 0.08), 0 1px 3px rgba(24, 24, 27, 0.04);
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-canvas);
+    color: var(--color-ink-primary);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background-color: var(--color-canvas);
+    color: var(--color-ink-primary);
+  }
+
+  h1, h2, h3, h4 {
+    letter-spacing: -0.02em;
+  }
+
+  button:not(:disabled),
+  a[href],
+  select:not(:disabled) {
+    cursor: pointer;
+  }
+}
+
+/* Precision Tabular Numerals for every financial figure, percentage, token count, latency, and API key */
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+.tabular-nums-strict {
+  font-variant-numeric: tabular-nums lining-nums;
+}
+
+@layer components {
+  /* Editorial Ledger Surface Primitives */
+  .ledger-surface {
+    background-color: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: 10px;
+    box-shadow: var(--shadow-ledger);
+  }
+
+  .ledger-input {
+    width: 100%;
+    background-color: var(--color-surface);
+    border: 1px solid var(--color-border);
+    border-radius: 7px;
+    padding: 0.475rem 0.75rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    color: var(--color-ink-primary);
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .ledger-input::placeholder {
+    color: var(--color-ink-muted);
+  }
+
+  .ledger-input:hover:not(:disabled) {
+    border-color: var(--color-border-strong);
+  }
+
+  .ledger-input:focus {
+    outline: none;
+    border-color: var(--color-accent);
+    box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12);
+  }
+
+  .ledger-input:disabled {
+    background-color: var(--color-surface-subtle);
+    color: var(--color-ink-muted);
+    cursor: not-allowed;
+  }
+
+  .ledger-btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    white-space: nowrap;
+    background-color: var(--color-accent);
+    color: #FFFFFF;
+    font-weight: 500;
+    font-size: 0.8125rem;
+    line-height: 1.25rem;
+    padding: 0.45rem 0.85rem;
+    border-radius: 7px;
+    border: 1px solid var(--color-accent);
+    transition: background-color 140ms ease, border-color 140ms ease, transform 80ms ease;
+  }
+
+  .ledger-btn-primary:hover:not(:disabled) {
+    background-color: var(--color-accent-hover);
+    border-color: var(--color-accent-hover);
+  }
+
+  .ledger-btn-primary:active:not(:disabled) {
+    transform: translateY(0.5px);
+  }
+
+  .ledger-btn-primary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .ledger-btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    white-space: nowrap;
+    background-color: var(--color-surface);
+    color: var(--color-ink-primary);
+    font-weight: 500;
+    font-size: 0.8125rem;
+    line-height: 1.25rem;
+    padding: 0.45rem 0.85rem;
+    border-radius: 7px;
+    border: 1px solid var(--color-border);
+    box-shadow: 0 1px 1px rgba(24, 24, 27, 0.02);
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .ledger-btn-secondary:hover:not(:disabled) {
+    background-color: var(--color-surface-hover);
+    border-color: var(--color-border-strong);
+  }
+
+  .ledger-btn-secondary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .ledger-btn-danger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    white-space: nowrap;
+    background-color: var(--color-status-blocked-bg);
+    color: var(--color-status-blocked);
+    font-weight: 500;
+    font-size: 0.8125rem;
+    line-height: 1.25rem;
+    padding: 0.45rem 0.85rem;
+    border-radius: 7px;
+    border: 1px solid var(--color-status-blocked-border);
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .ledger-btn-danger:hover:not(:disabled) {
+    background-color: #FECACA;
+  }
+
+  .ledger-btn-danger:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  /* Subtle Ledger Table Header */
+  .ledger-th {
+    font-size: 0.6875rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--color-ink-muted);
+    background-color: var(--color-surface-subtle);
+    border-bottom: 1px solid var(--color-border);
+    padding: 0.625rem 0.875rem;
+    text-align: left;
+    white-space: nowrap;
+  }
+}
+
+/* Subtle Custom Scrollbar */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #D4D1C7;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #A8A29E;
+}

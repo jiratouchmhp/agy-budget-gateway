@@ -1,0 +1,34 @@
+output "finops_dataset_id" {
+  description = "Dataset ID of the metadata-only FinOps BigQuery dataset."
+  value       = google_bigquery_dataset.ag_finops.dataset_id
+}
+
+output "soc_audit_dataset_id" {
+  description = "Dataset ID of the CMEK-encrypted SOC prompt audit BigQuery dataset."
+  value       = google_bigquery_dataset.ag_audit_prompts.dataset_id
+}
+
+output "finops_table_fqn" {
+  description = "Fully-qualified BigQuery table name for FinOps metadata streaming inserts."
+  value       = "${var.project_id}.${google_bigquery_table.inference_usage_events.dataset_id}.${google_bigquery_table.inference_usage_events.table_id}"
+}
+
+output "soc_audit_table_fqn" {
+  description = "Fully-qualified BigQuery table name for Model Armor SDP-redacted SOC prompt audit inserts."
+  value       = "${var.project_id}.${google_bigquery_table.prompt_audit_events.dataset_id}.${google_bigquery_table.prompt_audit_events.table_id}"
+}
+
+output "budget_alerts_topic_id" {
+  description = "Pub/Sub topic ID receiving 70%/85%/90%/100% hierarchical budget threshold alerts."
+  value       = google_pubsub_topic.budget_alerts.id
+}
+
+output "budget_alerts_dlq_topic_id" {
+  description = "Dead-letter Pub/Sub topic ID for undeliverable budget alert notifications."
+  value       = google_pubsub_topic.budget_alerts_dlq.id
+}
+
+output "budget_alerts_subscription_id" {
+  description = "Pull subscription ID wired to the budget alerts topic and dead-letter queue."
+  value       = google_pubsub_subscription.budget_alerts_sub.id
+}

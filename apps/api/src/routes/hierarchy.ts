@@ -1,0 +1,204 @@
+import type { FastifyInstance } from 'fastify';
+import {
+  CreateBUInputSchema,
+  CreateOrgInputSchema,
+  CreateTeamInputSchema,
+  CreateUserInputSchema,
+  DEFAULT_DOWNGRADE_MAP,
+  ScopeTypeSchema,
+  UpdateBUInputSchema,
+  UpdateOrgInputSchema,
+  UpdateTeamInputSchema,
+  UpdateUserInputSchema,
+  UpsertBudgetPolicyInputSchema,
+} from '@agy/shared';
+import { buildHierarchyTree, parseOrReply, type AppServices } from './context.js';
+
+export function registerHierarchyRoutes(app: FastifyInstance, services: AppServices): void {
+  // Full live nested Org -> BU -> Team -> User tree
+  app.get('/api/v1/hierarchy', async () => {
+    return buildHierarchyTree(services);
+  });
+
+  // Organization CRUD
+  app.post('/api/v1/hierarchy/orgs', async (req, reply) => {
+    const input = parseOrReply(CreateOrgInputSchema, req.body, reply);
+    if (!input) return;
+    const org = await services.repo.createOrganization(input);
+    const policy = await services.repo.upsertBudgetPolicy('org', org.orgId, {
+      monthlyUsdLimit: input.monthlyUsdLimit ?? 25_000,
+      dailyUsdLimit: null,
+      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+      updatedBy: 'ops-admin',
+    });
+    await services.budgetEngine.syncPolicyToRedis(policy);
+    return reply.code(201).send({ organization: org, policy });
+  });
+
+  app.patch<{ Params: { orgId: string } }>('/api/v1/hierarchy/orgs/:orgId', async (req, reply) => {
+    const input = parseOrReply(UpdateOrgInputSchema, req.body, reply);
+    if (!input) return;
+    const updated = await services.repo.updateOrganization(req.params.orgId, input);
+    if (!updated) {
+      return reply.code(404).send({ error: 'Organization not found', code: 'NOT_FOUND' });
+    }
+    return updated;
+  });
+
+  // Business Unit CRUD
+  app.post('/api/v1/hierarchy/bus', async (req, reply) => {
+    const input = parseOrReply(CreateBUInputSchema, req.body, reply);
+    if (!input) return;
+    const org = await services.repo.getOrganization(input.orgId);
+    if (!org) {
+      return reply.code(404).send({ error: `Organization '${input.orgId}' not found`, code: 'ORG_NOT_FOUND' });
+    }
+    const businessUnit = await services.repo.createBusinessUnit(input);
+    const policy = await services.repo.upsertBudgetPolicy('bu', businessUnit.buId, {
+      monthlyUsdLimit: input.monthlyUsdLimit ?? 5_000,
+      dailyUsdLimit: null,
+      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+      updatedBy: 'ops-admin',
+    });
+    await services.budgetEngine.syncPolicyToRedis(policy);
+    return reply.code(201).send({ businessUnit, policy });
+  });
+
+  app.patch<{ Params: { buId: string } }>('/api/v1/hierarchy/bus/:buId', async (req, reply) => {
+    const input = parseOrReply(UpdateBUInputSchema, req.body, reply);
+    if (!input) return;
+    const updated = await services.repo.updateBusinessUnit(req.params.buId, input);
+    if (!updated) {
+      return reply.code(404).send({ error: 'Business unit not found', code: 'NOT_FOUND' });
+    }
+    return updated;
+  });
+
+  // Team CRUD
+  app.post('/api/v1/hierarchy/teams', async (req, reply) => {
+    const input = parseOrReply(CreateTeamInputSchema, req.body, reply);
+    if (!input) return;
+    const bu = await services.repo.getBusinessUnit(input.buId);
+    if (!bu) {
+      return reply.code(404).send({ error: `Business unit '${input.buId}' not found`, code: 'BU_NOT_FOUND' });
+    }
+    const team = await services.repo.createTeam({
+      ...input,
+      orgId: bu.orgId,
+    });
+    const policy = await services.repo.upsertBudgetPolicy('team', team.teamId, {
+      monthlyUsdLimit: input.monthlyUsdLimit ?? 2_500,
+      dailyUsdLimit: null,
+      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+      updatedBy: 'ops-admin',
+    });
+    await services.budgetEngine.syncPolicyToRedis(policy);
+    return reply.code(201).send({ team, policy });
+  });
+
+  app.patch<{ Params: { teamId: string } }>('/api/v1/hierarchy/teams/:teamId', async (req, reply) => {
+    const input = parseOrReply(UpdateTeamInputSchema, req.body, reply);
+    if (!input) return;
+    if (input.buId) {
+      const targetBu = await services.repo.getBusinessUnit(input.buId);
+      if (!targetBu) {
+        return reply.code(404).send({ error: `Business unit '${input.buId}' not found`, code: 'BU_NOT_FOUND' });
+      }
+    }
+    const updated = await services.repo.updateTeam(req.params.teamId, input);
+    if (!updated) {
+      return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
+    }
+    return updated;
+  });
+
+  // User CRUD
+  app.post('/api/v1/hierarchy/users', async (req, reply) => {
+    const input = parseOrReply(CreateUserInputSchema, req.body, reply);
+    if (!input) return;
+    const team = await services.repo.getTeam(input.teamId);
+    if (!team) {
+      return reply.code(404).send({ error: `Team '${input.teamId}' not found`, code: 'TEAM_NOT_FOUND' });
+    }
+    const existingByEmail = await services.repo.getUserByEmail(input.email);
+    if (existingByEmail) {
+      return reply.code(409).send({ error: `User with email '${input.email}' already exists`, code: 'EMAIL_EXISTS' });
+    }
+
+    const user = await services.repo.createUser({
+      ...input,
+      orgId: team.orgId,
+      buId: team.buId,
+    });
+    const policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
+      monthlyUsdLimit: input.monthlyUsdLimit ?? 500,
+      dailyUsdLimit: input.dailyUsdLimit !== undefined ? input.dailyUsdLimit : 75,
+      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+      updatedBy: 'ops-admin',
+    });
+    await services.budgetEngine.syncPolicyToRedis(policy);
+    return reply.code(201).send({ user, policy });
+  });
+
+  app.patch<{ Params: { userId: string } }>('/api/v1/hierarchy/users/:userId', async (req, reply) => {
+    const input = parseOrReply(UpdateUserInputSchema, req.body, reply);
+    if (!input) return;
+
+    const patch = { ...input };
+    if (patch.teamId) {
+      const targetTeam = await services.repo.getTeam(patch.teamId);
+      if (!targetTeam) {
+        return reply.code(404).send({ error: `Team '${patch.teamId}' not found`, code: 'TEAM_NOT_FOUND' });
+      }
+      // Keep BU consistent with reassigned team
+      patch.buId = targetTeam.buId;
+    }
+
+    const updated = await services.repo.updateUser(req.params.userId, patch);
+    if (!updated) {
+      return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+    }
+
+    // Automatically revoke all active keys if user is offboarded
+    if (patch.status === 'offboarded') {
+      const revoked = await services.repo.revokeAllUserKeys(
+        updated.userId,
+        'user_status_offboarded',
+      );
+      for (const k of revoked) {
+        await services.litellmClient.deleteKey(k.litellmKeyHash);
+      }
+    }
+
+    return updated;
+  });
+
+  // Hierarchical Budget Policy Update (Org / BU / Team / User) + Immediate Redis Sync
+  app.put<{ Params: { scopeType: string; scopeId: string } }>(
+    '/api/v1/budgets/:scopeType/:scopeId',
+    async (req, reply) => {
+      const scopeParsed = parseOrReply(ScopeTypeSchema, req.params.scopeType, reply);
+      if (!scopeParsed) return;
+      const input = parseOrReply(UpsertBudgetPolicyInputSchema, req.body, reply);
+      if (!input) return;
+
+      const { scopeId } = req.params;
+      if (scopeParsed === 'org' && !(await services.repo.getOrganization(scopeId))) {
+        return reply.code(404).send({ error: 'Organization not found', code: 'NOT_FOUND' });
+      }
+      if (scopeParsed === 'bu' && !(await services.repo.getBusinessUnit(scopeId))) {
+        return reply.code(404).send({ error: 'Business unit not found', code: 'NOT_FOUND' });
+      }
+      if (scopeParsed === 'team' && !(await services.repo.getTeam(scopeId))) {
+        return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
+      }
+      if (scopeParsed === 'user' && !(await services.repo.getUser(scopeId))) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+
+      const policy = await services.repo.upsertBudgetPolicy(scopeParsed, scopeId, input);
+      await services.budgetEngine.syncPolicyToRedis(policy);
+      return policy;
+    },
+  );
+}

@@ -1,0 +1,365 @@
+terraform {
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = ">= 6.0.0"
+    }
+    tls = {
+      source  = "hashicorp/tls"
+      version = ">= 4.0.0"
+    }
+  }
+}
+
+# ------------------------------------------------------------------------------
+# Private VPC, Subnets & Private Service Access (Cloud SQL / Memorystore Redis)
+# ------------------------------------------------------------------------------
+resource "google_compute_network" "agy_vpc" {
+  project                 = var.project_id
+  name                    = "agy-gateway-vpc-${var.environment}"
+  auto_create_subnetworks = false
+}
+
+resource "google_compute_subnetwork" "agy_subnet" {
+  project                  = var.project_id
+  name                     = "agy-gateway-subnet-${var.environment}"
+  ip_cidr_range            = var.vpc_cidr
+  region                   = var.region
+  network                  = google_compute_network.agy_vpc.id
+  private_ip_google_access = true
+}
+
+# Required by Regional Internal HTTPS Application Load Balancers (INTERNAL_MANAGED)
+resource "google_compute_subnetwork" "proxy_only_subnet" {
+  project       = var.project_id
+  name          = "agy-alb-proxy-only-${var.environment}"
+  ip_cidr_range = var.proxy_only_subnet_cidr
+  region        = var.region
+  network       = google_compute_network.agy_vpc.id
+  purpose       = "REGIONAL_MANAGED_PROXY"
+  role          = "ACTIVE"
+}
+
+resource "google_compute_global_address" "private_service_range" {
+  project       = var.project_id
+  name          = "agy-psa-range-${var.environment}"
+  purpose       = "VPC_PEERING"
+  address_type  = "INTERNAL"
+  prefix_length = 16
+  network       = google_compute_network.agy_vpc.id
+}
+
+resource "google_service_networking_connection" "private_vpc_connection" {
+  network                 = google_compute_network.agy_vpc.id
+  service                 = "servicenetworking.googleapis.com"
+  reserved_peering_ranges = [google_compute_global_address.private_service_range.name]
+}
+
+# ------------------------------------------------------------------------------
+# Cloud Router, Cloud NAT & IAP SSH Firewall (Zero Public IPs on Private VMs)
+# ------------------------------------------------------------------------------
+resource "google_compute_router" "agy_router" {
+  project = var.project_id
+  name    = "agy-nat-router-${var.environment}"
+  region  = var.region
+  network = google_compute_network.agy_vpc.id
+}
+
+resource "google_compute_router_nat" "agy_nat" {
+  project                            = var.project_id
+  name                               = "agy-cloud-nat-${var.environment}"
+  router                             = google_compute_router.agy_router.name
+  region                             = var.region
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
+
+  log_config {
+    enable = true
+    filter = "ERRORS_ONLY"
+  }
+}
+
+resource "google_compute_firewall" "allow_iap_ssh" {
+  project       = var.project_id
+  name          = "agy-allow-iap-ssh-${var.environment}"
+  network       = google_compute_network.agy_vpc.id
+  direction     = "INGRESS"
+  source_ranges = ["35.235.240.0/20"]
+  target_tags   = ["agy-iap-ssh"]
+
+  allow {
+    protocol = "tcp"
+    ports    = ["22"]
+  }
+}
+
+# ------------------------------------------------------------------------------
+# Internal HTTPS Application Load Balancer (Serverless NEGs + URL Map)
+# ------------------------------------------------------------------------------
+# Routes Antigravity inference traffic (/v1beta/*, /v1beta1/*, /v1beta:*, /v1/*)
+# to LiteLLM OSS Gateway and Control Plane API / Admin UI (/api/*, /) to the
+# Control Plane service.
+resource "google_compute_region_network_endpoint_group" "gateway_neg" {
+  project               = var.project_id
+  name                  = "agy-gateway-neg-${var.environment}"
+  region                = var.region
+  network_endpoint_type = "SERVERLESS"
+
+  cloud_run {
+    service = var.gateway_service_name
+  }
+}
+
+resource "google_compute_region_network_endpoint_group" "control_plane_neg" {
+  project               = var.project_id
+  name                  = "agy-control-plane-neg-${var.environment}"
+  region                = var.region
+  network_endpoint_type = "SERVERLESS"
+
+  cloud_run {
+    service = var.control_plane_service_name
+  }
+}
+
+resource "google_compute_region_backend_service" "gateway_backend" {
+  project               = var.project_id
+  name                  = "agy-gateway-backend-${var.environment}"
+  region                = var.region
+  load_balancing_scheme = "INTERNAL_MANAGED"
+  protocol              = "HTTP"
+
+  backend {
+    group = google_compute_region_network_endpoint_group.gateway_neg.id
+  }
+}
+
+resource "google_compute_region_backend_service" "control_plane_backend" {
+  project               = var.project_id
+  name                  = "agy-control-plane-backend-${var.environment}"
+  region                = var.region
+  load_balancing_scheme = "INTERNAL_MANAGED"
+  protocol              = "HTTP"
+
+  backend {
+    group = google_compute_region_network_endpoint_group.control_plane_neg.id
+  }
+}
+
+resource "google_compute_region_url_map" "internal_alb" {
+  project         = var.project_id
+  name            = "agy-internal-alb-${var.environment}"
+  region          = var.region
+  default_service = google_compute_region_backend_service.control_plane_backend.id
+
+  host_rule {
+    hosts        = ["*"]
+    path_matcher = "agy-routes"
+  }
+
+  path_matcher {
+    name            = "agy-routes"
+    default_service = google_compute_region_backend_service.control_plane_backend.id
+
+    # Native Google GenAI (/v1beta/*, /v1beta1/*, /v1beta:*) & OpenAI-compatible (/v1/*)
+    # inference routes -> LiteLLM Gateway.
+    # Uses route_rules (prefix_match) because GCP path_rule only permits `*` after `/`,
+    # which would reject `/v1beta:*` custom-method paths on Regional Internal ALBs.
+    route_rules {
+      priority = 10
+      service  = google_compute_region_backend_service.gateway_backend.id
+
+      match_rules {
+        prefix_match = "/v1beta/"
+      }
+      match_rules {
+        prefix_match = "/v1beta1/"
+      }
+      match_rules {
+        prefix_match = "/v1beta:"
+      }
+      match_rules {
+        prefix_match = "/v1/"
+      }
+    }
+
+    # Control Plane REST API (/api/*) & compiled React Admin UI (/) -> Control Plane
+    route_rules {
+      priority = 20
+      service  = google_compute_region_backend_service.control_plane_backend.id
+
+      match_rules {
+        prefix_match = "/api/"
+      }
+      match_rules {
+        prefix_match = "/"
+      }
+    }
+  }
+}
+
+# ------------------------------------------------------------------------------
+# Optional Self-Signed Internal Root CA & Regional SSL Certificate (Argolis/Demo)
+# ------------------------------------------------------------------------------
+locals {
+  create_self_signed_cert      = var.create_self_signed_internal_cert && var.internal_alb_ssl_certificate_id == ""
+  has_internal_alb_ssl_cert    = var.internal_alb_ssl_certificate_id != "" || local.create_self_signed_cert
+  effective_ssl_certificate_id = var.internal_alb_ssl_certificate_id != "" ? var.internal_alb_ssl_certificate_id : try(google_compute_region_ssl_certificate.self_signed_internal[0].id, "")
+}
+
+resource "tls_private_key" "internal_ca" {
+  count     = local.create_self_signed_cert ? 1 : 0
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_self_signed_cert" "internal_ca" {
+  count                 = local.create_self_signed_cert ? 1 : 0
+  private_key_pem       = tls_private_key.internal_ca[0].private_key_pem
+  is_ca_certificate     = true
+  validity_period_hours = 8760
+  set_subject_key_id    = true
+
+  subject {
+    common_name  = "Antigravity Internal Root CA"
+    organization = "Antigravity Enterprise Governance"
+  }
+
+  allowed_uses = [
+    "cert_signing",
+    "crl_signing",
+    "digital_signature",
+    "key_encipherment",
+  ]
+}
+
+resource "tls_private_key" "internal_alb" {
+  count     = local.create_self_signed_cert ? 1 : 0
+  algorithm = "RSA"
+  rsa_bits  = 2048
+}
+
+resource "tls_cert_request" "internal_alb" {
+  count           = local.create_self_signed_cert ? 1 : 0
+  private_key_pem = tls_private_key.internal_alb[0].private_key_pem
+  dns_names = [
+    "agy-gateway.corp.internal",
+    "ai-portal.corp.internal",
+  ]
+
+  subject {
+    common_name  = "agy-gateway.corp.internal"
+    organization = "Antigravity Enterprise Governance"
+  }
+}
+
+resource "tls_locally_signed_cert" "internal_alb" {
+  count                 = local.create_self_signed_cert ? 1 : 0
+  cert_request_pem      = tls_cert_request.internal_alb[0].cert_request_pem
+  ca_private_key_pem    = tls_private_key.internal_ca[0].private_key_pem
+  ca_cert_pem           = tls_self_signed_cert.internal_ca[0].cert_pem
+  validity_period_hours = 8760
+  set_subject_key_id    = true
+
+  allowed_uses = [
+    "key_encipherment",
+    "digital_signature",
+    "server_auth",
+  ]
+}
+
+resource "google_compute_region_ssl_certificate" "self_signed_internal" {
+  count       = local.create_self_signed_cert ? 1 : 0
+  project     = var.project_id
+  name_prefix = "agy-internal-tls-${var.environment}-"
+  region      = var.region
+  private_key = tls_private_key.internal_alb[0].private_key_pem
+  certificate = "${tls_locally_signed_cert.internal_alb[0].cert_pem}${tls_self_signed_cert.internal_ca[0].cert_pem}"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# ------------------------------------------------------------------------------
+# Internal TLS Front-End (Attach Customer Corp PKI Cert or Self-Signed Internal CA)
+# ------------------------------------------------------------------------------
+# How to activate HTTPS on your corporate VPN / Cloud Interconnect:
+#   1. Upload your internal PKI certificate (SANs: agy-gateway.corp.internal, ai-portal.corp.internal):
+#        gcloud compute ssl-certificates create agy-internal-tls-prod \
+#          --certificate=corp-gateway.crt --private-key=corp-gateway.key \
+#          --region=<REGION> --project=<PROJECT_ID>
+#   2. Set `internal_alb_ssl_certificate_id` in terraform.tfvars to the returned self-link and re-run `terraform apply`.
+#      (Or set `create_self_signed_internal_cert = true` in Argolis/pilots to auto-provision CA + cert + Private DNS.)
+#   3. Create Private Cloud DNS A-records for `agy-gateway.corp.internal` and `ai-portal.corp.internal`
+#      pointing to the `internal_alb_ip` output below, and distribute your corp Root CA PEM via MDM (`caCertPath`).
+resource "google_compute_address" "internal_alb_ip" {
+  count        = local.has_internal_alb_ssl_cert ? 1 : 0
+  project      = var.project_id
+  name         = "agy-internal-alb-ip-${var.environment}"
+  region       = var.region
+  subnetwork   = google_compute_subnetwork.agy_subnet.id
+  address_type = "INTERNAL"
+  purpose      = "GCE_ENDPOINT"
+}
+
+resource "google_compute_region_target_https_proxy" "internal_alb" {
+  count            = local.has_internal_alb_ssl_cert ? 1 : 0
+  project          = var.project_id
+  name             = "agy-internal-https-proxy-${var.environment}"
+  region           = var.region
+  url_map          = google_compute_region_url_map.internal_alb.id
+  ssl_certificates = [local.effective_ssl_certificate_id]
+}
+
+resource "google_compute_forwarding_rule" "internal_alb" {
+  count                 = local.has_internal_alb_ssl_cert ? 1 : 0
+  project               = var.project_id
+  name                  = "agy-internal-https-fr-${var.environment}"
+  region                = var.region
+  load_balancing_scheme = "INTERNAL_MANAGED"
+  ip_protocol           = "TCP"
+  port_range            = "443"
+  network               = google_compute_network.agy_vpc.id
+  subnetwork            = google_compute_subnetwork.agy_subnet.id
+  ip_address            = google_compute_address.internal_alb_ip[0].address
+  target                = google_compute_region_target_https_proxy.internal_alb[0].id
+  depends_on            = [google_compute_subnetwork.proxy_only_subnet]
+}
+
+# ------------------------------------------------------------------------------
+# Private Cloud DNS Zone (`corp.internal`) for Self-Contained VPC Resolution
+# ------------------------------------------------------------------------------
+resource "google_dns_managed_zone" "corp_internal" {
+  count       = local.has_internal_alb_ssl_cert && var.create_self_signed_internal_cert ? 1 : 0
+  project     = var.project_id
+  name        = "agy-corp-internal-${var.environment}"
+  dns_name    = "corp.internal."
+  description = "Private Cloud DNS zone resolving Antigravity internal hostnames to the Regional Internal HTTPS ALB."
+  visibility  = "private"
+
+  private_visibility_config {
+    networks {
+      network_url = google_compute_network.agy_vpc.id
+    }
+  }
+}
+
+resource "google_dns_record_set" "gateway_a" {
+  count        = local.has_internal_alb_ssl_cert && var.create_self_signed_internal_cert ? 1 : 0
+  project      = var.project_id
+  managed_zone = google_dns_managed_zone.corp_internal[0].name
+  name         = "agy-gateway.corp.internal."
+  type         = "A"
+  ttl          = 300
+  rrdatas      = [google_compute_address.internal_alb_ip[0].address]
+}
+
+resource "google_dns_record_set" "control_plane_a" {
+  count        = local.has_internal_alb_ssl_cert && var.create_self_signed_internal_cert ? 1 : 0
+  project      = var.project_id
+  managed_zone = google_dns_managed_zone.corp_internal[0].name
+  name         = "ai-portal.corp.internal."
+  type         = "A"
+  ttl          = 300
+  rrdatas      = [google_compute_address.internal_alb_ip[0].address]
+}

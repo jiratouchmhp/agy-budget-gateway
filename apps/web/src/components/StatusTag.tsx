@@ -1,0 +1,110 @@
+import type {
+  BudgetDecision,
+  BudgetStatus,
+  ModelArmorVerdict,
+  ReconciliationStatus,
+  TopUpStatus,
+  UserStatus,
+} from '@agy/shared';
+
+type TagTone = 'healthy' | 'alert' | 'downgraded' | 'blocked' | 'neutral' | 'cobalt';
+
+const TONE_CLASSES: Record<TagTone, string> = {
+  healthy: 'bg-status-healthy-bg text-status-healthy border-status-healthy-border',
+  alert: 'bg-status-alert-bg text-status-alert border-status-alert-border',
+  downgraded: 'bg-status-downgraded-bg text-status-downgraded border-status-downgraded-border',
+  blocked: 'bg-status-blocked-bg text-status-blocked border-status-blocked-border',
+  neutral: 'bg-surface-subtle text-ink-secondary border-border',
+  cobalt: 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]',
+};
+
+interface StatusTagProps {
+  label: string;
+  tone: TagTone;
+  mono?: boolean;
+  className?: string;
+}
+
+export function StatusTag({ label, tone, mono = false, className = '' }: StatusTagProps) {
+  return (
+    <span
+      className={`inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px] font-medium leading-4 ${
+        mono ? 'font-mono-tabular' : ''
+      } ${TONE_CLASSES[tone]} ${className}`}
+    >
+      {label}
+    </span>
+  );
+}
+
+export function BudgetStatusTag({ status }: { status: BudgetStatus }) {
+  switch (status) {
+    case 'healthy':
+      return <StatusTag label="Healthy" tone="healthy" />;
+    case 'alert':
+      return <StatusTag label="Alert (70–85%)" tone="alert" />;
+    case 'downgraded':
+      return <StatusTag label="Downgraded (90%)" tone="downgraded" />;
+    case 'blocked':
+      return <StatusTag label="Blocked (100%)" tone="blocked" />;
+  }
+}
+
+export function BudgetDecisionTag({ decision }: { decision: BudgetDecision }) {
+  switch (decision) {
+    case 'ALLOW':
+      return <StatusTag label="ALLOW" tone="healthy" mono />;
+    case 'DOWNGRADE':
+      return <StatusTag label="DOWNGRADE" tone="downgraded" mono />;
+    case 'BLOCK':
+      return <StatusTag label="BLOCK 429" tone="blocked" mono />;
+  }
+}
+
+export function ModelArmorVerdictTag({ verdict }: { verdict: ModelArmorVerdict }) {
+  switch (verdict) {
+    case 'PASS':
+      return <StatusTag label="PASS" tone="healthy" mono />;
+    case 'MASKED':
+      return <StatusTag label="SDP MASKED" tone="alert" mono />;
+    case 'BLOCKED':
+      return <StatusTag label="BLOCKED" tone="blocked" mono />;
+  }
+}
+
+export function TopUpStatusTag({ status }: { status: TopUpStatus }) {
+  switch (status) {
+    case 'pending':
+      return <StatusTag label="Pending" tone="alert" />;
+    case 'approved':
+      return <StatusTag label="Approved" tone="healthy" />;
+    case 'rejected':
+      return <StatusTag label="Rejected" tone="blocked" />;
+    case 'expired':
+      return <StatusTag label="Expired" tone="neutral" />;
+  }
+}
+
+export function UserStatusTag({ status }: { status: UserStatus }) {
+  switch (status) {
+    case 'active':
+      return <StatusTag label="Active" tone="healthy" />;
+    case 'suspended':
+      return <StatusTag label="Suspended" tone="alert" />;
+    case 'offboarded':
+      return <StatusTag label="Offboarded" tone="blocked" />;
+  }
+}
+
+export function ReconciliationStatusTag({ status }: { status: ReconciliationStatus }) {
+  switch (status) {
+    case 'RECONCILED':
+      return <StatusTag label="Reconciled" tone="healthy" />;
+    case 'PENDING_BILLING_EXPORT':
+      return <StatusTag label="Pending Export" tone="neutral" />;
+    case 'RATE_DRIFT_REVIEW':
+      return <StatusTag label="Rate Drift Review" tone="alert" />;
+    case 'MISSING_BILLING_DATA':
+      return <StatusTag label="Missing Data" tone="blocked" />;
+  }
+}

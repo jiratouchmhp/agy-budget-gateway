@@ -1,0 +1,867 @@
+/**
+ * Typed HTTP & Server-Sent Events client for the Antigravity Control Plane API
+ * and Live Gateway SSE Endpoint. Zero hardcoded mocks — all reads & mutations
+ * execute live against `/api/v1/*` and `/gateway/v1beta/*`.
+ */
+
+import type {
+  BudgetAlertEvent,
+  BudgetDecision,
+  BudgetPolicy,
+  BusinessUnit,
+  CreateBUInput,
+  CreateIdpGroupMappingInput,
+  CreateModelCatalogInput,
+  CreateOrgInput,
+  CreateTeamInput,
+  CreateTopUpInput,
+  CreateUserInput,
+  DecideTopUpInput,
+  EmergencyTopUpInput,
+  EnforcementScope,
+  FinOpsEvent,
+  HierarchyTreeResponse,
+  IdpConfig,
+  IdpGroupMapping,
+  IdpSyncResult,
+  IssueKeyInput,
+  IssueKeyResponse,
+  IssuedKey,
+  ModelArmorVerdict,
+  ModelCatalogEntry,
+  OpsSettings,
+  Organization,
+  OverviewStats,
+  RevokeUserInput,
+  RevokeUserResponse,
+  ScopeCheckSnapshot,
+  ScopeType,
+  SocAuditEvent,
+  Team,
+  TokenExchangeInput,
+  TokenExchangeResponse,
+  TopUpRequest,
+  TopUpScopeType,
+  TopUpStatus,
+  TraceDetailResponse,
+  TraceSpan,
+  UpdateBUInput,
+  UpdateIdpConfigInput,
+  UpdateIdpGroupMappingInput,
+  UpdateModelCatalogInput,
+  UpdateOpsSettingsInput,
+  UpdateTeamInput,
+  UpdateUserInput,
+  UpsertBudgetPolicyInput,
+  User,
+} from '@agy/shared';
+
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  details?: unknown;
+
+  constructor(message: string, status: number, code?: string, details?: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+
+  const res = await fetch(url, { ...init, headers });
+  const text = await res.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = { error: text };
+    }
+  }
+
+  if (!res.ok) {
+    const errObj = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
+    const msg =
+      (typeof errObj.error === 'string' && errObj.error) ||
+      (typeof errObj.message === 'string' && errObj.message) ||
+      `Request failed (${res.status})`;
+    throw new ApiError(
+      msg,
+      res.status,
+      typeof errObj.code === 'string' ? errObj.code : undefined,
+      errObj.details,
+    );
+  }
+
+  return parsed as T;
+}
+
+function unwrapArray<T>(data: unknown, keys: string[]): T[] {
+  if (Array.isArray(data)) return data as T[];
+  if (data && typeof data === 'object') {
+    const record = data as Record<string, unknown>;
+    for (const k of keys) {
+      if (Array.isArray(record[k])) return record[k] as T[];
+    }
+  }
+  return [];
+}
+
+function toQueryString(params: Record<string, string | number | undefined | null>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') {
+      sp.set(k, String(v));
+    }
+  }
+  const qs = sp.toString();
+  return qs ? `?${qs}` : '';
+}
+
+// ---------------------------------------------------------------------------
+// Overview & Health
+// ---------------------------------------------------------------------------
+
+export interface HealthResponse {
+  status: string;
+  service?: string;
+  dbDriver?: string;
+  redisMode?: string;
+  litellmMode?: string;
+  timestamp?: string;
+}
+
+export async function getHealth(): Promise<HealthResponse> {
+  return requestJson<HealthResponse>('/healthz');
+}
+
+export async function getOverview(): Promise<OverviewStats> {
+  return requestJson<OverviewStats>('/api/v1/overview');
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchy & Budget Policy CRUD
+// ---------------------------------------------------------------------------
+
+export async function getHierarchy(): Promise<HierarchyTreeResponse> {
+  return requestJson<HierarchyTreeResponse>('/api/v1/hierarchy');
+}
+
+export async function createOrganization(input: CreateOrgInput): Promise<Organization> {
+  const res = await requestJson<{ organization?: Organization } & Organization>(
+    '/api/v1/hierarchy/orgs',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
+  return res.organization ?? res;
+}
+
+export async function createBusinessUnit(input: CreateBUInput): Promise<BusinessUnit> {
+  const res = await requestJson<{ businessUnit?: BusinessUnit } & BusinessUnit>(
+    '/api/v1/hierarchy/bus',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
+  return res.businessUnit ?? res;
+}
+
+export async function updateBusinessUnit(
+  buId: string,
+  input: UpdateBUInput,
+): Promise<BusinessUnit> {
+  return requestJson<BusinessUnit>(`/api/v1/hierarchy/bus/${encodeURIComponent(buId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function createTeam(input: CreateTeamInput): Promise<Team> {
+  const res = await requestJson<{ team?: Team } & Team>('/api/v1/hierarchy/teams', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return res.team ?? res;
+}
+
+export async function updateTeam(teamId: string, input: UpdateTeamInput): Promise<Team> {
+  return requestJson<Team>(`/api/v1/hierarchy/teams/${encodeURIComponent(teamId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function createUser(input: CreateUserInput): Promise<User> {
+  const res = await requestJson<{ user?: User } & User>('/api/v1/hierarchy/users', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return res.user ?? res;
+}
+
+export async function updateUser(userId: string, input: UpdateUserInput): Promise<User> {
+  return requestJson<User>(`/api/v1/hierarchy/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function upsertBudgetPolicy(
+  scopeType: ScopeType,
+  scopeId: string,
+  input: UpsertBudgetPolicyInput,
+): Promise<BudgetPolicy> {
+  return requestJson<BudgetPolicy>(
+    `/api/v1/budgets/${encodeURIComponent(scopeType)}/${encodeURIComponent(scopeId)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Model Catalog & Pricing CRUD
+// ---------------------------------------------------------------------------
+
+export async function getModels(): Promise<ModelCatalogEntry[]> {
+  const data = await requestJson<unknown>('/api/v1/models');
+  return unwrapArray<ModelCatalogEntry>(data, ['models', 'items', 'data']);
+}
+
+export async function createModel(input: CreateModelCatalogInput): Promise<ModelCatalogEntry> {
+  return requestJson<ModelCatalogEntry>('/api/v1/models', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateModel(
+  modelId: string,
+  input: UpdateModelCatalogInput,
+): Promise<ModelCatalogEntry> {
+  return requestJson<ModelCatalogEntry>(`/api/v1/models/${encodeURIComponent(modelId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Top-Up Approvals & Emergency Top-Up
+// ---------------------------------------------------------------------------
+
+export async function getTopUps(params?: {
+  status?: TopUpStatus;
+  scopeType?: TopUpScopeType;
+}): Promise<TopUpRequest[]> {
+  const qs = toQueryString({ status: params?.status, scopeType: params?.scopeType });
+  const data = await requestJson<unknown>(`/api/v1/topups${qs}`);
+  return unwrapArray<TopUpRequest>(data, ['topups', 'requests', 'items', 'data']);
+}
+
+export async function createTopUp(input: CreateTopUpInput): Promise<TopUpRequest> {
+  return requestJson<TopUpRequest>('/api/v1/topups', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function decideTopUp(
+  requestId: string,
+  input: DecideTopUpInput,
+): Promise<TopUpRequest> {
+  const res = await requestJson<{ topup?: TopUpRequest } & TopUpRequest>(
+    `/api/v1/topups/${encodeURIComponent(requestId)}/decide`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
+  return res.topup ?? res;
+}
+
+export async function applyEmergencyTopUp(input: EmergencyTopUpInput): Promise<{
+  policy?: BudgetPolicy;
+  topup?: TopUpRequest;
+  message?: string;
+}> {
+  return requestJson('/api/v1/topups/emergency', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Identity & Access (Entra ID / GCP Cloud Identity)
+// ---------------------------------------------------------------------------
+
+export async function getIdpConfig(): Promise<IdpConfig> {
+  return requestJson<IdpConfig>('/api/v1/identity/config');
+}
+
+export async function updateIdpConfig(input: UpdateIdpConfigInput): Promise<IdpConfig> {
+  return requestJson<IdpConfig>('/api/v1/identity/config', {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function runIdpSync(): Promise<IdpSyncResult> {
+  return requestJson<IdpSyncResult>('/api/v1/identity/sync', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function getIdpMappings(): Promise<IdpGroupMapping[]> {
+  const data = await requestJson<unknown>('/api/v1/identity/mappings');
+  return unwrapArray<IdpGroupMapping>(data, ['mappings', 'items', 'data']);
+}
+
+export async function createIdpMapping(
+  input: CreateIdpGroupMappingInput,
+): Promise<IdpGroupMapping> {
+  return requestJson<IdpGroupMapping>('/api/v1/identity/mappings', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateIdpMapping(
+  mappingId: string,
+  input: UpdateIdpGroupMappingInput,
+): Promise<IdpGroupMapping> {
+  return requestJson<IdpGroupMapping>(`/api/v1/identity/mappings/${encodeURIComponent(mappingId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteIdpMapping(mappingId: string): Promise<{ deleted: boolean }> {
+  return requestJson<{ deleted: boolean }>(
+    `/api/v1/identity/mappings/${encodeURIComponent(mappingId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function getIssuedKeys(userId?: string): Promise<IssuedKey[]> {
+  if (!userId) return [];
+  const data = await requestJson<{ keys?: IssuedKey[] }>(
+    `/api/v1/portal/me${toQueryString({ userId })}`,
+  );
+  return Array.isArray(data.keys) ? data.keys : [];
+}
+
+export async function revokePersonalKey(
+  keyId: string,
+): Promise<{ revoked: boolean; keyId: string; revokedAt: string }> {
+  return requestJson(`/api/v1/portal/keys/${encodeURIComponent(keyId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function revokeUser(
+  userId: string,
+  input?: RevokeUserInput,
+): Promise<RevokeUserResponse> {
+  return requestJson<RevokeUserResponse>(
+    `/api/v1/identity/users/${encodeURIComponent(userId)}/revoke`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input ?? { reason: 'admin_manual_revocation', offboard: true }),
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Developer Self-Serve Portal & Auth Token Broker
+// ---------------------------------------------------------------------------
+
+export async function issuePersonalKey(input: IssueKeyInput): Promise<IssueKeyResponse> {
+  return requestJson<IssueKeyResponse>('/api/v1/portal/keys/issue', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function exchangeOidcToken(input: TokenExchangeInput): Promise<TokenExchangeResponse> {
+  return requestJson<TokenExchangeResponse>('/api/v1/auth/exchange', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Operations & Guardrails + Live MDM Config Generator
+// ---------------------------------------------------------------------------
+
+export async function getOpsSettings(): Promise<OpsSettings> {
+  return requestJson<OpsSettings>('/api/v1/ops/settings');
+}
+
+export async function updateOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings> {
+  return requestJson<OpsSettings>('/api/v1/ops/settings', {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function getMdmConfig(phase: 'phase1' | 'phase2'): Promise<Record<string, unknown>> {
+  return requestJson<Record<string, unknown>>(`/api/v1/ops/mdm-config/${phase}`);
+}
+
+// ---------------------------------------------------------------------------
+// Observability & Split-Plane Audit Logs
+// ---------------------------------------------------------------------------
+
+export async function getFinOpsLogs(params?: {
+  buId?: string;
+  teamId?: string;
+  userId?: string;
+  modelId?: string;
+  budgetAction?: BudgetDecision;
+  search?: string;
+  limit?: number;
+}): Promise<FinOpsEvent[]> {
+  const qs = toQueryString({
+    buId: params?.buId,
+    teamId: params?.teamId,
+    userId: params?.userId,
+    modelId: params?.modelId,
+    budgetAction: params?.budgetAction,
+    search: params?.search,
+    limit: params?.limit ?? 120,
+  });
+  const data = await requestJson<unknown>(`/api/v1/logs/finops${qs}`);
+  return unwrapArray<FinOpsEvent>(data, ['events', 'logs', 'items', 'data']);
+}
+
+export async function getSocLogs(params?: {
+  buId?: string;
+  verdict?: ModelArmorVerdict;
+  search?: string;
+  limit?: number;
+}): Promise<SocAuditEvent[]> {
+  const qs = toQueryString({
+    buId: params?.buId,
+    verdict: params?.verdict,
+    search: params?.search,
+    limit: params?.limit ?? 100,
+  });
+  const data = await requestJson<unknown>(`/api/v1/logs/soc${qs}`);
+  return unwrapArray<SocAuditEvent>(data, ['events', 'logs', 'items', 'data']);
+}
+
+export async function getTraceDetail(traceId: string): Promise<TraceDetailResponse> {
+  return requestJson<TraceDetailResponse>(`/api/v1/logs/traces/${encodeURIComponent(traceId)}`);
+}
+
+// ---------------------------------------------------------------------------
+// Live Gateway SSE Streaming Client
+// ---------------------------------------------------------------------------
+
+export interface LiveGatewayStreamParams {
+  userId: string;
+  apiKey?: string;
+  modelId: string;
+  prompt: string;
+  simulatedInputTokens?: number;
+  simulatedCachedTokens?: number;
+  simulatedOutputTokens?: number;
+  simulatedThinkingTokens?: number;
+  clientSurface?: string;
+  signal?: AbortSignal;
+  onHeaders?: (headers: Record<string, string>, httpStatus: number) => void;
+  onChunk?: (delta: string, accumulated: string) => void;
+}
+
+export interface LiveGatewayStreamOutcome {
+  requestId: string;
+  traceId: string;
+  httpStatus: number;
+  budgetAction: BudgetDecision;
+  triggeredScope: EnforcementScope | null;
+  requestedModel: string;
+  servedModel: string;
+  wasDowngraded: boolean;
+  responseHeaders: Record<string, string>;
+  modelArmorVerdict: ModelArmorVerdict;
+  detectedFindings: string[];
+  redactedPrompt: string;
+  responseText: string;
+  errorMessage: string | null;
+  usage: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    thinkingTokens: number;
+    costMicroUsd: number;
+    estimatedUsd: number;
+    cacheSavingsUsd: number;
+  };
+  latencyMs: number;
+  scopes: ScopeCheckSnapshot[];
+  alertsEmitted: BudgetAlertEvent[];
+  spans: TraceSpan[];
+}
+
+function normalizeBudgetAction(raw: string | undefined, status: number): BudgetDecision {
+  const lower = (raw ?? '').toLowerCase();
+  if (status === 429 || lower === 'blocked' || lower === 'block') return 'BLOCK';
+  if (lower === 'downgraded' || lower === 'downgrade') return 'DOWNGRADE';
+  return 'ALLOW';
+}
+
+function normalizeVerdict(raw: string | undefined): ModelArmorVerdict {
+  const upper = (raw ?? '').toUpperCase();
+  if (upper === 'BLOCKED') return 'BLOCKED';
+  if (upper === 'MASKED') return 'MASKED';
+  return 'PASS';
+}
+
+export async function streamGatewayRequest(
+  params: LiveGatewayStreamParams,
+): Promise<LiveGatewayStreamOutcome> {
+  const startedAt = performance.now();
+  const url = `/gateway/v1beta/models/${encodeURIComponent(params.modelId)}:streamGenerateContent?alt=sse`;
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+    'X-AGY-Simulate-User-Id': params.userId,
+    'X-AGY-Client-Surface': params.clientSurface ?? 'simulator',
+  };
+  if (params.apiKey) headers['X-Goog-Api-Key'] = params.apiKey;
+  if (params.simulatedInputTokens !== undefined) {
+    headers['X-AGY-Simulated-Input-Tokens'] = String(params.simulatedInputTokens);
+  }
+  if (params.simulatedCachedTokens !== undefined) {
+    headers['X-AGY-Simulated-Cached-Tokens'] = String(params.simulatedCachedTokens);
+  }
+  if (params.simulatedOutputTokens !== undefined) {
+    headers['X-AGY-Simulated-Output-Tokens'] = String(params.simulatedOutputTokens);
+  }
+  if (params.simulatedThinkingTokens !== undefined) {
+    headers['X-AGY-Simulated-Thinking-Tokens'] = String(params.simulatedThinkingTokens);
+  }
+
+  const body = {
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: params.prompt }],
+      },
+    ],
+    userId: params.userId,
+    clientSurface: params.clientSurface ?? 'simulator',
+    stream: true,
+    simulatedInputTokens: params.simulatedInputTokens,
+    simulatedCachedTokens: params.simulatedCachedTokens,
+    simulatedOutputTokens: params.simulatedOutputTokens,
+    simulatedThinkingTokens: params.simulatedThinkingTokens,
+  };
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+    signal: params.signal,
+  });
+
+  const responseHeaders: Record<string, string> = {};
+  res.headers.forEach((value, key) => {
+    responseHeaders[key.toLowerCase()] = value;
+  });
+  params.onHeaders?.(responseHeaders, res.status);
+
+  const headerAction = normalizeBudgetAction(responseHeaders['x-agy-budget-action'], res.status);
+  const headerRequestedModel = responseHeaders['x-agy-requested-model'] || params.modelId;
+  const headerServedModel = responseHeaders['x-agy-served-model'] || params.modelId;
+  const headerTraceId = responseHeaders['x-agy-trace-id'] || '';
+  const headerRequestId = responseHeaders['x-agy-request-id'] || '';
+  const headerScope = (responseHeaders['x-agy-triggered-scope'] || null) as EnforcementScope | null;
+  const headerVerdict = normalizeVerdict(responseHeaders['x-agy-model-armor-verdict']);
+  const headerFindings = responseHeaders['x-agy-model-armor-findings']
+    ? responseHeaders['x-agy-model-armor-findings']
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+
+  // Handle non-2xx (e.g. HTTP 429 Hard Budget Stop, HTTP 400 Model Armor Block, HTTP 401 Revoked Key)
+  if (!res.ok) {
+    const rawErr = await res.text();
+    let parsedErr: Record<string, unknown> = {};
+    try {
+      parsedErr = JSON.parse(rawErr) as Record<string, unknown>;
+    } catch {
+      parsedErr = { error: rawErr };
+    }
+
+    const nestedError =
+      parsedErr.error && typeof parsedErr.error === 'object'
+        ? (parsedErr.error as Record<string, unknown>)
+        : null;
+    const errorMessage =
+      (nestedError && typeof nestedError.message === 'string' ? nestedError.message : null) ||
+      (typeof parsedErr.errorMessage === 'string' ? parsedErr.errorMessage : null) ||
+      (typeof parsedErr.message === 'string' ? parsedErr.message : null) ||
+      (typeof parsedErr.error === 'string' ? parsedErr.error : null) ||
+      `Gateway returned HTTP ${res.status}`;
+
+    const agyMeta = (parsedErr._agyMetadata ?? parsedErr.agyMetadata ?? parsedErr) as Record<
+      string,
+      unknown
+    >;
+
+    return {
+      requestId:
+        (typeof agyMeta.requestId === 'string' && agyMeta.requestId) ||
+        headerRequestId ||
+        `req_${Date.now()}`,
+      traceId: (typeof agyMeta.traceId === 'string' && agyMeta.traceId) || headerTraceId,
+      httpStatus: res.status,
+      budgetAction: res.status === 429 ? 'BLOCK' : headerAction,
+      triggeredScope:
+        (typeof agyMeta.triggeredScope === 'string'
+          ? (agyMeta.triggeredScope as EnforcementScope)
+          : headerScope) ?? null,
+      requestedModel: headerRequestedModel,
+      servedModel: headerServedModel,
+      wasDowngraded: false,
+      responseHeaders,
+      modelArmorVerdict: normalizeVerdict(
+        (typeof agyMeta.modelArmorVerdict === 'string' ? agyMeta.modelArmorVerdict : undefined) ??
+          headerVerdict,
+      ),
+      detectedFindings: Array.isArray(agyMeta.detectedFindings)
+        ? (agyMeta.detectedFindings as string[])
+        : headerFindings,
+      redactedPrompt:
+        typeof agyMeta.redactedPrompt === 'string' ? agyMeta.redactedPrompt : params.prompt,
+      responseText: '',
+      errorMessage,
+      usage: {
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        costMicroUsd: 0,
+        estimatedUsd: 0,
+        cacheSavingsUsd: 0,
+      },
+      latencyMs: Math.round(performance.now() - startedAt),
+      scopes: Array.isArray(agyMeta.scopes) ? (agyMeta.scopes as ScopeCheckSnapshot[]) : [],
+      alertsEmitted: Array.isArray(agyMeta.alertsEmitted)
+        ? (agyMeta.alertsEmitted as BudgetAlertEvent[])
+        : [],
+      spans: Array.isArray(agyMeta.spans) ? (agyMeta.spans as TraceSpan[]) : [],
+    };
+  }
+
+  // Stream SSE chunks live
+  let accumulatedText = '';
+  let inputTokens = params.simulatedInputTokens ?? 0;
+  let cachedInputTokens = params.simulatedCachedTokens ?? 0;
+  let outputTokens = 0;
+  let thinkingTokens = params.simulatedThinkingTokens ?? 0;
+  let costMicroUsd = 0;
+  let estimatedUsd = Number(responseHeaders['x-agy-cost-usd'] || 0) || 0;
+  let cacheSavingsUsd = Number(responseHeaders['x-agy-cache-savings-usd'] || 0) || 0;
+  let traceId = headerTraceId;
+  let requestId = headerRequestId;
+  let budgetAction: BudgetDecision = headerAction;
+  let triggeredScope: EnforcementScope | null = headerScope;
+  let requestedModel = headerRequestedModel;
+  let servedModel = headerServedModel;
+  let modelArmorVerdict: ModelArmorVerdict = headerVerdict;
+  let detectedFindings: string[] = [...headerFindings];
+  let redactedPrompt = params.prompt;
+  let scopes: ScopeCheckSnapshot[] = [];
+  let alertsEmitted: BudgetAlertEvent[] = [];
+  let spans: TraceSpan[] = [];
+  let latencyMsFromMeta: number | null = null;
+
+  const processEventPayload = (obj: Record<string, unknown>) => {
+    // Standard Gemini genai candidates[].content.parts[].text
+    if (Array.isArray(obj.candidates)) {
+      for (const cand of obj.candidates as Array<Record<string, unknown>>) {
+        const content = cand?.content as Record<string, unknown> | undefined;
+        const parts = content?.parts as Array<Record<string, unknown>> | undefined;
+        if (Array.isArray(parts)) {
+          for (const part of parts) {
+            if (typeof part.text === 'string' && part.text.length > 0) {
+              accumulatedText += part.text;
+              params.onChunk?.(part.text, accumulatedText);
+            }
+          }
+        }
+      }
+    } else if (typeof obj.delta === 'string' && obj.delta.length > 0) {
+      accumulatedText += obj.delta;
+      params.onChunk?.(obj.delta, accumulatedText);
+    }
+
+    // Standard Gemini usageMetadata
+    const usageMeta = obj.usageMetadata as Record<string, unknown> | undefined;
+    if (usageMeta) {
+      if (typeof usageMeta.promptTokenCount === 'number') inputTokens = usageMeta.promptTokenCount;
+      if (typeof usageMeta.cachedContentTokenCount === 'number') {
+        cachedInputTokens = usageMeta.cachedContentTokenCount;
+      }
+      if (typeof usageMeta.candidatesTokenCount === 'number') {
+        outputTokens = usageMeta.candidatesTokenCount;
+      }
+      if (typeof usageMeta.thoughtsTokenCount === 'number') {
+        thinkingTokens = usageMeta.thoughtsTokenCount;
+      }
+    }
+
+    // Enriched gateway telemetry metadata block (`_agyMetadata` emitted on final SSE frame)
+    const meta = (obj._agyMetadata ?? obj.agyMetadata ?? obj.agyMeta ?? obj.x_agy_metadata) as
+      | Record<string, unknown>
+      | undefined;
+    if (meta && typeof meta === 'object') {
+      if (typeof meta.requestId === 'string') requestId = meta.requestId;
+      if (typeof meta.traceId === 'string') traceId = meta.traceId;
+      if (typeof meta.budgetAction === 'string') {
+        budgetAction = normalizeBudgetAction(meta.budgetAction, res.status);
+      }
+      if (typeof meta.triggeredScope === 'string') {
+        triggeredScope = meta.triggeredScope as EnforcementScope;
+      }
+      if (typeof meta.requestedModel === 'string') requestedModel = meta.requestedModel;
+      if (typeof meta.servedModel === 'string') servedModel = meta.servedModel;
+      if (typeof meta.modelArmorVerdict === 'string') {
+        modelArmorVerdict = normalizeVerdict(meta.modelArmorVerdict);
+      }
+      if (Array.isArray(meta.detectedFindings)) {
+        detectedFindings = meta.detectedFindings as string[];
+      }
+      if (typeof meta.redactedPrompt === 'string') redactedPrompt = meta.redactedPrompt;
+      if (typeof meta.latencyMs === 'number') latencyMsFromMeta = meta.latencyMs;
+
+      const metaUsage = meta.usage as Record<string, unknown> | undefined;
+      if (metaUsage && typeof metaUsage === 'object') {
+        if (typeof metaUsage.inputTokens === 'number') inputTokens = metaUsage.inputTokens;
+        if (typeof metaUsage.cachedInputTokens === 'number') {
+          cachedInputTokens = metaUsage.cachedInputTokens;
+        }
+        if (typeof metaUsage.outputTokens === 'number') outputTokens = metaUsage.outputTokens;
+        if (typeof metaUsage.thinkingTokens === 'number') thinkingTokens = metaUsage.thinkingTokens;
+        if (typeof metaUsage.costMicroUsd === 'number') costMicroUsd = metaUsage.costMicroUsd;
+        if (typeof metaUsage.estimatedUsd === 'number') estimatedUsd = metaUsage.estimatedUsd;
+        if (typeof metaUsage.cacheSavingsUsd === 'number') {
+          cacheSavingsUsd = metaUsage.cacheSavingsUsd;
+        }
+      }
+      if (typeof meta.costMicroUsd === 'number') costMicroUsd = meta.costMicroUsd;
+      if (typeof meta.estimatedUsd === 'number') estimatedUsd = meta.estimatedUsd;
+      if (typeof meta.cacheSavingsUsd === 'number') cacheSavingsUsd = meta.cacheSavingsUsd;
+      if (Array.isArray(meta.scopes)) scopes = meta.scopes as ScopeCheckSnapshot[];
+      if (Array.isArray(meta.alertsEmitted)) {
+        alertsEmitted = meta.alertsEmitted as BudgetAlertEvent[];
+      }
+      if (Array.isArray(meta.spans)) spans = meta.spans as TraceSpan[];
+    }
+  };
+
+  if (res.body) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() ?? '';
+
+      for (const block of blocks) {
+        const dataLines = block
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trim());
+        if (dataLines.length === 0) continue;
+        const payloadStr = dataLines.join('\n');
+        if (!payloadStr || payloadStr === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(payloadStr) as Record<string, unknown>;
+          processEventPayload(parsed);
+        } catch {
+          // Ignore malformed keepalive lines
+        }
+      }
+    }
+
+    if (buffer.trim()) {
+      const dataLines = buffer
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trim());
+      if (dataLines.length > 0) {
+        const payloadStr = dataLines.join('\n');
+        if (payloadStr && payloadStr !== '[DONE]') {
+          try {
+            processEventPayload(JSON.parse(payloadStr) as Record<string, unknown>);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  } else {
+    const fallbackText = await res.text();
+    if (fallbackText) {
+      try {
+        processEventPayload(JSON.parse(fallbackText) as Record<string, unknown>);
+      } catch {
+        accumulatedText = fallbackText;
+      }
+    }
+  }
+
+  return {
+    requestId: requestId || `req_${Date.now()}`,
+    traceId,
+    httpStatus: res.status,
+    budgetAction,
+    triggeredScope,
+    requestedModel,
+    servedModel,
+    wasDowngraded: budgetAction === 'DOWNGRADE' || servedModel !== requestedModel,
+    responseHeaders,
+    modelArmorVerdict,
+    detectedFindings,
+    redactedPrompt,
+    responseText: accumulatedText,
+    errorMessage: null,
+    usage: {
+      inputTokens,
+      cachedInputTokens,
+      outputTokens,
+      thinkingTokens,
+      costMicroUsd: costMicroUsd || Math.round(estimatedUsd * 1_000_000),
+      estimatedUsd,
+      cacheSavingsUsd,
+    },
+    latencyMs: latencyMsFromMeta ?? Math.round(performance.now() - startedAt),
+    scopes,
+    alertsEmitted,
+    spans,
+  };
+}

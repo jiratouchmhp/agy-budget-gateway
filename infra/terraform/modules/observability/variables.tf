@@ -1,0 +1,53 @@
+variable "project_id" {
+  description = "Google Cloud project ID hosting BigQuery split-plane datasets and Pub/Sub budget alert topics."
+  type        = string
+}
+
+variable "region" {
+  description = "GCP region / BigQuery location matching the Cloud KMS CMEK key region."
+  type        = string
+}
+
+variable "environment" {
+  description = "Deployment environment suffix (e.g., pilot, prod)."
+  type        = string
+}
+
+variable "gateway_sa_email" {
+  description = "LiteLLM Gateway service account email granted WRITER access to both split-plane datasets."
+  type        = string
+}
+
+variable "control_plane_sa_email" {
+  description = "Control Plane service account email granted READER access strictly to metadata-only ag_finops."
+  type        = string
+}
+
+variable "finops_viewer_group_email" {
+  description = "Optional IAM group email granted read access to the metadata-only FinOps dataset (zero prompt content)."
+  type        = string
+  default     = ""
+}
+
+variable "soc_audit_group_email" {
+  description = "Optional IAM group email granted exclusive read access to the CMEK-encrypted SOC prompt audit dataset."
+  type        = string
+  default     = ""
+}
+
+variable "admin_user_email" {
+  description = "Optional admin user email granted READER access to BigQuery datasets (useful in Argolis SMO without Google Groups)."
+  type        = string
+  default     = ""
+}
+
+variable "soc_audit_cmek_key_id" {
+  description = "Cloud KMS crypto key ID encrypting the SOC prompt audit dataset (from modules/security)."
+  type        = string
+}
+
+variable "prompt_audit_retention_days" {
+  description = "Default table and partition expiration in days for Model Armor SDP-redacted SOC prompt audit records."
+  type        = number
+  default     = 90
+}

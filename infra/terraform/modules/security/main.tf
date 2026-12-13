@@ -1,0 +1,163 @@
+# ------------------------------------------------------------------------------
+# Dedicated Least-Privilege Service Accounts
+# ------------------------------------------------------------------------------
+data "google_bigquery_default_service_account" "bq_sa" {
+  project = var.project_id
+}
+
+resource "google_service_account" "gateway_sa" {
+  project      = var.project_id
+  account_id   = "agy-gateway-sa-${var.environment}"
+  display_name = "Antigravity LiteLLM Enterprise Gateway SA"
+}
+
+resource "google_service_account" "control_plane_sa" {
+  project      = var.project_id
+  account_id   = "agy-control-plane-sa-${var.environment}"
+  display_name = "Antigravity Budget Control Plane & Token Broker SA"
+}
+
+resource "google_service_account" "idp_sync_sa" {
+  project      = var.project_id
+  account_id   = "agy-idp-sync-sa-${var.environment}"
+  display_name = "Antigravity Cloud Scheduler IdP Directory Sync SA"
+}
+
+resource "google_service_account" "test_vm_sa" {
+  count        = var.enable_test_vm ? 1 : 0
+  project      = var.project_id
+  account_id   = "agy-test-vm-sa-${var.environment}"
+  display_name = "Antigravity Private CLI Test VM SA"
+}
+
+locals {
+  gateway_project_roles = [
+    "roles/aiplatform.user",     # Upstream Model Garden (1P Gemini + 3P Claude/OpenAI) inference
+    "roles/modelarmor.user",     # Inline Model Armor prompt/response sanitization & SDP redaction
+    "roles/cloudsql.client",     # Private Cloud SQL PostgreSQL connectivity
+    "roles/pubsub.publisher",    # Publish 70/85/90/100% budget alerts
+    "roles/cloudtrace.agent",    # Export OTLP traces to Cloud Trace via sidecar
+    "roles/logging.logWriter",   # Structured Cloud Logging
+    "roles/bigquery.dataEditor", # Stream FinOps metadata & redacted SOC audit rows
+  ]
+
+  control_plane_project_roles = [
+    "roles/cloudsql.client",   # Private Cloud SQL PostgreSQL connectivity
+    "roles/pubsub.publisher",  # Emit top-up & policy audit notifications
+    "roles/logging.logWriter", # Structured Cloud Logging
+    "roles/bigquery.jobUser",  # Execute FinOps reconciliation queries (dataset-level access granted in observability)
+  ]
+
+  idp_sync_project_roles = [
+    "roles/logging.logWriter", # Scheduler invocation audit logs (Cloud Run invoker bound in cloud_run module)
+  ]
+
+  test_vm_project_roles = [
+    "roles/logging.logWriter",
+    "roles/monitoring.metricWriter",
+  ]
+
+  secret_names = [
+    "agy-litellm-master-key",
+    "agy-litellm-salt-key",
+    "agy-pg-password",
+    "agy-oidc-client-secret",
+  ]
+
+  gateway_secret_names = [
+    "agy-litellm-master-key",
+    "agy-litellm-salt-key",
+    "agy-pg-password",
+  ]
+
+  control_plane_secret_names = [
+    "agy-litellm-master-key",
+    "agy-pg-password",
+    "agy-oidc-client-secret",
+  ]
+}
+
+resource "google_project_iam_member" "gateway_iam" {
+  for_each = toset(local.gateway_project_roles)
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.gateway_sa.email}"
+}
+
+resource "google_project_iam_member" "control_plane_iam" {
+  for_each = toset(local.control_plane_project_roles)
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.control_plane_sa.email}"
+}
+
+resource "google_project_iam_member" "idp_sync_iam" {
+  for_each = toset(local.idp_sync_project_roles)
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.idp_sync_sa.email}"
+}
+
+resource "google_project_iam_member" "test_vm_iam" {
+  for_each = var.enable_test_vm ? toset(local.test_vm_project_roles) : toset([])
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.test_vm_sa[0].email}"
+}
+
+# ------------------------------------------------------------------------------
+# Cloud KMS (CMEK with 90-Day Rotation for SOC Prompt Audit BigQuery Dataset)
+# ------------------------------------------------------------------------------
+resource "google_kms_key_ring" "agy_keyring" {
+  project  = var.project_id
+  name     = "agy-governance-kr-${var.environment}"
+  location = var.region
+}
+
+resource "google_kms_crypto_key" "soc_audit_cmek" {
+  name            = "agy-soc-prompt-audit-key"
+  key_ring        = google_kms_key_ring.agy_keyring.id
+  rotation_period = "7776000s" # 90 days
+}
+
+resource "google_kms_crypto_key_iam_member" "bq_cmek_encrypter" {
+  crypto_key_id = google_kms_crypto_key.soc_audit_cmek.id
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "serviceAccount:${data.google_bigquery_default_service_account.bq_sa.email}"
+}
+
+# ------------------------------------------------------------------------------
+# Secret Manager Secret Shells & Per-Secret Least-Privilege Access
+# ------------------------------------------------------------------------------
+# Populate secret versions via `infra/scripts/bootstrap_gcp.sh` (or your secrets vault)
+# so plaintext credentials never enter Terraform state.
+resource "google_secret_manager_secret" "secrets" {
+  for_each  = toset(local.secret_names)
+  project   = var.project_id
+  secret_id = "${each.value}-${var.environment}"
+
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_iam_member" "gateway_secret_access" {
+  for_each  = toset(local.gateway_secret_names)
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.secrets[each.value].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.gateway_sa.email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "control_plane_secret_access" {
+  for_each  = toset(local.control_plane_secret_names)
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.secrets[each.value].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.control_plane_sa.email}"
+}
+
+# NOTE (VPC Service Controls):
+# In production, enroll this project into your organization's VPC-SC perimeter
+# restricting `aiplatform.googleapis.com`, `modelarmor.googleapis.com`,
+# `bigquery.googleapis.com`, `secretmanager.googleapis.com`, and `sqladmin.googleapis.com`.

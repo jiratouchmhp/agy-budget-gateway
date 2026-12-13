@@ -1,0 +1,56 @@
+{
+  "caCertPath": "/etc/ssl/certs/corp-root-ca.pem",
+  "gateway": {
+    "enabled": true,
+    "url": "https://agy-gateway.corp.internal",
+    "wireProtocol": "genai",
+    "routeWebFetch": false,
+    "customHeaders": {
+      "X-Enterprise-Deployment": "phase1-portal"
+    }
+  },
+  "models": {
+    "defaultModelId": "gemini-3.8-flash",
+    "list": [
+      {
+        "modelId": "gemini-3.8-flash",
+        "displayName": "Gemini 3.8 Flash (Workhorse)",
+        "provider": "google",
+        "supportsThinking": true
+      },
+      {
+        "modelId": "gemini-3.1-flash-lite",
+        "displayName": "Gemini 3.1 Flash-Lite (Fast Utility)",
+        "provider": "google"
+      },
+      {
+        "modelId": "gemini-4-argon",
+        "displayName": "Gemini 4 Argon (Frontier Reasoning)",
+        "provider": "google",
+        "supportsThinking": true
+      },
+      {
+        "modelId": "claude-sonnet-5-5",
+        "displayName": "Claude Sonnet 5.5 (Model Garden)",
+        "provider": "anthropic",
+        "supportsThinking": true,
+        "supportsThoughtCirculation": true
+      },
+      {
+        "modelId": "claude-opus-5-5",
+        "displayName": "Claude Opus 5.5 (Model Garden)",
+        "provider": "anthropic",
+        "supportsThinking": true,
+        "supportsThoughtCirculation": true
+      }
+    ],
+    "tiers": {
+      "flashLite": ["gemini-3.1-flash-lite"],
+      "flash": ["gemini-3.8-flash"],
+      "pro": ["gemini-4-argon", "claude-opus-5-5", "claude-sonnet-5-5"]
+    }
+  },
+  "authControls": {
+    "disableConsumerLogin": true
+  }
+}

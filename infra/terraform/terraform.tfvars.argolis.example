@@ -1,0 +1,64 @@
+# ==============================================================================
+# Antigravity Enterprise Budget Gateway — Argolis (Singapore) Terraform Template
+# ==============================================================================
+# Cost-optimized full stack for Argolis SMO with ZERO S0 org-policy overrides:
+#   - Cloud Run IAM invoker stays enforced (`argolis_require_invoker_iam = true`)
+#     using `X-Serverless-Authorization` (zero public unauthenticated IAM bindings).
+#   - Self-signed Internal Root CA + Regional SSL cert + Private Cloud DNS
+#     (`corp.internal`) for end-to-end Internal HTTPS ALB validation.
+#   - Private no-public-IP Debian 12 IAP test VM pre-installed with `agy` CLI
+#     and loopback helper systemd unit (`127.0.0.1:8787`).
+#
+# Quickstart on Cloudtop (using ADC — `gcloud auth application-default login`):
+#   cp terraform.tfvars.argolis.example terraform.tfvars
+#   # Replace <YOUR_ARGOLIS_PROJECT_ID> below, then run `deploy_argolis.sh` or:
+#   terraform init && terraform plan && terraform apply
+# ==============================================================================
+
+# --- REQUIRED: Target Argolis GCP Project & Singapore Region ---
+project_id  = "<YOUR_ARGOLIS_PROJECT_ID>"
+region      = "asia-southeast1"
+environment = "argolis"
+
+# --- REQUIRED: Artifact Registry Image URIs (Singapore) ---
+gateway_image       = "asia-southeast1-docker.pkg.dev/<YOUR_ARGOLIS_PROJECT_ID>/agy-governance/agy-litellm-gateway:main-stable"
+control_plane_image = "asia-southeast1-docker.pkg.dev/<YOUR_ARGOLIS_PROJECT_ID>/agy-governance/agy-control-plane:v1.0.0"
+
+# --- Cost-Optimized Data Layer (Zonal Cloud SQL + Basic 1 GiB Redis) ---
+pg_availability_type   = "ZONAL"
+pg_tier                = "db-custom-2-7680"
+pg_user                = "agy"
+pg_deletion_protection = false
+redis_tier             = "BASIC"
+redis_memory_size_gb   = 1
+
+# --- Argolis Zero-Override IAM & Split-Plane BigQuery Access ---
+# Keeps Cloud Run IAM invoker ON (no public IAM bindings, no Domain Restricted Sharing exceptions).
+argolis_require_invoker_iam = true
+admin_user_email            = "admin@jiratouch.altostrat.com"
+# Leave Google Groups blank in Argolis SMO (projectOwners + admin_user_email grant access).
+finops_viewer_group_email   = ""
+soc_audit_group_email       = ""
+
+# --- Self-Signed Internal PKI, Regional HTTPS ALB & Private Cloud DNS ---
+create_self_signed_internal_cert = true
+internal_alb_ssl_certificate_id  = ""
+gateway_public_url               = "https://agy-gateway.corp.internal"
+control_plane_public_url         = "https://ai-portal.corp.internal"
+
+# --- Private No-Public-IP IAP Test VM (Singapore) ---
+enable_test_vm       = true
+test_vm_zone         = "asia-southeast1-b"
+test_vm_machine_type = "e2-standard-2"
+
+# --- Guardrails & Identity (Cloud Identity / OIDC) ---
+model_armor_template_id     = "agy-enterprise-sdp-template"
+model_armor_location        = "" # Falls back to var.region ("asia-southeast1")
+prompt_audit_retention_days = 90
+idp_provider                = "gcp_cloud_identity"
+oidc_issuer_url             = "https://accounts.google.com"
+oidc_client_id              = "argolis-demo-oidc-client-id"
+
+# --- Private VPC & Proxy-Only Subnet CIDRs ---
+vpc_cidr               = "10.42.0.0/20"
+proxy_only_subnet_cidr = "10.42.240.0/23"

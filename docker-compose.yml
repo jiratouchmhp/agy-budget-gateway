@@ -1,0 +1,109 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: agy-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agy}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agy_local_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-agy_control_plane}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-agy} -d ${POSTGRES_DB:-agy_control_plane}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: agy-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - "${REDIS_PASSWORD:-agy_redis_local_dev}"
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"${REDIS_PASSWORD:-agy_redis_local_dev}\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    container_name: agy-litellm-gateway
+    restart: unless-stopped
+    ports:
+      - "${GATEWAY_PORT:-4000}:8080"
+    environment:
+      PORT: "8080"
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-agy-local-master-key}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:-salt-agy-local-dev}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agy}:${POSTGRES_PASSWORD:-agy_local_dev_password}@postgres:5432/${POSTGRES_DB:-agy_control_plane}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-agy_redis_local_dev}
+      REDIS_SSL: "false"
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-demo-project}
+      GCP_REGION: ${GCP_REGION:-us-central1}
+      MODEL_ARMOR_TEMPLATE_ID: ${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}
+      CONTROL_PLANE_PORTAL_URL: ${CONTROL_PLANE_PORTAL_URL:-http://localhost:8080}
+      BUDGET_FAIL_OPEN: ${BUDGET_FAIL_OPEN:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  control-plane:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    container_name: agy-control-plane
+    restart: unless-stopped
+    ports:
+      - "${CONTROL_PLANE_PORT:-8080}:8080"
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      HOST: "0.0.0.0"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-agy}:${POSTGRES_PASSWORD:-agy_local_dev_password}@postgres:5432/${POSTGRES_DB:-agy_control_plane}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-agy_redis_local_dev}@redis:6379
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-agy_redis_local_dev}
+      REDIS_SSL: "false"
+      LITELLM_INTERNAL_URL: http://gateway:8080
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-agy-local-master-key}
+      IDP_PROVIDER: ${IDP_PROVIDER:-entra_id}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-agy-local-dev-client}
+      GATEWAY_PUBLIC_HOST: ${GATEWAY_PUBLIC_HOST:-http://localhost:4000}
+      CONTROL_PLANE_HOST: ${CONTROL_PLANE_HOST:-http://localhost:8080}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      gateway:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pg_data:
+  redis_data:

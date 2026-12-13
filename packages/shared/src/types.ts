@@ -1,0 +1,781 @@
+/**
+ * Canonical domain interfaces for the Antigravity Enterprise Hierarchical Budget
+ * & IdP Governance Platform. Shared across Control Plane API (`@agy/api`) and
+ * Enterprise Admin Console / Developer Portal (`@agy/web`).
+ */
+
+// ---------------------------------------------------------------------------
+// Core Enumerations & Primitives
+// ---------------------------------------------------------------------------
+
+export type IdpProvider = 'entra_id' | 'gcp_cloud_identity';
+
+export type UserRole =
+  | 'developer'
+  | 'team_manager'
+  | 'bu_admin'
+  | 'org_admin'
+  | 'finops_viewer';
+
+export type UserStatus = 'active' | 'suspended' | 'offboarded';
+
+export type ScopeType = 'org' | 'bu' | 'team' | 'user';
+
+export type EnforcementScope =
+  | 'user_daily'
+  | 'user_monthly'
+  | 'team_monthly'
+  | 'bu_monthly'
+  | 'org_monthly';
+
+export type TopUpScopeType = 'user' | 'team' | 'bu';
+
+export type BudgetStatus = 'healthy' | 'alert' | 'downgraded' | 'blocked';
+
+export type BudgetDecision = 'ALLOW' | 'DOWNGRADE' | 'BLOCK';
+
+export type ModelProvider = 'google' | 'anthropic' | 'openai' | 'xai';
+
+export type ModelTier = 'flash_lite' | 'flash' | 'pro' | 'frontier';
+
+export type ModelArmorMode = 'enforce_mask' | 'observe_only' | 'disabled';
+
+export type ModelArmorVerdict = 'PASS' | 'MASKED' | 'BLOCKED';
+
+export type TopUpStatus = 'pending' | 'approved' | 'rejected' | 'expired';
+
+export type AuthPhase = 'phase1_portal' | 'phase2_broker';
+
+export type ReconciliationStatus =
+  | 'RECONCILED'
+  | 'PENDING_BILLING_EXPORT'
+  | 'MISSING_BILLING_DATA'
+  | 'RATE_DRIFT_REVIEW';
+
+export type TraceSpanStatus = 'ok' | 'warning' | 'error';
+
+export type AlertActionTaken = 'NOTIFY' | 'DOWNGRADE' | 'BLOCK';
+
+// ---------------------------------------------------------------------------
+// (a) Organizational Hierarchy CRUD & Live Tree
+// ---------------------------------------------------------------------------
+
+export interface Organization {
+  orgId: string;
+  name: string;
+  costCenter: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BusinessUnit {
+  buId: string;
+  orgId: string;
+  name: string;
+  costCenter: string | null;
+  buAdminEmail: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Team {
+  teamId: string;
+  buId: string;
+  orgId: string;
+  name: string;
+  managerEmail: string;
+  litellmTeamId: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface User {
+  userId: string;
+  idpProvider: IdpProvider;
+  idpSubject: string;
+  email: string;
+  displayName: string;
+  orgId: string;
+  buId: string;
+  teamId: string;
+  role: UserRole;
+  status: UserStatus;
+  lastIdpSyncAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateOrgInput {
+  orgId?: string;
+  name: string;
+  costCenter?: string | null;
+  monthlyUsdLimit?: number;
+}
+
+export interface UpdateOrgInput {
+  name?: string;
+  costCenter?: string | null;
+  active?: boolean;
+}
+
+export interface CreateBUInput {
+  buId?: string;
+  orgId: string;
+  name: string;
+  costCenter?: string | null;
+  buAdminEmail?: string | null;
+  monthlyUsdLimit?: number;
+}
+
+export interface UpdateBUInput {
+  name?: string;
+  costCenter?: string | null;
+  buAdminEmail?: string | null;
+  active?: boolean;
+}
+
+export interface CreateTeamInput {
+  teamId?: string;
+  orgId: string;
+  buId: string;
+  name: string;
+  managerEmail: string;
+  litellmTeamId?: string | null;
+  monthlyUsdLimit?: number;
+}
+
+export interface UpdateTeamInput {
+  buId?: string;
+  name?: string;
+  managerEmail?: string;
+  litellmTeamId?: string | null;
+  active?: boolean;
+}
+
+export interface CreateUserInput {
+  email: string;
+  displayName: string;
+  orgId: string;
+  buId: string;
+  teamId: string;
+  role?: UserRole;
+  status?: UserStatus;
+  idpProvider?: IdpProvider;
+  idpSubject?: string;
+  monthlyUsdLimit?: number;
+  dailyUsdLimit?: number | null;
+}
+
+export interface UpdateUserInput {
+  displayName?: string;
+  buId?: string;
+  teamId?: string;
+  role?: UserRole;
+  status?: UserStatus;
+}
+
+// ---------------------------------------------------------------------------
+// (b) Hierarchical Budget Policy CRUD
+// ---------------------------------------------------------------------------
+
+export interface BudgetPolicy {
+  policyId: string;
+  scopeType: ScopeType;
+  scopeId: string;
+  monthlyUsdLimit: number;
+  dailyUsdLimit: number | null;
+  alertPct1: number;
+  alertPct2: number;
+  downgradePct: number;
+  hardStopPct: number;
+  downgradeMap: Record<string, string>;
+  tempTopupUsd: number;
+  tempTopupExpiresAt: string | null;
+  resetTimezone: string;
+  updatedBy: string | null;
+  updatedAt: string;
+}
+
+export interface UpsertBudgetPolicyInput {
+  monthlyUsdLimit: number;
+  dailyUsdLimit?: number | null;
+  alertPct1?: number;
+  alertPct2?: number;
+  downgradePct?: number;
+  hardStopPct?: number;
+  downgradeMap?: Record<string, string>;
+  tempTopupUsd?: number;
+  tempTopupExpiresAt?: string | null;
+  resetTimezone?: string;
+  updatedBy?: string;
+}
+
+/** Live spend and enforcement state attached to every Org/BU/Team/User tree node. */
+export interface ScopeBudgetMetrics {
+  policy: BudgetPolicy;
+  monthlySpendUsd: number;
+  monthlySpendMicroUsd: number;
+  inflightUsd: number;
+  baseLimitUsd: number;
+  activeTopupUsd: number;
+  effectiveLimitUsd: number;
+  topupExpiresAt: string | null;
+  dailySpendUsd: number;
+  dailyLimitUsd: number | null;
+  utilizationPct: number;
+  dailyUtilizationPct: number | null;
+  status: BudgetStatus;
+  requestCount: number;
+  downgradedCount: number;
+  blockedCount: number;
+}
+
+export interface UserNode extends Omit<User, 'status'>, ScopeBudgetMetrics {
+  /** Account lifecycle state from IdP/Admin (`active` | `suspended` | `offboarded`). */
+  userStatus: UserStatus;
+  activeKeyCount: number;
+}
+
+export interface TeamNode extends Team, ScopeBudgetMetrics {
+  userCount: number;
+  users: UserNode[];
+}
+
+export interface BusinessUnitNode extends BusinessUnit, ScopeBudgetMetrics {
+  teamCount: number;
+  userCount: number;
+  teams: TeamNode[];
+}
+
+export interface OrgNode extends Organization, ScopeBudgetMetrics {
+  buCount: number;
+  teamCount: number;
+  userCount: number;
+  businessUnits: BusinessUnitNode[];
+}
+
+export interface HierarchyTreeTotals {
+  totalUsers: number;
+  activeUsers: number;
+  suspendedUsers: number;
+  offboardedUsers: number;
+  healthyCount: number;
+  alertCount: number;
+  downgradedCount: number;
+  blockedCount: number;
+}
+
+export interface HierarchyTreeResponse {
+  billingMonth: string;
+  generatedAt: string;
+  organizations: OrgNode[];
+  totals: HierarchyTreeTotals;
+}
+
+// ---------------------------------------------------------------------------
+// (c) Model Catalog & Pricing CRUD (Operations Team)
+// ---------------------------------------------------------------------------
+
+export interface ModelCatalogEntry {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  enabled: boolean;
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+  cachedInputUsdPer1m: number;
+  thinkingOutputUsdPer1m: number;
+  longContextThreshold: number;
+  longContextMultiplier: number;
+  downgradeTargetModelId: string | null;
+  updatedAt?: string;
+}
+
+export interface CreateModelCatalogInput {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  enabled?: boolean;
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+  cachedInputUsdPer1m?: number;
+  thinkingOutputUsdPer1m?: number;
+  longContextThreshold?: number;
+  longContextMultiplier?: number;
+  downgradeTargetModelId?: string | null;
+}
+
+export interface UpdateModelCatalogInput {
+  displayName?: string;
+  provider?: ModelProvider;
+  tier?: ModelTier;
+  enabled?: boolean;
+  inputUsdPer1m?: number;
+  outputUsdPer1m?: number;
+  cachedInputUsdPer1m?: number;
+  thinkingOutputUsdPer1m?: number;
+  longContextThreshold?: number;
+  longContextMultiplier?: number;
+  downgradeTargetModelId?: string | null;
+}
+
+export interface CostCalculationInput {
+  modelId: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number;
+  thinkingTokens?: number;
+  pricingEntry?: Pick<
+    ModelCatalogEntry,
+    | 'inputUsdPer1m'
+    | 'outputUsdPer1m'
+    | 'cachedInputUsdPer1m'
+    | 'thinkingOutputUsdPer1m'
+    | 'longContextThreshold'
+    | 'longContextMultiplier'
+  >;
+}
+
+export interface CostBreakdown {
+  modelId: string;
+  resolvedModelId: string;
+  costMicroUsd: number;
+  costUsd: number;
+  cacheSavingsMicroUsd: number;
+  cacheSavingsUsd: number;
+  longContextApplied: boolean;
+  multiplier: number;
+}
+
+// ---------------------------------------------------------------------------
+// (d) Operations & Guardrail Settings CRUD
+// ---------------------------------------------------------------------------
+
+export interface OpsSettings {
+  modelArmorMode: ModelArmorMode;
+  modelArmorTemplateId: string;
+  failClosedOnRedisError: boolean;
+  slackWebhookUrl: string | null;
+  teamsWebhookUrl: string | null;
+  alertEmailRecipients: string[];
+  defaultResetTimezone: string;
+  gatewayPublicHost: string;
+  controlPlaneHost: string;
+  promptAuditRetentionDays: number;
+  autoDowngradeEnabled: boolean;
+  updatedBy?: string | null;
+  updatedAt: string;
+}
+
+export interface UpdateOpsSettingsInput {
+  modelArmorMode?: ModelArmorMode;
+  modelArmorTemplateId?: string;
+  failClosedOnRedisError?: boolean;
+  slackWebhookUrl?: string | null;
+  teamsWebhookUrl?: string | null;
+  alertEmailRecipients?: string[];
+  defaultResetTimezone?: string;
+  gatewayPublicHost?: string;
+  controlPlaneHost?: string;
+  promptAuditRetentionDays?: number;
+  autoDowngradeEnabled?: boolean;
+  updatedBy?: string;
+}
+
+// ---------------------------------------------------------------------------
+// (e) Top-Up Approval & Emergency Ops Workflow
+// ---------------------------------------------------------------------------
+
+export interface TopUpRequest {
+  requestId: string;
+  requesterUserId: string;
+  requesterEmail: string;
+  requesterName: string;
+  scopeType: TopUpScopeType;
+  scopeId: string;
+  scopeName: string;
+  requestedUsd: number;
+  durationDays: number;
+  justification: string;
+  status: TopUpStatus;
+  approverEmail: string | null;
+  decisionNote: string | null;
+  decidedAt: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export interface CreateTopUpInput {
+  requesterUserId?: string;
+  scopeType: TopUpScopeType;
+  scopeId: string;
+  requestedUsd: number;
+  durationDays?: number;
+  justification: string;
+}
+
+export interface DecideTopUpInput {
+  decision: 'approved' | 'rejected';
+  approverEmail?: string;
+  decisionNote?: string;
+}
+
+export interface EmergencyTopUpInput {
+  scopeType: ScopeType;
+  scopeId: string;
+  amountUsd: number;
+  durationDays?: number;
+  reason?: string;
+  operatorEmail?: string;
+}
+
+// ---------------------------------------------------------------------------
+// (f) Identity & Access (Entra ID + GCP Cloud Identity)
+// ---------------------------------------------------------------------------
+
+export interface IdpConfig {
+  activeProvider: IdpProvider;
+  entraTenantId: string;
+  entraClientId: string;
+  entraIssuerUrl: string;
+  gcpClientId: string;
+  gcpDomain: string;
+  syncIntervalMinutes: number;
+  lastSyncAt: string | null;
+  autoOffboardEnabled: boolean;
+  updatedAt: string;
+}
+
+export interface UpdateIdpConfigInput {
+  activeProvider?: IdpProvider;
+  entraTenantId?: string;
+  entraClientId?: string;
+  entraIssuerUrl?: string;
+  gcpClientId?: string;
+  gcpDomain?: string;
+  syncIntervalMinutes?: number;
+  autoOffboardEnabled?: boolean;
+}
+
+export interface IdpGroupMapping {
+  mappingId: string;
+  idpProvider: IdpProvider;
+  idpGroupId: string;
+  idpGroupName: string;
+  orgId: string;
+  buId: string;
+  buName?: string;
+  teamId: string;
+  teamName?: string;
+  assignedRole: UserRole;
+  priority: number;
+  createdAt?: string;
+}
+
+export interface CreateIdpGroupMappingInput {
+  idpProvider: IdpProvider;
+  idpGroupId: string;
+  idpGroupName: string;
+  orgId: string;
+  buId: string;
+  teamId: string;
+  assignedRole?: UserRole;
+  priority?: number;
+}
+
+export interface UpdateIdpGroupMappingInput {
+  idpGroupName?: string;
+  buId?: string;
+  teamId?: string;
+  assignedRole?: UserRole;
+  priority?: number;
+}
+
+export interface IssuedKey {
+  keyId: string;
+  userId: string;
+  userEmail?: string;
+  keyPrefix: string;
+  litellmKeyHash: string;
+  keyAlias: string;
+  authPhase: AuthPhase;
+  expiresAt: string;
+  revokedAt: string | null;
+  revokedReason: string | null;
+  createdAt: string;
+}
+
+export interface ResolvedUserHierarchy {
+  orgId: string;
+  buId: string;
+  teamId: string;
+  userId: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+}
+
+export interface IssueKeyInput {
+  userId: string;
+  alias?: string;
+  durationDays?: number;
+}
+
+export interface IssueKeyResponse {
+  keyId: string;
+  apiKey: string;
+  keyPrefix: string;
+  keyAlias: string;
+  authPhase: 'phase1_portal';
+  expiresAt: string;
+  hierarchy: ResolvedUserHierarchy;
+}
+
+export interface TokenExchangeInput {
+  oidcToken?: string;
+  userId?: string;
+  email?: string;
+  idpProvider?: IdpProvider;
+}
+
+export interface TokenExchangeResponse {
+  keyId: string;
+  ephemeralKey: string;
+  keyPrefix: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  authPhase: 'phase2_broker';
+  hierarchy: ResolvedUserHierarchy;
+}
+
+export interface RevokeUserInput {
+  reason?: string;
+  offboard?: boolean;
+}
+
+export interface RevokeUserResponse {
+  userId: string;
+  email: string;
+  status: UserStatus;
+  revokedKeysCount: number;
+  revokedAt: string;
+  reason: string;
+}
+
+export interface IdpSyncResult {
+  provider: IdpProvider;
+  syncedAt: string;
+  usersChecked: number;
+  usersUpdated: number;
+  usersOffboarded: number;
+  keysRevoked: number;
+}
+
+// ---------------------------------------------------------------------------
+// (g) Split-Plane Observability, Overview Stats & Live Gateway Simulation
+// ---------------------------------------------------------------------------
+
+/** Plane A: Metadata-only FinOps & chargeback event (strictly zero prompt/response bodies). */
+export interface FinOpsEvent {
+  eventId: string;
+  requestId: string;
+  traceId: string;
+  eventTs: string;
+  orgId: string;
+  buId: string;
+  teamId: string;
+  userId: string;
+  userEmail: string;
+  clientSurface: string;
+  requestedModel: string;
+  servedModel: string;
+  provider: ModelProvider;
+  budgetAction: BudgetDecision;
+  triggeredScope: EnforcementScope | null;
+  wasDowngraded: boolean;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  costMicroUsd: number;
+  estimatedUsd: number;
+  cacheSavingsUsd: number;
+  latencyMs: number;
+  httpStatus: number;
+}
+
+/** Plane B: SOC prompt & response audit record (CMEK restricted, Model Armor SDP redacted). */
+export interface SocAuditEvent {
+  auditId: string;
+  requestId: string;
+  traceId: string;
+  eventTs: string;
+  userEmail: string;
+  buId: string;
+  teamId: string;
+  servedModel: string;
+  modelArmorVerdict: ModelArmorVerdict;
+  detectedFindings: string[];
+  redactedPromptJson: string;
+  redactedResponseText: string;
+  clientIpHash: string | null;
+}
+
+/** OpenTelemetry waterfall span for gateway request tracing. */
+export interface TraceSpan {
+  spanId: string;
+  traceId: string;
+  parentSpanId: string | null;
+  name: string;
+  service: string;
+  startOffsetMs: number;
+  durationMs: number;
+  status: TraceSpanStatus;
+  attributes: Record<string, string | number | boolean>;
+}
+
+export interface TraceDetailResponse {
+  traceId: string;
+  requestId: string;
+  totalDurationMs: number;
+  spans: TraceSpan[];
+}
+
+export interface BudgetAlertEvent {
+  alertId: string;
+  eventTs: string;
+  scopeType: EnforcementScope;
+  scopeId: string;
+  scopeName: string;
+  thresholdPct: number;
+  actualPct: number;
+  spendUsd: number;
+  effectiveLimitUsd: number;
+  requestedModel: string;
+  actionTaken: AlertActionTaken;
+  userEmail: string | null;
+  acknowledged: boolean;
+}
+
+export interface DailySpendPoint {
+  date: string;
+  firstPartyUsd: number;
+  thirdPartyUsd: number;
+  cacheSavingsUsd: number;
+  totalUsd: number;
+  requestCount: number;
+}
+
+export interface ModelSpendBreakdown {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  isFirstParty: boolean;
+  requestCount: number;
+  inputTokens: number;
+  cachedTokens: number;
+  outputTokens: number;
+  spendUsd: number;
+  sharePct: number;
+}
+
+export interface BillingReconciliationRow {
+  usageDate: string;
+  gatewayEstimatedUsd: number;
+  gcpBilledNetUsd: number | null;
+  varianceUsd: number | null;
+  variancePct: number | null;
+  status: ReconciliationStatus;
+}
+
+export interface OverviewKpis {
+  monthlySpendUsd: number;
+  orgMonthlyLimitUsd: number;
+  orgUtilizationPct: number;
+  activeDowngradesCount: number;
+  activeBlocksCount: number;
+  pendingTopupsCount: number;
+  cacheSavingsUsd: number;
+  cacheHitRatePct: number;
+  totalRequestsMonth: number;
+  reconciliationStatus: ReconciliationStatus;
+  reconciliationDriftPct: number;
+}
+
+export interface OverviewStats {
+  billingMonth: string;
+  generatedAt: string;
+  kpis: OverviewKpis;
+  dailySeries: DailySpendPoint[];
+  modelBreakdown: ModelSpendBreakdown[];
+  reconciliationRows: BillingReconciliationRow[];
+  recentAlerts: BudgetAlertEvent[];
+  pendingTopups: TopUpRequest[];
+}
+
+export interface ScopeCheckSnapshot {
+  scope: EnforcementScope;
+  scopeId: string;
+  scopeName: string;
+  spendBeforeUsd: number;
+  spendAfterUsd: number;
+  effectiveLimitUsd: number;
+  pctBefore: number;
+  pctAfter: number;
+  status: BudgetStatus;
+}
+
+export interface GatewaySimulateRequest {
+  userId: string;
+  apiKey?: string;
+  modelId: string;
+  prompt: string;
+  simulatedInputTokens?: number;
+  simulatedCachedTokens?: number;
+  simulatedOutputTokens?: number;
+  simulatedThinkingTokens?: number;
+  clientSurface?: string;
+  stream?: boolean;
+}
+
+export interface GatewaySimulateResult {
+  requestId: string;
+  traceId: string;
+  httpStatus: number;
+  budgetAction: BudgetDecision;
+  triggeredScope: EnforcementScope | null;
+  requestedModel: string;
+  servedModel: string;
+  wasDowngraded: boolean;
+  responseHeaders: Record<string, string>;
+  modelArmorVerdict: ModelArmorVerdict;
+  detectedFindings: string[];
+  redactedPrompt: string;
+  responseText: string;
+  errorMessage: string | null;
+  usage: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    thinkingTokens: number;
+    costMicroUsd: number;
+    estimatedUsd: number;
+    cacheSavingsUsd: number;
+  };
+  latencyMs: number;
+  scopes: ScopeCheckSnapshot[];
+  alertsEmitted: BudgetAlertEvent[];
+  spans: TraceSpan[];
+}
+
+export interface ApiErrorResponse {
+  error: string;
+  code?: string;
+  details?: unknown;
+}

@@ -1,0 +1,25 @@
+{
+  "name": "agy-budget-gateway-handover",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity Enterprise Hierarchical Budget & IdP Governance Platform",
+  "engines": {
+    "node": ">=24.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @agy/shared build && concurrently -k -n api,web -c cyan,green \"pnpm dev:api\" \"pnpm dev:web\"",
+    "dev:api": "pnpm --filter @agy/api dev",
+    "dev:web": "pnpm --filter @agy/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r --if-present test",
+    "test:py": "python3 -m unittest discover -s gateway/tests -v && python3 -m unittest discover -s client/loopback_helper/tests -v",
+    "clean": "pnpm -r --if-present clean && rm -rf .data"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2"
+  }
+}

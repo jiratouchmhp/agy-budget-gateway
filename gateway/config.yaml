@@ -1,0 +1,129 @@
+# LiteLLM OSS Gateway Configuration for Google Antigravity -> Agent Platform (Model Garden)
+# Wire Protocol: Native Google GenAI (/v1beta/models/{model}:streamGenerateContent?alt=sse)
+# Upstream Auth: Cloud Run Service Account ADC (roles/aiplatform.user) — zero static GCP keys
+
+model_list:
+  # --- 1P Google Gemini Models on Agent Platform (GA + Preview) ---
+  - model_name: gemini-2.5-flash
+    litellm_params:
+      model: vertex_ai/gemini-2.5-flash
+      vertex_project: os.environ/GCP_PROJECT_ID
+      vertex_location: global
+
+  - model_name: gemini-2.5-pro
+    litellm_params:
+      model: vertex_ai/gemini-2.5-pro
+      vertex_project: os.environ/GCP_PROJECT_ID
+      vertex_location: global
+
+  - model_name: gemini-3.8-flash
+    litellm_params:
+      model: vertex_ai/gemini-3.8-flash
+      vertex_project: os.environ/GCP_PROJECT_ID
+      vertex_location: global
+
+  - model_name: gemini-3.1-flash-lite
+    litellm_params:
+      model: vertex_ai/gemini-3.1-flash-lite
+      vertex_project: os.environ/GCP_PROJECT_ID
+      vertex_location: global
+
+  - model_name: gemini-3.1-pro-preview
+    litellm_params:
+      model: vertex_ai/gemini-3.1-pro-preview
+      vertex_project: os.environ/GCP_PROJECT_ID
+      vertex_location: global
+
+  - model_name: gemini-4-argon
+    litellm_params:
+      model: vertex_ai/gemini-4-argon
+      vertex_project: os.environ/GCP_PROJECT_ID
+      vertex_location: global
+
+  # --- 3P Partner Models on Vertex AI Model Garden (Enable in Model Garden first) ---
+  - model_name: claude-opus-5-5
+    litellm_params:
+      model: vertex_ai/claude-opus-5-5
+      vertex_project: os.environ/GCP_PROJECT_ID
+      vertex_location: global
+
+  - model_name: claude-sonnet-5-5
+    litellm_params:
+      model: vertex_ai/claude-sonnet-5-5
+      vertex_project: os.environ/GCP_PROJECT_ID
+      vertex_location: global
+
+  - model_name: gpt-6-2-astra
+    litellm_params:
+      model: vertex_ai/openai/gpt-6.2-astra
+      vertex_project: os.environ/GCP_PROJECT_ID
+      vertex_location: global
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 2
+  timeout: 3600 # Align with Cloud Run 60-minute streaming timeout
+  allowed_fails: 3
+  cooldown_time: 30
+  # Map Antigravity thinking-tier suffixes & shorthand aliases cleanly
+  model_group_alias:
+    gemini-2.5-flash-low: gemini-2.5-flash
+    gemini-2.5-flash-medium: gemini-2.5-flash
+    gemini-2.5-flash-high: gemini-2.5-flash
+    gemini-2.5-pro-low: gemini-2.5-pro
+    gemini-2.5-pro-medium: gemini-2.5-pro
+    gemini-2.5-pro-high: gemini-2.5-pro
+    gemini-3.8-flash-low: gemini-3.8-flash
+    gemini-3.8-flash-medium: gemini-3.8-flash
+    gemini-3.8-flash-high: gemini-3.8-flash
+    gemini-4-argon-low: gemini-4-argon
+    gemini-4-argon-medium: gemini-4-argon
+    gemini-4-argon-high: gemini-4-argon
+    opus-5-5: claude-opus-5-5
+    claude-opus-5-5-thinking: claude-opus-5-5
+    sonnet-5-5: claude-sonnet-5-5
+  # Provider reliability fallbacks (separate from 90% budget downgrade in callbacks.py)
+  fallbacks:
+    - gemini-2.5-pro: ["gemini-2.5-flash"]
+    - gemini-4-argon: ["gemini-3.1-pro-preview", "gemini-3.8-flash"]
+    - claude-opus-5-5: ["claude-sonnet-5-5"]
+
+# --- Inline Google Cloud Model Armor Guardrail (Requires LiteLLM >= v1.101.0 for streaming SDP) ---
+guardrails:
+  - guardrail_name: gcp-model-armor-sdp
+    litellm_params:
+      guardrail: model_armor
+      mode: ["pre_call", "post_call"]
+      template_id: os.environ/MODEL_ARMOR_TEMPLATE_ID
+      project_id: os.environ/GCP_PROJECT_ID
+      location: os.environ/MODEL_ARMOR_LOCATION
+      mask_request_content: true
+      mask_response_content: true
+      fail_on_error: true
+      sanitize_error_detail: true
+      skip_unscannable_attachments: true
+      default_on: true
+
+litellm_settings:
+  drop_params: true
+  modify_params: true
+  set_verbose: false
+  # 1. AntigravityCompatCallback: protojson normalization + User-Agent/X-Goog-Api-Client preservation
+  # 2. HierarchicalBudgetCallback: atomic Redis Org/BU/Team/User caps, 90% downgrade, split-plane BQ logs
+  # 3. otel: OTLP trace spans to local Cloud Run sidecar -> Google Cloud Trace
+  callbacks:
+    - callbacks.antigravity_compat
+    - callbacks.hierarchical_budget
+    - otel
+  # Prevent raw prompt/completion bodies from leaking into Cloud Trace spans
+  turn_off_message_logging: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  redis_host: os.environ/REDIS_HOST
+  redis_port: os.environ/REDIS_PORT
+  redis_password: os.environ/REDIS_PASSWORD
+  store_model_in_db: false
+  # Return HTTP 429 on budget exhaustion so Antigravity surfaces standard quota messaging
+  budget_exceeded_status_code: 429
