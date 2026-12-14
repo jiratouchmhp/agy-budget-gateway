@@ -91,6 +91,21 @@ export const AlertActionTakenSchema = z.enum(['NOTIFY', 'DOWNGRADE', 'BLOCK']);
 
 export const ExecutionModeSchema = z.enum(['live_gateway', 'local_dev']);
 
+export const TelemetrySourceIdSchema = z.enum([
+  'all',
+  'custom_logs',
+  'litellm',
+  'antigravity_direct',
+]);
+
+export const ConcreteTelemetrySourceIdSchema = z.enum([
+  'custom_logs',
+  'litellm',
+  'antigravity_direct',
+]);
+
+export const DirectAuthMethodSchema = z.enum(['gateway_key', 'cloud_identity', 'wif']);
+
 const SlugIdSchema = z
   .string()
   .trim()
@@ -402,6 +417,7 @@ export const OverviewQuerySchema = z.object({
   range: UsageTimeRangeSchema.default('14d'),
   scopeType: z.enum(['org', 'bu', 'team']).optional(),
   scopeId: z.string().trim().min(1).max(128).optional(),
+  source: TelemetrySourceIdSchema.default('all'),
 });
 
 export const PaginatedUsersQuerySchema = z.object({
@@ -422,6 +438,7 @@ export const UsageAnalyticsQuerySchema = z.object({
   scopeType: ScopeTypeSchema.optional(),
   scopeId: z.string().trim().min(1).max(128).optional(),
   range: UsageTimeRangeSchema.default('mtd'),
+  source: TelemetrySourceIdSchema.default('all'),
   provider: z.enum(['all', 'google', 'anthropic', 'openai', 'xai']).default('all'),
   modelId: z.string().trim().max(128).optional(),
   clientSurface: z.string().trim().max(64).optional(),
@@ -557,6 +574,8 @@ export const OpsSettingsSchema = z.object({
   promptAuditRetentionDays: z.number().int().min(1).max(3650),
   autoDowngradeEnabled: z.boolean(),
   bqBillingExportTable: z.string().nullable().default(null),
+  bqAgyVertexDirectTable: z.string().nullable().optional().default(null),
+  bqAgyVertexAuditTable: z.string().nullable().optional().default(null),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -574,7 +593,14 @@ export const UpdateOpsSettingsInputSchema = z.object({
   promptAuditRetentionDays: z.number().int().min(1).max(3650).optional(),
   autoDowngradeEnabled: z.boolean().optional(),
   bqBillingExportTable: OptionalNullableBigQueryTableSchema.optional(),
+  bqAgyVertexDirectTable: OptionalNullableBigQueryTableSchema.optional(),
+  bqAgyVertexAuditTable: OptionalNullableBigQueryTableSchema.optional(),
   updatedBy: z.string().trim().max(120).optional(),
+});
+
+export const TestTelemetrySourceInputSchema = z.object({
+  source: ConcreteTelemetrySourceIdSchema,
+  tableFqn: OptionalNullableBigQueryTableSchema.optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -1160,6 +1186,8 @@ export const OpsCapabilitiesSchema = z.object({
   bootstrapAdminRetired: z.boolean(),
   controlPlaneServiceAccountEmail: z.string().nullable(),
   gcpProjectId: z.string().nullable().optional(),
+  directVertexPaygConfigured: z.boolean().optional(),
+  billingModel: z.literal('vertex_payg').optional(),
 });
 
 export const MdmConfigProfileSchema = z.enum(['phase1', 'phase2', 'direct_paygo']);

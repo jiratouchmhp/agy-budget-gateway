@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { AntigravityLogo } from '../components/icons/BrandIcons';
 import type {
   DiscoveredIdpGroup,
   IdpProvider,
@@ -1149,18 +1150,8 @@ export function OnboardingWizardPage({
       <header className="sticky top-0 z-20 border-b border-border bg-surface/95 backdrop-blur-xs">
         <div className="mx-auto flex max-w-[1160px] flex-wrap items-center justify-between gap-3 px-5 py-3.5 lg:px-8">
           <div className="flex items-center gap-3">
-            <span className="flex h-8 w-8 items-center justify-center rounded-md bg-accent text-white">
-              <svg
-                viewBox="0 0 24 24"
-                className="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.1"
-              >
-                <path d="M4 18L12 5L20 18" strokeLinecap="round" strokeLinejoin="round" />
-                <path d="M7.5 14H16.5" strokeLinecap="round" />
-                <path d="M5 18H19" strokeLinecap="round" />
-              </svg>
+            <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-card shadow-2xs">
+              <AntigravityLogo size={22} />
             </span>
             <div>
               <div className="flex flex-wrap items-center gap-2">

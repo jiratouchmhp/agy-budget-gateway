@@ -5,6 +5,7 @@ import {
   DirectPaygoMdmQuerySchema,
   GCP_PROJECT_ID_REGEX,
   ModelLiveTestInputSchema,
+  TestTelemetrySourceInputSchema,
   UpdateModelCatalogInputSchema,
   UpdateOpsSettingsInputSchema,
   computeCostBreakdown,
@@ -16,6 +17,7 @@ import {
   type ModelCatalogEntry,
   type ModelLiveTestResponse,
   type OpsCapabilities,
+  type TestTelemetrySourceResponse,
   type User,
 } from '@agy/shared';
 import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
@@ -61,6 +63,15 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
   const billingExportConfigured = Boolean(
     (opsSettings.bqBillingExportTable || services.config.bqBillingExportTable || '').trim(),
   );
+  const directVertexPaygConfigured = Boolean(
+    (
+      opsSettings.bqAgyVertexDirectTable ||
+      services.config.bqAgyVertexDirectTable ||
+      opsSettings.bqAgyVertexAuditTable ||
+      services.config.bqAgyVertexAuditTable ||
+      ''
+    ).trim(),
+  );
   const oidcCfg = resolveOidcClientConfig(idpConfig, services.config);
   const oidcSsoReady = Boolean(
     oidcCfg &&
@@ -87,6 +98,8 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
     controlPlaneServiceAccountEmail,
     gcpProjectId: resolveDeploymentGcpProjectId(services),
+    directVertexPaygConfigured,
+    billingModel: 'vertex_payg',
   };
 }
 
@@ -385,6 +398,115 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const updated = await services.repo.upsertOpsSettings(input);
     await services.budgetEngine.syncOpsSettingsToRedis(updated);
     return updated;
+  });
+
+  /**
+   * Validates live connectivity for any of the 3 Vertex AI Consumption PAYG telemetry sources:
+   * - `custom_logs`: Plane A BigQuery FinOps table or local SQL repository
+   * - `litellm`: LiteLLM OSS `/user/daily/activity/aggregated` & `/team/list`
+   * - `antigravity_direct`: Direct Vertex AI PAYG Request-Response or Data Access Audit BigQuery table
+   */
+  app.post('/api/v1/ops/test-telemetry-source', async (req, reply) => {
+    const input = parseOrReply(TestTelemetrySourceInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    if (input.source === 'custom_logs') {
+      const target = services.bqTelemetry.finopsTableFqn;
+      if (target) {
+        const res = await services.bqTelemetry.testTableAccess(target);
+        const out: TestTelemetrySourceResponse = {
+          ok: res.ok,
+          source: 'custom_logs',
+          status: res.ok ? 'live' : 'degraded',
+          billingModel: 'vertex_payg',
+          target,
+          rowCountSampled: res.rowCountSampled,
+          message: res.message,
+        };
+        return out;
+      }
+      const ok = await services.repo.ping();
+      const out: TestTelemetrySourceResponse = {
+        ok,
+        source: 'custom_logs',
+        status: ok ? 'live' : 'degraded',
+        billingModel: 'vertex_payg',
+        target: `${services.repo.driver}:finops_events`,
+        message: ok
+          ? `Control Plane ${services.repo.driver} FinOps store is reachable (Vertex AI PAYG).`
+          : `Control Plane ${services.repo.driver} FinOps store ping failed.`,
+      };
+      return out;
+    }
+
+    if (input.source === 'litellm') {
+      if (!services.litellmClient.isRemote) {
+        const out: TestTelemetrySourceResponse = {
+          ok: false,
+          source: 'litellm',
+          status: 'not_configured',
+          billingModel: 'vertex_payg',
+          target: null,
+          message: 'LITELLM_INTERNAL_URL is not configured on this Control Plane instance.',
+        };
+        return out;
+      }
+      const today = new Date().toISOString().slice(0, 10);
+      const act = await services.litellmClient.getNativeDailyActivityBuckets({
+        startDate: today,
+        endDate: today,
+        primaryOrgId: 'org-enterprise',
+      });
+      const out: TestTelemetrySourceResponse = {
+        ok: act.summary.connected && !act.error,
+        source: 'litellm',
+        status: act.summary.connected && !act.error ? 'live' : 'degraded',
+        billingModel: 'vertex_payg',
+        target: services.config.litellmInternalUrl,
+        rowCountSampled: act.buckets.length,
+        message:
+          act.summary.connected && !act.error
+            ? `Connected to LiteLLM OSS (${act.summary.syncedTeamsCount} team(s), ${act.summary.litellmRequests ?? 0} request(s) today).`
+            : (act.error ?? 'Unable to reach LiteLLM OSS telemetry API.'),
+      };
+      return out;
+    }
+
+    // Source 3: Direct Vertex AI PAYG (Cloud Identity / BYOID WIF)
+    const candidateTable = (
+      input.tableFqn ||
+      opsSettings.bqAgyVertexDirectTable ||
+      services.config.bqAgyVertexDirectTable ||
+      opsSettings.bqAgyVertexAuditTable ||
+      services.config.bqAgyVertexAuditTable ||
+      ''
+    ).trim();
+
+    if (!candidateTable) {
+      const out: TestTelemetrySourceResponse = {
+        ok: false,
+        source: 'antigravity_direct',
+        status: 'not_configured',
+        billingModel: 'vertex_payg',
+        target: null,
+        message:
+          'No Direct Vertex AI PAYG BigQuery table configured yet. Provide a Vertex AI Request-Response or aiplatform.googleapis.com Audit Sink table FQN.',
+      };
+      return out;
+    }
+
+    const res = await services.bqTelemetry.testTableAccess(candidateTable);
+    const out: TestTelemetrySourceResponse = {
+      ok: res.ok,
+      source: 'antigravity_direct',
+      status: res.ok ? 'live' : 'degraded',
+      billingModel: 'vertex_payg',
+      target: candidateTable,
+      rowCountSampled: res.rowCountSampled,
+      message: res.message,
+    };
+    return out;
   });
 
   // -------------------------------------------------------------------------

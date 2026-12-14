@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import type {
+  ConcreteTelemetrySourceId,
   DirectPaygoLocation,
   MdmConfigProfile,
   ModelArmorMode,
   OpsCapabilities,
   OpsSettings,
+  TestTelemetrySourceResponse,
 } from '@agy/shared';
 import {
   AlertTriangle,
@@ -18,7 +20,13 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import { getMdmConfig, getOpsSettings, updateOpsSettings } from '../api/client';
+import {
+  getMdmConfig,
+  getOpsSettings,
+  testTelemetrySource,
+  updateOpsSettings,
+} from '../api/client';
+import { AntigravityLogo } from '../components/icons/BrandIcons';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { StatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
@@ -84,6 +92,13 @@ export function OpsSettingsPage({
   const [controlPlaneHost, setControlPlaneHost] = useState('');
   const [defaultResetTimezone, setDefaultResetTimezone] = useState('UTC');
   const [bqBillingExportTable, setBqBillingExportTable] = useState('');
+  const [bqAgyVertexDirectTable, setBqAgyVertexDirectTable] = useState('');
+  const [bqAgyVertexAuditTable, setBqAgyVertexAuditTable] = useState('');
+  const [testingSource, setTestingSource] = useState<ConcreteTelemetrySourceId | null>(null);
+  const [sourceTestResults, setSourceTestResults] = useState<
+    Partial<Record<ConcreteTelemetrySourceId, TestTelemetrySourceResponse>>
+  >({});
+  const [copiedSinkCmd, setCopiedSinkCmd] = useState(false);
 
   // Live MDM Generator state
   const [mdmPhase, setMdmPhase] = useState<MdmPhase>('phase1');
@@ -151,6 +166,8 @@ export function OpsSettingsPage({
       setControlPlaneHost(s.controlPlaneHost);
       setDefaultResetTimezone(s.defaultResetTimezone);
       setBqBillingExportTable(s.bqBillingExportTable ?? '');
+      setBqAgyVertexDirectTable(s.bqAgyVertexDirectTable ?? '');
+      setBqAgyVertexAuditTable(s.bqAgyVertexAuditTable ?? '');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load Ops settings');
     } finally {
@@ -188,6 +205,8 @@ export function OpsSettingsPage({
         controlPlaneHost: controlPlaneHost.trim(),
         defaultResetTimezone,
         bqBillingExportTable: bqBillingExportTable.trim() || null,
+        bqAgyVertexDirectTable: bqAgyVertexDirectTable.trim() || null,
+        bqAgyVertexAuditTable: bqAgyVertexAuditTable.trim() || null,
         updatedBy: operatorEmail ?? 'ops-console',
       });
       setSettings(updated);
@@ -231,6 +250,40 @@ export function OpsSettingsPage({
     setCopiedCmd(true);
     window.setTimeout(() => setCopiedCmd(false), 1800);
   }
+
+  async function handleTestTelemetrySource(
+    src: ConcreteTelemetrySourceId,
+    tableFqn?: string,
+  ) {
+    setTestingSource(src);
+    try {
+      const res = await testTelemetrySource({
+        source: src,
+        ...(tableFqn !== undefined ? { tableFqn: tableFqn.trim() || null } : {}),
+      });
+      setSourceTestResults((prev) => ({ ...prev, [src]: res }));
+      pushToast({
+        variant: res.ok ? 'success' : 'warning',
+        title: res.ok ? `${src} connection verified` : `${src} check needs attention`,
+        description: res.message,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Telemetry test failed',
+        description: err instanceof Error ? err.message : 'Unable to probe telemetry source',
+      });
+    } finally {
+      setTestingSource(null);
+    }
+  }
+
+  const sinkProject = capabilities?.gcpProjectId || '<YOUR_GCP_PROJECT_ID>';
+  const vertexAuditSinkCommand = `gcloud logging sinks create agy-vertex-payg-direct-sink \\
+  bigquery.googleapis.com/projects/${sinkProject}/datasets/ag_finops \\
+  --project=${sinkProject} \\
+  --use-partitioned-tables \\
+  --log-filter='protoPayload.serviceName="aiplatform.googleapis.com" AND protoPayload.methodName:("GenerateContent" OR "RawPredict") AND NOT protoPayload.authenticationInfo.principalEmail:"agy-gateway-sa"'`;
 
   if (loading && !settings) return <LoadingLedger rows={6} />;
   if (error && !settings) return <ErrorBanner message={error} onRetry={() => void loadSettings()} />;
@@ -635,6 +688,155 @@ export function OpsSettingsPage({
             <p className="ledger-hint">
               Optional — leave blank to display Export Not Configured on Overview with zero synthetic data.
             </p>
+          </div>
+
+          {/* 3-Source Vertex AI Consumption PAYG Telemetry Connectors */}
+          <div className="space-y-4 rounded-xl border border-border bg-canvas/70 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AntigravityLogo size={18} />
+                <div>
+                  <h3 className="text-[13.5px] font-semibold text-ink-primary">
+                    3-Source Antigravity Telemetry (Consumption PAYG · Vertex AI)
+                  </h3>
+                  <p className="text-[11.5px] text-ink-secondary">
+                    Combines Gateway Custom Logs + LiteLLM Native cross-check + Direct Vertex AI PAYG (Cloud Identity / BYOID WIF). Excludes Gateway SA automatically to prevent double-counting. No Gemini Enterprise license native models required.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={testingSource !== null}
+                  onClick={() => void handleTestTelemetrySource('custom_logs')}
+                  className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
+                >
+                  {testingSource === 'custom_logs' ? 'Testing…' : 'Test Custom Logs'}
+                </button>
+                <button
+                  type="button"
+                  disabled={testingSource !== null}
+                  onClick={() => void handleTestTelemetrySource('litellm')}
+                  className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
+                >
+                  {testingSource === 'litellm' ? 'Testing…' : 'Test LiteLLM'}
+                </button>
+              </div>
+            </div>
+
+            {(['custom_logs', 'litellm', 'antigravity_direct'] as const).some(
+              (k) => sourceTestResults[k],
+            ) ? (
+              <div className="space-y-1.5">
+                {(['custom_logs', 'litellm', 'antigravity_direct'] as const).map((k) => {
+                  const res = sourceTestResults[k];
+                  if (!res) return null;
+                  return (
+                    <div
+                      key={k}
+                      className={`rounded-lg border px-3 py-2 text-[11.5px] ${
+                        res.ok
+                          ? 'border-status-healthy-border bg-status-healthy-bg/60 text-status-healthy'
+                          : 'border-status-alert-border bg-status-alert-bg/60 text-status-alert'
+                      }`}
+                    >
+                      <strong className="uppercase">{k}</strong>: {res.message}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="ops-bq-vertex-direct-table"
+                  className="ledger-label"
+                >
+                  Source 3A — Vertex AI PAYG Request-Response BigQuery Table (Primary)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="ops-bq-vertex-direct-table"
+                    data-testid="ops-bq-vertex-direct-table"
+                    type="text"
+                    placeholder="your-project.ag_finops.vertex_request_response_logging"
+                    value={bqAgyVertexDirectTable}
+                    onChange={(e) => setBqAgyVertexDirectTable(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingSource !== null || !bqAgyVertexDirectTable.trim()}
+                    onClick={() =>
+                      void handleTestTelemetrySource('antigravity_direct', bqAgyVertexDirectTable)
+                    }
+                    className="ledger-btn-secondary shrink-0 px-3 text-xs"
+                  >
+                    {testingSource === 'antigravity_direct' ? 'Testing…' : 'Test'}
+                  </button>
+                </div>
+                <p className="ledger-hint">
+                  Captures exact 4-way token usageMetadata (input, cached, output, thinking) for direct Cloud Identity / WIF Vertex AI PAYG users.
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="ops-bq-vertex-audit-table"
+                  className="ledger-label"
+                >
+                  Source 3B — Vertex AI Data Access Audit Sink Table (Optional Fallback)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="ops-bq-vertex-audit-table"
+                    data-testid="ops-bq-vertex-audit-table"
+                    type="text"
+                    placeholder="your-project.ag_finops.cloudaudit_googleapis_com_data_access"
+                    value={bqAgyVertexAuditTable}
+                    onChange={(e) => setBqAgyVertexAuditTable(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                  <button
+                    type="button"
+                    disabled={testingSource !== null || !bqAgyVertexAuditTable.trim()}
+                    onClick={() =>
+                      void handleTestTelemetrySource('antigravity_direct', bqAgyVertexAuditTable)
+                    }
+                    className="ledger-btn-secondary shrink-0 px-3 text-xs"
+                  >
+                    Test
+                  </button>
+                </div>
+                <p className="ledger-hint">
+                  Reads aiplatform.googleapis.com audit logs to attribute Cloud Identity emails &amp; WIF workforcePools subjects when Request-Response logging is off.
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-border bg-surface p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11.5px] font-medium text-ink-secondary">
+                  Quick setup: export Direct Vertex AI PAYG Audit Logs to BigQuery (excludes Gateway SA)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(vertexAuditSinkCommand);
+                    setCopiedSinkCmd(true);
+                    window.setTimeout(() => setCopiedSinkCmd(false), 1800);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[11px] font-medium text-ink-secondary hover:bg-surface-hover"
+                >
+                  {copiedSinkCmd ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  {copiedSinkCmd ? 'Copied' : 'Copy gcloud'}
+                </button>
+              </div>
+              <pre className="mt-2 overflow-x-auto rounded-md bg-canvas p-2.5 font-mono-tabular text-[11px] leading-relaxed text-ink-primary">
+                {vertexAuditSinkCommand}
+              </pre>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">

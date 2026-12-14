@@ -13,9 +13,13 @@ import {
   IdpSyncResultSchema,
   ModelLiveTestResponseSchema,
   OpsCapabilitiesSchema,
+  computeActivityHeatmapAndStreaks,
   computeCostBreakdown,
   computeDowngradeSavingsMicroUsd,
+  computeOhlcCandles,
+  computeThroughputRates,
   isSafeHttpsIssuerUrl,
+  parseWifOrCloudIdentityPrincipal,
   resolveModelAlias,
   type TraceDetailResponse,
   type User,
@@ -4727,6 +4731,499 @@ describe('Production Hardening', () => {
         expect(usage.byChildScope.length).toBeLessThanOrEqual(5);
         expect(usage.byChildScope.length).toBeGreaterThan(0);
         expect(usage.hourlySeries.length).toBe(24);
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // 14. 3-Source Vertex AI Consumption PAYG Telemetry & Token Monitor Metrics
+  // -------------------------------------------------------------------------
+  describe('3-Source Vertex AI Consumption PAYG Telemetry & Token Monitor Math', () => {
+    it('canonicalizes Antigravity route aliases and computes additive velocity, 5-level heatmap, OHLC, and WIF principals', () => {
+      // Antigravity aliases from token-monitor + Vertex publisher resource paths
+      expect(resolveModelAlias('gemini-flash-worker-agy')).toBe('gemini-4-hydrogen');
+      expect(resolveModelAlias('gemini-pro-orchestrator-neon')).toBe('gemini-4-neon');
+      expect(resolveModelAlias('gemini-pro-orchestrator-argon')).toBe('gemini-4-argon');
+      expect(resolveModelAlias('gemini-pro-orchestrator')).toBe('gemini-4-carbon');
+      expect(resolveModelAlias('model_placeholder_m669')).toBe('gemini-4-hydrogen');
+      expect(
+        resolveModelAlias(
+          'projects/demo/locations/global/publishers/google/models/gemini-4-argon@default',
+        ),
+      ).toBe('gemini-4-argon');
+
+      // Additive velocity invariant: (100 + 900) / (1s + 19s) = 50.0 tok/s (never averages 100 & 47.4)
+      const rates = computeThroughputRates({
+        timedOutputTokens: 1_000,
+        timedTokens: 6_000,
+        timedDurationMs: 20_000,
+      });
+      expect(rates.outputTokPerSec).toBe(50);
+      expect(rates.totalTokPerMin).toBe(18_000);
+      expect(
+        computeThroughputRates({ timedOutputTokens: 500, timedTokens: 1_000, timedDurationMs: 0 }),
+      ).toEqual({ outputTokPerSec: 0, totalTokPerMin: 0 });
+
+      // 5-level quantile heatmap & streak counters
+      const hm = computeActivityHeatmapAndStreaks(
+        [
+          { date: '2026-12-11', tokens: 100_000, costUsd: 1, requests: 2, activeTimeMs: 4000 },
+          { date: '2026-12-12', tokens: 200_000, costUsd: 2, requests: 4, activeTimeMs: 8000 },
+          { date: '2026-12-13', tokens: 400_000, costUsd: 4, requests: 8, activeTimeMs: 12000 },
+          { date: '2026-12-14', tokens: 50_000, costUsd: 0.5, requests: 1, activeTimeMs: 2000 },
+        ],
+        {
+          todayKey: '2026-12-14',
+          windowDays: 14,
+          favoriteModelId: 'gemini-4-neon',
+          favoriteModelName: 'Gemini 4 Neon',
+        },
+      );
+      expect(hm.days.length).toBe(14);
+      expect(hm.engagement.activeDays).toBe(4);
+      expect(hm.engagement.currentStreak).toBe(4);
+      expect(hm.engagement.longestStreak).toBe(4);
+      expect(hm.engagement.peakDayDate).toBe('2026-12-13');
+      expect(hm.days.find((d) => d.date === '2026-12-13')?.tokenIntensity).toBe(4);
+      expect(hm.days.find((d) => d.date === '2026-12-12')?.tokenIntensity).toBe(3);
+      expect(hm.days.find((d) => d.date === '2026-12-11')?.tokenIntensity).toBe(2);
+      expect(hm.days.find((d) => d.date === '2026-12-14')?.tokenIntensity).toBe(1);
+      expect(hm.days.find((d) => d.date === '2026-12-10')?.tokenIntensity).toBe(0);
+
+      // OHLC K-line bucketing
+      const candles = computeOhlcCandles(
+        [
+          { date: '2026-12-11', value: 10 },
+          { date: '2026-12-12', value: 25 },
+          { date: '2026-12-13', value: 18 },
+          { date: '2026-12-14', value: 12 },
+        ],
+        2,
+      );
+      expect(candles).toHaveLength(2);
+      expect(candles[0]).toMatchObject({ open: 10, high: 25, low: 10, close: 25, up: true });
+      expect(candles[1]).toMatchObject({ open: 18, high: 18, low: 12, close: 12, up: false });
+
+      // Cloud Identity, BYOID WIF, and Gateway SA detection
+      const ci = parseWifOrCloudIdentityPrincipal('accounts.google.com:Alice@Corp.com');
+      expect(ci).toMatchObject({
+        authMethod: 'cloud_identity',
+        email: 'alice@corp.com',
+        isGatewayServiceAccount: false,
+      });
+      const wif = parseWifOrCloudIdentityPrincipal(
+        'principal://iam.googleapis.com/locations/global/workforcePools/corp-pool/subject/bob%40corp.com',
+      );
+      expect(wif).toMatchObject({
+        authMethod: 'wif',
+        email: 'bob@corp.com',
+        poolId: 'corp-pool',
+        isGatewayServiceAccount: false,
+      });
+      const gwSa = parseWifOrCloudIdentityPrincipal(
+        'agy-gateway-sa-prod@demo-proj.iam.gserviceaccount.com',
+      );
+      expect(gwSa.isGatewayServiceAccount).toBe(true);
+    });
+
+    it('unifies Custom Logs + Direct Vertex AI PAYG (Cloud Identity & WIF) without double-counting LiteLLM or Gateway SA, and enforces RBAC', async () => {
+      const todayKey = new Date().toISOString().slice(0, 10);
+      const todayIso = `${todayKey}T10:15:00.000Z`;
+      const directTable = 'payg-proj.ag_finops.vertex_request_response_logging';
+
+      const bqFetch: FetchImpl = async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query?: string };
+        const sql = body.query ?? '';
+        if (sql.includes('SELECT 1 AS ok')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: { fields: [{ name: 'ok', type: 'INTEGER' }] },
+              rows: [{ f: [{ v: '1' }] }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (sql.includes(directTable)) {
+          // Verify SQL explicitly filters out gateway service account & auth_method=gateway
+          expect(sql).toContain('agy-gateway-sa');
+          expect(sql).toContain('auth_method=gateway');
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'usage_date', type: 'STRING' },
+                  { name: 'hr', type: 'INTEGER' },
+                  { name: 'last_event_ts', type: 'STRING' },
+                  { name: 'raw_principal', type: 'STRING' },
+                  { name: 'client_surface', type: 'STRING' },
+                  { name: 'raw_model', type: 'STRING' },
+                  { name: 'req_count', type: 'INTEGER' },
+                  { name: 'input_tokens', type: 'INTEGER' },
+                  { name: 'cached_input_tokens', type: 'INTEGER' },
+                  { name: 'output_tokens', type: 'INTEGER' },
+                  { name: 'thinking_tokens', type: 'INTEGER' },
+                  { name: 'total_latency_ms', type: 'INTEGER' },
+                ],
+              },
+              rows: [
+                {
+                  // Direct Cloud Identity user (Team A) calling Antigravity route alias -> gemini-4-neon
+                  f: [
+                    { v: todayKey },
+                    { v: '10' },
+                    { v: todayIso },
+                    { v: 'alice@payg.example.com' },
+                    { v: 'antigravity-direct' },
+                    { v: 'gemini-pro-orchestrator-neon' },
+                    { v: '4' },
+                    { v: '200000' },
+                    { v: '100000' },
+                    { v: '40000' },
+                    { v: '10000' },
+                    { v: '10000' },
+                  ],
+                },
+                {
+                  // Direct BYOID WIF user (Team B) calling Antigravity route alias -> gemini-4-hydrogen
+                  f: [
+                    { v: todayKey },
+                    { v: '14' },
+                    { v: todayIso },
+                    {
+                      v: 'principal://iam.googleapis.com/locations/global/workforcePools/corp-wif/subject/bob%40payg.example.com',
+                    },
+                    { v: 'antigravity-direct' },
+                    { v: 'gemini-flash-worker-agy' },
+                    { v: '3' },
+                    { v: '100000' },
+                    { v: '20000' },
+                    { v: '20000' },
+                    { v: '0' },
+                    { v: '5000' },
+                  ],
+                },
+                {
+                  // Gateway SA row that must ALSO be dropped by JS guard to prevent double-counting
+                  f: [
+                    { v: todayKey },
+                    { v: '11' },
+                    { v: todayIso },
+                    { v: 'agy-gateway-sa-prod@payg-proj.iam.gserviceaccount.com' },
+                    { v: 'antigravity-direct' },
+                    { v: 'gemini-4-argon' },
+                    { v: '99' },
+                    { v: '9999999' },
+                    { v: '0' },
+                    { v: '999999' },
+                    { v: '0' },
+                    { v: '10000' },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ jobComplete: true, rows: [] }), { status: 200 });
+      };
+
+      const litellmFetch: FetchImpl = async (input) => {
+        const url = String(input);
+        if (url.endsWith('/team/list')) {
+          return new Response(
+            JSON.stringify([{ team_id: 'team-alpha' }, { team_id: 'team-beta' }]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/user/daily/activity/aggregated')) {
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  date: todayKey,
+                  metrics: {
+                    spend: 10.0,
+                    prompt_tokens: 100_000,
+                    completion_tokens: 20_000,
+                    cache_read_input_tokens: 50_000,
+                    prompt_caching_savings_spend: 0.1,
+                    api_requests: 5,
+                  },
+                  breakdown: {
+                    models: {
+                      'gemini-4-hydrogen': {
+                        metrics: {
+                          spend: 10.0,
+                          prompt_tokens: 100_000,
+                          completion_tokens: 20_000,
+                          cache_read_input_tokens: 50_000,
+                          api_requests: 5,
+                        },
+                      },
+                    },
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      };
+
+      const cfg = loadConfig({
+        nodeEnv: 'test',
+        databaseUrl: '',
+        sqlitePath: ':memory:',
+        authMode: 'gcp_identity',
+        trustIapHeaders: true,
+        seedMode: 'none',
+        seedIfEmpty: false,
+        litellmInternalUrl: 'https://litellm.internal.test',
+        litellmMasterKey: 'sk-test-master',
+        bqFinopsTable: '',
+        bqSocAuditTable: '',
+        bqBillingExportTable: '',
+        bqAgyVertexDirectTable: directTable,
+      });
+
+      const bqTelemetry = new BigQueryTelemetryService(cfg, {
+        fetchImpl: bqFetch,
+        tokenFetcher: async () => 'test-oauth-access-token',
+      });
+      const litellmClient = new LiteLlmClient(cfg, { fetchImpl: litellmFetch });
+
+      const { app, services } = await buildApp(cfg, { bqTelemetry, litellmClient });
+      try {
+        const org = await services.repo.createOrganization({
+          orgId: 'org-payg',
+          name: 'PayG Corp',
+          costCenter: 'CC-PAYG',
+        });
+        const bu = await services.repo.createBusinessUnit({
+          buId: 'bu-eng',
+          orgId: org.orgId,
+          name: 'Engineering',
+          costCenter: 'CC-ENG',
+        });
+        const teamA = await services.repo.createTeam({
+          teamId: 'team-alpha',
+          orgId: org.orgId,
+          buId: bu.buId,
+          name: 'Team Alpha',
+          managerEmail: 'admin@payg.example.com',
+        });
+        const teamB = await services.repo.createTeam({
+          teamId: 'team-beta',
+          orgId: org.orgId,
+          buId: bu.buId,
+          name: 'Team Beta',
+          managerEmail: 'mgr-beta@payg.example.com',
+        });
+        const admin = await services.repo.createUser({
+          orgId: org.orgId,
+          buId: bu.buId,
+          teamId: teamA.teamId,
+          email: 'admin@payg.example.com',
+          displayName: 'Org Admin',
+          role: 'org_admin',
+          idpProvider: 'gcp_cloud_identity',
+          status: 'active',
+        });
+        const alice = await services.repo.createUser({
+          orgId: org.orgId,
+          buId: bu.buId,
+          teamId: teamA.teamId,
+          email: 'alice@payg.example.com',
+          displayName: 'Alice Direct CI',
+          role: 'developer',
+          idpProvider: 'gcp_cloud_identity',
+          status: 'active',
+        });
+        const mgrBeta = await services.repo.createUser({
+          orgId: org.orgId,
+          buId: bu.buId,
+          teamId: teamB.teamId,
+          email: 'mgr-beta@payg.example.com',
+          displayName: 'Beta Manager',
+          role: 'team_manager',
+          idpProvider: 'gcp_cloud_identity',
+          status: 'active',
+        });
+        await services.repo.createUser({
+          orgId: org.orgId,
+          buId: bu.buId,
+          teamId: teamB.teamId,
+          email: 'bob@payg.example.com',
+          displayName: 'Bob Direct WIF',
+          role: 'developer',
+          idpProvider: 'gcp_cloud_identity',
+          status: 'active',
+        });
+        await services.repo.upsertBudgetPolicy('org', org.orgId, {
+          monthlyUsdLimit: 10_000,
+          dailyUsdLimit: null,
+          alertPct1: 70,
+          alertPct2: 85,
+          downgradePct: 90,
+          hardStopPct: 100,
+          downgradeMap: {},
+          resetTimezone: 'UTC',
+          updatedBy: 'test',
+        });
+
+        // Source 1 (Custom Gateway Logs): $10.20 spend (vs LiteLLM's $10.00 -> +1.96% drift)
+        await services.repo.insertFinOpsEvent({
+          eventId: 'evt-gw-1',
+          requestId: 'req-gw-1',
+          traceId: 'trace-gw-1',
+          eventTs: todayIso,
+          orgId: org.orgId,
+          buId: bu.buId,
+          teamId: teamA.teamId,
+          userId: alice.userId,
+          userEmail: alice.email,
+          clientSurface: 'agy-cli',
+          requestedModel: 'gemini-4-hydrogen',
+          servedModel: 'gemini-4-hydrogen',
+          provider: 'google',
+          budgetAction: 'ALLOW',
+          triggeredScope: null,
+          wasDowngraded: false,
+          inputTokens: 100_000,
+          cachedInputTokens: 50_000,
+          outputTokens: 20_000,
+          thinkingTokens: 5_000,
+          costMicroUsd: 10_200_000,
+          estimatedUsd: 10.2,
+          cacheSavingsUsd: 0.07,
+          latencyMs: 5_000,
+          httpStatus: 200,
+        });
+
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': `accounts.google.com:${admin.email}`,
+        };
+        const mgrBetaHeaders = {
+          'x-goog-authenticated-user-email': `accounts.google.com:${mgrBeta.email}`,
+        };
+
+        // 1. All Unified = Custom Gateway Logs ($10.20, 125k tok) + Direct Vertex AI PAYG (370k tok)
+        //    NEVER sums LiteLLM's $10.00 AND NEVER includes the dropped agy-gateway-sa row (10M tok)!
+        const ovAll = (
+          await app.inject({ method: 'GET', url: '/api/v1/overview?range=7d&source=all', headers: adminHeaders })
+        ).json();
+        expect(ovAll.billingModel).toBe('vertex_payg');
+        expect(ovAll.activeSource).toBe('all');
+        expect(ovAll.sourceHealth).toHaveLength(3);
+        expect(ovAll.sourceHealth.every((s: { status: string }) => s.status === 'live')).toBe(true);
+        // Custom ($10.20) vs LiteLLM ($10.00) -> +1.96%
+        expect(ovAll.customVsLitellmDriftPct).toBeCloseTo(1.96, 1);
+        // Exact total tokens: 125k (Custom Logs) + 250k (Alice Cloud ID) + 120k (Bob WIF) = 495,000
+        // (Proves LiteLLM's 120k was NOT double-counted and agy-gateway-sa's 11M was excluded!)
+        expect(ovAll.tokenMixSummary.totalTokens).toBe(495_000);
+        // Exact additive velocity: (25k + 50k + 20k = 95k output+thinking) / (5s + 10s + 5s = 20s) = 4750.0 tok/s
+        expect(ovAll.velocity.outputTokPerSec).toBe(4750);
+        expect(ovAll.velocity.topModels.length).toBeGreaterThanOrEqual(2);
+        expect(ovAll.activityHeatmap).toHaveLength(90);
+        expect(ovAll.dailyLedger).toHaveLength(7);
+        // All 3 auth paths represented cleanly
+        const authById = Object.fromEntries(
+          ovAll.authMethodBreakdown.map((r: { authMethod: string; totalTokens: number }) => [
+            r.authMethod,
+            r.totalTokens,
+          ]),
+        );
+        expect(authById.gateway_key).toBe(125_000);
+        expect(authById.cloud_identity).toBe(250_000);
+        expect(authById.wif).toBe(120_000);
+
+        // 2. Source 2 standalone (`source=litellm`) returns LiteLLM's exact $10.00 / 120k tokens
+        const ovLitellm = (
+          await app.inject({
+            method: 'GET',
+            url: '/api/v1/overview?range=7d&source=litellm',
+            headers: adminHeaders,
+          })
+        ).json();
+        expect(ovLitellm.activeSource).toBe('litellm');
+        expect(ovLitellm.tokenMixSummary.totalTokens).toBe(120_000);
+        expect(ovLitellm.tokenMixSummary.totalUsd).toBeCloseTo(10.0, 2);
+
+        // 3. Source 3 standalone (`source=antigravity_direct`) returns strictly Direct Cloud ID + WIF (370k tokens)
+        const usageDirect = (
+          await app.inject({
+            method: 'GET',
+            url: '/api/v1/analytics/usage?scopeType=org&range=7d&source=antigravity_direct',
+            headers: adminHeaders,
+          })
+        ).json();
+        expect(usageDirect.activeSource).toBe('antigravity_direct');
+        expect(usageDirect.summary.totalTokens).toBe(370_000);
+        // Models canonicalized from Antigravity aliases -> gemini-4-neon & gemini-4-hydrogen
+        const directModelIds = usageDirect.byModel.map((m: { modelId: string }) => m.modelId);
+        expect(directModelIds).toContain('gemini-4-neon');
+        expect(directModelIds).toContain('gemini-4-hydrogen');
+
+        // 4. RBAC isolation on Source 3: Team Beta manager sees ONLY Team Beta users (Bob 120k WIF, Manager 0), NEVER Alice (Team Alpha)
+        const mgrDirect = (
+          await app.inject({
+            method: 'GET',
+            url: `/api/v1/analytics/usage?scopeType=team&scopeId=${teamB.teamId}&range=7d&source=antigravity_direct`,
+            headers: mgrBetaHeaders,
+          })
+        ).json();
+        expect(mgrDirect.summary.totalTokens).toBe(120_000);
+        expect(mgrDirect.byChildScope[0].scopeName).toContain('Bob Direct WIF');
+        expect(mgrDirect.byChildScope[0].totalTokens).toBe(120_000);
+        expect(
+          mgrDirect.byChildScope.some((r: { scopeName: string }) => r.scopeName.includes('Alice')),
+        ).toBe(false);
+        const crossTeamRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/analytics/usage?scopeType=team&scopeId=${teamA.teamId}&range=7d&source=antigravity_direct`,
+          headers: mgrBetaHeaders,
+        });
+        expect(crossTeamRes.statusCode).toBe(403);
+
+        // 5. Ops Telemetry Source Test Endpoint + Capabilities
+        const caps = (
+          await app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' })
+        ).json();
+        expect(caps.billingModel).toBe('vertex_payg');
+        expect(caps.directVertexPaygConfigured).toBe(true);
+
+        const testDirectRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/ops/test-telemetry-source',
+          headers: adminHeaders,
+          payload: { source: 'antigravity_direct', tableFqn: directTable },
+        });
+        expect(testDirectRes.statusCode).toBe(200);
+        expect(testDirectRes.json()).toMatchObject({
+          ok: true,
+          source: 'antigravity_direct',
+          status: 'live',
+          billingModel: 'vertex_payg',
+        });
+
+        const testLiteRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/ops/test-telemetry-source',
+          headers: adminHeaders,
+          payload: { source: 'litellm' },
+        });
+        expect(testLiteRes.statusCode).toBe(200);
+        expect(testLiteRes.json()).toMatchObject({
+          ok: true,
+          source: 'litellm',
+          status: 'live',
+          billingModel: 'vertex_payg',
+        });
       } finally {
         await app.close();
       }

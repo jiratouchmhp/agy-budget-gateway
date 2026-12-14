@@ -29,6 +29,7 @@ import {
   registerUser,
 } from '../api/client';
 import { StatusTag } from '../components/StatusTag';
+import { AntigravityLogo } from '../components/icons/BrandIcons';
 import { formatAuthModeLabel, formatIdpProviderLabel } from '../utils/format';
 
 type AuthTab = 'login' | 'register';
@@ -340,18 +341,8 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
       <header className="border-b border-border bg-surface/85">
         <div className="mx-auto flex h-14 max-w-[960px] items-center justify-between px-5 lg:px-8">
           <div className="flex items-center gap-2.5">
-            <span className="flex h-7 w-7 items-center justify-center rounded-md bg-accent text-white">
-              <svg
-                viewBox="0 0 24 24"
-                className="h-4 w-4"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.1"
-              >
-                <path d="M4 18L12 5L20 18" strokeLinecap="round" strokeLinejoin="round" />
-                <path d="M7.5 14H16.5" strokeLinecap="round" />
-                <path d="M5 18H19" strokeLinecap="round" />
-              </svg>
+            <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-card shadow-2xs">
+              <AntigravityLogo size={20} />
             </span>
             <div className="leading-tight">
               <span className="block text-[13.5px] font-semibold tracking-tight text-ink-primary">

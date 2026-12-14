@@ -3,6 +3,7 @@ import type {
   OpsCapabilities,
   OverviewStats,
   ScopeType,
+  TelemetrySourceId,
   UsageTimeRange,
   UserRole,
 } from '@agy/shared';
@@ -15,6 +16,12 @@ import {
   SpendDistributionTile,
   SpendTrendHeroPanel,
 } from '../components/charts/ExecutiveCharts';
+import {
+  ActivityHeatmapPanel,
+  LiveVelocityCard,
+  SourceHealthStrip,
+  TokenAnatomyHeroCard,
+} from '../components/charts/TokenMonitorWidgets';
 import { ArrowRightIcon, RefreshCwIcon } from '../components/icons/ShadcnIcons';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import {
@@ -87,6 +94,7 @@ export function OverviewPage({
 
   const [lens, setLens] = useState<OverviewLens>(defaultLens);
   const [range, setRange] = useState<UsageTimeRange>('14d');
+  const [source, setSource] = useState<TelemetrySourceId>('all');
   const [data, setData] = useState<OverviewStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -100,7 +108,7 @@ export function OverviewPage({
       else setLoading(true);
       setError(null);
       try {
-        const res = await getOverview({ range });
+        const res = await getOverview({ range, source });
         setData(res);
         onPendingTopupsChange?.(res.kpis.pendingTopupsCount);
       } catch (err) {
@@ -110,7 +118,7 @@ export function OverviewPage({
         setRefreshing(false);
       }
     },
-    [range, onPendingTopupsChange],
+    [range, source, onPendingTopupsChange],
   );
 
   useEffect(() => {
@@ -275,7 +283,34 @@ export function OverviewPage({
         </div>
       </div>
 
-      {/* Row 1: Full-Width Smooth SVG Trend Hero */}
+      {/* 3-Source Vertex AI PAYG Telemetry Switcher */}
+      <SourceHealthStrip
+        activeSource={source}
+        onSelectSource={setSource}
+        sourceHealth={data.sourceHealth}
+        customVsLitellmDriftPct={data.customVsLitellmDriftPct}
+      />
+
+      {/* Band 1: Token Monitor Hero (2/3 Token Anatomy + 1/3 Live Velocity) */}
+      <section
+        aria-label="Antigravity token consumption and velocity"
+        className="grid grid-cols-1 gap-4 lg:grid-cols-3"
+      >
+        <div className="lg:col-span-2">
+          <TokenAnatomyHeroCard
+            tokenMix={tokenMix}
+            totalRequests={data.dailySeries.reduce((s, d) => s + d.requestCount, 0)}
+            activeUsersCount={activeUsersCount}
+            activeSource={source}
+            sourceHealth={data.sourceHealth}
+            engagement={data.engagement}
+            rangeLabel={RANGE_CHOICES.find((c) => c.id === range)?.label ?? range}
+          />
+        </div>
+        <LiveVelocityCard velocity={data.velocity} />
+      </section>
+
+      {/* Band 2: Full-Width Smooth SVG Trend Hero */}
       <SpendTrendHeroPanel
         dailySeries={data.dailySeries}
         previousDailySeries={data.previousPeriod?.dailySeries}
@@ -285,7 +320,7 @@ export function OverviewPage({
         subtitle={`Cycle ${data.billingMonth} · ${formatPercent(kpis.orgUtilizationPct)} of ${formatCurrency(kpis.orgMonthlyLimitUsd, 0)} ceiling`}
       />
 
-      {/* Row 2: 4 Signature Pocket Studio Executive Visual Graph Tiles */}
+      {/* Band 3: 4 Signature Pocket Studio Executive Visual Graph Tiles */}
       <section
         aria-label="Executive visual summary"
         className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4"
@@ -314,6 +349,15 @@ export function OverviewPage({
 
         <HourlyDemandTile hourlySeries={hourlySeries} />
       </section>
+
+      {/* Band 4: Rolling 90-Day Activity Heatmap + 6-Stat Engagement + Auth Path Split */}
+      <ActivityHeatmapPanel
+        days={data.activityHeatmap}
+        engagement={data.engagement}
+        velocity={data.velocity}
+        cacheHitRatePct={tokenMix?.cacheHitRatePct ?? kpis.cacheHitRatePct}
+        authMethodBreakdown={data.authMethodBreakdown}
+      />
 
       {/* Row 3: Role-Tailored Summary Cards (Executive / Team Lead / AI CoE) */}
       {lens === 'executive' ? (

@@ -135,6 +135,8 @@ module "cloud_run" {
   enable_control_plane_iap        = local.effective_enable_cp_iap
   enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
   bq_billing_export_table         = var.bq_billing_export_table
+  bq_agy_vertex_direct_table      = var.bq_agy_vertex_direct_table
+  bq_agy_vertex_audit_table       = var.bq_agy_vertex_audit_table
   self_serve_allowed_domains      = var.self_serve_allowed_domains
   self_serve_require_invite_code  = var.self_serve_require_invite_code
   iap_access_members              = var.iap_access_members

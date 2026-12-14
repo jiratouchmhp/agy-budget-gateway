@@ -29,6 +29,7 @@ import {
   updateModel,
 } from '../api/client';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { ModelVendorIcon } from '../components/icons/BrandIcons';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import {
   BudgetDecisionTag,
@@ -508,8 +509,13 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                     }`}
                   >
                     <td className="px-3.5 py-3">
-                      <p className="font-semibold text-ink-primary">{m.displayName}</p>
-                      <p className="font-mono-tabular text-[11px] text-ink-muted">{m.modelId}</p>
+                      <div className="flex items-center gap-2.5">
+                        <ModelVendorIcon modelId={m.modelId} provider={m.provider} size={15} withChip />
+                        <div>
+                          <p className="font-semibold text-ink-primary">{m.displayName}</p>
+                          <p className="font-mono-tabular text-[11px] text-ink-muted">{m.modelId}</p>
+                        </div>
+                      </div>
                     </td>
                     <td className="px-3.5 py-3 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">

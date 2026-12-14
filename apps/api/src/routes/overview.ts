@@ -29,6 +29,7 @@ import {
   getUtcDayStartIso,
   getUtcMonthStartIso,
 } from '../services/budgetEngine.js';
+import { fetchUnifiedTelemetry } from '../services/telemetryAggregator.js';
 import {
   buildHierarchyTree,
   getAuthenticatedUser,
@@ -154,8 +155,6 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       scopedUsers,
       sqlRollup,
       bqRollup,
-      usageBuckets,
-      hourlySeries,
       catalog,
       alertsRes,
       pendingTopups,
@@ -184,22 +183,6 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
             monthlyByBu: new Map(),
             monthlyByOrg: new Map(),
           }),
-      useBigQueryFinOps
-        ? services.bqTelemetry.getUsageAnalyticsBuckets({ ...scopeFilter, sinceIso: fetchSinceIso })
-        : services.repo.getUsageAnalyticsBuckets({ ...scopeFilter, sinceIso: fetchSinceIso }),
-      useBigQueryFinOps
-        ? services.bqTelemetry
-            .getHourlyDemandSeries({ ...scopeFilter, sinceIso: currentStartIso })
-            .catch(() =>
-              Array.from({ length: 24 }, (_, hour) => ({
-                hour,
-                requests: 0,
-                usd: 0,
-                tokens: 0,
-                isOfficeHour: hour >= 9 && hour < 17,
-              })),
-            )
-        : services.repo.getHourlyDemandSeries({ ...scopeFilter, sinceIso: currentStartIso }),
       services.repo.listModels(),
       listMergedBudgetAlerts(services, { limit: 20 }),
       services.repo.listTopUpRequests({ status: 'pending' }),
@@ -217,6 +200,24 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     ]);
 
     const primaryOrg = tree.organizations[0];
+    const unified = await fetchUnifiedTelemetry({
+      services,
+      opsSettings,
+      users: scopedUsers,
+      catalog,
+      primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+      source: query.source,
+      windowKeys: currentKeys,
+      fetchSinceIso,
+      hourlySinceIso: currentStartIso,
+      filter: scopeFilter,
+      allowOrgWideLitellm:
+        effectiveScopeType === 'org' &&
+        (!authUser || (authUser.role !== 'developer' && authUser.role !== 'team_manager')),
+      now,
+    });
+    const usageBuckets = unified.activeBuckets;
+    const hourlySeries = unified.hourlySeries;
     let scopeMonthlySpendUsd = primaryOrg?.monthlySpendUsd ?? 0;
     let scopeMonthlyLimitUsd = primaryOrg?.effectiveLimitUsd ?? 5_000;
     if (effectiveScopeType === 'bu' && effectiveScopeId) {
@@ -280,6 +281,8 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     let totalCachedTokensMtd = 0;
     let totalCacheSavingsMtd = 0;
     let totalRequestsMonth = 0;
+    let totalSourceSpendMtd = 0;
+    let directSourceSpendMtd = 0;
 
     // 4-way token mix for current range
     let mixUncachedIn = 0;
@@ -351,6 +354,10 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         totalCachedTokensMtd += b.cachedInputTokens;
         totalCacheSavingsMtd += bd.cacheSavingsUsd;
         totalRequestsMonth += b.requestCount;
+        totalSourceSpendMtd += totalUsd;
+        if (b.telemetrySource === 'antigravity_direct') {
+          directSourceSpendMtd += totalUsd;
+        }
       }
 
       if (currentKeySet.has(b.usageDate)) {
@@ -759,14 +766,30 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       }
     }
 
+    // Reconcile MTD KPI with active telemetry source without double-counting gateway spend
+    const effectiveMonthlySpendUsd =
+      query.source === 'litellm' || query.source === 'antigravity_direct'
+        ? totalSourceSpendMtd
+        : query.source === 'all'
+          ? Math.max(scopeMonthlySpendUsd + directSourceSpendMtd, totalSourceSpendMtd)
+          : scopeMonthlySpendUsd;
+    const effectiveOrgUtilizationPct = computeUtilizationPct(
+      effectiveMonthlySpendUsd,
+      scopeMonthlyLimitUsd,
+    );
+
     const response: OverviewStats = {
       billingMonth,
       generatedAt: now.toISOString(),
       range: query.range,
+      billingModel: unified.billingModel,
+      activeSource: unified.activeSource,
+      sourceHealth: unified.sourceHealth,
+      customVsLitellmDriftPct: unified.customVsLitellmDriftPct,
       kpis: {
-        monthlySpendUsd: Number(scopeMonthlySpendUsd.toFixed(2)),
+        monthlySpendUsd: Number(effectiveMonthlySpendUsd.toFixed(2)),
         orgMonthlyLimitUsd: Number(scopeMonthlyLimitUsd.toFixed(2)),
-        orgUtilizationPct,
+        orgUtilizationPct: effectiveOrgUtilizationPct,
         activeDowngradesCount: tree.totals.downgradedCount,
         activeBlocksCount: tree.totals.blockedCount,
         pendingTopupsCount: pendingTopups.length,
@@ -799,6 +822,11 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       surfaceBreakdown,
       tokenMixSummary,
       medianSpendPerActiveUserUsd,
+      velocity: unified.velocity,
+      activityHeatmap: unified.activityHeatmap,
+      engagement: unified.engagement,
+      dailyLedger: unified.dailyLedger,
+      authMethodBreakdown: unified.authMethodBreakdown,
     };
 
     return response;

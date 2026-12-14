@@ -4,6 +4,7 @@ import type {
   OpsCapabilities,
   ScopeType,
   ScopeUsageRow,
+  TelemetrySourceId,
   TokenUsageAnalyticsResponse,
   UsageTimeRange,
   UserRole,
@@ -20,23 +21,23 @@ import { getHierarchy, getUsageAnalytics } from '../api/client';
 import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
 import { BudgetBar } from '../components/BudgetBar';
 import {
+  ExpandableModelAttributionList,
+  LiveVelocityCard,
+  SourceHealthStrip,
+  TokenAnatomyHeroCard,
+  TrendsBarOrKlinePanel,
+} from '../components/charts/TokenMonitorWidgets';
+import {
   DownloadIcon,
   RefreshCwIcon,
 } from '../components/icons/ShadcnIcons';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
-import { StatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
-import {
-  TokenBreakdownChart,
-  type ChartMetricMode,
-} from '../components/TokenBreakdownChart';
 import { cn } from '../utils/cn';
 import {
   formatCurrency,
   formatPercent,
-  formatProviderLabel,
-  formatTierLabel,
   formatTokens,
 } from '../utils/format';
 
@@ -86,8 +87,8 @@ export function TokenAnalyticsPage({
   );
   const [scopeLabel, setScopeLabel] = useState<string>('Organization');
   const [range, setRange] = useState<UsageTimeRange>('mtd');
+  const [source, setSource] = useState<TelemetrySourceId>('all');
   const [provider, setProvider] = useState<ProviderFilter>('all');
-  const [metricMode, setMetricMode] = useState<ChartMetricMode>('cost');
 
   // Server-side leaderboard pagination & search (handles 1,000+ children smoothly)
   const [childSearch, setChildSearch] = useState('');
@@ -146,6 +147,7 @@ export function TokenAnalyticsPage({
           scopeType,
           scopeId: scopeId || undefined,
           range,
+          source,
           provider,
           childSearch: debouncedSearch || undefined,
           childSort,
@@ -161,7 +163,17 @@ export function TokenAnalyticsPage({
         setRefreshing(false);
       }
     },
-    [scopeType, scopeId, range, provider, debouncedSearch, childSort, childPage, childPageSize],
+    [
+      scopeType,
+      scopeId,
+      range,
+      source,
+      provider,
+      debouncedSearch,
+      childSort,
+      childPage,
+      childPageSize,
+    ],
   );
 
   useEffect(() => {
@@ -194,6 +206,7 @@ export function TokenAnalyticsPage({
         scopeType,
         scopeId: scopeId || undefined,
         range,
+        source,
         provider,
         childSearch: debouncedSearch || undefined,
         childSort,
@@ -417,6 +430,17 @@ export function TokenAnalyticsPage({
         </div>
       </div>
 
+      {/* 3-Source Vertex AI PAYG Switcher */}
+      <SourceHealthStrip
+        activeSource={source}
+        onSelectSource={(next) => {
+          setSource(next);
+          setChildPage(1);
+        }}
+        sourceHealth={analytics.sourceHealth}
+        customVsLitellmDriftPct={analytics.customVsLitellmDriftPct}
+      />
+
       {forecast.anomalyDetected ? (
         <div
           role="alert"
@@ -551,73 +575,27 @@ export function TokenAnalyticsPage({
         </article>
       </section>
 
-      {/* Main Stacked 4-Way Daily Breakdown Chart */}
-      <section className="ledger-surface p-6">
-        <div className="flex flex-wrap items-center justify-between gap-4 pb-4">
-          <div>
-            <h2 className="text-[16px] font-semibold text-ink">Daily token &amp; cost breakdown</h2>
-            <div className="mt-1.5 flex flex-wrap items-center gap-x-5 gap-y-1 font-mono-tabular text-[12px] text-mid">
-              <span className="flex items-center gap-1.5">
-                <span className="size-2.5 rounded-[3px] bg-blue-5" />
-                Uncached In {formatCurrency(summary.inputCostUsd, 2)}
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="size-2.5 rounded-[3px] bg-blue-4" />
-                Output {formatCurrency(summary.outputCostUsd, 2)}
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="size-2.5 rounded-[3px] bg-blue-3" />
-                Thinking {formatCurrency(summary.thinkingCostUsd, 2)}
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="size-2.5 rounded-[3px] bg-blue-2" />
-                Cached In {formatCurrency(summary.cachedInputCostUsd, 2)}
-              </span>
-            </div>
-          </div>
-
-          <div
-            role="tablist"
-            aria-label="Chart metric mode"
-            className="inline-flex rounded-lg bg-well p-0.5 text-[12.5px]"
-          >
-            <button
-              type="button"
-              id="analytics-chart-mode-cost"
-              data-testid="analytics-chart-mode-cost"
-              role="tab"
-              aria-selected={metricMode === 'cost'}
-              onClick={() => setMetricMode('cost')}
-              className={cn(
-                'rounded-md px-3 py-1 font-medium transition-colors',
-                metricMode === 'cost'
-                  ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                  : 'text-mid hover:text-ink',
-              )}
-            >
-              Cost (USD)
-            </button>
-            <button
-              type="button"
-              id="analytics-chart-mode-tokens"
-              data-testid="analytics-chart-mode-tokens"
-              role="tab"
-              aria-selected={metricMode === 'tokens'}
-              onClick={() => setMetricMode('tokens')}
-              className={cn(
-                'rounded-md px-3 py-1 font-medium transition-colors',
-                metricMode === 'tokens'
-                  ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                  : 'text-mid hover:text-ink',
-              )}
-            >
-              Tokens
-            </button>
-          </div>
+      {/* Scoped Token Anatomy + Live Velocity Band */}
+      <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+        <div className="lg:col-span-2">
+          <TokenAnatomyHeroCard
+            tokenMix={summary}
+            totalRequests={summary.requestCount}
+            activeUsersCount={summary.activeUsersCount}
+            activeSource={source}
+            sourceHealth={analytics.sourceHealth}
+            engagement={analytics.engagement}
+            rangeLabel={RANGE_OPTIONS.find((r) => r.id === range)?.label ?? range}
+          />
         </div>
-
-        <TokenBreakdownChart data={analytics.dailySeries} metricMode={metricMode} />
+        <LiveVelocityCard velocity={analytics.velocity} />
       </section>
+
+      {/* Main Daily Consumption Bars / K-Line (OHLC) + Daily Breakdown Ledger */}
+      <TrendsBarOrKlinePanel
+        dailySeries={analytics.dailySeries}
+        dailyLedger={analytics.dailyLedger}
+      />
 
       {/* Server-Paginated Child-Scope Chargeback Leaderboard (1,000+ User Ready) */}
       <section className="ledger-surface overflow-hidden" data-testid="analytics-scope-table">
@@ -782,105 +760,9 @@ export function TokenAnalyticsPage({
         )}
       </section>
 
-      {/* Model Attribution Table */}
-      <section className="ledger-surface overflow-hidden" data-testid="analytics-model-table">
-        <div className="flex items-center justify-between border-b border-line px-6 py-4">
-          <h2 className="text-[15.5px] font-semibold text-ink">Model pricing attribution</h2>
-          <span className="font-mono-tabular text-[12px] text-muted">
-            {analytics.byModel.length} active model{analytics.byModel.length === 1 ? '' : 's'}
-          </span>
-        </div>
-
-        {analytics.byModel.length === 0 ? (
-          <EmptyState
-            title="No model usage in this window"
-            description="Adjust scope or timeframe to inspect per-model token attribution."
-          />
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[880px] border-collapse text-left text-[12.5px]">
-              <thead>
-                <tr>
-                  <th className="ledger-th">Model</th>
-                  <th className="ledger-th text-right">Requests</th>
-                  <th className="ledger-th text-right">Uncached In</th>
-                  <th className="ledger-th text-right">Cached In</th>
-                  <th className="ledger-th text-right">Output</th>
-                  <th className="ledger-th text-right">Thinking</th>
-                  <th className="ledger-th text-right">Total USD</th>
-                  <th className="ledger-th w-28">Share</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {analytics.byModel.map((m) => (
-                  <tr key={m.modelId} className="transition-colors hover:bg-surface-hover">
-                    <td className="px-4 py-3">
-                      <p className="font-medium text-ink">{m.displayName}</p>
-                      <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted">
-                        <StatusTag
-                          label={m.isFirstParty ? '1P' : '3P'}
-                          tone={m.isFirstParty ? 'healthy' : 'cobalt'}
-                          mono
-                        />
-                        <span>{formatProviderLabel(m.provider)}</span>
-                        <span>·</span>
-                        <span>{formatTierLabel(m.tier)}</span>
-                      </p>
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono-tabular text-mid">
-                      {m.requestCount.toLocaleString('en-US')}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono-tabular">
-                      <div className="text-ink">{formatTokens(m.uncachedInputTokens)}</div>
-                      <div className="text-[11px] text-muted">
-                        {formatCurrency(m.inputCostUsd, 3)}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono-tabular">
-                      <div className="text-positive">
-                        {formatTokens(m.cachedInputTokens)} ({m.cacheHitRatePct.toFixed(0)}%)
-                      </div>
-                      <div className="text-[11px] text-muted">
-                        {formatCurrency(m.cachedInputCostUsd, 3)}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono-tabular">
-                      <div className="text-ink">{formatTokens(m.outputTokens)}</div>
-                      <div className="text-[11px] text-muted">
-                        {formatCurrency(m.outputCostUsd, 3)}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono-tabular">
-                      <div className="text-ink">{formatTokens(m.thinkingTokens)}</div>
-                      <div className="text-[11px] text-muted">
-                        {formatCurrency(m.thinkingCostUsd, 3)}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono-tabular font-semibold text-ink">
-                      {formatCurrency(m.totalUsd, 3)}
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="flex items-center gap-1.5">
-                        <div className="h-2 flex-1 overflow-hidden rounded-full bg-well">
-                          <div
-                            style={{ width: `${Math.min(100, m.sharePct)}%` }}
-                            className={cn(
-                              'h-full rounded-full hatch',
-                              m.isFirstParty ? 'bg-blue-4' : 'bg-blue-5',
-                            )}
-                          />
-                        </div>
-                        <span className="w-8 text-right font-mono-tabular text-[11px] text-muted">
-                          {m.sharePct.toFixed(0)}%
-                        </span>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+      {/* Expandable Model Attribution List with Official Vendor Marks */}
+      <section data-testid="analytics-model-table">
+        <ExpandableModelAttributionList models={analytics.byModel} />
       </section>
     </div>
   );

@@ -11,6 +11,7 @@ import type {
 } from '@agy/shared';
 import { cn } from '../../utils/cn';
 import { formatCurrency, formatPercent, formatShortDate, formatTokens } from '../../utils/format';
+import { ModelVendorIcon } from '../icons/BrandIcons';
 
 function InfoDot({ tip }: { tip: string }) {
   return (
@@ -662,7 +663,11 @@ export function CostMixTile({
           ) : (
             items.slice(0, 6).map((s) => (
               <li key={s.id} className="flex items-center gap-2.5">
-                <span className={cn('size-2.5 shrink-0 rounded-[3px]', s.fill)} />
+                {mode === 'models' && s.id !== 'other' ? (
+                  <ModelVendorIcon modelId={s.id} size={13} />
+                ) : (
+                  <span className={cn('size-2.5 shrink-0 rounded-[3px]', s.fill)} />
+                )}
                 {s.clickable && onSelectBu ? (
                   <button
                     type="button"

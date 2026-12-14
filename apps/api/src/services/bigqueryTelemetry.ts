@@ -2,14 +2,18 @@ import {
   computeCostBreakdown,
   getDefaultModelPricing,
   isValidBigQueryTableFqn,
+  parseWifOrCloudIdentityPrincipal,
+  resolveModelAlias,
   usdToMicroUsd,
   type BudgetDecision,
   type EnforcementScope,
   type FinOpsEvent,
   type HourlyDemandPoint,
   type ModelArmorVerdict,
+  type ModelCatalogEntry,
   type ModelProvider,
   type SocAuditEvent,
+  type User,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 import type {
@@ -142,6 +146,8 @@ export class BigQueryTelemetryService {
   private readonly finopsTable: string;
   private readonly socTable: string;
   private readonly defaultBillingTable: string;
+  private readonly defaultVertexDirectTable: string;
+  private readonly defaultVertexAuditTable: string;
   private cachedToken: { token: string; expiresAtMs: number } | null = null;
   private inflightToken: Promise<string> | null = null;
 
@@ -149,7 +155,8 @@ export class BigQueryTelemetryService {
     private readonly config: Pick<
       AppConfig,
       'bqFinopsTable' | 'bqSocAuditTable' | 'bqBillingExportTable'
-    >,
+    > &
+      Partial<Pick<AppConfig, 'bqAgyVertexDirectTable' | 'bqAgyVertexAuditTable'>>,
     options: BigQueryTelemetryOptions = {},
   ) {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
@@ -161,6 +168,14 @@ export class BigQueryTelemetryService {
     this.defaultBillingTable = this.validateOptionalTable(
       config.bqBillingExportTable,
       'BQ_BILLING_EXPORT_TABLE',
+    );
+    this.defaultVertexDirectTable = this.validateOptionalTable(
+      config.bqAgyVertexDirectTable ?? '',
+      'BQ_AGY_VERTEX_DIRECT_TABLE',
+    );
+    this.defaultVertexAuditTable = this.validateOptionalTable(
+      config.bqAgyVertexAuditTable ?? '',
+      'BQ_AGY_VERTEX_AUDIT_TABLE',
     );
   }
 
@@ -202,6 +217,18 @@ export class BigQueryTelemetryService {
 
   public get defaultBillingTableFqn(): string {
     return this.defaultBillingTable;
+  }
+
+  public get defaultVertexDirectTableFqn(): string {
+    return this.defaultVertexDirectTable;
+  }
+
+  public get defaultVertexAuditTableFqn(): string {
+    return this.defaultVertexAuditTable;
+  }
+
+  public get isDirectVertexPaygEnabled(): boolean {
+    return this.defaultVertexDirectTable.length > 0 || this.defaultVertexAuditTable.length > 0;
   }
 
   public invalidateCachedToken(): void {
@@ -568,7 +595,8 @@ export class BigQueryTelemetryService {
         SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
         SUM(COALESCE(output_tokens, 0)) AS output_tokens,
         SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
-        SUM(COALESCE(estimated_usd, 0)) AS estimated_usd
+        SUM(COALESCE(estimated_usd, 0)) AS estimated_usd,
+        SUM(IF(COALESCE(latency_ms, 0) > 0, latency_ms, 0)) AS total_latency_ms
       FROM \`${this.finopsTable}\`
       WHERE ${clauses.join(' AND ')}
       GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
@@ -593,7 +621,316 @@ export class BigQueryTelemetryService {
       outputTokens: toNum(r.output_tokens),
       thinkingTokens: toNum(r.thinking_tokens),
       estimatedUsd: toNum(r.estimated_usd),
+      totalLatencyMs: toNum(r.total_latency_ms),
+      telemetrySource: 'custom_logs' as const,
+      authMethod: 'gateway_key' as const,
     }));
+  }
+
+  /**
+   * Source 3 (Strictly Consumption Pay-As-You-Go — Vertex AI PAYG Direct via Cloud Identity or BYOID WIF):
+   * Reads direct Antigravity Vertex AI PAYG usage from either:
+   *  - Primary (3A): Vertex AI Request-Response BigQuery Logging Table (`bqAgyVertexDirectTable`)
+   *  - Secondary (3B): Vertex AI Data Access Cloud Audit Log Sink (`bqAgyVertexAuditTable`, `aiplatform.googleapis.com` only)
+   *
+   * Strictly excludes gateway service account (`agy-gateway-sa`) and `auth_method=gateway` traffic so
+   * gateway-routed calls from Source 1 (`custom_logs`) are never double-counted. Does NOT read or model
+   * Gemini Enterprise seat-licensed native endpoints.
+   */
+  public async getDirectVertexPaygBuckets(params: {
+    sinceIso: string;
+    vertexDirectTable?: string | null;
+    vertexAuditTable?: string | null;
+    users: readonly User[];
+    primaryOrgId: string;
+    catalogById: Map<string, ModelCatalogEntry>;
+    filter?: {
+      orgId?: string;
+      buId?: string;
+      teamId?: string;
+      userId?: string;
+      modelId?: string;
+      clientSurface?: string;
+    };
+  }): Promise<{
+    configured: boolean;
+    mode: 'vertex_req_resp' | 'vertex_audit_log' | 'none';
+    targetTable: string | null;
+    buckets: UsageAnalyticsBucketRow[];
+    hourly: HourlyDemandPoint[];
+    lastEventAt: string | null;
+  }> {
+    const emptyHourly = (): HourlyDemandPoint[] =>
+      Array.from({ length: 24 }, (_, hour) => ({
+        hour,
+        requests: 0,
+        usd: 0,
+        tokens: 0,
+        isOfficeHour: hour >= 9 && hour < 17,
+      }));
+
+    const directTable = (params.vertexDirectTable ?? this.defaultVertexDirectTable ?? '').trim();
+    const auditTable = (params.vertexAuditTable ?? this.defaultVertexAuditTable ?? '').trim();
+
+    const useDirectReqResp = directTable.length > 0 && isValidBigQueryTableFqn(directTable);
+    const useAuditSink = !useDirectReqResp && auditTable.length > 0 && isValidBigQueryTableFqn(auditTable);
+
+    if (!useDirectReqResp && !useAuditSink) {
+      return {
+        configured: false,
+        mode: 'none',
+        targetTable: null,
+        buckets: [],
+        hourly: emptyHourly(),
+        lastEventAt: null,
+      };
+    }
+
+    const userByEmail = new Map<string, User>();
+    const userBySubject = new Map<string, User>();
+    for (const u of params.users) {
+      userByEmail.set(u.email.toLowerCase(), u);
+      if (u.idpSubject) {
+        userBySubject.set(u.idpSubject.toLowerCase(), u);
+      }
+    }
+
+    const resolveCaller = (rawPrincipal: string) => {
+      const parsed = parseWifOrCloudIdentityPrincipal(rawPrincipal);
+      const matched =
+        (parsed.email ? userByEmail.get(parsed.email.toLowerCase()) : undefined) ??
+        (parsed.subject ? userBySubject.get(parsed.subject.toLowerCase()) : undefined) ??
+        undefined;
+      return { parsed, matched };
+    };
+
+    const targetTable = useDirectReqResp ? directTable : auditTable;
+    const projectId = this.finopsProjectId || targetTable.split('.')[0];
+
+    let rows: Array<Record<string, unknown>> = [];
+    if (useDirectReqResp) {
+      const sql = `
+        SELECT
+          FORMAT_DATE('%Y-%m-%d', DATE(logging_time, 'UTC')) AS usage_date,
+          EXTRACT(HOUR FROM logging_time AT TIME ZONE 'UTC') AS hr,
+          FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', MAX(logging_time), 'UTC') AS last_event_ts,
+          COALESCE(
+            JSON_VALUE(full_request, '$.labels.principal_subject'),
+            JSON_VALUE(full_request, '$.labels.principal'),
+            JSON_VALUE(full_request, '$.labels.user_email'),
+            JSON_VALUE(full_request, '$.labels.agy_user'),
+            JSON_VALUE(full_request, '$.labels.user_id'),
+            JSON_VALUE(metadata, '$.principal_subject'),
+            JSON_VALUE(metadata, '$.principal_email'),
+            JSON_VALUE(metadata, '$.user_email'),
+            JSON_VALUE(metadata, '$.caller'),
+            'direct-gcp-payg@unmapped'
+          ) AS raw_principal,
+          COALESCE(
+            JSON_VALUE(full_request, '$.labels.client_surface'),
+            JSON_VALUE(metadata, '$.client_surface'),
+            'antigravity-direct'
+          ) AS client_surface,
+          COALESCE(model, endpoint, 'unknown') AS raw_model,
+          COUNT(*) AS req_count,
+          SUM(COALESCE(SAFE_CAST(JSON_VALUE(full_response, '$.usageMetadata.promptTokenCount') AS INT64), 0)) AS input_tokens,
+          SUM(COALESCE(SAFE_CAST(JSON_VALUE(full_response, '$.usageMetadata.cachedContentTokenCount') AS INT64), 0)) AS cached_input_tokens,
+          SUM(COALESCE(SAFE_CAST(JSON_VALUE(full_response, '$.usageMetadata.candidatesTokenCount') AS INT64), 0)) AS output_tokens,
+          SUM(COALESCE(SAFE_CAST(JSON_VALUE(full_response, '$.usageMetadata.thoughtsTokenCount') AS INT64), 0)) AS thinking_tokens,
+          SUM(COALESCE(
+            SAFE_CAST(JSON_VALUE(metadata, '$.latency_ms') AS INT64),
+            SAFE_CAST(JSON_VALUE(metadata, '$.duration_ms') AS INT64),
+            SAFE_CAST(JSON_VALUE(metadata, '$.total_latency_ms') AS INT64),
+            0
+          )) AS total_latency_ms
+        FROM \`${directTable}\`
+        WHERE logging_time >= @sinceTs
+          AND NOT REGEXP_CONTAINS(
+            LOWER(CONCAT(
+              COALESCE(JSON_VALUE(full_request, '$.labels.user_email'), ''), ' ',
+              COALESCE(JSON_VALUE(full_request, '$.labels.auth_method'), ''), ' ',
+              COALESCE(JSON_VALUE(metadata, '$.principal_email'), ''), ' ',
+              COALESCE(JSON_VALUE(metadata, '$.user_agent'), '')
+            )),
+            r'agy-gateway-sa|auth_method=gateway'
+          )
+        GROUP BY 1, 2, 4, 5, 6
+        ORDER BY usage_date ASC
+      `;
+      rows = await this.runQuery(projectId, sql, [
+        {
+          name: 'sinceTs',
+          parameterType: { type: 'TIMESTAMP' },
+          parameterValue: { value: params.sinceIso },
+        },
+      ]);
+    } else {
+      const sql = `
+        SELECT
+          FORMAT_DATE('%Y-%m-%d', DATE(timestamp, 'UTC')) AS usage_date,
+          EXTRACT(HOUR FROM timestamp AT TIME ZONE 'UTC') AS hr,
+          FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', MAX(timestamp), 'UTC') AS last_event_ts,
+          COALESCE(
+            NULLIF(protopayload_auditlog.authenticationInfo.principalSubject, ''),
+            NULLIF(protopayload_auditlog.authenticationInfo.principalEmail, ''),
+            'direct-gcp-payg@unmapped'
+          ) AS raw_principal,
+          'antigravity-direct' AS client_surface,
+          COALESCE(protopayload_auditlog.resourceName, 'unknown') AS raw_model,
+          COUNT(*) AS req_count,
+          SUM(COALESCE(SAFE_CAST(JSON_VALUE(protopayload_auditlog.responseJson, '$.usageMetadata.promptTokenCount') AS INT64), 0)) AS input_tokens,
+          SUM(COALESCE(SAFE_CAST(JSON_VALUE(protopayload_auditlog.responseJson, '$.usageMetadata.cachedContentTokenCount') AS INT64), 0)) AS cached_input_tokens,
+          SUM(COALESCE(SAFE_CAST(JSON_VALUE(protopayload_auditlog.responseJson, '$.usageMetadata.candidatesTokenCount') AS INT64), 0)) AS output_tokens,
+          SUM(COALESCE(SAFE_CAST(JSON_VALUE(protopayload_auditlog.responseJson, '$.usageMetadata.thoughtsTokenCount') AS INT64), 0)) AS thinking_tokens,
+          0 AS total_latency_ms
+        FROM \`${auditTable}\`
+        WHERE timestamp >= @sinceTs
+          AND protopayload_auditlog.serviceName = 'aiplatform.googleapis.com'
+          AND REGEXP_CONTAINS(
+            LOWER(COALESCE(protopayload_auditlog.methodName, '')),
+            r'generatecontent|streamgeneratecontent|rawpredict|streamrawpredict|predict'
+          )
+          AND NOT REGEXP_CONTAINS(
+            LOWER(COALESCE(protopayload_auditlog.authenticationInfo.principalEmail, '')),
+            r'agy-gateway-sa'
+          )
+          AND NOT REGEXP_CONTAINS(
+            LOWER(COALESCE(protopayload_auditlog.requestMetadata.callerSuppliedUserAgent, '')),
+            r'auth_method=gateway'
+          )
+        GROUP BY 1, 2, 4, 5, 6
+        ORDER BY usage_date ASC
+      `;
+      rows = await this.runQuery(projectId, sql, [
+        {
+          name: 'sinceTs',
+          parameterType: { type: 'TIMESTAMP' },
+          parameterValue: { value: params.sinceIso },
+        },
+      ]);
+    }
+
+    const bucketMap = new Map<string, UsageAnalyticsBucketRow>();
+    const hourlyAgg = new Map<number, { requests: number; usd: number; tokens: number }>();
+    let lastEventAt: string | null = null;
+
+    for (const r of rows) {
+      const rawPrincipal = toStr(r.raw_principal, 'direct-gcp-payg@unmapped');
+      const { parsed, matched } = resolveCaller(rawPrincipal);
+      if (parsed.isGatewayServiceAccount) {
+        continue;
+      }
+
+      const orgId = matched?.orgId ?? params.primaryOrgId;
+      const buId = matched?.buId ?? 'bu-unassigned-direct';
+      const teamId = matched?.teamId ?? 'team-unassigned-direct';
+      const userId = matched?.userId ?? `direct:${parsed.email ?? parsed.subject ?? 'unmapped'}`;
+      const userEmail = matched?.email ?? parsed.email ?? parsed.subject ?? 'direct-gcp-payg@unmapped';
+
+      const canonicalModel = resolveModelAlias(toStr(r.raw_model, 'unknown'));
+      const clientSurface = toStr(r.client_surface, 'antigravity-direct');
+
+      // Apply RBAC & query filters strictly
+      if (params.filter?.orgId && orgId !== params.filter.orgId) continue;
+      if (params.filter?.buId && buId !== params.filter.buId) continue;
+      if (params.filter?.teamId && teamId !== params.filter.teamId) continue;
+      if (params.filter?.userId && userId !== params.filter.userId) continue;
+      if (
+        params.filter?.modelId &&
+        canonicalModel !== resolveModelAlias(params.filter.modelId)
+      ) {
+        continue;
+      }
+      if (params.filter?.clientSurface && clientSurface !== params.filter.clientSurface) {
+        continue;
+      }
+
+      const inputTokens = Math.max(0, Math.round(toNum(r.input_tokens)));
+      const cachedInputTokens = Math.min(inputTokens, Math.max(0, Math.round(toNum(r.cached_input_tokens))));
+      const outputTokens = Math.max(0, Math.round(toNum(r.output_tokens)));
+      const thinkingTokens = Math.max(0, Math.round(toNum(r.thinking_tokens)));
+      const reqCount = Math.max(0, Math.round(toNum(r.req_count)));
+      const totalLatencyMs = Math.max(0, Math.round(toNum(r.total_latency_ms)));
+
+      const pricingEntry = params.catalogById.get(canonicalModel);
+      const cost = computeCostBreakdown({
+        modelId: canonicalModel,
+        inputTokens,
+        cachedTokens: cachedInputTokens,
+        outputTokens,
+        thinkingTokens,
+        pricingEntry,
+      });
+
+      const ts = toNullStr(r.last_event_ts);
+      if (ts && (!lastEventAt || ts > lastEventAt)) {
+        lastEventAt = parseBqTimestamp(ts);
+      }
+
+      const hr = Math.max(0, Math.min(23, Math.floor(toNum(r.hr))));
+      const hHit = hourlyAgg.get(hr) ?? { requests: 0, usd: 0, tokens: 0 };
+      hHit.requests += reqCount;
+      hHit.usd += cost.costUsd;
+      hHit.tokens += inputTokens + outputTokens + thinkingTokens;
+      hourlyAgg.set(hr, hHit);
+
+      const usageDate = toStr(r.usage_date);
+      const key = `${usageDate}|${orgId}|${buId}|${teamId}|${userId}|${clientSurface}|${canonicalModel}|${parsed.authMethod}`;
+      const existing = bucketMap.get(key);
+      if (existing) {
+        existing.requestCount += reqCount;
+        existing.inputTokens += inputTokens;
+        existing.cachedInputTokens += cachedInputTokens;
+        existing.outputTokens += outputTokens;
+        existing.thinkingTokens += thinkingTokens;
+        existing.estimatedUsd = Number((existing.estimatedUsd + cost.costUsd).toFixed(6));
+        existing.totalLatencyMs = (existing.totalLatencyMs ?? 0) + totalLatencyMs;
+      } else {
+        bucketMap.set(key, {
+          usageDate,
+          orgId,
+          buId,
+          teamId,
+          userId,
+          userEmail,
+          clientSurface,
+          requestedModel: canonicalModel,
+          servedModel: canonicalModel,
+          budgetAction: 'ALLOW',
+          requestCount: reqCount,
+          inputTokens,
+          cachedInputTokens,
+          outputTokens,
+          thinkingTokens,
+          estimatedUsd: cost.costUsd,
+          totalLatencyMs,
+          telemetrySource: 'antigravity_direct',
+          authMethod: parsed.authMethod,
+        });
+      }
+    }
+
+    const hourly: HourlyDemandPoint[] = Array.from({ length: 24 }, (_, hour) => {
+      const hit = hourlyAgg.get(hour);
+      return {
+        hour,
+        requests: hit?.requests ?? 0,
+        usd: Number((hit?.usd ?? 0).toFixed(4)),
+        tokens: Math.round(hit?.tokens ?? 0),
+        isOfficeHour: hour >= 9 && hour < 17,
+      };
+    });
+
+    return {
+      configured: true,
+      mode: useDirectReqResp ? 'vertex_req_resp' : 'vertex_audit_log',
+      targetTable,
+      buckets: Array.from(bucketMap.values()).sort((a, b) =>
+        a.usageDate.localeCompare(b.usageDate),
+      ),
+      hourly,
+      lastEventAt,
+    };
   }
 
   public async getHourlyDemandSeries(filter: UsageAnalyticsFilter): Promise<HourlyDemandPoint[]> {

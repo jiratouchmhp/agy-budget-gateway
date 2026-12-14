@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
-import type { AuthPhase, LiteLlmNativeSyncSummary, User } from '@agy/shared';
+import {
+  resolveModelAlias,
+  type AuthPhase,
+  type LiteLlmNativeSyncSummary,
+  type User,
+} from '@agy/shared';
 import type { AppConfig } from '../config.js';
+import type { UsageAnalyticsBucketRow } from '../db/repository.js';
 
 export interface GenerateVirtualKeyInput {
   user: User;
@@ -502,6 +508,216 @@ export class LiteLlmClient {
         litellmCacheReadTokens: null,
         litellmCacheSavingsUsd: null,
         litellmRequests: null,
+      };
+    }
+  }
+
+  /**
+   * Source 2 (LiteLLM OSS Native Telemetry): fetches daily & per-model activity buckets from
+   * `/user/daily/activity/aggregated` so Source 2 can be viewed standalone or cross-checked against
+   * Custom Gateway Logs (`Source 1`). Never throws on transient upstream issues.
+   */
+  public async getNativeDailyActivityBuckets(params: {
+    startDate: string;
+    endDate: string;
+    primaryOrgId: string;
+  }): Promise<{
+    summary: LiteLlmNativeSyncSummary;
+    buckets: UsageAnalyticsBucketRow[];
+    lastDate: string | null;
+    error: string | null;
+  }> {
+    if (!this.isRemote) {
+      return {
+        summary: {
+          connected: false,
+          syncedTeamsCount: 0,
+          litellmSpendUsd: null,
+          litellmPromptTokens: null,
+          litellmCompletionTokens: null,
+          litellmCacheReadTokens: null,
+          litellmCacheSavingsUsd: null,
+          litellmRequests: null,
+        },
+        buckets: [],
+        lastDate: null,
+        error: null,
+      };
+    }
+
+    try {
+      const qs = `start_date=${encodeURIComponent(params.startDate)}&end_date=${encodeURIComponent(params.endDate)}`;
+      const [teamsRes, actRes] = await Promise.all([
+        this.getLiteLlm('/team/list', 5_000).catch(() => null),
+        this.getLiteLlm(`/user/daily/activity/aggregated?${qs}`, 8_000).catch(() => null),
+      ]);
+
+      let syncedTeamsCount = 0;
+      if (teamsRes && teamsRes.ok) {
+        const teamsPayload = (await teamsRes.json().catch(() => [])) as unknown;
+        if (Array.isArray(teamsPayload)) {
+          syncedTeamsCount = teamsPayload.length;
+        }
+      }
+
+      if (!actRes || !actRes.ok) {
+        return {
+          summary: {
+            connected: Boolean(teamsRes?.ok),
+            syncedTeamsCount,
+            litellmSpendUsd: null,
+            litellmPromptTokens: null,
+            litellmCompletionTokens: null,
+            litellmCacheReadTokens: null,
+            litellmCacheSavingsUsd: null,
+            litellmRequests: null,
+          },
+          buckets: [],
+          lastDate: null,
+          error: actRes
+            ? `LiteLLM /user/daily/activity/aggregated returned HTTP ${actRes.status}`
+            : 'LiteLLM /user/daily/activity/aggregated unreachable',
+        };
+      }
+
+      const actPayload = (await actRes.json().catch(() => ({}))) as {
+        results?: Array<{
+          date?: string;
+          metrics?: Record<string, unknown>;
+          breakdown?: {
+            models?: Record<string, { metrics?: Record<string, unknown> }>;
+          };
+        }>;
+      };
+
+      let spend = 0;
+      let promptTokens = 0;
+      let completionTokens = 0;
+      let cacheReadTokens = 0;
+      let cacheSavingsUsd = 0;
+      let requests = 0;
+      let lastDate: string | null = null;
+      const buckets: UsageAnalyticsBucketRow[] = [];
+
+      for (const day of actPayload.results ?? []) {
+        const dateStr = String(day?.date ?? '').slice(0, 10);
+        const m = day?.metrics ?? {};
+        const daySpend = Number(m.spend ?? 0) || 0;
+        const dayPrompt = Math.round(Number(m.prompt_tokens ?? 0) || 0);
+        const dayCompletion = Math.round(Number(m.completion_tokens ?? 0) || 0);
+        const dayCacheRead = Math.round(Number(m.cache_read_input_tokens ?? 0) || 0);
+        const dayCacheSavings = Number(m.prompt_caching_savings_spend ?? 0) || 0;
+        const dayReqs = Math.round(Number(m.api_requests ?? 0) || 0);
+
+        spend += daySpend;
+        promptTokens += dayPrompt;
+        completionTokens += dayCompletion;
+        cacheReadTokens += dayCacheRead;
+        cacheSavingsUsd += dayCacheSavings;
+        requests += dayReqs;
+
+        if (dateStr && (dayReqs > 0 || dayPrompt + dayCompletion > 0)) {
+          if (!lastDate || dateStr > lastDate) lastDate = dateStr;
+        }
+
+        if (!dateStr) continue;
+
+        const modelsBreakdown = day?.breakdown?.models;
+        const modelEntries =
+          modelsBreakdown && typeof modelsBreakdown === 'object'
+            ? Object.entries(modelsBreakdown)
+            : [];
+
+        if (modelEntries.length > 0) {
+          for (const [rawModel, modelData] of modelEntries) {
+            const mm = modelData?.metrics ?? {};
+            const mPrompt = Math.round(Number(mm.prompt_tokens ?? 0) || 0);
+            const mCompletion = Math.round(Number(mm.completion_tokens ?? 0) || 0);
+            const mCacheRead = Math.min(
+              mPrompt,
+              Math.round(Number(mm.cache_read_input_tokens ?? 0) || 0),
+            );
+            const mSpend = Number(mm.spend ?? 0) || 0;
+            const mReqs = Math.round(Number(mm.api_requests ?? 0) || 0);
+            if (mReqs === 0 && mPrompt === 0 && mCompletion === 0 && mSpend === 0) continue;
+            const resolvedModel = resolveModelAlias(rawModel);
+            buckets.push({
+              usageDate: dateStr,
+              orgId: params.primaryOrgId,
+              buId: 'litellm-native',
+              teamId: 'litellm-native',
+              userId: 'litellm-native',
+              userEmail: 'litellm-aggregated@gateway',
+              clientSurface: 'antigravity-gateway',
+              requestedModel: resolvedModel,
+              servedModel: resolvedModel,
+              budgetAction: 'ALLOW',
+              requestCount: mReqs,
+              inputTokens: mPrompt,
+              cachedInputTokens: mCacheRead,
+              outputTokens: mCompletion,
+              thinkingTokens: 0,
+              estimatedUsd: Number(mSpend.toFixed(6)),
+              totalLatencyMs: 0,
+              telemetrySource: 'litellm',
+              authMethod: 'gateway_key',
+            });
+          }
+        } else if (dayReqs > 0 || dayPrompt > 0 || dayCompletion > 0 || daySpend > 0) {
+          buckets.push({
+            usageDate: dateStr,
+            orgId: params.primaryOrgId,
+            buId: 'litellm-native',
+            teamId: 'litellm-native',
+            userId: 'litellm-native',
+            userEmail: 'litellm-aggregated@gateway',
+            clientSurface: 'antigravity-gateway',
+            requestedModel: 'gemini-4-hydrogen',
+            servedModel: 'gemini-4-hydrogen',
+            budgetAction: 'ALLOW',
+            requestCount: dayReqs,
+            inputTokens: dayPrompt,
+            cachedInputTokens: Math.min(dayPrompt, dayCacheRead),
+            outputTokens: dayCompletion,
+            thinkingTokens: 0,
+            estimatedUsd: Number(daySpend.toFixed(6)),
+            totalLatencyMs: 0,
+            telemetrySource: 'litellm',
+            authMethod: 'gateway_key',
+          });
+        }
+      }
+
+      return {
+        summary: {
+          connected: true,
+          syncedTeamsCount,
+          litellmSpendUsd: Number(spend.toFixed(4)),
+          litellmPromptTokens: Math.round(promptTokens),
+          litellmCompletionTokens: Math.round(completionTokens),
+          litellmCacheReadTokens: Math.round(cacheReadTokens),
+          litellmCacheSavingsUsd: Number(cacheSavingsUsd.toFixed(4)),
+          litellmRequests: Math.round(requests),
+        },
+        buckets: buckets.sort((a, b) => a.usageDate.localeCompare(b.usageDate)),
+        lastDate,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        summary: {
+          connected: false,
+          syncedTeamsCount: 0,
+          litellmSpendUsd: null,
+          litellmPromptTokens: null,
+          litellmCompletionTokens: null,
+          litellmCacheReadTokens: null,
+          litellmCacheSavingsUsd: null,
+          litellmRequests: null,
+        },
+        buckets: [],
+        lastDate: null,
+        error: err instanceof Error ? err.message : 'LiteLLM daily activity fetch failed',
       };
     }
   }

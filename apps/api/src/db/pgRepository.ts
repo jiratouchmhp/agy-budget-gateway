@@ -223,6 +223,8 @@ function mapOpsRow(r: PgRow): OpsSettings {
     promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
     autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
     bqBillingExportTable: toNullStr(r.bq_billing_export_table),
+    bqAgyVertexDirectTable: toNullStr(r.bq_agy_vertex_direct_table),
+    bqAgyVertexAuditTable: toNullStr(r.bq_agy_vertex_audit_table),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -723,10 +725,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         prompt_audit_retention_days  INT NOT NULL DEFAULT 90,
         auto_downgrade_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
         bq_billing_export_table      TEXT,
+        bq_agy_vertex_direct_table   TEXT,
+        bq_agy_vertex_audit_table    TEXT,
         updated_by                   TEXT,
         updated_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_billing_export_table TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_direct_table TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_audit_table TEXT;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -1400,6 +1406,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.bqBillingExportTable !== undefined
           ? input.bqBillingExportTable
           : current.bqBillingExportTable,
+      bqAgyVertexDirectTable:
+        input.bqAgyVertexDirectTable !== undefined
+          ? input.bqAgyVertexDirectTable
+          : (current.bqAgyVertexDirectTable ?? null),
+      bqAgyVertexAuditTable:
+        input.bqAgyVertexAuditTable !== undefined
+          ? input.bqAgyVertexAuditTable
+          : (current.bqAgyVertexAuditTable ?? null),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -1410,8 +1424,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
          default_reset_timezone, gateway_public_host, control_plane_host,
          prompt_audit_retention_days, auto_downgrade_enabled, bq_billing_export_table,
+         bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
          updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, NOW())
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -1425,6 +1440,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          prompt_audit_retention_days = EXCLUDED.prompt_audit_retention_days,
          auto_downgrade_enabled = EXCLUDED.auto_downgrade_enabled,
          bq_billing_export_table = EXCLUDED.bq_billing_export_table,
+         bq_agy_vertex_direct_table = EXCLUDED.bq_agy_vertex_direct_table,
+         bq_agy_vertex_audit_table = EXCLUDED.bq_agy_vertex_audit_table,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -1441,6 +1458,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled,
         next.bqBillingExportTable,
+        next.bqAgyVertexDirectTable ?? null,
+        next.bqAgyVertexAuditTable ?? null,
         next.updatedBy ?? null,
       ],
     );
@@ -2207,7 +2226,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               COALESCE(SUM(cached_input_tokens), 0)::bigint AS cached_input_tokens,
               COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
               COALESCE(SUM(thinking_tokens), 0)::bigint AS thinking_tokens,
-              COALESCE(SUM(estimated_usd), 0)::double precision AS estimated_usd
+              COALESCE(SUM(estimated_usd), 0)::double precision AS estimated_usd,
+              COALESCE(SUM(CASE WHEN latency_ms > 0 THEN latency_ms ELSE 0 END), 0)::bigint AS total_latency_ms
        FROM finops_events
        WHERE ${clauses.join(' AND ')}
        GROUP BY 1, org_id, bu_id, team_id, user_id, user_email, client_surface, requested_model, served_model, budget_action
@@ -2232,6 +2252,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       outputTokens: toNum(r.output_tokens),
       thinkingTokens: toNum(r.thinking_tokens),
       estimatedUsd: toNum(r.estimated_usd),
+      totalLatencyMs: toNum(r.total_latency_ms),
+      telemetrySource: 'custom_logs' as const,
+      authMethod: 'gateway_key' as const,
     }));
   }
 

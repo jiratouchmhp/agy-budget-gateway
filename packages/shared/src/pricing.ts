@@ -8,11 +8,15 @@
  */
 
 import type {
+  ActivityEngagementSummary,
+  ActivityHeatmapDay,
   BudgetPolicy,
   BudgetStatus,
   CostBreakdown,
   CostCalculationInput,
+  DirectAuthMethod,
   ModelCatalogEntry,
+  OhlcCandle,
   OpsSettings,
 } from './types.js';
 
@@ -107,6 +111,32 @@ export const MODEL_ALIAS_MAP: Record<string, string> = {
   'claude-opus-5-5-thinking': 'claude-opus-5-5',
   'sonnet-5-5': 'claude-sonnet-5-5',
   'haiku-5-5': 'claude-haiku-5-5',
+
+  // Antigravity internal route & placeholder model aliases (canonicalized to Vertex AI PAYG Gemini 4 SKUs)
+  'gemini-flash-worker-agy': 'gemini-4-hydrogen',
+  'gemini-pro-orchestrator-neon': 'gemini-4-neon',
+  'gemini-pro-orchestrator-g1-pro': 'gemini-4-argon',
+  'gemini-pro-orchestrator-argon': 'gemini-4-argon',
+  'gemini-pro-orchestrator': 'gemini-4-carbon',
+  model_placeholder_m669: 'gemini-4-hydrogen',
+  model_placeholder_m525: 'gemini-4-hydrogen',
+  model_placeholder_m526: 'gemini-4-hydrogen',
+  model_placeholder_m527: 'gemini-4-hydrogen',
+  model_placeholder_m528: 'gemini-4-hydrogen',
+  model_placeholder_m537: 'gemini-4-neon',
+  model_placeholder_m532: 'gemini-4-neon',
+  model_placeholder_m533: 'gemini-4-neon',
+  model_placeholder_m534: 'gemini-4-neon',
+  model_placeholder_m535: 'gemini-4-neon',
+  model_placeholder_m667: 'gemini-4-carbon',
+  model_placeholder_m427: 'gemini-4-carbon',
+  model_placeholder_m437: 'gemini-4-carbon',
+  model_placeholder_m438: 'gemini-4-carbon',
+  model_placeholder_m668: 'gemini-4-argon',
+  model_placeholder_m681: 'gemini-4-argon',
+  model_placeholder_m417: 'gemini-4-argon',
+  model_placeholder_m418: 'gemini-4-argon',
+  model_placeholder_m419: 'gemini-4-argon',
 };
 
 /**
@@ -304,6 +334,8 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   promptAuditRetentionDays: 90,
   autoDowngradeEnabled: true,
   bqBillingExportTable: null,
+  bqAgyVertexDirectTable: null,
+  bqAgyVertexAuditTable: null,
   updatedBy: 'system-seed',
 };
 
@@ -318,10 +350,29 @@ export function microUsdToUsd(microUsd: number): number {
 }
 
 export function resolveModelAlias(modelId: string): string {
-  const normalized = modelId
-    .trim()
-    .replace(/^(?:(?:vertex_ai|gemini|models|google|openai|anthropic)\/)+/i, '');
+  let normalized = modelId.trim();
+  // Strip Vertex AI full publisher resource path if present:
+  // e.g. projects/.../locations/.../publishers/google/models/gemini-4-neon
+  const pubIdx = normalized.lastIndexOf('/models/');
+  if (pubIdx !== -1) {
+    normalized = normalized.slice(pubIdx + '/models/'.length);
+  }
+  // Strip version suffixes like `@default` or `@001`
+  normalized = normalized.replace(/@[a-z0-9._-]+$/i, '');
+  normalized = normalized.replace(
+    /^(?:(?:vertex_ai|gemini|models|google|openai|anthropic|xai)\/)+/i,
+    '',
+  );
   return MODEL_ALIAS_MAP[normalized] ?? MODEL_ALIAS_MAP[normalized.toLowerCase()] ?? normalized;
+}
+
+export function isCatalogModelPriced(
+  modelId: string,
+  catalogById?: Map<string, ModelCatalogEntry>,
+): boolean {
+  const resolved = resolveModelAlias(modelId);
+  if (catalogById?.has(resolved)) return true;
+  return Boolean(DEFAULT_MODEL_PRICING_MAP[resolved]);
 }
 
 export function getDefaultModelPricing(modelId: string): ModelCatalogEntry | undefined {
@@ -522,4 +573,253 @@ export function formatUsd(usd: number, decimals = 2): string {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   }).format(safe);
+}
+
+// ---------------------------------------------------------------------------
+// Token Monitor Metric Engines (Velocity, Activity Heatmap/Streaks, OHLC K-Line, WIF Parser)
+// ---------------------------------------------------------------------------
+
+/**
+ * Additive-counter throughput rate calculation (never averages pre-divided ratios across rows).
+ * Mirrors `token-monitor`'s `src/shared/usage.js` & `tokenRatePresentation.js` invariant.
+ */
+export function computeThroughputRates(input: {
+  timedTokens: number;
+  timedOutputTokens: number;
+  timedDurationMs: number;
+}): { outputTokPerSec: number; totalTokPerMin: number } {
+  const durationMs = Number.isFinite(input.timedDurationMs) ? Math.max(0, input.timedDurationMs) : 0;
+  if (durationMs <= 0) {
+    return { outputTokPerSec: 0, totalTokPerMin: 0 };
+  }
+  const timedOut = Number.isFinite(input.timedOutputTokens) ? Math.max(0, input.timedOutputTokens) : 0;
+  const timedAll = Number.isFinite(input.timedTokens) ? Math.max(0, input.timedTokens) : 0;
+  const sec = durationMs / 1000;
+  const min = durationMs / 60_000;
+  return {
+    outputTokPerSec: Number((timedOut / sec).toFixed(1)),
+    totalTokPerMin: Math.round(timedAll / min),
+  };
+}
+
+function assignFiveLevelIntensity(value: number, maxPositive: number): 0 | 1 | 2 | 3 | 4 {
+  if (!Number.isFinite(value) || value <= 0 || maxPositive <= 0) return 0;
+  const ratio = value / maxPositive;
+  if (ratio >= 0.75) return 4;
+  if (ratio >= 0.5) return 3;
+  if (ratio >= 0.25) return 2;
+  return 1;
+}
+
+/**
+ * Generates a contiguous UTC rolling calendar grid (`windowDays`, default 90) with 5-level
+ * quantile intensity levels (`0..4`) for both tokens and USD cost, plus streak/peak engagement metrics.
+ */
+export function computeActivityHeatmapAndStreaks(
+  dailyInputs: ReadonlyArray<{
+    date: string;
+    tokens: number;
+    costUsd: number;
+    requests: number;
+    activeTimeMs?: number;
+  }>,
+  options: {
+    todayKey: string;
+    windowDays?: number;
+    favoriteModelId?: string | null;
+    favoriteModelName?: string | null;
+    unpricedTokens?: number;
+  },
+): { days: ActivityHeatmapDay[]; engagement: ActivityEngagementSummary } {
+  const windowDays = Math.max(7, Math.min(365, Math.floor(options.windowDays ?? 90)));
+  const byDate = new Map<
+    string,
+    { tokens: number; costUsd: number; requests: number; activeTimeMs: number }
+  >();
+  for (const row of dailyInputs) {
+    if (!row.date) continue;
+    const prev = byDate.get(row.date) ?? { tokens: 0, costUsd: 0, requests: 0, activeTimeMs: 0 };
+    prev.tokens += Math.max(0, Math.round(row.tokens || 0));
+    prev.costUsd += Math.max(0, Number(row.costUsd || 0));
+    prev.requests += Math.max(0, Math.round(row.requests || 0));
+    prev.activeTimeMs += Math.max(0, Math.round(row.activeTimeMs || 0));
+    byDate.set(row.date, prev);
+  }
+
+  const anchorMs = Date.parse(`${options.todayKey}T00:00:00.000Z`);
+  const baseDate = Number.isNaN(anchorMs) ? new Date() : new Date(anchorMs);
+  const dateKeys: string[] = [];
+  for (let offset = windowDays - 1; offset >= 0; offset -= 1) {
+    const d = new Date(
+      Date.UTC(baseDate.getUTCFullYear(), baseDate.getUTCMonth(), baseDate.getUTCDate() - offset),
+    );
+    dateKeys.push(d.toISOString().slice(0, 10));
+  }
+
+  let maxTokens = 0;
+  let maxCost = 0;
+  for (const dk of dateKeys) {
+    const item = byDate.get(dk);
+    if (!item) continue;
+    if (item.tokens > maxTokens) maxTokens = item.tokens;
+    if (item.costUsd > maxCost) maxCost = item.costUsd;
+  }
+
+  let activeDays = 0;
+  let longestStreak = 0;
+  let runningStreak = 0;
+  let peakDayTokens = 0;
+  let peakDayCostUsd = 0;
+  let peakDayDate: string | null = null;
+  let totalActiveTimeMs = 0;
+
+  const days: ActivityHeatmapDay[] = dateKeys.map((date) => {
+    const item = byDate.get(date);
+    const tokens = item?.tokens ?? 0;
+    const costUsd = Number((item?.costUsd ?? 0).toFixed(4));
+    const requests = item?.requests ?? 0;
+    const activeTimeMs = item?.activeTimeMs ?? 0;
+    const active = tokens > 0 || requests > 0;
+    if (active) {
+      activeDays += 1;
+      runningStreak += 1;
+      if (runningStreak > longestStreak) longestStreak = runningStreak;
+    } else {
+      runningStreak = 0;
+    }
+    if (tokens > peakDayTokens || (tokens === peakDayTokens && costUsd > peakDayCostUsd && active)) {
+      peakDayTokens = tokens;
+      peakDayCostUsd = costUsd;
+      peakDayDate = date;
+    }
+    totalActiveTimeMs += activeTimeMs;
+    return {
+      date,
+      tokens,
+      costUsd,
+      requests,
+      activeTimeMs,
+      tokenIntensity: assignFiveLevelIntensity(tokens, maxTokens),
+      costIntensity: assignFiveLevelIntensity(costUsd, maxCost),
+    };
+  });
+
+  // Current streak: count backwards from today (allowing today to be 0 if yesterday was active)
+  let currentStreak = 0;
+  let idx = days.length - 1;
+  if (idx >= 0 && days[idx].tokens === 0 && days[idx].requests === 0) {
+    idx -= 1;
+  }
+  while (idx >= 0 && (days[idx].tokens > 0 || days[idx].requests > 0)) {
+    currentStreak += 1;
+    idx -= 1;
+  }
+
+  return {
+    days,
+    engagement: {
+      activeDays,
+      windowDays,
+      currentStreak,
+      longestStreak,
+      peakDayTokens,
+      peakDayCostUsd: Number(peakDayCostUsd.toFixed(4)),
+      peakDayDate,
+      activeTimeMs: totalActiveTimeMs,
+      favoriteModelId: options.favoriteModelId ?? null,
+      favoriteModelName: options.favoriteModelName ?? null,
+      unpricedTokens: Math.max(0, Math.round(options.unpricedTokens ?? 0)),
+    },
+  };
+}
+
+/**
+ * Aggregates ordered daily observations into multi-day OHLC K-Line candlesticks
+ * for FinOps burn-rate volatility inspection.
+ */
+export function computeOhlcCandles(
+  dailyPoints: ReadonlyArray<{ date: string; value: number }>,
+  bucketDays = 3,
+): OhlcCandle[] {
+  if (dailyPoints.length === 0) return [];
+  const step = Math.max(1, Math.floor(bucketDays));
+  const candles: OhlcCandle[] = [];
+  for (let i = 0; i < dailyPoints.length; i += step) {
+    const slice = dailyPoints.slice(i, i + step);
+    if (slice.length === 0) continue;
+    const vals = slice.map((p) => (Number.isFinite(p.value) ? Math.max(0, p.value) : 0));
+    const open = vals[0];
+    const close = vals[vals.length - 1];
+    const high = Math.max(...vals);
+    const low = Math.min(...vals);
+    const total = vals.reduce((acc, v) => acc + v, 0);
+    const startDate = slice[0].date;
+    const endDate = slice[slice.length - 1].date;
+    candles.push({
+      bucketLabel: startDate === endDate ? startDate.slice(5) : `${startDate.slice(5)}–${endDate.slice(5)}`,
+      startDate,
+      endDate,
+      open: Number(open.toFixed(4)),
+      high: Number(high.toFixed(4)),
+      low: Number(low.toFixed(4)),
+      close: Number(close.toFixed(4)),
+      total: Number(total.toFixed(4)),
+      up: close >= open,
+    });
+  }
+  return candles;
+}
+
+/**
+ * Parses a GCP Cloud Identity email or BYOID / Workforce Identity Federation (WIF) principal string
+ * (e.g. `principal://iam.googleapis.com/locations/global/workforcePools/<pool>/subject/<email_or_sub>`)
+ * into a canonical auth method, lookup key, and normalized email when present.
+ */
+export function parseWifOrCloudIdentityPrincipal(rawPrincipal: string | null | undefined): {
+  authMethod: DirectAuthMethod;
+  email: string | null;
+  subject: string | null;
+  poolId: string | null;
+  isGatewayServiceAccount: boolean;
+} {
+  const raw = (rawPrincipal ?? '').trim();
+  if (!raw) {
+    return {
+      authMethod: 'cloud_identity',
+      email: null,
+      subject: null,
+      poolId: null,
+      isGatewayServiceAccount: false,
+    };
+  }
+  const lower = raw.toLowerCase();
+  const isGatewaySa =
+    lower.includes('agy-gateway-sa') ||
+    (lower.endsWith('.gserviceaccount.com') && lower.includes('gateway'));
+
+  const wifMatch = raw.match(
+    /^principal:\/\/iam\.googleapis\.com\/locations\/[^/]+\/workforcePools\/([^/]+)\/subject\/(.+)$/i,
+  );
+  if (wifMatch) {
+    const poolId = wifMatch[1] || null;
+    const subject = decodeURIComponent(wifMatch[2] || '').trim();
+    const email = subject.includes('@') ? subject.toLowerCase() : null;
+    return {
+      authMethod: 'wif',
+      email,
+      subject: subject || null,
+      poolId,
+      isGatewayServiceAccount: isGatewaySa,
+    };
+  }
+
+  const cleanedEmail = lower.replace(/^accounts\.google\.com:/, '');
+  const looksLikeEmail = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanedEmail);
+  return {
+    authMethod: 'cloud_identity',
+    email: looksLikeEmail ? cleanedEmail : null,
+    subject: raw,
+    poolId: null,
+    isGatewayServiceAccount: isGatewaySa,
+  };
 }

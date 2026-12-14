@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { OpsCapabilities, PortalWhoAmIResponse } from '@agy/shared';
 import { LogOut, Menu, Search, Sparkles, X } from 'lucide-react';
 import type { HealthResponse } from '../api/client';
+import { AntigravityLogo } from './icons/BrandIcons';
 import { cn } from '../utils/cn';
 import {
   formatAuthModeLabel,
@@ -115,20 +116,8 @@ export function TopBar({
           }}
           className="flex shrink-0 items-center gap-2 text-[17px] leading-none font-semibold tracking-[-0.3px] text-ink"
         >
+          <AntigravityLogo size={22} />
           <span>Antigravity</span>
-          <span className="grid size-[22px] place-items-center rounded-md bg-plot text-white">
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 24 24"
-              className="size-3.5"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.3"
-            >
-              <path d="M5 18L12 5L19 18" strokeLinecap="round" strokeLinejoin="round" />
-              <path d="M8 14H16" strokeLinecap="round" />
-            </svg>
-          </span>
           <span className="font-medium text-mid">FinOps</span>
         </button>
 

@@ -26,6 +26,7 @@ import {
   getUtcDateKey,
   getUtcMonthStartIso,
 } from '../services/budgetEngine.js';
+import { fetchUnifiedTelemetry } from '../services/telemetryAggregator.js';
 import {
   buildHierarchyTree,
   getAuthenticatedUser,
@@ -245,11 +246,12 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       authUser?.role === 'developer' ||
       authUser?.role === 'team_manager';
 
-    const [tree, catalog] = await Promise.all([
+    const [tree, catalog, opsSettings] = await Promise.all([
       buildHierarchyTree(services, {
         includeUsers: needsUsersInTree,
       }),
       services.repo.listModels(),
+      services.repo.getOpsSettings(),
     ]);
 
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
@@ -399,7 +401,6 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       buId: scopeType === 'bu' ? scopeId : undefined,
       teamId: scopeType === 'team' ? scopeId : undefined,
       userId: scopeType === 'user' ? scopeId : undefined,
-      sinceIso: fetchSinceIso,
       modelId: query.modelId || undefined,
       clientSurface: query.clientSurface || undefined,
     };
@@ -408,42 +409,59 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const todayDate = getUtcDateKey(now);
     const monthStartDate = `${billingMonth}-01`;
 
-    const [rawBuckets, hourlySeries, litellmNative] = await Promise.all([
-      useBigQuery
-        ? services.bqTelemetry.getUsageAnalyticsBuckets(bucketFilter)
-        : services.repo.getUsageAnalyticsBuckets(bucketFilter),
-      useBigQuery
-        ? services.bqTelemetry
-            .getHourlyDemandSeries({ ...bucketFilter, sinceIso })
-            .catch(() => [])
-        : services.repo.getHourlyDemandSeries({ ...bucketFilter, sinceIso }),
-      scopeType === 'org' && (!authUser || authUser.role !== 'developer')
-        ? services.litellmClient.getNativeActivitySummary(rangeStartDate, todayDate)
-        : Promise.resolve({
-            connected: services.litellmClient.isRemote,
-            syncedTeamsCount: tree.organizations.reduce(
-              (acc, o) =>
-                acc +
-                o.businessUnits.reduce(
-                  (bAcc, b) => bAcc + b.teams.filter((t) => Boolean(t.litellmTeamId)).length,
-                  0,
-                ),
-              0,
-            ),
-            litellmSpendUsd: null,
-            litellmPromptTokens: null,
-            litellmCompletionTokens: null,
-            litellmCacheReadTokens: null,
-            litellmCacheSavingsUsd: null,
-            litellmRequests: null,
-          }),
-    ]);
+    const directConfigured = Boolean(
+      (
+        opsSettings.bqAgyVertexDirectTable ||
+        services.config.bqAgyVertexDirectTable ||
+        opsSettings.bqAgyVertexAuditTable ||
+        services.config.bqAgyVertexAuditTable ||
+        ''
+      ).trim(),
+    );
+    const usersForDirect = directConfigured
+      ? await services.repo.listUsers({
+          buId: bucketFilter.buId,
+          teamId: bucketFilter.teamId,
+        })
+      : [];
 
-    // Optional provider filter (applied post-fetch using canonical model catalog)
-    const filteredBuckets = rawBuckets.filter((b) => {
-      if (query.provider === 'all') return true;
-      return inferProvider(b.servedModel, catalogById) === query.provider;
+    const allowOrgWideLitellm =
+      scopeType === 'org' &&
+      (!authUser || (authUser.role !== 'developer' && authUser.role !== 'team_manager'));
+
+    const unified = await fetchUnifiedTelemetry({
+      services,
+      opsSettings,
+      users: usersForDirect,
+      catalog,
+      primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+      source: query.source,
+      windowKeys: dayKeys,
+      fetchSinceIso,
+      hourlySinceIso: sinceIso,
+      filter: bucketFilter,
+      providerFilter: query.provider,
+      allowOrgWideLitellm,
+      now,
     });
+
+    const filteredBuckets = unified.activeBuckets;
+    const hourlySeries = unified.hourlySeries;
+    const syncedTeamsCountFallback = tree.organizations.reduce(
+      (acc, o) =>
+        acc +
+        o.businessUnits.reduce(
+          (bAcc, b) => bAcc + b.teams.filter((t) => Boolean(t.litellmTeamId)).length,
+          0,
+        ),
+      0,
+    );
+    const litellmNative = allowOrgWideLitellm
+      ? unified.litellmNative
+      : {
+          ...unified.litellmNative,
+          syncedTeamsCount: syncedTeamsCountFallback,
+        };
 
     // Aggregate selected range + MTD forecast + 7d anomaly rolling window in one pass
     const summaryTotals = emptyBreakdown();
@@ -788,6 +806,10 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const response: TokenUsageAnalyticsResponse = {
       generatedAt: now.toISOString(),
       source: useBigQuery ? 'bigquery' : 'sql',
+      billingModel: unified.billingModel,
+      activeSource: unified.activeSource,
+      sourceHealth: unified.sourceHealth,
+      customVsLitellmDriftPct: unified.customVsLitellmDriftPct,
       range: query.range,
       sinceIso,
       scope: {
@@ -805,6 +827,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         provider: query.provider,
         modelId: query.modelId || null,
         clientSurface: query.clientSurface || null,
+        telemetrySource: query.source,
       },
       summary: {
         ...summaryFinal,
@@ -838,6 +861,11 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       hourlySeries,
       bySurface,
       litellmNative,
+      velocity: unified.velocity,
+      activityHeatmap: unified.activityHeatmap,
+      engagement: unified.engagement,
+      dailyLedger: unified.dailyLedger,
+      authMethodBreakdown: unified.authMethodBreakdown,
     };
 
     return response;

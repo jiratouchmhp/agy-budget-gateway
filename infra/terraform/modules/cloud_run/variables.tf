@@ -76,6 +76,18 @@ variable "bq_billing_export_table" {
   default     = ""
 }
 
+variable "bq_agy_vertex_direct_table" {
+  description = "Optional Source 3A (Consumption PAYG): Vertex AI Request-Response BigQuery logging table FQN for direct Cloud Identity / WIF Antigravity usage."
+  type        = string
+  default     = ""
+}
+
+variable "bq_agy_vertex_audit_table" {
+  description = "Optional Source 3B (Consumption PAYG): Vertex AI Data Access Cloud Audit Log BigQuery sink FQN (aiplatform.googleapis.com)."
+  type        = string
+  default     = ""
+}
+
 variable "self_serve_allowed_domains" {
   description = "Optional list of email domains permitted to self-register in 'local_pilot' or 'self_serve' auth_mode."
   type        = list(string)

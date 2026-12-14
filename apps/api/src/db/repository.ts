@@ -143,6 +143,12 @@ export interface UsageAnalyticsBucketRow {
   outputTokens: number;
   thinkingTokens: number;
   estimatedUsd: number;
+  /** Sum of positive request latencies (ms) for exact additive tok/s & TPM calculation */
+  totalLatencyMs?: number;
+  /** Origin telemetry source when aggregated across 3 PAYG sources */
+  telemetrySource?: 'custom_logs' | 'litellm' | 'antigravity_direct';
+  /** Caller authentication path (`gateway_key` vs direct `cloud_identity` / `wif`) */
+  authMethod?: 'gateway_key' | 'cloud_identity' | 'wif';
 }
 
 export interface ControlPlaneRepository {
@@ -520,6 +526,8 @@ function mapOpsRow(r: SqlRow): OpsSettings {
     promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
     autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
     bqBillingExportTable: toNullStr(r.bq_billing_export_table),
+    bqAgyVertexDirectTable: toNullStr(r.bq_agy_vertex_direct_table),
+    bqAgyVertexAuditTable: toNullStr(r.bq_agy_vertex_audit_table),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -843,6 +851,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         prompt_audit_retention_days  INTEGER NOT NULL DEFAULT 90,
         auto_downgrade_enabled       INTEGER NOT NULL DEFAULT 1,
         bq_billing_export_table      TEXT,
+        bq_agy_vertex_direct_table   TEXT,
+        bq_agy_vertex_audit_table    TEXT,
         updated_by                   TEXT,
         updated_at                   TEXT NOT NULL
       );
@@ -979,6 +989,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const opsCols = this.db.prepare('PRAGMA table_info(ops_settings)').all() as SqlRow[];
     if (!opsCols.some((c) => toStr(c.name) === 'bq_billing_export_table')) {
       this.db.exec('ALTER TABLE ops_settings ADD COLUMN bq_billing_export_table TEXT;');
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'bq_agy_vertex_direct_table')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN bq_agy_vertex_direct_table TEXT;');
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'bq_agy_vertex_audit_table')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN bq_agy_vertex_audit_table TEXT;');
     }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
     const idpColNames = new Set(idpCols.map((c) => toStr(c.name)));
@@ -1679,6 +1695,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.bqBillingExportTable !== undefined
           ? input.bqBillingExportTable
           : current.bqBillingExportTable,
+      bqAgyVertexDirectTable:
+        input.bqAgyVertexDirectTable !== undefined
+          ? input.bqAgyVertexDirectTable
+          : (current.bqAgyVertexDirectTable ?? null),
+      bqAgyVertexAuditTable:
+        input.bqAgyVertexAuditTable !== undefined
+          ? input.bqAgyVertexAuditTable
+          : (current.bqAgyVertexAuditTable ?? null),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -1690,8 +1714,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
            default_reset_timezone, gateway_public_host, control_plane_host,
            prompt_audit_retention_days, auto_downgrade_enabled, bq_billing_export_table,
+           bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
            updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -1705,6 +1730,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            prompt_audit_retention_days = excluded.prompt_audit_retention_days,
            auto_downgrade_enabled = excluded.auto_downgrade_enabled,
            bq_billing_export_table = excluded.bq_billing_export_table,
+           bq_agy_vertex_direct_table = excluded.bq_agy_vertex_direct_table,
+           bq_agy_vertex_audit_table = excluded.bq_agy_vertex_audit_table,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -1721,6 +1748,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled ? 1 : 0,
         next.bqBillingExportTable,
+        next.bqAgyVertexDirectTable ?? null,
+        next.bqAgyVertexAuditTable ?? null,
         next.updatedBy ?? null,
         next.updatedAt,
       );
@@ -2540,7 +2569,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
                 COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens,
                 COALESCE(SUM(thinking_tokens), 0) AS thinking_tokens,
-                COALESCE(SUM(estimated_usd), 0) AS estimated_usd
+                COALESCE(SUM(estimated_usd), 0) AS estimated_usd,
+                COALESCE(SUM(CASE WHEN latency_ms > 0 THEN latency_ms ELSE 0 END), 0) AS total_latency_ms
          FROM finops_events
          WHERE ${clauses.join(' AND ')}
          GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
@@ -2565,6 +2595,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       outputTokens: toNum(r.output_tokens),
       thinkingTokens: toNum(r.thinking_tokens),
       estimatedUsd: toNum(r.estimated_usd),
+      totalLatencyMs: toNum(r.total_latency_ms),
+      telemetrySource: 'custom_logs' as const,
+      authMethod: 'gateway_key' as const,
     }));
   }
 

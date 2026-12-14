@@ -50,6 +50,8 @@ seed_mode                       = "bootstrap" # "bootstrap" ($0 mock spend) | "d
 bootstrap_config_file           = "../../config/templates/gcp-identity.json"
 enable_console_soc_audit_viewer = true # Set false for strict air-gapped SOC deployments
 bq_billing_export_table         = ""   # Optional: "billing-proj.dataset.gcp_billing_export_v1_XXXXXX"
+bq_agy_vertex_direct_table      = ""   # Optional Source 3A (Vertex AI PAYG Req/Resp BQ): "proj.ag_finops.vertex_request_response_logging"
+bq_agy_vertex_audit_table       = ""   # Optional Source 3B (Vertex AI PAYG Audit Sink BQ): "proj.ag_finops.cloudaudit_googleapis_com_data_access"
 
 # Standalone local_pilot self-registration controls (ignored outside local_pilot)
 self_serve_allowed_domains     = []

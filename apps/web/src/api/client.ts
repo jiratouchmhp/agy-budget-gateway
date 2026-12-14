@@ -64,6 +64,9 @@ import type {
   SelfEnrollResponse,
   SocAuditEvent,
   Team,
+  TelemetrySourceId,
+  TestTelemetrySourceInput,
+  TestTelemetrySourceResponse,
   TokenExchangeInput,
   TokenExchangeResponse,
   TokenUsageAnalyticsResponse,
@@ -190,6 +193,7 @@ export interface OverviewQueryParams {
   range?: UsageTimeRange;
   scopeType?: 'org' | 'bu' | 'team';
   scopeId?: string;
+  source?: TelemetrySourceId;
 }
 
 export async function getOverview(params?: OverviewQueryParams): Promise<OverviewStats> {
@@ -197,6 +201,7 @@ export async function getOverview(params?: OverviewQueryParams): Promise<Overvie
     range: params?.range,
     scopeType: params?.scopeType,
     scopeId: params?.scopeId,
+    source: params?.source,
   });
   return requestJson<OverviewStats>(`/api/v1/overview${qs}`);
 }
@@ -205,6 +210,7 @@ export interface UsageAnalyticsParams {
   scopeType?: ScopeType;
   scopeId?: string;
   range?: UsageTimeRange;
+  source?: TelemetrySourceId;
   provider?: 'all' | 'google' | 'anthropic' | 'openai' | 'xai';
   modelId?: string;
   clientSurface?: string;
@@ -221,6 +227,7 @@ export async function getUsageAnalytics(
     scopeType: params?.scopeType,
     scopeId: params?.scopeId,
     range: params?.range,
+    source: params?.source,
     provider: params?.provider,
     modelId: params?.modelId,
     clientSurface: params?.clientSurface,
@@ -847,6 +854,15 @@ export async function getOpsSettings(): Promise<OpsSettings> {
 export async function updateOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings> {
   return requestJson<OpsSettings>('/api/v1/ops/settings', {
     method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function testTelemetrySource(
+  input: TestTelemetrySourceInput,
+): Promise<TestTelemetrySourceResponse> {
+  return requestJson<TestTelemetrySourceResponse>('/api/v1/ops/test-telemetry-source', {
+    method: 'POST',
     body: JSON.stringify(input),
   });
 }

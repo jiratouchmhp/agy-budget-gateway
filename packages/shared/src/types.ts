@@ -79,6 +79,12 @@ export type AlertActionTaken = 'NOTIFY' | 'DOWNGRADE' | 'BLOCK';
 
 export type ExecutionMode = 'live_gateway' | 'local_dev';
 
+export type TelemetrySourceId = 'all' | 'custom_logs' | 'litellm' | 'antigravity_direct';
+
+export type ConcreteTelemetrySourceId = Exclude<TelemetrySourceId, 'all'>;
+
+export type DirectAuthMethod = 'gateway_key' | 'cloud_identity' | 'wif';
+
 // ---------------------------------------------------------------------------
 // (a) Organizational Hierarchy CRUD & Live Tree
 // ---------------------------------------------------------------------------
@@ -413,6 +419,10 @@ export interface OpsSettings {
   promptAuditRetentionDays: number;
   autoDowngradeEnabled: boolean;
   bqBillingExportTable: string | null;
+  /** Primary Source 3 (Direct Vertex AI PAYG): Vertex AI Request-Response BigQuery logging table */
+  bqAgyVertexDirectTable?: string | null;
+  /** Secondary Source 3 (Direct Vertex AI PAYG): Cloud Audit Logs BigQuery sink for aiplatform.googleapis.com (WIF & Cloud Identity attribution) */
+  bqAgyVertexAuditTable?: string | null;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -430,6 +440,8 @@ export interface UpdateOpsSettingsInput {
   promptAuditRetentionDays?: number;
   autoDowngradeEnabled?: boolean;
   bqBillingExportTable?: string | null;
+  bqAgyVertexDirectTable?: string | null;
+  bqAgyVertexAuditTable?: string | null;
   updatedBy?: string;
 }
 
@@ -891,6 +903,10 @@ export interface OverviewStats {
   billingMonth: string;
   generatedAt: string;
   range?: UsageTimeRange;
+  billingModel?: 'vertex_payg';
+  activeSource?: TelemetrySourceId;
+  sourceHealth?: TelemetrySourceHealth[];
+  customVsLitellmDriftPct?: number | null;
   kpis: OverviewKpis;
   dailySeries: DailySpendPoint[];
   modelBreakdown: ModelSpendBreakdown[];
@@ -907,6 +923,11 @@ export interface OverviewStats {
   surfaceBreakdown?: SurfaceUsageRow[];
   tokenMixSummary?: TokenCostBreakdown;
   medianSpendPerActiveUserUsd?: number;
+  velocity?: TokenVelocitySummary;
+  activityHeatmap?: ActivityHeatmapDay[];
+  engagement?: ActivityEngagementSummary;
+  dailyLedger?: DailyLedgerRow[];
+  authMethodBreakdown?: AuthMethodBreakdownRow[];
 }
 
 export interface ScopeCheckSnapshot {
@@ -1098,6 +1119,10 @@ export interface OpsCapabilities {
   controlPlaneServiceAccountEmail: string | null;
   /** Resolved GCP Project ID hosting Vertex AI PAYG / BigQuery telemetry (if configured). */
   gcpProjectId?: string | null;
+  /** True when Source 3 (Direct Vertex AI PAYG Request-Response or Audit Sink BigQuery table) is configured. */
+  directVertexPaygConfigured?: boolean;
+  /** Billing model enforced across all telemetry sources (strictly Consumption Pay-As-You-Go). */
+  billingModel?: 'vertex_payg';
 }
 
 export type MdmConfigProfile = 'phase1' | 'phase2' | 'direct_paygo';
@@ -1319,9 +1344,128 @@ export interface LiteLlmNativeSyncSummary {
   litellmRequests: number | null;
 }
 
+export interface TelemetrySourceHealth {
+  source: ConcreteTelemetrySourceId;
+  label: string;
+  shortLabel: string;
+  billingModel: 'vertex_payg';
+  status: 'live' | 'not_configured' | 'degraded';
+  requests: number;
+  totalTokens: number;
+  spendUsd: number;
+  lastEventAt: string | null;
+  note?: string | null;
+}
+
+export interface TokenVelocityModelSpeed {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  outputTokPerSec: number;
+  totalTokPerMin: number;
+  requests: number;
+  timedTokens: number;
+}
+
+export interface TokenVelocitySummary {
+  outputTokPerSec: number;
+  totalTokPerMin: number;
+  timedRequests: number;
+  timedOutputTokens: number;
+  timedTokens: number;
+  timedDurationMs: number;
+  sparkline: Array<{
+    label: string;
+    outputTokPerSec: number;
+    totalTokPerMin: number;
+    tokens: number;
+  }>;
+  topModels: TokenVelocityModelSpeed[];
+}
+
+export interface ActivityHeatmapDay {
+  date: string;
+  tokens: number;
+  costUsd: number;
+  requests: number;
+  activeTimeMs: number;
+  tokenIntensity: 0 | 1 | 2 | 3 | 4;
+  costIntensity: 0 | 1 | 2 | 3 | 4;
+}
+
+export interface ActivityEngagementSummary {
+  activeDays: number;
+  windowDays: number;
+  currentStreak: number;
+  longestStreak: number;
+  peakDayTokens: number;
+  peakDayCostUsd: number;
+  peakDayDate: string | null;
+  activeTimeMs: number;
+  favoriteModelId: string | null;
+  favoriteModelName: string | null;
+  unpricedTokens: number;
+}
+
+export interface DailyLedgerRow {
+  date: string;
+  topModelId: string | null;
+  topModelName: string | null;
+  topModelProvider: ModelProvider | null;
+  topSource: ConcreteTelemetrySourceId;
+  tokens: number;
+  costUsd: number;
+  requests: number;
+  cacheHitRatePct: number;
+  deltaPct: number | null;
+  bySourceUsd: Record<ConcreteTelemetrySourceId, number>;
+  bySourceTokens: Record<ConcreteTelemetrySourceId, number>;
+}
+
+export interface OhlcCandle {
+  bucketLabel: string;
+  startDate: string;
+  endDate: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  total: number;
+  up: boolean;
+}
+
+export interface AuthMethodBreakdownRow {
+  authMethod: DirectAuthMethod;
+  label: string;
+  users: number;
+  requests: number;
+  totalTokens: number;
+  totalUsd: number;
+  sharePct: number;
+}
+
+export interface TestTelemetrySourceInput {
+  source: ConcreteTelemetrySourceId;
+  tableFqn?: string | null;
+}
+
+export interface TestTelemetrySourceResponse {
+  ok: boolean;
+  source: ConcreteTelemetrySourceId;
+  status: 'live' | 'not_configured' | 'degraded';
+  billingModel: 'vertex_payg';
+  target: string | null;
+  rowCountSampled?: number;
+  message: string;
+}
+
 export interface TokenUsageAnalyticsResponse {
   generatedAt: string;
   source: 'bigquery' | 'sql';
+  billingModel?: 'vertex_payg';
+  activeSource?: TelemetrySourceId;
+  sourceHealth?: TelemetrySourceHealth[];
+  customVsLitellmDriftPct?: number | null;
   range: UsageTimeRange;
   sinceIso: string;
   scope: {
@@ -1339,6 +1483,7 @@ export interface TokenUsageAnalyticsResponse {
     provider: string;
     modelId: string | null;
     clientSurface: string | null;
+    telemetrySource?: TelemetrySourceId;
   };
   summary: TokenCostBreakdown & {
     requestCount: number;
@@ -1366,4 +1511,9 @@ export interface TokenUsageAnalyticsResponse {
   hourlySeries?: HourlyDemandPoint[];
   bySurface: SurfaceUsageRow[];
   litellmNative: LiteLlmNativeSyncSummary;
+  velocity?: TokenVelocitySummary;
+  activityHeatmap?: ActivityHeatmapDay[];
+  engagement?: ActivityEngagementSummary;
+  dailyLedger?: DailyLedgerRow[];
+  authMethodBreakdown?: AuthMethodBreakdownRow[];
 }

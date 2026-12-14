@@ -673,6 +673,14 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = var.bq_billing_export_table
       }
       env {
+        name  = "BQ_AGY_VERTEX_DIRECT_TABLE"
+        value = var.bq_agy_vertex_direct_table
+      }
+      env {
+        name  = "BQ_AGY_VERTEX_AUDIT_TABLE"
+        value = var.bq_agy_vertex_audit_table
+      }
+      env {
         name  = "MODEL_ARMOR_TEMPLATE_ID"
         value = var.model_armor_template_id
       }
@@ -1219,6 +1227,14 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
         env {
           name  = "BQ_BILLING_EXPORT_TABLE"
           value = var.bq_billing_export_table
+        }
+        env {
+          name  = "BQ_AGY_VERTEX_DIRECT_TABLE"
+          value = var.bq_agy_vertex_direct_table
+        }
+        env {
+          name  = "BQ_AGY_VERTEX_AUDIT_TABLE"
+          value = var.bq_agy_vertex_audit_table
         }
         env {
           name  = "MODEL_ARMOR_TEMPLATE_ID"

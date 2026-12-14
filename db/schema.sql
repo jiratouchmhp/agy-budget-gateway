@@ -159,6 +159,8 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     prompt_audit_retention_days  INT NOT NULL DEFAULT 90,
     auto_downgrade_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
     bq_billing_export_table      TEXT,
+    bq_agy_vertex_direct_table   TEXT,
+    bq_agy_vertex_audit_table    TEXT,
     updated_by                   TEXT,
     updated_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

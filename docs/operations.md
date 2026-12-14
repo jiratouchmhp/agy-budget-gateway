@@ -35,17 +35,20 @@ curl -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/<USER_UUID>" \
   }'
 ```
 
-### FinOps Token & Cost Analytics and Chargeback
+### FinOps Token & Cost Analytics and 3-Source PAYG Telemetry
 
-Open **Token & Cost Analytics** in the Ops Console (or click **Usage** on any row in **Budget Hierarchy**) to query `GET /api/v1/analytics/usage` across any `Org -> BU -> Team -> Engineer` scope and time window (`1d`, `7d`, `14d`, `30d`, `mtd`), with provider and model filters:
+Open **Overview** or **Usage** in the Ops Console to query `GET /api/v1/overview?source=...` and `GET /api/v1/analytics/usage?source=...` across any `Org -> BU -> Team -> Engineer` scope and time window (`1d`, `7d`, `14d`, `30d`, `mtd`), focused strictly on **Google Antigravity** running on **Consumption Pay-As-You-Go (Vertex AI PAYG)** (no Gemini Enterprise seat-licensed native models):
 
-- **4-way token & pricing attribution:** Separates every request into **Uncached Input**, **Cached Input** (prompt cache reads at 90–95% discount), **Output**, and **Thinking / Reasoning** tokens with exact USD cost per component, reconciled to settled spend.
-- **Forecasting & anomaly detection:** Projects End-of-Month (EOM) burn rate and estimated 90% downgrade / 100% hard-stop dates, and flags days where spend exceeds `2x` the rolling 7-day daily average.
-- **Optimization ROI & unit economics:** Reports combined **Prompt Cache** and **90% Auto-Downgrade** savings, plus `$/request`, `avg tokens/request`, `$/active user`, frontier model share, and IDE/CLI surface mix (`agy-cli`, `vscode`, `jetbrains-acp`, `desktop`, `api`).
-- **Cost-center chargeback CSV:** Drill down through child scopes (`Org -> BU -> Team -> Engineer`) and export a formula-safe CSV ledger for finance allocation.
-- **LiteLLM OSS native cross-check:** Displays live synced team counts (`/team/list`) and aggregated LiteLLM activity metrics (`/user/daily/activity/aggregated`) alongside Plane A BigQuery totals.
+- **Three unified real telemetry sources (zero double-counting):**
+  1. **Custom Gateway Logs (`custom_logs`):** Plane A per-request telemetry written by `gateway/callbacks.py` (`ag_finops.inference_usage_events` in BigQuery or `finops_events` in Cloud SQL) with 4-way token splits, budget decisions, latency, and client surface (`hub`, `cli`, `vscode`, `visual_studio`, `acp`).
+  2. **LiteLLM Gateway Native (`litellm`):** Live daily & per-model rollups from LiteLLM OSS (`/user/daily/activity/aggregated` and `/team/list`), independently selectable in the UI and continuously reconciled against Custom Gateway Logs (`Logs ↔ LiteLLM` drift %).
+  3. **Direct Vertex AI PAYG via Cloud Identity / BYOID WIF (`antigravity_direct`):** Optional BigQuery reader for developers who run Antigravity in `direct_paygo` mode (calling `aiplatform.googleapis.com` directly with Google Cloud Identity or Workforce Identity Federation rather than through LiteLLM). Reads either **Source 3A** (`BQ_AGY_VERTEX_DIRECT_TABLE`, Vertex AI Request-Response BigQuery logging table with `full_response.usageMetadata`) or **Source 3B** (`BQ_AGY_VERTEX_AUDIT_TABLE`, Cloud Logging BigQuery sink filtered to `protoPayload.serviceName="aiplatform.googleapis.com"`). Both queries exclude `agy-gateway-sa` and `auth_method=gateway` so gateway-routed Vertex AI calls are never counted twice.
+  - **Anti-double-counting rule:** Because `custom_logs` and `litellm` observe the same gateway traffic, **All Unified (`source=all`)** always sums **`Gateway (Custom Logs, falling back to LiteLLM if Custom Logs is empty) + Direct Vertex AI PAYG`**, never `Custom Logs + LiteLLM`.
+- **4-way token anatomy, throughput velocity, & streaks:** Separates every request into **Uncached Input**, **Cached Input** (prompt cache reads at 90–95% discount), **Output**, and **Thinking / Reasoning** tokens with exact Vertex AI PAYG USD cost per component. Computes exact additive `tok/s` and `TPM` velocity (dividing summed tokens by summed positive latencies rather than averaging ratios), a rolling 90-day 5-level activity heatmap with engagement streaks, a `Bars` / `K-Line (OHLC)` volatility view, and click-to-expand per-model cache breakdown rows.
+- **Forecasting, anomaly detection & chargeback CSV:** Projects End-of-Month (EOM) burn rate and estimated 90% downgrade / 100% hard-stop dates, flags days exceeding `2x` the rolling 7-day daily average, and exports a formula-safe CSV ledger for finance allocation.
+- **Configuring Source 3 in Day-2 Ops:** Open **Gateway → Guardrails & MDM** to paste your `BQ_AGY_VERTEX_DIRECT_TABLE` or `BQ_AGY_VERTEX_AUDIT_TABLE` table FQN, copy the ready-to-run `gcloud logging sinks create` command, and click **Test** (`POST /api/v1/ops/test-telemetry-source`) to verify live BigQuery read access.
 
-Role isolation applies identically to analytics: `developer` accounts can query only their own `user` scope (also displayed inline on **Dev Portal**), `team_manager` accounts can query their own `team` and its members, and `finops_viewer`, `bu_admin`, and `org_admin` have organization-wide visibility.
+Role isolation applies identically across all three telemetry sources: `developer` accounts can query only their own `user` scope (also displayed inline on **Dev Portal**), `team_manager` accounts can query their own `team` and its members, and `finops_viewer`, `bu_admin`, and `org_admin` have organization-wide visibility.
 
 Hierarchy CRUD routes (`org_admin` or `bu_admin`; budget updates require `team_manager` or higher):
 

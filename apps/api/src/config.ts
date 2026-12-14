@@ -87,6 +87,10 @@ export interface AppConfig {
   bqSocAuditTable: string;
   /** Optional GCP Cloud Billing export table FQN (`project.dataset.table`) for real reconciliation */
   bqBillingExportTable: string;
+  /** Optional Source 3A: Vertex AI PAYG Request-Response BigQuery logging table (`project.dataset.table`) */
+  bqAgyVertexDirectTable: string;
+  /** Optional Source 3B: Vertex AI PAYG Data Access Cloud Audit Log BigQuery sink (`project.dataset.table`) */
+  bqAgyVertexAuditTable: string;
   /** Log level for Fastify */
   logLevel: string;
 }
@@ -305,6 +309,8 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     bqFinopsTable: env.BQ_FINOPS_TABLE?.trim() ?? '',
     bqSocAuditTable: env.BQ_SOC_AUDIT_TABLE?.trim() ?? '',
     bqBillingExportTable: env.BQ_BILLING_EXPORT_TABLE?.trim() ?? '',
+    bqAgyVertexDirectTable: env.BQ_AGY_VERTEX_DIRECT_TABLE?.trim() ?? '',
+    bqAgyVertexAuditTable: env.BQ_AGY_VERTEX_AUDIT_TABLE?.trim() ?? '',
     logLevel: env.LOG_LEVEL?.trim() || (nodeEnv === 'test' ? 'silent' : 'info'),
   };
 
