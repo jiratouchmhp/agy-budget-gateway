@@ -1298,7 +1298,7 @@ export function OnboardingWizardPage({
                 className="space-y-5"
               >
                 <section className="ledger-surface space-y-5 p-5">
-                  <div className="rounded-md border border-[#BFDBFE] bg-[#EFF6FF]/65 px-3.5 py-2.5 text-xs leading-relaxed text-ink-secondary">
+                  <div className="rounded-md border border-accent-border bg-accent-subtle/65 px-3.5 py-2.5 text-xs leading-relaxed text-ink-secondary">
                     <strong className="font-semibold text-ink-primary">
                       Enterprise Gateway Auth (No GCP WIF Pool Required):
                     </strong>{' '}
@@ -1461,9 +1461,9 @@ export function OnboardingWizardPage({
                       </div>
 
                       {/* Copyable Control Plane Service Account email + Groups Reader note */}
-                      <div className="rounded-md border border-[#BFDBFE] bg-[#EFF6FF]/60 p-3 text-xs">
+                      <div className="rounded-md border border-accent-border bg-accent-subtle/60 p-3 text-xs">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-semibold text-[#1D4ED8]">
+                          <span className="font-semibold text-blue-5">
                             Control Plane Service Account (Keyless Cloud Identity Sync)
                           </span>
                           {serviceAccountEmail ? (
@@ -1475,7 +1475,7 @@ export function OnboardingWizardPage({
                                 setCopiedSaEmail(true);
                                 window.setTimeout(() => setCopiedSaEmail(false), 1800);
                               }}
-                              className="inline-flex items-center gap-1 rounded border border-[#BFDBFE] bg-surface px-2 py-0.5 text-[11px] font-medium text-[#1D4ED8] hover:bg-surface-hover"
+                              className="inline-flex items-center gap-1 rounded border border-accent-border bg-card px-2 py-0.5 text-[11px] font-medium text-blue-5 hover:bg-surface-hover"
                             >
                               {copiedSaEmail ? (
                                 <Check className="h-3 w-3 text-status-healthy" />
@@ -1568,9 +1568,9 @@ export function OnboardingWizardPage({
                         </div>
                       </div>
 
-                      <div className="rounded-md border border-[#BFDBFE] bg-[#EFF6FF]/60 p-3 text-xs">
+                      <div className="rounded-md border border-accent-border bg-accent-subtle/60 p-3 text-xs">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-semibold text-[#1D4ED8]">
+                          <span className="font-semibold text-blue-5">
                             OIDC Redirect URI &amp; Microsoft Graph Permissions
                           </span>
                           <button
@@ -1581,7 +1581,7 @@ export function OnboardingWizardPage({
                               setCopiedRedirectUri(true);
                               window.setTimeout(() => setCopiedRedirectUri(false), 1800);
                             }}
-                            className="inline-flex items-center gap-1 rounded border border-[#BFDBFE] bg-surface px-2 py-0.5 text-[11px] font-medium text-[#1D4ED8] hover:bg-surface-hover"
+                            className="inline-flex items-center gap-1 rounded border border-accent-border bg-card px-2 py-0.5 text-[11px] font-medium text-blue-5 hover:bg-surface-hover"
                           >
                             {copiedRedirectUri ? (
                               <Check className="h-3 w-3 text-status-healthy" />
@@ -1666,9 +1666,9 @@ export function OnboardingWizardPage({
                         </div>
                       </div>
 
-                      <div className="rounded-md border border-[#BFDBFE] bg-[#EFF6FF]/60 p-3 text-xs">
+                      <div className="rounded-md border border-accent-border bg-accent-subtle/60 p-3 text-xs">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-semibold text-[#1D4ED8]">
+                          <span className="font-semibold text-blue-5">
                             OIDC Redirect URI (Authorization Code + PKCE)
                           </span>
                           <button
@@ -1679,7 +1679,7 @@ export function OnboardingWizardPage({
                               setCopiedRedirectUri(true);
                               window.setTimeout(() => setCopiedRedirectUri(false), 1800);
                             }}
-                            className="inline-flex items-center gap-1 rounded border border-[#BFDBFE] bg-surface px-2 py-0.5 text-[11px] font-medium text-[#1D4ED8] hover:bg-surface-hover"
+                            className="inline-flex items-center gap-1 rounded border border-accent-border bg-card px-2 py-0.5 text-[11px] font-medium text-blue-5 hover:bg-surface-hover"
                           >
                             {copiedRedirectUri ? (
                               <Check className="h-3 w-3 text-status-healthy" />
@@ -2122,7 +2122,7 @@ export function OnboardingWizardPage({
                           <div
                             key={nt.localId}
                             data-testid="onboarding-pending-new-team"
-                            className="flex items-center justify-between gap-2 rounded-md border border-[#BFDBFE] bg-[#EFF6FF]/60 p-2.5 text-xs"
+                            className="flex items-center justify-between gap-2 rounded-md border border-accent-border bg-accent-subtle/60 p-2.5 text-xs"
                           >
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5">
@@ -2986,7 +2986,7 @@ export function OnboardingWizardPage({
                         data-testid="btn-onboarding-sync-idp-users"
                         disabled={syncingUsers}
                         onClick={() => void handleSyncIdpUsersNow()}
-                        className="inline-flex items-center justify-center gap-2 rounded-[7px] border border-[#1D4ED8] bg-[#1D4ED8] px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-[#1E40AF] disabled:cursor-not-allowed disabled:opacity-55"
+                        className="inline-flex items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-blue-5 hover:border-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
                       >
                         <RefreshCw
                           className={`h-3.5 w-3.5 ${syncingUsers ? 'animate-spin' : ''}`}
@@ -3040,7 +3040,7 @@ export function OnboardingWizardPage({
                             <span className="block text-[10.5px] font-semibold text-ink-muted uppercase">
                               Users Updated
                             </span>
-                            <p className="mt-1 font-mono-tabular text-lg font-semibold text-[#1D4ED8]">
+                            <p className="mt-1 font-mono-tabular text-lg font-semibold text-blue-5">
                               {syncResult.usersUpdated}
                             </p>
                           </div>
@@ -3218,7 +3218,7 @@ export function OnboardingWizardPage({
                 {!isStandalone && isNonIapMode ? (
                   <section
                     data-testid="onboarding-bootstrap-handoff"
-                    className="ledger-surface border-[#BFDBFE] bg-[#EFF6FF]/45 p-5"
+                    className="ledger-surface border-accent-border bg-accent-subtle/45 p-5"
                   >
                     <label className="flex cursor-pointer items-start gap-3">
                       <input
@@ -3230,7 +3230,7 @@ export function OnboardingWizardPage({
                           setRetireTouched(true);
                           setRetireBootstrapAdmin(e.target.checked);
                         }}
-                        className="mt-0.5 h-4 w-4 accent-[#1D4ED8]"
+                        className="mt-0.5 h-4 w-4 accent-plot"
                       />
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
@@ -3684,7 +3684,7 @@ export function OnboardingWizardPage({
                     </div>
                     <pre
                       data-testid="onboarding-cli-snippet"
-                      className="overflow-x-auto rounded-lg border border-border bg-[#FCFBF9] p-3.5 font-mono-tabular text-[11px] leading-relaxed text-ink-primary"
+                      className="overflow-x-auto rounded-lg border border-border bg-paper p-3.5 font-mono-tabular text-[11px] leading-relaxed text-ink-primary"
                     >
                       {agyCliSetupSnippet}
                     </pre>

@@ -10,12 +10,12 @@ import type {
 type TagTone = 'healthy' | 'alert' | 'downgraded' | 'blocked' | 'neutral' | 'cobalt';
 
 const TONE_CLASSES: Record<TagTone, string> = {
-  healthy: 'bg-status-healthy-bg text-status-healthy border-status-healthy-border',
+  healthy: 'bg-positive-soft text-positive border-status-healthy-border',
   alert: 'bg-status-alert-bg text-status-alert border-status-alert-border',
   downgraded: 'bg-status-downgraded-bg text-status-downgraded border-status-downgraded-border',
   blocked: 'bg-status-blocked-bg text-status-blocked border-status-blocked-border',
-  neutral: 'bg-surface-subtle text-ink-secondary border-border',
-  cobalt: 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]',
+  neutral: 'bg-well text-mid border-line',
+  cobalt: 'bg-blue-1/70 text-blue-5 border-blue-2',
 };
 
 interface StatusTagProps {
@@ -28,7 +28,7 @@ interface StatusTagProps {
 export function StatusTag({ label, tone, mono = false, className = '' }: StatusTagProps) {
   return (
     <span
-      className={`inline-flex items-center whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px] font-medium leading-4 ${
+      className={`inline-flex items-center whitespace-nowrap rounded-md border px-1.5 py-0.5 text-[11px] font-semibold leading-4 ${
         mono ? 'font-mono-tabular' : ''
       } ${TONE_CLASSES[tone]} ${className}`}
     >

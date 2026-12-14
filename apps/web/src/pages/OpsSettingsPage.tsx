@@ -842,7 +842,7 @@ export function OpsSettingsPage({
 
           <pre
             data-testid="mdm-json-preview"
-            className="max-h-[380px] overflow-auto bg-[#FCFBF9] p-4 font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary"
+            className="max-h-[380px] overflow-auto bg-paper p-4 font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary"
           >
             {loadingMdm ? 'Generating schema-compliant JSON…' : mdmJson}
           </pre>
@@ -883,7 +883,7 @@ export function OpsSettingsPage({
               {copiedCmd ? 'Copied' : 'Copy'}
             </button>
           </div>
-          <div className="bg-[#FCFBF9] p-4">
+          <div className="bg-paper p-4">
             <p className="mb-2 font-mono-tabular text-[11px] text-ink-muted">
               Target path: {OS_INSTALL_COMMANDS[osTab].path}
             </p>

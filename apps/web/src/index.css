@@ -1,62 +1,115 @@
 @import "tailwindcss";
+@import "./components/plot-reveal/plot-reveal.css";
 
-@theme {
-  /* Editorial Light-Mode Financial Ledger Palette */
-  --color-canvas: #F8F7F4;
-  --color-surface: #FFFFFF;
-  --color-surface-subtle: #F3F2EE;
-  --color-surface-hover: #FAF9F6;
-  --color-border: #E5E3DC;
-  --color-border-strong: #D4D1C7;
+:root {
+  /* Pocket Studio Light-Editorial Palette */
+  --paper: #fafaf8;
+  --card: #ffffff;
+  --ink: #0a0c10;
+  --mid: #565b64;
+  --muted: #8b909a;
+  --line: #e7e9ef;
+  --line-strong: #d4d8e2;
+  /* Primary cobalt & blue-pencil accent */
+  --plot: #2e6fff;
+  --positive: #16834a;
+  --positive-soft: #e6f5ec;
+  --well: #f3f4f6;
+  --previous: #cbd5e1;
+  /* Single-hue chart ramp: light to deep */
+  --blue-1: #dbe5ff;
+  --blue-2: #b2c7ff;
+  --blue-3: #7c9fff;
+  --blue-4: #3d6ef5;
+  --blue-5: #1d47c8;
+  color-scheme: light;
+}
+
+/* Diagonal stripes over a fill, for progress bars and stacked-bar segments. */
+.hatch {
+  background-image: repeating-linear-gradient(
+    135deg,
+    rgb(255 255 255 / 0.32) 0 1.5px,
+    transparent 1.5px 6px
+  );
+}
+
+@theme inline {
+  /* Direct Pocket Studio Tokens */
+  --color-paper: var(--paper);
+  --color-card: var(--card);
+  --color-ink: var(--ink);
+  --color-mid: var(--mid);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-plot: var(--plot);
+  --color-positive: var(--positive);
+  --color-positive-soft: var(--positive-soft);
+  --color-well: var(--well);
+  --color-previous: var(--previous);
+  --color-blue-1: var(--blue-1);
+  --color-blue-2: var(--blue-2);
+  --color-blue-3: var(--blue-3);
+  --color-blue-4: var(--blue-4);
+  --color-blue-5: var(--blue-5);
+
+  /* Semantic App Aliases mapped to Pocket Studio Tokens */
+  --color-canvas: var(--paper);
+  --color-surface: var(--card);
+  --color-surface-subtle: var(--well);
+  --color-surface-hover: #f8f9fb;
+  --color-border: var(--line);
+  --color-border-strong: var(--line-strong);
 
   /* Ink Hierarchy */
-  --color-ink-primary: #18181B;
-  --color-ink-secondary: #52525B;
-  --color-ink-muted: #71717A;
+  --color-ink-primary: var(--ink);
+  --color-ink-secondary: var(--mid);
+  --color-ink-muted: var(--muted);
 
-  /* Primary Brand Accent — Deep Forest Teal */
-  --color-accent: #0F766E;
-  --color-accent-hover: #115E59;
-  --color-accent-subtle: #F0FDFA;
-  --color-accent-border: #99F6E4;
+  /* Primary Brand Accent — Cobalt Blue */
+  --color-accent: var(--plot);
+  --color-accent-hover: var(--blue-5);
+  --color-accent-subtle: #eff4ff;
+  --color-accent-border: #c7d9ff;
 
-  /* Quiet Semantic Status Tokens */
-  --color-status-healthy: #0F766E;
-  --color-status-healthy-bg: #F0FDFA;
-  --color-status-healthy-border: #99F6E4;
+  /* Semantic Guardrail Status Tokens */
+  --color-status-healthy: var(--positive);
+  --color-status-healthy-bg: var(--positive-soft);
+  --color-status-healthy-border: #bbf0d0;
 
-  --color-status-alert: #B45309;
-  --color-status-alert-bg: #FEF3C7;
-  --color-status-alert-border: #FDE68A;
+  --color-status-alert: #b45309;
+  --color-status-alert-bg: #fef3c7;
+  --color-status-alert-border: #fde68a;
 
-  --color-status-downgraded: #C2410C;
-  --color-status-downgraded-bg: #FFEDD5;
-  --color-status-downgraded-border: #FED7AA;
+  --color-status-downgraded: #c2410c;
+  --color-status-downgraded-bg: #ffedd5;
+  --color-status-downgraded-border: #fed7aa;
 
-  --color-status-blocked: #B91C1C;
-  --color-status-blocked-bg: #FEE2E2;
-  --color-status-blocked-border: #FECACA;
+  --color-status-blocked: #b91c1c;
+  --color-status-blocked-bg: #fee2e2;
+  --color-status-blocked-border: #fecaca;
 
   /* Chart Series */
-  --color-chart-first-party: #0F766E;
-  --color-chart-third-party: #2563EB;
-  --color-chart-cache: #A8A29E;
+  --color-chart-first-party: var(--blue-4);
+  --color-chart-third-party: var(--blue-5);
+  --color-chart-cache: var(--previous);
 
   /* Typography */
-  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  /* Restrained Ledger Shadows */
-  --shadow-ledger: 0 1px 2px rgba(24, 24, 27, 0.04), 0 1px 1px rgba(24, 24, 27, 0.02);
-  --shadow-drawer: -12px 0 36px rgba(24, 24, 27, 0.08), -1px 0 0 rgba(229, 227, 220, 1);
-  --shadow-popover: 0 8px 24px rgba(24, 24, 27, 0.08), 0 1px 3px rgba(24, 24, 27, 0.04);
+  /* Crisp Pocket Studio Shadows */
+  --shadow-ledger: 0 2px 8px rgb(2 6 23 / 0.06);
+  --shadow-drawer: -12px 0 36px rgb(2 6 23 / 0.1), -1px 0 0 var(--line);
+  --shadow-popover: 0 4px 16px rgb(2 6 23 / 0.08), 0 1px 3px rgb(2 6 23 / 0.04);
+  --shadow-floating: 0 2px 8px rgb(2 6 23 / 0.12), 0 16px 40px -12px rgb(2 6 23 / 0.3);
 }
 
 @layer base {
   html {
     font-family: var(--font-sans);
-    background-color: var(--color-canvas);
-    color: var(--color-ink-primary);
+    background-color: var(--paper);
+    color: var(--ink);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -65,8 +118,8 @@
   body {
     margin: 0;
     min-height: 100vh;
-    background-color: var(--color-canvas);
-    color: var(--color-ink-primary);
+    background-color: var(--paper);
+    color: var(--ink);
   }
 
   h1, h2, h3, h4 {
@@ -80,7 +133,7 @@
   }
 }
 
-/* Precision Tabular Numerals for every financial figure, percentage, token count, latency, and API key */
+/* Precision Tabular Numerals for financial figures, percentages, token counts, latencies, and API keys */
 .font-mono-tabular {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums lining-nums;
@@ -91,11 +144,11 @@
 }
 
 @layer components {
-  /* Editorial Ledger Surface Primitives */
+  /* Pocket Studio Card & Surface Primitives */
   .ledger-surface {
-    background-color: var(--color-surface);
-    border: 1px solid var(--color-border);
-    border-radius: 10px;
+    background-color: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
     box-shadow: var(--shadow-ledger);
   }
 
@@ -103,13 +156,13 @@
     width: 100%;
     min-width: 0;
     min-height: 2.25rem;
-    background-color: var(--color-surface);
-    border: 1px solid var(--color-border);
-    border-radius: 7px;
+    background-color: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 8px;
     padding: 0.45rem 0.75rem;
     font-size: 0.8125rem;
     line-height: 1.25rem;
-    color: var(--color-ink-primary);
+    color: var(--ink);
     transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
   }
 
@@ -125,7 +178,7 @@
     font-size: 0.75rem;
     line-height: 1rem;
     font-weight: 500;
-    color: var(--color-ink-secondary);
+    color: var(--mid);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -135,27 +188,27 @@
     margin-top: 0.25rem;
     font-size: 0.6875rem;
     line-height: 1rem;
-    color: var(--color-ink-muted);
+    color: var(--muted);
   }
 
   .ledger-input::placeholder {
-    color: var(--color-ink-muted);
+    color: var(--muted);
     opacity: 0.85;
   }
 
   .ledger-input:hover:not(:disabled) {
-    border-color: var(--color-border-strong);
+    border-color: var(--line-strong);
   }
 
   .ledger-input:focus {
     outline: none;
-    border-color: var(--color-accent);
-    box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
+    border-color: var(--plot);
+    box-shadow: 0 0 0 3px rgb(46 111 255 / 0.14);
   }
 
   .ledger-input:disabled {
-    background-color: var(--color-surface-subtle);
-    color: var(--color-ink-muted);
+    background-color: var(--well);
+    color: var(--muted);
     cursor: not-allowed;
   }
 
@@ -165,24 +218,26 @@
     justify-content: center;
     gap: 0.4rem;
     white-space: nowrap;
-    background-color: var(--color-accent);
-    color: #FFFFFF;
+    background-color: var(--plot);
+    color: #ffffff;
     font-weight: 500;
     font-size: 0.8125rem;
     line-height: 1.25rem;
-    padding: 0.45rem 0.85rem;
-    border-radius: 7px;
-    border: 1px solid var(--color-accent);
-    transition: background-color 140ms ease, border-color 140ms ease, transform 80ms ease;
+    padding: 0.45rem 0.9rem;
+    border-radius: 8px;
+    border: 1px solid var(--plot);
+    box-shadow: 0 1px 2px rgb(46 111 255 / 0.18);
+    transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease, box-shadow 140ms ease;
   }
 
   .ledger-btn-primary:hover:not(:disabled) {
-    background-color: var(--color-accent-hover);
-    border-color: var(--color-accent-hover);
+    background-color: var(--blue-5);
+    border-color: var(--blue-5);
+    box-shadow: 0 2px 6px rgb(29 71 200 / 0.24);
   }
 
   .ledger-btn-primary:active:not(:disabled) {
-    transform: translateY(0.5px);
+    transform: scale(0.985);
   }
 
   .ledger-btn-primary:disabled {
@@ -196,21 +251,25 @@
     justify-content: center;
     gap: 0.4rem;
     white-space: nowrap;
-    background-color: var(--color-surface);
-    color: var(--color-ink-primary);
+    background-color: var(--card);
+    color: var(--ink);
     font-weight: 500;
     font-size: 0.8125rem;
     line-height: 1.25rem;
-    padding: 0.45rem 0.85rem;
-    border-radius: 7px;
-    border: 1px solid var(--color-border);
-    box-shadow: 0 1px 1px rgba(24, 24, 27, 0.02);
-    transition: background-color 140ms ease, border-color 140ms ease;
+    padding: 0.45rem 0.9rem;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    box-shadow: 0 1px 2px rgb(2 6 23 / 0.03);
+    transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease;
   }
 
   .ledger-btn-secondary:hover:not(:disabled) {
-    background-color: var(--color-surface-hover);
-    border-color: var(--color-border-strong);
+    background-color: var(--well);
+    border-color: var(--line-strong);
+  }
+
+  .ledger-btn-secondary:active:not(:disabled) {
+    transform: scale(0.985);
   }
 
   .ledger-btn-secondary:disabled {
@@ -229,14 +288,14 @@
     font-weight: 500;
     font-size: 0.8125rem;
     line-height: 1.25rem;
-    padding: 0.45rem 0.85rem;
-    border-radius: 7px;
+    padding: 0.45rem 0.9rem;
+    border-radius: 8px;
     border: 1px solid var(--color-status-blocked-border);
     transition: background-color 140ms ease, border-color 140ms ease;
   }
 
   .ledger-btn-danger:hover:not(:disabled) {
-    background-color: #FECACA;
+    background-color: #fecaca;
   }
 
   .ledger-btn-danger:disabled {
@@ -244,18 +303,33 @@
     cursor: not-allowed;
   }
 
-  /* Subtle Ledger Table Header */
+  /* Crisp Cool Table Header */
   .ledger-th {
     font-size: 0.6875rem;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: var(--color-ink-muted);
-    background-color: var(--color-surface-subtle);
-    border-bottom: 1px solid var(--color-border);
-    padding: 0.625rem 0.875rem;
+    color: var(--muted);
+    background-color: #f7f8fa;
+    border-bottom: 1px solid var(--line);
+    padding: 0.65rem 0.875rem;
     text-align: left;
     white-space: nowrap;
+  }
+
+  /* Signature Positive Delta Chip */
+  .pocket-chip-positive {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border-radius: 6px;
+    background-color: var(--positive-soft);
+    padding: 0.125rem 0.4rem;
+    font-size: 0.75rem;
+    line-height: 1rem;
+    font-weight: 600;
+    color: var(--positive);
+    font-variant-numeric: tabular-nums;
   }
 }
 
@@ -270,10 +344,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #D4D1C7;
+  background: #d4d8e2;
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #A8A29E;
+  background: #94a3b8;
 }

@@ -10,19 +10,23 @@ import type {
 } from '@agy/shared';
 import {
   AlertTriangle,
-  ArrowRight,
   ChevronRight,
-  Download,
   Gauge,
-  Layers,
-  RefreshCw,
-  Sparkles,
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
 import { getHierarchy, getUsageAnalytics } from '../api/client';
 import { BudgetBar } from '../components/BudgetBar';
+import {
+  ArrowRightIcon,
+  DownloadIcon,
+  LayersIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
+  SparklesIcon,
+} from '../components/icons/ShadcnIcons';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { PlotReveal, usePlotFigure, usePlotPhase } from '../components/plot-reveal';
 import { StatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
 import {
@@ -66,6 +70,292 @@ const RANGE_OPTIONS: Array<{ id: UsageTimeRange; label: string }> = [
   { id: 'mtd', label: 'MTD' },
 ];
 
+function AnalyticsInfoBadge({ tip }: { tip: string }) {
+  return (
+    <span
+      title={tip}
+      data-plot=""
+      data-plot-kind="image"
+      className="grid size-4 shrink-0 place-items-center rounded-full border-[1.5px] border-muted/70 text-[9.5px] leading-none font-semibold text-muted"
+    >
+      i
+    </span>
+  );
+}
+
+function ScopedSpendTile({
+  summary,
+  forecast,
+  scope,
+}: {
+  summary: TokenUsageAnalyticsResponse['summary'];
+  forecast: TokenUsageAnalyticsResponse['forecast'];
+  scope: TokenUsageAnalyticsResponse['scope'];
+}) {
+  const figure = usePlotFigure();
+  return (
+    <article
+      data-plot-frame
+      className="ledger-surface flex h-full flex-col justify-between p-6"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-1.5 text-[14.5px] leading-5 font-semibold text-ink">
+          <span data-plot="title">Scoped Spend</span>
+          <AnalyticsInfoBadge tip="Settled spend for the selected scope plus end-of-month burn projection" />
+        </h3>
+        {forecast.projectedEomPct !== null ? (
+          <span
+            data-plot="change"
+            className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono-tabular text-[12px] leading-4 font-semibold ${
+              forecast.projectedEomPct >= 100
+                ? 'bg-status-blocked-bg text-status-blocked'
+                : forecast.projectedEomPct >= 90
+                  ? 'bg-status-downgraded-bg text-status-downgraded'
+                  : 'bg-positive-soft text-positive'
+            }`}
+          >
+            <TrendingUp className="h-3 w-3" strokeWidth={2} />
+            {figure(`${forecast.projectedEomPct.toFixed(0)}% EOM`)}
+          </span>
+        ) : null}
+      </div>
+      <div className="mt-4 flex items-baseline gap-2">
+        <span
+          data-plot="metric"
+          data-testid="analytics-total-usd"
+          className="font-mono-tabular text-[28px] leading-9 font-bold tracking-[-0.02em] text-ink"
+        >
+          {figure(formatCurrency(summary.totalUsd, summary.totalUsd < 1 ? 4 : 2))}
+        </span>
+        {scope.effectiveLimitUsd !== null ? (
+          <span data-plot="" className="font-mono-tabular text-[12.5px] text-muted">
+            / {figure(formatCurrency(scope.effectiveLimitUsd, 0))}
+          </span>
+        ) : null}
+      </div>
+      <div className="mt-4 space-y-0.5 text-[12px] text-mid">
+        <p data-plot="" className="font-mono-tabular">
+          Burn {figure(formatCurrency(forecast.avgDailyBurnUsd, 2))}/day · Est. EOM{' '}
+          <strong className="text-ink">{figure(formatCurrency(forecast.projectedEomUsd, 2))}</strong>
+        </p>
+        {forecast.projectedHardStopDate ? (
+          <p className="font-mono-tabular text-[11.5px] text-status-blocked">
+            100% hard-stop projected {forecast.projectedHardStopDate}
+          </p>
+        ) : forecast.projectedDowngradeDate ? (
+          <p className="font-mono-tabular text-[11.5px] text-status-downgraded">
+            90% downgrade projected {forecast.projectedDowngradeDate}
+          </p>
+        ) : (
+          <p className="text-[11.5px] text-muted">
+            Day {forecast.daysElapsed} of {forecast.daysInMonth} ({forecast.billingMonth})
+          </p>
+        )}
+      </div>
+    </article>
+  );
+}
+
+function TokenMixTile({
+  summary,
+  inputShare,
+  outputShare,
+  thinkShare,
+  cacheShare,
+}: {
+  summary: TokenUsageAnalyticsResponse['summary'];
+  inputShare: number;
+  outputShare: number;
+  thinkShare: number;
+  cacheShare: number;
+}) {
+  const sketch = usePlotPhase() === 'sketch';
+  const figure = usePlotFigure();
+  const segments = [
+    {
+      label: 'Uncached In',
+      share: inputShare,
+      cost: summary.inputCostUsd,
+      fill: 'bg-blue-5',
+      valueClass: 'text-ink',
+    },
+    {
+      label: 'Output',
+      share: outputShare,
+      cost: summary.outputCostUsd,
+      fill: 'bg-blue-4',
+      valueClass: 'text-ink',
+    },
+    {
+      label: 'Thinking',
+      share: thinkShare,
+      cost: summary.thinkingCostUsd,
+      fill: 'bg-blue-3',
+      valueClass: 'text-ink',
+    },
+    {
+      label: 'Cached In',
+      share: cacheShare,
+      cost: summary.cachedInputCostUsd,
+      fill: 'bg-blue-2',
+      valueClass: 'text-positive',
+    },
+  ];
+  const hasAnyCost = summary.totalUsd > 0;
+
+  return (
+    <article
+      data-plot-frame
+      className="ledger-surface flex h-full flex-col justify-between p-6"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-1.5 text-[14.5px] leading-5 font-semibold text-ink">
+          <span data-plot="title">Token Pricing Mix</span>
+          <AnalyticsInfoBadge tip="Proportional USD spend across Uncached Input, Output, Thinking, and Cached Input" />
+        </h3>
+        <span
+          data-plot="metric"
+          data-testid="analytics-total-tokens"
+          className="font-mono-tabular text-[12.5px] font-semibold text-ink"
+        >
+          {figure(`${formatTokens(summary.totalTokens)} tok`)}
+        </span>
+      </div>
+
+      {/* Pocket Studio Striped Stacked Mix Bar */}
+      <div data-plot="mix" className="mt-4 flex h-6 gap-1">
+        {hasAnyCost ? (
+          segments
+            .filter((s) => sketch || s.share > 0)
+            .map((s) => (
+              <span
+                key={s.label}
+                title={`${s.label}: ${formatCurrency(s.cost, 4)} (${s.share.toFixed(1)}%)`}
+                className={`rounded-md hatch ${s.fill}`}
+                style={{ flexGrow: sketch ? 1 : Math.max(s.share, 2) }}
+              />
+            ))
+        ) : (
+          <span className="flex-1 rounded-md bg-well" />
+        )}
+      </div>
+
+      <div className="mt-4 grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono-tabular text-[11.5px]">
+        {segments.map((s) => (
+          <div key={s.label} className="flex items-center justify-between gap-1">
+            <span className="flex items-center gap-1.5 text-mid">
+              <span className={`size-2.5 shrink-0 rounded-[3px] ${s.fill}`} />
+              <span className="truncate">{s.label}</span>
+            </span>
+            <span data-plot="" className={`font-medium ${s.valueClass}`}>
+              {figure(formatCurrency(s.cost, 3))}
+            </span>
+          </div>
+        ))}
+      </div>
+    </article>
+  );
+}
+
+function FinOpsSavingsTile({
+  summary,
+  totalOptimizationSavedUsd,
+}: {
+  summary: TokenUsageAnalyticsResponse['summary'];
+  totalOptimizationSavedUsd: number;
+}) {
+  const figure = usePlotFigure();
+  return (
+    <article
+      data-plot-frame
+      className="ledger-surface flex h-full flex-col justify-between p-6"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-1.5 text-[14.5px] leading-5 font-semibold text-ink">
+          <span data-plot="title">FinOps Savings</span>
+          <AnalyticsInfoBadge tip="Combined cost avoided from Prompt Cache hits and 90% auto-downgrade routing" />
+        </h3>
+        <span data-plot="change" className="pocket-chip-positive">
+          <TrendingDown className="h-3 w-3" strokeWidth={2} />
+          {figure(`${formatPercent(summary.cacheHitRatePct)} cache`)}
+        </span>
+      </div>
+      <div className="mt-4 flex items-baseline gap-2">
+        <span
+          data-plot="metric"
+          className="font-mono-tabular text-[28px] leading-9 font-bold tracking-[-0.02em] text-positive"
+        >
+          {figure(
+            formatCurrency(totalOptimizationSavedUsd, totalOptimizationSavedUsd < 1 ? 4 : 2),
+          )}
+        </span>
+        <span data-plot="" className="text-[12.5px] text-muted">
+          avoided
+        </span>
+      </div>
+      <div className="mt-4 space-y-1 font-mono-tabular text-[11.5px] text-mid">
+        <div className="flex items-center justify-between">
+          <span>Prompt Cache ({formatTokens(summary.cachedInputTokens)})</span>
+          <span data-plot="" className="font-semibold text-ink">
+            {figure(formatCurrency(summary.cacheSavingsUsd, 4))}
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span>90% Downgrade ({summary.downgradedCount} reqs)</span>
+          <span data-plot="" className="font-semibold text-ink">
+            {figure(formatCurrency(summary.downgradeSavingsUsd, 4))}
+          </span>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+function UnitEconomicsTile({ summary }: { summary: TokenUsageAnalyticsResponse['summary'] }) {
+  const figure = usePlotFigure();
+  return (
+    <article
+      data-plot-frame
+      className="ledger-surface flex h-full flex-col justify-between p-6"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-1.5 text-[14.5px] leading-5 font-semibold text-ink">
+          <span data-plot="title">Unit Economics</span>
+          <AnalyticsInfoBadge tip="Average settled cost and token intensity per gateway request" />
+        </h3>
+        <span data-plot="" className="font-mono-tabular text-[12px] text-muted">
+          {figure(`${summary.requestCount.toLocaleString('en-US')} reqs`)}
+        </span>
+      </div>
+      <div className="mt-4 flex items-baseline gap-2">
+        <span
+          data-plot="metric"
+          className="font-mono-tabular text-[28px] leading-9 font-bold tracking-[-0.02em] text-ink"
+        >
+          {figure(formatCurrency(summary.avgCostPerRequestUsd, 4))}
+        </span>
+        <span data-plot="" className="text-[12.5px] text-muted">
+          / request
+        </span>
+      </div>
+      <div className="mt-4 space-y-1 font-mono-tabular text-[11.5px] text-mid">
+        <div className="flex items-center justify-between">
+          <span>Avg tok / req · Active users</span>
+          <span data-plot="" className="font-semibold text-ink">
+            {figure(`${formatTokens(summary.avgTokensPerRequest)} · ${summary.activeUsersCount}`)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span>Pro / Frontier spend share</span>
+          <span data-plot="" className="font-semibold text-ink">
+            {figure(formatPercent(summary.frontierSharePct))}
+          </span>
+        </div>
+      </div>
+    </article>
+  );
+}
+
 export function TokenAnalyticsPage({
   capabilities,
   userRole = null,
@@ -90,6 +380,8 @@ export function TokenAnalyticsPage({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [plotRun, setPlotRun] = useState(1);
+  const [isReplay, setIsReplay] = useState(false);
 
   // Sync drill-down scope from Budget Hierarchy / Overview links
   useEffect(() => {
@@ -321,8 +613,8 @@ export function TokenAnalyticsPage({
       <section className="ledger-surface p-4">
         <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
           <div className="flex flex-wrap items-center gap-2.5">
-            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-secondary">
-              <Layers className="h-3.5 w-3.5 text-accent" />
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-mid">
+              <LayersIcon size={15} className="text-plot" />
               <span>Scope:</span>
             </div>
 
@@ -409,7 +701,7 @@ export function TokenAnalyticsPage({
               onClick={handleExportChargebackCsv}
               className="ledger-btn-secondary h-9 py-1 text-xs"
             >
-              <Download className="h-3.5 w-3.5" />
+              <DownloadIcon size={14} />
               Chargeback CSV
             </button>
 
@@ -420,7 +712,7 @@ export function TokenAnalyticsPage({
               disabled={refreshing}
               className="ledger-btn-secondary h-9 py-1 text-xs"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+              <RefreshCwIcon size={14} spinning={refreshing} />
               Refresh
             </button>
           </div>
@@ -486,212 +778,73 @@ export function TokenAnalyticsPage({
         </div>
       ) : null}
 
-      {/* 4-Card Executive FinOps Strip */}
+      {/* Pocket Studio 4-Card Executive FinOps Strip with Blue-Pencil PlotReveal */}
       <section
         aria-label="FinOps Token & Cost KPIs"
-        className="ledger-surface grid grid-cols-1 overflow-hidden md:grid-cols-2 xl:grid-cols-4"
+        className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4"
       >
-        {/* KPI 1: Scoped Spend & EOM Burn Forecast */}
-        <div className="flex flex-col justify-between border-b border-border p-5 md:border-r xl:border-b-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              Scoped Spend &amp; EOM Forecast
-            </span>
-            {forecast.projectedEomPct !== null ? (
-              <span
-                className={`inline-flex items-center gap-0.5 font-mono-tabular text-xs font-semibold ${
-                  forecast.projectedEomPct >= 100
-                    ? 'text-status-blocked'
-                    : forecast.projectedEomPct >= 90
-                      ? 'text-status-downgraded'
-                      : 'text-status-healthy'
-                }`}
-              >
-                <TrendingUp className="h-3 w-3" />
-                {forecast.projectedEomPct.toFixed(0)}% EOM
-              </span>
-            ) : null}
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span
-              data-testid="analytics-total-usd"
-              className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-primary"
-            >
-              {formatCurrency(summary.totalUsd, summary.totalUsd < 1 ? 4 : 2)}
-            </span>
-            {scope.effectiveLimitUsd !== null ? (
-              <span className="font-mono-tabular text-xs text-ink-muted">
-                / {formatCurrency(scope.effectiveLimitUsd, 0)} mo
-              </span>
-            ) : null}
-          </div>
-          <div className="mt-2.5 space-y-1 text-[11.5px] text-ink-secondary">
-            <p className="font-mono-tabular">
-              Burn {formatCurrency(forecast.avgDailyBurnUsd, 2)}/day · Est. EOM{' '}
-              <strong className="text-ink-primary">
-                {formatCurrency(forecast.projectedEomUsd, 2)}
-              </strong>
-            </p>
-            {forecast.projectedHardStopDate ? (
-              <p className="font-mono-tabular text-[11px] text-status-blocked">
-                100% hard-stop projected {forecast.projectedHardStopDate}
-              </p>
-            ) : forecast.projectedDowngradeDate ? (
-              <p className="font-mono-tabular text-[11px] text-status-downgraded">
-                90% downgrade projected {forecast.projectedDowngradeDate}
-              </p>
-            ) : (
-              <p className="text-[11px] text-ink-muted">
-                Day {forecast.daysElapsed} of {forecast.daysInMonth} ({forecast.billingMonth})
-              </p>
-            )}
-          </div>
-        </div>
+        <PlotReveal
+          key={`an-kpi-1-${plotRun}`}
+          morph
+          ready={!loading}
+          delay={isReplay ? 120 : 0}
+          tempo={isReplay ? 1.15 : 0.68}
+          className="h-full"
+        >
+          <ScopedSpendTile summary={summary} forecast={forecast} scope={scope} />
+        </PlotReveal>
 
-        {/* KPI 2: 4-Way Token & Cost Mix */}
-        <div className="flex flex-col justify-between border-b border-border p-5 xl:border-r xl:border-b-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              Token Pricing Mix (4-Way)
-            </span>
-            <span
-              data-testid="analytics-total-tokens"
-              className="font-mono-tabular text-xs font-semibold text-ink-primary"
-            >
-              {formatTokens(summary.totalTokens)} tok
-            </span>
-          </div>
+        <PlotReveal
+          key={`an-kpi-2-${plotRun}`}
+          morph
+          ready={!loading}
+          delay={isReplay ? 420 : 75}
+          tempo={isReplay ? 1.15 : 0.68}
+          className="h-full"
+        >
+          <TokenMixTile
+            summary={summary}
+            inputShare={inputShare}
+            outputShare={outputShare}
+            thinkShare={thinkShare}
+            cacheShare={cacheShare}
+          />
+        </PlotReveal>
 
-          {/* 4-segment proportional cost bar */}
-          <div className="mt-3 flex h-2.5 w-full overflow-hidden rounded-full bg-surface-subtle">
-            {inputShare > 0 ? (
-              <div style={{ width: `${inputShare}%` }} className="bg-[#0F766E]" title="Uncached Input" />
-            ) : null}
-            {cacheShare > 0 ? (
-              <div style={{ width: `${cacheShare}%` }} className="bg-[#14B8A6]" title="Cached Input" />
-            ) : null}
-            {outputShare > 0 ? (
-              <div style={{ width: `${outputShare}%` }} className="bg-[#2563EB]" title="Output" />
-            ) : null}
-            {thinkShare > 0 ? (
-              <div style={{ width: `${thinkShare}%` }} className="bg-[#D97706]" title="Thinking" />
-            ) : null}
-          </div>
+        <PlotReveal
+          key={`an-kpi-3-${plotRun}`}
+          morph
+          ready={!loading}
+          delay={isReplay ? 720 : 150}
+          tempo={isReplay ? 1.15 : 0.68}
+          className="h-full"
+        >
+          <FinOpsSavingsTile
+            summary={summary}
+            totalOptimizationSavedUsd={totalOptimizationSavedUsd}
+          />
+        </PlotReveal>
 
-          <div className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1 font-mono-tabular text-[11px]">
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-ink-secondary">
-                <span className="h-2 w-2 rounded-xs bg-[#0F766E]" />
-                In
-              </span>
-              <span className="font-medium text-ink-primary">
-                {formatCurrency(summary.inputCostUsd, 3)}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-ink-secondary">
-                <span className="h-2 w-2 rounded-xs bg-[#14B8A6]" />
-                Cache
-              </span>
-              <span className="font-medium text-status-healthy">
-                {formatCurrency(summary.cachedInputCostUsd, 3)}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-ink-secondary">
-                <span className="h-2 w-2 rounded-xs bg-[#2563EB]" />
-                Out
-              </span>
-              <span className="font-medium text-ink-primary">
-                {formatCurrency(summary.outputCostUsd, 3)}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1 text-ink-secondary">
-                <span className="h-2 w-2 rounded-xs bg-[#D97706]" />
-                Think
-              </span>
-              <span className="font-medium text-ink-primary">
-                {formatCurrency(summary.thinkingCostUsd, 3)}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* KPI 3: FinOps Optimization ROI (Cache + Auto-Downgrade) */}
-        <div className="flex flex-col justify-between border-b border-border p-5 md:border-r md:border-b-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              Gateway FinOps Savings
-            </span>
-            <span className="inline-flex items-center gap-1 font-mono-tabular text-xs font-semibold text-status-healthy">
-              <TrendingDown className="h-3.5 w-3.5" />
-              {formatPercent(summary.cacheHitRatePct)} cache
-            </span>
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-status-healthy">
-              {formatCurrency(totalOptimizationSavedUsd, totalOptimizationSavedUsd < 1 ? 4 : 2)}
-            </span>
-            <span className="text-xs text-ink-muted">avoided cost</span>
-          </div>
-          <div className="mt-2.5 space-y-0.5 font-mono-tabular text-[11px] text-ink-secondary">
-            <div className="flex items-center justify-between">
-              <span>Prompt Cache ({formatTokens(summary.cachedInputTokens)} tok)</span>
-              <span className="font-semibold text-ink-primary">
-                {formatCurrency(summary.cacheSavingsUsd, 4)}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span>90% Auto-Downgrade ({summary.downgradedCount} reqs)</span>
-              <span className="font-semibold text-ink-primary">
-                {formatCurrency(summary.downgradeSavingsUsd, 4)}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* KPI 4: Unit Economics & Right-Sizing Signal */}
-        <div className="flex flex-col justify-between p-5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              Unit Economics
-            </span>
-            <span className="font-mono-tabular text-xs text-ink-muted">
-              {summary.requestCount.toLocaleString('en-US')} reqs
-            </span>
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-primary">
-              {formatCurrency(summary.avgCostPerRequestUsd, 4)}
-            </span>
-            <span className="text-xs text-ink-muted">/ request</span>
-          </div>
-          <div className="mt-2.5 space-y-0.5 font-mono-tabular text-[11px] text-ink-secondary">
-            <div className="flex items-center justify-between">
-              <span>Avg tokens / req · Active users</span>
-              <span className="font-semibold text-ink-primary">
-                {formatTokens(summary.avgTokensPerRequest)} · {summary.activeUsersCount}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span>Pro / Frontier spend share</span>
-              <span className="font-semibold text-ink-primary">
-                {formatPercent(summary.frontierSharePct)}
-              </span>
-            </div>
-          </div>
-        </div>
+        <PlotReveal
+          key={`an-kpi-4-${plotRun}`}
+          morph
+          ready={!loading}
+          delay={isReplay ? 1020 : 225}
+          tempo={isReplay ? 1.15 : 0.68}
+          className="h-full"
+        >
+          <UnitEconomicsTile summary={summary} />
+        </PlotReveal>
       </section>
 
       {/* Main Stacked Chart: Separate Input / Cached Input / Output / Thinking */}
-      <section className="ledger-surface p-5">
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-4">
+      <section className="ledger-surface p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-line pb-4">
           <div>
-            <h2 className="text-[15px] font-semibold text-ink-primary">
-              Daily Token &amp; Pricing Breakdown — Uncached Input · Cached Input · Output · Thinking
+            <h2 className="text-[16px] leading-6 font-semibold text-ink">
+              Daily Token &amp; Pricing Breakdown — Uncached Input · Output · Thinking · Cached
             </h2>
-            <p className="mt-0.5 text-xs text-ink-secondary">
+            <p className="mt-1 text-[13px] text-mid">
               Separates discounted cache reads from full-price input, completion output, and
               reasoning tokens so Finance sees exact cost drivers.
             </p>
@@ -701,7 +854,7 @@ export function TokenAnalyticsPage({
             <div
               role="tablist"
               aria-label="Chart metric mode"
-              className="inline-flex rounded-lg border border-border bg-surface-subtle p-0.5"
+              className="inline-flex rounded-lg border border-line bg-well p-0.5"
             >
               <button
                 type="button"
@@ -712,8 +865,8 @@ export function TokenAnalyticsPage({
                 onClick={() => setMetricMode('cost')}
                 className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                   metricMode === 'cost'
-                    ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                    : 'text-ink-secondary hover:text-ink-primary'
+                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                    : 'text-mid hover:text-ink'
                 }`}
               >
                 Cost (USD)
@@ -727,8 +880,8 @@ export function TokenAnalyticsPage({
                 onClick={() => setMetricMode('tokens')}
                 className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                   metricMode === 'tokens'
-                    ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                    : 'text-ink-secondary hover:text-ink-primary'
+                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                    : 'text-mid hover:text-ink'
                 }`}
               >
                 Token Volume
@@ -739,33 +892,33 @@ export function TokenAnalyticsPage({
 
         {/* Legend Strip */}
         <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1.5 font-mono-tabular text-xs">
-          <span className="flex items-center gap-1.5 text-ink-secondary">
-            <span className="h-2.5 w-2.5 rounded-xs bg-[#0F766E]" />
+          <span className="flex items-center gap-1.5 text-mid">
+            <span className="size-2.5 rounded-[3px] bg-blue-5" />
             Uncached Input:{' '}
-            <strong className="text-ink-primary">
+            <strong className="text-ink">
               {formatTokens(summary.uncachedInputTokens)}
             </strong>{' '}
             ({formatCurrency(summary.inputCostUsd, 4)})
           </span>
-          <span className="flex items-center gap-1.5 text-ink-secondary">
-            <span className="h-2.5 w-2.5 rounded-xs bg-[#14B8A6]" />
+          <span className="flex items-center gap-1.5 text-mid">
+            <span className="size-2.5 rounded-[3px] bg-blue-4" />
+            Output:{' '}
+            <strong className="text-ink">{formatTokens(summary.outputTokens)}</strong> (
+            {formatCurrency(summary.outputCostUsd, 4)})
+          </span>
+          <span className="flex items-center gap-1.5 text-mid">
+            <span className="size-2.5 rounded-[3px] bg-blue-3" />
+            Thinking:{' '}
+            <strong className="text-ink">{formatTokens(summary.thinkingTokens)}</strong> (
+            {formatCurrency(summary.thinkingCostUsd, 4)})
+          </span>
+          <span className="flex items-center gap-1.5 text-mid">
+            <span className="size-2.5 rounded-[3px] bg-blue-2" />
             Cached Input:{' '}
-            <strong className="text-status-healthy">
+            <strong className="text-positive">
               {formatTokens(summary.cachedInputTokens)}
             </strong>{' '}
             ({formatCurrency(summary.cachedInputCostUsd, 4)})
-          </span>
-          <span className="flex items-center gap-1.5 text-ink-secondary">
-            <span className="h-2.5 w-2.5 rounded-xs bg-[#2563EB]" />
-            Output:{' '}
-            <strong className="text-ink-primary">{formatTokens(summary.outputTokens)}</strong> (
-            {formatCurrency(summary.outputCostUsd, 4)})
-          </span>
-          <span className="flex items-center gap-1.5 text-ink-secondary">
-            <span className="h-2.5 w-2.5 rounded-xs bg-[#D97706]" />
-            Thinking:{' '}
-            <strong className="text-ink-primary">{formatTokens(summary.thinkingTokens)}</strong> (
-            {formatCurrency(summary.thinkingCostUsd, 4)})
           </span>
         </div>
 
@@ -1012,15 +1165,15 @@ export function TokenAnalyticsPage({
                     </td>
                     <td className="px-3.5 py-3">
                       <div className="flex items-center gap-1.5">
-                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-subtle">
+                        <div className="h-2 flex-1 overflow-hidden rounded-full bg-well">
                           <div
                             style={{ width: `${Math.min(100, m.sharePct)}%` }}
-                            className={`h-full rounded-full ${
-                              m.isFirstParty ? 'bg-[#0F766E]' : 'bg-[#2563EB]'
+                            className={`h-full rounded-full hatch ${
+                              m.isFirstParty ? 'bg-blue-4' : 'bg-blue-5'
                             }`}
                           />
                         </div>
-                        <span className="w-9 text-right font-mono-tabular text-[10.5px] text-ink-muted">
+                        <span className="w-9 text-right font-mono-tabular text-[10.5px] text-muted">
                           {m.sharePct.toFixed(0)}%
                         </span>
                       </div>
@@ -1075,8 +1228,8 @@ export function TokenAnalyticsPage({
         <section className="ledger-surface p-5" data-testid="analytics-litellm-native">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-accent" />
-              <h3 className="text-[13.5px] font-semibold text-ink-primary">
+              <SparklesIcon size={16} className="text-plot" />
+              <h3 className="text-[13.5px] font-semibold text-ink">
                 LiteLLM OSS Native Engine Telemetry
               </h3>
             </div>
@@ -1131,8 +1284,8 @@ export function TokenAnalyticsPage({
               </span>
             </div>
           </div>
-          <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-ink-muted">
-            <ArrowRight className="h-3 w-3 shrink-0 text-accent" />
+          <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-muted">
+            <ArrowRightIcon size={13} className="shrink-0 text-plot" />
             <span>
               Edit Team or User policies in Budget Hierarchy to push TPM/RPM/Concurrency directly to
               LiteLLM.
@@ -1140,6 +1293,22 @@ export function TokenAnalyticsPage({
           </div>
         </section>
       </div>
+
+      {/* Pocket Studio Floating Replay Pill */}
+      <button
+        type="button"
+        id="analytics-replay-sketch"
+        data-testid="analytics-replay-sketch"
+        onClick={() => {
+          setIsReplay(true);
+          setPlotRun((r) => r + 1);
+        }}
+        title="Replay blue-pencil sketch reveal"
+        className="fixed right-5 bottom-5 z-40 flex h-10 items-center gap-2 rounded-full bg-ink pr-5 pl-4 text-[13.5px] font-medium text-paper shadow-[var(--shadow-floating)] transition-transform hover:bg-ink/90 active:scale-95"
+      >
+        <RotateCcwIcon size={15} />
+        Replay
+      </button>
     </div>
   );
 }

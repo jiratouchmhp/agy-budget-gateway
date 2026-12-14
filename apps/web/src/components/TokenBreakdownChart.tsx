@@ -36,23 +36,23 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
   const cacheHitPct = totalInput > 0 ? (pt.cachedInputTokens / totalInput) * 100 : 0;
 
   return (
-    <div className="min-w-[240px] rounded-lg border border-border bg-surface p-3 text-xs shadow-[var(--shadow-popover)]">
-      <div className="flex items-center justify-between gap-4 border-b border-border pb-1.5">
-        <span className="font-semibold text-ink-primary">
+    <div className="min-w-[248px] rounded-xl border border-line bg-card p-3 text-xs shadow-[var(--shadow-popover)]">
+      <div className="flex items-center justify-between gap-4 border-b border-line pb-1.5">
+        <span className="font-semibold text-ink">
           {formatShortDate(String(label ?? pt.date))}
         </span>
-        <span className="font-mono-tabular text-[11px] text-ink-muted">
+        <span className="font-mono-tabular text-[11px] text-muted">
           {pt.requestCount.toLocaleString('en-US')} req{pt.requestCount === 1 ? '' : 's'}
         </span>
       </div>
 
       <div className="mt-2 space-y-1.5 font-mono-tabular text-[11.5px]">
         <div className="flex items-center justify-between gap-4">
-          <span className="flex items-center gap-1.5 text-ink-secondary">
-            <span className="h-2 w-2 rounded-xs bg-[#0F766E]" />
+          <span className="flex items-center gap-1.5 text-mid">
+            <span className="size-2.5 rounded-[3px] bg-blue-5" />
             Uncached Input
           </span>
-          <span className="text-ink-primary">
+          <span className="text-ink">
             {metricMode === 'cost'
               ? `${formatCurrency(pt.inputCostUsd, 4)} (${formatTokens(pt.uncachedInputTokens)})`
               : `${formatTokens(pt.uncachedInputTokens)} (${formatCurrency(pt.inputCostUsd, 4)})`}
@@ -60,23 +60,11 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
         </div>
 
         <div className="flex items-center justify-between gap-4">
-          <span className="flex items-center gap-1.5 text-ink-secondary">
-            <span className="h-2 w-2 rounded-xs bg-[#14B8A6]" />
-            Cached Input
-          </span>
-          <span className="text-status-healthy">
-            {metricMode === 'cost'
-              ? `${formatCurrency(pt.cachedInputCostUsd, 4)} (${formatTokens(pt.cachedInputTokens)})`
-              : `${formatTokens(pt.cachedInputTokens)} (${formatCurrency(pt.cachedInputCostUsd, 4)})`}
-          </span>
-        </div>
-
-        <div className="flex items-center justify-between gap-4">
-          <span className="flex items-center gap-1.5 text-ink-secondary">
-            <span className="h-2 w-2 rounded-xs bg-[#2563EB]" />
+          <span className="flex items-center gap-1.5 text-mid">
+            <span className="size-2.5 rounded-[3px] bg-blue-4" />
             Output
           </span>
-          <span className="text-ink-primary">
+          <span className="text-ink">
             {metricMode === 'cost'
               ? `${formatCurrency(pt.outputCostUsd, 4)} (${formatTokens(pt.outputTokens)})`
               : `${formatTokens(pt.outputTokens)} (${formatCurrency(pt.outputCostUsd, 4)})`}
@@ -84,18 +72,30 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
         </div>
 
         <div className="flex items-center justify-between gap-4">
-          <span className="flex items-center gap-1.5 text-ink-secondary">
-            <span className="h-2 w-2 rounded-xs bg-[#D97706]" />
+          <span className="flex items-center gap-1.5 text-mid">
+            <span className="size-2.5 rounded-[3px] bg-blue-3" />
             Thinking
           </span>
-          <span className="text-ink-primary">
+          <span className="text-ink">
             {metricMode === 'cost'
               ? `${formatCurrency(pt.thinkingCostUsd, 4)} (${formatTokens(pt.thinkingTokens)})`
               : `${formatTokens(pt.thinkingTokens)} (${formatCurrency(pt.thinkingCostUsd, 4)})`}
           </span>
         </div>
 
-        <div className="flex items-center justify-between gap-4 border-t border-border pt-1.5 font-semibold text-ink-primary">
+        <div className="flex items-center justify-between gap-4">
+          <span className="flex items-center gap-1.5 text-mid">
+            <span className="size-2.5 rounded-[3px] bg-blue-2" />
+            Cached Input
+          </span>
+          <span className="text-positive">
+            {metricMode === 'cost'
+              ? `${formatCurrency(pt.cachedInputCostUsd, 4)} (${formatTokens(pt.cachedInputTokens)})`
+              : `${formatTokens(pt.cachedInputTokens)} (${formatCurrency(pt.cachedInputCostUsd, 4)})`}
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-4 border-t border-line pt-1.5 font-semibold text-ink">
           <span>Total Settled</span>
           <span>
             {formatCurrency(pt.totalUsd, 4)} · {formatTokens(pt.totalTokens)} tok
@@ -103,7 +103,7 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
         </div>
 
         {pt.cacheSavingsUsd > 0 || pt.downgradeSavingsUsd > 0 ? (
-          <div className="space-y-0.5 border-t border-border pt-1 text-[11px] text-status-healthy">
+          <div className="space-y-0.5 border-t border-line pt-1 text-[11px] text-positive">
             {pt.cacheSavingsUsd > 0 ? (
               <div className="flex items-center justify-between gap-4">
                 <span>Cache Savings ({cacheHitPct.toFixed(0)}% hit)</span>
@@ -132,13 +132,13 @@ export function TokenBreakdownChart({ data, metricMode }: TokenBreakdownChartPro
   return (
     <div className="h-[280px] w-full" data-testid="token-breakdown-chart">
       <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={data} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#ECEAE4" />
+        <BarChart data={data} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
+          <CartesianGrid vertical={false} stroke="var(--line)" />
           <XAxis
             dataKey="date"
             tickFormatter={formatShortDate}
-            tick={{ fontSize: 11, fill: '#71717A', fontFamily: 'JetBrains Mono' }}
-            axisLine={{ stroke: '#E5E3DC' }}
+            tick={{ fontSize: 11.5, fill: 'var(--mid)', fontFamily: 'JetBrains Mono' }}
+            axisLine={{ stroke: 'var(--line)' }}
             tickLine={false}
           />
           <YAxis
@@ -149,39 +149,39 @@ export function TokenBreakdownChart({ data, metricMode }: TokenBreakdownChartPro
                   : `$${v.toFixed(2)}`
                 : formatTokens(v)
             }
-            tick={{ fontSize: 11, fill: '#71717A', fontFamily: 'JetBrains Mono' }}
+            tick={{ fontSize: 11.5, fill: 'var(--mid)', fontFamily: 'JetBrains Mono' }}
             axisLine={false}
             tickLine={false}
             width={62}
           />
-          <Tooltip content={<UsageTooltip metricMode={metricMode} />} />
+          <Tooltip content={<UsageTooltip metricMode={metricMode} />} cursor={{ fill: 'var(--well)', opacity: 0.6 }} />
           <Bar
             dataKey={metricMode === 'cost' ? 'inputCostUsd' : 'uncachedInputTokens'}
             stackId="usage"
-            fill="#0F766E"
+            fill="var(--blue-5)"
             name="Uncached Input"
-            isAnimationActive={false}
-          />
-          <Bar
-            dataKey={metricMode === 'cost' ? 'cachedInputCostUsd' : 'cachedInputTokens'}
-            stackId="usage"
-            fill="#14B8A6"
-            name="Cached Input"
             isAnimationActive={false}
           />
           <Bar
             dataKey={metricMode === 'cost' ? 'outputCostUsd' : 'outputTokens'}
             stackId="usage"
-            fill="#2563EB"
+            fill="var(--blue-4)"
             name="Output"
             isAnimationActive={false}
           />
           <Bar
             dataKey={metricMode === 'cost' ? 'thinkingCostUsd' : 'thinkingTokens'}
             stackId="usage"
-            fill="#D97706"
-            radius={[3, 3, 0, 0]}
+            fill="var(--blue-3)"
             name="Thinking"
+            isAnimationActive={false}
+          />
+          <Bar
+            dataKey={metricMode === 'cost' ? 'cachedInputCostUsd' : 'cachedInputTokens'}
+            stackId="usage"
+            fill="var(--blue-2)"
+            radius={[4, 4, 0, 0]}
+            name="Cached Input"
             isAnimationActive={false}
           />
         </BarChart>

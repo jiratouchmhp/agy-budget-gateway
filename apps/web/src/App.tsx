@@ -456,8 +456,8 @@ export function App() {
           className="flex min-h-screen items-center justify-center bg-canvas px-5 py-10"
         >
           <div className="ledger-surface max-w-md space-y-4 p-6 text-center">
-            <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-[#BFDBFE] bg-[#EFF6FF] text-[#1D4ED8]">
-              <Lock className="h-4 w-4" />
+            <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-accent-border bg-accent-subtle text-plot">
+              <Lock className="h-4 w-4" strokeWidth={1.75} />
             </span>
             <div>
               <h1 className="text-base font-semibold text-ink-primary">
@@ -527,9 +527,9 @@ export function App() {
                 id="btn-recheck-access"
                 data-testid="btn-recheck-access"
                 onClick={() => void loadBootContext(true)}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-[7px] border border-[#1D4ED8] bg-[#1D4ED8] px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-[#1E40AF]"
+                className="ledger-btn-primary w-full justify-center py-2.5 text-[13px] font-semibold"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
+                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
                 Re-check Access
               </button>
             </div>
@@ -567,29 +567,29 @@ export function App() {
           />
 
           <div className="flex min-w-0 flex-1 flex-col">
-            {/* Clean Editorial Top Header Bar */}
-            <header className="sticky top-0 z-20 border-b border-border bg-canvas/95 backdrop-blur-xs">
-              <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-4 px-5 py-3.5 pl-14 lg:px-8">
+            {/* Crisp Pocket Studio Top Header Bar */}
+            <header className="sticky top-0 z-20 border-b border-line bg-card/95 backdrop-blur-xs">
+              <div className="mx-auto flex min-h-16 max-w-[1440px] items-center justify-between gap-4 px-5 py-3 pl-14 lg:px-8">
                 <div className="min-w-0">
-                  <h1 className="truncate text-[19px] font-semibold tracking-tight text-ink-primary">
+                  <h1 className="truncate text-[20px] leading-7 font-semibold tracking-[-0.02em] text-ink">
                     {headerMeta.title}
                   </h1>
-                  <p className="mt-0.5 truncate text-xs text-ink-secondary">
+                  <p className="mt-0.5 truncate text-[12.5px] text-mid">
                     {headerMeta.subtitle}
                   </p>
                 </div>
                 <div className="hidden shrink-0 items-center gap-2 sm:flex">
                   {isLiveGateway ? (
-                    <span className="rounded border border-status-healthy-border bg-status-healthy-bg px-2 py-1 font-mono-tabular text-[10.5px] font-semibold text-status-healthy">
+                    <span className="rounded-md bg-positive-soft px-2 py-1 font-mono-tabular text-[10.5px] font-semibold text-positive">
                       LIVE GATEWAY
                     </span>
                   ) : null}
                   {capabilities?.telemetrySource === 'bigquery' ? (
-                    <span className="rounded border border-status-healthy-border bg-status-healthy-bg px-2 py-1 font-mono-tabular text-[10.5px] font-semibold text-status-healthy">
+                    <span className="rounded-md bg-positive-soft px-2 py-1 font-mono-tabular text-[10.5px] font-semibold text-positive">
                       LIVE BIGQUERY
                     </span>
                   ) : null}
-                  <span className="rounded border border-border bg-surface px-2.5 py-1 font-mono-tabular text-[11px] font-medium text-ink-secondary">
+                  <span className="rounded-lg border border-line bg-well px-2.5 py-1 font-mono-tabular text-[11px] font-medium text-mid">
                     {effectiveMode === 'portal' ? 'DEVELOPER PORTAL' : 'OPS CONSOLE'}
                   </span>
                 </div>

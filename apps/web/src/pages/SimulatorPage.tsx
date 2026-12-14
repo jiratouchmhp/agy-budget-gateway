@@ -1096,7 +1096,7 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
           {/* Response Output Body */}
           <div
             data-testid="sim-stream-output"
-            className="min-h-[220px] max-h-[360px] overflow-y-auto bg-[#FCFBF9] p-4 font-mono-tabular text-xs leading-relaxed text-ink-primary whitespace-pre-wrap"
+            className="min-h-[220px] max-h-[360px] overflow-y-auto bg-paper p-4 font-mono-tabular text-xs leading-relaxed text-ink-primary whitespace-pre-wrap"
           >
             {running && isLiveGateway && !liveStreamText ? (
               <span className="inline-flex items-center gap-2 text-ink-secondary">

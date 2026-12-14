@@ -30,32 +30,38 @@ function SpendChartTooltip({ active, payload, label }: CustomTooltipProps) {
   if (!point) return null;
 
   return (
-    <div className="rounded-lg border border-border bg-surface p-3 text-xs shadow-[var(--shadow-popover)]">
-      <p className="font-semibold text-ink-primary">{formatShortDate(String(label ?? point.date))}</p>
+    <div className="rounded-xl border border-line bg-card p-3 text-xs shadow-[var(--shadow-popover)]">
+      <p className="font-semibold text-ink">{formatShortDate(String(label ?? point.date))}</p>
       <div className="mt-2 space-y-1 font-mono-tabular">
         <div className="flex items-center justify-between gap-5">
-          <span className="text-ink-secondary">1P Gemini</span>
-          <span className="font-semibold text-[#0F766E]">
+          <span className="flex items-center gap-1.5 text-mid">
+            <span className="size-2 rounded-full bg-blue-4" />
+            1P Gemini
+          </span>
+          <span className="font-semibold text-blue-4">
             {formatCurrency(point.firstPartyUsd, 2)}
           </span>
         </div>
         <div className="flex items-center justify-between gap-5">
-          <span className="text-ink-secondary">3P Claude/OpenAI</span>
-          <span className="font-semibold text-[#2563EB]">
+          <span className="flex items-center gap-1.5 text-mid">
+            <span className="size-2 rounded-full bg-blue-5" />
+            3P Claude/OpenAI
+          </span>
+          <span className="font-semibold text-blue-5">
             {formatCurrency(point.thirdPartyUsd, 2)}
           </span>
         </div>
-        <div className="flex items-center justify-between gap-5 border-t border-border pt-1">
-          <span className="text-ink-secondary">Total Settled</span>
-          <span className="font-semibold text-ink-primary">
+        <div className="flex items-center justify-between gap-5 border-t border-line pt-1">
+          <span className="text-mid">Total Settled</span>
+          <span className="font-semibold text-ink">
             {formatCurrency(point.totalUsd, 2)}
           </span>
         </div>
-        <div className="flex items-center justify-between gap-5 text-[#78716C]">
+        <div className="flex items-center justify-between gap-5 text-positive">
           <span>Cache Savings</span>
           <span>{formatCurrency(point.cacheSavingsUsd, 2)}</span>
         </div>
-        <div className="flex items-center justify-between gap-5 text-ink-muted">
+        <div className="flex items-center justify-between gap-5 text-muted">
           <span>Requests</span>
           <span>{point.requestCount.toLocaleString('en-US')}</span>
         </div>
@@ -73,28 +79,28 @@ export function SpendAreaChart({ data, showCacheOverlay }: SpendAreaChartProps) 
   return (
     <div className="h-[264px] w-full" data-testid="spend-area-chart">
       <ResponsiveContainer width="100%" height="100%">
-        <AreaChart data={data} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
+        <AreaChart data={data} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
           <defs>
             <linearGradient id="fillFirstParty" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="#0F766E" stopOpacity={0.22} />
-              <stop offset="95%" stopColor="#0F766E" stopOpacity={0.02} />
+              <stop offset="0%" stopColor="var(--blue-4)" stopOpacity={0.2} />
+              <stop offset="100%" stopColor="var(--blue-4)" stopOpacity={0} />
             </linearGradient>
             <linearGradient id="fillThirdParty" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="5%" stopColor="#2563EB" stopOpacity={0.2} />
-              <stop offset="95%" stopColor="#2563EB" stopOpacity={0.02} />
+              <stop offset="0%" stopColor="var(--blue-5)" stopOpacity={0.18} />
+              <stop offset="100%" stopColor="var(--blue-5)" stopOpacity={0.01} />
             </linearGradient>
           </defs>
-          <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#ECEAE4" />
+          <CartesianGrid vertical={false} stroke="var(--line)" />
           <XAxis
             dataKey="date"
             tickFormatter={formatShortDate}
-            tick={{ fontSize: 11, fill: '#71717A', fontFamily: 'JetBrains Mono' }}
-            axisLine={{ stroke: '#E5E3DC' }}
+            tick={{ fontSize: 11.5, fill: 'var(--mid)', fontFamily: 'JetBrains Mono' }}
+            axisLine={{ stroke: 'var(--line)' }}
             tickLine={false}
           />
           <YAxis
             tickFormatter={(v: number) => `$${v}`}
-            tick={{ fontSize: 11, fill: '#71717A', fontFamily: 'JetBrains Mono' }}
+            tick={{ fontSize: 11.5, fill: 'var(--mid)', fontFamily: 'JetBrains Mono' }}
             axisLine={false}
             tickLine={false}
             width={56}
@@ -104,9 +110,10 @@ export function SpendAreaChart({ data, showCacheOverlay }: SpendAreaChartProps) 
             type="monotone"
             dataKey="firstPartyUsd"
             stackId="spend"
-            stroke="#0F766E"
+            stroke="var(--blue-4)"
             strokeWidth={2}
             fill="url(#fillFirstParty)"
+            activeDot={{ r: 4, fill: 'var(--blue-4)', stroke: 'var(--card)', strokeWidth: 2 }}
             name="1P Gemini"
             isAnimationActive={false}
           />
@@ -114,9 +121,10 @@ export function SpendAreaChart({ data, showCacheOverlay }: SpendAreaChartProps) 
             type="monotone"
             dataKey="thirdPartyUsd"
             stackId="spend"
-            stroke="#2563EB"
+            stroke="var(--blue-5)"
             strokeWidth={2}
             fill="url(#fillThirdParty)"
+            activeDot={{ r: 4, fill: 'var(--blue-5)', stroke: 'var(--card)', strokeWidth: 2 }}
             name="3P Claude/OpenAI"
             isAnimationActive={false}
           />
@@ -124,9 +132,9 @@ export function SpendAreaChart({ data, showCacheOverlay }: SpendAreaChartProps) 
             <Area
               type="monotone"
               dataKey="cacheSavingsUsd"
-              stroke="#A8A29E"
-              strokeWidth={1.75}
-              strokeDasharray="4 3"
+              stroke="var(--previous)"
+              strokeWidth={1.5}
+              strokeDasharray="4 4"
               fill="none"
               name="Cache Savings"
               isAnimationActive={false}

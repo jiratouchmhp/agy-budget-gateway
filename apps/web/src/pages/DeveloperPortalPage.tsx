@@ -855,38 +855,38 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
               </div>
             </div>
 
-            {/* 4-segment proportional bar */}
-            <div className="h-2.5 w-full overflow-hidden rounded-full bg-canvas-subtle flex">
+            {/* Pocket Studio 4-segment hatched blue-ramp bar */}
+            <div className="flex h-5 w-full gap-1">
               {totalTokens === 0 ? (
-                <div className="h-full w-full bg-border/60" />
+                <div className="h-full w-full rounded-md bg-well" />
               ) : (
                 <>
                   {uncachedPct > 0 ? (
                     <div
-                      style={{ width: `${Math.max(1, uncachedPct)}%` }}
-                      className="h-full bg-[#2563EB]"
+                      style={{ flexGrow: Math.max(2, uncachedPct) }}
+                      className="h-full rounded-md bg-blue-5 hatch"
                       title={`Uncached Input: ${formatCurrency(s?.inputCostUsd ?? 0, 4)}`}
-                    />
-                  ) : null}
-                  {cachedPct > 0 ? (
-                    <div
-                      style={{ width: `${Math.max(1, cachedPct)}%` }}
-                      className="h-full bg-[#10B981]"
-                      title={`Cached Input: ${formatCurrency(s?.cachedInputCostUsd ?? 0, 4)}`}
                     />
                   ) : null}
                   {outputPct > 0 ? (
                     <div
-                      style={{ width: `${Math.max(1, outputPct)}%` }}
-                      className="h-full bg-[#D97706]"
+                      style={{ flexGrow: Math.max(2, outputPct) }}
+                      className="h-full rounded-md bg-blue-4 hatch"
                       title={`Output: ${formatCurrency(s?.outputCostUsd ?? 0, 4)}`}
                     />
                   ) : null}
                   {thinkingPct > 0 ? (
                     <div
-                      style={{ width: `${Math.max(1, thinkingPct)}%` }}
-                      className="h-full bg-[#7C3AED]"
+                      style={{ flexGrow: Math.max(2, thinkingPct) }}
+                      className="h-full rounded-md bg-blue-3 hatch"
                       title={`Thinking: ${formatCurrency(s?.thinkingCostUsd ?? 0, 4)}`}
+                    />
+                  ) : null}
+                  {cachedPct > 0 ? (
+                    <div
+                      style={{ flexGrow: Math.max(2, cachedPct) }}
+                      className="h-full rounded-md bg-blue-2 hatch"
+                      title={`Cached Input: ${formatCurrency(s?.cachedInputCostUsd ?? 0, 4)}`}
                     />
                   ) : null}
                 </>
@@ -894,61 +894,61 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
             </div>
 
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-              <div className="rounded-md border border-border bg-canvas-subtle/50 p-3">
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-secondary">
-                  <span className="h-2 w-2 rounded-full bg-[#2563EB]" />
+              <div className="rounded-lg border border-line bg-paper p-3">
+                <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-mid">
+                  <span className="size-2.5 rounded-[3px] bg-blue-5" />
                   <span>Uncached Input</span>
                 </div>
-                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink-primary">
+                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink">
                   {formatCurrency(s?.inputCostUsd ?? 0, 4)}
                 </p>
-                <p className="font-mono-tabular text-[11px] text-ink-muted">
+                <p className="font-mono-tabular text-[11px] text-muted">
                   {formatTokens(s?.uncachedInputTokens ?? 0)} tokens
                 </p>
               </div>
 
-              <div className="rounded-md border border-border bg-canvas-subtle/50 p-3">
-                <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-ink-secondary">
-                  <span className="flex items-center gap-1.5">
-                    <span className="h-2 w-2 rounded-full bg-[#10B981]" />
-                    <span>Cached Input</span>
-                  </span>
-                  <span className="font-mono-tabular text-[10.5px] text-emerald-700">
-                    {formatPercent(s?.cacheHitRatePct ?? 0)} hit
-                  </span>
-                </div>
-                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink-primary">
-                  {formatCurrency(s?.cachedInputCostUsd ?? 0, 4)}
-                </p>
-                <p className="font-mono-tabular text-[11px] text-ink-muted">
-                  {formatTokens(s?.cachedInputTokens ?? 0)} tok · saved{' '}
-                  {formatCurrency(s?.cacheSavingsUsd ?? 0, 3)}
-                </p>
-              </div>
-
-              <div className="rounded-md border border-border bg-canvas-subtle/50 p-3">
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-secondary">
-                  <span className="h-2 w-2 rounded-full bg-[#D97706]" />
+              <div className="rounded-lg border border-line bg-paper p-3">
+                <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-mid">
+                  <span className="size-2.5 rounded-[3px] bg-blue-4" />
                   <span>Output</span>
                 </div>
-                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink-primary">
+                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink">
                   {formatCurrency(s?.outputCostUsd ?? 0, 4)}
                 </p>
-                <p className="font-mono-tabular text-[11px] text-ink-muted">
+                <p className="font-mono-tabular text-[11px] text-muted">
                   {formatTokens(s?.outputTokens ?? 0)} tokens
                 </p>
               </div>
 
-              <div className="rounded-md border border-border bg-canvas-subtle/50 p-3">
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-secondary">
-                  <span className="h-2 w-2 rounded-full bg-[#7C3AED]" />
+              <div className="rounded-lg border border-line bg-paper p-3">
+                <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-mid">
+                  <span className="size-2.5 rounded-[3px] bg-blue-3" />
                   <span>Thinking / Reasoning</span>
                 </div>
-                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink-primary">
+                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink">
                   {formatCurrency(s?.thinkingCostUsd ?? 0, 4)}
                 </p>
-                <p className="font-mono-tabular text-[11px] text-ink-muted">
+                <p className="font-mono-tabular text-[11px] text-muted">
                   {formatTokens(s?.thinkingTokens ?? 0)} tokens
+                </p>
+              </div>
+
+              <div className="rounded-lg border border-line bg-paper p-3">
+                <div className="flex items-center justify-between gap-1 text-[11.5px] font-medium text-mid">
+                  <span className="flex items-center gap-1.5">
+                    <span className="size-2.5 rounded-[3px] bg-blue-2" />
+                    <span>Cached Input</span>
+                  </span>
+                  <span className="rounded bg-positive-soft px-1 py-0.5 font-mono-tabular text-[10px] font-semibold text-positive">
+                    {formatPercent(s?.cacheHitRatePct ?? 0)} hit
+                  </span>
+                </div>
+                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink">
+                  {formatCurrency(s?.cachedInputCostUsd ?? 0, 4)}
+                </p>
+                <p className="font-mono-tabular text-[11px] text-muted">
+                  {formatTokens(s?.cachedInputTokens ?? 0)} tok · saved{' '}
+                  {formatCurrency(s?.cacheSavingsUsd ?? 0, 3)}
                 </p>
               </div>
             </div>
@@ -959,10 +959,10 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
       {/* Governed Pay-As-You-Go & Zero-Sign-In Guidance Banner */}
       <section
         data-testid="portal-payg-guidance"
-        className="ledger-surface flex flex-wrap items-start justify-between gap-3 border-[#BFDBFE] bg-[#EFF6FF]/65 p-4 text-xs"
+        className="ledger-surface flex flex-wrap items-start justify-between gap-3 border-accent-border bg-accent-subtle/65 p-4 text-xs"
       >
         <div className="flex items-start gap-2.5">
-          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#1D4ED8]" />
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-plot" strokeWidth={1.75} />
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="font-semibold text-ink-primary">
@@ -1154,7 +1154,7 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
                 </button>
               </div>
             </div>
-            <div className="bg-[#FCFBF9] p-3.5">
+            <div className="bg-paper p-3.5">
               <p className="mb-2 text-[11.5px] text-ink-secondary">{setupCommands[setupOs].note}</p>
               <pre className="overflow-x-auto font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary">
                 {setupCommands[setupOs].code}
@@ -1266,13 +1266,13 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
               {brokerResult ? (
                 <div
                   data-testid="portal-broker-result"
-                  className="space-y-3 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF]/60 p-4 text-xs"
+                  className="space-y-3 rounded-xl border border-accent-border bg-accent-subtle/60 p-4 text-xs"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-semibold text-[#1D4ED8]">
+                    <span className="font-semibold text-blue-5">
                       Ephemeral 4-Hour Key Active (Memory-Only)
                     </span>
-                    <span className="font-mono-tabular text-[11px] font-semibold text-[#1D4ED8]">
+                    <span className="font-mono-tabular text-[11px] font-semibold text-blue-5">
                       TTL {brokerResult.ttlSeconds.toLocaleString()}s
                     </span>
                   </div>
@@ -1300,7 +1300,7 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
                     </button>
                   </div>
 
-                  <dl className="grid grid-cols-2 gap-2 border-t border-[#BFDBFE]/70 pt-2.5 font-mono-tabular text-[11px]">
+                  <dl className="grid grid-cols-2 gap-2 border-t border-accent-border/70 pt-2.5 font-mono-tabular text-[11px]">
                     <div>
                       <dt className="text-ink-muted">Resolved Org / BU</dt>
                       <dd className="font-medium text-ink-primary">
@@ -1366,7 +1366,7 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
           )}
 
           {/* Local Helper Launch Snippet */}
-          <div className="rounded-lg border border-border bg-[#FCFBF9] p-3.5">
+          <div className="rounded-lg border border-line bg-paper p-3.5">
             <div className="mb-1.5 flex items-center justify-between gap-2">
               <p className="text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
                 Run Local Loopback Helper (127.0.0.1:8787)

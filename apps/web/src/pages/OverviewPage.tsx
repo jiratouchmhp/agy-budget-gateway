@@ -1,20 +1,23 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { OpsCapabilities, OverviewStats, UserRole } from '@agy/shared';
 import {
-  ArrowRight,
   Check,
   Database,
-  KeyRound,
-  RefreshCw,
   ShieldAlert,
-  Sparkles,
   TrendingDown,
   X,
 } from 'lucide-react';
 import { acknowledgeBudgetAlert, decideTopUp, getOverview } from '../api/client';
-import { AnimatedNumber } from '../components/AnimatedNumber';
 import { BudgetBar } from '../components/BudgetBar';
+import {
+  ArrowRightIcon,
+  KeyRoundIcon,
+  RefreshCwIcon,
+  RotateCcwIcon,
+  SparklesIcon,
+} from '../components/icons/ShadcnIcons';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { PlotReveal, usePlotFigure, usePlotPhase } from '../components/plot-reveal';
 import { SpendAreaChart } from '../components/SpendAreaChart';
 import {
   BudgetDecisionTag,
@@ -52,6 +55,244 @@ interface OverviewPageProps {
   onPendingTopupsChange?: (count: number) => void;
 }
 
+function InfoBadge({ tip }: { tip: string }) {
+  return (
+    <span
+      title={tip}
+      data-plot=""
+      data-plot-kind="image"
+      className="grid size-4 shrink-0 place-items-center rounded-full border-[1.5px] border-muted/70 text-[9.5px] leading-none font-semibold text-muted"
+    >
+      i
+    </span>
+  );
+}
+
+function OrgSpendKpiTile({ kpis }: { kpis: OverviewStats['kpis'] }) {
+  const sketch = usePlotPhase() === 'sketch';
+  const figure = usePlotFigure();
+  return (
+    <article
+      data-plot-frame
+      className="ledger-surface flex h-full flex-col justify-between p-6"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-1.5 text-[14.5px] leading-5 font-semibold text-ink">
+          <span data-plot="title">Org Monthly Spend</span>
+          <InfoBadge tip="Settled organization spend this billing cycle vs. configured ceiling" />
+        </h3>
+        <span
+          data-plot="change"
+          className={`rounded-md px-1.5 py-0.5 font-mono-tabular text-[12px] leading-4 font-semibold ${
+            kpis.orgUtilizationPct >= 100
+              ? 'bg-status-blocked-bg text-status-blocked'
+              : kpis.orgUtilizationPct >= 90
+                ? 'bg-status-downgraded-bg text-status-downgraded'
+                : kpis.orgUtilizationPct >= 70
+                  ? 'bg-status-alert-bg text-status-alert'
+                  : 'bg-positive-soft text-positive'
+          }`}
+        >
+          {figure(formatPercent(kpis.orgUtilizationPct))}
+        </span>
+      </div>
+      <div className="mt-4 flex items-baseline gap-2">
+        <span
+          data-plot="metric"
+          className="font-mono-tabular text-[28px] leading-9 font-bold tracking-[-0.02em] text-ink"
+        >
+          {figure(formatCurrency(kpis.monthlySpendUsd, 2))}
+        </span>
+        <span data-plot="" className="font-mono-tabular text-[12.5px] text-muted">
+          / {figure(formatCurrency(kpis.orgMonthlyLimitUsd, 0))}
+        </span>
+      </div>
+      <div className="mt-4" data-plot="bar">
+        <BudgetBar utilizationPct={sketch ? 45 : kpis.orgUtilizationPct} compact />
+      </div>
+    </article>
+  );
+}
+
+function EnforcementKpiTile({
+  kpis,
+  onInspect,
+}: {
+  kpis: OverviewStats['kpis'];
+  onInspect: () => void;
+}) {
+  const figure = usePlotFigure();
+  return (
+    <article
+      data-plot-frame
+      className="ledger-surface flex h-full flex-col justify-between p-6"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-1.5 text-[14.5px] leading-5 font-semibold text-ink">
+          <span data-plot="title">Active Enforcement</span>
+          <InfoBadge tip="Scopes currently routed to Gemini 4 Hydrogen (90%) or hard-stopped (100%)" />
+        </h3>
+        <button
+          type="button"
+          id="kpi-view-enforcement"
+          onClick={onInspect}
+          className="text-[12px] font-medium text-plot hover:underline"
+        >
+          Inspect
+        </button>
+      </div>
+      <div className="mt-4 flex items-baseline gap-6">
+        <div className="flex items-baseline gap-1.5">
+          <span
+            data-plot="metric"
+            className="font-mono-tabular text-[28px] leading-9 font-bold tracking-[-0.02em] text-status-downgraded"
+          >
+            {figure(String(kpis.activeDowngradesCount))}
+          </span>
+          <span data-plot="" className="text-[12.5px] text-mid">
+            Downgraded
+          </span>
+        </div>
+        <div className="flex items-baseline gap-1.5">
+          <span
+            data-plot="metric"
+            className="font-mono-tabular text-[28px] leading-9 font-bold tracking-[-0.02em] text-status-blocked"
+          >
+            {figure(String(kpis.activeBlocksCount))}
+          </span>
+          <span data-plot="" className="text-[12.5px] text-mid">
+            Blocked
+          </span>
+        </div>
+      </div>
+      <p data-plot="" className="mt-4 text-[12.5px] text-muted">
+        90% Hydrogen fallback · 100% HTTP 429
+      </p>
+    </article>
+  );
+}
+
+function CacheSavingsKpiTile({ kpis }: { kpis: OverviewStats['kpis'] }) {
+  const figure = usePlotFigure();
+  return (
+    <article
+      data-plot-frame
+      className="ledger-surface flex h-full flex-col justify-between p-6"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-1.5 text-[14.5px] leading-5 font-semibold text-ink">
+          <span data-plot="title">Prompt Cache Savings</span>
+          <InfoBadge tip="Estimated cost avoided through Vertex AI & Anthropic prompt caching" />
+        </h3>
+        <span data-plot="change" className="pocket-chip-positive">
+          <TrendingDown className="h-3 w-3" strokeWidth={2} />
+          {figure(`${formatPercent(kpis.cacheHitRatePct)} hit`)}
+        </span>
+      </div>
+      <div className="mt-4 flex items-baseline gap-2">
+        <span
+          data-plot="metric"
+          className="font-mono-tabular text-[28px] leading-9 font-bold tracking-[-0.02em] text-ink"
+        >
+          {figure(formatCurrency(kpis.cacheSavingsUsd, 2))}
+        </span>
+        <span data-plot="" className="text-[12.5px] text-muted">
+          saved MTD
+        </span>
+      </div>
+      <p data-plot="" className="mt-4 font-mono-tabular text-[12.5px] text-mid">
+        {figure(
+          `${kpis.totalRequestsMonth.toLocaleString('en-US')} settled request${
+            kpis.totalRequestsMonth === 1 ? '' : 's'
+          }`,
+        )}
+      </p>
+    </article>
+  );
+}
+
+function BillingReconKpiTile({
+  kpis,
+  billingNotConfigured,
+  onOpenOps,
+}: {
+  kpis: OverviewStats['kpis'];
+  billingNotConfigured: boolean;
+  onOpenOps: () => void;
+}) {
+  const figure = usePlotFigure();
+  return (
+    <article
+      data-plot-frame
+      data-testid="kpi-billing-recon"
+      className="ledger-surface flex h-full flex-col justify-between p-6"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="flex items-center gap-1.5 text-[14.5px] leading-5 font-semibold text-ink">
+          <span data-plot="title">Cloud Billing Recon</span>
+          <InfoBadge tip="Gateway real-time micro-USD estimates vs. BigQuery GCP net billing export" />
+        </h3>
+        {billingNotConfigured ? (
+          <button
+            type="button"
+            id="kpi-billing-not-configured-pill"
+            data-testid="kpi-billing-not-configured-pill"
+            title="Attach BigQuery Cloud Billing Export in Operations & Guardrails"
+            onClick={onOpenOps}
+            className="group inline-flex items-center gap-1 rounded-md border border-line bg-well px-1.5 py-0.5 text-[11px] font-medium leading-4 text-mid transition-colors hover:border-plot hover:bg-accent-subtle hover:text-plot"
+          >
+            <span>Unlinked</span>
+            <ArrowRightIcon size={11} />
+          </button>
+        ) : (
+          <ReconciliationStatusTag status={kpis.reconciliationStatus} />
+        )}
+      </div>
+      {billingNotConfigured ? (
+        <>
+          <div className="mt-4 flex items-baseline gap-2">
+            <span className="font-mono-tabular text-[28px] leading-9 font-bold tracking-[-0.02em] text-muted">
+              —
+            </span>
+            <span data-plot="" className="text-[12.5px] text-muted">
+              export unlinked
+            </span>
+          </div>
+          <p className="mt-4 text-[12.5px] text-mid">
+            Attach table in{' '}
+            <button
+              type="button"
+              onClick={onOpenOps}
+              className="font-medium text-plot hover:underline"
+            >
+              Ops &amp; Guardrails
+            </button>
+          </p>
+        </>
+      ) : (
+        <>
+          <div className="mt-4 flex items-baseline gap-2">
+            <span
+              data-plot="metric"
+              className="font-mono-tabular text-[28px] leading-9 font-bold tracking-[-0.02em] text-ink"
+            >
+              {figure(
+                `${kpis.reconciliationDriftPct >= 0 ? '+' : ''}${kpis.reconciliationDriftPct.toFixed(2)}%`,
+              )}
+            </span>
+            <span data-plot="" className="text-[12.5px] text-muted">
+              vs. GCP
+            </span>
+          </div>
+          <p data-plot="" className="mt-4 text-[12.5px] text-mid">
+            BigQuery daily cross-check (±2.0%)
+          </p>
+        </>
+      )}
+    </article>
+  );
+}
+
 export function OverviewPage({
   capabilities,
   approverEmail,
@@ -75,6 +316,8 @@ export function OverviewPage({
   const [showCacheOverlay, setShowCacheOverlay] = useState(true);
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [ackingAlertId, setAckingAlertId] = useState<string | null>(null);
+  const [plotRun, setPlotRun] = useState(1);
+  const [isReplay, setIsReplay] = useState(false);
 
   const loadOverview = useCallback(
     async (silent = false) => {
@@ -196,7 +439,7 @@ export function OverviewPage({
             className="ledger-btn-secondary"
           >
             Token &amp; Cost Analytics
-            <ArrowRight className="h-3.5 w-3.5" />
+            <ArrowRightIcon size={14} />
           </button>
           {consoleEnabled ? (
             <button
@@ -206,7 +449,7 @@ export function OverviewPage({
               className="ledger-btn-secondary"
             >
               {isLiveGateway ? 'Open Live LLM Console' : 'Test Live Gateway'}
-              <ArrowRight className="h-3.5 w-3.5" />
+              <ArrowRightIcon size={14} />
             </button>
           ) : null}
           <button
@@ -216,7 +459,7 @@ export function OverviewPage({
             disabled={refreshing}
             className="ledger-btn-secondary"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            <RefreshCwIcon size={14} spinning={refreshing} />
             Refresh
           </button>
         </div>
@@ -226,17 +469,17 @@ export function OverviewPage({
       {isZeroTrafficStart ? (
         <section
           data-testid="overview-zero-spend-callout"
-          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/45 px-5 py-4"
+          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/60 px-5 py-4"
         >
           <div className="flex items-start gap-3">
-            <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-accent-border bg-surface text-accent">
-              <Sparkles className="h-4 w-4" />
+            <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-accent-border bg-card text-plot">
+              <SparklesIcon size={16} />
             </span>
             <div>
-              <p className="text-[13.5px] font-semibold text-ink-primary">
+              <p className="text-[13.5px] font-semibold text-ink">
                 Environment ready — $0.00 settled spend recorded for {data.billingMonth}
               </p>
-              <p className="mt-0.5 text-xs leading-relaxed text-ink-secondary">
+              <p className="mt-0.5 text-xs leading-relaxed text-mid">
                 Live spend, Gemini 4 vs. 3P attribution, and prompt cache savings populate
                 automatically as soon as your first request flows through the Gateway.
               </p>
@@ -250,7 +493,7 @@ export function OverviewPage({
                 onClick={onOpenOnboarding}
                 className="ledger-btn-primary text-xs"
               >
-                <Sparkles className="h-3.5 w-3.5" />
+                <SparklesIcon size={14} />
                 Finish 4-Step Setup
               </button>
             ) : null}
@@ -262,7 +505,7 @@ export function OverviewPage({
                 className="ledger-btn-primary text-xs"
               >
                 Run First Live LLM Call
-                <ArrowRight className="h-3.5 w-3.5" />
+                <ArrowRightIcon size={14} />
               </button>
             ) : null}
             {onOpenPortal ? (
@@ -272,7 +515,7 @@ export function OverviewPage({
                 onClick={onOpenPortal}
                 className="ledger-btn-secondary text-xs"
               >
-                <KeyRound className="h-3.5 w-3.5 text-accent" />
+                <KeyRoundIcon size={14} className="text-plot" />
                 Mint Personal Key in Dev Portal
               </button>
             ) : null}
@@ -280,205 +523,122 @@ export function OverviewPage({
         </section>
       ) : null}
 
-      {/* Unified Horizontal Financial KPI Strip */}
+      {/* Pocket Studio 4-Tile Executive FinOps KPI Row with Blue-Pencil PlotReveal */}
       <section
         aria-label="Key FinOps Metrics"
-        className="ledger-surface grid grid-cols-1 overflow-hidden md:grid-cols-2 xl:grid-cols-4"
+        className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4"
       >
-        {/* KPI 1: Org Monthly Spend vs Ceiling */}
-        <div className="flex flex-col justify-between border-b border-border p-5 md:border-r xl:border-b-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              Org Monthly Spend
-            </span>
-            <span className="font-mono-tabular text-xs font-semibold text-ink-secondary">
-              {formatPercent(kpis.orgUtilizationPct)}
-            </span>
-          </div>
-          <div className="mt-2.5 flex items-baseline gap-2">
-            <AnimatedNumber
-              value={kpis.monthlySpendUsd}
-              format="currency"
-              className="text-2xl font-semibold tracking-tight text-ink-primary"
-            />
-            <span className="font-mono-tabular text-xs text-ink-muted">
-              / {formatCurrency(kpis.orgMonthlyLimitUsd, 0)}
-            </span>
-          </div>
-          <div className="mt-3.5">
-            <BudgetBar utilizationPct={kpis.orgUtilizationPct} compact />
-          </div>
-        </div>
+        <PlotReveal
+          key={`ov-kpi-1-${plotRun}`}
+          morph
+          ready={!loading}
+          delay={isReplay ? 180 : 0}
+          tempo={isReplay ? 1.15 : 0.68}
+          className="h-full"
+        >
+          <OrgSpendKpiTile kpis={kpis} />
+        </PlotReveal>
 
-        {/* KPI 2: Active Downgrades & Hard Stops */}
-        <div className="flex flex-col justify-between border-b border-border p-5 xl:border-r xl:border-b-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              Active Enforcement
-            </span>
-            <button
-              type="button"
-              id="kpi-view-enforcement"
-              onClick={() => onNavigate('hierarchy', { hierarchyStatusFilter: 'downgraded' })}
-              className="text-[11px] font-medium text-accent hover:underline"
-            >
-              Inspect
-            </button>
-          </div>
-          <div className="mt-2.5 flex items-baseline gap-5">
-            <div>
-              <AnimatedNumber
-                value={kpis.activeDowngradesCount}
-                format="integer"
-                className="text-2xl font-semibold tracking-tight text-status-downgraded"
-              />
-              <span className="ml-1.5 text-xs text-ink-secondary">Downgraded</span>
-            </div>
-            <div>
-              <AnimatedNumber
-                value={kpis.activeBlocksCount}
-                format="integer"
-                className="text-2xl font-semibold tracking-tight text-status-blocked"
-              />
-              <span className="ml-1.5 text-xs text-ink-secondary">Blocked</span>
-            </div>
-          </div>
-          <p className="mt-3 text-[11.5px] text-ink-muted">
-            90% Hydrogen fallback · 100% HTTP 429
-          </p>
-        </div>
+        <PlotReveal
+          key={`ov-kpi-2-${plotRun}`}
+          morph
+          ready={!loading}
+          delay={isReplay ? 480 : 75}
+          tempo={isReplay ? 1.15 : 0.68}
+          className="h-full"
+        >
+          <EnforcementKpiTile
+            kpis={kpis}
+            onInspect={() => onNavigate('hierarchy', { hierarchyStatusFilter: 'downgraded' })}
+          />
+        </PlotReveal>
 
-        {/* KPI 3: Prompt Cache Savings */}
-        <div className="flex flex-col justify-between border-b border-border p-5 md:border-r md:border-b-0">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              Prompt Cache Savings
-            </span>
-            <span className="inline-flex items-center gap-1 font-mono-tabular text-xs font-medium text-status-healthy">
-              <TrendingDown className="h-3.5 w-3.5" />
-              {formatPercent(kpis.cacheHitRatePct)} hit
-            </span>
-          </div>
-          <div className="mt-2.5 flex items-baseline gap-2">
-            <AnimatedNumber
-              value={kpis.cacheSavingsUsd}
-              format="currency"
-              className="text-2xl font-semibold tracking-tight text-ink-primary"
-            />
-            <span className="text-xs text-ink-muted">saved MTD</span>
-          </div>
-          <p className="mt-3 font-mono-tabular text-[11.5px] text-ink-muted">
-            {kpis.totalRequestsMonth.toLocaleString('en-US')} settled request
-            {kpis.totalRequestsMonth === 1 ? '' : 's'}
-          </p>
-        </div>
+        <PlotReveal
+          key={`ov-kpi-3-${plotRun}`}
+          morph
+          ready={!loading}
+          delay={isReplay ? 780 : 150}
+          tempo={isReplay ? 1.15 : 0.68}
+          className="h-full"
+        >
+          <CacheSavingsKpiTile kpis={kpis} />
+        </PlotReveal>
 
-        {/* KPI 4: Daily Billing Reconciliation */}
-        <div className="flex flex-col justify-between p-5" data-testid="kpi-billing-recon">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              Cloud Billing Recon
-            </span>
-            {billingNotConfigured ? (
-              <button
-                type="button"
-                id="kpi-billing-not-configured-pill"
-                data-testid="kpi-billing-not-configured-pill"
-                title="Attach BigQuery Cloud Billing Export in Operations & Guardrails"
-                onClick={() => onNavigate('ops')}
-                className="group inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] font-medium leading-4 text-ink-secondary transition-colors hover:border-accent hover:bg-accent-subtle hover:text-accent"
-              >
-                <span>Export Not Configured</span>
-                <ArrowRight className="h-2.5 w-2.5 transition-transform group-hover:translate-x-0.5" />
-              </button>
-            ) : (
-              <ReconciliationStatusTag status={kpis.reconciliationStatus} />
-            )}
-          </div>
-          {billingNotConfigured ? (
-            <>
-              <div className="mt-2.5 flex items-baseline gap-2">
-                <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-muted">
-                  —
-                </span>
-                <span className="text-xs text-ink-muted">billing export unlinked</span>
-              </div>
-              <p className="mt-3 text-[11.5px] text-ink-muted">
-                Attach export table in{' '}
-                <button
-                  type="button"
-                  onClick={() => onNavigate('ops')}
-                  className="font-medium text-accent hover:underline"
-                >
-                  Operations &amp; Guardrails
-                </button>
-              </p>
-            </>
-          ) : (
-            <>
-              <div className="mt-2.5 flex items-baseline gap-2">
-                <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-primary">
-                  {kpis.reconciliationDriftPct >= 0 ? '+' : ''}
-                  {kpis.reconciliationDriftPct.toFixed(2)}%
-                </span>
-                <span className="text-xs text-ink-muted">variance vs. GCP</span>
-              </div>
-              <p className="mt-3 text-[11.5px] text-ink-muted">
-                BigQuery daily ledger cross-check (threshold ±2.0%)
-              </p>
-            </>
-          )}
-        </div>
+        <PlotReveal
+          key={`ov-kpi-4-${plotRun}`}
+          morph
+          ready={!loading}
+          delay={isReplay ? 1080 : 225}
+          tempo={isReplay ? 1.15 : 0.68}
+          className="h-full"
+        >
+          <BillingReconKpiTile
+            kpis={kpis}
+            billingNotConfigured={billingNotConfigured}
+            onOpenOps={() => onNavigate('ops')}
+          />
+        </PlotReveal>
       </section>
 
       {/* 14-Day Stacked 1P Gemini vs 3P Claude/OpenAI Spend Chart */}
-      <section className="ledger-surface p-5">
-        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-4">
-          <div>
-            <h2 className="text-[15px] font-semibold text-ink-primary">
-              14-Day Inference Spend — 1P Gemini vs. 3P Model Garden
-            </h2>
-            <p className="mt-0.5 text-xs text-ink-secondary">
-              Daily settled gateway spend across first-party Google Vertex models and third-party
-              partner models.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-4 text-xs">
-            <div className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-xs bg-[#0F766E]" />
-              <span className="text-ink-secondary">1P Gemini</span>
-              <span className="font-mono-tabular font-semibold text-ink-primary">
-                {formatCurrency(total1p14d, 0)}
+      <PlotReveal
+        key={`ov-trend-${plotRun}`}
+        ready={!loading}
+        delay={isReplay ? 80 : 120}
+        tempo={isReplay ? 1.05 : 0.65}
+      >
+        <section data-plot-frame className="ledger-surface p-6">
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-line pb-4">
+            <div>
+              <h2 className="flex items-center gap-1.5 text-[16px] leading-6 font-semibold text-ink">
+                <span data-plot="title">14-Day Inference Spend — 1P Gemini vs. 3P Model Garden</span>
+                <InfoBadge tip="Daily settled gateway spend across first-party Gemini and third-party partner models" />
+              </h2>
+              <p data-plot="" className="mt-1 text-[13px] text-mid">
+                Daily settled gateway spend across first-party Google Vertex models and third-party
+                partner models.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-4 text-xs">
+              <div className="flex items-center gap-1.5" data-plot="">
+                <span className="size-2 rounded-full bg-blue-4" />
+                <span className="text-mid">1P Gemini</span>
+                <span className="font-mono-tabular font-semibold text-ink">
+                  {formatCurrency(total1p14d, 0)}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5" data-plot="">
+                <span className="size-2 rounded-full bg-blue-5" />
+                <span className="text-mid">3P Claude/OpenAI</span>
+                <span className="font-mono-tabular font-semibold text-ink">
+                  {formatCurrency(total3p14d, 0)}
+                </span>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-mid">
+                <input
+                  id="toggle-cache-series"
+                  type="checkbox"
+                  checked={showCacheOverlay}
+                  onChange={(e) => setShowCacheOverlay(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-plot"
+                />
+                <span className="size-2 rounded-full bg-previous" />
+                <span>Cache Savings</span>
+              </label>
+              <span
+                data-plot=""
+                className="hidden border-l border-line pl-4 font-mono-tabular font-semibold text-ink sm:inline"
+              >
+                14d Total {formatCurrency(totalSpend14d, 2)}
               </span>
             </div>
-            <div className="flex items-center gap-1.5">
-              <span className="h-2.5 w-2.5 rounded-xs bg-[#2563EB]" />
-              <span className="text-ink-secondary">3P Claude/OpenAI</span>
-              <span className="font-mono-tabular font-semibold text-ink-primary">
-                {formatCurrency(total3p14d, 0)}
-              </span>
-            </div>
-            <label className="inline-flex cursor-pointer items-center gap-1.5 text-ink-secondary">
-              <input
-                id="toggle-cache-series"
-                type="checkbox"
-                checked={showCacheOverlay}
-                onChange={(e) => setShowCacheOverlay(e.target.checked)}
-                className="h-3.5 w-3.5 accent-accent"
-              />
-              <span className="h-2.5 w-2.5 rounded-xs bg-[#A8A29E]" />
-              <span>Cache Savings</span>
-            </label>
-            <span className="hidden border-l border-border pl-4 font-mono-tabular font-semibold text-ink-primary sm:inline">
-              14d Total {formatCurrency(totalSpend14d, 2)}
-            </span>
           </div>
-        </div>
 
-        <div className="mt-4">
-          <SpendAreaChart data={data.dailySeries} showCacheOverlay={showCacheOverlay} />
-        </div>
-      </section>
+          <div className="mt-4" data-plot="trend" data-plot-kind="box">
+            <SpendAreaChart data={data.dailySeries} showCacheOverlay={showCacheOverlay} />
+          </div>
+        </section>
+      </PlotReveal>
 
       {/* Lower Two-Column Ledger: Model Mix & Recon on Left, Approvals & Alerts on Right */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
@@ -564,15 +724,15 @@ export function OverviewPage({
                           </td>
                           <td className="px-3.5 py-3">
                             <div className="flex items-center gap-2">
-                              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-subtle">
+                              <div className="h-2 flex-1 overflow-hidden rounded-full bg-well">
                                 <div
                                   style={{ width: `${Math.min(100, row.sharePct)}%` }}
-                                  className={`h-full rounded-full ${
-                                    row.isFirstParty ? 'bg-[#0F766E]' : 'bg-[#2563EB]'
+                                  className={`h-full rounded-full hatch ${
+                                    row.isFirstParty ? 'bg-blue-4' : 'bg-blue-5'
                                   }`}
                                 />
                               </div>
-                              <span className="w-10 text-right font-mono-tabular text-[11px] text-ink-muted">
+                              <span className="w-10 text-right font-mono-tabular text-[11px] text-muted">
                                 {row.sharePct.toFixed(1)}%
                               </span>
                             </div>
@@ -602,10 +762,10 @@ export function OverviewPage({
                   <button
                     type="button"
                     onClick={() => onNavigate('ops')}
-                    className="group inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-accent hover:bg-accent-subtle hover:text-accent"
+                    className="group inline-flex items-center gap-1 rounded-md border border-line bg-well px-2 py-0.5 text-[11px] font-medium text-mid transition-colors hover:border-plot hover:bg-accent-subtle hover:text-plot"
                   >
                     <span>Export Not Configured</span>
-                    <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+                    <ArrowRightIcon size={12} />
                   </button>
                 ) : (
                   <StatusTag label="Export Not Configured" tone="neutral" />
@@ -643,7 +803,7 @@ export function OverviewPage({
                     className="ledger-btn-secondary shrink-0 text-xs"
                   >
                     Configure in Ops &amp; Guardrails
-                    <ArrowRight className="h-3.5 w-3.5" />
+                    <ArrowRightIcon size={14} />
                   </button>
                 ) : null}
               </div>
@@ -854,6 +1014,22 @@ export function OverviewPage({
           </section>
         </div>
       </div>
+
+      {/* Pocket Studio Floating Replay Pill */}
+      <button
+        type="button"
+        id="overview-replay-sketch"
+        data-testid="overview-replay-sketch"
+        onClick={() => {
+          setIsReplay(true);
+          setPlotRun((r) => r + 1);
+        }}
+        title="Replay blue-pencil sketch reveal"
+        className="fixed right-5 bottom-5 z-40 flex h-10 items-center gap-2 rounded-full bg-ink pr-5 pl-4 text-[13.5px] font-medium text-paper shadow-[var(--shadow-floating)] transition-transform hover:bg-ink/90 active:scale-95"
+      >
+        <RotateCcwIcon size={15} />
+        Replay
+      </button>
     </div>
   );
 }

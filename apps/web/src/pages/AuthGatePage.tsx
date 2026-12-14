@@ -431,7 +431,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
           >
             <div className="border-b border-border bg-surface-subtle/60 px-6 py-4">
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-[#1D4ED8] uppercase">
+                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-blue-5 uppercase">
                   <KeyRound className="h-3.5 w-3.5" />
                   Day-0 Bootstrap Admin
                 </span>
@@ -448,9 +448,9 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
 
             <div className="space-y-5 p-6">
               {/* Secret Manager Helper Callout */}
-              <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF]/65 p-3.5 text-xs">
+              <div className="rounded-lg border border-accent-border bg-accent-subtle/65 p-3.5 text-xs">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-[#1D4ED8]">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-blue-5">
                     <Terminal className="h-3.5 w-3.5" />
                     Retrieve One-Time Setup Password
                   </span>
@@ -461,7 +461,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       setCopiedSecretCmd(true);
                       window.setTimeout(() => setCopiedSecretCmd(false), 1800);
                     }}
-                    className="inline-flex items-center gap-1 rounded border border-[#BFDBFE] bg-surface px-2 py-0.5 text-[11px] font-medium text-[#1D4ED8] hover:bg-surface-hover"
+                    className="inline-flex items-center gap-1 rounded border border-accent-border bg-card px-2 py-0.5 text-[11px] font-medium text-blue-5 hover:bg-surface-hover"
                   >
                     {copiedSecretCmd ? (
                       <Check className="h-3 w-3 text-status-healthy" />
@@ -552,7 +552,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                   id="btn-auth-login"
                   data-testid="btn-auth-login"
                   disabled={submitting}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-[7px] border border-[#1D4ED8] bg-[#1D4ED8] px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-[#1E40AF] disabled:cursor-not-allowed disabled:opacity-55"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-blue-5 hover:border-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
                 >
                   {submitting ? 'Verifying Bootstrap Admin…' : 'Sign In & Begin Platform Setup'}
                   <ArrowRight className="h-3.5 w-3.5" />
@@ -577,7 +577,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
           >
             <div className="border-b border-border bg-surface-subtle/60 px-6 py-5">
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-[#1D4ED8] uppercase">
+                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-blue-5 uppercase">
                   <ShieldCheck className="h-3.5 w-3.5" />
                   Enterprise Identity SSO
                 </span>
@@ -615,7 +615,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                 href={oidcLoginUrl}
                 id="btn-oidc-sso-login"
                 data-testid="btn-oidc-sso-login"
-                className="inline-flex w-full items-center justify-center gap-2 rounded-[7px] border border-[#1D4ED8] bg-[#1D4ED8] px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:bg-[#1E40AF]"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:bg-blue-5 hover:border-blue-5"
               >
                 <Lock className="h-4 w-4" />
                 Sign in with {capabilities.oidcProviderLabel}
@@ -863,7 +863,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     id="btn-auth-login"
                     data-testid="btn-auth-login"
                     disabled={submitting}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-[7px] border border-[#1D4ED8] bg-[#1D4ED8] px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-[#1E40AF] disabled:cursor-not-allowed disabled:opacity-55"
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-blue-5 hover:border-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
                   >
                     {submitting ? 'Signing in…' : 'Sign In'}
                     <ArrowRight className="h-3.5 w-3.5" />
@@ -876,7 +876,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         data-testid="btn-oidc-sso-login"
                         className="ledger-btn-secondary w-full justify-center py-2 text-xs"
                       >
-                        <Lock className="h-3.5 w-3.5 text-[#1D4ED8]" />
+                        <Lock className="h-3.5 w-3.5 text-blue-5" />
                         Sign in with {capabilities.oidcProviderLabel}
                       </a>
                     </div>
@@ -889,7 +889,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         <button
                           type="button"
                           onClick={() => switchTab('register')}
-                          className="font-semibold text-[#1D4ED8] hover:underline"
+                          className="font-semibold text-blue-5 hover:underline"
                         >
                           Create a developer account
                         </button>
@@ -1075,7 +1075,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     id="btn-auth-register"
                     data-testid="btn-auth-register"
                     disabled={submitting || loadingTeams || teams.length === 0}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-[7px] border border-[#1D4ED8] bg-[#1D4ED8] px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-[#1E40AF] disabled:cursor-not-allowed disabled:opacity-55"
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-blue-5 hover:border-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
                   >
                     <UserPlus className="h-3.5 w-3.5" />
                     {submitting ? 'Creating Account…' : 'Create Developer Account'}
@@ -1086,7 +1086,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     <button
                       type="button"
                       onClick={() => switchTab('login')}
-                      className="font-semibold text-[#1D4ED8] hover:underline"
+                      className="font-semibold text-blue-5 hover:underline"
                     >
                       Sign in instead
                     </button>

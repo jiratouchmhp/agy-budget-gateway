@@ -48,7 +48,7 @@ export function SlideOverDrawer({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
             onClick={onClose}
-            className="fixed inset-0 bg-[#18181B]/25 backdrop-blur-[1px]"
+            className="fixed inset-0 bg-ink/25 backdrop-blur-[1px]"
           />
           <motion.aside
             initial={{ x: '100%' }}
@@ -71,7 +71,7 @@ export function SlideOverDrawer({
                 aria-label="Close drawer"
                 className="rounded-md p-1.5 text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink-primary"
               >
-                <X className="h-4 w-4" />
+                <X className="h-4 w-4" strokeWidth={1.75} />
               </button>
             </header>
 

@@ -765,7 +765,7 @@ export function AuditLogsPage({
                   </div>
 
                   {isOpen ? (
-                    <div className="grid grid-cols-1 gap-4 border-t border-border bg-[#FCFBF9] p-4 lg:grid-cols-2">
+                    <div className="grid grid-cols-1 gap-4 border-t border-line bg-paper p-4 lg:grid-cols-2">
                       <div>
                         <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
                           Redacted Prompt Payload (SDP Sanitized)

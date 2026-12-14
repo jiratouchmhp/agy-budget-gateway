@@ -14,7 +14,12 @@ interface BudgetBarProps {
   className?: string;
 }
 
-function resolveFillColor(pct: number, status?: BudgetStatus, downgradePct = 90, alertPct1 = 70): string {
+function resolveFillColor(
+  pct: number,
+  status?: BudgetStatus,
+  downgradePct = 90,
+  alertPct1 = 70,
+): string {
   const effectiveStatus: BudgetStatus =
     status ??
     (pct >= 100
@@ -27,14 +32,14 @@ function resolveFillColor(pct: number, status?: BudgetStatus, downgradePct = 90,
 
   switch (effectiveStatus) {
     case 'blocked':
-      return 'bg-[#B91C1C]';
+      return 'bg-status-blocked hatch';
     case 'downgraded':
-      return 'bg-[#C2410C]';
+      return 'bg-status-downgraded hatch';
     case 'alert':
-      return 'bg-[#B45309]';
+      return 'bg-status-alert hatch';
     case 'healthy':
     default:
-      return 'bg-[#0F766E]';
+      return 'bg-blue-4 hatch';
   }
 }
 
@@ -67,8 +72,8 @@ export function BudgetBar({
         aria-valuenow={Math.round(safePct)}
         aria-valuemin={0}
         aria-valuemax={100}
-        className={`relative w-full overflow-hidden rounded-full bg-[#E8E6DF] ${
-          compact ? 'h-1.5' : 'h-2'
+        className={`relative w-full overflow-hidden rounded-full bg-well ${
+          compact ? 'h-2' : 'h-2.5'
         }`}
       >
         <motion.div
@@ -85,12 +90,12 @@ export function BudgetBar({
                 key={tick.pct}
                 title={`Threshold: ${tick.label}`}
                 style={{ left: `${tick.pct}%` }}
-                className="pointer-events-none absolute top-0 bottom-0 w-px bg-surface/90"
+                className="pointer-events-none absolute top-0 bottom-0 w-px bg-card/90"
               />
             ))}
       </div>
       {showTickLabels ? (
-        <div className="relative mt-1 h-3.5 text-[10px] font-mono-tabular text-ink-muted">
+        <div className="relative mt-1 h-3.5 text-[10px] font-mono-tabular text-muted">
           <span className="absolute left-0">0%</span>
           <span style={{ left: `${alertPct1}%` }} className="absolute -translate-x-1/2">
             {alertPct1}%
@@ -98,7 +103,10 @@ export function BudgetBar({
           <span style={{ left: `${alertPct2}%` }} className="absolute -translate-x-1/2">
             {alertPct2}%
           </span>
-          <span style={{ left: `${downgradePct}%` }} className="absolute -translate-x-1/2 text-status-downgraded">
+          <span
+            style={{ left: `${downgradePct}%` }}
+            className="absolute -translate-x-1/2 text-status-downgraded"
+          >
             {downgradePct}%
           </span>
           <span className="absolute right-0 text-status-blocked">100%</span>

@@ -20,9 +20,9 @@ interface TraceWaterfallDrawerProps {
 }
 
 const SPAN_BAR_COLOR: Record<TraceSpan['status'], string> = {
-  ok: 'bg-[#0F766E]',
-  warning: 'bg-[#C2410C]',
-  error: 'bg-[#B91C1C]',
+  ok: 'bg-blue-4 hatch',
+  warning: 'bg-status-downgraded hatch',
+  error: 'bg-status-blocked hatch',
 };
 
 export function TraceWaterfallDrawer({

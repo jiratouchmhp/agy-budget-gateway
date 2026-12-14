@@ -38,24 +38,24 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     { icon: React.ReactNode; barClass: string; iconClass: string }
   > = {
     success: {
-      icon: <CheckCircle2 className="h-4 w-4 shrink-0" />,
-      barClass: 'border-l-status-healthy',
-      iconClass: 'text-status-healthy',
+      icon: <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={1.75} />,
+      barClass: 'border-l-positive',
+      iconClass: 'text-positive',
     },
     error: {
-      icon: <XCircle className="h-4 w-4 shrink-0" />,
+      icon: <XCircle className="h-4 w-4 shrink-0" strokeWidth={1.75} />,
       barClass: 'border-l-status-blocked',
       iconClass: 'text-status-blocked',
     },
     warning: {
-      icon: <AlertTriangle className="h-4 w-4 shrink-0" />,
+      icon: <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />,
       barClass: 'border-l-status-alert',
       iconClass: 'text-status-alert',
     },
     info: {
-      icon: <Info className="h-4 w-4 shrink-0" />,
-      barClass: 'border-l-ink-secondary',
-      iconClass: 'text-ink-secondary',
+      icon: <Info className="h-4 w-4 shrink-0" strokeWidth={1.75} />,
+      barClass: 'border-l-plot',
+      iconClass: 'text-plot',
     },
   };
 
@@ -65,7 +65,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       <div
         id="global-toast-region"
         aria-live="polite"
-        className="pointer-events-none fixed right-5 bottom-5 z-50 flex w-full max-w-sm flex-col gap-2"
+        className="pointer-events-none fixed right-5 bottom-18 z-50 flex w-full max-w-sm flex-col gap-2"
       >
         <AnimatePresence initial={false}>
           {toasts.map((t) => {
@@ -78,7 +78,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 8, scale: 0.98 }}
                 transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                className={`pointer-events-auto flex items-start gap-3 rounded-lg border border-border border-l-3 ${cfg.barClass} bg-surface px-3.5 py-3 shadow-[var(--shadow-popover)]`}
+                className={`pointer-events-auto flex items-start gap-3 rounded-xl border border-line border-l-3 ${cfg.barClass} bg-card px-3.5 py-3 shadow-[var(--shadow-popover)]`}
               >
                 <span className={`mt-0.5 ${cfg.iconClass}`}>{cfg.icon}</span>
                 <div className="min-w-0 flex-1">
