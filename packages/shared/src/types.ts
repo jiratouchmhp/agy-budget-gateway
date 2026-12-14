@@ -1009,7 +1009,13 @@ export interface OpsCapabilities {
   allowLocalSelfRegistration: boolean;
   bootstrapAdminRetired: boolean;
   controlPlaneServiceAccountEmail: string | null;
+  /** Resolved GCP Project ID hosting Vertex AI PAYG / BigQuery telemetry (if configured). */
+  gcpProjectId?: string | null;
 }
+
+export type MdmConfigProfile = 'phase1' | 'phase2' | 'direct_paygo';
+
+export type DirectPaygoLocation = 'global' | 'us' | 'eu';
 
 export interface OnboardingState {
   completed: boolean;

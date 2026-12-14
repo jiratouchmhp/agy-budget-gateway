@@ -796,8 +796,23 @@ export async function updateOpsSettings(input: UpdateOpsSettingsInput): Promise<
   });
 }
 
-export async function getMdmConfig(phase: 'phase1' | 'phase2'): Promise<Record<string, unknown>> {
-  return requestJson<Record<string, unknown>>(`/api/v1/ops/mdm-config/${phase}`);
+export async function getMdmConfig(
+  phase: 'phase1' | 'phase2' | 'direct_paygo',
+  params?: {
+    gcpProjectId?: string;
+    gcpLocation?: 'global' | 'us' | 'eu';
+    wifProvider?: string;
+  },
+): Promise<Record<string, unknown>> {
+  const qs =
+    phase === 'direct_paygo' && params
+      ? toQueryString({
+          gcpProjectId: params.gcpProjectId?.trim() || undefined,
+          gcpLocation: params.gcpLocation || undefined,
+          wifProvider: params.wifProvider?.trim() || undefined,
+        })
+      : '';
+  return requestJson<Record<string, unknown>>(`/api/v1/ops/mdm-config/${phase}${qs}`);
 }
 
 // ---------------------------------------------------------------------------

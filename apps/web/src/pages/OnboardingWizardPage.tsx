@@ -1298,6 +1298,18 @@ export function OnboardingWizardPage({
                 className="space-y-5"
               >
                 <section className="ledger-surface space-y-5 p-5">
+                  <div className="rounded-md border border-[#BFDBFE] bg-[#EFF6FF]/65 px-3.5 py-2.5 text-xs leading-relaxed text-ink-secondary">
+                    <strong className="font-semibold text-ink-primary">
+                      Enterprise Gateway Auth (No GCP WIF Pool Required):
+                    </strong>{' '}
+                    Whether your organization uses Google Cloud Identity / Workspace or BYOID
+                    (Microsoft Entra ID, Okta, Ping), developers sign in to{' '}
+                    <strong className="font-semibold text-ink-primary">this Control Plane</strong>{' '}
+                    and Antigravity connects straight to the Gateway — no Google Cloud Workforce
+                    Identity Federation (WIF) pool and no per-developer{' '}
+                    <code className="font-mono-tabular">roles/aiplatform.user</code> IAM grants are
+                    needed.
+                  </div>
                   <div>
                     <p className="mb-2.5 text-xs font-semibold tracking-wide text-ink-secondary uppercase">
                       Select Customer Identity Provider
@@ -1904,17 +1916,20 @@ export function OnboardingWizardPage({
               >
                 {/* Organization & Starter BU / Team Caps */}
                 <section className="ledger-surface space-y-5 p-5">
-                  <div className="flex items-center gap-2 border-b border-border pb-3">
-                    <Building2 className="h-4 w-4 text-accent" />
-                    <div>
-                      <h3 className="text-[14px] font-semibold text-ink-primary">
-                        Organization Ceiling, Business Units &amp; Teams
-                      </h3>
-                      <p className="text-xs text-ink-muted">
-                        Define your teams before mapping IdP groups in Step 3. Monthly USD caps sync
-                        atomically to Redis on save.
-                      </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+                    <div className="flex items-center gap-2">
+                      <Building2 className="h-4 w-4 text-accent" />
+                      <div>
+                        <h3 className="text-[14px] font-semibold text-ink-primary">
+                          Organization Ceiling, Business Units &amp; Teams
+                        </h3>
+                        <p className="text-xs text-ink-muted">
+                          Define your teams before mapping IdP groups in Step 3. Monthly USD caps sync
+                          atomically to Redis on save.
+                        </p>
+                      </div>
                     </div>
+                    <StatusTag label="100% VERTEX AI PAY-AS-YOU-GO · NO SEAT LICENSES" tone="cobalt" mono />
                   </div>
 
                   <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">

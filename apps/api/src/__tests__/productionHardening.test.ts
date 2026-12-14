@@ -4220,5 +4220,98 @@ describe('Production Hardening', () => {
         await app.close();
       }
     });
+
+    it('generates schema-valid Direct GCP PAYG & BYOID/WIF MDM configs, exposes gcpProjectId in capabilities, and returns unified portal userConfigJson', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-payg-mdm-'));
+      tempDirs.push(tmpDir);
+
+      const { app } = await buildApp({
+        sqlitePath: path.join(tmpDir, 'payg-mdm.db'),
+        redisUrl: '',
+        litellmInternalUrl: '',
+        authMode: 'gcp_identity',
+        trustIapHeaders: true,
+        seedMode: 'bootstrap',
+        bootstrapAdminEmail: 'admin@company.example.com',
+        bqFinopsTable: 'acme-payg-prod.ag_finops.inference_usage_events',
+        webDistDir: path.join(tmpDir, 'no-web'),
+      });
+
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:admin@company.example.com',
+        };
+
+        // 1. Capabilities exposes resolved gcpProjectId from BQ_FINOPS_TABLE
+        const capRes = await app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' });
+        expect(capRes.statusCode).toBe(200);
+        expect(capRes.json().gcpProjectId).toBe('acme-payg-prod');
+
+        // 2. Direct GCP PAYG (Standard Google Cloud / Workspace — no wifProvider)
+        const stdPaygo = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/mdm-config/direct_paygo?gcpLocation=us',
+          headers: adminHeaders,
+        });
+        expect(stdPaygo.statusCode).toBe(200);
+        expect(stdPaygo.json()).toEqual({
+          gateway: { enabled: false },
+          authControls: {
+            disableConsumerLogin: true,
+            gcpProjectId: 'acme-payg-prod',
+            gcpLocation: 'us',
+            licenseType: 'paygo',
+          },
+        });
+
+        // 3. Direct GCP PAYG (BYOID / WIF locked — prevents wrong-tenant Continue with Google Cloud routing)
+        const wifResource = 'locations/global/workforcePools/corp-pool/providers/okta-oidc';
+        const wifPaygo = await app.inject({
+          method: 'GET',
+          url: `/api/v1/ops/mdm-config/direct_paygo?gcpProjectId=custom-paygo-proj&gcpLocation=global&wifProvider=${encodeURIComponent(wifResource)}`,
+          headers: adminHeaders,
+        });
+        expect(wifPaygo.statusCode).toBe(200);
+        expect(wifPaygo.json()).toEqual({
+          gateway: { enabled: false },
+          authControls: {
+            disableConsumerLogin: true,
+            wifProvider: wifResource,
+            gcpProjectId: 'custom-paygo-proj',
+            gcpLocation: 'global',
+            licenseType: 'paygo',
+          },
+        });
+
+        // 4. Rejects malformed WIF provider resource name or invalid location with HTTP 400
+        const badWif = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/mdm-config/direct_paygo?wifProvider=https://wrong-url.example.com',
+          headers: adminHeaders,
+        });
+        expect(badWif.statusCode).toBe(400);
+
+        const badLoc = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/mdm-config/direct_paygo?gcpLocation=asia-southeast1',
+          headers: adminHeaders,
+        });
+        expect(badLoc.statusCode).toBe(400);
+
+        // 5. Developer Portal returns unified userConfigJson for ~/.gemini/config/config.json
+        const meRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/me',
+          headers: adminHeaders,
+        });
+        expect(meRes.statusCode).toBe(200);
+        const parsedUserCfg = JSON.parse(meRes.json().setupSnippets.userConfigJson);
+        expect(parsedUserCfg.gateway.enabled).toBe(true);
+        expect(parsedUserCfg.gateway.wireProtocol).toBe('genai');
+        expect(parsedUserCfg.models.defaultModelId).toBe('gemini-4-hydrogen');
+      } finally {
+        await app.close();
+      }
+    });
   });
 });

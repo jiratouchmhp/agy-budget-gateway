@@ -1135,6 +1135,43 @@ export const OpsCapabilitiesSchema = z.object({
   allowLocalSelfRegistration: z.boolean(),
   bootstrapAdminRetired: z.boolean(),
   controlPlaneServiceAccountEmail: z.string().nullable(),
+  gcpProjectId: z.string().nullable().optional(),
+});
+
+export const MdmConfigProfileSchema = z.enum(['phase1', 'phase2', 'direct_paygo']);
+
+export const DirectPaygoLocationSchema = z.enum(['global', 'us', 'eu']);
+
+/**
+ * Matches Antigravity `admin_settings.schema.json` `authControls.wifProvider`:
+ * `locations/<location>/workforcePools/<pool>/providers/<provider>`
+ * (optional leading `//iam.googleapis.com/` prefix is accepted).
+ */
+export const WIF_PROVIDER_RESOURCE_REGEX =
+  /^(?:\/\/iam\.googleapis\.com\/)?locations\/[^/\s]+\/workforcePools\/[^/\s]+\/providers\/[^/\s]+$/;
+
+/** Matches valid GCP Project IDs (standard lowercase slug or legacy `domain:project`). */
+export const GCP_PROJECT_ID_REGEX =
+  /^(?:[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?:)?[a-z][a-z0-9-]{4,29}$/;
+
+export const DirectPaygoMdmQuerySchema = z.object({
+  gcpProjectId: z
+    .string()
+    .trim()
+    .refine(
+      (v) => v === '' || GCP_PROJECT_ID_REGEX.test(v),
+      'gcpProjectId must be a valid lowercase Google Cloud project ID',
+    )
+    .optional(),
+  gcpLocation: DirectPaygoLocationSchema.default('global'),
+  wifProvider: z
+    .string()
+    .trim()
+    .refine(
+      (v) => v === '' || WIF_PROVIDER_RESOURCE_REGEX.test(v),
+      'wifProvider must match locations/<location>/workforcePools/<pool>/providers/<provider>',
+    )
+    .optional(),
 });
 
 export const OnboardingStateSchema = z.object({

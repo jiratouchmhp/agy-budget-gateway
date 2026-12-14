@@ -133,6 +133,29 @@ Endpoints: `POST /api/v1/onboarding/sync-idp-users`, `POST /api/v1/onboarding/us
 
 ## Part 2: Developer Rollout
 
+### How Pay-As-You-Go Billing and Antigravity Sign-In Work
+
+If your team is reading the public Antigravity setup docs (`https://antigravity.google/docs/install/` and `https://antigravity.google/docs/pay-as-you-go/`), note how **Enterprise Gateway Mode** (this platform) differs from **Direct Google Cloud / BYOID Sign-In**:
+
+- **100% Pay-As-You-Go (PAYG), zero seat licenses:** All traffic through this gateway is billed per token on **Vertex AI / Gemini Enterprise Agent Platform (`aiplatform.googleapis.com`)** under the central GCP project's Cloud Billing account using one service account (`agy-gateway-sa`). You do **not** need Gemini Enterprise Standard/Plus seat licenses, Google Workspace AI Credits, or per-developer `roles/aiplatform.user` IAM grants.
+- **Skip Antigravity's built-in Google Cloud / WIF sign-in screens:** Per Google's Antigravity Enterprise Gateway specification, **you cannot use Enterprise Gateway mode and interactive Google Cloud / BYOID WIF sign-in at the same time**. Once your workstation has `~/.gemini/config/config.json` or MDM `admin_settings.json` configured, Antigravity App, CLI (`agy`), VS Code, and Visual Studio skip **Continue with Google Cloud**, **Use Advanced SSO Config / WIF Config**, and **Select Billing Model** completely.
+- **Standard Google Cloud and BYOID (Entra ID / Okta / Ping) without GCP WIF pools:** Corporate authentication happens in **this Control Plane / Developer Portal** (via Google Cloud Identity IAP or native OIDC PKCE for Entra ID, Okta, and Ping) — or via the Phase 2 Loopback Helper (`127.0.0.1:8787`). External IdP customers do **not** need to configure Google Cloud Workforce Identity Federation (WIF) pools for Governed Gateway PAYG mode.
+
+| Deployment Pattern | Billing Model | Developer Sign-In Inside Antigravity | Per-Dev GCP IAM Needed? | Real-Time USD Caps, 90% Downgrade & Model Armor SDP | Supported Surfaces |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **Governed PAYG via Gateway (Recommended)** | Vertex AI PAYG (central `agy-gateway-sa`) | **None** — skips Google Cloud / WIF / Billing screens automatically | **No** | **Yes (full enforcement)** | App, CLI, VS Code, Visual Studio, JetBrains, Zed |
+| **Direct GCP PAYG — Standard Google Cloud** | Vertex AI PAYG (user's own Google Cloud identity) | **Continue with Google Cloud** -> **Pay As You Go** (or locked via `direct_paygo` MDM) | Yes (`roles/aiplatform.user`) | **No** (Cloud Billing alerts only) | App, CLI, IDE extensions, **Web** |
+| **Direct GCP PAYG — BYOID / WIF** | Vertex AI PAYG (federated WIF principal) | Skip Continue with Google Cloud -> **Use Advanced SSO Config** -> **WIF Config** -> **Pay As You Go** (or locked via `direct_paygo` MDM) | Yes (`roles/aiplatform.user` on WIF `principalSet`) | **No** (Cloud Billing alerts only) | App, CLI, IDE extensions, **Web** |
+
+```mermaid
+flowchart LR
+    DEV["Developer"] --> PORTAL["Control Plane / Dev Portal\n(Google Workspace IAP or Entra/Okta OIDC)"]
+    PORTAL -->|"Phase 1: Personal Key\n(~/.gemini/config/config.json)"| CLIENT["Antigravity App / CLI / IDEs\n(Skips Google Cloud & WIF prompts)"]
+    PORTAL -->|"Phase 2: 4h RAM Key\n(127.0.0.1:8787 Loopback SSO)"| CLIENT
+    CLIENT --> GW["LiteLLM Budget Gateway\n(USD Caps + TPM/RPM + Model Armor)"]
+    GW -->|"Single SA: agy-gateway-sa\n(Vertex AI PAYG)"| VTX["Vertex AI Model Garden\n(Cloud Billing)"]
+```
+
 ### Prerequisites
 
 - **Antigravity CLI (`agy`):** `>= 1.2.15` (installed automatically by the Unix setup script if absent).
@@ -140,7 +163,7 @@ Endpoints: `POST /api/v1/onboarding/sync-idp-users`, `POST /api/v1/onboarding/us
 - **IDE extensions:** VS Code, Visual Studio, or JetBrains / Zed (ACP `>= 1.3.0`).
 - **Portal and Gateway URLs:** Provided by your platform team.
 
-Antigravity Web does not support Enterprise Gateway mode. Governed access requires the CLI, Desktop App, or IDE extensions.
+Antigravity Web does not support Enterprise Gateway mode. If a hybrid team requires Antigravity Web or direct WIF access without a proxy, export a **Direct GCP PAYG / WIF** MDM profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Ops & Guardrails** to lock `licenseType: "paygo"` and your `wifProvider` cleanly.
 
 ### 1. Sign in and mint a virtual key
 
@@ -158,11 +181,11 @@ To mint a personal key:
 2. Select an **Expiry TTL** (`7`, `14`, `30`, `60`, or `90` days) and click **Generate Key** (`POST /api/v1/portal/keys/issue`).
 3. Copy the `sk-...` key immediately. The plaintext key is shown once and stored hashed.
 
-### 2. Configure your laptop
+### 2. Configure your laptop (App, CLI, and IDEs in 1 command)
 
-#### Option A: macOS and Linux (1-command script)
+#### Option A: macOS and Linux (1-command unified setup — no `sudo` required)
 
-Run `client/setup/setup_laptop_unix.sh`. Default `env` mode installs `agy` if missing, writes `~/.config/antigravity/gateway.env` (`chmod 600`), updates your shell profile when `--profile` is passed, and runs a live smoke test:
+Run `client/setup/setup_laptop_unix.sh`. Default `env` mode installs `agy` if missing, safely merges `gateway` + `models` into Antigravity's unified user config `~/.gemini/config/config.json` (`chmod 600`, preserving any existing preferences), writes `~/.config/antigravity/gateway.env` (`chmod 600`), updates your shell profile when `--profile` is passed, and runs a live smoke test:
 
 ```bash
 bash client/setup/setup_laptop_unix.sh \
@@ -171,21 +194,18 @@ bash client/setup/setup_laptop_unix.sh \
   --profile ~/.zshrc
 ```
 
-Use `--profile ~/.bashrc` for Bash, then load the file in your current terminal:
-
-```bash
-source ~/.config/antigravity/gateway.env
-```
+Use `--profile ~/.bashrc` for Bash. Once finished, launch **Antigravity Desktop App**, **VS Code**, or **`agy`** directly — do **not** click **Continue with Google Cloud**, **WIF Config**, or **Select Billing Model**.
 
 Optional flags:
 
-- `--mode mdm`: Installs system-wide `admin_settings.json` (`0644`) while keeping your personal key in `~/.config/antigravity/gateway.env` (`0600`).
+- `--mode mdm`: Installs system-wide `admin_settings.json` (`0644`, never containing personal keys) while saving your personal key in owner-only `~/.gemini/config/config.json` and `~/.config/antigravity/gateway.env` (`0600`).
 - `--ca-cert /path/to/corp-ca.pem`: Embeds a private corporate CA path (use only for `internal_vpc` deployments).
 - `--skip-test`: Skips the post-setup `agy` check.
+- `--reset`: Removes `gateway` and `models` from `~/.gemini/config/config.json` and deletes `~/.config/antigravity/gateway.env` while preserving all other user settings.
 
-#### Option B: Windows PowerShell (1-command script)
+#### Option B: Windows PowerShell (1-command unified setup — no Admin elevation required)
 
-Default `-Mode env` persists User-scoped `AGY_LLM_GATEWAY_*` environment variables without Administrator privileges:
+Default `-Mode env` safely merges `gateway` + `models` into `%USERPROFILE%\.gemini\config\config.json` (locked with owner-only NTFS ACLs) AND persists User-scoped `AGY_LLM_GATEWAY_*` environment variables:
 
 ```powershell
 .\client\setup\setup_laptop_windows.ps1 `
@@ -193,35 +213,16 @@ Default `-Mode env` persists User-scoped `AGY_LLM_GATEWAY_*` environment variabl
   -ApiKey "<PASTE_YOUR_VIRTUAL_KEY>"
 ```
 
-Pass `-Mode mdm` from an elevated Administrator PowerShell prompt to write `%ProgramData%\Antigravity\admin_settings.json` and lock NTFS ACLs. Pass `-CaCertPath` only for internal PKI endpoints, and `-SkipTest` to skip the live check.
+Pass `-Mode mdm` from an elevated Administrator PowerShell prompt to write `%ProgramData%\Antigravity\admin_settings.json` and lock NTFS ACLs. Pass `-CaCertPath` only for internal PKI endpoints, `-SkipTest` to skip the live check, or `-Reset` to remove gateway settings cleanly.
 
-#### Option C: Manual environment variables
+#### Option C: Download User `config.json` directly from Dev Portal (no `git clone`)
 
-macOS / Linux (`~/.zshrc` or `~/.bashrc`):
+If a developer does not have this repository cloned locally, click **Download User `config.json`** in **Dev Portal** right after generating a key and save it to:
 
-```bash
-export AGY_LLM_GATEWAY_URL="https://agy-litellm-gateway-pilot-123456789012.us-central1.run.app"
-export AGY_LLM_GATEWAY_API_KEY="<PASTE_YOUR_VIRTUAL_KEY>"
-export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
-export AGY_LLM_GATEWAY_MODELS="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
-export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-4-hydrogen"
-export AGY_LLM_GATEWAY_TIER_FLASH="gemini-4-hydrogen"
-export AGY_LLM_GATEWAY_TIER_PRO="gemini-4-neon"
-```
+- **macOS / Linux:** `~/.gemini/config/config.json` (`chmod 600 ~/.gemini/config/config.json`)
+- **Windows:** `%USERPROFILE%\.gemini\config\config.json`
 
-Windows PowerShell (open a new terminal afterward):
-
-```powershell
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_URL", "https://agy-litellm-gateway-pilot-123456789012.us-central1.run.app", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_API_KEY", "<PASTE_YOUR_VIRTUAL_KEY>", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_MODELS", "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_TIER_FLASH_LITE", "gemini-4-hydrogen", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_TIER_FLASH", "gemini-4-hydrogen", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_TIER_PRO", "gemini-4-neon", "User")
-```
-
-Verify connectivity from your terminal:
+Verify connectivity from your terminal (or open Antigravity Desktop App directly):
 
 ```bash
 agy models
@@ -230,21 +231,23 @@ agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."
 
 `agy models` lists the four Gemini 4 models, and the prompt returns `4` without opening a Google sign-in window.
 
-### 3. Client surface notes
+### 3. Client surface notes and troubleshooting
 
-- **Antigravity CLI (`agy`):** Reads OS-level `admin_settings.json` first and falls back to `AGY_LLM_GATEWAY_*` environment variables.
-- **Antigravity Desktop App (`>= 2.15`):** Reads OS-level `admin_settings.json` (`/Library/Application Support/Antigravity/admin_settings.json` on macOS, `/etc/antigravity/admin_settings.json` on Linux, `%ProgramData%\Antigravity\admin_settings.json` on Windows). On macOS, GUI apps do not inherit shell profiles, so export `AGY_LLM_GATEWAY_API_KEY` via `launchctl setenv` in Phase 1 or deploy the Phase 2 loopback helper.
-- **VS Code and Visual Studio:** Read OS-level `admin_settings.json` and user environment variables. Without MDM on macOS or Linux, launch VS Code from a configured shell (`code .`) so it inherits `gateway.env`.
-- **JetBrains IDEs and Zed (ACP `>= 1.3.0`):** Both ignore `~/.antigravity/settings.json` and require `"wireProtocol": "genai"`. Without host-level MDM `admin_settings.json`, set all seven `AGY_LLM_GATEWAY_*` variables inside the IDE's Agent Server settings (in JetBrains: **Settings** > **Tools** > **AI / ACP Agents** > **Antigravity** > **Environment Variables**).
+Antigravity merges configuration field-by-field in strict precedence order: **(1) OS-level MDM `admin_settings.json`** (highest) > **(2) `AGY_LLM_GATEWAY_*` environment variables** > **(3) `~/.gemini/config/config.json`** (lowest).
 
-### 4. Enterprise MDM rollout (Phase 1 vs. Phase 2)
+- **Antigravity Desktop App (`>= 2.15`), `agy` CLI (`>= 1.2.15`), VS Code, and Visual Studio:** All four surfaces natively read `~/.gemini/config/config.json` (`%USERPROFILE%\.gemini\config\config.json` on Windows) and OS-level MDM `admin_settings.json`. Because `setup_laptop_unix.sh` and `setup_laptop_windows.ps1` populate `~/.gemini/config/config.json`, launching Antigravity App or VS Code from macOS Dock / Windows Start Menu automatically connects to the Gateway without inheriting shell profiles.
+- **JetBrains IDEs and Zed (ACP `>= 1.3.0`):** Both ignore user-level config files and require `"wireProtocol": "genai"`. Deploy host-level MDM `admin_settings.json` (recommended) or copy the seven `AGY_LLM_GATEWAY_*` variables from **Dev Portal > JetBrains / Zed (ACP)** into **Settings** > **Tools** > **AI / ACP Agents** > **Antigravity** > **Environment Variables**.
+- **Troubleshooting — "Antigravity App asks me to click Continue with Google Cloud or Select Billing Model":** This means Antigravity did not detect a valid `gateway.url` in `admin_settings.json` or `~/.gemini/config/config.json`. Run `setup_laptop_unix.sh` (or `.ps1`), verify `~/.gemini/config/config.json` is valid JSON with `"gateway": { "enabled": true, "url": "https://..." }`, verify any MDM `/Library/Application Support/Antigravity/admin_settings.json` (or `/etc/antigravity/admin_settings.json`) has mode `0644` (not `0600`), and restart the app.
 
-Endpoint teams can fetch environment-ready JSON from `GET /api/v1/ops/mdm-config/phase1` and `GET /api/v1/ops/mdm-config/phase2` (both inject your deployed Gateway URL and omit `caCertPath` in `multi_device` mode). Static `internal_vpc` templates live in `client/mdm/admin_settings.phase1.json` and `client/mdm/admin_settings.phase2.json`.
+### 4. Enterprise MDM rollout (Phase 1, Phase 2, and Optional Direct GCP PAYG / WIF)
 
-| Rollout phase | `gateway.url` in `admin_settings.json` | Authentication and credential posture |
-| :--- | :--- | :--- |
-| **Phase 1: Personal virtual keys** | Direct HTTPS Gateway URL | `gateway.apiKey` is omitted from `admin_settings.json`. Developers mint expiring 30-day keys in Dev Portal and export `AGY_LLM_GATEWAY_API_KEY` (`chmod 600` or User env). Fastest rollout; instantly revocable. |
-| **Phase 2: Loopback OIDC PKCE helper** | `http://127.0.0.1:8787` | MDM deploys `client/loopback_helper/agy_auth_helper.py` as a user daemon (LaunchAgent, systemd user service, or Windows Service). The helper runs OIDC Auth Code + PKCE in the OS browser and exchanges the JWT at `POST /api/v1/auth/exchange` for a 4-hour RAM-only key. Zero static keys on disk; enforces corporate MFA and Conditional Access. |
+Endpoint teams can generate live, schema-validated `admin_settings.json` profiles in **Ops & Guardrails** (or call `GET /api/v1/ops/mdm-config/:phase`). Static `internal_vpc` templates live in `client/mdm/admin_settings.phase1.json` and `client/mdm/admin_settings.phase2.json`.
+
+| MDM Profile (`:phase`) | `gateway.enabled` / `url` | Auth & Billing Behavior | Recommended Use Case |
+| :--- | :--- | :--- | :--- |
+| **`phase1`** (Governed PAYG + Personal Key) | `true` / Direct HTTPS Gateway URL | `gateway.apiKey` is omitted from root-owned `admin_settings.json`; `authControls.disableConsumerLogin: true`. Developers store their personal expiring key in `~/.gemini/config/config.json` or `AGY_LLM_GATEWAY_API_KEY` (`0600`). | Fastest enterprise rollout with full USD caps, 90% auto-downgrade, and Model Armor SDP. |
+| **`phase2`** (Governed PAYG + Loopback SSO) | `true` / `http://127.0.0.1:8787` | MDM deploys `client/loopback_helper/agy_auth_helper.py` as a user daemon (LaunchAgent, systemd user service, or Windows Service). Runs OIDC PKCE directly against Google Workspace, Entra ID, or Okta (**no GCP WIF pool needed**) and rotates 4-hour RAM-only keys via `POST /api/v1/auth/exchange`. | Production regulated fleets requiring zero static API keys on disk + corporate MFA / Conditional Access. |
+| **`direct_paygo`** (Direct GCP PAYG / BYOID WIF) | `false` (no Gateway proxy) | Sets `authControls: { disableConsumerLogin: true, gcpProjectId, gcpLocation, licenseType: "paygo", wifProvider? }`. Locks Standard Google Cloud (`wifProvider` omitted) or BYOID/WIF (`wifProvider` set) straight to Pay-As-You-Go so users cannot pick the wrong tenant or Subscription. **Bypasses Gateway budget caps and Model Armor SDP.** | Optional hybrid cohorts requiring Antigravity Web or direct WIF access without a proxy. |
 
 #### Required `admin_settings.json` file permissions
 

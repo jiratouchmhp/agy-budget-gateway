@@ -367,6 +367,10 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         recentTopups,
         setupSnippets: {
           macosLinux: [
+            `# 1-command unified setup (App + CLI + VS Code via ~/.gemini/config/config.json — zero sudo):`,
+            `bash client/setup/setup_laptop_unix.sh --gateway-url "${gwHost}" --api-key "<PASTE_YOUR_PERSONAL_KEY>" --profile ~/.zshrc`,
+            ``,
+            `# Or manual shell env vars (CLI / terminal-launched IDEs):`,
             `export AGY_LLM_GATEWAY_URL="${gwHost}"`,
             `export AGY_LLM_GATEWAY_API_KEY="<PASTE_YOUR_PERSONAL_KEY>"`,
             `export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"`,
@@ -374,9 +378,13 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
             `export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-4-hydrogen"`,
             `export AGY_LLM_GATEWAY_TIER_FLASH="gemini-4-hydrogen"`,
             `export AGY_LLM_GATEWAY_TIER_PRO="gemini-4-neon"`,
-            `agy models && agy --model gemini-4-hydrogen -p "Hello via Enterprise Gateway"`,
+            `agy models && agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`,
           ].join('\n'),
           windowsPowerShell: [
+            `# 1-command unified setup (App + CLI + VS Code via %USERPROFILE%\\.gemini\\config\\config.json):`,
+            `.\\client\\setup\\setup_laptop_windows.ps1 -GatewayUrl "${gwHost}" -ApiKey "<PASTE_YOUR_PERSONAL_KEY>"`,
+            ``,
+            `# Or manual PowerShell session env vars:`,
             `$env:AGY_LLM_GATEWAY_URL = "${gwHost}"`,
             `$env:AGY_LLM_GATEWAY_API_KEY = "<PASTE_YOUR_PERSONAL_KEY>"`,
             `$env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai"`,
@@ -385,8 +393,35 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
             `$env:AGY_LLM_GATEWAY_TIER_FLASH = "gemini-4-hydrogen"`,
             `$env:AGY_LLM_GATEWAY_TIER_PRO = "gemini-4-neon"`,
             `agy models`,
-            `agy --model gemini-4-hydrogen -p "Hello via Enterprise Gateway"`,
+            `agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`,
           ].join('\n'),
+          userConfigJson: JSON.stringify(
+            {
+              gateway: {
+                enabled: true,
+                url: gwHost,
+                apiKey: '<PASTE_YOUR_PERSONAL_KEY>',
+                wireProtocol: 'genai',
+                routeWebFetch: false,
+              },
+              models: {
+                defaultModelId: 'gemini-4-hydrogen',
+                list: [
+                  { modelId: 'gemini-4-hydrogen', displayName: 'Gemini 4 Hydrogen', provider: 'google', supportsThinking: true },
+                  { modelId: 'gemini-4-neon', displayName: 'Gemini 4 Neon', provider: 'google', supportsThinking: true },
+                  { modelId: 'gemini-4-carbon', displayName: 'Gemini 4 Carbon', provider: 'google', supportsThinking: true },
+                  { modelId: 'gemini-4-argon', displayName: 'Gemini 4 Argon', provider: 'google', supportsThinking: true },
+                ],
+                tiers: {
+                  flashLite: ['gemini-4-hydrogen'],
+                  flash: ['gemini-4-hydrogen'],
+                  pro: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon'],
+                },
+              },
+            },
+            null,
+            2,
+          ),
           phase2Helper: [
             `export AGY_CONTROL_PLANE_URL="${cpHost}"`,
             `export AGY_REMOTE_GATEWAY_URL="${gwHost}"`,

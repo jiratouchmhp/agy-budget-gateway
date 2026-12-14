@@ -2,6 +2,8 @@ import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   CreateModelCatalogInputSchema,
+  DirectPaygoMdmQuerySchema,
+  GCP_PROJECT_ID_REGEX,
   ModelLiveTestInputSchema,
   UpdateModelCatalogInputSchema,
   UpdateOpsSettingsInputSchema,
@@ -31,6 +33,21 @@ function getOidcProviderLabel(provider: IdpProvider): string {
     case 'self_serve':
       return 'Standalone Local';
   }
+}
+
+function resolveDeploymentGcpProjectId(services: AppServices): string | null {
+  const candidates = [
+    process.env.GCP_PROJECT_ID,
+    process.env.GOOGLE_CLOUD_PROJECT,
+    services.config.bqFinopsTable ? services.config.bqFinopsTable.split('.')[0] : '',
+  ];
+  for (const raw of candidates) {
+    const trimmed = (raw ?? '').trim();
+    if (trimmed && GCP_PROJECT_ID_REGEX.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return null;
 }
 
 export async function buildOpsCapabilities(services: AppServices): Promise<OpsCapabilities> {
@@ -69,11 +86,13 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
     bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
     controlPlaneServiceAccountEmail,
+    gcpProjectId: resolveDeploymentGcpProjectId(services),
   };
 }
 
 function mapMdmProvider(provider: ModelCatalogEntry['provider']): string {
-  // Antigravity MDM admin_settings schema uses lowercase provider strings
+  // Antigravity MDM admin_settings.schema.json accepts 'google' | 'openai' | 'anthropic'
+  if (provider === 'xai') return 'openai';
   return provider;
 }
 
@@ -369,16 +388,56 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   });
 
   // -------------------------------------------------------------------------
-  // Dynamic Antigravity MDM `admin_settings.json` Generator (Phase 1 & Phase 2)
+  // Dynamic Antigravity MDM `admin_settings.json` Generator
+  // Profiles:
+  //   - `phase1`       : Governed PAYG via Enterprise Gateway + personal virtual key
+  //   - `phase2`       : Governed PAYG via Enterprise Gateway + Loopback Corporate SSO
+  //   - `direct_paygo` : Direct GCP Project PAYG (Standard Google Cloud or BYOID/WIF)
   // -------------------------------------------------------------------------
 
-  app.get<{ Params: { phase: string } }>('/api/v1/ops/mdm-config/:phase', async (req, reply) => {
+  app.get<{
+    Params: { phase: string };
+    Querystring: { gcpProjectId?: string; gcpLocation?: string; wifProvider?: string };
+  }>('/api/v1/ops/mdm-config/:phase', async (req, reply) => {
     const phase = req.params.phase.trim().toLowerCase();
-    if (phase !== 'phase1' && phase !== 'phase2') {
+    if (phase !== 'phase1' && phase !== 'phase2' && phase !== 'direct_paygo') {
       return reply.code(400).send({
-        error: "Phase must be 'phase1' or 'phase2'",
+        error: "Phase must be 'phase1', 'phase2', or 'direct_paygo'",
         code: 'INVALID_PHASE',
       });
+    }
+
+    const caCertPath = services.config.corpCaCertPath.trim();
+
+    if (phase === 'direct_paygo') {
+      const parsed = parseOrReply(DirectPaygoMdmQuerySchema, req.query ?? {}, reply);
+      if (!parsed) return;
+
+      const resolvedProject =
+        parsed.gcpProjectId?.trim() || resolveDeploymentGcpProjectId(services) || '';
+      if (!resolvedProject) {
+        return reply.code(400).send({
+          error:
+            'gcpProjectId is required for direct_paygo MDM profiles (Antigravity requires gcpProjectId, gcpLocation, and licenseType to be pinned together).',
+          code: 'MISSING_GCP_PROJECT_ID',
+        });
+      }
+
+      const wifProvider = parsed.wifProvider?.trim() || '';
+      const authControls: Record<string, unknown> = {
+        disableConsumerLogin: true,
+        ...(wifProvider ? { wifProvider } : {}),
+        gcpProjectId: resolvedProject,
+        gcpLocation: parsed.gcpLocation,
+        licenseType: 'paygo',
+      };
+
+      return {
+        gateway: {
+          enabled: false,
+        },
+        authControls,
+      };
     }
 
     const [opsSettings, models] = await Promise.all([
@@ -443,7 +502,6 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             },
           };
 
-    const caCertPath = services.config.corpCaCertPath.trim();
     const mdmConfig: Record<string, unknown> = {
       ...(caCertPath ? { caCertPath } : {}),
       gateway: gatewayConfig,

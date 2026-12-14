@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { ModelArmorMode, OpsCapabilities, OpsSettings } from '@agy/shared';
+import type {
+  DirectPaygoLocation,
+  MdmConfigProfile,
+  ModelArmorMode,
+  OpsCapabilities,
+  OpsSettings,
+} from '@agy/shared';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Database,
@@ -17,7 +24,7 @@ import { StatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
 import { formatDateTime } from '../utils/format';
 
-type MdmPhase = 'phase1' | 'phase2';
+type MdmPhase = MdmConfigProfile;
 type OsTab = 'macos' | 'linux' | 'windows';
 
 const OS_INSTALL_COMMANDS: Record<OsTab, { path: string; command: string }> = {
@@ -80,23 +87,51 @@ export function OpsSettingsPage({
 
   // Live MDM Generator state
   const [mdmPhase, setMdmPhase] = useState<MdmPhase>('phase1');
+  const [directProjectId, setDirectProjectId] = useState<string>(capabilities?.gcpProjectId ?? '');
+  const [directLocation, setDirectLocation] = useState<DirectPaygoLocation>('global');
+  const [directWifProvider, setDirectWifProvider] = useState<string>('');
   const [mdmJson, setMdmJson] = useState<string>('');
   const [loadingMdm, setLoadingMdm] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
   const [osTab, setOsTab] = useState<OsTab>('macos');
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  const loadMdm = useCallback(async (phase: MdmPhase) => {
-    setLoadingMdm(true);
-    try {
-      const cfg = await getMdmConfig(phase);
-      setMdmJson(JSON.stringify(cfg, null, 2));
-    } catch (err) {
-      setMdmJson(`// Failed to load MDM config: ${err instanceof Error ? err.message : 'error'}`);
-    } finally {
-      setLoadingMdm(false);
+  useEffect(() => {
+    if (capabilities?.gcpProjectId) {
+      setDirectProjectId((prev) => prev || capabilities.gcpProjectId || '');
     }
-  }, []);
+  }, [capabilities?.gcpProjectId]);
+
+  const loadMdm = useCallback(
+    async (
+      phase: MdmPhase,
+      directOpts?: {
+        gcpProjectId: string;
+        gcpLocation: DirectPaygoLocation;
+        wifProvider: string;
+      },
+    ) => {
+      setLoadingMdm(true);
+      try {
+        const cfg = await getMdmConfig(
+          phase,
+          phase === 'direct_paygo'
+            ? {
+                gcpProjectId: directOpts?.gcpProjectId ?? directProjectId,
+                gcpLocation: directOpts?.gcpLocation ?? directLocation,
+                wifProvider: directOpts?.wifProvider ?? directWifProvider,
+              }
+            : undefined,
+        );
+        setMdmJson(JSON.stringify(cfg, null, 2));
+      } catch (err) {
+        setMdmJson(`// Failed to load MDM config: ${err instanceof Error ? err.message : 'error'}`);
+      } finally {
+        setLoadingMdm(false);
+      }
+    },
+    [directProjectId, directLocation, directWifProvider],
+  );
 
   const loadSettings = useCallback(async () => {
     setLoading(true);
@@ -648,12 +683,12 @@ export function OpsSettingsPage({
               </button>
             </div>
 
-            {/* Phase 1 vs Phase 2 Switch */}
+            {/* Phase 1 vs Phase 2 vs Direct GCP PAYG Switch */}
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
               <div
                 role="tablist"
                 aria-label="MDM auth phase"
-                className="inline-flex rounded-lg border border-border bg-surface-subtle p-0.5"
+                className="inline-flex flex-wrap rounded-lg border border-border bg-surface-subtle p-0.5"
               >
                 <button
                   type="button"
@@ -662,13 +697,13 @@ export function OpsSettingsPage({
                   role="tab"
                   aria-selected={mdmPhase === 'phase1'}
                   onClick={() => setMdmPhase('phase1')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
                     mdmPhase === 'phase1'
                       ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
                       : 'text-ink-secondary hover:text-ink-primary'
                   }`}
                 >
-                  Phase 1 (Portal + Personal Key)
+                  Phase 1 (Gateway + Key)
                 </button>
                 <button
                   type="button"
@@ -677,13 +712,28 @@ export function OpsSettingsPage({
                   role="tab"
                   aria-selected={mdmPhase === 'phase2'}
                   onClick={() => setMdmPhase('phase2')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
                     mdmPhase === 'phase2'
                       ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
                       : 'text-ink-secondary hover:text-ink-primary'
                   }`}
                 >
-                  Phase 2 (127.0.0.1 Loopback SSO)
+                  Phase 2 (Loopback SSO)
+                </button>
+                <button
+                  type="button"
+                  id="mdm-direct-paygo-tab"
+                  data-testid="mdm-direct-paygo-tab"
+                  role="tab"
+                  aria-selected={mdmPhase === 'direct_paygo'}
+                  onClick={() => setMdmPhase('direct_paygo')}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    mdmPhase === 'direct_paygo'
+                      ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                      : 'text-ink-secondary hover:text-ink-primary'
+                  }`}
+                >
+                  Direct GCP PAYG / WIF
                 </button>
               </div>
 
@@ -710,6 +760,84 @@ export function OpsSettingsPage({
                 </button>
               </div>
             </div>
+
+            {mdmPhase === 'direct_paygo' ? (
+              <div
+                data-testid="mdm-direct-paygo-panel"
+                className="mt-4 space-y-3 rounded-lg border border-status-alert-border bg-status-alert-bg/55 p-3.5 text-xs"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" />
+                  <p className="leading-relaxed text-ink-secondary">
+                    <strong className="font-semibold text-ink-primary">
+                      Direct GCP Pay-As-You-Go (No Gateway Proxy):
+                    </strong>{' '}
+                    Locks Antigravity&apos;s built-in Google Cloud / BYOID WIF login directly to{' '}
+                    <code className="font-mono-tabular">licenseType: &quot;paygo&quot;</code> so
+                    developers never select the wrong tenant or Subscription. Traffic{' '}
+                    <strong className="font-semibold text-ink-primary">
+                      bypasses real-time Gateway USD caps, 90% auto-downgrade, and inline Model
+                      Armor SDP
+                    </strong>
+                    ; use only for hybrid cohorts (e.g., Antigravity Web or unmanaged direct WIF
+                    sandboxes).
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                  <div className="sm:col-span-5">
+                    <label htmlFor="mdm-direct-project" className="ledger-label">
+                      GCP Project ID (PAYG)
+                    </label>
+                    <input
+                      id="mdm-direct-project"
+                      data-testid="mdm-direct-project"
+                      type="text"
+                      placeholder="my-gcp-paygo-project"
+                      value={directProjectId}
+                      onChange={(e) => setDirectProjectId(e.target.value)}
+                      className="ledger-input font-mono-tabular text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label htmlFor="mdm-direct-location" className="ledger-label">
+                      Location
+                    </label>
+                    <select
+                      id="mdm-direct-location"
+                      data-testid="mdm-direct-location"
+                      value={directLocation}
+                      onChange={(e) => setDirectLocation(e.target.value as DirectPaygoLocation)}
+                      className="ledger-input font-mono-tabular text-xs"
+                    >
+                      <option value="global">global</option>
+                      <option value="us">us</option>
+                      <option value="eu">eu</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-4">
+                    <label htmlFor="mdm-direct-wif" className="ledger-label">
+                      BYOID / WIF Provider (Optional)
+                    </label>
+                    <input
+                      id="mdm-direct-wif"
+                      data-testid="mdm-direct-wif"
+                      type="text"
+                      placeholder="locations/global/workforcePools/.../providers/..."
+                      value={directWifProvider}
+                      onChange={(e) => setDirectWifProvider(e.target.value)}
+                      className="ledger-input font-mono-tabular text-xs"
+                    />
+                  </div>
+                </div>
+                <p className="text-[11px] text-ink-muted">
+                  Leave WIF Provider blank for Standard Google Cloud / Workspace / Cloud Identity
+                  accounts (<strong>Continue with Google Cloud</strong>). Paste your Workforce
+                  Identity Federation resource name to hard-lock BYOID (Okta / Entra ID) SSO and
+                  prevent wrong-tenant routing.
+                </p>
+              </div>
+            ) : null}
           </div>
 
           <pre

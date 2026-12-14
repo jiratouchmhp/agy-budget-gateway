@@ -500,38 +500,35 @@ export function DeveloperPortalPage({
 
   const setupCommands: Record<SetupOsTab, { label: string; note: string; code: string }> = {
     unix: {
-      label: 'macOS / Linux',
-      note: 'Works for Antigravity App, CLI, and VS Code extension (reads MDM admin_settings.json automatically).',
-      code: `# Persist personal key in shell profile (~/.zshrc or ~/.bashrc)
+      label: 'macOS / Linux (App + CLI)',
+      note: 'Merges gateway + models into ~/.gemini/config/config.json (chmod 600, read by Antigravity Desktop App, VS Code, Visual Studio & agy CLI without sudo) AND saves ~/.config/antigravity/gateway.env.',
+      code: `# 1-command unified setup (App + CLI + VS Code — zero sudo required):
+bash client/setup/setup_laptop_unix.sh \\
+  --gateway-url "${gatewayUrl}" \\
+  --api-key "${activeKeyToken}" \\
+  --profile ~/.zshrc
+
+# Or paste-only without cloning the repo (writes ~/.gemini/config/config.json + CLI test):
 export AGY_LLM_GATEWAY_URL="${gatewayUrl}"
 export AGY_LLM_GATEWAY_API_KEY="${activeKeyToken}"
 export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
-export AGY_LLM_GATEWAY_MODELS="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
-export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-4-hydrogen"
-export AGY_LLM_GATEWAY_TIER_FLASH="gemini-4-hydrogen"
-export AGY_LLM_GATEWAY_TIER_PRO="gemini-4-neon"
-
-# Verify connectivity via Antigravity CLI
-agy models && agy --model gemini-4-hydrogen -p "Explain binary search in Go"`,
+agy models && agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`,
     },
     windows: {
-      label: 'Windows PowerShell',
-      note: 'Sets user-scoped environment variables without admin elevation.',
-      code: `$env:AGY_LLM_GATEWAY_URL = "${gatewayUrl}"
-$env:AGY_LLM_GATEWAY_API_KEY = "${activeKeyToken}"
-$env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai"
-$env:AGY_LLM_GATEWAY_MODELS = "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
-$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = "gemini-4-hydrogen"
-$env:AGY_LLM_GATEWAY_TIER_FLASH = "gemini-4-hydrogen"
-$env:AGY_LLM_GATEWAY_TIER_PRO = "gemini-4-neon"
+      label: 'Windows (App + CLI)',
+      note: 'Merges gateway + models into %USERPROFILE%\\.gemini\\config\\config.json (owner-only ACL, covers Antigravity Desktop App, VS Code, Visual Studio & agy CLI) AND sets User env vars.',
+      code: `# 1-command unified setup (App + CLI + VS Code — zero admin elevation required):
+.\\client\\setup\\setup_laptop_windows.ps1 \`
+  -GatewayUrl "${gatewayUrl}" \`
+  -ApiKey "${activeKeyToken}"
 
-# Verify connectivity via Antigravity CLI
+# Verify via Antigravity CLI (or open Antigravity Desktop App directly — no sign-in needed):
 agy models
-agy --model gemini-4-hydrogen -p "Explain binary search in Go"`,
+agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`,
     },
     jetbrains: {
-      label: 'JetBrains ACP',
-      note: 'JetBrains IDEs & Zed (ACP 1.3.0+) ignore ~/.antigravity/settings.json — pass env vars in the IDE Agent Server settings.',
+      label: 'JetBrains / Zed (ACP)',
+      note: 'JetBrains IDEs & Zed (ACP 1.3.0+) read MDM admin_settings.json + env vars (they do NOT read ~/.gemini/config/config.json). Set these in IDE Agent Server Environment Variables:',
       code: `# JetBrains Settings → Tools → AI / ACP Agents → Antigravity → Environment Variables:
 AGY_LLM_GATEWAY_URL=${gatewayUrl}
 AGY_LLM_GATEWAY_API_KEY=${activeKeyToken}
@@ -544,6 +541,67 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
 # Note: ACP requires wireProtocol "genai" (pinned in MDM admin_settings.json).`,
     },
   };
+
+  function handleDownloadUserConfigJson() {
+    const userCfg = {
+      gateway: {
+        enabled: true,
+        url: gatewayUrl,
+        apiKey: activeKeyToken,
+        wireProtocol: 'genai',
+        routeWebFetch: false,
+      },
+      models: {
+        defaultModelId: 'gemini-4-hydrogen',
+        list: [
+          {
+            modelId: 'gemini-4-hydrogen',
+            displayName: 'Gemini 4 Hydrogen (Workhorse)',
+            provider: 'google',
+            supportsThinking: true,
+          },
+          {
+            modelId: 'gemini-4-neon',
+            displayName: 'Gemini 4 Neon (Balanced Pro)',
+            provider: 'google',
+            supportsThinking: true,
+          },
+          {
+            modelId: 'gemini-4-carbon',
+            displayName: 'Gemini 4 Carbon (Frontier Reasoning)',
+            provider: 'google',
+            supportsThinking: true,
+          },
+          {
+            modelId: 'gemini-4-argon',
+            displayName: 'Gemini 4 Argon (Frontier Reasoning)',
+            provider: 'google',
+            supportsThinking: true,
+          },
+        ],
+        tiers: {
+          flashLite: ['gemini-4-hydrogen'],
+          flash: ['gemini-4-hydrogen'],
+          pro: ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon'],
+        },
+      },
+    };
+    const blob = new Blob([`${JSON.stringify(userCfg, null, 2)}\n`], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'config.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    pushToast({
+      variant: 'success',
+      title: 'Downloaded ~/.gemini/config/config.json',
+      description:
+        'Save to ~/.gemini/config/config.json (chmod 600) or %USERPROFILE%\\.gemini\\config\\config.json, then launch Antigravity App, VS Code, or agy directly.',
+    });
+  }
 
   return (
     <div className="space-y-6" data-testid="developer-portal-page">
@@ -898,6 +956,37 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
         );
       })()}
 
+      {/* Governed Pay-As-You-Go & Zero-Sign-In Guidance Banner */}
+      <section
+        data-testid="portal-payg-guidance"
+        className="ledger-surface flex flex-wrap items-start justify-between gap-3 border-[#BFDBFE] bg-[#EFF6FF]/65 p-4 text-xs"
+      >
+        <div className="flex items-start gap-2.5">
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#1D4ED8]" />
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-ink-primary">
+                Governed Vertex AI Pay-As-You-Go — Skip Antigravity&apos;s Google Cloud / WIF Sign-In Screen
+              </span>
+              <StatusTag label="PAY-AS-YOU-GO · NO SEAT LICENSE" tone="cobalt" mono />
+            </div>
+            <p className="leading-relaxed text-ink-secondary">
+              Your corporate SSO login here already authenticates you for Pay-As-You-Go Vertex AI
+              models with real-time budget guardrails and Model Armor SDP. After configuring{' '}
+              <code className="font-mono-tabular text-ink-primary">~/.gemini/config/config.json</code>{' '}
+              (Phase 1) or MDM <code className="font-mono-tabular text-ink-primary">admin_settings.json</code>{' '}
+              (Phase 2), launch Antigravity App, VS Code, or{' '}
+              <code className="font-mono-tabular text-ink-primary">agy</code> directly —{' '}
+              <strong className="font-semibold text-ink-primary">
+                do NOT click &ldquo;Continue with Google Cloud&rdquo;, &ldquo;Use Advanced SSO / WIF
+                Config&rdquo;, or &ldquo;Select Billing Model&rdquo;
+              </strong>{' '}
+              (doing so bypasses the gateway).
+            </p>
+          </div>
+        </div>
+      </section>
+
       {/* Two Onboarding Tracks: Phase 1 vs Phase 2 */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         {/* PHASE 1: Expiring Personal Key (30d) */}
@@ -1027,6 +1116,16 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
+                  id="btn-download-user-config-json"
+                  data-testid="btn-download-user-config-json"
+                  onClick={handleDownloadUserConfigJson}
+                  className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                >
+                  <Download className="h-3 w-3" />
+                  Download User config.json
+                </button>
+                <button
+                  type="button"
                   id="btn-download-mdm-json"
                   data-testid="btn-download-mdm-json"
                   disabled={downloadingMdm}
@@ -1034,7 +1133,7 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
                   className="ledger-btn-secondary px-2 py-1 text-[11px]"
                 >
                   <Download className="h-3 w-3" />
-                  {downloadingMdm ? 'Downloading…' : 'Download admin_settings.json'}
+                  {downloadingMdm ? 'Downloading…' : 'MDM admin_settings.json'}
                 </button>
                 <button
                   type="button"
@@ -1134,14 +1233,17 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
           </div>
 
           <div className="rounded-lg border border-border bg-surface-subtle/50 p-3.5 text-xs leading-relaxed text-ink-secondary">
-            <div className="flex items-center gap-1.5 font-semibold text-ink-primary">
-              <ShieldCheck className="h-3.5 w-3.5 text-accent" />
-              Endpoint: <code className="font-mono-tabular">POST /api/v1/auth/exchange</code>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-ink-primary">
+                <ShieldCheck className="h-3.5 w-3.5 text-accent" />
+                Endpoint: <code className="font-mono-tabular">POST /api/v1/auth/exchange</code>
+              </div>
+              <StatusTag label="NO GCP WIF POOL NEEDED" tone="healthy" mono />
             </div>
             <p className="mt-1">
-              Validates the developer&apos;s Entra ID / Cloud Identity JWT, resolves Org → BU →
-              Team hierarchy claims, and returns a short-lived 4h virtual key held only in helper
-              RAM.
+              Validates the developer&apos;s Google Workspace, Microsoft Entra ID, or Okta OIDC JWT
+              directly against your corporate IdP (no GCP Workforce Identity Federation pool setup
+              required) and returns a 4-hour virtual key held only in helper RAM.
             </p>
           </div>
 

@@ -2,16 +2,23 @@
 # ==============================================================================
 # Antigravity Enterprise Budget Gateway — macOS & Linux Laptop Onboarding Script
 # ==============================================================================
-# Configures a developer laptop (macOS or Linux) to route `agy` CLI and
-# Antigravity IDE clients directly to the Cloud Run LiteLLM Enterprise Gateway:
-#   - `env` mode (default): Writes owner-only (`chmod 600`) config at
-#     `~/.config/antigravity/gateway.env` and optionally adds a `source` line
-#     to your shell profile (`~/.zshrc` / `~/.bashrc`).
+# Configures a developer laptop (macOS or Linux) to route Antigravity App,
+# `agy` CLI, VS Code, and Visual Studio directly to the Cloud Run LiteLLM
+# Enterprise Gateway (100% Vertex AI Pay-As-You-Go — no Gemini Enterprise seat
+# license and no Antigravity Google Cloud / WIF sign-in required):
+#   - `env` mode (default, zero sudo): Safely merges `gateway` + `models` into
+#     Antigravity's unified user config `~/.gemini/config/config.json` (chmod 600,
+#     read by Antigravity App, CLI, VS Code, and Visual Studio) AND writes
+#     `~/.config/antigravity/gateway.env` (chmod 600) for shell profiles.
 #   - `mdm` mode: Installs root-owned `0644` `admin_settings.json` using
-#     `sudo install -m 0644` (never `cp`) to:
+#     `sudo install -m 0644` (never `cp`, never embeds personal keys) to:
 #       - macOS: `/Library/Application Support/Antigravity/admin_settings.json`
 #       - Linux: `/etc/antigravity/admin_settings.json`
-#     Omits `caCertPath` for public HTTPS endpoints unless `--ca-cert` is passed.
+#     When `--api-key` is supplied in `mdm` mode, stores the personal key only in
+#     owner-only `~/.gemini/config/config.json` and `~/.config/antigravity/gateway.env`
+#     so MDM locks the gateway URL/models while GUI Apps + CLI authenticate cleanly.
+#   - `--reset`: Removes gateway settings from `~/.gemini/config/config.json` and
+#     deletes `~/.config/antigravity/gateway.env`.
 #
 # Usage:
 #   bash client/setup/setup_laptop_unix.sh \
@@ -26,6 +33,7 @@ MODE="env"
 PROFILE_PATH=""
 CA_CERT_PATH=""
 SKIP_TEST="false"
+RESET_CONFIG="false"
 
 MODELS_CSV="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
 TIER_FLASH_LITE="gemini-4-hydrogen"
@@ -35,8 +43,9 @@ TIER_PRO="gemini-4-neon"
 usage() {
   cat <<'EOF'
 Usage: bash client/setup/setup_laptop_unix.sh --gateway-url <URL> [OPTIONS]
+       bash client/setup/setup_laptop_unix.sh --reset
 
-Required:
+Required (unless --reset is specified):
   --gateway-url <URL>      HTTPS URL of the Antigravity Enterprise Gateway
                            (e.g. https://agy-litellm-gateway-pilot-<PROJECT_NUMBER>.asia-southeast1.run.app)
 
@@ -44,12 +53,15 @@ Options:
   --api-key <KEY>          Personal LiteLLM virtual API key minted from Developer Portal
                            (required in `env` mode; optional in `mdm` mode for per-user key file & test).
   --mode <env|mdm>         Setup mode (default: env).
-                           - env : Writes ~/.config/antigravity/gateway.env (chmod 600).
+                           - env : Merges gateway+models into ~/.gemini/config/config.json (chmod 600)
+                                   for Antigravity App/CLI/VS Code AND writes ~/.config/antigravity/gateway.env.
                            - mdm : Installs root-owned 0644 admin_settings.json via `sudo install`.
   --profile <path>         Optional shell rc file to update idempotently (e.g. ~/.zshrc or ~/.bashrc).
   --ca-cert <path>         Optional custom CA certificate path to embed in `mdm` admin_settings.json
                            (omit for public Cloud Run *.run.app HTTPS endpoints).
   --skip-test              Skip `agy models` and live prompt connectivity verification.
+  --reset                  Remove gateway/models entries from ~/.gemini/config/config.json and
+                           delete ~/.config/antigravity/gateway.env.
   -h, --help               Show this help message.
 EOF
 }
@@ -80,6 +92,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_TEST="true"
       shift
       ;;
+    --reset)
+      RESET_CONFIG="true"
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -91,6 +107,51 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+USER_GEMINI_DIR="${HOME}/.gemini/config"
+USER_GEMINI_CONFIG="${USER_GEMINI_DIR}/config.json"
+CONFIG_DIR="${HOME}/.config/antigravity"
+ENV_FILE="${CONFIG_DIR}/gateway.env"
+
+if [[ "${RESET_CONFIG}" == "true" ]]; then
+  echo "==> Removing Antigravity Enterprise Gateway user configuration..."
+  if [[ -f "${ENV_FILE}" ]]; then
+    rm -f "${ENV_FILE}"
+    echo "[OK] Deleted ${ENV_FILE}"
+  fi
+  if [[ -f "${USER_GEMINI_CONFIG}" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      python3 - "${USER_GEMINI_CONFIG}" <<'PYEOF'
+import json, os, sys
+p = sys.argv[1]
+try:
+    with open(p, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        data = {}
+except Exception:
+    data = {}
+changed = False
+for k in ("gateway", "models"):
+    if k in data:
+        del data[k]
+        changed = True
+if changed:
+    with open(p, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.chmod(p, 0o600)
+    print(f"[OK] Removed gateway/models keys from {p} (other user settings preserved).")
+else:
+    print(f"[OK] No gateway/models keys present in {p}.")
+PYEOF
+    else
+      echo "[WARN] python3 not found; manually remove 'gateway' and 'models' from ${USER_GEMINI_CONFIG}." >&2
+    fi
+  fi
+  echo "Reset complete. Restart Antigravity App / CLI to sign in normally."
+  exit 0
+fi
 
 # Trim trailing slash on URL
 GATEWAY_URL="${GATEWAY_URL%/}"
@@ -171,9 +232,6 @@ echo "[OK] Detected agy CLI: ${AGY_VERSION}"
 # ------------------------------------------------------------------------------
 # Helper: Append guarded `source` line to user shell profile idempotently
 # ------------------------------------------------------------------------------
-CONFIG_DIR="${HOME}/.config/antigravity"
-ENV_FILE="${CONFIG_DIR}/gateway.env"
-
 append_to_profile() {
   local profile="$1"
   local source_line='[ -f "$HOME/.config/antigravity/gateway.env" ] && source "$HOME/.config/antigravity/gateway.env"'
@@ -191,6 +249,96 @@ append_to_profile() {
   fi
 }
 
+# Helper: Safely merge gateway (+ optional models) into ~/.gemini/config/config.json (chmod 600)
+# Shared natively by Antigravity Desktop App, agy CLI, VS Code, and Visual Studio (zero sudo).
+write_unified_user_config() {
+  local gw_url="$1"
+  local api_key="$2"
+  local key_only="$3"
+  mkdir -p -m 0700 "${USER_GEMINI_DIR}"
+  chmod 0700 "${USER_GEMINI_DIR}"
+
+  if command -v python3 >/dev/null 2>&1; then
+    AGY_UC_URL="${gw_url}" AGY_UC_KEY="${api_key}" AGY_UC_KEY_ONLY="${key_only}" \
+      python3 - "${USER_GEMINI_CONFIG}" <<'PYEOF'
+import json, os, sys
+
+cfg_path = sys.argv[1]
+gw_url = os.environ["AGY_UC_URL"]
+api_key = os.environ["AGY_UC_KEY"]
+key_only = os.environ["AGY_UC_KEY_ONLY"] == "true"
+
+existing = {}
+if os.path.isfile(cfg_path):
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
+        if isinstance(parsed, dict):
+            existing = parsed
+    except Exception:
+        existing = {}
+
+if key_only:
+    gw = existing.get("gateway") if isinstance(existing.get("gateway"), dict) else {}
+    gw["apiKey"] = api_key
+    existing["gateway"] = gw
+else:
+    existing["gateway"] = {
+        "enabled": True,
+        "url": gw_url,
+        "apiKey": api_key,
+        "wireProtocol": "genai",
+        "routeWebFetch": False,
+    }
+    existing["models"] = {
+        "defaultModelId": "gemini-4-hydrogen",
+        "list": [
+            {
+                "modelId": "gemini-4-hydrogen",
+                "displayName": "Gemini 4 Hydrogen (Workhorse)",
+                "provider": "google",
+                "supportsThinking": True,
+            },
+            {
+                "modelId": "gemini-4-neon",
+                "displayName": "Gemini 4 Neon (Balanced Pro)",
+                "provider": "google",
+                "supportsThinking": True,
+            },
+            {
+                "modelId": "gemini-4-carbon",
+                "displayName": "Gemini 4 Carbon (Frontier Reasoning)",
+                "provider": "google",
+                "supportsThinking": True,
+            },
+            {
+                "modelId": "gemini-4-argon",
+                "displayName": "Gemini 4 Argon (Frontier Reasoning)",
+                "provider": "google",
+                "supportsThinking": True,
+            },
+        ],
+        "tiers": {
+            "flashLite": ["gemini-4-hydrogen"],
+            "flash": ["gemini-4-hydrogen"],
+            "pro": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"],
+        },
+    }
+
+tmp_path = f"{cfg_path}.tmp.{os.getpid()}"
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(existing, fh, indent=2)
+    fh.write("\n")
+os.replace(tmp_path, cfg_path)
+os.chmod(cfg_path, 0o600)
+PYEOF
+    echo "[OK] Updated unified Antigravity user config ${USER_GEMINI_CONFIG} (chmod 600; covers App, CLI, VS Code & Visual Studio)."
+  else
+    echo "[WARN] python3 not found; skipped merging ${USER_GEMINI_CONFIG} (shell env config still written)." >&2
+  fi
+}
+
 # ------------------------------------------------------------------------------
 # Step 2: Configure Environment (`env`) or Managed Device (`mdm`) Mode
 # ------------------------------------------------------------------------------
@@ -201,7 +349,9 @@ if [[ "${OS_NAME}" == "Darwin" || "${SHELL:-}" == *"zsh" ]]; then
 fi
 
 if [[ "${MODE}" == "env" ]]; then
-  echo "==> Writing owner-only gateway environment config (${ENV_FILE}, chmod 600)..."
+  echo "==> Writing unified Antigravity user config (${USER_GEMINI_CONFIG}) & shell env (${ENV_FILE})..."
+  write_unified_user_config "${GATEWAY_URL}" "${API_KEY}" "false"
+
   mkdir -p -m 0700 "${CONFIG_DIR}"
   chmod 0700 "${CONFIG_DIR}"
 
@@ -227,11 +377,14 @@ EOF
   fi
 
   echo ""
-  echo "Activate in your current terminal:"
+  echo "Next: Launch Antigravity App, VS Code, or 'agy' CLI directly."
+  echo "      Do NOT click 'Continue with Google Cloud', 'WIF Config', or 'Select Billing Model' —"
+  echo "      your governed Pay-As-You-Go gateway session is already active."
+  echo ""
+  echo "Optional shell activation for current terminal (CLI / JetBrains):"
   echo "  source ~/.config/antigravity/gateway.env"
   if [[ -z "${PROFILE_PATH}" ]]; then
-    echo ""
-    echo "To persist across new terminals, re-run with --profile ${DEFAULT_RC} or add:"
+    echo "To persist shell env vars across new terminals, re-run with --profile ${DEFAULT_RC} or add:"
     echo "  echo '[ -f \"\$HOME/.config/antigravity/gateway.env\" ] && source \"\$HOME/.config/antigravity/gateway.env\"' >> ${DEFAULT_RC}"
   fi
 else
@@ -393,6 +546,7 @@ EOF
   echo "[OK] Installed ${MDM_PATH} (0644, root:${MDM_GROUP}, caCertPath=${CA_CERT_PATH:-<omitted for public TLS>})."
 
   if [[ -n "${API_KEY}" ]]; then
+    write_unified_user_config "${GATEWAY_URL}" "${API_KEY}" "true"
     mkdir -p -m 0700 "${CONFIG_DIR}"
     chmod 0700 "${CONFIG_DIR}"
     (
@@ -404,14 +558,13 @@ export AGY_LLM_GATEWAY_API_KEY=$(sh_quote "${API_KEY}")
 EOF
     )
     chmod 0600 "${ENV_FILE}"
-    echo "[OK] Saved personal API key separately in ${ENV_FILE} (chmod 600, never stored in world-readable admin_settings.json)."
+    echo "[OK] Saved personal API key separately in ${USER_GEMINI_CONFIG} & ${ENV_FILE} (chmod 600, never stored in world-readable admin_settings.json)."
     if [[ -n "${PROFILE_PATH}" ]]; then
       append_to_profile "${PROFILE_PATH}"
     fi
-    echo "Activate key in your current terminal:"
-    echo "  source ~/.config/antigravity/gateway.env"
+    echo "Next: Launch Antigravity App, VS Code, or 'agy' CLI directly (do NOT click 'Continue with Google Cloud' or 'WIF Config')."
   else
-    echo "[INFO] No --api-key provided; export AGY_LLM_GATEWAY_API_KEY='<YOUR_VIRTUAL_KEY>' before running agy."
+    echo "[INFO] No --api-key provided; save your personal key in ~/.gemini/config/config.json or export AGY_LLM_GATEWAY_API_KEY='<YOUR_VIRTUAL_KEY>' before running agy."
   fi
 fi
 
@@ -505,4 +658,5 @@ fi
 
 echo "[PASS] End-to-end gateway inference confirmed (2 + 2 = 4)."
 echo ""
-echo "Setup complete! Your laptop is connected to ${GATEWAY_URL}."
+echo "Setup complete! Your laptop is connected to ${GATEWAY_URL} (Governed Vertex AI Pay-As-You-Go)."
+echo "Launch Antigravity App, VS Code, or 'agy' directly — no Google Cloud or WIF sign-in needed."

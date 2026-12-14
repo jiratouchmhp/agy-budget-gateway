@@ -2,6 +2,14 @@
 
 Planning guide for enterprise IT, FinOps, and InfoSec teams adopting Antigravity Enterprise Budget Gateway, and a concise 15-minute POV replication runbook for field engineers across APAC.
 
+## 0. Pay-As-You-Go (PAYG) Billing & Identity Architecture
+
+Customers evaluating Google Antigravity often ask how this gateway relates to **Gemini Enterprise seat licenses**, **Google Cloud Project Pay As You Go**, and **BYOID / Workforce Identity Federation (WIF)**:
+
+- **100% Pay-As-You-Go (no seat licenses required):** Every request routes through the Gateway's central service account (`agy-gateway-sa`, holding `roles/aiplatform.user`) to Vertex AI / Gemini Enterprise Agent Platform (`aiplatform.googleapis.com`) and bills strictly per token to your GCP Cloud Billing account. Gemini Enterprise contract attribution is preserved via `User-Agent` and `X-Goog-Api-Client` headers.
+- **No per-developer GCP IAM or WIF pools required:** In Governed Gateway PAYG mode, developers authenticate with **Google Workspace / Cloud Identity** (IAP) or **BYOID external IdPs** (Microsoft Entra ID, Okta, Ping) directly against the Control Plane — **not** via Antigravity's built-in "Continue with Google Cloud" or "WIF Config" screens. Once `~/.gemini/config/config.json` or MDM `admin_settings.json` is installed, Antigravity App, CLI, and IDEs skip Google Cloud / WIF / Billing Model prompts automatically.
+- **Hybrid Direct GCP PAYG / WIF support:** If a subset of users needs Antigravity Web (which does not support Enterprise Gateway mode) or direct WIF login without a proxy, export a **Direct GCP PAYG / WIF** MDM profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Ops & Guardrails** to lock `licenseType: "paygo"`, `gcpProjectId`, `gcpLocation`, and optional `wifProvider` so developers can never route to the wrong tenant or billing model.
+
 ## 1. APAC Region and Data Residency Matrix
 
 Cloud Run, Cloud SQL, Memorystore Redis, Artifact Registry, Cloud KMS, and both BigQuery datasets (`ag_finops` and `ag_audit_prompts`) always deploy inside your chosen `REGION`.
