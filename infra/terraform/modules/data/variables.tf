@@ -25,7 +25,7 @@ variable "pg_tier" {
 }
 
 variable "pg_availability_type" {
-  description = "Cloud SQL PostgreSQL availability type ('REGIONAL' for prod HA or 'ZONAL' for cost-optimized pilots/Argolis)."
+  description = "Cloud SQL PostgreSQL availability type ('REGIONAL' for prod HA or 'ZONAL' for cost-optimized pilots)."
   type        = string
   default     = "REGIONAL"
 
@@ -53,7 +53,7 @@ variable "deletion_protection" {
 }
 
 variable "redis_tier" {
-  description = "Memorystore for Redis service tier ('STANDARD_HA' for prod HA or 'BASIC' for cost-optimized pilots/Argolis)."
+  description = "Memorystore for Redis service tier ('STANDARD_HA' for prod HA or 'BASIC' for cost-optimized pilots)."
   type        = string
   default     = "STANDARD_HA"
 

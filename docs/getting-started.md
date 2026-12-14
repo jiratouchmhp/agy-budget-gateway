@@ -25,7 +25,7 @@ Check required tools and your active `gcloud` session:
 make doctor
 ```
 
-`make doctor` runs `bash setup.sh --doctor` and exits `0` when all required tools meet minimum versions.
+`make doctor` runs `bash setup.sh --doctor` and verifies required tools, active `gcloud` authentication, and Application Default Credentials (ADC), exiting `0` when all required tools meet minimum versions.
 
 ### Required GCP IAM permissions
 
@@ -62,7 +62,7 @@ For a first deployment, run the interactive wizard:
 
 The wizard writes two gitignored files under `environments/<env>/`:
 
-- `environments/<env>/deploy.env`: Shell variables consumed by `make deploy`, `make verify`, and `make destroy`.
+- `environments/<env>/deploy.env`: Shell variables consumed by `make deploy`, `make verify`, and `make destroy` (including `MODEL_ARMOR_LOCATION`, auto-mapped to the nearest supported regional endpoint for APAC regions such as `australia-southeast1` -> `australia-southeast2` or `asia-southeast2`/`asia-east1`/`asia-east2` -> `asia-southeast1`; override with `--model-armor-location`).
 - `environments/<env>/bootstrap.json`: Declarative Day-0 organization, team, budget, IdP, and group-mapping config built from the matching template in `config/templates/`.
 
 `.gitignore` excludes `environments/*` (keeping only `environments/example.env`) so real project IDs, customer IDs, and domain names stay out of Git.
@@ -107,8 +107,8 @@ Edit `environments/pilot/deploy.env` to set `PROJECT_ID`, `REGION`, `ENV_NAME`, 
 
 Teams using Terraform Cloud, Atlantis, or custom CI can skip `deploy.sh` and drive Terraform directly:
 
-1. Configure a CMEK-encrypted GCS backend under `infra/terraform/` so state stays off local disk.
-2. Run `GCP_PROJECT_ID=my-gcp-project GCP_REGION=us-central1 ENV_NAME=prod bash infra/scripts/bootstrap_gcp.sh` once to enable APIs, create the Artifact Registry repo, configure Cloud DLP and Model Armor templates, and seed the 7 Secret Manager versions.
+1. Configure a versioned GCS backend under `infra/terraform/` (copy [infra/terraform/backend.tf.example](../infra/terraform/backend.tf.example) to `infra/terraform/backend.tf`) so state stays off local disk.
+2. Run `GCP_PROJECT_ID=my-gcp-project GCP_REGION=us-central1 ENV_NAME=prod bash infra/scripts/bootstrap_gcp.sh` once to enable APIs, create the Artifact Registry repo, configure Cloud DLP and Model Armor templates (auto-mapping `MODEL_ARMOR_LOCATION` when needed), and seed the 7 Secret Manager versions.
 3. Build and push both images with Cloud Build (`./gateway` for the Gateway; repo root `.` with `-f apps/api/Dockerfile` for the Control Plane) and pin their `@sha256:` digests. `bootstrap_gcp.sh` prints the exact `gcloud builds submit` commands.
 4. Copy `infra/terraform/terraform.tfvars.example` to `infra/terraform/terraform.tfvars`, fill in your values, run `terraform init`, import the 7 pre-seeded secret shells (`module.security.google_secret_manager_secret.secrets["<name>"]`), and run `terraform plan` and `terraform apply`.
 
@@ -255,5 +255,6 @@ Passing `--delete-project` to `infra/scripts/destroy.sh` scans for non-`agy-*` C
 
 ## Next Steps
 
+- Review APAC regional residency, cost estimates, and the IT/InfoSec pre-flight checklist in [Customer Handoff and APAC Replication](customer-handoff.md).
 - Review architecture, IAM, sizing, and security boundaries in [Infrastructure and Security](infrastructure.md).
 - Configure your IdP and complete the 4-step Setup Wizard in [Admin and Developer Onboarding](onboarding.md).

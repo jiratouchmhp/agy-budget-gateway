@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { OpsCapabilities, OverviewStats } from '@agy/shared';
+import type { OpsCapabilities, OverviewStats, UserRole } from '@agy/shared';
 import {
   ArrowRight,
   Check,
@@ -36,6 +36,8 @@ import {
 interface OverviewPageProps {
   capabilities?: OpsCapabilities | null;
   approverEmail?: string | null;
+  userRole?: UserRole | null;
+  userTeamId?: string | null;
   isOrgAdmin?: boolean;
   onboardingCompleted?: boolean;
   onNavigate: (
@@ -53,6 +55,8 @@ interface OverviewPageProps {
 export function OverviewPage({
   capabilities,
   approverEmail,
+  userRole = null,
+  userTeamId = null,
   isOrgAdmin = false,
   onboardingCompleted = true,
   onNavigate,
@@ -60,6 +64,9 @@ export function OverviewPage({
   onOpenOnboarding,
   onPendingTopupsChange,
 }: OverviewPageProps) {
+  const canManageOps = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
+  const canQuickDecide =
+    !userRole || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'team_manager';
   const { pushToast } = useToast();
   const [data, setData] = useState<OverviewStats | null>(null);
   const [loading, setLoading] = useState(true);
@@ -582,14 +589,18 @@ export function OverviewPage({
                 </p>
               </div>
               {billingNotConfigured ? (
-                <button
-                  type="button"
-                  onClick={() => onNavigate('ops')}
-                  className="group inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-accent hover:bg-accent-subtle hover:text-accent"
-                >
-                  <span>Export Not Configured</span>
-                  <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
-                </button>
+                canManageOps ? (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('ops')}
+                    className="group inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-accent hover:bg-accent-subtle hover:text-accent"
+                  >
+                    <span>Export Not Configured</span>
+                    <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+                  </button>
+                ) : (
+                  <StatusTag label="Export Not Configured" tone="neutral" />
+                )
               ) : (
                 <ReconciliationStatusTag status={kpis.reconciliationStatus} />
               )}
@@ -616,14 +627,16 @@ export function OverviewPage({
                     </p>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('ops')}
-                  className="ledger-btn-secondary shrink-0 text-xs"
-                >
-                  Configure in Ops &amp; Guardrails
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
+                {canManageOps ? (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('ops')}
+                    className="ledger-btn-secondary shrink-0 text-xs"
+                  >
+                    Configure in Ops &amp; Guardrails
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                ) : null}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -714,29 +727,41 @@ export function OverviewPage({
                     <p className="text-xs leading-relaxed text-ink-secondary">
                       {req.justification}
                     </p>
-                    <div className="flex items-center gap-2 pt-1">
+                    {canQuickDecide &&
+                    (canManageOps ||
+                      (req.scopeType === 'team' && Boolean(userTeamId) && req.scopeId === userTeamId)) ? (
+                      <div className="flex items-center gap-2 pt-1">
+                        <button
+                          type="button"
+                          id={`overview-approve-${req.requestId}`}
+                          data-testid={`overview-approve-${req.requestId}`}
+                          disabled={decidingId === req.requestId}
+                          onClick={() => void handleQuickDecision(req.requestId, 'approved')}
+                          className="ledger-btn-primary flex-1 py-1.5 text-xs"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          id={`overview-reject-${req.requestId}`}
+                          disabled={decidingId === req.requestId}
+                          onClick={() => void handleQuickDecision(req.requestId, 'rejected')}
+                          className="ledger-btn-secondary py-1.5 text-xs"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          Reject
+                        </button>
+                      </div>
+                    ) : userRole === 'team_manager' ? (
                       <button
                         type="button"
-                        id={`overview-approve-${req.requestId}`}
-                        data-testid={`overview-approve-${req.requestId}`}
-                        disabled={decidingId === req.requestId}
-                        onClick={() => void handleQuickDecision(req.requestId, 'approved')}
-                        className="ledger-btn-primary flex-1 py-1.5 text-xs"
+                        onClick={() => onNavigate('topups')}
+                        className="text-[11.5px] font-medium text-accent hover:underline"
                       >
-                        <Check className="h-3.5 w-3.5" />
-                        Approve
+                        Review in Top-Up Approvals →
                       </button>
-                      <button
-                        type="button"
-                        id={`overview-reject-${req.requestId}`}
-                        disabled={decidingId === req.requestId}
-                        onClick={() => void handleQuickDecision(req.requestId, 'rejected')}
-                        className="ledger-btn-secondary py-1.5 text-xs"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                        Reject
-                      </button>
-                    </div>
+                    ) : null}
                   </div>
                 ))}
               </div>

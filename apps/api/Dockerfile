@@ -13,10 +13,8 @@ COPY packages/shared/package.json packages/shared/tsconfig.json ./packages/share
 COPY apps/api/package.json apps/api/tsconfig.json apps/api/tsconfig.build.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
 
-# Strip unreachable corp-internal airlock mirror tarball overrides while preserving
-# exact locked versions and sha512 integrity hashes, then strictly enforce --frozen-lockfile.
-RUN sed -i -E 's/, tarball: http:\/\/airlock-proxy\.uplink\.goog:999\/[^}]+\}/\}/g' pnpm-lock.yaml \
- && pnpm install --frozen-lockfile
+# Install exact locked dependencies from public registry with --frozen-lockfile
+RUN pnpm install --frozen-lockfile
 
 # Copy source trees
 COPY packages/shared/src ./packages/shared/src

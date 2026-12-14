@@ -232,7 +232,7 @@ export class IdpAdapter {
     }
 
     throw new Error(
-      'Invalid OIDC token format. Provide a valid JWT or dev token (e.g. dev-oidc:alex.rivera@acme-fin.internal).',
+      'Invalid OIDC token format. Provide a valid JWT or dev token (e.g. dev-oidc:developer@company.example).',
     );
   }
 

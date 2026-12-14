@@ -309,7 +309,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
 
       if (!match && !requestedUserId && !requestedEmail) {
         const iap = getIapIdentity(req);
-        // Prefer authenticated session/OIDC user, then IAP user, else demo/first active user
+        // Prefer authenticated session/OIDC user, then IAP user, else first active user
         match =
           (authUser
             ? allUsers.find((e) => e.user.userId === authUser.userId)
@@ -317,7 +317,6 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           (iap
             ? allUsers.find((e) => e.user.email.toLowerCase() === iap.email.toLowerCase())
             : undefined) ??
-          allUsers.find((e) => e.user.email === 'alex.rivera@acme-fin.internal') ??
           allUsers.find((e) => e.user.userStatus === 'active') ??
           allUsers[0];
       }

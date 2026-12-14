@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  typescript:
+    name: TypeScript Build & Vitest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.6.5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install locked workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build @agy/shared, @agy/api, and @agy/web
+        run: |
+          pnpm --filter @agy/shared build
+          pnpm --filter @agy/api build
+          pnpm --filter @agy/web build
+
+      - name: Run Control Plane API test suite
+        run: pnpm --filter @agy/api test
+
+  python:
+    name: Python Gateway & Loopback Helper Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --upgrade pip pyyaml -r client/loopback_helper/requirements.txt
+
+      - name: Run Gateway callback & budget tests
+        run: python3 -m unittest discover -s gateway/tests -v
+
+      - name: Run Loopback Helper tests
+        run: python3 -m unittest discover -s client/loopback_helper/tests -v
+
+  infra_and_hygiene:
+    name: Terraform, Shell Portability & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+
+      - name: Terraform format & validate
+        run: |
+          terraform -chdir=infra/terraform fmt -check -recursive
+          terraform -chdir=infra/terraform init -backend=false -input=false
+          terraform -chdir=infra/terraform validate
+
+      - name: Shell syntax & macOS Bash 3.2 portability check
+        run: |
+          set -euo pipefail
+          for f in $(git ls-files '*.sh'); do
+            echo "Checking ${f}..."
+            bash -n "${f}"
+            if grep -En '\$\{[A-Za-z_][A-Za-z0-9_]*(,,|\^\^)\}' "${f}"; then
+              echo "ERROR: Bash 4+ case-conversion syntax found in ${f} (breaks stock macOS Bash 3.2)." >&2
+              exit 1
+            fi
+            if grep -En '(^|[[:space:]])sed[[:space:]]+-i([[:space:]]|$)' "${f}"; then
+              echo "ERROR: Non-portable GNU 'sed -i' found in ${f} (breaks macOS BSD sed)." >&2
+              exit 1
+            fi
+          done
+
+      - name: Customer hygiene & secret leak scan
+        run: |
+          set -euo pipefail
+          if git grep -En 'airlock-proxy|uplink\.goog' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Internal proxy/mirror reference detected in tracked files." >&2
+            exit 1
+          fi
+          if git grep -En 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: Private key material detected in tracked files." >&2
+            exit 1
+          fi
+          echo "Hygiene scan passed."

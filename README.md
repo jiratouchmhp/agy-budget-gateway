@@ -122,7 +122,9 @@ docs/           Setup, infrastructure, onboarding, operations, and local dev gui
 ## Documentation
 
 - [Getting Started](docs/getting-started.md): Prerequisites, interactive and GitOps setup, bootstrap config schema, deploy, verify, and safe teardown.
+- [Customer Handoff & APAC Replication](docs/customer-handoff.md): APAC region/Model Armor residency matrix, monthly GCP cost estimate, IT/InfoSec pre-flight checklist, and 15-minute POV runbook.
 - [Infrastructure and Security](docs/infrastructure.md): GCP topology, Terraform modules, IAM, sizing profiles, ingress modes, and runtime enforcement internals.
 - [Admin and Developer Onboarding](docs/onboarding.md): Day-1 IdP setup, 4-step Setup Wizard, laptop scripts, IDE surface notes, and MDM rollout.
 - [Day-2 Operations](docs/operations.md): Budget policies, top-ups, model catalog pricing, directory sync, BigQuery SQL, and troubleshooting.
 - [Local Development](docs/local-development.md): Local SQLite dev server, Docker Compose stack, test suites, and code layout.
+- [Security Policy](SECURITY.md) and [License (Apache 2.0)](LICENSE).

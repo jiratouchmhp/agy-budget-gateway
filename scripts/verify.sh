@@ -560,7 +560,10 @@ PYEOF
   grep -Eqi '^HTTP/[0-9.]+ 200' "${dg_hdr}" || fail "Gate 5: expected HTTP 200 on downgraded stream"
   grep -Eqi '^x-agy-budget-action:[[:space:]]*downgraded' "${dg_hdr}" || fail "Gate 5: missing X-AGY-Budget-Action: downgraded"
   served_hdr="$(grep -Ei '^x-agy-served-model:' "${dg_hdr}" | head -n1 | cut -d: -f2- | xargs || true)"
-  [[ "${served_hdr,,}" == *"${FLASH_MODEL,,}"* ]] || fail "Gate 5: expected ${FLASH_MODEL}, got '${served_hdr}'"
+  local served_lc flash_lc
+  served_lc="$(printf '%s' "${served_hdr}" | tr '[:upper:]' '[:lower:]')"
+  flash_lc="$(printf '%s' "${FLASH_MODEL}" | tr '[:upper:]' '[:lower:]')"
+  [[ "${served_lc}" == *"${flash_lc}"* ]] || fail "Gate 5: expected ${FLASH_MODEL}, got '${served_hdr}'"
 
   [[ "$(cp_curl -o /dev/null -w "%{http_code}" --max-time 20 -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/${TEST_USER_ID}" \
     -H "Content-Type: application/json" -d "{\"monthlyUsdLimit\":${limit_100},\"dailyUsdLimit\":null,\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100,\"updatedBy\":\"verify-suite\"}")" == "200" ]] \

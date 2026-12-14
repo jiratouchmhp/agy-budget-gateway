@@ -116,11 +116,12 @@ Endpoint: `POST /api/v1/onboarding/role-mappings`
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `org_admin` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `bu_admin` | Yes | Yes | Yes | Yes | Yes | No* | Yes | Yes | Yes |
-| `team_manager` | Yes | No | Yes | Yes | No | No | Yes | No | Yes |
-| `finops_viewer` | Yes | No | No | No | No | No | Yes | No | Yes |
+| `team_manager` | Yes | No | Own team† | Own team† | Read-only Models | No | Yes | No | Yes |
+| `finops_viewer` | Yes | No | Read-only | Read-only | Read-only Models | No | Yes (CSV) | No | Yes |
 | `developer` | No | No | No | No | No | No | No | No | Yes |
 
-\* `bu_admin` can run day-to-day identity sync, group discovery, mappings, and key revocation (`/api/v1/identity/*`), while the Setup Wizard (`/api/v1/onboarding/*`) is restricted to `org_admin`. `finops_viewer` can acknowledge budget alerts without viewing prompt text.
+\* `bu_admin` can run day-to-day identity sync, group discovery, mappings, and key revocation (`/api/v1/identity/*`), while the Setup Wizard (`/api/v1/onboarding/*`) is restricted to `org_admin`.
+† Both API routes and Admin UI strictly enforce role isolation: `team_manager` budget edits and top-up decisions are scoped to their own team and team members (attempting cross-team mutations returns `HTTP 403`), `finops_viewer` receives read-only views plus FinOps CSV export and alert acknowledgement, and `developer` accounts are locked to **Dev Portal** (`/api/v1/portal/me`).
 
 #### Step 4: Sync Users from IdP & Activate
 
@@ -224,10 +225,10 @@ Verify connectivity from your terminal:
 
 ```bash
 agy models
-agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK"
+agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."
 ```
 
-`agy models` lists the four Gemini 4 models, and the prompt returns `LAPTOP_GATEWAY_OK` without opening a Google sign-in window.
+`agy models` lists the four Gemini 4 models, and the prompt returns `4` without opening a Google sign-in window.
 
 ### 3. Client surface notes
 
@@ -277,7 +278,7 @@ Omit `caCertPath` when targeting public `*.run.app` endpoints. Include `"caCertP
 
 #### Phase 2 loopback helper (`127.0.0.1:8787`)
 
-Install `fastapi`, `uvicorn`, and `httpx`, set these environment variables, and run `python3 client/loopback_helper/agy_auth_helper.py`:
+Install dependencies from `client/loopback_helper/requirements.txt` (`python3 -m pip install -r client/loopback_helper/requirements.txt`), set these environment variables, and run `python3 client/loopback_helper/agy_auth_helper.py`:
 
 | Environment variable | Purpose |
 | :--- | :--- |
@@ -295,4 +296,5 @@ The helper enforces a loopback-only `Host` allowlist against DNS rebinding and r
 ## Related Guides
 
 - [Getting Started](getting-started.md): Day-0 deploy and verify.
+- [Customer Handoff and APAC Replication](customer-handoff.md): IT/InfoSec pre-flight checklist and APAC POV runbook.
 - [Day-2 Operations](operations.md): Top-ups, model catalog updates, directory sync, and troubleshooting.

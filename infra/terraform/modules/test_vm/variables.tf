@@ -10,7 +10,7 @@ variable "zone" {
 }
 
 variable "environment" {
-  description = "Deployment environment suffix (e.g., argolis, pilot, prod)."
+  description = "Deployment environment suffix (e.g., pilot, staging, prod)."
   type        = string
 }
 

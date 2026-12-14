@@ -6,10 +6,19 @@ set -euo pipefail
 
 PROJECT_ID="${GCP_PROJECT_ID:?Set GCP_PROJECT_ID (e.g. export GCP_PROJECT_ID=my-corp-agy-prod)}"
 REGION="${GCP_REGION:-us-central1}"
+resolve_model_armor_location() {
+  case "$1" in
+    australia-southeast1)                    printf '%s' "australia-southeast2" ;;
+    asia-southeast2|asia-east1|asia-east2)   printf '%s' "asia-southeast1" ;;
+    asia-northeast2)                         printf '%s' "asia-northeast1" ;;
+    *)                                       printf '%s' "$1" ;;
+  esac
+}
+MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION:-$(resolve_model_armor_location "${REGION}")}"
 ENV_NAME="${ENV_NAME:-prod}"
 MODEL_ARMOR_TEMPLATE="${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}"
 AR_REPO="${AR_REPO:-agy-governance}"
-LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE:-ghcr.io/berriai/litellm-non_root:main-stable}"
+LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE:-ghcr.io/berriai/litellm:main-stable}"
 GW_IMAGE_TAG="${GW_IMAGE_TAG:-main-stable}"
 CP_IMAGE_TAG="${CP_IMAGE_TAG:-v1.0.0}"
 
@@ -85,7 +94,10 @@ else
     --quiet
 fi
 
-echo "==> [4/5] Configuring Advanced Cloud DLP SDP templates & regional Model Armor template (${MODEL_ARMOR_TEMPLATE} in ${REGION})..."
+echo "==> [4/5] Configuring Advanced Cloud DLP SDP templates & regional Model Armor template (${MODEL_ARMOR_TEMPLATE} in ${MODEL_ARMOR_LOCATION})..."
+if [[ "${MODEL_ARMOR_LOCATION}" != "${REGION}" ]]; then
+  echo "  [INFO] Cloud Run region '${REGION}' does not host a Model Armor REP; using '${MODEL_ARMOR_LOCATION}' for DLP & Model Armor templates."
+fi
 # Ensure the Model Armor service agent exists and holds Cloud DLP reader/user roles
 # required for inline Advanced SDP de-identification on prompts and streamed responses.
 gcloud beta services identity create \
@@ -106,8 +118,8 @@ echo "  [OK] Verified ${MA_SERVICE_AGENT} holds roles/dlp.reader and roles/dlp.u
 
 DLP_INSPECT_TEMPLATE_ID="${DLP_INSPECT_TEMPLATE_ID:-agy-sdp-inspect-${ENV_NAME}}"
 DLP_DEIDENTIFY_TEMPLATE_ID="${DLP_DEIDENTIFY_TEMPLATE_ID:-agy-sdp-deidentify-${ENV_NAME}}"
-DLP_INSPECT_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${REGION}/inspectTemplates/${DLP_INSPECT_TEMPLATE_ID}"
-DLP_DEIDENTIFY_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${REGION}/deidentifyTemplates/${DLP_DEIDENTIFY_TEMPLATE_ID}"
+DLP_INSPECT_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${MODEL_ARMOR_LOCATION}/inspectTemplates/${DLP_INSPECT_TEMPLATE_ID}"
+DLP_DEIDENTIFY_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${MODEL_ARMOR_LOCATION}/deidentifyTemplates/${DLP_DEIDENTIFY_TEMPLATE_ID}"
 
 # Create regional Cloud DLP inspect & deidentify templates idempotently via ADC
 # (never prints tokens or invokes `gcloud auth print-access-token`).
@@ -116,7 +128,7 @@ if [[ -z "${GCLOUD_SDK_ROOT}" && -d "${HOME}/google-cloud-sdk" ]]; then
   GCLOUD_SDK_ROOT="${HOME}/google-cloud-sdk"
 fi
 
-python3 - "${PROJECT_ID}" "${REGION}" "${DLP_INSPECT_TEMPLATE_ID}" "${DLP_DEIDENTIFY_TEMPLATE_ID}" "${GCLOUD_SDK_ROOT}" <<'PYEOF'
+python3 - "${PROJECT_ID}" "${MODEL_ARMOR_LOCATION}" "${DLP_INSPECT_TEMPLATE_ID}" "${DLP_DEIDENTIFY_TEMPLATE_ID}" "${GCLOUD_SDK_ROOT}" <<'PYEOF'
 import json
 import os
 import sys
@@ -263,10 +275,10 @@ ensure_template("inspectTemplates", inspect_id, inspect_payload)
 ensure_template("deidentifyTemplates", deid_id, deidentify_payload)
 PYEOF
 
-# Regional Model Armor commands require the regional endpoint override whenever REGION != global.
+# Regional Model Armor commands require the regional endpoint override whenever MODEL_ARMOR_LOCATION != global.
 run_ma_gcloud() {
-  if [[ "${REGION}" != "global" ]]; then
-    CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR="https://modelarmor.${REGION}.rep.googleapis.com/" \
+  if [[ "${MODEL_ARMOR_LOCATION}" != "global" ]]; then
+    CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR="https://modelarmor.${MODEL_ARMOR_LOCATION}.rep.googleapis.com/" \
       gcloud "$@"
   else
     gcloud "$@"
@@ -276,16 +288,16 @@ run_ma_gcloud() {
 # Malicious URI filtering is only supported in full-support Model Armor regions;
 # limited-support regions (such as asia-southeast1 / Singapore) omit that flag.
 if EXISTING_DEID="$(run_ma_gcloud model-armor templates describe "${MODEL_ARMOR_TEMPLATE}" \
-  --location="${REGION}" \
+  --location="${MODEL_ARMOR_LOCATION}" \
   --project="${PROJECT_ID}" \
   --format="value(filterConfig.sdpSettings.advancedConfig.deidentifyTemplate)" \
   --quiet 2>/dev/null)"; then
   if [[ -n "${EXISTING_DEID}" ]]; then
-    echo "  Model Armor template '${MODEL_ARMOR_TEMPLATE}' already exists in ${REGION} with Advanced SDP (${EXISTING_DEID})."
+    echo "  Model Armor template '${MODEL_ARMOR_TEMPLATE}' already exists in ${MODEL_ARMOR_LOCATION} with Advanced SDP (${EXISTING_DEID})."
   else
-    echo "  Model Armor template '${MODEL_ARMOR_TEMPLATE}' exists in ${REGION} without Advanced SDP de-identification; upgrading..."
+    echo "  Model Armor template '${MODEL_ARMOR_TEMPLATE}' exists in ${MODEL_ARMOR_LOCATION} without Advanced SDP de-identification; upgrading..."
     run_ma_gcloud model-armor templates update "${MODEL_ARMOR_TEMPLATE}" \
-      --location="${REGION}" \
+      --location="${MODEL_ARMOR_LOCATION}" \
       --project="${PROJECT_ID}" \
       --advanced-config-inspect-template="${DLP_INSPECT_TEMPLATE_NAME}" \
       --advanced-config-deidentify-template="${DLP_DEIDENTIFY_TEMPLATE_NAME}" \
@@ -295,7 +307,7 @@ if EXISTING_DEID="$(run_ma_gcloud model-armor templates describe "${MODEL_ARMOR_
   fi
 else
   MA_CREATE_ARGS=(
-    --location="${REGION}"
+    --location="${MODEL_ARMOR_LOCATION}"
     --project="${PROJECT_ID}"
     --pi-and-jailbreak-filter-settings-enforcement=enabled
     --pi-and-jailbreak-filter-settings-confidence-level=medium-and-above
@@ -304,13 +316,13 @@ else
     --template-metadata-log-sanitize-operations
     --quiet
   )
-  case "${REGION}" in
+  case "${MODEL_ARMOR_LOCATION}" in
     us-central1|us-east1|us-east4|us-west1|europe-west1|europe-west3|europe-west4|europe-west9|europe-southwest1|us|eu|global)
       MA_CREATE_ARGS+=(--malicious-uri-filter-settings-enforcement=enabled)
-      echo "  Using full Model Armor filter set (PI/Jailbreak + Malicious URI + Advanced SDP) for ${REGION}."
+      echo "  Using full Model Armor filter set (PI/Jailbreak + Malicious URI + Advanced SDP) for ${MODEL_ARMOR_LOCATION}."
       ;;
     *)
-      echo "  Using regional Model Armor filter set (PI/Jailbreak + Advanced SDP; Malicious URI omitted) for ${REGION}."
+      echo "  Using regional Model Armor filter set (PI/Jailbreak + Advanced SDP; Malicious URI omitted) for ${MODEL_ARMOR_LOCATION}."
       ;;
   esac
   run_ma_gcloud model-armor templates create "${MODEL_ARMOR_TEMPLATE}" "${MA_CREATE_ARGS[@]}"
@@ -349,7 +361,7 @@ CP_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-control-plane:${
 cat <<EOF
 
 ================================================================================
-Bootstrap complete for project: ${PROJECT_ID} (${REGION}, env=${ENV_NAME})
+Bootstrap complete for project: ${PROJECT_ID} (region=${REGION}, model_armor=${MODEL_ARMOR_LOCATION}, env=${ENV_NAME})
 ================================================================================
 
 Pre-flight 1-time items:

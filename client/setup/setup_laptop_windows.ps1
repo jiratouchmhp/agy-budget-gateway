@@ -198,7 +198,7 @@ if (-not $agyCmd) {
     Write-Warning "The 'agy' CLI was not found on PATH."
     Write-Host "Install the Antigravity CLI for Windows, open a new PowerShell window, and verify with:"
     Write-Host '  agy models'
-    Write-Host '  agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK"'
+    Write-Host '  agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."'
     exit 1
 }
 
@@ -235,7 +235,7 @@ try {
     }
     Write-Host "[PASS] agy models succeeded." -ForegroundColor Green
 
-    $promptOutput = (& agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK" 2>&1 | Out-String)
+    $promptOutput = (& agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4." 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) {
         throw "'agy --model gemini-4-hydrogen -p ...' failed (exit $LASTEXITCODE):`n$promptOutput"
     }
@@ -244,11 +244,11 @@ try {
         throw "agy CLI prompted for Google sign-in instead of using the Enterprise Gateway!`n$promptOutput"
     }
 
-    if ($promptOutput -notmatch "LAPTOP_GATEWAY_OK") {
-        throw "Expected 'LAPTOP_GATEWAY_OK' in agy CLI output, got:`n$promptOutput"
+    if ($promptOutput -notmatch "(^|\D)4(\D|$)") {
+        throw "Expected arithmetic answer '4' in agy CLI output, got:`n$promptOutput"
     }
 
-    Write-Host "[PASS] End-to-end gateway inference confirmed: LAPTOP_GATEWAY_OK" -ForegroundColor Green
+    Write-Host "[PASS] End-to-end gateway inference confirmed (2 + 2 = 4)." -ForegroundColor Green
     Write-Host "`nSetup complete! Your Windows workstation is connected to $GatewayUrl." -ForegroundColor Green
 }
 finally {

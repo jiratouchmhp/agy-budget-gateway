@@ -1,0 +1,26 @@
+# Exclude VCS, local build outputs, secrets, and Terraform state from container contexts
+.git/
+.gitignore
+.github/
+node_modules/
+apps/*/node_modules/
+packages/*/node_modules/
+.pnpm-store/
+.data/
+**/dist/
+**/__pycache__/
+*.pyc
+*.pyo
+*.log
+.env
+.env.*
+environments/*
+!environments/example.env
+infra/terraform/.terraform/
+infra/terraform/*.tfstate*
+infra/terraform/terraform.tfvars
+infra/terraform/*.tfplan
+docs/
+README.md
+LICENSE
+SECURITY.md

@@ -36,7 +36,7 @@ Set `enable_console_soc_audit_viewer = false` for air-gapped SOC setups where th
 | `modules/data` | Cloud SQL PostgreSQL 16 (`agy-budget-pg-<env>`, `litellm` and `agy_control_plane` DBs, `agy` user) and Memorystore Redis 7.2 (`agy-budget-redis-<env>`). |
 | `modules/observability` | BigQuery datasets and tables (`ag_finops` and `ag_audit_prompts`), dataset IAM bindings, Pub/Sub topic `agy-budget-alerts-<env>`, subscription `agy-budget-alerts-sub-<env>` (7-day retention, 5 delivery attempts), and DLQ `agy-budget-alerts-dlq-<env>`. |
 | `modules/cloud_run` | Cloud Run services (`agy-litellm-gateway-<env>`, `agy-control-plane-<env>`), runtime secrets (`agy-redis-auth-<env>`, `agy-otel-config-<env>`), Cloud Scheduler job `agy-idp-directory-sync-<env>` (`*/15 * * * *`), Cloud Run Job `agy-idp-directory-sync-job-<env>` (in `multi_device` or IAP mode), and on-demand job `agy-bootstrap-reset-job-<env>`. |
-| `modules/test_vm` *(opt-in)* | Shielded Debian 12 VM `agy-cli-test-vm-<env>` (`enable_test_vm = true`) with no public IP, IAP SSH, preinstalled `agy` CLI, and `agy-argolis-proxy.service` loopback helper. |
+| `modules/test_vm` *(opt-in)* | Shielded Debian 12 VM `agy-cli-test-vm-<env>` (`enable_test_vm = true`) with no public IP, IAP SSH, preinstalled `agy` CLI, and `agy-loopback-proxy.service` loopback helper. |
 
 ## Service Accounts, Secrets, and KMS
 
@@ -156,12 +156,15 @@ Antigravity clients speak the native Google GenAI REST/SSE protocol (`/v1beta/mo
 3. **`callbacks.hierarchical_budget` (`HierarchicalBudgetCallback`):** Runs the Redis Lua reserve/settle cycle, injects downgrade response headers, publishes threshold alerts, and streams metadata and redacted audit rows to BigQuery asynchronously.
 4. **`otel`:** Sends trace-only spans to the local `otelcol-google` sidecar for Google Cloud Trace.
 
-#### Regional Model Armor filters
+#### Regional Model Armor filters and APAC endpoint mapping
 
 `infra/scripts/bootstrap_gcp.sh` enables Prompt Injection/Jailbreak and Advanced Cloud DLP SDP in every supported region. It adds the Malicious URI filter in full-support regions (`us-central1`, `us-east1`, `us-east4`, `us-west1`, `europe-west1`, `europe-west3`, `europe-west4`, `europe-west9`, `europe-southwest1`, `us`, `eu`, `global`) and omits it in limited-support regions such as `asia-southeast1`.
+
+Model Armor hosts APAC Regional Endpoints in `asia-southeast1` (Singapore), `asia-northeast1` (Tokyo), `asia-northeast3` (Seoul), `asia-south1` (Mumbai), and `australia-southeast2` (Melbourne). When deploying Cloud Run to APAC regions without a local Model Armor REP (`australia-southeast1`, `asia-southeast2`, `asia-east1`, `asia-east2`, `asia-northeast2`), `setup.sh`, `deploy.sh`, and `bootstrap_gcp.sh` automatically map `MODEL_ARMOR_LOCATION` to the nearest supported APAC REP unless overridden with `--model-armor-location`. See [Customer Handoff and APAC Replication](customer-handoff.md#1-apac-region-and-data-residency-matrix) for the full residency matrix.
 
 ## Related Guides
 
 - [Getting Started](getting-started.md): Day-0 environment setup, deploy, and verify.
+- [Customer Handoff and APAC Replication](customer-handoff.md): APAC residency matrix, monthly GCP cost estimate, and IT/InfoSec checklist.
 - [Admin and Developer Onboarding](onboarding.md): IdP setup, Setup Wizard, and client rollout.
 - [Day-2 Operations](operations.md): Budget operations, model catalog, sync jobs, and troubleshooting.

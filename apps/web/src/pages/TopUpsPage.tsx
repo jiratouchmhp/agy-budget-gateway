@@ -5,6 +5,7 @@ import type {
   TopUpRequest,
   TopUpScopeType,
   TopUpStatus,
+  UserRole,
 } from '@agy/shared';
 import { Check, Plus, RefreshCw, X, Zap } from 'lucide-react';
 import {
@@ -28,10 +29,19 @@ type TabFilter = 'pending' | 'approved' | 'rejected' | 'all';
 
 interface TopUpsPageProps {
   operatorEmail?: string | null;
+  userRole?: UserRole | null;
+  userTeamId?: string | null;
   onPendingCountChange?: (count: number) => void;
 }
 
-export function TopUpsPage({ operatorEmail, onPendingCountChange }: TopUpsPageProps) {
+export function TopUpsPage({
+  operatorEmail,
+  userRole = null,
+  userTeamId = null,
+  onPendingCountChange,
+}: TopUpsPageProps) {
+  const isAdmin = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
+  const isTeamManager = userRole === 'team_manager';
   const { pushToast } = useToast();
   const [requests, setRequests] = useState<TopUpRequest[]>([]);
   const [hierarchy, setHierarchy] = useState<HierarchyTreeResponse | null>(null);
@@ -76,6 +86,29 @@ export function TopUpsPage({ operatorEmail, onPendingCountChange }: TopUpsPagePr
   useEffect(() => {
     void loadData(false);
   }, [loadData]);
+
+  const userTeamById = useMemo(() => {
+    const map: Record<string, string> = {};
+    if (!hierarchy) return map;
+    for (const org of hierarchy.organizations) {
+      for (const bu of org.businessUnits) {
+        for (const team of bu.teams) {
+          for (const user of team.users) {
+            map[user.userId] = team.teamId;
+          }
+        }
+      }
+    }
+    return map;
+  }, [hierarchy]);
+
+  function canDecideRequest(req: TopUpRequest): boolean {
+    if (isAdmin) return true;
+    if (!isTeamManager || !userTeamId) return false;
+    if (req.scopeType === 'team') return req.scopeId === userTeamId;
+    if (req.scopeType === 'user') return userTeamById[req.scopeId] === userTeamId;
+    return false;
+  }
 
   const scopeOptions = useMemo(() => {
     const out: Record<ScopeType, Array<{ id: string; label: string }>> = {
@@ -290,16 +323,18 @@ export function TopUpsPage({ operatorEmail, onPendingCountChange }: TopUpsPagePr
             <Plus className="h-3.5 w-3.5" />
             New Request
           </button>
-          <button
-            type="button"
-            id="btn-emergency-topup"
-            data-testid="btn-emergency-topup"
-            onClick={() => openDrawer('emergency')}
-            className="ledger-btn-primary"
-          >
-            <Zap className="h-3.5 w-3.5" />
-            Emergency Top-Up
-          </button>
+          {isAdmin ? (
+            <button
+              type="button"
+              id="btn-emergency-topup"
+              data-testid="btn-emergency-topup"
+              onClick={() => openDrawer('emergency')}
+              className="ledger-btn-primary"
+            >
+              <Zap className="h-3.5 w-3.5" />
+              Emergency Top-Up
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -354,7 +389,7 @@ export function TopUpsPage({ operatorEmail, onPendingCountChange }: TopUpsPagePr
                   ) : null}
                 </div>
 
-                {req.status === 'pending' ? (
+                {req.status === 'pending' && canDecideRequest(req) ? (
                   <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:items-center">
                     <input
                       id={`topup-note-${req.requestId}`}

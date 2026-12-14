@@ -86,10 +86,14 @@ export function Sidebar({
   onSignOut,
 }: SidebarProps) {
   const isLiveGateway = capabilities?.liveGatewayConnected === true;
-  const showSimulator = isLiveGateway || capabilities?.enableGatewaySimulator !== false;
   const userRole = whoAmI?.user?.role ?? null;
-  const canViewIdentity =
+  const isAdminRole =
     !whoAmI?.authenticated || userRole === 'org_admin' || userRole === 'bu_admin';
+  const canViewIdentity = isAdminRole;
+  const canViewOps = isAdminRole;
+  const canUseSimulator =
+    (isLiveGateway || capabilities?.enableGatewaySimulator !== false) &&
+    (!whoAmI?.authenticated || userRole !== 'finops_viewer');
   const showSetupShortcut =
     Boolean(onOpenOnboarding) &&
     !onboardingCompleted &&
@@ -112,7 +116,7 @@ export function Sidebar({
     {
       label: 'Gateway & Models',
       items: [
-        ...(showSimulator
+        ...(canUseSimulator
           ? [
               {
                 id: 'simulator' as WorkspaceId,
@@ -123,7 +127,9 @@ export function Sidebar({
             ]
           : []),
         { id: 'models', label: 'Model Catalog', icon: <Cpu className="h-4 w-4" /> },
-        { id: 'ops', label: 'Ops & Guardrails', icon: <Sliders className="h-4 w-4" /> },
+        ...(canViewOps
+          ? [{ id: 'ops' as WorkspaceId, label: 'Ops & Guardrails', icon: <Sliders className="h-4 w-4" /> }]
+          : []),
       ],
     },
     {

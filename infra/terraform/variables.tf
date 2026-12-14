@@ -157,7 +157,7 @@ variable "pg_tier" {
 }
 
 variable "pg_availability_type" {
-  description = "Cloud SQL PostgreSQL availability type ('REGIONAL' for prod HA or 'ZONAL' for cost-optimized pilots/Argolis)."
+  description = "Cloud SQL PostgreSQL availability type ('REGIONAL' for prod HA or 'ZONAL' for cost-optimized pilots)."
   type        = string
   default     = "REGIONAL"
 
@@ -180,7 +180,7 @@ variable "pg_deletion_protection" {
 }
 
 variable "redis_tier" {
-  description = "Memorystore for Redis service tier ('STANDARD_HA' for prod HA or 'BASIC' for cost-optimized pilots/Argolis)."
+  description = "Memorystore for Redis service tier ('STANDARD_HA' for prod HA or 'BASIC' for cost-optimized pilots)."
   type        = string
   default     = "STANDARD_HA"
 
@@ -237,7 +237,7 @@ variable "model_armor_location" {
 }
 
 variable "argolis_require_invoker_iam" {
-  description = "When true (default), keeps Cloud Run IAM invoker enforcement ON and uses X-Serverless-Authorization with zero Argolis S0 org policy overrides. When false, sets invoker_iam_disabled = true (requires private VPN/VPC-SC or IAP)."
+  description = "When true (default), keeps Cloud Run IAM invoker enforcement ON in internal_vpc mode and uses X-Serverless-Authorization without requiring public invoker org-policy exceptions. When false, sets invoker_iam_disabled = true (requires private VPN/VPC-SC or IAP)."
   type        = bool
   default     = true
 }
@@ -288,7 +288,7 @@ variable "oidc_client_id" {
 }
 
 variable "oidc_enforce" {
-  description = "When true (default), sets OIDC_ENFORCE=true on the Control Plane for strict cryptographic OIDC verification in production (set false for Argolis/dev E2E)."
+  description = "When true (default), sets OIDC_ENFORCE=true on the Control Plane for strict cryptographic OIDC verification in production (set false only for local dev or pilot E2E testing)."
   type        = bool
   default     = true
 }

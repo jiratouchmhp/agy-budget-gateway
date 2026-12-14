@@ -73,7 +73,7 @@ resource "google_compute_instance" "agy_test_vm" {
           "wireProtocol": "genai",
           "routeWebFetch": false,
           "customHeaders": {
-            "X-Enterprise-Deployment": "argolis-mdm-loopback"
+            "X-Enterprise-Deployment": "enterprise-mdm-loopback"
           }
         },
         "models": {
@@ -142,9 +142,9 @@ resource "google_compute_instance" "agy_test_vm" {
       chown root:agy-proxy /etc/agy-helper/env
       chmod 0640 /etc/agy-helper/env
 
-      cat <<'UNIT_EOF' > /etc/systemd/system/agy-argolis-proxy.service
+      cat <<'UNIT_EOF' > /etc/systemd/system/agy-loopback-proxy.service
       [Unit]
-      Description=Antigravity Argolis Loopback IAM Proxy Helper
+      Description=Antigravity Enterprise Loopback IAM Proxy Helper
       After=network-online.target
       Wants=network-online.target
 
@@ -167,12 +167,12 @@ resource "google_compute_instance" "agy_test_vm" {
       [Install]
       WantedBy=multi-user.target
       UNIT_EOF
-      chmod 0644 /etc/systemd/system/agy-argolis-proxy.service
+      chmod 0644 /etc/systemd/system/agy-loopback-proxy.service
 
       systemctl daemon-reload
-      systemctl enable agy-argolis-proxy.service
+      systemctl enable agy-loopback-proxy.service
       if [ -f /opt/agy-helper/agy_auth_helper.py ]; then
-        systemctl restart agy-argolis-proxy.service
+        systemctl restart agy-loopback-proxy.service
       fi
     EOF
   }

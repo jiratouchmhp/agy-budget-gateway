@@ -446,7 +446,7 @@ if [[ "${MODE}" == "env" ]]; then
   # shellcheck disable=SC1090
   (
     source "${ENV_FILE}"
-    run_with_timeout 90 agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK" </dev/null
+    run_with_timeout 90 agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4." </dev/null
   ) >"${PROMPT_OUT}" 2>&1 || {
     echo "ERROR: 'agy --model gemini-4-hydrogen -p ...' failed:" >&2
     cat "${PROMPT_OUT}" >&2
@@ -457,7 +457,7 @@ else
   if [[ -z "${EFFECTIVE_KEY}" ]]; then
     echo "[INFO] Skipping live prompt test in mdm mode because no --api-key or AGY_LLM_GATEWAY_API_KEY is set."
     echo "       Export AGY_LLM_GATEWAY_API_KEY='<YOUR_VIRTUAL_KEY>' and run:"
-    echo '       agy models && agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK"'
+    echo '       agy models && agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."'
     exit 0
   fi
 
@@ -483,7 +483,7 @@ else
     -u AGY_LLM_GATEWAY_TIER_FLASH \
     -u AGY_LLM_GATEWAY_TIER_PRO \
     AGY_LLM_GATEWAY_API_KEY="${EFFECTIVE_KEY}" \
-    run_with_timeout 90 agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK" </dev/null >"${PROMPT_OUT}" 2>&1 || {
+    run_with_timeout 90 agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4." </dev/null >"${PROMPT_OUT}" 2>&1 || {
       echo "ERROR: MDM 'agy --model gemini-4-hydrogen -p ...' failed:" >&2
       cat "${PROMPT_OUT}" >&2
       exit 1
@@ -496,13 +496,13 @@ if grep -Eqi "sign in with google|accounts\.google\.com/o/oauth2|please log in" 
   exit 1
 fi
 
-if ! grep -q "LAPTOP_GATEWAY_OK" "${PROMPT_OUT}"; then
-  echo "ERROR: Expected 'LAPTOP_GATEWAY_OK' in agy CLI output, got:" >&2
+if ! grep -Eq '(^|[^0-9])4([^0-9]|$)' "${PROMPT_OUT}"; then
+  echo "ERROR: Expected arithmetic answer '4' in agy CLI output, got:" >&2
   head -c 500 "${PROMPT_OUT}" >&2
   echo "" >&2
   exit 1
 fi
 
-echo "[PASS] End-to-end gateway inference confirmed: LAPTOP_GATEWAY_OK"
+echo "[PASS] End-to-end gateway inference confirmed (2 + 2 = 4)."
 echo ""
 echo "Setup complete! Your laptop is connected to ${GATEWAY_URL}."

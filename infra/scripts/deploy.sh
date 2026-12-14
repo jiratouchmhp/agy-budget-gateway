@@ -52,6 +52,7 @@ fi
 PROJECT_ID="${PROJECT_ID:-}"
 CREATE_PROJECT="${CREATE_PROJECT:-false}"
 REGION="${REGION:-asia-southeast1}"
+MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION:-}"
 ZONE="${ZONE:-}"
 ENV_NAME="${ENV_NAME:-pilot}"
 MODE="${MODE:-multi_device}"
@@ -100,6 +101,8 @@ Required (one of):
 
 Deployment Options:
   --region <REGION>               Primary GCP region (default: asia-southeast1).
+  --model-armor-location <LOC>    Model Armor & Cloud DLP location (optional; auto-mapped to the
+                                  nearest supported APAC regional endpoint if REGION lacks a REP).
   --zone <ZONE>                   Compute zone for optional test VM (default: <region>-b).
   --env <ENV_NAME>                Environment suffix (default: pilot).
   --mode <multi_device|internal_vpc>
@@ -198,6 +201,10 @@ while [[ $# -gt 0 ]]; do
       REGION="${2:?Missing value for --region}"
       shift 2
       ;;
+    --model-armor-location)
+      MODEL_ARMOR_LOCATION="${2:?Missing value for --model-armor-location}"
+      shift 2
+      ;;
     --zone)
       ZONE="${2:?Missing value for --zone}"
       shift 2
@@ -293,6 +300,18 @@ fi
 
 if [[ -z "${ZONE}" ]]; then
   ZONE="${REGION}-b"
+fi
+
+resolve_model_armor_location() {
+  case "$1" in
+    australia-southeast1)                    printf '%s' "australia-southeast2" ;;
+    asia-southeast2|asia-east1|asia-east2)   printf '%s' "asia-southeast1" ;;
+    asia-northeast2)                         printf '%s' "asia-northeast1" ;;
+    *)                                       printf '%s' "$1" ;;
+  esac
+}
+if [[ -z "${MODEL_ARMOR_LOCATION}" ]]; then
+  MODEL_ARMOR_LOCATION="$(resolve_model_armor_location "${REGION}")"
 fi
 
 if [[ "${MODE}" != "multi_device" && "${MODE}" != "internal_vpc" ]]; then
@@ -544,6 +563,11 @@ echo " Antigravity Enterprise Budget Gateway — Unified GCP Deployment"
 echo " Account    : ${ACTIVE_ACCOUNT}"
 echo " Project ID : ${PROJECT_ID} (create=${CREATE_PROJECT})"
 echo " Region/Zone: ${REGION} / ${ZONE}"
+if [[ "${MODEL_ARMOR_LOCATION}" != "${REGION}" ]]; then
+  echo " Model Armor: ${MODEL_ARMOR_LOCATION} (auto-mapped from ${REGION})"
+else
+  echo " Model Armor: ${MODEL_ARMOR_LOCATION}"
+fi
 echo " Environment: ${ENV_NAME}"
 echo " Access Mode: ${MODE}"
 echo " Auth Mode  : ${AUTH_MODE} (IAP=${ENABLE_CONTROL_PLANE_IAP})"
@@ -594,7 +618,8 @@ if [[ "${CREATE_PROJECT}" == "true" ]]; then
   fi
 
   BILLING_ENABLED="$(gcloud billing projects describe "${PROJECT_ID}" --format='value(billingEnabled)' --quiet 2>/dev/null || true)"
-  if [[ "${BILLING_ENABLED,,}" != "true" ]]; then
+  BILLING_ENABLED_LC="$(printf '%s' "${BILLING_ENABLED}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "${BILLING_ENABLED_LC}" != "true" ]]; then
     BILLING_RAW="${BILLING_ACCOUNT_ID:-$(gcloud billing accounts list --filter='open=true' --limit=1 --format='value(name)' --quiet | head -n1 || true)}"
     BILLING_ACCOUNT_ID="${BILLING_RAW#billingAccounts/}"
     [[ -n "${BILLING_ACCOUNT_ID}" ]] || { echo "ERROR: Could not auto-discover an open Billing Account. Set BILLING_ACCOUNT_ID env var." >&2; exit 1; }
@@ -608,7 +633,8 @@ if [[ "${CREATE_PROJECT}" == "true" ]]; then
 else
   gcloud projects describe "${PROJECT_ID}" --quiet >/dev/null
   BILLING_ENABLED="$(gcloud billing projects describe "${PROJECT_ID}" --format='value(billingEnabled)' --quiet 2>/dev/null || true)"
-  if [[ "${BILLING_ENABLED,,}" != "true" ]]; then
+  BILLING_ENABLED_LC="$(printf '%s' "${BILLING_ENABLED}" | tr '[:upper:]' '[:lower:]')"
+  if [[ "${BILLING_ENABLED_LC}" != "true" ]]; then
     BILLING_RAW="${BILLING_ACCOUNT_ID:-$(gcloud billing accounts list --filter='open=true' --limit=1 --format='value(name)' --quiet | head -n1 || true)}"
     BILLING_ACCOUNT_ID="${BILLING_RAW#billingAccounts/}"
     [[ -n "${BILLING_ACCOUNT_ID}" ]] || { echo "ERROR: Project '${PROJECT_ID}' has no billing linked and no open billing account was found." >&2; exit 1; }
@@ -681,9 +707,10 @@ echo ""
 # ------------------------------------------------------------------------------
 # Step 3: Bootstrap GCP APIs, Artifact Registry, Model Armor & Secrets
 # ------------------------------------------------------------------------------
-echo "==> [Step 3/${TOTAL_STEPS}] Bootstrapping APIs, Artifact Registry, Model Armor & Secrets (${REGION})..."
+echo "==> [Step 3/${TOTAL_STEPS}] Bootstrapping APIs, Artifact Registry (${REGION}), Model Armor (${MODEL_ARMOR_LOCATION}) & Secrets..."
 GCP_PROJECT_ID="${PROJECT_ID}" \
 GCP_REGION="${REGION}" \
+MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION}" \
 ENV_NAME="${ENV_NAME}" \
 AR_REPO="${AR_REPO}" \
 MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID}" \
@@ -893,6 +920,7 @@ control_plane_image = "${CP_IMAGE}"
 gateway_public_url       = "${GATEWAY_PUBLIC_URL}"
 control_plane_public_url = "${CONTROL_PLANE_PUBLIC_URL}"
 
+model_armor_location        = "${MODEL_ARMOR_LOCATION}"
 model_armor_template_id     = "${MODEL_ARMOR_TEMPLATE_ID}"
 prompt_audit_retention_days = ${PROMPT_AUDIT_RETENTION_DAYS}
 
@@ -1033,7 +1061,7 @@ if [[ "${ENABLE_TEST_VM}" == "true" ]]; then
     --project="${PROJECT_ID}" \
     --tunnel-through-iap \
     --quiet \
-    --command="sudo install -d -m 0755 /opt/agy-helper && sudo install -m 0644 /tmp/agy_auth_helper.py /opt/agy-helper/agy_auth_helper.py && chmod +x /tmp/verify.sh && sudo systemctl daemon-reload && sudo systemctl enable agy-argolis-proxy.service && sudo systemctl restart agy-argolis-proxy.service"
+    --command="sudo install -d -m 0755 /opt/agy-helper && sudo install -m 0644 /tmp/agy_auth_helper.py /opt/agy-helper/agy_auth_helper.py && chmod +x /tmp/verify.sh && sudo systemctl daemon-reload && sudo systemctl enable agy-loopback-proxy.service && sudo systemctl restart agy-loopback-proxy.service"
   echo ""
 fi
 

@@ -36,7 +36,7 @@ variable "soc_audit_group_email" {
 }
 
 variable "admin_user_email" {
-  description = "Optional admin user email granted READER access to BigQuery datasets (useful in Argolis SMO without Google Groups)."
+  description = "Optional admin user email granted READER access to BigQuery datasets (useful in single-admin pilots without IAM groups)."
   type        = string
   default     = ""
 }

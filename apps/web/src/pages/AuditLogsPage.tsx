@@ -15,6 +15,7 @@ import {
   ChevronDown,
   ChevronRight,
   Database,
+  Download,
   Lock,
   RefreshCw,
   Search,
@@ -47,14 +48,39 @@ import {
 type AuditPlane = 'finops' | 'soc' | 'alerts';
 type AlertAckFilter = 'all' | 'unacked' | 'acked';
 
-const REDACTION_TOKEN_REGEX = /(\[[A-Z0-9_]+_REDACTED\])/g;
+// Matches real Cloud DLP InfoType tags (e.g. [US_SOCIAL_SECURITY_NUMBER], [GCP_API_KEY], [PASSPORT]),
+// legacy mock tags ([..._REDACTED]), and Model Armor block markers ([BLOCKED_BY_MODEL_ARMOR:...]).
+const REDACTION_TOKEN_REGEX =
+  /(\[BLOCKED_BY_MODEL_ARMOR:[^\]]+\]|\[(?:PASSPORT|[A-Z][A-Z0-9]*_[A-Z0-9_]+)\])/g;
+
+function isModelArmorBlockToken(part: string): boolean {
+  return part.startsWith('[BLOCKED_BY_MODEL_ARMOR:') && part.endsWith(']');
+}
+
+function isDlpRedactionToken(part: string): boolean {
+  return /^\[(?:PASSPORT|[A-Z][A-Z0-9]*_[A-Z0-9_]+)\]$/.test(part);
+}
+
+function escapeCsvCell(value: unknown): string {
+  const raw = value === null || value === undefined ? '' : String(value);
+  // Neutralize spreadsheet formula injection (=, +, -, @, tab, CR) before RFC 4180 quoting
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
 
 function HighlightedRedactedText({ text }: { text: string }) {
   const parts = text.split(REDACTION_TOKEN_REGEX);
   return (
     <>
       {parts.map((part, idx) =>
-        part.startsWith('[') && part.endsWith('_REDACTED]') ? (
+        isModelArmorBlockToken(part) ? (
+          <mark
+            key={idx}
+            className="mx-0.5 rounded border border-status-blocked-border bg-status-blocked-bg px-1 py-0.5 font-mono-tabular text-[11px] font-semibold text-status-blocked"
+          >
+            {part}
+          </mark>
+        ) : isDlpRedactionToken(part) ? (
           <mark
             key={idx}
             className="mx-0.5 rounded border border-status-alert-border bg-status-alert-bg px-1 py-0.5 font-mono-tabular text-[11px] font-semibold text-status-alert"
@@ -218,6 +244,71 @@ export function AuditLogsPage({
     return () => window.clearTimeout(timer);
   }, [loadLogs]);
 
+  function handleExportFinOpsCsv() {
+    if (finopsEvents.length === 0) return;
+    const headers = [
+      'event_ts',
+      'event_id',
+      'trace_id',
+      'user_email',
+      'bu_id',
+      'team_id',
+      'client_surface',
+      'requested_model',
+      'served_model',
+      'was_downgraded',
+      'budget_action',
+      'http_status',
+      'input_tokens',
+      'cached_input_tokens',
+      'output_tokens',
+      'thinking_tokens',
+      'estimated_usd',
+      'latency_ms',
+    ];
+    const lines = [
+      headers.join(','),
+      ...finopsEvents.map((ev) =>
+        [
+          ev.eventTs,
+          ev.eventId,
+          ev.traceId,
+          ev.userEmail,
+          ev.buId,
+          ev.teamId,
+          ev.clientSurface,
+          ev.requestedModel,
+          ev.servedModel,
+          ev.wasDowngraded ? 'true' : 'false',
+          ev.budgetAction,
+          ev.httpStatus,
+          ev.inputTokens,
+          ev.cachedInputTokens,
+          ev.outputTokens,
+          ev.thinkingTokens,
+          ev.estimatedUsd.toFixed(6),
+          ev.latencyMs,
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      ),
+    ];
+    const blob = new Blob([`${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `agy-finops-ledger-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    pushToast({
+      variant: 'success',
+      title: `Exported ${finopsEvents.length} FinOps rows to CSV`,
+      description: 'Metadata-only Plane A ledger ready for Finance chargeback import.',
+    });
+  }
+
   async function handleAckAlert(alert: BudgetAlertEvent) {
     setAckingAlertId(alert.alertId);
     try {
@@ -367,6 +458,20 @@ export function AuditLogsPage({
               <option value="acked">Acknowledged</option>
             </select>
           )}
+
+          {plane === 'finops' ? (
+            <button
+              type="button"
+              id="audit-export-csv-btn"
+              data-testid="audit-export-csv-btn"
+              disabled={finopsEvents.length === 0}
+              onClick={handleExportFinOpsCsv}
+              className="ledger-btn-secondary h-9 py-1"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export CSV
+            </button>
+          ) : null}
 
           <button
             type="button"

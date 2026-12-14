@@ -311,13 +311,12 @@ export function slugify(prefix: string, name: string): string {
 
 export function makeDefaultIdpConfig(nowIso: string): IdpConfig {
   return {
-    activeProvider: 'entra_id',
-    entraTenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47',
-    entraClientId: '4c8e9b20-1a3f-48d2-9c71-8f2a903e1b44',
-    entraIssuerUrl:
-      'https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0',
-    gcpClientId: '948102938471-acme-agy-portal.apps.googleusercontent.com',
-    gcpDomain: 'acme-fin.internal',
+    activeProvider: 'gcp_cloud_identity',
+    entraTenantId: '',
+    entraClientId: '',
+    entraIssuerUrl: '',
+    gcpClientId: '',
+    gcpDomain: '',
     gcpCustomerId: '',
     oidcIssuerUrl: '',
     oidcClientId: '',

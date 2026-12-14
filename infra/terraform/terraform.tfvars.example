@@ -90,7 +90,7 @@ argolis_require_invoker_iam = true  # Enforces Cloud Run invoker IAM in internal
 finops_viewer_group_email   = "" # e.g. "finops-viewers@company.com" (metadata-only Plane A)
 soc_audit_group_email       = "" # e.g. "secops-audit@company.com" (CMEK Plane B)
 model_armor_template_id     = "agy-enterprise-sdp-template"
-model_armor_location        = "" # Defaults to var.region when empty
+model_armor_location        = "" # Empty = var.region; set explicitly for APAC regions without a local Model Armor REP (e.g. australia-southeast2 for Sydney)
 prompt_audit_retention_days = 90
 vpc_cidr                    = "10.42.0.0/20"
 proxy_only_subnet_cidr      = "10.42.240.0/23"

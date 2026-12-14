@@ -7,6 +7,7 @@ import type {
   OrgNode,
   TeamNode,
   UserNode,
+  UserRole,
 } from '@agy/shared';
 import {
   Building2,
@@ -35,9 +36,20 @@ type StatusFilter = 'all' | BudgetStatus;
 
 interface HierarchyPageProps {
   initialStatusFilter?: StatusFilter;
+  userRole?: UserRole | null;
+  userTeamId?: string | null;
 }
 
-export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProps) {
+export function HierarchyPage({
+  initialStatusFilter = 'all',
+  userRole = null,
+  userTeamId = null,
+}: HierarchyPageProps) {
+  const isAdmin = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
+  const isTeamManager = userRole === 'team_manager';
+  const canEditTeamOrMember = (teamId: string) =>
+    isAdmin || (isTeamManager && Boolean(userTeamId) && teamId === userTeamId);
+  const canEditAnyRow = isAdmin || isTeamManager;
   const { pushToast } = useToast();
   const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
@@ -209,7 +221,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
   if (error && !tree) return <ErrorBanner message={error} onRetry={() => void loadData(false)} />;
   if (!tree) return null;
 
-  const primaryOrgId = tree.organizations[0]?.orgId ?? 'org-acme';
+  const primaryOrgId = tree.organizations[0]?.orgId ?? 'org-enterprise';
 
   const filterOptions: Array<{ id: StatusFilter; label: string; count?: number }> = [
     { id: 'all', label: 'All Scopes' },
@@ -265,39 +277,41 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
           </div>
         </div>
 
-        {/* Ops Provisioning Buttons */}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            id="btn-new-bu"
-            data-testid="btn-new-bu"
-            onClick={() => setEntityDrawer({ kind: 'bu', defaultOrgId: primaryOrgId })}
-            className="ledger-btn-secondary"
-          >
-            <Building2 className="h-3.5 w-3.5 text-ink-secondary" />
-            + New Business Unit
-          </button>
-          <button
-            type="button"
-            id="btn-new-team"
-            data-testid="btn-new-team"
-            onClick={() => setEntityDrawer({ kind: 'team', defaultOrgId: primaryOrgId })}
-            className="ledger-btn-secondary"
-          >
-            <Users className="h-3.5 w-3.5 text-ink-secondary" />
-            + New Team
-          </button>
-          <button
-            type="button"
-            id="btn-provision-user"
-            data-testid="btn-provision-user"
-            onClick={() => setEntityDrawer({ kind: 'user', defaultOrgId: primaryOrgId })}
-            className="ledger-btn-primary"
-          >
-            <UserPlus className="h-3.5 w-3.5" />
-            + Provision User
-          </button>
-        </div>
+        {/* Ops Provisioning Buttons (org_admin / bu_admin only) */}
+        {isAdmin ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              id="btn-new-bu"
+              data-testid="btn-new-bu"
+              onClick={() => setEntityDrawer({ kind: 'bu', defaultOrgId: primaryOrgId })}
+              className="ledger-btn-secondary"
+            >
+              <Building2 className="h-3.5 w-3.5 text-ink-secondary" />
+              + New Business Unit
+            </button>
+            <button
+              type="button"
+              id="btn-new-team"
+              data-testid="btn-new-team"
+              onClick={() => setEntityDrawer({ kind: 'team', defaultOrgId: primaryOrgId })}
+              className="ledger-btn-secondary"
+            >
+              <Users className="h-3.5 w-3.5 text-ink-secondary" />
+              + New Team
+            </button>
+            <button
+              type="button"
+              id="btn-provision-user"
+              data-testid="btn-provision-user"
+              onClick={() => setEntityDrawer({ kind: 'user', defaultOrgId: primaryOrgId })}
+              className="ledger-btn-primary"
+            >
+              <UserPlus className="h-3.5 w-3.5" />
+              + Provision User
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {/* Expandable Financial Ledger Tree Table */}
@@ -381,7 +395,9 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                   <th className="ledger-th w-[26%]">Monthly Utilization (70/85/90/100%)</th>
                   <th className="ledger-th w-[11%]">Daily Cap</th>
                   <th className="ledger-th w-[12%]">Status</th>
-                  <th className="ledger-th w-[19%] text-right">Ops Actions</th>
+                  {canEditAnyRow ? (
+                    <th className="ledger-th w-[19%] text-right">Ops Actions</th>
+                  ) : null}
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
@@ -438,29 +454,35 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                         <td className="px-3.5 py-3">
                           <BudgetStatusTag status={org.status} />
                         </td>
-                        <td className="px-3.5 py-3 text-right">
-                          <div className="inline-flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              id={`edit-budget-org-${org.orgId}`}
-                              data-testid={`edit-budget-org-${org.orgId}`}
-                              onClick={() =>
-                                setPolicyTarget({
-                                  scopeType: 'org',
-                                  scopeId: org.orgId,
-                                  scopeName: org.name,
-                                  policy: org.policy,
-                                  monthlySpendUsd: org.monthlySpendUsd,
-                                  activeTopupUsd: org.activeTopupUsd,
-                                })
-                              }
-                              className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
-                            >
-                              <SlidersHorizontal className="h-3 w-3" />
-                              Edit Budget
-                            </button>
-                          </div>
-                        </td>
+                        {canEditAnyRow ? (
+                          <td className="px-3.5 py-3 text-right">
+                            {isAdmin ? (
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  id={`edit-budget-org-${org.orgId}`}
+                                  data-testid={`edit-budget-org-${org.orgId}`}
+                                  onClick={() =>
+                                    setPolicyTarget({
+                                      scopeType: 'org',
+                                      scopeId: org.orgId,
+                                      scopeName: org.name,
+                                      policy: org.policy,
+                                      monthlySpendUsd: org.monthlySpendUsd,
+                                      activeTopupUsd: org.activeTopupUsd,
+                                    })
+                                  }
+                                  className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
+                                >
+                                  <SlidersHorizontal className="h-3 w-3" />
+                                  Edit Budget
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] text-ink-muted">—</span>
+                            )}
+                          </td>
+                        ) : null}
                       </tr>
 
                       {/* BUSINESS UNITS */}
@@ -521,46 +543,52 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                   <td className="px-3.5 py-3">
                                     <BudgetStatusTag status={bu.status} />
                                   </td>
-                                  <td className="px-3.5 py-3 text-right">
-                                    <div className="inline-flex items-center justify-end gap-1.5">
-                                      <button
-                                        type="button"
-                                        id={`edit-budget-bu-${bu.buId}`}
-                                        data-testid={`edit-budget-bu-${bu.buId}`}
-                                        onClick={() =>
-                                          setPolicyTarget({
-                                            scopeType: 'bu',
-                                            scopeId: bu.buId,
-                                            scopeName: bu.name,
-                                            policy: bu.policy,
-                                            monthlySpendUsd: bu.monthlySpendUsd,
-                                            activeTopupUsd: bu.activeTopupUsd,
-                                          })
-                                        }
-                                        className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
-                                      >
-                                        <SlidersHorizontal className="h-3 w-3" />
-                                        Budget
-                                      </button>
-                                      <button
-                                        type="button"
-                                        id={`topup-bu-${bu.buId}`}
-                                        title="Emergency Ops Top-Up"
-                                        onClick={() =>
-                                          setTopUpTarget({
-                                            mode: 'emergency',
-                                            scopeType: 'bu',
-                                            scopeId: bu.buId,
-                                            scopeName: bu.name,
-                                          })
-                                        }
-                                        className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
-                                      >
-                                        <Zap className="h-3 w-3" />
-                                        Top-Up
-                                      </button>
-                                    </div>
-                                  </td>
+                                  {canEditAnyRow ? (
+                                    <td className="px-3.5 py-3 text-right">
+                                      {isAdmin ? (
+                                        <div className="inline-flex items-center justify-end gap-1.5">
+                                          <button
+                                            type="button"
+                                            id={`edit-budget-bu-${bu.buId}`}
+                                            data-testid={`edit-budget-bu-${bu.buId}`}
+                                            onClick={() =>
+                                              setPolicyTarget({
+                                                scopeType: 'bu',
+                                                scopeId: bu.buId,
+                                                scopeName: bu.name,
+                                                policy: bu.policy,
+                                                monthlySpendUsd: bu.monthlySpendUsd,
+                                                activeTopupUsd: bu.activeTopupUsd,
+                                              })
+                                            }
+                                            className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
+                                          >
+                                            <SlidersHorizontal className="h-3 w-3" />
+                                            Budget
+                                          </button>
+                                          <button
+                                            type="button"
+                                            id={`topup-bu-${bu.buId}`}
+                                            title="Emergency Ops Top-Up"
+                                            onClick={() =>
+                                              setTopUpTarget({
+                                                mode: 'emergency',
+                                                scopeType: 'bu',
+                                                scopeId: bu.buId,
+                                                scopeName: bu.name,
+                                              })
+                                            }
+                                            className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
+                                          >
+                                            <Zap className="h-3 w-3" />
+                                            Top-Up
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <span className="text-[11px] text-ink-muted">—</span>
+                                      )}
+                                    </td>
+                                  ) : null}
                                 </tr>
 
                                 {/* TEAMS */}
@@ -621,45 +649,53 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                             <td className="px-3.5 py-2.5">
                                               <BudgetStatusTag status={team.status} />
                                             </td>
-                                            <td className="px-3.5 py-2.5 text-right">
-                                              <div className="inline-flex items-center justify-end gap-1.5">
-                                                <button
-                                                  type="button"
-                                                  id={`edit-budget-team-${team.teamId}`}
-                                                  data-testid={`edit-budget-team-${team.teamId}`}
-                                                  onClick={() =>
-                                                    setPolicyTarget({
-                                                      scopeType: 'team',
-                                                      scopeId: team.teamId,
-                                                      scopeName: team.name,
-                                                      policy: team.policy,
-                                                      monthlySpendUsd: team.monthlySpendUsd,
-                                                      activeTopupUsd: team.activeTopupUsd,
-                                                    })
-                                                  }
-                                                  className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
-                                                >
-                                                  <SlidersHorizontal className="h-3 w-3" />
-                                                  Budget
-                                                </button>
-                                                <button
-                                                  type="button"
-                                                  id={`topup-team-${team.teamId}`}
-                                                  onClick={() =>
-                                                    setTopUpTarget({
-                                                      mode: 'emergency',
-                                                      scopeType: 'team',
-                                                      scopeId: team.teamId,
-                                                      scopeName: team.name,
-                                                    })
-                                                  }
-                                                  className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
-                                                >
-                                                  <Zap className="h-3 w-3" />
-                                                  Top-Up
-                                                </button>
-                                              </div>
-                                            </td>
+                                            {canEditAnyRow ? (
+                                              <td className="px-3.5 py-2.5 text-right">
+                                                {canEditTeamOrMember(team.teamId) ? (
+                                                  <div className="inline-flex items-center justify-end gap-1.5">
+                                                    <button
+                                                      type="button"
+                                                      id={`edit-budget-team-${team.teamId}`}
+                                                      data-testid={`edit-budget-team-${team.teamId}`}
+                                                      onClick={() =>
+                                                        setPolicyTarget({
+                                                          scopeType: 'team',
+                                                          scopeId: team.teamId,
+                                                          scopeName: team.name,
+                                                          policy: team.policy,
+                                                          monthlySpendUsd: team.monthlySpendUsd,
+                                                          activeTopupUsd: team.activeTopupUsd,
+                                                        })
+                                                      }
+                                                      className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
+                                                    >
+                                                      <SlidersHorizontal className="h-3 w-3" />
+                                                      Budget
+                                                    </button>
+                                                    {isAdmin ? (
+                                                      <button
+                                                        type="button"
+                                                        id={`topup-team-${team.teamId}`}
+                                                        onClick={() =>
+                                                          setTopUpTarget({
+                                                            mode: 'emergency',
+                                                            scopeType: 'team',
+                                                            scopeId: team.teamId,
+                                                            scopeName: team.name,
+                                                          })
+                                                        }
+                                                        className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
+                                                      >
+                                                        <Zap className="h-3 w-3" />
+                                                        Top-Up
+                                                      </button>
+                                                    ) : null}
+                                                  </div>
+                                                ) : (
+                                                  <span className="text-[11px] text-ink-muted">—</span>
+                                                )}
+                                              </td>
+                                            ) : null}
                                           </tr>
 
                                           {/* USERS */}
@@ -725,80 +761,90 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                                   <td className="px-3.5 py-2.5">
                                                     <BudgetStatusTag status={user.status} />
                                                   </td>
-                                                  <td className="px-3.5 py-2.5 text-right">
-                                                    <div className="inline-flex items-center justify-end gap-1.5">
-                                                      <button
-                                                        type="button"
-                                                        id={`edit-budget-user-${user.userId}`}
-                                                        data-testid={`edit-budget-user-${user.userId}`}
-                                                        title="Edit User Budget Policy"
-                                                        onClick={() =>
-                                                          setPolicyTarget({
-                                                            scopeType: 'user',
-                                                            scopeId: user.userId,
-                                                            scopeName: user.displayName,
-                                                            policy: user.policy,
-                                                            monthlySpendUsd: user.monthlySpendUsd,
-                                                            activeTopupUsd: user.activeTopupUsd,
-                                                          })
-                                                        }
-                                                        className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
-                                                      >
-                                                        <SlidersHorizontal className="h-3 w-3" />
-                                                        Budget
-                                                      </button>
-                                                      <button
-                                                        type="button"
-                                                        id={`topup-user-${user.userId}`}
-                                                        title="Emergency Ops Top-Up"
-                                                        onClick={() =>
-                                                          setTopUpTarget({
-                                                            mode: 'emergency',
-                                                            scopeType: 'user',
-                                                            scopeId: user.userId,
-                                                            scopeName: user.displayName,
-                                                          })
-                                                        }
-                                                        className="ledger-btn-secondary h-7 w-7 p-0 text-accent"
-                                                      >
-                                                        <Zap className="h-3 w-3" />
-                                                      </button>
-                                                      <button
-                                                        type="button"
-                                                        id={`edit-user-${user.userId}`}
-                                                        title="Edit / Reassign Team"
-                                                        onClick={() =>
-                                                          setEntityDrawer({
-                                                            kind: 'edit-user',
-                                                            user,
-                                                          })
-                                                        }
-                                                        className="ledger-btn-secondary h-7 w-7 p-0"
-                                                      >
-                                                        <Edit3 className="h-3 w-3" />
-                                                      </button>
-                                                      <button
-                                                        type="button"
-                                                        id={`offboard-user-${user.userId}`}
-                                                        disabled={busyUserId === user.userId}
-                                                        title={
-                                                          user.userStatus === 'active'
-                                                            ? 'Suspend / Offboard & Revoke Keys'
-                                                            : 'Reactivate User'
-                                                        }
-                                                        onClick={() =>
-                                                          void handleSuspendOrOffboard(user)
-                                                        }
-                                                        className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
-                                                          user.userStatus === 'active'
-                                                            ? 'border-status-blocked-border bg-status-blocked-bg/70 text-status-blocked hover:bg-status-blocked-bg'
-                                                            : 'border-status-healthy-border bg-status-healthy-bg text-status-healthy'
-                                                        }`}
-                                                      >
-                                                        <UserMinus className="h-3 w-3" />
-                                                      </button>
-                                                    </div>
-                                                  </td>
+                                                  {canEditAnyRow ? (
+                                                    <td className="px-3.5 py-2.5 text-right">
+                                                      {canEditTeamOrMember(team.teamId) ? (
+                                                        <div className="inline-flex items-center justify-end gap-1.5">
+                                                          <button
+                                                            type="button"
+                                                            id={`edit-budget-user-${user.userId}`}
+                                                            data-testid={`edit-budget-user-${user.userId}`}
+                                                            title="Edit User Budget Policy"
+                                                            onClick={() =>
+                                                              setPolicyTarget({
+                                                                scopeType: 'user',
+                                                                scopeId: user.userId,
+                                                                scopeName: user.displayName,
+                                                                policy: user.policy,
+                                                                monthlySpendUsd: user.monthlySpendUsd,
+                                                                activeTopupUsd: user.activeTopupUsd,
+                                                              })
+                                                            }
+                                                            className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
+                                                          >
+                                                            <SlidersHorizontal className="h-3 w-3" />
+                                                            Budget
+                                                          </button>
+                                                          {isAdmin ? (
+                                                            <>
+                                                              <button
+                                                                type="button"
+                                                                id={`topup-user-${user.userId}`}
+                                                                title="Emergency Ops Top-Up"
+                                                                onClick={() =>
+                                                                  setTopUpTarget({
+                                                                    mode: 'emergency',
+                                                                    scopeType: 'user',
+                                                                    scopeId: user.userId,
+                                                                    scopeName: user.displayName,
+                                                                  })
+                                                                }
+                                                                className="ledger-btn-secondary h-7 w-7 p-0 text-accent"
+                                                              >
+                                                                <Zap className="h-3 w-3" />
+                                                              </button>
+                                                              <button
+                                                                type="button"
+                                                                id={`edit-user-${user.userId}`}
+                                                                title="Edit / Reassign Team"
+                                                                onClick={() =>
+                                                                  setEntityDrawer({
+                                                                    kind: 'edit-user',
+                                                                    user,
+                                                                  })
+                                                                }
+                                                                className="ledger-btn-secondary h-7 w-7 p-0"
+                                                              >
+                                                                <Edit3 className="h-3 w-3" />
+                                                              </button>
+                                                              <button
+                                                                type="button"
+                                                                id={`offboard-user-${user.userId}`}
+                                                                disabled={busyUserId === user.userId}
+                                                                title={
+                                                                  user.userStatus === 'active'
+                                                                    ? 'Suspend / Offboard & Revoke Keys'
+                                                                    : 'Reactivate User'
+                                                                }
+                                                                onClick={() =>
+                                                                  void handleSuspendOrOffboard(user)
+                                                                }
+                                                                className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
+                                                                  user.userStatus === 'active'
+                                                                    ? 'border-status-blocked-border bg-status-blocked-bg/70 text-status-blocked hover:bg-status-blocked-bg'
+                                                                    : 'border-status-healthy-border bg-status-healthy-bg text-status-healthy'
+                                                                }`}
+                                                              >
+                                                                <UserMinus className="h-3 w-3" />
+                                                              </button>
+                                                            </>
+                                                          ) : null}
+                                                        </div>
+                                                      ) : (
+                                                        <span className="text-[11px] text-ink-muted">—</span>
+                                                      )}
+                                                    </td>
+                                                  ) : null}
                                                 </tr>
                                               ))
                                             : null}

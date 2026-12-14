@@ -247,7 +247,7 @@ variable "oidc_client_id" {
 }
 
 variable "oidc_enforce" {
-  description = "When true, passes OIDC_ENFORCE=true to the Control Plane to require cryptographic OIDC verification in production (set false for Argolis/dev E2E)."
+  description = "When true, passes OIDC_ENFORCE=true to the Control Plane to require cryptographic OIDC verification in production (set false only for local dev or pilot E2E testing)."
   type        = bool
   default     = true
 }
@@ -263,7 +263,7 @@ variable "control_plane_public_url" {
 }
 
 variable "argolis_require_invoker_iam" {
-  description = "When true (default), keeps Cloud Run IAM invoker enforcement ON (invoker_iam_disabled = false) using X-Serverless-Authorization with zero Argolis S0 org policy overrides. When false, sets invoker_iam_disabled = true (requires VPN/VPC-SC or IAP)."
+  description = "When true (default), keeps Cloud Run IAM invoker enforcement ON (invoker_iam_disabled = false) in internal_vpc mode using X-Serverless-Authorization without org-policy exceptions. When false, sets invoker_iam_disabled = true (requires VPN/VPC-SC or IAP)."
   type        = bool
   default     = true
 }

@@ -195,6 +195,7 @@ export function App() {
   }, [loadBootContext]);
 
   const userRole = whoAmI?.user?.role ?? null;
+  const userTeamId = whoAmI?.user?.teamId ?? null;
   const isAuthenticated = whoAmI?.authenticated ?? false;
   const isUnenrolledIap = Boolean(isAuthenticated && whoAmI?.authSource === 'iap' && !whoAmI?.user);
   const isIapAccessPending = Boolean(
@@ -202,11 +203,14 @@ export function App() {
   );
   const isDeveloperLocked = userRole === 'developer' || isUnenrolledIap;
   const isOrgAdmin = userRole === 'org_admin';
+  const isAdminRole = !isAuthenticated || userRole === 'org_admin' || userRole === 'bu_admin';
   const canAccessOpsConsole = !isDeveloperLocked;
   const isLiveGateway = capabilities?.liveGatewayConnected === true;
-  const showSimulator = isLiveGateway || capabilities?.enableGatewaySimulator !== false;
-  const canViewIdentity =
-    !isAuthenticated || userRole === 'org_admin' || userRole === 'bu_admin';
+  const showSimulator =
+    (isLiveGateway || capabilities?.enableGatewaySimulator !== false) &&
+    (!isAuthenticated || userRole !== 'finops_viewer');
+  const canViewIdentity = isAdminRole;
+  const canViewOps = isAdminRole;
 
   const isAuthGateMode =
     capabilities?.authMode === 'oidc_sso' ||
@@ -226,7 +230,9 @@ export function App() {
       ? 'overview'
       : activeWorkspace === 'identity' && !canViewIdentity
         ? 'overview'
-        : activeWorkspace;
+        : activeWorkspace === 'ops' && !canViewOps
+          ? 'overview'
+          : activeWorkspace;
 
   // Refresh pending top-up badge once authenticated for Ops Console roles
   useEffect(() => {
@@ -369,6 +375,7 @@ export function App() {
     if (ws !== 'audit') setAuditInitialPlane('finops');
     if (ws === 'simulator' && !showSimulator) return;
     if (ws === 'identity' && !canViewIdentity) return;
+    if (ws === 'ops' && !canViewOps) return;
     setMode('admin');
     setActiveWorkspace(ws);
   }
@@ -381,6 +388,7 @@ export function App() {
     },
   ) {
     if (ws === 'simulator' && !showSimulator) return;
+    if (ws === 'ops' && !canViewOps) return;
     if (ws === 'hierarchy' && opts?.hierarchyStatusFilter) {
       setHierarchyFilter(opts.hierarchyStatusFilter);
     }
@@ -590,6 +598,8 @@ export function App() {
                       <OverviewPage
                         capabilities={capabilities}
                         approverEmail={whoAmI?.user?.email}
+                        userRole={userRole}
+                        userTeamId={userTeamId}
                         isOrgAdmin={isOrgAdmin}
                         onboardingCompleted={onboardingCompleted}
                         onNavigate={handleOverviewNavigate}
@@ -598,7 +608,11 @@ export function App() {
                         onPendingTopupsChange={setPendingTopupsCount}
                       />
                     ) : effectiveWorkspace === 'hierarchy' ? (
-                      <HierarchyPage initialStatusFilter={hierarchyFilter} />
+                      <HierarchyPage
+                        initialStatusFilter={hierarchyFilter}
+                        userRole={userRole}
+                        userTeamId={userTeamId}
+                      />
                     ) : effectiveWorkspace === 'simulator' && showSimulator ? (
                       <SimulatorPage
                         capabilities={capabilities}
@@ -608,15 +622,17 @@ export function App() {
                         }}
                       />
                     ) : effectiveWorkspace === 'models' ? (
-                      <ModelsPage />
+                      <ModelsPage userRole={userRole} />
                     ) : effectiveWorkspace === 'topups' ? (
                       <TopUpsPage
                         operatorEmail={whoAmI?.user?.email}
+                        userRole={userRole}
+                        userTeamId={userTeamId}
                         onPendingCountChange={setPendingTopupsCount}
                       />
                     ) : effectiveWorkspace === 'identity' ? (
                       <IdentityPage />
-                    ) : effectiveWorkspace === 'ops' ? (
+                    ) : effectiveWorkspace === 'ops' && canViewOps ? (
                       <OpsSettingsPage
                         capabilities={capabilities}
                         isOrgAdmin={isOrgAdmin}

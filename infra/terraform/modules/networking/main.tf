@@ -335,7 +335,7 @@ resource "google_compute_region_url_map" "internal_alb" {
 }
 
 # ------------------------------------------------------------------------------
-# Optional Self-Signed Internal Root CA & Regional SSL Certificate (Argolis/Demo)
+# Optional Self-Signed Internal Root CA & Regional SSL Certificate (Pilot / Lab)
 # ------------------------------------------------------------------------------
 locals {
   create_self_signed_cert      = var.enable_internal_alb && var.create_self_signed_internal_cert && var.internal_alb_ssl_certificate_id == ""
@@ -423,7 +423,7 @@ resource "google_compute_region_ssl_certificate" "self_signed_internal" {
 #          --certificate=corp-gateway.crt --private-key=corp-gateway.key \
 #          --region=<REGION> --project=<PROJECT_ID>
 #   2. Set `internal_alb_ssl_certificate_id` in terraform.tfvars to the returned self-link and re-run `terraform apply`.
-#      (Or set `create_self_signed_internal_cert = true` in Argolis/pilots to auto-provision CA + cert + Private DNS.)
+#      (Or set `create_self_signed_internal_cert = true` in pilot/lab deployments to auto-provision CA + cert + Private DNS.)
 #   3. Create Private Cloud DNS A-records for `agy-gateway.corp.internal` and `ai-portal.corp.internal`
 #      pointing to the `internal_alb_ip` output below, and distribute your corp Root CA PEM via MDM (`caCertPath`).
 resource "google_compute_address" "internal_alb_ip" {

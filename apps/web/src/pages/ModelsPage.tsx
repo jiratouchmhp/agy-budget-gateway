@@ -4,6 +4,7 @@ import type {
   ModelLiveTestResponse,
   ModelProvider,
   ModelTier,
+  UserRole,
 } from '@agy/shared';
 import { computeCostBreakdown } from '@agy/shared';
 import {
@@ -48,7 +49,12 @@ type ProviderFilter = 'all' | ModelProvider;
 
 const DEFAULT_TEST_PROMPT = 'Reply with OK and your model name in one short sentence.';
 
-export function ModelsPage() {
+interface ModelsPageProps {
+  userRole?: UserRole | null;
+}
+
+export function ModelsPage({ userRole = null }: ModelsPageProps) {
+  const canManageModels = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
   const { pushToast } = useToast();
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -406,16 +412,18 @@ export function ModelsPage() {
             <RefreshCw className="h-3.5 w-3.5" />
             Refresh
           </button>
-          <button
-            type="button"
-            id="btn-add-model"
-            data-testid="btn-add-model"
-            onClick={openCreateDrawer}
-            className="ledger-btn-primary"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Add Model
-          </button>
+          {canManageModels ? (
+            <button
+              type="button"
+              id="btn-add-model"
+              data-testid="btn-add-model"
+              onClick={openCreateDrawer}
+              className="ledger-btn-primary"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Model
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -485,7 +493,9 @@ export function ModelsPage() {
                   <th className="ledger-th text-right">Cached / 1M</th>
                   <th className="ledger-th text-right">Long Ctx</th>
                   <th className="ledger-th">90% Downgrade</th>
-                  <th className="ledger-th text-right">Actions</th>
+                  {canManageModels ? (
+                    <th className="ledger-th text-right">Actions</th>
+                  ) : null}
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
@@ -516,26 +526,33 @@ export function ModelsPage() {
                       </div>
                     </td>
                     <td className="px-3.5 py-3 text-center">
-                      <button
-                        type="button"
-                        id={`toggle-model-${m.modelId}`}
-                        data-testid={`toggle-model-${m.modelId}`}
-                        role="switch"
-                        aria-checked={m.enabled}
-                        disabled={busyModelId === m.modelId}
-                        onClick={() => void handleToggleEnabled(m)}
-                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                          m.enabled
-                            ? 'border-accent bg-accent'
-                            : 'border-border-strong bg-surface-subtle'
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
-                            m.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
+                      {canManageModels ? (
+                        <button
+                          type="button"
+                          id={`toggle-model-${m.modelId}`}
+                          data-testid={`toggle-model-${m.modelId}`}
+                          role="switch"
+                          aria-checked={m.enabled}
+                          disabled={busyModelId === m.modelId}
+                          onClick={() => void handleToggleEnabled(m)}
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                            m.enabled
+                              ? 'border-accent bg-accent'
+                              : 'border-border-strong bg-surface-subtle'
                           }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                              m.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
+                            }`}
+                          />
+                        </button>
+                      ) : (
+                        <StatusTag
+                          label={m.enabled ? 'Enabled' : 'Disabled'}
+                          tone={m.enabled ? 'healthy' : 'neutral'}
                         />
-                      </button>
+                      )}
                     </td>
                     <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink-primary whitespace-nowrap">
                       {formatModelRate(m.inputUsdPer1m)}
@@ -563,47 +580,49 @@ export function ModelsPage() {
                         <span className="text-ink-muted">Economy floor</span>
                       )}
                     </td>
-                    <td className="px-3.5 py-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          id={`test-model-${m.modelId}`}
-                          data-testid={`test-model-${m.modelId}`}
-                          disabled={!m.enabled}
-                          title={
-                            m.enabled
-                              ? `Run live Vertex AI gateway probe for ${m.displayName}`
-                              : 'Enable model to run a live probe'
-                          }
-                          onClick={() => openLiveTestDrawer(m)}
-                          className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
-                        >
-                          <Play className="h-3 w-3" />
-                          Test Live
-                        </button>
-                        <button
-                          type="button"
-                          id={`edit-model-${m.modelId}`}
-                          data-testid={`edit-model-${m.modelId}`}
-                          onClick={() => openEditDrawer(m)}
-                          className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
-                        >
-                          <Edit3 className="h-3 w-3" />
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          id={`delete-model-${m.modelId}`}
-                          data-testid={`delete-model-${m.modelId}`}
-                          aria-label={`Delete ${m.displayName}`}
-                          title={`Delete ${m.displayName}`}
-                          onClick={() => setDeleteTarget(m)}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border bg-surface text-ink-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </td>
+                    {canManageModels ? (
+                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            id={`test-model-${m.modelId}`}
+                            data-testid={`test-model-${m.modelId}`}
+                            disabled={!m.enabled}
+                            title={
+                              m.enabled
+                                ? `Run live Vertex AI gateway probe for ${m.displayName}`
+                                : 'Enable model to run a live probe'
+                            }
+                            onClick={() => openLiveTestDrawer(m)}
+                            className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
+                          >
+                            <Play className="h-3 w-3" />
+                            Test Live
+                          </button>
+                          <button
+                            type="button"
+                            id={`edit-model-${m.modelId}`}
+                            data-testid={`edit-model-${m.modelId}`}
+                            onClick={() => openEditDrawer(m)}
+                            className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
+                          >
+                            <Edit3 className="h-3 w-3" />
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            id={`delete-model-${m.modelId}`}
+                            data-testid={`delete-model-${m.modelId}`}
+                            aria-label={`Delete ${m.displayName}`}
+                            title={`Delete ${m.displayName}`}
+                            onClick={() => setDeleteTarget(m)}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border bg-surface text-ink-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    ) : null}
                   </tr>
                 ))}
               </tbody>

@@ -1,0 +1,29 @@
+# ==============================================================================
+# Remote GCS Terraform Backend Example (Recommended for Production / GitOps)
+# ==============================================================================
+# By default, local pilots store Terraform state in `infra/terraform/terraform.tfstate`.
+# For shared IT operations, staging, or production environments, store state in a
+# versioned, CMEK-encrypted Google Cloud Storage bucket instead.
+#
+# 1. Create a dedicated state bucket (once per GCP project/org):
+#      gcloud storage buckets create gs://<YOUR_ORG>-agy-tfstate \
+#        --project=<PROJECT_ID> \
+#        --location=<REGION> \
+#        --uniform-bucket-level-access \
+#        --public-access-prevention
+#      gcloud storage buckets update gs://<YOUR_ORG>-agy-tfstate --versioning
+#
+# 2. Copy this file to `infra/terraform/backend.tf` (gitignored if you prefer,
+#    or committed per environment repo) and fill in your bucket & prefix:
+#      cp infra/terraform/backend.tf.example infra/terraform/backend.tf
+#
+# 3. Migrate existing local state (if upgrading from a pilot):
+#      terraform -chdir=infra/terraform init -migrate-state
+# ==============================================================================
+
+terraform {
+  backend "gcs" {
+    bucket = "REPLACE_WITH_YOUR_TFSTATE_BUCKET"
+    prefix = "agy-budget-gateway/prod"
+  }
+}

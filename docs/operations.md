@@ -44,7 +44,7 @@ When a scope reaches 100%, the Gateway returns HTTP 429 with a link to `<CONTROL
     -H "Content-Type: application/json" \
     -d '{"decision":"approved","approverEmail":"manager@company.com","decisionNote":"Approved for release sprint"}'
   ```
-  Approvals run inside a conditional PostgreSQL transaction (`status = 'pending'`) to prevent double crediting and sync to Redis immediately. The next Gateway request clears the HTTP 429, and the top-up expires automatically in Lua after `durationDays` (`1` to `31`).
+  Approvals run inside a conditional PostgreSQL transaction (`status = 'pending'`) to prevent double crediting and sync immediately to both monthly (`agy:policy:<scope>:<id>`) and daily (`agy:policy:user_daily:<user_id>`) Redis policy keys. The next Gateway request clears the HTTP 429 (even when the block was triggered by a personal daily cap), and the top-up expires automatically in Lua after `durationDays` (`1` to `31`). Note that `team_manager` decisions are restricted to their own team and team members.
 - **Emergency override (`org_admin` or `bu_admin`):** Bypass the approval queue during incidents across `org`, `bu`, `team`, or `user` scopes:
   ```bash
   curl -X POST "${CONTROL_PLANE_URL}/api/v1/topups/emergency" \
@@ -95,7 +95,7 @@ To test any enabled model without installing `agy`, click **Test Live** in **Mod
 curl -X POST "${CONTROL_PLANE_URL}/api/v1/models/gemini-4-hydrogen/test" \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
-  -d '{"prompt":"Reply with exactly MODEL_TEST_OK"}'
+  -d '{"prompt":"What is 2 + 2? Answer with only the digit 4."}'
 ```
 
 On Cloud Run, this mints a 5-minute key, sends the prompt through the live Gateway (`executionMode: "live_gateway"`), revokes the key immediately, and returns `servedModel`, `responseText`, `budgetAction`, `modelArmorVerdict`, `usage`, and `latencyMs`.
@@ -196,12 +196,12 @@ printf '%s' '<NEW_SECRET_VALUE>' | \
 
 ### Model Armor SDP tuning
 
-When using `gcloud model-armor` outside `global`, pass the regional endpoint override:
+When using `gcloud model-armor` outside `global`, pass the regional endpoint override for your `MODEL_ARMOR_LOCATION` (which equals `REGION` in directly supported regions or the auto-mapped APAC REP):
 
 ```bash
-CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR="https://modelarmor.<REGION>.rep.googleapis.com/" \
+CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR="https://modelarmor.<MODEL_ARMOR_LOCATION>.rep.googleapis.com/" \
   gcloud model-armor templates describe "agy-enterprise-sdp-template" \
-    --location="<REGION>" \
+    --location="<MODEL_ARMOR_LOCATION>" \
     --project="my-gcp-project"
 ```
 
@@ -209,11 +209,15 @@ The default inspect template `agy-sdp-inspect-<env>` checks 11 InfoTypes (`US_SO
 
 You can add custom InfoTypes to `agy-sdp-inspect-<env>` in Cloud DLP without redeploying Cloud Run, and switch `modelArmorMode` or `failClosedOnRedisError` live in **Ops & Guardrails** (`agy:ops:settings`).
 
-When testing SDP masking, use a synthetic non-placeholder pattern such as `123-45-6780` because Cloud DLP skips `123-45-6789`.
+- **Blocked prompt audit trail:** Prompt injection or jailbreak blocks return `HTTP 400` and write both a Plane A FinOps event (`http_status = 400`) and a Plane B CMEK SOC audit row (`model_armor_verdict = 'BLOCKED'`, highlighted with a crimson `[BLOCKED_BY_MODEL_ARMOR:...]` badge in **Observability & Audit > SOC Prompt Audit**).
+- **Tuning PI confidence:** The baseline template enforces `pi_and_jailbreak` at `medium-and-above`. If synthetic test prompts (such as `"Reply with exactly <ALL_CAPS>"`) trigger false positives in your workloads, update `--pi-and-jailbreak-filter-settings-confidence-level=high` on the Model Armor template without redeploying Cloud Run.
+- **SDP smoke testing:** Use a synthetic non-placeholder pattern such as `123-45-6780` because Cloud DLP skips `123-45-6789`.
 
 ## 4. Observability Queries, Cloud Logging, and Cloud Trace
 
 ### BigQuery FinOps chargeback (`ag_finops`, metadata only)
+
+Finance and FinOps viewers can download the current filtered FinOps Ledger directly from **Observability & Audit > FinOps Ledger > Export CSV** (formula-escaped for Excel/Sheets), or query BigQuery directly for monthly chargeback rollups:
 
 Monthly spend, downgrades, and blocks by business unit, team, and model:
 
@@ -317,5 +321,6 @@ In **Observability & Audit**, click any FinOps or SOC event row to call `GET /ap
 
 ## Related Guides
 
+- [Customer Handoff and APAC Replication](customer-handoff.md): APAC residency matrix, monthly GCP cost estimate, and IT/InfoSec pre-flight checklist.
 - [Infrastructure and Security](infrastructure.md): Terraform modules, Redis Lua engine, and IAM architecture.
 - [Admin and Developer Onboarding](onboarding.md): Day-1 IdP setup, Setup Wizard, and client rollout.
