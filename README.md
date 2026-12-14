@@ -2,7 +2,8 @@
 
 Antigravity Enterprise Budget Gateway sits between Google Antigravity clients and Vertex AI Model Garden. It enforces hierarchical USD spend caps across users, teams, business units, and organizations without patching IDE binaries, ties developer keys to corporate SSO and offboarding, and scrubs sensitive data from prompts and responses inline with Google Cloud Model Armor.
 
-- **5-scope atomic budgets:** Enforces micro-USD limits in Memorystore Redis with 70% and 85% alerts, 90% auto-downgrade to `gemini-4-hydrogen`, and 100% fail-closed HTTP 429 hard stops.
+- **2-axis budget & velocity governance:** Enforces hierarchical micro-USD caps in Memorystore Redis (`org`, `bu`, `team`, `user`, plus `user_daily` loop guardrails) with 70% and 85% alerts, 90% auto-downgrade to `gemini-4-hydrogen`, and 100% fail-closed HTTP 429 hard stops, while syncing optional TPM, RPM, and concurrency limits natively into LiteLLM OSS Teams and Virtual Keys.
+- **Scope-filtered FinOps & token analytics:** Breaks down every scope (`Org -> BU -> Team -> Engineer`) into separated Uncached Input, Cached Input, Output, and Thinking tokens with exact per-component USD pricing, EOM burn-rate forecasts, 2x daily anomaly detection, prompt-cache and auto-downgrade ROI, and cost-center chargeback CSV exports.
 - **Corporate identity and offboarding:** Connects to Google Cloud Identity, Microsoft Entra ID, generic OIDC providers, or standalone local accounts. Revokes virtual keys automatically on offboarding.
 - **Inline Model Armor SDP:** Scans native Google GenAI prompts and SSE streams regionally using Cloud DLP inspect and de-identify templates.
 - **Split-plane BigQuery telemetry:** Separates metadata-only FinOps usage (`ag_finops`) from CMEK-encrypted, redacted SOC prompt audits (`ag_audit_prompts`).

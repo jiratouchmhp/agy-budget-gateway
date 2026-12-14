@@ -518,3 +518,92 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
     totals,
   };
 }
+
+/**
+ * Best-effort synchronization of a Control Plane Team and its native TPM/RPM/Concurrency
+ * velocity limits into LiteLLM OSS (`/team/update` or `/team/new`).
+ * Returns the synced LiteLLM `team_id` when remote LiteLLM accepted it, or `null` if offline/skipped.
+ */
+export async function syncTeamToLiteLlm(
+  services: AppServices,
+  teamId: string,
+  policyOverride?: BudgetPolicy | null,
+): Promise<string | null> {
+  if (!services.litellmClient.isRemote) {
+    return null;
+  }
+  const team = await services.repo.getTeam(teamId);
+  if (!team) {
+    return null;
+  }
+  const [bu, policy] = await Promise.all([
+    services.repo.getBusinessUnit(team.buId),
+    policyOverride !== undefined
+      ? Promise.resolve(policyOverride)
+      : services.repo.getBudgetPolicy('team', team.teamId),
+  ]);
+  const targetLiteLlmTeamId = team.litellmTeamId || team.teamId;
+  try {
+    const res = await services.litellmClient.syncTeam({
+      teamId: targetLiteLlmTeamId,
+      teamAlias: team.name,
+      orgId: team.orgId,
+      buId: team.buId,
+      costCenter: bu?.costCenter ?? null,
+      tpmLimit: policy?.tpmLimit ?? null,
+      rpmLimit: policy?.rpmLimit ?? null,
+      maxParallelRequests: policy?.maxParallelRequests ?? null,
+    });
+    if (res.synced && team.litellmTeamId !== res.litellmTeamId) {
+      await services.repo.updateTeam(team.teamId, { litellmTeamId: res.litellmTeamId }).catch(() => {});
+    }
+    return res.synced ? res.litellmTeamId : null;
+  } catch (err) {
+    console.warn(
+      `[LiteLLM Team Sync] Non-fatal sync failure for team '${teamId}':`,
+      err instanceof Error ? err.message : String(err),
+    );
+    return null;
+  }
+}
+
+/**
+ * Best-effort propagation of a user's LiteLLM OSS native rate limits (`tpmLimit`, `rpmLimit`,
+ * `maxParallelRequests`) onto all active virtual keys via `POST /key/update`.
+ */
+export async function syncUserKeyLimitsToLiteLlm(
+  services: AppServices,
+  userId: string,
+  policy: BudgetPolicy,
+): Promise<void> {
+  if (!services.litellmClient.isRemote) {
+    return;
+  }
+  const [user, keys] = await Promise.all([
+    services.repo.getUser(userId),
+    services.repo.listIssuedKeys({ userId }),
+  ]);
+  if (!user) return;
+  const activeKeys = keys.filter((k) => !k.revokedAt);
+  if (activeKeys.length === 0) return;
+
+  const syncedTeamId = await syncTeamToLiteLlm(services, user.teamId);
+  await Promise.all(
+    activeKeys.map((k) =>
+      services.litellmClient
+        .updateKeyLimits({
+          keyHash: k.litellmKeyHash,
+          litellmTeamId: syncedTeamId,
+          tpmLimit: policy.tpmLimit ?? null,
+          rpmLimit: policy.rpmLimit ?? null,
+          maxParallelRequests: policy.maxParallelRequests ?? null,
+        })
+        .catch((err) => {
+          console.warn(
+            `[LiteLLM Key Sync] Non-fatal /key/update failure for key '${k.keyId}':`,
+            err instanceof Error ? err.message : String(err),
+          );
+        }),
+    ),
+  );
+}

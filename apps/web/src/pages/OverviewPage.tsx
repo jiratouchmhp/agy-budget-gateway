@@ -41,7 +41,7 @@ interface OverviewPageProps {
   isOrgAdmin?: boolean;
   onboardingCompleted?: boolean;
   onNavigate: (
-    workspace: 'hierarchy' | 'topups' | 'simulator' | 'audit' | 'ops',
+    workspace: 'analytics' | 'hierarchy' | 'topups' | 'simulator' | 'audit' | 'ops',
     opts?: {
       hierarchyStatusFilter?: 'alert' | 'downgraded' | 'blocked';
       auditPlane?: 'finops' | 'soc' | 'alerts';
@@ -189,6 +189,15 @@ export function OverviewPage({
           ) : null}
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            id="overview-open-analytics"
+            onClick={() => onNavigate('analytics')}
+            className="ledger-btn-secondary"
+          >
+            Token &amp; Cost Analytics
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
           {consoleEnabled ? (
             <button
               type="button"

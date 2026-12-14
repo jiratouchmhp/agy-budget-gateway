@@ -35,6 +35,7 @@ import {
   type AppServices,
   type IapIdentity,
 } from './routes/context.js';
+import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerAuthRoutes } from './routes/auth.js';
 import { registerHierarchyRoutes } from './routes/hierarchy.js';
 import { registerIdentityRoutes } from './routes/identity.js';
@@ -680,6 +681,7 @@ export async function buildApp(
   registerOidcSsoRoutes(app, services);
   registerOnboardingRoutes(app, services);
   registerOverviewRoutes(app, services);
+  registerAnalyticsRoutes(app, services);
   registerHierarchyRoutes(app, services);
   registerModelAndOpsRoutes(app, services);
   registerTopUpRoutes(app, services);

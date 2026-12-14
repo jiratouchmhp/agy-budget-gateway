@@ -16,6 +16,8 @@ import type {
   ModelSpendAggregateRow,
   ScopeAggregate,
   ScopeSpendRollup,
+  UsageAnalyticsBucketRow,
+  UsageAnalyticsFilter,
 } from '../db/repository.js';
 
 const GCP_METADATA_TOKEN_URL =
@@ -503,6 +505,94 @@ export class BigQueryTelemetryService {
     }
 
     return { monthlyByUser, dailyByUser, monthlyByTeam, monthlyByBu, monthlyByOrg };
+  }
+
+  public async getUsageAnalyticsBuckets(
+    filter: UsageAnalyticsFilter,
+  ): Promise<UsageAnalyticsBucketRow[]> {
+    if (!this.finopsTable) return [];
+    const projectId = this.finopsTable.split('.')[0];
+    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const params: BqQueryParameter[] = [
+      {
+        name: 'sinceTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.sinceIso },
+      },
+    ];
+
+    if (filter.orgId) {
+      clauses.push('org_id = @orgId');
+      params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = @buId');
+      params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = @teamId');
+      params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
+    }
+    if (filter.userId) {
+      clauses.push('user_id = @userId');
+      params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
+    }
+    if (filter.modelId) {
+      clauses.push('(served_model = @modelId OR requested_model = @modelId)');
+      params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
+    }
+    if (filter.clientSurface) {
+      clauses.push('client_surface = @clientSurface');
+      params.push({
+        name: 'clientSurface',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: filter.clientSurface },
+      });
+    }
+
+    const sql = `
+      SELECT
+        FORMAT_DATE('%Y-%m-%d', DATE(event_ts, 'UTC')) AS usage_date,
+        org_id,
+        bu_id,
+        team_id,
+        user_id,
+        user_email,
+        COALESCE(client_surface, 'antigravity') AS client_surface,
+        requested_model,
+        served_model,
+        budget_action,
+        COUNT(*) AS req_count,
+        SUM(COALESCE(input_tokens, 0)) AS input_tokens,
+        SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
+        SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+        SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
+        SUM(COALESCE(estimated_usd, 0)) AS estimated_usd
+      FROM \`${this.finopsTable}\`
+      WHERE ${clauses.join(' AND ')}
+      GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+      ORDER BY usage_date ASC
+    `;
+
+    const rows = await this.runQuery(projectId, sql, params);
+    return rows.map((r) => ({
+      usageDate: toStr(r.usage_date),
+      orgId: toStr(r.org_id),
+      buId: toStr(r.bu_id),
+      teamId: toStr(r.team_id),
+      userId: toStr(r.user_id),
+      userEmail: toStr(r.user_email),
+      clientSurface: toStr(r.client_surface, 'antigravity'),
+      requestedModel: toStr(r.requested_model),
+      servedModel: toStr(r.served_model),
+      budgetAction: toStr(r.budget_action, 'ALLOW') as BudgetDecision,
+      requestCount: toNum(r.req_count),
+      inputTokens: toNum(r.input_tokens),
+      cachedInputTokens: toNum(r.cached_input_tokens),
+      outputTokens: toNum(r.output_tokens),
+      thinkingTokens: toNum(r.thinking_tokens),
+      estimatedUsd: toNum(r.estimated_usd),
+    }));
   }
 
   public async listFinOpsEvents(filter?: {

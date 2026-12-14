@@ -4,6 +4,7 @@ import type {
   BudgetStatus,
   OpsCapabilities,
   PortalWhoAmIResponse,
+  ScopeType,
 } from '@agy/shared';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Lock, RefreshCw, ShieldAlert } from 'lucide-react';
@@ -32,6 +33,10 @@ import { OnboardingWizardPage } from './pages/OnboardingWizardPage';
 import { OpsSettingsPage } from './pages/OpsSettingsPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { SimulatorPage } from './pages/SimulatorPage';
+import {
+  TokenAnalyticsPage,
+  type AnalyticsInitialScope,
+} from './pages/TokenAnalyticsPage';
 import { TopUpsPage } from './pages/TopUpsPage';
 
 const WORKSPACE_META: Record<WorkspaceId, { title: string; subtitle: string }> = {
@@ -39,6 +44,11 @@ const WORKSPACE_META: Record<WorkspaceId, { title: string; subtitle: string }> =
     title: 'FinOps Overview',
     subtitle:
       'Executive spend telemetry, 1P vs. 3P model mix, cache savings, and Cloud Billing reconciliation.',
+  },
+  analytics: {
+    title: 'Token & Cost Analytics',
+    subtitle:
+      'Scope-filterable FinOps dashboard separating Uncached Input, Cached Input, Output, and Thinking token pricing, burn forecasts, and chargeback showback.',
   },
   hierarchy: {
     title: 'Budget Hierarchy',
@@ -78,6 +88,7 @@ const WORKSPACE_META: Record<WorkspaceId, { title: string; subtitle: string }> =
 
 const VALID_WORKSPACES: WorkspaceId[] = [
   'overview',
+  'analytics',
   'hierarchy',
   'simulator',
   'models',
@@ -140,6 +151,7 @@ export function App() {
   const [mode, setMode] = useState<AppMode>(initial.mode);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>(initial.workspace);
   const [hierarchyFilter, setHierarchyFilter] = useState<'all' | BudgetStatus>('all');
+  const [analyticsScope, setAnalyticsScope] = useState<AnalyticsInitialScope | null>(null);
   const [auditInitialPlane, setAuditInitialPlane] = useState<'finops' | 'soc' | 'alerts'>('finops');
   const [pendingTopupsCount, setPendingTopupsCount] = useState(0);
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -373,6 +385,7 @@ export function App() {
   function handleSelectWorkspace(ws: WorkspaceId) {
     if (ws !== 'hierarchy') setHierarchyFilter('all');
     if (ws !== 'audit') setAuditInitialPlane('finops');
+    if (ws !== 'analytics') setAnalyticsScope(null);
     if (ws === 'simulator' && !showSimulator) return;
     if (ws === 'identity' && !canViewIdentity) return;
     if (ws === 'ops' && !canViewOps) return;
@@ -380,8 +393,14 @@ export function App() {
     setActiveWorkspace(ws);
   }
 
+  function handleInspectScopeUsage(scopeType: ScopeType, scopeId: string) {
+    setAnalyticsScope({ scopeType, scopeId });
+    setMode('admin');
+    setActiveWorkspace('analytics');
+  }
+
   function handleOverviewNavigate(
-    ws: 'hierarchy' | 'topups' | 'simulator' | 'audit' | 'ops',
+    ws: 'analytics' | 'hierarchy' | 'topups' | 'simulator' | 'audit' | 'ops',
     opts?: {
       hierarchyStatusFilter?: 'alert' | 'downgraded' | 'blocked';
       auditPlane?: 'finops' | 'soc' | 'alerts';
@@ -607,11 +626,20 @@ export function App() {
                         onOpenOnboarding={handleOpenOnboarding}
                         onPendingTopupsChange={setPendingTopupsCount}
                       />
+                    ) : effectiveWorkspace === 'analytics' ? (
+                      <TokenAnalyticsPage
+                        capabilities={capabilities}
+                        userRole={userRole}
+                        userTeamId={userTeamId}
+                        initialScope={analyticsScope}
+                      />
                     ) : effectiveWorkspace === 'hierarchy' ? (
                       <HierarchyPage
                         initialStatusFilter={hierarchyFilter}
                         userRole={userRole}
                         userTeamId={userTeamId}
+                        operatorEmail={whoAmI?.user?.email}
+                        onInspectUsage={handleInspectScopeUsage}
                       />
                     ) : effectiveWorkspace === 'simulator' && showSimulator ? (
                       <SimulatorPage

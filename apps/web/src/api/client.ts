@@ -64,6 +64,7 @@ import type {
   Team,
   TokenExchangeInput,
   TokenExchangeResponse,
+  TokenUsageAnalyticsResponse,
   TopUpRequest,
   TopUpScopeType,
   TopUpStatus,
@@ -78,6 +79,7 @@ import type {
   UpdateTeamInput,
   UpdateUserInput,
   UpsertBudgetPolicyInput,
+  UsageTimeRange,
   User,
   UserNode,
   UserRole,
@@ -183,6 +185,29 @@ export async function getCapabilities(): Promise<OpsCapabilities> {
 
 export async function getOverview(): Promise<OverviewStats> {
   return requestJson<OverviewStats>('/api/v1/overview');
+}
+
+export interface UsageAnalyticsParams {
+  scopeType?: ScopeType;
+  scopeId?: string;
+  range?: UsageTimeRange;
+  provider?: 'all' | 'google' | 'anthropic' | 'openai' | 'xai';
+  modelId?: string;
+  clientSurface?: string;
+}
+
+export async function getUsageAnalytics(
+  params?: UsageAnalyticsParams,
+): Promise<TokenUsageAnalyticsResponse> {
+  const qs = toQueryString({
+    scopeType: params?.scopeType,
+    scopeId: params?.scopeId,
+    range: params?.range,
+    provider: params?.provider,
+    modelId: params?.modelId,
+    clientSurface: params?.clientSurface,
+  });
+  return requestJson<TokenUsageAnalyticsResponse>(`/api/v1/analytics/usage${qs}`);
 }
 
 // ---------------------------------------------------------------------------

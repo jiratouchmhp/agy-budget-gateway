@@ -16,6 +16,8 @@ import {
   buildHierarchyTree,
   getAuthenticatedUser,
   parseOrReply,
+  syncTeamToLiteLlm,
+  syncUserKeyLimitsToLiteLlm,
   type AppServices,
 } from './context.js';
 
@@ -113,7 +115,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       updatedBy: 'ops-admin',
     });
     await services.budgetEngine.syncPolicyToRedis(policy);
-    return reply.code(201).send({ team, policy });
+    await syncTeamToLiteLlm(services, team.teamId, policy);
+    const refreshedTeam = (await services.repo.getTeam(team.teamId)) ?? team;
+    return reply.code(201).send({ team: refreshedTeam, policy });
   });
 
   app.patch<{ Params: { teamId: string } }>('/api/v1/hierarchy/teams/:teamId', async (req, reply) => {
@@ -129,7 +133,8 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     if (!updated) {
       return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
     }
-    return updated;
+    await syncTeamToLiteLlm(services, updated.teamId);
+    return (await services.repo.getTeam(updated.teamId)) ?? updated;
   });
 
   // User CRUD
@@ -267,6 +272,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
 
       const policy = await services.repo.upsertBudgetPolicy(scopeParsed, scopeId, input);
       await services.budgetEngine.syncPolicyToRedis(policy);
+      if (scopeParsed === 'team') {
+        await syncTeamToLiteLlm(services, scopeId, policy);
+      } else if (scopeParsed === 'user') {
+        await syncUserKeyLimitsToLiteLlm(services, scopeId, policy);
+      }
       return policy;
     },
   );

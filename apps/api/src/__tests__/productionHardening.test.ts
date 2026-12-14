@@ -14,6 +14,7 @@ import {
   ModelLiveTestResponseSchema,
   OpsCapabilitiesSchema,
   computeCostBreakdown,
+  computeDowngradeSavingsMicroUsd,
   isSafeHttpsIssuerUrl,
   resolveModelAlias,
   type TraceDetailResponse,
@@ -3779,6 +3780,442 @@ describe('Production Hardening', () => {
         const devTopups = devTopupsList.json().topups as Array<{ requesterUserId: string }>;
         expect(devTopups.length).toBe(1);
         expect(devTopups.every((t) => t.requesterUserId === devPlat.userId)).toBe(true);
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  describe('FinOps Token Analytics, 4-Way Cost Separation & LiteLLM Native Sync', () => {
+    it('computes exact 4-way token costs (input, cached, output, thinking) and 90% auto-downgrade savings', () => {
+      const bd = computeCostBreakdown({
+        modelId: 'gemini-4-neon',
+        inputTokens: 1_000_000, // 400k cached + 600k uncached
+        cachedTokens: 400_000,
+        outputTokens: 200_000,
+        thinkingTokens: 100_000,
+      });
+
+      expect(bd.billableInputTokens).toBe(600_000);
+      expect(bd.cachedInputTokens).toBe(400_000);
+      expect(bd.outputTokens).toBe(200_000);
+      expect(bd.thinkingTokens).toBe(100_000);
+      // gemini-4-neon: $3/1M input, $0.15/1M cached, $15/1M output/thinking
+      expect(bd.inputCostUsd).toBeCloseTo(1.8, 5);
+      expect(bd.cachedInputCostUsd).toBeCloseTo(0.06, 5);
+      expect(bd.outputCostUsd).toBeCloseTo(3.0, 5);
+      expect(bd.thinkingCostUsd).toBeCloseTo(1.5, 5);
+      expect(
+        bd.inputCostUsd + bd.cachedInputCostUsd + bd.outputCostUsd + bd.thinkingCostUsd,
+      ).toBeCloseTo(bd.costUsd, 5);
+      // Cache savings = 400k * ($3.00 - $0.15) / 1M = $1.14
+      expect(bd.cacheSavingsUsd).toBeCloseTo(1.14, 5);
+
+      const savedMicro = computeDowngradeSavingsMicroUsd({
+        requestedModel: 'gemini-4-neon',
+        servedModel: 'gemini-4-hydrogen',
+        inputTokens: 1_000_000,
+        cachedTokens: 400_000,
+        outputTokens: 200_000,
+        thinkingTokens: 100_000,
+      });
+      // gemini-4-hydrogen is exactly half the rate of gemini-4-neon across all 4 components ($3.18 vs $6.36)
+      expect(savedMicro / 1_000_000).toBeCloseTo(3.18, 4);
+    });
+
+    it('syncs LiteLLM OSS teams (/team/update -> /team/new), updates key limits, and forwards native rate limits + tags on /key/generate', async () => {
+      const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+      const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = init?.method ?? 'GET';
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        calls.push({ url, method, body });
+
+        if (url.endsWith('/team/update')) {
+          return new Response(JSON.stringify({ detail: "Team doesn't exist" }), { status: 404 });
+        }
+        if (url.endsWith('/team/new')) {
+          return new Response(JSON.stringify({ team_id: 'team-platform' }), { status: 200 });
+        }
+        if (url.endsWith('/key/update')) {
+          return new Response(JSON.stringify({ key: 'hash-123' }), { status: 200 });
+        }
+        if (url.endsWith('/key/generate')) {
+          return new Response(
+            JSON.stringify({ key: 'sk-litellm-native-limits-1234', token: 'hash-native' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/team/list')) {
+          return new Response(JSON.stringify([{ team_id: 'team-platform' }]), { status: 200 });
+        }
+        if (url.includes('/user/daily/activity/aggregated')) {
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  date: '2026-12-14',
+                  metrics: {
+                    spend: 1.25,
+                    prompt_tokens: 10000,
+                    completion_tokens: 2500,
+                    cache_read_input_tokens: 4000,
+                    prompt_caching_savings_spend: 0.08,
+                    api_requests: 12,
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as unknown as FetchImpl;
+
+      const client = new LiteLlmClient(
+        loadConfig({
+          litellmInternalUrl: 'http://litellm:4000',
+          litellmMasterKey: 'sk-master',
+        }),
+        { fetchImpl: mockFetch },
+      );
+
+      const synced = await client.syncTeam({
+        teamId: 'team-platform',
+        teamAlias: 'Platform Engineering',
+        orgId: 'org-acme',
+        buId: 'bu-eng',
+        costCenter: 'CC-4001',
+        tpmLimit: 250_000,
+        rpmLimit: 120,
+        maxParallelRequests: 10,
+      });
+      expect(synced).toEqual({ synced: true, litellmTeamId: 'team-platform' });
+
+      await client.updateKeyLimits({
+        keyHash: 'hash-123',
+        litellmTeamId: 'team-platform',
+        tpmLimit: 100_000,
+        rpmLimit: 30,
+        maxParallelRequests: 4,
+      });
+
+      const gen = await client.generateKey({
+        user: TEST_USER,
+        alias: 'native-test',
+        authPhase: 'phase1_portal',
+        durationSeconds: 3600,
+        litellmTeamId: 'team-platform',
+        tpmLimit: 100_000,
+        rpmLimit: 30,
+        maxParallelRequests: 4,
+      });
+      expect(gen.keyHash).toBe('hash-native');
+
+      const summary = await client.getNativeActivitySummary('2026-12-01', '2026-12-14');
+      expect(summary.connected).toBe(true);
+      expect(summary.syncedTeamsCount).toBe(1);
+      expect(summary.litellmSpendUsd).toBe(1.25);
+      expect(summary.litellmCacheReadTokens).toBe(4000);
+      expect(summary.litellmRequests).toBe(12);
+
+      const teamNewCall = calls.find((c) => c.url.endsWith('/team/new'));
+      expect(teamNewCall?.body).toMatchObject({
+        team_id: 'team-platform',
+        tpm_limit: 250_000,
+        rpm_limit: 120,
+        max_parallel_requests: 10,
+      });
+
+      const keyGenCall = calls.find((c) => c.url.endsWith('/key/generate'));
+      expect(keyGenCall?.body).toMatchObject({
+        team_id: 'team-platform',
+        tpm_limit: 100_000,
+        rpm_limit: 30,
+        max_parallel_requests: 4,
+      });
+      // LiteLLM OSS rejects `tags` with HTTP 403 (Enterprise-only); verify we never send it
+      expect(keyGenCall?.body?.tags).toBeUndefined();
+    });
+
+    it('serves scope-filtered /api/v1/analytics/usage with 4-way pricing, downgrade ROI, anomaly detection, policy rate-limit round-trip, and strict RBAC', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-finops-analytics-'));
+      tempDirs.push(tmpDir);
+      const sqlitePath = path.join(tmpDir, 'control-plane.db');
+
+      const { app, services } = await buildApp({
+        sqlitePath,
+        redisUrl: '',
+        litellmInternalUrl: '',
+        authMode: 'gcp_identity',
+        trustIapHeaders: true,
+        seedMode: 'bootstrap',
+        bootstrapAdminEmail: 'admin@company.example.com',
+        webDistDir: path.join(tmpDir, 'no-web'),
+      });
+
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:admin@company.example.com',
+        };
+        const treeRes = await app.inject({ method: 'GET', url: '/api/v1/hierarchy', headers: adminHeaders });
+        expect(treeRes.statusCode).toBe(200);
+        const org = treeRes.json().organizations[0];
+        const bu = org.businessUnits[0];
+        const teamPlat = bu.teams.find((t: { teamId: string }) => t.teamId === 'team-platform') ?? bu.teams[0];
+        const teamProd = bu.teams.find((t: { teamId: string }) => t.teamId === 'team-product') ?? bu.teams[1];
+
+        const createUser = async (
+          email: string,
+          displayName: string,
+          teamId: string,
+          role: 'developer' | 'team_manager' | 'finops_viewer',
+        ) => {
+          const user = await services.repo.createUser({
+            email,
+            displayName,
+            orgId: org.orgId,
+            buId: bu.buId,
+            teamId,
+            role,
+            status: 'active',
+            idpProvider: 'gcp_cloud_identity',
+          });
+          await services.repo.upsertBudgetPolicy('user', user.userId, {
+            monthlyUsdLimit: 100,
+            dailyUsdLimit: 25,
+            updatedBy: 'test',
+          });
+          return user;
+        };
+
+        const devPlat = await createUser('dev-plat@company.example.com', 'Dev Plat', teamPlat.teamId, 'developer');
+        const mgrProd = await createUser('mgr-prod@company.example.com', 'Mgr Prod', teamProd.teamId, 'team_manager');
+        const devProd = await createUser('dev-prod@company.example.com', 'Dev Prod', teamProd.teamId, 'developer');
+        await createUser('finops@company.example.com', 'FinOps Viewer', teamPlat.teamId, 'finops_viewer');
+
+        // Persist LiteLLM native TPM/RPM/Parallel limits on team policy and verify round-trip
+        const putTeamPolicy = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/budgets/team/${teamPlat.teamId}`,
+          headers: adminHeaders,
+          payload: {
+            monthlyUsdLimit: 500,
+            dailyUsdLimit: null,
+            alertPct1: 70,
+            alertPct2: 85,
+            downgradePct: 90,
+            hardStopPct: 100,
+            tpmLimit: 300_000,
+            rpmLimit: 90,
+            maxParallelRequests: 12,
+          },
+        });
+        expect(putTeamPolicy.statusCode).toBe(200);
+        expect(putTeamPolicy.json().tpmLimit).toBe(300_000);
+        expect(putTeamPolicy.json().rpmLimit).toBe(90);
+        expect(putTeamPolicy.json().maxParallelRequests).toBe(12);
+
+        // Seed multi-day usage events directly in SQLite so we test 4-way pricing, downgrade ROI, and 2x anomaly detection
+        const now = new Date();
+        const todayIso = now.toISOString();
+        const daysAgoIso = (d: number) =>
+          new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - d, 10, 0, 0)).toISOString();
+
+        // Low baseline for past 3 days (~$0.45/day)
+        for (const d of [1, 2, 3]) {
+          await services.repo.insertFinOpsEvent({
+            eventId: `evt-base-${d}`,
+            requestId: `req-base-${d}`,
+            traceId: `trace-base-${d}`,
+            eventTs: daysAgoIso(d),
+            orgId: org.orgId,
+            buId: bu.buId,
+            teamId: teamPlat.teamId,
+            userId: devPlat.userId,
+            userEmail: devPlat.email,
+            clientSurface: 'agy-cli',
+            requestedModel: 'gemini-4-hydrogen',
+            servedModel: 'gemini-4-hydrogen',
+            provider: 'google',
+            budgetAction: 'ALLOW',
+            triggeredScope: null,
+            wasDowngraded: false,
+            inputTokens: 100_000,
+            cachedInputTokens: 50_000,
+            outputTokens: 30_000,
+            thinkingTokens: 10_000,
+            costMicroUsd: 450_000,
+            estimatedUsd: 0.45,
+            cacheSavingsUsd: 0.07125,
+            latencyMs: 500,
+            httpStatus: 200,
+          });
+        }
+
+        // Today spike: devPlat downgraded call (neon -> hydrogen) + devProd frontier call (carbon)
+        await services.repo.insertFinOpsEvent({
+          eventId: 'evt-today-downgrade',
+          requestId: 'req-today-downgrade',
+          traceId: 'trace-today-downgrade',
+          eventTs: todayIso,
+          orgId: org.orgId,
+          buId: bu.buId,
+          teamId: teamPlat.teamId,
+          userId: devPlat.userId,
+          userEmail: devPlat.email,
+          clientSurface: 'agy-cli',
+          requestedModel: 'gemini-4-neon',
+          servedModel: 'gemini-4-hydrogen',
+          provider: 'google',
+          budgetAction: 'DOWNGRADE',
+          triggeredScope: 'team',
+          wasDowngraded: true,
+          inputTokens: 400_000,
+          cachedInputTokens: 200_000,
+          outputTokens: 100_000,
+          thinkingTokens: 50_000,
+          costMicroUsd: 1_440_000,
+          estimatedUsd: 1.44,
+          cacheSavingsUsd: 0.285,
+          latencyMs: 620,
+          httpStatus: 200,
+        });
+
+        await services.repo.insertFinOpsEvent({
+          eventId: 'evt-today-prod',
+          requestId: 'req-today-prod',
+          traceId: 'trace-today-prod',
+          eventTs: todayIso,
+          orgId: org.orgId,
+          buId: bu.buId,
+          teamId: teamProd.teamId,
+          userId: devProd.userId,
+          userEmail: devProd.email,
+          clientSurface: 'vscode',
+          requestedModel: 'gemini-4-carbon',
+          servedModel: 'gemini-4-carbon',
+          provider: 'google',
+          budgetAction: 'ALLOW',
+          triggeredScope: null,
+          wasDowngraded: false,
+          inputTokens: 250_000,
+          cachedInputTokens: 100_000,
+          outputTokens: 80_000,
+          thinkingTokens: 40_000,
+          costMicroUsd: 3_020_000,
+          estimatedUsd: 3.02,
+          cacheSavingsUsd: 0.38,
+          latencyMs: 910,
+          httpStatus: 200,
+        });
+
+        // 1. Org-wide analytics as finops_viewer
+        const finopsHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:finops@company.example.com',
+        };
+        const orgRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/usage?scopeType=org&range=30d',
+          headers: finopsHeaders,
+        });
+        expect(orgRes.statusCode).toBe(200);
+        const orgData = orgRes.json();
+        expect(orgData.scope.scopeType).toBe('org');
+        expect(orgData.summary.requestCount).toBe(5);
+        expect(orgData.summary.downgradedCount).toBe(1);
+        expect(orgData.summary.cachedInputTokens).toBe(450_000);
+        expect(orgData.summary.thinkingTokens).toBe(120_000);
+        expect(orgData.summary.inputCostUsd).toBeGreaterThan(0);
+        expect(orgData.summary.cachedInputCostUsd).toBeGreaterThan(0);
+        expect(orgData.summary.outputCostUsd).toBeGreaterThan(0);
+        expect(orgData.summary.thinkingCostUsd).toBeGreaterThan(0);
+        expect(
+          orgData.summary.inputCostUsd +
+            orgData.summary.cachedInputCostUsd +
+            orgData.summary.outputCostUsd +
+            orgData.summary.thinkingCostUsd,
+        ).toBeCloseTo(orgData.summary.totalUsd, 3);
+        expect(orgData.summary.cacheSavingsUsd).toBeGreaterThan(0);
+        expect(orgData.summary.downgradeSavingsUsd).toBeGreaterThan(1.0);
+        // Today ($4.46) vs rolling 7d baseline (~$0.45) -> anomalyDetected = true!
+        expect(orgData.forecast.anomalyDetected).toBe(true);
+        expect(orgData.forecast.anomalyRatio).toBeGreaterThanOrEqual(2.0);
+        expect(orgData.bySurface.map((s: { clientSurface: string }) => s.clientSurface).sort()).toEqual([
+          'agy-cli',
+          'vscode',
+        ]);
+
+        // 2. Team-scoped query returns persisted TPM/RPM/Parallel limits and member rows
+        const teamRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/analytics/usage?scopeType=team&scopeId=${teamPlat.teamId}&range=30d`,
+          headers: adminHeaders,
+        });
+        expect(teamRes.statusCode).toBe(200);
+        const teamData = teamRes.json();
+        expect(teamData.scope.tpmLimit).toBe(300_000);
+        expect(teamData.scope.rpmLimit).toBe(90);
+        expect(teamData.scope.maxParallelRequests).toBe(12);
+        expect(teamData.summary.requestCount).toBe(4);
+        expect(teamData.childScopeType).toBe('user');
+
+        // 3. Strict RBAC: developer locked to self
+        const devPlatHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:dev-plat@company.example.com',
+        };
+        const devOwn = await app.inject({
+          method: 'GET',
+          url: `/api/v1/analytics/usage?scopeType=user&scopeId=${devPlat.userId}&range=30d`,
+          headers: devPlatHeaders,
+        });
+        expect(devOwn.statusCode).toBe(200);
+        expect(devOwn.json().summary.requestCount).toBe(4);
+
+        const devOther = await app.inject({
+          method: 'GET',
+          url: `/api/v1/analytics/usage?scopeType=user&scopeId=${devProd.userId}&range=30d`,
+          headers: devPlatHeaders,
+        });
+        expect(devOther.statusCode).toBe(403);
+        expect(devOther.json().code).toBe('FORBIDDEN_USER_SCOPE');
+
+        const devOrg = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/usage?scopeType=org&range=30d',
+          headers: devPlatHeaders,
+        });
+        expect(devOrg.statusCode).toBe(403);
+
+        // 4. Strict RBAC: team_manager locked to own team & own members
+        const mgrProdHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:mgr-prod@company.example.com',
+        };
+        const mgrOwnTeam = await app.inject({
+          method: 'GET',
+          url: `/api/v1/analytics/usage?scopeType=team&scopeId=${teamProd.teamId}&range=30d`,
+          headers: mgrProdHeaders,
+        });
+        expect(mgrOwnTeam.statusCode).toBe(200);
+        expect(mgrOwnTeam.json().summary.requestCount).toBe(1);
+
+        const mgrOwnMember = await app.inject({
+          method: 'GET',
+          url: `/api/v1/analytics/usage?scopeType=user&scopeId=${devProd.userId}&range=30d`,
+          headers: mgrProdHeaders,
+        });
+        expect(mgrOwnMember.statusCode).toBe(200);
+
+        for (const forbiddenUrl of [
+          '/api/v1/analytics/usage?scopeType=org&range=30d',
+          `/api/v1/analytics/usage?scopeType=bu&scopeId=${bu.buId}&range=30d`,
+          `/api/v1/analytics/usage?scopeType=team&scopeId=${teamPlat.teamId}&range=30d`,
+          `/api/v1/analytics/usage?scopeType=user&scopeId=${devPlat.userId}&range=30d`,
+        ]) {
+          const forbidden = await app.inject({ method: 'GET', url: forbiddenUrl, headers: mgrProdHeaders });
+          expect(forbidden.statusCode).toBe(403);
+          expect(forbidden.json().code).toBe('FORBIDDEN_TEAM_SCOPE');
+        }
       } finally {
         await app.close();
       }

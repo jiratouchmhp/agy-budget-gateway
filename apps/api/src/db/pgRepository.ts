@@ -60,6 +60,8 @@ import {
   type ModelSpendAggregateRow,
   type ScopeAggregate,
   type ScopeSpendRollup,
+  type UsageAnalyticsBucketRow,
+  type UsageAnalyticsFilter,
 } from './repository.js';
 
 type PgRow = Record<string, unknown>;
@@ -177,6 +179,12 @@ function mapPolicyRow(r: PgRow): BudgetPolicy {
     tempTopupUsd: toNum(r.temp_topup_usd, 0),
     tempTopupExpiresAt: toNullIso(r.temp_topup_expires_at),
     resetTimezone: String(r.reset_timezone ?? 'UTC'),
+    tpmLimit: r.tpm_limit === null || r.tpm_limit === undefined ? null : toNum(r.tpm_limit),
+    rpmLimit: r.rpm_limit === null || r.rpm_limit === undefined ? null : toNum(r.rpm_limit),
+    maxParallelRequests:
+      r.max_parallel_requests === null || r.max_parallel_requests === undefined
+        ? null
+        : toNum(r.max_parallel_requests),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -673,10 +681,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         temp_topup_usd         NUMERIC(12, 4) NOT NULL DEFAULT 0,
         temp_topup_expires_at  TIMESTAMPTZ,
         reset_timezone         TEXT NOT NULL DEFAULT 'UTC',
+        tpm_limit              INT,
+        rpm_limit              INT,
+        max_parallel_requests  INT,
         updated_by             TEXT,
         updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (scope_type, scope_id)
       );
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS tpm_limit INT;
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS rpm_limit INT;
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS max_parallel_requests INT;
 
       CREATE TABLE IF NOT EXISTS model_catalog (
         model_id                   TEXT PRIMARY KEY,
@@ -1180,9 +1194,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `INSERT INTO budget_policies (
          policy_id, scope_type, scope_id, monthly_usd_limit, daily_usd_limit,
          alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
-         temp_topup_usd, temp_topup_expires_at, reset_timezone, updated_by, updated_at
+         temp_topup_usd, temp_topup_expires_at, reset_timezone,
+         tpm_limit, rpm_limit, max_parallel_requests, updated_by, updated_at
        ) VALUES (
-         $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12::timestamptz, $13, $14, NOW()
+         $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12::timestamptz, $13,
+         $14, $15, $16, $17, NOW()
        )
        ON CONFLICT (scope_type, scope_id) DO UPDATE SET
          monthly_usd_limit = EXCLUDED.monthly_usd_limit,
@@ -1195,6 +1211,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          temp_topup_usd = EXCLUDED.temp_topup_usd,
          temp_topup_expires_at = EXCLUDED.temp_topup_expires_at,
          reset_timezone = EXCLUDED.reset_timezone,
+         tpm_limit = EXCLUDED.tpm_limit,
+         rpm_limit = EXCLUDED.rpm_limit,
+         max_parallel_requests = EXCLUDED.max_parallel_requests,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -1218,6 +1237,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           ? input.tempTopupExpiresAt
           : (existing?.tempTopupExpiresAt ?? null),
         input.resetTimezone ?? existing?.resetTimezone ?? 'UTC',
+        input.tpmLimit !== undefined ? input.tpmLimit : (existing?.tpmLimit ?? null),
+        input.rpmLimit !== undefined ? input.rpmLimit : (existing?.rpmLimit ?? null),
+        input.maxParallelRequests !== undefined
+          ? input.maxParallelRequests
+          : (existing?.maxParallelRequests ?? null),
         input.updatedBy ?? existing?.updatedBy ?? 'ops-admin',
       ],
     );
@@ -2147,6 +2171,66 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       outputTokens: toNum(r.output_tokens),
       costMicroUsd: toNum(r.cost_micro),
       cacheSavingsUsd: toNum(r.cache_savings_usd),
+    }));
+  }
+
+  public async getUsageAnalyticsBuckets(
+    filter: UsageAnalyticsFilter,
+  ): Promise<UsageAnalyticsBucketRow[]> {
+    const clauses: string[] = ['event_ts >= $1::timestamptz'];
+    const args: unknown[] = [filter.sinceIso];
+    const addParam = (val: unknown): string => {
+      args.push(val);
+      return `$${args.length}`;
+    };
+
+    if (filter.orgId) clauses.push(`org_id = ${addParam(filter.orgId)}`);
+    if (filter.buId) clauses.push(`bu_id = ${addParam(filter.buId)}`);
+    if (filter.teamId) clauses.push(`team_id = ${addParam(filter.teamId)}`);
+    if (filter.userId) clauses.push(`user_id = ${addParam(filter.userId)}`);
+    if (filter.modelId) {
+      const p = addParam(filter.modelId);
+      clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
+    }
+    if (filter.clientSurface) {
+      clauses.push(`client_surface = ${addParam(filter.clientSurface)}`);
+    }
+
+    const res = await this.query(
+      `SELECT TO_CHAR(event_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS usage_date,
+              org_id, bu_id, team_id, user_id, user_email,
+              COALESCE(client_surface, 'antigravity') AS client_surface,
+              requested_model, served_model, budget_action,
+              COUNT(*)::int AS req_count,
+              COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+              COALESCE(SUM(cached_input_tokens), 0)::bigint AS cached_input_tokens,
+              COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+              COALESCE(SUM(thinking_tokens), 0)::bigint AS thinking_tokens,
+              COALESCE(SUM(estimated_usd), 0)::double precision AS estimated_usd
+       FROM finops_events
+       WHERE ${clauses.join(' AND ')}
+       GROUP BY 1, org_id, bu_id, team_id, user_id, user_email, client_surface, requested_model, served_model, budget_action
+       ORDER BY usage_date ASC`,
+      args,
+    );
+
+    return res.rows.map((r) => ({
+      usageDate: String(r.usage_date),
+      orgId: String(r.org_id),
+      buId: String(r.bu_id),
+      teamId: String(r.team_id),
+      userId: String(r.user_id),
+      userEmail: String(r.user_email),
+      clientSurface: String(r.client_surface ?? 'antigravity'),
+      requestedModel: String(r.requested_model),
+      servedModel: String(r.served_model),
+      budgetAction: String(r.budget_action ?? 'ALLOW') as BudgetDecision,
+      requestCount: toNum(r.req_count),
+      inputTokens: toNum(r.input_tokens),
+      cachedInputTokens: toNum(r.cached_input_tokens),
+      outputTokens: toNum(r.output_tokens),
+      thinkingTokens: toNum(r.thinking_tokens),
+      estimatedUsd: toNum(r.estimated_usd),
     }));
   }
 

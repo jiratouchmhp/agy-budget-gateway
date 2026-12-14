@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { AuthPhase, User } from '@agy/shared';
+import type { AuthPhase, LiteLlmNativeSyncSummary, User } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 
 export interface GenerateVirtualKeyInput {
@@ -7,6 +7,33 @@ export interface GenerateVirtualKeyInput {
   alias: string;
   authPhase: AuthPhase;
   durationSeconds: number;
+  /** Optional synced LiteLLM native team_id (only attached after ensuring team exists in LiteLLM). */
+  litellmTeamId?: string | null;
+  /** Optional LiteLLM OSS native token-per-minute velocity cap. */
+  tpmLimit?: number | null;
+  /** Optional LiteLLM OSS native requests-per-minute velocity cap. */
+  rpmLimit?: number | null;
+  /** Optional LiteLLM OSS native concurrent request cap (enforced on Virtual Keys). */
+  maxParallelRequests?: number | null;
+}
+
+export interface SyncLiteLlmTeamInput {
+  teamId: string;
+  teamAlias: string;
+  orgId: string;
+  buId: string;
+  costCenter?: string | null;
+  tpmLimit?: number | null;
+  rpmLimit?: number | null;
+  maxParallelRequests?: number | null;
+}
+
+export interface UpdateVirtualKeyLimitsInput {
+  keyHash: string;
+  litellmTeamId?: string | null;
+  tpmLimit?: number | null;
+  rpmLimit?: number | null;
+  maxParallelRequests?: number | null;
 }
 
 export interface GeneratedVirtualKey {
@@ -273,6 +300,212 @@ export class LiteLlmClient {
     return firstRes;
   }
 
+  private async getLiteLlm(endpointPath: string, timeoutMs: number): Promise<Response> {
+    const url = `${this.config.litellmInternalUrl}${endpointPath}`;
+    const execute = async (): Promise<Response> => {
+      const headers = await this.buildRequestHeaders();
+      try {
+        return await this.fetchImpl(url, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        if (err instanceof LiteLlmUpstreamError) throw err;
+        const timedOut = isTimeoutError(err);
+        throw new LiteLlmUpstreamError(
+          `LiteLLM GET ${endpointPath} ${timedOut ? 'timed out' : 'request failed'}: ${err instanceof Error ? err.message : String(err)}`,
+          timedOut ? 504 : 502,
+          timedOut ? 'LITELLM_TIMEOUT' : 'LITELLM_UNREACHABLE',
+        );
+      }
+    };
+
+    const firstRes = await execute();
+    if (
+      (firstRes.status === 401 || firstRes.status === 403) &&
+      this.config.litellmIamAudience.trim().length > 0
+    ) {
+      await firstRes.text().catch(() => '');
+      this.invalidateCachedIdToken();
+      return execute();
+    }
+    return firstRes;
+  }
+
+  /**
+   * Synchronizes a Control Plane Team into LiteLLM OSS native Teams (`/team/update` or `/team/new`)
+   * so LiteLLM enforces team-level Redis TPM/RPM/concurrency limits and records native `/team/daily/activity`.
+   */
+  public async syncTeam(input: SyncLiteLlmTeamInput): Promise<{ synced: boolean; litellmTeamId: string }> {
+    if (!this.isRemote) {
+      return { synced: false, litellmTeamId: input.teamId };
+    }
+    const payload: Record<string, unknown> = {
+      team_id: input.teamId,
+      team_alias: input.teamAlias,
+      tpm_limit: input.tpmLimit ?? null,
+      rpm_limit: input.rpmLimit ?? null,
+      max_parallel_requests: input.maxParallelRequests ?? null,
+      metadata: {
+        org_id: input.orgId,
+        bu_id: input.buId,
+        team_id: input.teamId,
+        ...(input.costCenter ? { cost_center: input.costCenter } : {}),
+      },
+    };
+
+    const updateRes = await this.postLiteLlm('/team/update', payload, 6_000);
+    if (updateRes.ok) {
+      return { synced: true, litellmTeamId: input.teamId };
+    }
+    const updateBody = await updateRes.text().catch(() => '');
+    // Create the team when LiteLLM reports it does not exist yet
+    if (updateRes.status === 400 || updateRes.status === 404 || /not found|doesn't exist|does not exist/i.test(updateBody)) {
+      const createRes = await this.postLiteLlm('/team/new', payload, 6_000);
+      if (createRes.ok) {
+        return { synced: true, litellmTeamId: input.teamId };
+      }
+      const createBody = await createRes.text().catch(() => '');
+      if (createRes.status === 409 || /already exists|unique/i.test(createBody)) {
+        return { synced: true, litellmTeamId: input.teamId };
+      }
+      throw new LiteLlmUpstreamError(
+        `LiteLLM /team/new failed (${createRes.status}): ${createBody.slice(0, 200)}`,
+        502,
+        'LITELLM_TEAM_SYNC_FAILED',
+      );
+    }
+
+    throw new LiteLlmUpstreamError(
+      `LiteLLM /team/update failed (${updateRes.status}): ${updateBody.slice(0, 200)}`,
+      502,
+      'LITELLM_TEAM_SYNC_FAILED',
+    );
+  }
+
+  /**
+   * Updates native LiteLLM OSS rate limits (`tpm_limit`, `rpm_limit`, `max_parallel_requests`)
+   * on an existing issued virtual key via `POST /key/update`.
+   */
+  public async updateKeyLimits(input: UpdateVirtualKeyLimitsInput): Promise<void> {
+    if (!this.isRemote) {
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      key: input.keyHash,
+      tpm_limit: input.tpmLimit ?? null,
+      rpm_limit: input.rpmLimit ?? null,
+      max_parallel_requests: input.maxParallelRequests ?? null,
+    };
+    if (input.litellmTeamId) {
+      payload.team_id = input.litellmTeamId;
+    }
+    const res = await this.postLiteLlm('/key/update', payload, 5_000);
+    if (res.ok || res.status === 404) {
+      return;
+    }
+    const bodyText = await res.text().catch(() => '');
+    throw new LiteLlmUpstreamError(
+      `LiteLLM /key/update failed (${res.status}): ${bodyText.slice(0, 200)}`,
+      502,
+      'LITELLM_KEY_UPDATE_FAILED',
+    );
+  }
+
+  /**
+   * Read-only cross-check of LiteLLM OSS native Teams (`/team/list`) and daily activity
+   * (`/user/daily/activity/aggregated`) for FinOps diagnostics. Never throws on transient failure.
+   */
+  public async getNativeActivitySummary(
+    startDate: string,
+    endDate: string,
+  ): Promise<LiteLlmNativeSyncSummary> {
+    if (!this.isRemote) {
+      return {
+        connected: false,
+        syncedTeamsCount: 0,
+        litellmSpendUsd: null,
+        litellmPromptTokens: null,
+        litellmCompletionTokens: null,
+        litellmCacheReadTokens: null,
+        litellmCacheSavingsUsd: null,
+        litellmRequests: null,
+      };
+    }
+
+    try {
+      const qs = `start_date=${encodeURIComponent(startDate)}&end_date=${encodeURIComponent(endDate)}`;
+      const [teamsRes, actRes] = await Promise.all([
+        this.getLiteLlm('/team/list', 5_000).catch(() => null),
+        this.getLiteLlm(`/user/daily/activity/aggregated?${qs}`, 8_000).catch(() => null),
+      ]);
+
+      let syncedTeamsCount = 0;
+      if (teamsRes && teamsRes.ok) {
+        const teamsPayload = (await teamsRes.json().catch(() => [])) as unknown;
+        if (Array.isArray(teamsPayload)) {
+          syncedTeamsCount = teamsPayload.length;
+        }
+      }
+
+      if (!actRes || !actRes.ok) {
+        return {
+          connected: Boolean(teamsRes?.ok),
+          syncedTeamsCount,
+          litellmSpendUsd: null,
+          litellmPromptTokens: null,
+          litellmCompletionTokens: null,
+          litellmCacheReadTokens: null,
+          litellmCacheSavingsUsd: null,
+          litellmRequests: null,
+        };
+      }
+
+      const actPayload = (await actRes.json().catch(() => ({}))) as {
+        results?: Array<{ metrics?: Record<string, unknown> }>;
+      };
+      let spend = 0;
+      let promptTokens = 0;
+      let completionTokens = 0;
+      let cacheReadTokens = 0;
+      let cacheSavingsUsd = 0;
+      let requests = 0;
+
+      for (const day of actPayload.results ?? []) {
+        const m = day?.metrics ?? {};
+        spend += Number(m.spend ?? 0) || 0;
+        promptTokens += Number(m.prompt_tokens ?? 0) || 0;
+        completionTokens += Number(m.completion_tokens ?? 0) || 0;
+        cacheReadTokens += Number(m.cache_read_input_tokens ?? 0) || 0;
+        cacheSavingsUsd += Number(m.prompt_caching_savings_spend ?? 0) || 0;
+        requests += Number(m.api_requests ?? 0) || 0;
+      }
+
+      return {
+        connected: true,
+        syncedTeamsCount,
+        litellmSpendUsd: Number(spend.toFixed(4)),
+        litellmPromptTokens: Math.round(promptTokens),
+        litellmCompletionTokens: Math.round(completionTokens),
+        litellmCacheReadTokens: Math.round(cacheReadTokens),
+        litellmCacheSavingsUsd: Number(cacheSavingsUsd.toFixed(4)),
+        litellmRequests: Math.round(requests),
+      };
+    } catch {
+      return {
+        connected: false,
+        syncedTeamsCount: 0,
+        litellmSpendUsd: null,
+        litellmPromptTokens: null,
+        litellmCompletionTokens: null,
+        litellmCacheReadTokens: null,
+        litellmCacheSavingsUsd: null,
+        litellmRequests: null,
+      };
+    }
+  }
+
   public async generateKey(input: GenerateVirtualKeyInput): Promise<GeneratedVirtualKey> {
     const expiresAt = new Date(Date.now() + input.durationSeconds * 1000).toISOString();
 
@@ -284,26 +517,37 @@ export class LiteLlmClient {
             ? `${Math.ceil(input.durationSeconds / 3_600)}h`
             : `${Math.max(1, Math.ceil(input.durationSeconds / 60))}m`;
 
-      // Note: Intentionally omit top-level `team_id` so Postgres-backed LiteLLM does not
-      // reject issuance with HTTP 400 ("Team doesn't exist in db"); `gateway/callbacks.py`
-      // reads org_id/bu_id/team_id/user_id/user_email directly from `metadata`.
-      const res = await this.postLiteLlm(
-        '/key/generate',
-        {
+      const keyPayload: Record<string, unknown> = {
+        user_id: input.user.userId,
+        key_alias: input.alias,
+        duration: durationStr,
+        metadata: {
+          org_id: input.user.orgId,
+          bu_id: input.user.buId,
+          team_id: input.user.teamId,
           user_id: input.user.userId,
-          key_alias: input.alias,
-          duration: durationStr,
-          metadata: {
-            org_id: input.user.orgId,
-            bu_id: input.user.buId,
-            team_id: input.user.teamId,
-            user_id: input.user.userId,
-            user_email: input.user.email,
-            auth_phase: input.authPhase,
-          },
+          user_email: input.user.email,
+          auth_phase: input.authPhase,
         },
-        8_000,
-      );
+      };
+      // Attach native LiteLLM team_id only when caller synced the team first; otherwise omit so
+      // Postgres-backed LiteLLM never rejects issuance with "Team doesn't exist in db".
+      if (input.litellmTeamId) {
+        keyPayload.team_id = input.litellmTeamId;
+      }
+      if (input.tpmLimit && input.tpmLimit > 0) {
+        keyPayload.tpm_limit = Math.floor(input.tpmLimit);
+      }
+      if (input.rpmLimit && input.rpmLimit > 0) {
+        keyPayload.rpm_limit = Math.floor(input.rpmLimit);
+      }
+      if (input.maxParallelRequests && input.maxParallelRequests > 0) {
+        keyPayload.max_parallel_requests = Math.floor(input.maxParallelRequests);
+      }
+      // Note: Do NOT send `tags` on LiteLLM OSS `/key/generate` — LiteLLM gates `tags` behind
+      // `require_enterprise_license` (HTTP 403). Hierarchy attribution lives in `metadata` (100% OSS).
+
+      const res = await this.postLiteLlm('/key/generate', keyPayload, 8_000);
 
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');

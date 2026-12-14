@@ -359,6 +359,9 @@ export const BudgetPolicySchema = z.object({
   tempTopupUsd: z.number().min(0),
   tempTopupExpiresAt: z.string().nullable(),
   resetTimezone: z.string().min(1),
+  tpmLimit: z.number().int().positive().nullable().optional(),
+  rpmLimit: z.number().int().positive().nullable().optional(),
+  maxParallelRequests: z.number().int().positive().nullable().optional(),
   updatedBy: z.string().nullable(),
   updatedAt: z.string(),
 });
@@ -375,6 +378,9 @@ export const UpsertBudgetPolicyInputSchema = z
     tempTopupUsd: z.number().min(0).max(1_000_000).optional(),
     tempTopupExpiresAt: OptionalNullableIsoDatetimeSchema.optional(),
     resetTimezone: z.string().trim().min(1).max(64).default('UTC'),
+    tpmLimit: z.number().int().min(1_000).max(100_000_000).nullable().optional(),
+    rpmLimit: z.number().int().min(1).max(100_000).nullable().optional(),
+    maxParallelRequests: z.number().int().min(1).max(1_000).nullable().optional(),
     updatedBy: z.string().trim().max(120).optional(),
   })
   .refine((val) => val.alertPct1 <= val.alertPct2, {
@@ -389,6 +395,17 @@ export const UpsertBudgetPolicyInputSchema = z
     message: 'downgradePct must be less than or equal to hardStopPct',
     path: ['hardStopPct'],
   });
+
+export const UsageTimeRangeSchema = z.enum(['1d', '7d', '14d', '30d', 'mtd']);
+
+export const UsageAnalyticsQuerySchema = z.object({
+  scopeType: ScopeTypeSchema.optional(),
+  scopeId: z.string().trim().min(1).max(128).optional(),
+  range: UsageTimeRangeSchema.default('mtd'),
+  provider: z.enum(['all', 'google', 'anthropic', 'openai', 'xai']).default('all'),
+  modelId: z.string().trim().max(128).optional(),
+  clientSurface: z.string().trim().max(64).optional(),
+});
 
 export const ScopeBudgetMetricsSchema = z.object({
   policy: BudgetPolicySchema,

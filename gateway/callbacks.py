@@ -285,6 +285,42 @@ def _lookup_metadata_key(container: Any, key: str) -> Any:
     return None
 
 
+def _extract_client_surface(data: Any) -> str:
+    """Derive a clean FinOps client_surface label from X-AGY-Client-Surface or User-Agent."""
+    headers: Dict[str, Any] = {}
+    if isinstance(data, dict):
+        proxy_req = data.get("proxy_server_request")
+        if isinstance(proxy_req, dict) and isinstance(proxy_req.get("headers"), dict):
+            headers.update(proxy_req["headers"])
+        for md_key in ("metadata", "litellm_metadata"):
+            md = data.get(md_key)
+            if isinstance(md, dict) and isinstance(md.get("headers"), dict):
+                headers.update(md["headers"])
+        extra_headers = data.get("extra_headers")
+        if isinstance(extra_headers, dict):
+            headers.update(extra_headers)
+
+    lower_headers = {str(k).lower(): str(v) for k, v in headers.items() if v is not None}
+    explicit = lower_headers.get("x-agy-client-surface", "").strip().lower()
+    if explicit:
+        return re.sub(r"[^a-z0-9._-]", "-", explicit)[:48]
+
+    ua = lower_headers.get("user-agent", "").strip().lower()
+    if not ua:
+        return "antigravity"
+    if "vscode" in ua or "visual studio" in ua:
+        return "vscode"
+    if "jetbrains" in ua or "intellij" in ua or "acp" in ua or "zed" in ua:
+        return "jetbrains-acp"
+    if "desktop" in ua or "electron" in ua or "hub" in ua:
+        return "desktop"
+    if "antigravity" in ua or "agy" in ua or "cli" in ua:
+        return "agy-cli"
+    if "curl" in ua or "python" in ua or "httpx" in ua or "node" in ua:
+        return "api"
+    return "antigravity"
+
+
 def _safe_field(obj: Any, key: str, default: Any = None) -> Any:
     if obj is None:
         return default
@@ -817,6 +853,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             {"role": "user", "text": f"[BLOCKED_BY_MODEL_ARMOR:{filter_label}]"}
         ]
         redacted_response = f"[BLOCKED_BY_MODEL_ARMOR:{stage}:{filter_label}]"
+        client_surface = (
+            str(ctx.get("client_surface") or "")
+            if isinstance(ctx, dict) and ctx
+            else _extract_client_surface(data)
+        ) or "antigravity"
         loop = asyncio.get_running_loop()
         try:
             await loop.run_in_executor(
@@ -833,6 +874,7 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     cost_usd=0.0,
                     latency_ms=latency_ms,
                     http_status=400,
+                    client_surface=client_surface,
                 ),
             )
         except Exception as exc:
@@ -1780,6 +1822,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             )
 
         trace_id = str(_lookup_metadata_key(data, "trace_id") or f"tr-{uuid.uuid4().hex[:16]}")
+        client_surface = _extract_client_surface(data)
 
         if action == "BLOCK":
             loop = asyncio.get_running_loop()
@@ -1798,6 +1841,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         cost_usd=0.0,
                         latency_ms=0,
                         http_status=429,
+                        client_surface=client_surface,
                     ),
                 )
             except Exception as exc:
@@ -1853,6 +1897,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "served_model": served_model,
             "budget_action": effective_action,
             "triggered_scope": triggered_scope,
+            "client_surface": client_surface,
             "reserved_micro_usd": self._est_reservation_micro_usd,
             "started_at_ms": int(time.time() * 1000),
             "now_iso": now_utc.isoformat(),
@@ -2027,6 +2072,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         cost_usd: float,
         latency_ms: int,
         http_status: int,
+        client_surface: str = "antigravity",
     ) -> None:
         if not self._bq_client or not self._bq_finops_table:
             return
@@ -2040,7 +2086,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "team_id": hierarchy["team_id"],
             "user_id": hierarchy["user_id"],
             "user_email": hierarchy["user_email"],
-            "client_surface": "antigravity",
+            "client_surface": client_surface or "antigravity",
             "requested_model": requested_model,
             "served_model": served_model,
             "budget_action": budget_action,
@@ -2216,6 +2262,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                     cost_usd=cost_micro / MICRO_USD,
                     latency_ms=latency_ms,
                     http_status=200,
+                    client_surface=str(ctx.get("client_surface") or "antigravity"),
                 ),
             )
         except Exception as exc:

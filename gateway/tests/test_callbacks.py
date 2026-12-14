@@ -2063,5 +2063,107 @@ class TestProductionBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertIn("BLOCKED_BY_MODEL_ARMOR", soc_rows[0]["redacted_prompt_json"])
 
 
+class TestFinOpsTelemetryAndPricingAlignment(unittest.IsolatedAsyncioTestCase):
+    """Covers client_surface extraction and gateway/config.yaml model_info price alignment."""
+
+    def test_extract_client_surface_variants(self) -> None:
+        self.assertEqual(
+            callbacks._extract_client_surface(
+                {"proxy_server_request": {"headers": {"X-AGY-Client-Surface": "CI_Runner/2"}}}
+            ),
+            "ci_runner-2",
+        )
+        self.assertEqual(
+            callbacks._extract_client_surface(
+                {"proxy_server_request": {"headers": {"User-Agent": "antigravity/1.5.30 (aidev_client)"}}}
+            ),
+            "agy-cli",
+        )
+        self.assertEqual(
+            callbacks._extract_client_surface(
+                {"extra_headers": {"user-agent": "Mozilla/5.0 VSCode/1.99.0"}}
+            ),
+            "vscode",
+        )
+        self.assertEqual(
+            callbacks._extract_client_surface(
+                {"metadata": {"headers": {"User-Agent": "JetBrains-ACP/1.3.0"}}}
+            ),
+            "jetbrains-acp",
+        )
+        self.assertEqual(
+            callbacks._extract_client_surface(
+                {"proxy_server_request": {"headers": {"User-Agent": "AntigravityDesktop/2.0 Electron"}}}
+            ),
+            "desktop",
+        )
+        self.assertEqual(
+            callbacks._extract_client_surface(
+                {"proxy_server_request": {"headers": {"User-Agent": "python-httpx/0.28.1"}}}
+            ),
+            "api",
+        )
+        self.assertEqual(callbacks._extract_client_surface({}), "antigravity")
+
+    def test_config_yaml_model_info_pricing_matches_fallback_catalog(self) -> None:
+        cfg_path = GATEWAY_DIR / "config.yaml"
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        model_list = cfg.get("model_list", [])
+        self.assertGreaterEqual(len(model_list), 4)
+        for entry in model_list:
+            model_name = entry["model_name"]
+            self.assertIn(model_name, callbacks.FALLBACK_PRICING_PER_1M)
+            expected_in, expected_out, expected_cached = callbacks.FALLBACK_PRICING_PER_1M[model_name]
+            model_info = entry.get("model_info", {})
+            self.assertAlmostEqual(
+                float(model_info["input_cost_per_token"]) * 1_000_000,
+                expected_in,
+                places=4,
+            )
+            self.assertAlmostEqual(
+                float(model_info["output_cost_per_token"]) * 1_000_000,
+                expected_out,
+                places=4,
+            )
+            self.assertAlmostEqual(
+                float(model_info["cache_read_input_token_cost"]) * 1_000_000,
+                expected_cached,
+                places=4,
+            )
+
+    async def test_finops_row_captures_extracted_client_surface(self) -> None:
+        fake_bq = FakeBQClient()
+        cb = callbacks.HierarchicalBudgetCallback()
+        cb._bq_client = fake_bq
+        cb._bq_finops_table = "demo.ag_finops.inference_usage_events"
+        cb._emit_finops_row(
+            request_id="req-surface-1",
+            trace_id="trace-surface-1",
+            hierarchy={
+                "org_id": "org-acme",
+                "bu_id": "bu-eng",
+                "team_id": "team-platform",
+                "user_id": "u-alice",
+                "user_email": "alice@corp.internal",
+            },
+            requested_model="gemini-4-neon",
+            served_model="gemini-4-hydrogen",
+            budget_action="DOWNGRADE",
+            triggered_scope="team",
+            tokens=(1000, 400, 200, 150),
+            cost_usd=0.0045,
+            latency_ms=320,
+            http_status=200,
+            client_surface=callbacks._extract_client_surface(
+                {"proxy_server_request": {"headers": {"User-Agent": "agy-cli/1.5.30"}}}
+            ),
+        )
+        self.assertEqual(len(fake_bq.inserts), 1)
+        row = fake_bq.inserts[0]["rows"][0]
+        self.assertEqual(row["client_surface"], "agy-cli")
+        self.assertEqual(row["cached_input_tokens"], 400)
+        self.assertEqual(row["thinking_tokens"], 150)
+
+
 if __name__ == "__main__":
     unittest.main()

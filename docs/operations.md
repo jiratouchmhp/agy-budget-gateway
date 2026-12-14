@@ -2,13 +2,18 @@
 
 Operational procedures for Platform Ops, FinOps, and SecOps teams running Antigravity Enterprise Budget Gateway in production.
 
-## 1. Budget Tuning, Top-Ups, and Alerts
+## 1. Budget Tuning, Rate Limits, Top-Ups, and Alerts
 
-All budget rules live in PostgreSQL (`agy_control_plane.budget_policies`) and synchronize immediately to Memorystore Redis (`agy:policy:*`).
+Governance operates across two complementary axes so you do not have to choose between financial spend caps and real-time burst protection:
+
+- **Financial spend caps (Redis Lua atomic engine):** Enforces micro-USD monthly caps across `org`, `bu`, `team`, and `user`, plus a personal **Daily Loop Cap** (`user_daily`) on `user` policies to halt runaway coding loops. Supports progressive thresholds (`70%` / `85%` alerts, `90%` auto-downgrade to `gemini-4-hydrogen`, `100%` fail-closed HTTP 429).
+- **Throughput & burst guardrails (LiteLLM OSS native):** Optional `tpmLimit` (tokens/min), `rpmLimit` (requests/min), and `maxParallelRequests` on `team` and `user` policies sync directly into LiteLLM OSS native Teams (`/team/new`, `/team/update`) and Virtual Keys (`/key/generate`, `/key/update`), where LiteLLM enforces Redis-backed rate limits natively.
+
+All policy rules persist in PostgreSQL (`agy_control_plane.budget_policies`), push immediately to Memorystore Redis (`agy:policy:*`), and synchronize team/key limits to LiteLLM OSS.
 
 ### Updating policies and hierarchy
 
-Open **Budget Hierarchy** in the Ops Console to inspect live spend (reconciled across PostgreSQL, BigQuery `ag_finops`, and Redis spend plus inflight reservations) and edit any scope (`org`, `bu`, `team`, or `user`).
+Open **Budget Hierarchy** in the Ops Console to inspect live spend (reconciled across PostgreSQL, BigQuery `ag_finops`, and Redis spend plus inflight reservations) and edit any scope (`org`, `bu`, `team`, or `user`). Use the 1-click Governance Presets in the policy drawer (`Enterprise Strict`, `Early Downgrade`, `Alerts + Hard Cap`) or configure optional LiteLLM native TPM/RPM/Concurrency limits on `team` and `user` scopes.
 
 For scripted updates, call the Control Plane API (replace `-H "Authorization: Bearer <TOKEN>"` with `-b cookies.txt` when using `oidc_sso` or `local_pilot` session cookies):
 
@@ -23,9 +28,24 @@ curl -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/<USER_UUID>" \
     "alertPct2": 85,
     "downgradePct": 90,
     "hardStopPct": 100,
+    "tpmLimit": 100000,
+    "rpmLimit": 30,
+    "maxParallelRequests": 4,
     "updatedBy": "finops@company.com"
   }'
 ```
+
+### FinOps Token & Cost Analytics and Chargeback
+
+Open **Token & Cost Analytics** in the Ops Console (or click **Usage** on any row in **Budget Hierarchy**) to query `GET /api/v1/analytics/usage` across any `Org -> BU -> Team -> Engineer` scope and time window (`1d`, `7d`, `14d`, `30d`, `mtd`), with provider and model filters:
+
+- **4-way token & pricing attribution:** Separates every request into **Uncached Input**, **Cached Input** (prompt cache reads at 90–95% discount), **Output**, and **Thinking / Reasoning** tokens with exact USD cost per component, reconciled to settled spend.
+- **Forecasting & anomaly detection:** Projects End-of-Month (EOM) burn rate and estimated 90% downgrade / 100% hard-stop dates, and flags days where spend exceeds `2x` the rolling 7-day daily average.
+- **Optimization ROI & unit economics:** Reports combined **Prompt Cache** and **90% Auto-Downgrade** savings, plus `$/request`, `avg tokens/request`, `$/active user`, frontier model share, and IDE/CLI surface mix (`agy-cli`, `vscode`, `jetbrains-acp`, `desktop`, `api`).
+- **Cost-center chargeback CSV:** Drill down through child scopes (`Org -> BU -> Team -> Engineer`) and export a formula-safe CSV ledger for finance allocation.
+- **LiteLLM OSS native cross-check:** Displays live synced team counts (`/team/list`) and aggregated LiteLLM activity metrics (`/user/daily/activity/aggregated`) alongside Plane A BigQuery totals.
+
+Role isolation applies identically to analytics: `developer` accounts can query only their own `user` scope (also displayed inline on **Dev Portal**), `team_manager` accounts can query their own `team` and its members, and `finops_viewer`, `bu_admin`, and `org_admin` have organization-wide visibility.
 
 Hierarchy CRUD routes (`org_admin` or `bu_admin`; budget updates require `team_manager` or higher):
 

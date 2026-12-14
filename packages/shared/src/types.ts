@@ -218,6 +218,12 @@ export interface BudgetPolicy {
   tempTopupUsd: number;
   tempTopupExpiresAt: string | null;
   resetTimezone: string;
+  /** Optional LiteLLM OSS native token-per-minute velocity cap (team & user scopes). */
+  tpmLimit?: number | null;
+  /** Optional LiteLLM OSS native requests-per-minute velocity cap (team & user scopes). */
+  rpmLimit?: number | null;
+  /** Optional LiteLLM OSS native concurrent SSE request cap (team & user scopes). */
+  maxParallelRequests?: number | null;
   updatedBy: string | null;
   updatedAt: string;
 }
@@ -233,6 +239,9 @@ export interface UpsertBudgetPolicyInput {
   tempTopupUsd?: number;
   tempTopupExpiresAt?: string | null;
   resetTimezone?: string;
+  tpmLimit?: number | null;
+  rpmLimit?: number | null;
+  maxParallelRequests?: number | null;
   updatedBy?: string;
 }
 
@@ -367,6 +376,18 @@ export interface CostCalculationInput {
 export interface CostBreakdown {
   modelId: string;
   resolvedModelId: string;
+  billableInputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  inputCostMicroUsd: number;
+  inputCostUsd: number;
+  cachedInputCostMicroUsd: number;
+  cachedInputCostUsd: number;
+  outputCostMicroUsd: number;
+  outputCostUsd: number;
+  thinkingCostMicroUsd: number;
+  thinkingCostUsd: number;
   costMicroUsd: number;
   costUsd: number;
   cacheSavingsMicroUsd: number;
@@ -1100,4 +1121,148 @@ export interface OnboardingTestBillingResponse {
   tableFqn: string;
   rowCountSampled?: number;
   message: string;
+}
+
+// ---------------------------------------------------------------------------
+// (i) Scope-Filtered FinOps Token & Cost Analytics
+// ---------------------------------------------------------------------------
+
+export type UsageTimeRange = '1d' | '7d' | '14d' | '30d' | 'mtd';
+
+export interface TokenCostBreakdown {
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  totalInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  inputCostUsd: number;
+  cachedInputCostUsd: number;
+  outputCostUsd: number;
+  thinkingCostUsd: number;
+  totalUsd: number;
+  cacheHitRatePct: number;
+  cacheSavingsUsd: number;
+  downgradeSavingsUsd: number;
+}
+
+export interface DailyUsagePoint {
+  date: string;
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  inputCostUsd: number;
+  cachedInputCostUsd: number;
+  outputCostUsd: number;
+  thinkingCostUsd: number;
+  totalUsd: number;
+  cacheSavingsUsd: number;
+  downgradeSavingsUsd: number;
+  requestCount: number;
+}
+
+export interface ModelUsageRow extends TokenCostBreakdown {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  isFirstParty: boolean;
+  requestCount: number;
+  sharePct: number;
+}
+
+export interface ScopeUsageRow extends TokenCostBreakdown {
+  scopeType: ScopeType | 'surface';
+  scopeId: string;
+  scopeName: string;
+  subtitle?: string | null;
+  costCenter?: string | null;
+  requestCount: number;
+  downgradedCount: number;
+  blockedCount: number;
+  effectiveLimitUsd: number | null;
+  utilizationPct: number | null;
+  avgCostPerRequestUsd: number;
+  tpmLimit?: number | null;
+  rpmLimit?: number | null;
+  maxParallelRequests?: number | null;
+}
+
+export interface SurfaceUsageRow {
+  clientSurface: string;
+  requestCount: number;
+  totalTokens: number;
+  totalUsd: number;
+  sharePct: number;
+}
+
+export interface SpendForecast {
+  billingMonth: string;
+  daysElapsed: number;
+  daysInMonth: number;
+  mtdSpendUsd: number;
+  effectiveBudgetUsd: number | null;
+  avgDailyBurnUsd: number;
+  projectedEomUsd: number;
+  projectedEomPct: number | null;
+  projectedDowngradeDate: string | null;
+  projectedHardStopDate: string | null;
+  todaySpendUsd: number;
+  rolling7dAvgUsd: number;
+  anomalyRatio: number;
+  anomalyDetected: boolean;
+}
+
+export interface LiteLlmNativeSyncSummary {
+  connected: boolean;
+  syncedTeamsCount: number;
+  litellmSpendUsd: number | null;
+  litellmPromptTokens: number | null;
+  litellmCompletionTokens: number | null;
+  litellmCacheReadTokens: number | null;
+  litellmCacheSavingsUsd: number | null;
+  litellmRequests: number | null;
+}
+
+export interface TokenUsageAnalyticsResponse {
+  generatedAt: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  sinceIso: string;
+  scope: {
+    scopeType: ScopeType;
+    scopeId: string;
+    scopeName: string;
+    costCenter: string | null;
+    effectiveLimitUsd: number | null;
+    utilizationPct: number | null;
+    tpmLimit: number | null;
+    rpmLimit: number | null;
+    maxParallelRequests: number | null;
+  };
+  filters: {
+    provider: string;
+    modelId: string | null;
+    clientSurface: string | null;
+  };
+  summary: TokenCostBreakdown & {
+    requestCount: number;
+    allowCount: number;
+    downgradedCount: number;
+    blockedCount: number;
+    activeUsersCount: number;
+    avgCostPerRequestUsd: number;
+    avgTokensPerRequest: number;
+    avgCostPerActiveUserUsd: number;
+    frontierSharePct: number;
+  };
+  forecast: SpendForecast;
+  dailySeries: DailyUsagePoint[];
+  byModel: ModelUsageRow[];
+  childScopeType: ScopeType | 'surface';
+  byChildScope: ScopeUsageRow[];
+  bySurface: SurfaceUsageRow[];
+  litellmNative: LiteLlmNativeSyncSummary;
 }

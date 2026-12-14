@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { BudgetPolicy, ModelCatalogEntry, ScopeType } from '@agy/shared';
 import { DEFAULT_DOWNGRADE_MAP } from '@agy/shared';
-import { ArrowRight, Save } from 'lucide-react';
+import { ArrowRight, ChevronDown, ChevronRight, Gauge, Save } from 'lucide-react';
 import { upsertBudgetPolicy } from '../api/client';
 import { formatCurrency, formatScopeLabel } from '../utils/format';
 import { BudgetBar } from './BudgetBar';
@@ -20,6 +20,7 @@ export interface PolicyTarget {
 interface PolicyDrawerProps {
   target: PolicyTarget | null;
   models: ModelCatalogEntry[];
+  operatorEmail?: string | null;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -35,7 +36,13 @@ const TIMEZONES = [
   'Asia/Bangkok',
 ];
 
-export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerProps) {
+export function PolicyDrawer({
+  target,
+  models,
+  operatorEmail = null,
+  onClose,
+  onSaved,
+}: PolicyDrawerProps) {
   const { pushToast } = useToast();
   const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('0');
   const [dailyUsdLimit, setDailyUsdLimit] = useState('');
@@ -43,8 +50,12 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
   const [alertPct2, setAlertPct2] = useState('85');
   const [downgradePct, setDowngradePct] = useState('90');
   const [hardStopPct, setHardStopPct] = useState('100');
+  const [tpmLimit, setTpmLimit] = useState('');
+  const [rpmLimit, setRpmLimit] = useState('');
+  const [maxParallelRequests, setMaxParallelRequests] = useState('');
   const [resetTimezone, setResetTimezone] = useState('UTC');
   const [downgradeMap, setDowngradeMap] = useState<Record<string, string>>({});
+  const [showAdvancedMap, setShowAdvancedMap] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -52,7 +63,9 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
     if (!target) return;
     setMonthlyUsdLimit(String(target.policy.monthlyUsdLimit));
     setDailyUsdLimit(
-      target.policy.dailyUsdLimit !== null && target.policy.dailyUsdLimit !== undefined
+      target.scopeType === 'user' &&
+        target.policy.dailyUsdLimit !== null &&
+        target.policy.dailyUsdLimit !== undefined
         ? String(target.policy.dailyUsdLimit)
         : '',
     );
@@ -60,11 +73,28 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
     setAlertPct2(String(target.policy.alertPct2));
     setDowngradePct(String(target.policy.downgradePct));
     setHardStopPct(String(target.policy.hardStopPct));
+    setTpmLimit(
+      target.policy.tpmLimit !== null && target.policy.tpmLimit !== undefined
+        ? String(target.policy.tpmLimit)
+        : '',
+    );
+    setRpmLimit(
+      target.policy.rpmLimit !== null && target.policy.rpmLimit !== undefined
+        ? String(target.policy.rpmLimit)
+        : '',
+    );
+    setMaxParallelRequests(
+      target.policy.maxParallelRequests !== null &&
+        target.policy.maxParallelRequests !== undefined
+        ? String(target.policy.maxParallelRequests)
+        : '',
+    );
     setResetTimezone(target.policy.resetTimezone || 'UTC');
     setDowngradeMap({
       ...DEFAULT_DOWNGRADE_MAP,
       ...(target.policy.downgradeMap ?? {}),
     });
+    setShowAdvancedMap(false);
     setFormError(null);
   }, [target]);
 
@@ -98,11 +128,19 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
     setFormError(null);
 
     const mLimit = Number(monthlyUsdLimit);
-    const dLimit = dailyUsdLimit.trim() === '' ? null : Number(dailyUsdLimit);
+    const dLimit =
+      target.scopeType === 'user' && dailyUsdLimit.trim() !== '' ? Number(dailyUsdLimit) : null;
     const a1 = Number(alertPct1);
     const a2 = Number(alertPct2);
     const dg = Number(downgradePct);
     const hs = Number(hardStopPct);
+    const supportsVelocity = target.scopeType === 'team' || target.scopeType === 'user';
+    const parsedTpm = supportsVelocity && tpmLimit.trim() !== '' ? Math.round(Number(tpmLimit)) : null;
+    const parsedRpm = supportsVelocity && rpmLimit.trim() !== '' ? Math.round(Number(rpmLimit)) : null;
+    const parsedParallel =
+      supportsVelocity && maxParallelRequests.trim() !== ''
+        ? Math.round(Number(maxParallelRequests))
+        : null;
 
     if (!Number.isFinite(mLimit) || mLimit < 0) {
       setFormError('Monthly USD limit must be a non-negative number.');
@@ -110,6 +148,18 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
     }
     if (dLimit !== null && (!Number.isFinite(dLimit) || dLimit < 0)) {
       setFormError('Daily USD guardrail must be a non-negative number.');
+      return;
+    }
+    if (parsedTpm !== null && (!Number.isFinite(parsedTpm) || parsedTpm < 1000)) {
+      setFormError('LiteLLM TPM limit must be at least 1,000 tokens/min (or empty for unlimited).');
+      return;
+    }
+    if (parsedRpm !== null && (!Number.isFinite(parsedRpm) || parsedRpm < 1)) {
+      setFormError('LiteLLM RPM limit must be at least 1 request/min (or empty for unlimited).');
+      return;
+    }
+    if (parsedParallel !== null && (!Number.isFinite(parsedParallel) || parsedParallel < 1)) {
+      setFormError('Max parallel requests must be at least 1 (or empty for unlimited).');
       return;
     }
     if (!(a1 <= a2 && a2 <= dg && dg <= hs)) {
@@ -128,14 +178,17 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
         hardStopPct: Math.round(hs),
         downgradeMap,
         resetTimezone,
-        updatedBy: 'ops-console@acme-enterprise.internal',
+        tpmLimit: parsedTpm,
+        rpmLimit: parsedRpm,
+        maxParallelRequests: parsedParallel,
+        updatedBy: operatorEmail || 'ops-console',
       });
       pushToast({
         variant: 'success',
         title: `Budget policy saved for ${target.scopeName}`,
-        description: `Monthly ceiling set to ${formatCurrency(mLimit, 2)}${
+        description: `Monthly ceiling ${formatCurrency(mLimit, 2)}${
           dLimit !== null ? ` · Daily cap ${formatCurrency(dLimit, 2)}` : ''
-        }. Synced immediately to gateway enforcement.`,
+        }${parsedTpm || parsedRpm ? ' · LiteLLM TPM/RPM synced' : ''}.`,
       });
       onSaved();
       onClose();
@@ -224,9 +277,50 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
 
           {/* Dollar Ceilings */}
           <section className="space-y-4">
-            <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
-              Spending Ceilings
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
+                Financial Spend Ceilings (USD · Redis Lua)
+              </h3>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAlertPct1('70');
+                    setAlertPct2('85');
+                    setDowngradePct('90');
+                    setHardStopPct('100');
+                  }}
+                  className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                >
+                  Enterprise Strict
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAlertPct1('60');
+                    setAlertPct2('75');
+                    setDowngradePct('80');
+                    setHardStopPct('100');
+                  }}
+                  className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                >
+                  Early Downgrade
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAlertPct1('80');
+                    setAlertPct2('95');
+                    setDowngradePct('100');
+                    setHardStopPct('100');
+                  }}
+                  className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                >
+                  Alerts + Hard Cap
+                </button>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
               <div>
                 <label htmlFor="policy-monthly-limit" className="ledger-label">
@@ -243,30 +337,148 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
                   onChange={(e) => setMonthlyUsdLimit(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
-                <p className="ledger-hint">Base recurring ceiling before temporary top-ups.</p>
-              </div>
-
-              <div>
-                <label htmlFor="policy-daily-limit" className="ledger-label">
-                  Daily Loop Cap (USD)
-                </label>
-                <input
-                  id="policy-daily-limit"
-                  data-testid="policy-daily-limit"
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  placeholder={target.scopeType === 'user' ? 'e.g. 25.00' : 'Optional'}
-                  value={dailyUsdLimit}
-                  onChange={(e) => setDailyUsdLimit(e.target.value)}
-                  className="ledger-input font-mono-tabular"
-                />
                 <p className="ledger-hint">
-                  Stops runaway agent loops before draining monthly budget.
+                  Enforced in USD (not raw tokens) because Output/Thinking tokens cost up to 500× more than Cached Input.
                 </p>
               </div>
+
+              {target.scopeType === 'user' ? (
+                <div>
+                  <label htmlFor="policy-daily-limit" className="ledger-label">
+                    Daily Loop Cap (USD)
+                  </label>
+                  <input
+                    id="policy-daily-limit"
+                    data-testid="policy-daily-limit"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder="e.g. 25.00"
+                    value={dailyUsdLimit}
+                    onChange={(e) => setDailyUsdLimit(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                  <p className="ledger-hint">
+                    Per-engineer circuit breaker (`user_daily`) that stops runaway loops overnight.
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-md border border-border bg-surface-subtle/50 p-3 text-[11.5px] leading-relaxed text-ink-secondary">
+                  <strong className="font-semibold text-ink-primary">Scope Rule:</strong>{' '}
+                  {target.scopeType === 'org'
+                    ? 'Organization monthly USD is the CFO hard ceiling across all BUs.'
+                    : target.scopeType === 'bu'
+                      ? 'Business Unit monthly USD governs Cost-Center allocation.'
+                      : 'Team monthly USD pools member spend. Daily loop caps apply at the User level; use LiteLLM TPM/RPM below for team burst protection.'}
+                </div>
+              )}
             </div>
           </section>
+
+          {/* LiteLLM Native Velocity Guardrails (Team & User scopes only) */}
+          {target.scopeType === 'team' || target.scopeType === 'user' ? (
+            <section className="space-y-3 border-t border-border pt-5" data-testid="policy-litellm-velocity">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Gauge className="h-3.5 w-3.5 text-accent" />
+                  <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
+                    Token &amp; Request Velocity (Native LiteLLM OSS)
+                  </h3>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (target.scopeType === 'team') {
+                        setTpmLimit('4000000');
+                        setRpmLimit('300');
+                        setMaxParallelRequests('');
+                      } else {
+                        setTpmLimit('500000');
+                        setRpmLimit('60');
+                        setMaxParallelRequests('5');
+                      }
+                    }}
+                    className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                  >
+                    {target.scopeType === 'team' ? 'Team Preset (4M TPM)' : 'Dev Preset (500K TPM)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTpmLimit('');
+                      setRpmLimit('');
+                      setMaxParallelRequests('');
+                    }}
+                    className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-muted hover:text-ink-primary"
+                  >
+                    Unlimited
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11.5px] text-ink-muted">
+                Synced directly to LiteLLM{' '}
+                <code className="font-mono-tabular">
+                  {target.scopeType === 'team' ? '/team/update' : '/key/update'}
+                </code>{' '}
+                (Redis-backed). Leave blank for unlimited burst throughput.
+              </p>
+              <div
+                className={`grid grid-cols-1 gap-3 ${target.scopeType === 'user' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}
+              >
+                <div>
+                  <label htmlFor="policy-tpm-limit" className="ledger-label">
+                    Tokens / Min (TPM)
+                  </label>
+                  <input
+                    id="policy-tpm-limit"
+                    data-testid="policy-tpm-limit"
+                    type="number"
+                    min="1000"
+                    step="10000"
+                    placeholder="Unlimited"
+                    value={tpmLimit}
+                    onChange={(e) => setTpmLimit(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="policy-rpm-limit" className="ledger-label">
+                    Requests / Min (RPM)
+                  </label>
+                  <input
+                    id="policy-rpm-limit"
+                    data-testid="policy-rpm-limit"
+                    type="number"
+                    min="1"
+                    step="5"
+                    placeholder="Unlimited"
+                    value={rpmLimit}
+                    onChange={(e) => setRpmLimit(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                </div>
+                {target.scopeType === 'user' ? (
+                  <div>
+                    <label htmlFor="policy-parallel-limit" className="ledger-label">
+                      Max Parallel
+                    </label>
+                    <input
+                      id="policy-parallel-limit"
+                      data-testid="policy-parallel-limit"
+                      type="number"
+                      min="1"
+                      step="1"
+                      placeholder="Unlimited"
+                      value={maxParallelRequests}
+                      onChange={(e) => setMaxParallelRequests(e.target.value)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </div>
+                ) : null}
+              </div>
+            </section>
+          ) : null}
 
           {/* Threshold Enforcement Tiers */}
           <section className="space-y-3 border-t border-border pt-5">
@@ -343,49 +555,62 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
             </div>
           </section>
 
-          {/* Auto-Downgrade Model Rewrite Map */}
+          {/* Collapsible 90% Auto-Downgrade Model Rewrite Map */}
           <section className="space-y-3 border-t border-border pt-5">
-            <div>
-              <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
-                90% Auto-Downgrade Routing Map
-              </h3>
-              <p className="mt-0.5 text-xs text-ink-muted">
-                When utilization crosses {downgradePct || 90}%, frontier model requests are
-                transparently rewritten to the configured economy model.
-              </p>
-            </div>
-            <div className="divide-y divide-border rounded-lg border border-border bg-surface">
-              {frontierModels.map((sourceModel) => (
-                <div
-                  key={sourceModel}
-                  className="flex items-center justify-between gap-3 px-3 py-2.5"
-                >
-                  <span className="font-mono-tabular truncate text-xs font-medium text-ink-primary">
-                    {sourceModel}
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <ArrowRight className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
-                    <select
-                      aria-label={`Downgrade target for ${sourceModel}`}
-                      value={downgradeMap[sourceModel] ?? 'gemini-4-hydrogen'}
-                      onChange={(e) =>
-                        setDowngradeMap((prev) => ({
-                          ...prev,
-                          [sourceModel]: e.target.value,
-                        }))
-                      }
-                      className="ledger-input w-44 py-1 text-xs font-mono-tabular"
-                    >
-                      {fallbackOptions.map((fb) => (
-                        <option key={fb} value={fb}>
-                          {fb}
-                        </option>
-                      ))}
-                    </select>
+            <button
+              type="button"
+              onClick={() => setShowAdvancedMap((prev) => !prev)}
+              className="flex w-full items-center justify-between text-left"
+            >
+              <div>
+                <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
+                  {downgradePct || 90}% Auto-Downgrade Routing Map ({frontierModels.length} models)
+                </h3>
+                <p className="mt-0.5 text-xs text-ink-muted">
+                  Defaults to routing Frontier/Pro models to{' '}
+                  <code className="font-mono-tabular">gemini-4-hydrogen</code>. Click to customize.
+                </p>
+              </div>
+              {showAdvancedMap ? (
+                <ChevronDown className="h-4 w-4 text-ink-muted" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-ink-muted" />
+              )}
+            </button>
+            {showAdvancedMap ? (
+              <div className="divide-y divide-border rounded-lg border border-border bg-surface">
+                {frontierModels.map((sourceModel) => (
+                  <div
+                    key={sourceModel}
+                    className="flex items-center justify-between gap-3 px-3 py-2.5"
+                  >
+                    <span className="font-mono-tabular truncate text-xs font-medium text-ink-primary">
+                      {sourceModel}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                      <select
+                        aria-label={`Downgrade target for ${sourceModel}`}
+                        value={downgradeMap[sourceModel] ?? 'gemini-4-hydrogen'}
+                        onChange={(e) =>
+                          setDowngradeMap((prev) => ({
+                            ...prev,
+                            [sourceModel]: e.target.value,
+                          }))
+                        }
+                        className="ledger-input w-44 py-1 text-xs font-mono-tabular"
+                      >
+                        {fallbackOptions.map((fb) => (
+                          <option key={fb} value={fb}>
+                            {fb}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>
+                ))}
+              </div>
+            ) : null}
           </section>
 
           {/* Billing Period Timezone */}

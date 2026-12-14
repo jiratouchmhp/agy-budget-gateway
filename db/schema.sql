@@ -119,6 +119,9 @@ CREATE TABLE IF NOT EXISTS budget_policies (
     temp_topup_usd          NUMERIC(12, 4) NOT NULL DEFAULT 0,
     temp_topup_expires_at   TIMESTAMPTZ,
     reset_timezone          TEXT NOT NULL DEFAULT 'UTC',
+    tpm_limit               INT,          -- Optional LiteLLM OSS native tokens-per-minute limit (team/user)
+    rpm_limit               INT,          -- Optional LiteLLM OSS native requests-per-minute limit (team/user)
+    max_parallel_requests   INT,          -- Optional LiteLLM OSS native max concurrent requests (team/user)
     updated_by              TEXT,
     updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (scope_type, scope_id)

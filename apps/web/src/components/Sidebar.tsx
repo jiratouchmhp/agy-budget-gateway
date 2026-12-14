@@ -9,6 +9,7 @@ import {
   Layers,
   LogOut,
   Menu,
+  PieChart,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -25,6 +26,7 @@ import {
 
 export type WorkspaceId =
   | 'overview'
+  | 'analytics'
   | 'hierarchy'
   | 'simulator'
   | 'models'
@@ -104,6 +106,7 @@ export function Sidebar({
       label: 'FinOps Governance',
       items: [
         { id: 'overview', label: 'Overview', icon: <BarChart3 className="h-4 w-4" /> },
+        { id: 'analytics', label: 'Token & Cost Analytics', icon: <PieChart className="h-4 w-4" /> },
         { id: 'hierarchy', label: 'Budget Hierarchy', icon: <Layers className="h-4 w-4" /> },
         {
           id: 'topups',

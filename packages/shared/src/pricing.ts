@@ -386,12 +386,12 @@ export function computeCostBreakdown(input: CostCalculationInput): CostBreakdown
   const thinkingRate =
     pricing.thinkingOutputUsdPer1m > 0 ? pricing.thinkingOutputUsdPer1m : pricing.outputUsdPer1m;
 
-  const costMicroUsd = Math.round(
-    billableInputTokens * pricing.inputUsdPer1m * multiplier +
-      cachedTokens * pricing.cachedInputUsdPer1m +
-      outputTokens * pricing.outputUsdPer1m * multiplier +
-      thinkingTokens * thinkingRate * multiplier,
-  );
+  const inputCostMicroUsd = Math.round(billableInputTokens * pricing.inputUsdPer1m * multiplier);
+  const cachedInputCostMicroUsd = Math.round(cachedTokens * pricing.cachedInputUsdPer1m);
+  const outputCostMicroUsd = Math.round(outputTokens * pricing.outputUsdPer1m * multiplier);
+  const thinkingCostMicroUsd = Math.round(thinkingTokens * thinkingRate * multiplier);
+  const costMicroUsd =
+    inputCostMicroUsd + cachedInputCostMicroUsd + outputCostMicroUsd + thinkingCostMicroUsd;
 
   const cacheSavingsMicroUsd = Math.round(
     cachedTokens * Math.max(pricing.inputUsdPer1m * multiplier - pricing.cachedInputUsdPer1m, 0),
@@ -400,6 +400,18 @@ export function computeCostBreakdown(input: CostCalculationInput): CostBreakdown
   return {
     modelId: input.modelId,
     resolvedModelId,
+    billableInputTokens,
+    cachedInputTokens: cachedTokens,
+    outputTokens,
+    thinkingTokens,
+    inputCostMicroUsd,
+    inputCostUsd: microUsdToUsd(inputCostMicroUsd),
+    cachedInputCostMicroUsd,
+    cachedInputCostUsd: microUsdToUsd(cachedInputCostMicroUsd),
+    outputCostMicroUsd,
+    outputCostUsd: microUsdToUsd(outputCostMicroUsd),
+    thinkingCostMicroUsd,
+    thinkingCostUsd: microUsdToUsd(thinkingCostMicroUsd),
     costMicroUsd,
     costUsd: microUsdToUsd(costMicroUsd),
     cacheSavingsMicroUsd,
@@ -407,6 +419,43 @@ export function computeCostBreakdown(input: CostCalculationInput): CostBreakdown
     longContextApplied,
     multiplier,
   };
+}
+
+/**
+ * Computes counterfactual USD savings generated when 90% auto-downgrade serves a request on a cheaper
+ * economy model (`servedModel`) instead of the originally requested Pro/Frontier model (`requestedModel`).
+ */
+export function computeDowngradeSavingsMicroUsd(params: {
+  requestedModel: string;
+  servedModel: string;
+  inputTokens: number;
+  cachedTokens?: number;
+  outputTokens: number;
+  thinkingTokens?: number;
+  catalogById?: Map<string, ModelCatalogEntry>;
+}): number {
+  const reqResolved = resolveModelAlias(params.requestedModel);
+  const srvResolved = resolveModelAlias(params.servedModel);
+  if (!reqResolved || !srvResolved || reqResolved === srvResolved) {
+    return 0;
+  }
+  const reqCost = computeCostBreakdown({
+    modelId: reqResolved,
+    inputTokens: params.inputTokens,
+    cachedTokens: params.cachedTokens,
+    outputTokens: params.outputTokens,
+    thinkingTokens: params.thinkingTokens,
+    pricingEntry: params.catalogById?.get(reqResolved),
+  }).costMicroUsd;
+  const srvCost = computeCostBreakdown({
+    modelId: srvResolved,
+    inputTokens: params.inputTokens,
+    cachedTokens: params.cachedTokens,
+    outputTokens: params.outputTokens,
+    thinkingTokens: params.thinkingTokens,
+    pricingEntry: params.catalogById?.get(srvResolved),
+  }).costMicroUsd;
+  return Math.max(0, reqCost - srvCost);
 }
 
 /**

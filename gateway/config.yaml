@@ -9,24 +9,40 @@ model_list:
       model: vertex_ai/gemini-4-hydrogen
       vertex_project: os.environ/GCP_PROJECT_ID
       vertex_location: global
+    model_info:
+      input_cost_per_token: 0.0000015
+      output_cost_per_token: 0.0000075
+      cache_read_input_token_cost: 0.000000075
 
   - model_name: gemini-4-neon
     litellm_params:
       model: vertex_ai/gemini-4-neon
       vertex_project: os.environ/GCP_PROJECT_ID
       vertex_location: global
+    model_info:
+      input_cost_per_token: 0.000003
+      output_cost_per_token: 0.000015
+      cache_read_input_token_cost: 0.00000015
 
   - model_name: gemini-4-carbon
     litellm_params:
       model: vertex_ai/gemini-4-carbon
       vertex_project: os.environ/GCP_PROJECT_ID
       vertex_location: global
+    model_info:
+      input_cost_per_token: 0.000004
+      output_cost_per_token: 0.00002
+      cache_read_input_token_cost: 0.0000002
 
   - model_name: gemini-4-argon
     litellm_params:
       model: vertex_ai/gemini-4-argon
       vertex_project: os.environ/GCP_PROJECT_ID
       vertex_location: global
+    model_info:
+      input_cost_per_token: 0.000004
+      output_cost_per_token: 0.00002
+      cache_read_input_token_cost: 0.0000002
 
   # --- Optional 3P Partner Models on Vertex AI Model Garden (December 2026 Catalog) ---
   # Commented out so /v1/models only advertises callable 1P models enabled in the target project.

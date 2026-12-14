@@ -112,16 +112,16 @@ Endpoint: `POST /api/v1/onboarding/role-mappings`
    - **`jit_default_team`:** Auto-provisions unmapped authenticated users as `developer` in `defaultTeamId` (or enables self-enrollment in IAP mode) with default personal caps (`$100/month`, `$25/day`). Useful for open pilots.
 3. Save Step 3.
 
-| Role | Overview | Hierarchy CRUD | Budgets | Approve Top-Ups | Models & Ops | Onboarding Wizard | FinOps Logs | SOC Audit | Dev Portal |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `org_admin` | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| `bu_admin` | Yes | Yes | Yes | Yes | Yes | No* | Yes | Yes | Yes |
-| `team_manager` | Yes | No | Own team† | Own team† | Read-only Models | No | Yes | No | Yes |
-| `finops_viewer` | Yes | No | Read-only | Read-only | Read-only Models | No | Yes (CSV) | No | Yes |
-| `developer` | No | No | No | No | No | No | No | No | Yes |
+| Role | Overview | Token Analytics | Hierarchy CRUD | Budgets | Approve Top-Ups | Models & Ops | Onboarding Wizard | FinOps Logs | SOC Audit | Dev Portal |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `org_admin` | Yes | All scopes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| `bu_admin` | Yes | All scopes | Yes | Yes | Yes | Yes | No* | Yes | Yes | Yes |
+| `team_manager` | Yes | Own team† | No | Own team† | Own team† | Read-only Models | No | Yes | No | Yes |
+| `finops_viewer` | Yes | All scopes (CSV) | No | Read-only | Read-only | Read-only Models | No | Yes (CSV) | No | Yes |
+| `developer` | No | Self (Dev Portal) | No | No | No | No | No | No | No | Yes |
 
 \* `bu_admin` can run day-to-day identity sync, group discovery, mappings, and key revocation (`/api/v1/identity/*`), while the Setup Wizard (`/api/v1/onboarding/*`) is restricted to `org_admin`.
-† Both API routes and Admin UI strictly enforce role isolation: `team_manager` budget edits and top-up decisions are scoped to their own team and team members (attempting cross-team mutations returns `HTTP 403`), `finops_viewer` receives read-only views plus FinOps CSV export and alert acknowledgement, and `developer` accounts are locked to **Dev Portal** (`/api/v1/portal/me`).
+† Both API routes and Admin UI strictly enforce role isolation: `team_manager` budget edits, analytics queries, and top-up decisions are scoped to their own team and team members (attempting cross-team access returns `HTTP 403`), `finops_viewer` receives read-only views plus chargeback/FinOps CSV exports and alert acknowledgement, and `developer` accounts are locked to **Dev Portal** (`/api/v1/portal/me` and their own `user` token breakdown).
 
 #### Step 4: Sync Users from IdP & Activate
 

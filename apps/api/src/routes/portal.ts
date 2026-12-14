@@ -19,6 +19,7 @@ import {
   getIapIdentity,
   parseOrReply,
   resolveAllowlistedServiceAccountUser,
+  syncTeamToLiteLlm,
   tryAutoProvisionIapUser,
   type AppServices,
 } from './context.js';
@@ -421,6 +422,10 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    const [userPolicy, syncedTeamId] = await Promise.all([
+      services.repo.getBudgetPolicy('user', user.userId),
+      syncTeamToLiteLlm(services, user.teamId),
+    ]);
     const uniqueSuffix = crypto.randomBytes(3).toString('hex');
     const alias =
       input.alias ??
@@ -430,6 +435,10 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       alias,
       authPhase: 'phase1_portal',
       durationSeconds: input.durationDays * 86_400,
+      litellmTeamId: syncedTeamId,
+      tpmLimit: userPolicy?.tpmLimit ?? null,
+      rpmLimit: userPolicy?.rpmLimit ?? null,
+      maxParallelRequests: userPolicy?.maxParallelRequests ?? null,
     });
 
     const record = await services.repo.createIssuedKey({
@@ -544,6 +553,10 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    const [userPolicy, syncedTeamId] = await Promise.all([
+      services.repo.getBudgetPolicy('user', resolvedUser.userId),
+      syncTeamToLiteLlm(services, resolvedUser.teamId),
+    ]);
     const ttlSeconds = 4 * 3600; // 4-hour ephemeral key
     const alias = `${resolvedUser.email.split('@')[0]}-phase2-4h-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
     const generated = await services.litellmClient.generateKey({
@@ -551,6 +564,10 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       alias,
       authPhase: 'phase2_broker',
       durationSeconds: ttlSeconds,
+      litellmTeamId: syncedTeamId,
+      tpmLimit: userPolicy?.tpmLimit ?? null,
+      rpmLimit: userPolicy?.rpmLimit ?? null,
+      maxParallelRequests: userPolicy?.maxParallelRequests ?? null,
     });
 
     const record = await services.repo.createIssuedKey({

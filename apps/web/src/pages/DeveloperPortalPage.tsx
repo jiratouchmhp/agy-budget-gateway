@@ -7,6 +7,7 @@ import type {
   PortalWhoAmIResponse,
   PublicTeamOption,
   TokenExchangeResponse,
+  TokenUsageAnalyticsResponse,
   UserNode,
 } from '@agy/shared';
 import {
@@ -29,6 +30,7 @@ import {
   getMdmConfig,
   getPortalMe,
   getPortalWhoAmI,
+  getUsageAnalytics,
   issuePersonalKey,
   revokePersonalKey,
   selfEnrollDeveloper,
@@ -46,6 +48,7 @@ import {
   formatIdpProviderLabel,
   formatPercent,
   formatRoleLabel,
+  formatTokens,
 } from '../utils/format';
 
 type SetupOsTab = 'unix' | 'windows' | 'jetbrains';
@@ -78,6 +81,7 @@ export function DeveloperPortalPage({
   const [downloadingMdm, setDownloadingMdm] = useState(false);
   const [downloadingPhase2Mdm, setDownloadingPhase2Mdm] = useState(false);
   const [userKeys, setUserKeys] = useState<IssuedKey[]>([]);
+  const [myUsage, setMyUsage] = useState<TokenUsageAnalyticsResponse | null>(null);
   const [selectedUserId, setSelectedUserId] = useState(initialWhoAmI?.user?.userId ?? '');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -245,6 +249,25 @@ export function DeveloperPortalPage({
     () => flatUsers.find((f) => f.user.userId === selectedUserId) ?? flatUsers[0] ?? null,
     [flatUsers, selectedUserId],
   );
+
+  const currentUserId = currentCtx?.user.userId ?? '';
+  useEffect(() => {
+    if (!currentUserId) {
+      setMyUsage(null);
+      return;
+    }
+    let cancelled = false;
+    void getUsageAnalytics({ scopeType: 'user', scopeId: currentUserId, range: 'mtd' })
+      .then((res) => {
+        if (!cancelled) setMyUsage(res);
+      })
+      .catch(() => {
+        if (!cancelled) setMyUsage(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUserId]);
 
   async function handleSelfEnroll() {
     setEnrolling(true);
@@ -703,6 +726,177 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
           </div>
         </div>
       </section>
+
+      {/* Personal Token & Pricing Breakdown (MTD) */}
+      {(() => {
+        const s = myUsage?.summary;
+        const totalTokens = s?.totalTokens ?? 0;
+        const totalUsd = s?.totalUsd ?? 0;
+        const denom = totalUsd > 0 ? totalUsd : totalTokens > 0 ? totalTokens : 1;
+        const pct = (usdVal: number, tokVal: number) =>
+          totalUsd > 0
+            ? (usdVal / denom) * 100
+            : totalTokens > 0
+              ? (tokVal / denom) * 100
+              : 0;
+        const uncachedPct = pct(s?.inputCostUsd ?? 0, s?.uncachedInputTokens ?? 0);
+        const cachedPct = pct(s?.cachedInputCostUsd ?? 0, s?.cachedInputTokens ?? 0);
+        const outputPct = pct(s?.outputCostUsd ?? 0, s?.outputTokens ?? 0);
+        const thinkingPct = pct(s?.thinkingCostUsd ?? 0, s?.thinkingTokens ?? 0);
+        const tpmLimit = myUsage?.scope.tpmLimit ?? currentCtx.user.policy?.tpmLimit ?? null;
+        const rpmLimit = myUsage?.scope.rpmLimit ?? currentCtx.user.policy?.rpmLimit ?? null;
+        const maxParallel =
+          myUsage?.scope.maxParallelRequests ??
+          currentCtx.user.policy?.maxParallelRequests ??
+          null;
+        const hasVelocityLimits =
+          tpmLimit !== null || rpmLimit !== null || maxParallel !== null;
+
+        return (
+          <section
+            aria-label="Personal token and pricing breakdown"
+            data-testid="portal-token-breakdown"
+            className="ledger-surface space-y-3 p-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-[13px] font-semibold text-ink-primary">
+                  My Token &amp; Pricing Breakdown (MTD)
+                </h2>
+                <p className="text-[11.5px] text-ink-muted">
+                  Exact token metering separated into uncached prompt, prompt cache reads, visible
+                  completion, and reasoning tokens.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-tabular">
+                <StatusTag
+                  label={`${formatTokens(totalTokens)} tok · ${s?.requestCount ?? 0} req`}
+                  tone="neutral"
+                  mono
+                />
+                {(s?.cacheSavingsUsd ?? 0) > 0 ? (
+                  <StatusTag
+                    label={`Cache saved ${formatCurrency(s?.cacheSavingsUsd ?? 0, 2)}`}
+                    tone="healthy"
+                    mono
+                  />
+                ) : null}
+                {hasVelocityLimits ? (
+                  <StatusTag
+                    label={[
+                      tpmLimit !== null ? `${formatTokens(tpmLimit)} TPM` : null,
+                      rpmLimit !== null ? `${rpmLimit} RPM` : null,
+                      maxParallel !== null ? `${maxParallel} parallel` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                    tone="cobalt"
+                    mono
+                  />
+                ) : null}
+              </div>
+            </div>
+
+            {/* 4-segment proportional bar */}
+            <div className="h-2.5 w-full overflow-hidden rounded-full bg-canvas-subtle flex">
+              {totalTokens === 0 ? (
+                <div className="h-full w-full bg-border/60" />
+              ) : (
+                <>
+                  {uncachedPct > 0 ? (
+                    <div
+                      style={{ width: `${Math.max(1, uncachedPct)}%` }}
+                      className="h-full bg-[#2563EB]"
+                      title={`Uncached Input: ${formatCurrency(s?.inputCostUsd ?? 0, 4)}`}
+                    />
+                  ) : null}
+                  {cachedPct > 0 ? (
+                    <div
+                      style={{ width: `${Math.max(1, cachedPct)}%` }}
+                      className="h-full bg-[#10B981]"
+                      title={`Cached Input: ${formatCurrency(s?.cachedInputCostUsd ?? 0, 4)}`}
+                    />
+                  ) : null}
+                  {outputPct > 0 ? (
+                    <div
+                      style={{ width: `${Math.max(1, outputPct)}%` }}
+                      className="h-full bg-[#D97706]"
+                      title={`Output: ${formatCurrency(s?.outputCostUsd ?? 0, 4)}`}
+                    />
+                  ) : null}
+                  {thinkingPct > 0 ? (
+                    <div
+                      style={{ width: `${Math.max(1, thinkingPct)}%` }}
+                      className="h-full bg-[#7C3AED]"
+                      title={`Thinking: ${formatCurrency(s?.thinkingCostUsd ?? 0, 4)}`}
+                    />
+                  ) : null}
+                </>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <div className="rounded-md border border-border bg-canvas-subtle/50 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-secondary">
+                  <span className="h-2 w-2 rounded-full bg-[#2563EB]" />
+                  <span>Uncached Input</span>
+                </div>
+                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink-primary">
+                  {formatCurrency(s?.inputCostUsd ?? 0, 4)}
+                </p>
+                <p className="font-mono-tabular text-[11px] text-ink-muted">
+                  {formatTokens(s?.uncachedInputTokens ?? 0)} tokens
+                </p>
+              </div>
+
+              <div className="rounded-md border border-border bg-canvas-subtle/50 p-3">
+                <div className="flex items-center justify-between gap-1 text-[11px] font-medium text-ink-secondary">
+                  <span className="flex items-center gap-1.5">
+                    <span className="h-2 w-2 rounded-full bg-[#10B981]" />
+                    <span>Cached Input</span>
+                  </span>
+                  <span className="font-mono-tabular text-[10.5px] text-emerald-700">
+                    {formatPercent(s?.cacheHitRatePct ?? 0)} hit
+                  </span>
+                </div>
+                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink-primary">
+                  {formatCurrency(s?.cachedInputCostUsd ?? 0, 4)}
+                </p>
+                <p className="font-mono-tabular text-[11px] text-ink-muted">
+                  {formatTokens(s?.cachedInputTokens ?? 0)} tok · saved{' '}
+                  {formatCurrency(s?.cacheSavingsUsd ?? 0, 3)}
+                </p>
+              </div>
+
+              <div className="rounded-md border border-border bg-canvas-subtle/50 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-secondary">
+                  <span className="h-2 w-2 rounded-full bg-[#D97706]" />
+                  <span>Output</span>
+                </div>
+                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink-primary">
+                  {formatCurrency(s?.outputCostUsd ?? 0, 4)}
+                </p>
+                <p className="font-mono-tabular text-[11px] text-ink-muted">
+                  {formatTokens(s?.outputTokens ?? 0)} tokens
+                </p>
+              </div>
+
+              <div className="rounded-md border border-border bg-canvas-subtle/50 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-secondary">
+                  <span className="h-2 w-2 rounded-full bg-[#7C3AED]" />
+                  <span>Thinking / Reasoning</span>
+                </div>
+                <p className="mt-1 font-mono-tabular text-sm font-semibold text-ink-primary">
+                  {formatCurrency(s?.thinkingCostUsd ?? 0, 4)}
+                </p>
+                <p className="font-mono-tabular text-[11px] text-ink-muted">
+                  {formatTokens(s?.thinkingTokens ?? 0)} tokens
+                </p>
+              </div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Two Onboarding Tracks: Phase 1 vs Phase 2 */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">

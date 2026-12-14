@@ -115,6 +115,35 @@ export interface CreateIssuedKeyRecordInput {
   createdAt?: string;
 }
 
+export interface UsageAnalyticsFilter {
+  orgId?: string;
+  buId?: string;
+  teamId?: string;
+  userId?: string;
+  sinceIso: string;
+  modelId?: string;
+  clientSurface?: string;
+}
+
+export interface UsageAnalyticsBucketRow {
+  usageDate: string;
+  orgId: string;
+  buId: string;
+  teamId: string;
+  userId: string;
+  userEmail: string;
+  clientSurface: string;
+  requestedModel: string;
+  servedModel: string;
+  budgetAction: BudgetDecision;
+  requestCount: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  estimatedUsd: number;
+}
+
 export interface ControlPlaneRepository {
   readonly driver: 'sqlite' | 'postgres';
   init(): Promise<void>;
@@ -269,6 +298,7 @@ export interface ControlPlaneRepository {
   ): Promise<number>;
   getDailySpendSeries(sinceIso: string): Promise<DailySpendAggregateRow[]>;
   getModelSpendBreakdown(monthStartIso: string): Promise<ModelSpendAggregateRow[]>;
+  getUsageAnalyticsBuckets(filter: UsageAnalyticsFilter): Promise<UsageAnalyticsBucketRow[]>;
 
   // Plane B SOC Audit Events
   insertSocAuditEvent(event: SocAuditEvent): Promise<void>;
@@ -445,6 +475,12 @@ function mapPolicyRow(r: SqlRow): BudgetPolicy {
     tempTopupUsd: toNum(r.temp_topup_usd, 0),
     tempTopupExpiresAt: toNullStr(r.temp_topup_expires_at),
     resetTimezone: toStr(r.reset_timezone, 'UTC'),
+    tpmLimit: r.tpm_limit === null || r.tpm_limit === undefined ? null : toNum(r.tpm_limit),
+    rpmLimit: r.rpm_limit === null || r.rpm_limit === undefined ? null : toNum(r.rpm_limit),
+    maxParallelRequests:
+      r.max_parallel_requests === null || r.max_parallel_requests === undefined
+        ? null
+        : toNum(r.max_parallel_requests),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -767,6 +803,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         temp_topup_usd         REAL NOT NULL DEFAULT 0,
         temp_topup_expires_at  TEXT,
         reset_timezone         TEXT NOT NULL DEFAULT 'UTC',
+        tpm_limit              INTEGER,
+        rpm_limit              INTEGER,
+        max_parallel_requests  INTEGER,
         updated_by             TEXT,
         updated_at             TEXT NOT NULL,
         UNIQUE (scope_type, scope_id)
@@ -953,6 +992,18 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     ];
     for (const [colName, alterSql] of idpMigrations) {
       if (!idpColNames.has(colName)) {
+        this.db.exec(alterSql);
+      }
+    }
+    const policyCols = this.db.prepare('PRAGMA table_info(budget_policies)').all() as SqlRow[];
+    const policyColNames = new Set(policyCols.map((c) => toStr(c.name)));
+    const policyMigrations: Array<[string, string]> = [
+      ['tpm_limit', 'ALTER TABLE budget_policies ADD COLUMN tpm_limit INTEGER;'],
+      ['rpm_limit', 'ALTER TABLE budget_policies ADD COLUMN rpm_limit INTEGER;'],
+      ['max_parallel_requests', 'ALTER TABLE budget_policies ADD COLUMN max_parallel_requests INTEGER;'],
+    ];
+    for (const [colName, alterSql] of policyMigrations) {
+      if (!policyColNames.has(colName)) {
         this.db.exec(alterSql);
       }
     }
@@ -1399,6 +1450,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         ? input.tempTopupExpiresAt
         : (existing?.tempTopupExpiresAt ?? null);
     const resetTz = input.resetTimezone ?? existing?.resetTimezone ?? 'UTC';
+    const tpmLimit = input.tpmLimit !== undefined ? input.tpmLimit : (existing?.tpmLimit ?? null);
+    const rpmLimit = input.rpmLimit !== undefined ? input.rpmLimit : (existing?.rpmLimit ?? null);
+    const maxParallel =
+      input.maxParallelRequests !== undefined
+        ? input.maxParallelRequests
+        : (existing?.maxParallelRequests ?? null);
     const updatedBy = input.updatedBy ?? existing?.updatedBy ?? 'ops-admin';
 
     this.conn()
@@ -1406,8 +1463,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         `INSERT INTO budget_policies (
            policy_id, scope_type, scope_id, monthly_usd_limit, daily_usd_limit,
            alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
-           temp_topup_usd, temp_topup_expires_at, reset_timezone, updated_by, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           temp_topup_usd, temp_topup_expires_at, reset_timezone,
+           tpm_limit, rpm_limit, max_parallel_requests, updated_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(scope_type, scope_id) DO UPDATE SET
            monthly_usd_limit = excluded.monthly_usd_limit,
            daily_usd_limit = excluded.daily_usd_limit,
@@ -1419,6 +1477,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            temp_topup_usd = excluded.temp_topup_usd,
            temp_topup_expires_at = excluded.temp_topup_expires_at,
            reset_timezone = excluded.reset_timezone,
+           tpm_limit = excluded.tpm_limit,
+           rpm_limit = excluded.rpm_limit,
+           max_parallel_requests = excluded.max_parallel_requests,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -1436,6 +1497,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         tempTopup,
         tempTopupExp,
         resetTz,
+        tpmLimit,
+        rpmLimit,
+        maxParallel,
         updatedBy,
         now,
       );
@@ -2430,6 +2494,75 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       outputTokens: toNum(r.output_tokens),
       costMicroUsd: toNum(r.cost_micro),
       cacheSavingsUsd: toNum(r.cache_savings_usd),
+    }));
+  }
+
+  public async getUsageAnalyticsBuckets(
+    filter: UsageAnalyticsFilter,
+  ): Promise<UsageAnalyticsBucketRow[]> {
+    const clauses: string[] = ['event_ts >= ?'];
+    const args: Array<string | number> = [filter.sinceIso];
+    if (filter.orgId) {
+      clauses.push('org_id = ?');
+      args.push(filter.orgId);
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = ?');
+      args.push(filter.buId);
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = ?');
+      args.push(filter.teamId);
+    }
+    if (filter.userId) {
+      clauses.push('user_id = ?');
+      args.push(filter.userId);
+    }
+    if (filter.modelId) {
+      clauses.push('(served_model = ? OR requested_model = ?)');
+      args.push(filter.modelId, filter.modelId);
+    }
+    if (filter.clientSurface) {
+      clauses.push('client_surface = ?');
+      args.push(filter.clientSurface);
+    }
+
+    const rows = this.conn()
+      .prepare(
+        `SELECT substr(event_ts, 1, 10) AS usage_date,
+                org_id, bu_id, team_id, user_id, user_email,
+                COALESCE(client_surface, 'antigravity') AS client_surface,
+                requested_model, served_model, budget_action,
+                COUNT(*) AS req_count,
+                COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+                COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                COALESCE(SUM(thinking_tokens), 0) AS thinking_tokens,
+                COALESCE(SUM(estimated_usd), 0) AS estimated_usd
+         FROM finops_events
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+         ORDER BY usage_date ASC`,
+      )
+      .all(...args) as SqlRow[];
+
+    return rows.map((r) => ({
+      usageDate: toStr(r.usage_date),
+      orgId: toStr(r.org_id),
+      buId: toStr(r.bu_id),
+      teamId: toStr(r.team_id),
+      userId: toStr(r.user_id),
+      userEmail: toStr(r.user_email),
+      clientSurface: toStr(r.client_surface, 'antigravity'),
+      requestedModel: toStr(r.requested_model),
+      servedModel: toStr(r.served_model),
+      budgetAction: toStr(r.budget_action, 'ALLOW') as BudgetDecision,
+      requestCount: toNum(r.req_count),
+      inputTokens: toNum(r.input_tokens),
+      cachedInputTokens: toNum(r.cached_input_tokens),
+      outputTokens: toNum(r.output_tokens),
+      thinkingTokens: toNum(r.thinking_tokens),
+      estimatedUsd: toNum(r.estimated_usd),
     }));
   }
 
