@@ -14,20 +14,20 @@ echo "==> Running Antigravity Enterprise Gateway Verification against ${GATEWAY_
 
 # 1. Reject missing Authorization header
 CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-  -X POST "${GATEWAY_URL}/v1beta/models/gemini-3.8-flash:generateContent" \
+  -X POST "${GATEWAY_URL}/v1beta/models/gemini-4-hydrogen:generateContent" \
   -H "Content-Type: application/json" \
   -d '{"contents":[{"role":"user","parts":[{"text":"PING"}]}]}')
 [[ "${CODE}" == "401" || "${CODE}" == "403" ]] && pass "Unauthenticated request rejected (HTTP ${CODE})" || fail "Expected 401/403 without key, got ${CODE}"
 
 # 2. Verify native genai unbuffered SSE streaming + User-Agent attribution header
 SSE_OUT=$(curl -sS -N --max-time 30 \
-  -X POST "${GATEWAY_URL}/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse" \
+  -X POST "${GATEWAY_URL}/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse" \
   -H "Authorization: Bearer ${API_KEY}" \
   -H "Content-Type: application/json" \
   -H "User-Agent: ${UA}" \
   -H "X-Goog-Api-Client: agy-cli/1.2.15" \
   -d '{"contents":[{"role":"user","parts":[{"text":"Reply with exactly PONG"}]}]}')
-echo "${SSE_OUT}" | grep -qi "PONG" && pass "Gemini native genai SSE streaming succeeded" || fail "Gemini SSE streaming failed: ${SSE_OUT}"
+echo "${SSE_OUT}" | grep -qi "PONG" && pass "Gemini 4 native genai SSE streaming succeeded" || fail "Gemini 4 SSE streaming failed: ${SSE_OUT}"
 
 # 3. Verify 3P Claude Model Garden protojson schema normalization (minItems as string + UPPERCASE types)
 CLAUDE_CODE=$(curl -s -o /tmp/agy_claude_check.out -w "%{http_code}" --max-time 45 \
@@ -51,11 +51,11 @@ fi
 
 # 4. Verify Model Armor inline SDP masking does NOT trigger HTTP 400 on streaming
 SDP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -N --max-time 30 \
-  -X POST "${GATEWAY_URL}/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse" \
+  -X POST "${GATEWAY_URL}/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse" \
   -H "Authorization: Bearer ${API_KEY}" \
   -H "Content-Type: application/json" \
   -H "User-Agent: ${UA}" \
-  -d '{"contents":[{"role":"user","parts":[{"text":"Summarize: John Doe SSN 123-45-6789 called support."}]}]}')
+  -d '{"contents":[{"role":"user","parts":[{"text":"Summarize: John Doe SSN 123-45-6780 called support."}]}]}')
 [[ "${SDP_CODE}" == "200" ]] && pass "Model Armor streaming SDP check succeeded (HTTP 200, LiteLLM >= v1.101.0 verified)" || fail "Model Armor streaming check failed with HTTP ${SDP_CODE}"
 
 echo ""

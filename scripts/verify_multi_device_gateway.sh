@@ -50,10 +50,10 @@ IAP_USER_EMAIL="${IAP_USER_EMAIL:-}"
 IMPERSONATE_SA="${IMPERSONATE_SA:-}"
 KEEP_ONBOARDING_COMPLETED="${KEEP_ONBOARDING_COMPLETED:-false}"
 
-FLASH_MODEL="${FLASH_MODEL:-gemini-2.5-flash}"
-PRO_MODEL="${PRO_MODEL:-gemini-2.5-pro}"
-FLASH_LITE_MODEL="${FLASH_LITE_MODEL:-gemini-3.1-flash-lite}"
-AGY_MODELS_CSV="${AGY_MODELS_CSV:-gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash}"
+FLASH_MODEL="${FLASH_MODEL:-gemini-4-hydrogen}"
+PRO_MODEL="${PRO_MODEL:-gemini-4-neon}"
+FLASH_LITE_MODEL="${FLASH_LITE_MODEL:-gemini-4-hydrogen}"
+AGY_MODELS_CSV="${AGY_MODELS_CSV:-gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon}"
 UA="antigravity/1.5.30 (aidev_client; auth_method=gateway)"
 
 usage() {
@@ -873,15 +873,92 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
     mdm = json.load(fh)
 gw_url = str(((mdm.get("gateway") or {}).get("url")) or "")
 ca_cert = mdm.get("caCertPath")
-print(f"  /api/v1/ops/mdm-config/phase1 -> gateway.url={gw_url} caCertPath={ca_cert!r}")
+models_cfg = mdm.get("models") or {}
+default_model = str(models_cfg.get("defaultModelId") or "")
+mdm_model_ids = [str(m.get("modelId") or "") for m in (models_cfg.get("list") or [])]
+print(f"  /api/v1/ops/mdm-config/phase1 -> gateway.url={gw_url} caCertPath={ca_cert!r} defaultModelId={default_model} models={mdm_model_ids}")
 errors = []
 if not gw_url.startswith("https://") or ".corp.internal" in gw_url:
     errors.append(f"MDM gateway.url must be a public HTTPS URL (not .corp.internal), got {gw_url!r}")
 if ".run.app" in gw_url and ca_cert:
     errors.append(f"MDM caCertPath must be omitted/empty for *.run.app public TLS, got {ca_cert!r}")
+if default_model != "gemini-4-hydrogen":
+    errors.append(f"MDM defaultModelId must be 'gemini-4-hydrogen', got {default_model!r}")
+for mid in mdm_model_ids:
+    if mid.startswith(("gemini-2.5-", "gemini-3.1-", "gemini-3.8-")):
+        errors.append(f"MDM models.list contains deprecated legacy model '{mid}'")
 if errors:
     sys.stderr.write("Gate 3 /api/v1/ops/mdm-config/phase1 assertions failed: " + "; ".join(errors) + "\n")
     sys.exit(1)
+PYEOF
+
+MODELS_CATALOG_BODY="${TMP_DIR}/models_catalog.json"
+MODELS_CATALOG_CODE="$(cp_curl -o "${MODELS_CATALOG_BODY}" -w "%{http_code}" --max-time 20 "${CONTROL_PLANE_URL}/api/v1/models")"
+[[ "${MODELS_CATALOG_CODE}" == "200" ]] \
+  || fail "Gate 3 failed: GET /api/v1/models returned HTTP ${MODELS_CATALOG_CODE}: $(head -c 250 "${MODELS_CATALOG_BODY}")"
+
+python3 - "${MODELS_CATALOG_BODY}" <<'PYEOF'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+models = data.get("models") if isinstance(data, dict) else data
+if not isinstance(models, list):
+    sys.stderr.write(f"Gate 3 failed: GET /api/v1/models did not return a list: {type(models)}\n")
+    sys.exit(1)
+
+expected_1p = {
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+}
+expected_3p = {
+    "claude-haiku-5-5",
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+    "gpt-6.2-sol",
+    "gpt-6.3-astra",
+    "grok-4.7",
+}
+expected_all = expected_1p | expected_3p
+forbidden_prefixes = ("gemini-2.5-", "gemini-3.1-", "gemini-3.8-")
+forbidden_exact = {"gemini-3.8-flash", "gpt-6-2-astra"}
+
+by_id = {}
+errors = []
+for entry in models:
+    mid = str(entry.get("modelId") or "")
+    if mid in by_id:
+        errors.append(f"duplicate modelId '{mid}'")
+    by_id[mid] = entry
+    if mid.startswith(forbidden_prefixes) or mid in forbidden_exact:
+        errors.append(f"deprecated legacy model present: '{mid}'")
+
+actual_ids = set(by_id.keys())
+if len(models) != 11 or actual_ids != expected_all:
+    missing = sorted(expected_all - actual_ids)
+    extra = sorted(actual_ids - expected_all)
+    errors.append(
+        f"expected exactly 11 latest models (4 Gemini 4 + 7 3P), got {len(models)} "
+        f"(missing={missing}, extra={extra})"
+    )
+
+for g4_id in sorted(expected_1p):
+    entry = by_id.get(g4_id)
+    if entry and entry.get("enabled") is not True:
+        errors.append(f"expected Gemini 4 model '{g4_id}' enabled=True, got {entry.get('enabled')!r}")
+
+if errors:
+    sys.stderr.write("Gate 3 /api/v1/models assertions failed: " + "; ".join(errors) + "\n")
+    sys.exit(1)
+
+enabled_count = sum(1 for m in models if m.get("enabled") is True)
+print(
+    f"  /api/v1/models -> verified 11 latest models (4 Gemini 4 enabled + 7 latest 3P models, "
+    f"totalEnabled={enabled_count}, zero legacy gemini-2.5/3.1/3.8 rows)"
+)
 PYEOF
 
 HIERARCHY_BODY="${TMP_DIR}/hierarchy.json"
@@ -923,7 +1000,7 @@ print(org.get("orgId", ""), org_name, org_limit, bu.get("buId", ""), team.get("t
 PYEOF
 )"
 [[ "${FALLBACK_USER_ID}" == "-" ]] && FALLBACK_USER_ID=""
-pass "Gate 3: Control Plane verified (postgres+redis+remote, seedMode=bootstrap, enableGatewaySimulator=false, telemetrySource=bigquery, zero acme-fin.internal mock rows, zero-CA MDM)"
+pass "Gate 3: Control Plane verified (postgres+redis+remote, seedMode=bootstrap, enableGatewaySimulator=false, telemetrySource=bigquery, 11 latest Gemini 4 + 3P models only, zero acme-fin.internal mock rows, zero-CA MDM)"
 echo ""
 
 # ------------------------------------------------------------------------------
@@ -1515,8 +1592,8 @@ AGY_LLM_GATEWAY_TIER_FLASH="${FLASH_MODEL}" \
 AGY_LLM_GATEWAY_TIER_PRO="${PRO_MODEL}" \
   run_with_timeout 45 agy models </dev/null >"${MODELS_OUT}" 2>&1 \
   || fail "Gate 5 failed: 'agy models' failed: $(cat "${MODELS_OUT}")"
-grep -Eq "gemini-2\.5-flash|gemini-3\.8-flash" "${MODELS_OUT}" \
-  || fail "Gate 5 failed: 'agy models' did not list configured models: $(cat "${MODELS_OUT}")"
+grep -Eq "gemini-4-hydrogen|gemini-4-neon" "${MODELS_OUT}" \
+  || fail "Gate 5 failed: 'agy models' did not list configured Gemini 4 models: $(cat "${MODELS_OUT}")"
 info "agy models succeeded: $(tr '\n' ' ' < "${MODELS_OUT}" | head -c 200)"
 
 LIVE_OUT="${TMP_DIR}/agy_live.txt"
@@ -1535,11 +1612,47 @@ if grep -Eqi "sign in with google|accounts\.google\.com/o/oauth2|please log in" 
 fi
 grep -q "MULTI_DEVICE_LIVE_OK" "${LIVE_OUT}" \
   || fail "Gate 5 failed: expected MULTI_DEVICE_LIVE_OK in agy output, got: $(head -c 300 "${LIVE_OUT}")"
-pass "Gate 5: Direct HTTPS agy CLI (${AGY_VER_RAW}) returned MULTI_DEVICE_LIVE_OK with zero VM & zero sign-in prompt"
+
+MODEL_TEST_BODY="${TMP_DIR}/model_test_live.json"
+MODEL_TEST_CODE="$(cp_curl -o "${MODEL_TEST_BODY}" -w "%{http_code}" --max-time 60 \
+  -X POST "${CONTROL_PLANE_URL}/api/v1/models/gemini-4-hydrogen/test" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Reply with exactly MODEL_TEST_OK"}')"
+[[ "${MODEL_TEST_CODE}" == "200" ]] \
+  || fail "Gate 5 failed: POST /api/v1/models/gemini-4-hydrogen/test returned HTTP ${MODEL_TEST_CODE}: $(head -c 300 "${MODEL_TEST_BODY}")"
+
+python3 - "${MODEL_TEST_BODY}" <<'PYEOF'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    d = json.load(fh)
+ok_flag = d.get("ok")
+exec_mode = d.get("executionMode")
+resp_text = d.get("responseText")
+errors = []
+if ok_flag is not True:
+    errors.append(f"expected ok==True, got {ok_flag!r} (error={d.get('error')!r})")
+if exec_mode != "live_gateway":
+    errors.append(f"expected executionMode=='live_gateway', got {exec_mode!r}")
+if not isinstance(resp_text, str) or not resp_text.strip():
+    errors.append(f"expected non-empty Vertex AI responseText, got {resp_text!r}")
+if errors:
+    sys.stderr.write("Gate 5 POST /api/v1/models/gemini-4-hydrogen/test assertions failed: " + "; ".join(errors) + "\n")
+    sys.exit(1)
+snippet = resp_text.strip().replace("\n", " ")[:120]
+usage = d.get("usage") or {}
+print(
+    f"  POST /api/v1/models/gemini-4-hydrogen/test -> HTTP 200 ok={ok_flag} executionMode={exec_mode} "
+    f"servedModel={d.get('servedModel')} latencyMs={d.get('latencyMs')} "
+    f"estimatedUsd={usage.get('estimatedUsd')} responseText={snippet!r}"
+)
+PYEOF
+
+pass "Gate 5: Direct HTTPS agy CLI (${AGY_VER_RAW}) returned MULTI_DEVICE_LIVE_OK & Live LLM Test Console returned live_gateway Vertex AI response"
 echo ""
 
 # ------------------------------------------------------------------------------
-# Gate 6: 90% Auto-Downgrade (gemini-2.5-pro -> gemini-2.5-flash)
+# Gate 6: 90% Auto-Downgrade (gemini-4-neon -> gemini-4-hydrogen)
 # ------------------------------------------------------------------------------
 echo "==> [Gate 6/8] Testing 90% budget auto-downgrade (${PRO_MODEL} -> ${FLASH_MODEL})..."
 PORTAL_ME_BODY="${TMP_DIR}/portal_me.json"
@@ -1588,9 +1701,9 @@ grep -Eqi '^HTTP/[0-9.]+ 200' "${DOWNGRADE_HEADERS}" \
 grep -Eqi '^x-agy-budget-action:[[:space:]]*downgraded' "${DOWNGRADE_HEADERS}" \
   || fail "Gate 6 failed: missing 'X-AGY-Budget-Action: downgraded' header. Headers: $(cat "${DOWNGRADE_HEADERS}")"
 SERVED_MODEL_HDR="$(grep -Ei '^x-agy-served-model:' "${DOWNGRADE_HEADERS}" | head -n1 | cut -d: -f2- | xargs || true)"
-[[ "${SERVED_MODEL_HDR,,}" == *"flash"* ]] \
-  || fail "Gate 6 failed: expected Flash model in X-AGY-Served-Model header, got '${SERVED_MODEL_HDR}'. Headers: $(cat "${DOWNGRADE_HEADERS}")"
-pass "Gate 6: 90% auto-downgrade enforced (X-AGY-Budget-Action: downgraded, X-AGY-Served-Model: ${SERVED_MODEL_HDR})"
+[[ "${SERVED_MODEL_HDR,,}" == *"${FLASH_MODEL,,}"* ]] \
+  || fail "Gate 6 failed: expected ${FLASH_MODEL} in X-AGY-Served-Model header, got '${SERVED_MODEL_HDR}'. Headers: $(cat "${DOWNGRADE_HEADERS}")"
+pass "Gate 6: 90% auto-downgrade enforced (${PRO_MODEL} -> ${SERVED_MODEL_HDR}, X-AGY-Budget-Action: downgraded)"
 echo ""
 
 # ------------------------------------------------------------------------------
@@ -1806,6 +1919,71 @@ done
 [[ "${BQ_CP_VERIFIED}" == "true" ]] \
   || fail "Gate 8 failed: Timed out waiting for live BigQuery rows via Control Plane /api/v1/overview, /api/v1/logs/finops & /api/v1/logs/soc."
 
+# Verify BigQuery -> Cloud Trace deep-link endpoint (/api/v1/logs/traces/<live_trace_id>)
+LIVE_TRACE_ID="$(python3 - "${CP_FINOPS_BODY}" <<'PYEOF'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    fin = json.load(fh)
+events = fin.get("events") if isinstance(fin, dict) else fin
+if not isinstance(events, list):
+    events = []
+
+preferred = ""
+fallback = ""
+for ev in events:
+    tid = str(ev.get("traceId") or ev.get("trace_id") or "").strip()
+    if not tid:
+        continue
+    if not fallback:
+        fallback = tid
+    served = str(ev.get("servedModel") or ev.get("served_model") or "")
+    requested = str(ev.get("requestedModel") or ev.get("requested_model") or "")
+    if served.startswith("gemini-4-") or requested.startswith("gemini-4-"):
+        preferred = tid
+        break
+
+chosen = preferred or fallback
+if chosen:
+    print(chosen)
+PYEOF
+)"
+[[ -n "${LIVE_TRACE_ID}" ]] \
+  || fail "Gate 8 failed: could not find a live traceId in /api/v1/logs/finops?limit=25 to verify /api/v1/logs/traces/:traceId."
+
+TRACE_DETAIL_BODY="${TMP_DIR}/trace_detail.json"
+TRACE_DETAIL_CODE="$(cp_curl -o "${TRACE_DETAIL_BODY}" -w "%{http_code}" --max-time 25 "${CONTROL_PLANE_URL}/api/v1/logs/traces/${LIVE_TRACE_ID}")"
+[[ "${TRACE_DETAIL_CODE}" == "200" ]] \
+  || fail "Gate 8 failed: GET /api/v1/logs/traces/${LIVE_TRACE_ID} returned HTTP ${TRACE_DETAIL_CODE}: $(head -c 300 "${TRACE_DETAIL_BODY}")"
+
+python3 - "${TRACE_DETAIL_BODY}" "${LIVE_TRACE_ID}" <<'PYEOF'
+import json, sys
+from urllib.parse import urlparse
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    d = json.load(fh)
+expected_tid = sys.argv[2]
+source = d.get("source")
+cloud_url = d.get("cloudTraceUrl")
+errors = []
+if source != "bigquery":
+    errors.append(f"expected source=='bigquery', got {source!r}")
+if not isinstance(cloud_url, str) or not cloud_url.strip():
+    errors.append(f"expected non-empty cloudTraceUrl, got {cloud_url!r}")
+else:
+    parsed = urlparse(cloud_url)
+    if parsed.scheme != "https" or parsed.netloc != "console.cloud.google.com" or "/traces" not in parsed.path:
+        errors.append(f"cloudTraceUrl is not a valid Google Cloud Trace Console URL: {cloud_url!r}")
+    if expected_tid not in cloud_url:
+        errors.append(f"cloudTraceUrl does not reference live traceId '{expected_tid}': {cloud_url!r}")
+if errors:
+    sys.stderr.write("Gate 8 /api/v1/logs/traces/:traceId assertions failed: " + "; ".join(errors) + "\n")
+    sys.exit(1)
+print(
+    f"  /api/v1/logs/traces/{expected_tid} -> HTTP 200 source={source} cloudTraceUrl={cloud_url}"
+)
+PYEOF
+
 if [[ -n "${PROJECT_ID}" ]]; then
   if command -v gcloud >/dev/null 2>&1; then
     LOG_OUT="${TMP_DIR}/logging_check.txt"
@@ -1874,7 +2052,7 @@ if [[ "${ONB_INITIAL_COMPLETED}" == "false" && "${KEEP_ONBOARDING_COMPLETED}" !=
   info "Restored onboardingCompleted=false via POST /api/v1/onboarding/reset (pass --keep-onboarding-completed to skip)"
 fi
 
-pass "Gate 8: Model Armor inline SDP redaction, live Control Plane BigQuery telemetry (/overview, /logs/finops, /logs/soc) & audit checks passed"
+pass "Gate 8: Model Armor inline SDP redaction, live Control Plane BigQuery telemetry (/overview, /logs/finops, /logs/soc), Cloud Trace deep-link (/logs/traces/:traceId) & audit checks passed"
 echo ""
 echo "================================================================================"
 echo " ALL 8 ZERO-VM MULTI-DEVICE E2E GATES PASSED! (auth_mode=${AUTH_MODE})"

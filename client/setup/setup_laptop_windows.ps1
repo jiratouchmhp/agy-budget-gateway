@@ -67,10 +67,10 @@ if ($Mode -eq "env" -and [string]::IsNullOrWhiteSpace($ApiKey)) {
     throw "-ApiKey is required when -Mode is 'env'."
 }
 
-$ModelsCsv     = "gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"
-$TierFlashLite = "gemini-3.1-flash-lite"
-$TierFlash     = "gemini-2.5-flash"
-$TierPro       = "gemini-2.5-pro"
+$ModelsCsv     = "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
+$TierFlashLite = "gemini-4-hydrogen"
+$TierFlash     = "gemini-4-hydrogen"
+$TierPro       = "gemini-4-neon"
 
 function Test-IsAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -128,36 +128,37 @@ else {
     }
 
     $settingsObj["models"] = [ordered]@{
-        defaultModelId = "gemini-2.5-flash"
+        defaultModelId = "gemini-4-hydrogen"
         list           = @(
             [ordered]@{
-                modelId          = "gemini-2.5-flash"
-                displayName      = "Gemini 2.5 Flash (GA Workhorse)"
+                modelId          = "gemini-4-hydrogen"
+                displayName      = "Gemini 4 Hydrogen (Workhorse)"
                 provider         = "google"
                 supportsThinking = $true
             },
             [ordered]@{
-                modelId          = "gemini-2.5-pro"
-                displayName      = "Gemini 2.5 Pro (GA Reasoning)"
+                modelId          = "gemini-4-neon"
+                displayName      = "Gemini 4 Neon (Balanced Pro)"
                 provider         = "google"
                 supportsThinking = $true
             },
             [ordered]@{
-                modelId     = "gemini-3.1-flash-lite"
-                displayName = "Gemini 3.1 Flash-Lite (Fast Utility)"
-                provider    = "google"
+                modelId          = "gemini-4-carbon"
+                displayName      = "Gemini 4 Carbon (Frontier Reasoning)"
+                provider         = "google"
+                supportsThinking = $true
             },
             [ordered]@{
-                modelId          = "gemini-3.8-flash"
-                displayName      = "Gemini 3.8 Flash (Workhorse)"
+                modelId          = "gemini-4-argon"
+                displayName      = "Gemini 4 Argon (Frontier Reasoning)"
                 provider         = "google"
                 supportsThinking = $true
             }
         )
         tiers          = [ordered]@{
             flashLite = @($TierFlashLite)
-            flash     = @($TierFlash, "gemini-3.8-flash")
-            pro       = @($TierPro)
+            flash     = @($TierFlash)
+            pro       = @($TierPro, "gemini-4-carbon", "gemini-4-argon")
         }
     }
 
@@ -197,7 +198,7 @@ if (-not $agyCmd) {
     Write-Warning "The 'agy' CLI was not found on PATH."
     Write-Host "Install the Antigravity CLI for Windows, open a new PowerShell window, and verify with:"
     Write-Host '  agy models'
-    Write-Host '  agy --model gemini-2.5-flash -p "Reply with exactly LAPTOP_GATEWAY_OK"'
+    Write-Host '  agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK"'
     exit 1
 }
 
@@ -234,9 +235,9 @@ try {
     }
     Write-Host "[PASS] agy models succeeded." -ForegroundColor Green
 
-    $promptOutput = (& agy --model gemini-2.5-flash -p "Reply with exactly LAPTOP_GATEWAY_OK" 2>&1 | Out-String)
+    $promptOutput = (& agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK" 2>&1 | Out-String)
     if ($LASTEXITCODE -ne 0) {
-        throw "'agy --model gemini-2.5-flash -p ...' failed (exit $LASTEXITCODE):`n$promptOutput"
+        throw "'agy --model gemini-4-hydrogen -p ...' failed (exit $LASTEXITCODE):`n$promptOutput"
     }
 
     if ($promptOutput -match "sign in with google|accounts\.google\.com/o/oauth2|please log in") {

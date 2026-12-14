@@ -1334,6 +1334,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows[0] ? mapModelRow(res.rows[0]) : null;
   }
 
+  public async deleteModel(modelId: string): Promise<boolean> {
+    const res = await this.query('DELETE FROM model_catalog WHERE model_id = $1', [modelId]);
+    return (res.rowCount ?? 0) > 0;
+  }
+
   // Ops Settings
   public async hasOpsSettings(): Promise<boolean> {
     const res = await this.query("SELECT 1 AS ok FROM ops_settings WHERE id = 'default'");

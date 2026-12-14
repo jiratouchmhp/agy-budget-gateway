@@ -27,10 +27,10 @@ PROFILE_PATH=""
 CA_CERT_PATH=""
 SKIP_TEST="false"
 
-MODELS_CSV="gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"
-TIER_FLASH_LITE="gemini-3.1-flash-lite"
-TIER_FLASH="gemini-2.5-flash"
-TIER_PRO="gemini-2.5-pro"
+MODELS_CSV="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
+TIER_FLASH_LITE="gemini-4-hydrogen"
+TIER_FLASH="gemini-4-hydrogen"
+TIER_PRO="gemini-4-neon"
 
 usage() {
   cat <<'EOF'
@@ -275,36 +275,37 @@ cfg = {
         },
     },
     "models": {
-        "defaultModelId": "gemini-2.5-flash",
+        "defaultModelId": "gemini-4-hydrogen",
         "list": [
             {
-                "modelId": "gemini-2.5-flash",
-                "displayName": "Gemini 2.5 Flash (GA Workhorse)",
+                "modelId": "gemini-4-hydrogen",
+                "displayName": "Gemini 4 Hydrogen (Workhorse)",
                 "provider": "google",
                 "supportsThinking": True,
             },
             {
-                "modelId": "gemini-2.5-pro",
-                "displayName": "Gemini 2.5 Pro (GA Reasoning)",
+                "modelId": "gemini-4-neon",
+                "displayName": "Gemini 4 Neon (Balanced Pro)",
                 "provider": "google",
                 "supportsThinking": True,
             },
             {
-                "modelId": "gemini-3.1-flash-lite",
-                "displayName": "Gemini 3.1 Flash-Lite (Fast Utility)",
+                "modelId": "gemini-4-carbon",
+                "displayName": "Gemini 4 Carbon (Frontier Reasoning)",
                 "provider": "google",
+                "supportsThinking": True,
             },
             {
-                "modelId": "gemini-3.8-flash",
-                "displayName": "Gemini 3.8 Flash (Workhorse)",
+                "modelId": "gemini-4-argon",
+                "displayName": "Gemini 4 Argon (Frontier Reasoning)",
                 "provider": "google",
                 "supportsThinking": True,
             },
         ],
         "tiers": {
-            "flashLite": ["gemini-3.1-flash-lite"],
-            "flash": ["gemini-2.5-flash", "gemini-3.8-flash"],
-            "pro": ["gemini-2.5-pro"],
+            "flashLite": ["gemini-4-hydrogen"],
+            "flash": ["gemini-4-hydrogen"],
+            "pro": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"],
         },
     },
     "authControls": {
@@ -346,36 +347,37 @@ ${CA_LINE}  "gateway": {
     }
   },
   "models": {
-    "defaultModelId": "gemini-2.5-flash",
+    "defaultModelId": "gemini-4-hydrogen",
     "list": [
       {
-        "modelId": "gemini-2.5-flash",
-        "displayName": "Gemini 2.5 Flash (GA Workhorse)",
+        "modelId": "gemini-4-hydrogen",
+        "displayName": "Gemini 4 Hydrogen (Workhorse)",
         "provider": "google",
         "supportsThinking": true
       },
       {
-        "modelId": "gemini-2.5-pro",
-        "displayName": "Gemini 2.5 Pro (GA Reasoning)",
+        "modelId": "gemini-4-neon",
+        "displayName": "Gemini 4 Neon (Balanced Pro)",
         "provider": "google",
         "supportsThinking": true
       },
       {
-        "modelId": "gemini-3.1-flash-lite",
-        "displayName": "Gemini 3.1 Flash-Lite (Fast Utility)",
-        "provider": "google"
+        "modelId": "gemini-4-carbon",
+        "displayName": "Gemini 4 Carbon (Frontier Reasoning)",
+        "provider": "google",
+        "supportsThinking": true
       },
       {
-        "modelId": "gemini-3.8-flash",
-        "displayName": "Gemini 3.8 Flash (Workhorse)",
+        "modelId": "gemini-4-argon",
+        "displayName": "Gemini 4 Argon (Frontier Reasoning)",
         "provider": "google",
         "supportsThinking": true
       }
     ],
     "tiers": {
-      "flashLite": ["gemini-3.1-flash-lite"],
-      "flash": ["gemini-2.5-flash", "gemini-3.8-flash"],
-      "pro": ["gemini-2.5-pro"]
+      "flashLite": ["gemini-4-hydrogen"],
+      "flash": ["gemini-4-hydrogen"],
+      "pro": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]
     }
   },
   "authControls": {
@@ -444,9 +446,9 @@ if [[ "${MODE}" == "env" ]]; then
   # shellcheck disable=SC1090
   (
     source "${ENV_FILE}"
-    run_with_timeout 90 agy --model gemini-2.5-flash -p "Reply with exactly LAPTOP_GATEWAY_OK" </dev/null
+    run_with_timeout 90 agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK" </dev/null
   ) >"${PROMPT_OUT}" 2>&1 || {
-    echo "ERROR: 'agy --model gemini-2.5-flash -p ...' failed:" >&2
+    echo "ERROR: 'agy --model gemini-4-hydrogen -p ...' failed:" >&2
     cat "${PROMPT_OUT}" >&2
     exit 1
   }
@@ -455,7 +457,7 @@ else
   if [[ -z "${EFFECTIVE_KEY}" ]]; then
     echo "[INFO] Skipping live prompt test in mdm mode because no --api-key or AGY_LLM_GATEWAY_API_KEY is set."
     echo "       Export AGY_LLM_GATEWAY_API_KEY='<YOUR_VIRTUAL_KEY>' and run:"
-    echo '       agy models && agy --model gemini-2.5-flash -p "Reply with exactly LAPTOP_GATEWAY_OK"'
+    echo '       agy models && agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK"'
     exit 0
   fi
 
@@ -481,8 +483,8 @@ else
     -u AGY_LLM_GATEWAY_TIER_FLASH \
     -u AGY_LLM_GATEWAY_TIER_PRO \
     AGY_LLM_GATEWAY_API_KEY="${EFFECTIVE_KEY}" \
-    run_with_timeout 90 agy --model gemini-2.5-flash -p "Reply with exactly LAPTOP_GATEWAY_OK" </dev/null >"${PROMPT_OUT}" 2>&1 || {
-      echo "ERROR: MDM 'agy --model gemini-2.5-flash -p ...' failed:" >&2
+    run_with_timeout 90 agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK" </dev/null >"${PROMPT_OUT}" 2>&1 || {
+      echo "ERROR: MDM 'agy --model gemini-4-hydrogen -p ...' failed:" >&2
       cat "${PROMPT_OUT}" >&2
       exit 1
     }

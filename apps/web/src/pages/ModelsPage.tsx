@@ -1,19 +1,52 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { ModelCatalogEntry, ModelProvider, ModelTier } from '@agy/shared';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type {
+  ModelCatalogEntry,
+  ModelLiveTestResponse,
+  ModelProvider,
+  ModelTier,
+} from '@agy/shared';
 import { computeCostBreakdown } from '@agy/shared';
-import { ArrowRight, Edit3, Plus, RefreshCw, Save } from 'lucide-react';
-import { createModel, getModels, updateModel } from '../api/client';
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Clock,
+  Edit3,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Shield,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import {
+  createModel,
+  deleteModel,
+  getModels,
+  testModelLive,
+  updateModel,
+} from '../api/client';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
-import { StatusTag } from '../components/StatusTag';
+import {
+  BudgetDecisionTag,
+  ModelArmorVerdictTag,
+  StatusTag,
+} from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
 import {
   formatCurrency,
+  formatLatency,
+  formatModelRate,
   formatProviderLabel,
   formatTierLabel,
+  formatTokens,
 } from '../utils/format';
 
 type ProviderFilter = 'all' | ModelProvider;
+
+const DEFAULT_TEST_PROMPT = 'Reply with OK and your model name in one short sentence.';
 
 export function ModelsPage() {
   const { pushToast } = useToast();
@@ -27,18 +60,30 @@ export function ModelsPage() {
   const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null);
   const [editingModelId, setEditingModelId] = useState('');
   const [displayName, setDisplayName] = useState('');
-  const [provider, setProvider] = useState<ModelProvider>('google');
-  const [tier, setTier] = useState<ModelTier>('pro');
+  const [provider, setProvider] = useState<ModelProvider>('anthropic');
+  const [tier, setTier] = useState<ModelTier>('frontier');
   const [enabled, setEnabled] = useState(true);
   const [inputUsd, setInputUsd] = useState('2.00');
-  const [outputUsd, setOutputUsd] = useState('12.00');
-  const [cachedUsd, setCachedUsd] = useState('0.20');
-  const [thinkingUsd, setThinkingUsd] = useState('12.00');
-  const [longThreshold, setLongThreshold] = useState('200000');
+  const [outputUsd, setOutputUsd] = useState('10.00');
+  const [cachedUsd, setCachedUsd] = useState('0.10');
+  const [thinkingUsd, setThinkingUsd] = useState('10.00');
+  const [longThreshold, setLongThreshold] = useState('1000000');
   const [longMultiplier, setLongMultiplier] = useState('1.0');
-  const [downgradeTarget, setDowngradeTarget] = useState('gemini-3.8-flash');
+  const [downgradeTarget, setDowngradeTarget] = useState('gemini-4-hydrogen');
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Live Model Test drawer state
+  const [testingModel, setTestingModel] = useState<ModelCatalogEntry | null>(null);
+  const [testPrompt, setTestPrompt] = useState(DEFAULT_TEST_PROMPT);
+  const [testMaxTokens, setTestMaxTokens] = useState('1024');
+  const [runningTest, setRunningTest] = useState(false);
+  const [testResult, setTestResult] = useState<ModelLiveTestResponse | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+
+  // Safe Delete Confirmation state
+  const [deleteTarget, setDeleteTarget] = useState<ModelCatalogEntry | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const loadModels = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -62,15 +107,15 @@ export function ModelsPage() {
     setEditingModelId('');
     setDisplayName('');
     setProvider('anthropic');
-    setTier('pro');
+    setTier('frontier');
     setEnabled(true);
-    setInputUsd('3.00');
-    setOutputUsd('15.00');
-    setCachedUsd('0.30');
-    setThinkingUsd('15.00');
-    setLongThreshold('200000');
+    setInputUsd('2.00');
+    setOutputUsd('10.00');
+    setCachedUsd('0.10');
+    setThinkingUsd('10.00');
+    setLongThreshold('1000000');
     setLongMultiplier('1.0');
-    setDowngradeTarget('gemini-3.8-flash');
+    setDowngradeTarget('gemini-4-hydrogen');
     setFormError(null);
   }
 
@@ -91,6 +136,51 @@ export function ModelsPage() {
     setFormError(null);
   }
 
+  async function executeLiveProbe(
+    model: ModelCatalogEntry,
+    promptOverride?: string,
+    maxTokensOverride?: number,
+  ) {
+    setRunningTest(true);
+    setTestError(null);
+    try {
+      const res = await testModelLive(model.modelId, {
+        prompt: (promptOverride ?? testPrompt).trim() || DEFAULT_TEST_PROMPT,
+        maxOutputTokens: Math.max(
+          16,
+          Math.min(8192, Math.round(maxTokensOverride ?? (Number(testMaxTokens) || 1024))),
+        ),
+      });
+      setTestResult(res);
+      if (!res.ok) {
+        pushToast({
+          variant: 'warning',
+          title: `Live probe returned HTTP ${res.httpStatus}`,
+          description: res.error ?? `Model ${model.modelId} did not return a 200 response.`,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Live model test failed';
+      setTestError(msg);
+      pushToast({
+        variant: 'error',
+        title: 'Model probe failed',
+        description: msg,
+      });
+    } finally {
+      setRunningTest(false);
+    }
+  }
+
+  function openLiveTestDrawer(m: ModelCatalogEntry) {
+    setTestingModel(m);
+    setTestPrompt(DEFAULT_TEST_PROMPT);
+    setTestMaxTokens('1024');
+    setTestResult(null);
+    setTestError(null);
+    void executeLiveProbe(m, DEFAULT_TEST_PROMPT, 1024);
+  }
+
   async function handleToggleEnabled(m: ModelCatalogEntry) {
     setBusyModelId(m.modelId);
     try {
@@ -98,7 +188,8 @@ export function ModelsPage() {
       pushToast({
         variant: 'success',
         title: `${m.displayName} ${!m.enabled ? 'enabled' : 'disabled'}`,
-        description: 'Gateway catalog and generated MDM admin_settings.json updated immediately.',
+        description:
+          'Synced live to Gateway Redis (agy:model:*) and regenerated MDM admin_settings.json.',
       });
       await loadModels(true);
     } catch (err) {
@@ -109,6 +200,29 @@ export function ModelsPage() {
       });
     } finally {
       setBusyModelId(null);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await deleteModel(deleteTarget.modelId);
+      pushToast({
+        variant: 'info',
+        title: `Deleted ${deleteTarget.displayName}`,
+        description: `Removed '${deleteTarget.modelId}' from Control Plane catalog and Gateway Redis.`,
+      });
+      setDeleteTarget(null);
+      await loadModels(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Delete failed',
+        description: err instanceof Error ? err.message : 'Unable to delete model',
+      });
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -126,7 +240,7 @@ export function ModelsPage() {
         outputUsdPer1m: Number(outputUsd),
         cachedInputUsdPer1m: Number(cachedUsd),
         thinkingOutputUsdPer1m: Number(thinkingUsd),
-        longContextThreshold: Math.round(Number(longThreshold) || 200_000),
+        longContextThreshold: Math.round(Number(longThreshold) || 1_000_000),
         longContextMultiplier: Math.max(1, Number(longMultiplier) || 1),
         downgradeTargetModelId: downgradeTarget.trim() || null,
       };
@@ -139,14 +253,14 @@ export function ModelsPage() {
         pushToast({
           variant: 'success',
           title: `Added ${payload.displayName}`,
-          description: 'Model Garden endpoint is now live in gateway billing & MDM config.',
+          description: 'Model synced live to Gateway Redis billing & MDM config.',
         });
       } else if (editorMode === 'edit') {
         await updateModel(editingModelId, payload);
         pushToast({
           variant: 'success',
           title: `Updated pricing for ${payload.displayName}`,
-          description: 'New micro-USD rates take effect on the very next gateway request.',
+          description: 'New micro-USD rates synced to Gateway Redis immediately.',
         });
       }
       setEditorMode(null);
@@ -175,7 +289,7 @@ export function ModelsPage() {
         outputUsdPer1m: Number(outputUsd) || 0,
         cachedInputUsdPer1m: Number(cachedUsd) || 0,
         thinkingOutputUsdPer1m: Number(thinkingUsd) || 0,
-        longContextThreshold: Number(longThreshold) || 200_000,
+        longContextThreshold: Number(longThreshold) || 1_000_000,
         longContextMultiplier: Math.max(1, Number(longMultiplier) || 1),
       },
     });
@@ -186,39 +300,100 @@ export function ModelsPage() {
     return <ErrorBanner message={error} onRetry={() => void loadModels(false)} />;
   }
 
-  const enabledCount = models.filter((m) => m.enabled).length;
-  const firstPartyCount = models.filter((m) => m.provider === 'google').length;
+  const firstPartyModels = models.filter((m) => m.provider === 'google');
+  const firstPartyEnabled = firstPartyModels.filter((m) => m.enabled).length;
+  const thirdPartyModels = models.filter((m) => m.provider !== 'google');
+  const thirdPartyEnabled = thirdPartyModels.filter((m) => m.enabled).length;
 
   return (
     <div className="space-y-5" data-testid="models-page">
-      {/* Summary & Action Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div
-            role="group"
-            aria-label="Filter by provider"
-            className="inline-flex rounded-lg border border-border bg-surface-subtle p-0.5"
-          >
-            {(['all', 'google', 'anthropic', 'openai', 'xai'] as ProviderFilter[]).map((p) => (
-              <button
-                key={p}
-                type="button"
-                id={`models-filter-${p}`}
-                onClick={() => setProviderFilter(p)}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                  providerFilter === p
-                    ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                    : 'text-ink-secondary hover:text-ink-primary'
-                }`}
-              >
-                {p === 'all' ? 'All Providers' : formatProviderLabel(p)}
-              </button>
-            ))}
+      {/* Executive Catalog Summary Strip */}
+      <section
+        aria-label="Model catalog summary"
+        className="ledger-surface grid grid-cols-1 divide-y divide-border md:grid-cols-3 md:divide-x md:divide-y-0"
+      >
+        <div className="flex flex-col justify-between p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
+              1P Gemini 4 Models
+            </span>
+            <StatusTag label="GOOGLE 1P" tone="healthy" mono />
           </div>
+          <div className="mt-2 flex items-baseline gap-2">
+            <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-primary">
+              {firstPartyEnabled}
+            </span>
+            <span className="font-mono-tabular text-xs text-ink-muted">
+              / {firstPartyModels.length} enabled
+            </span>
+          </div>
+          <p className="mt-1.5 text-[11.5px] text-ink-muted">
+            Hydrogen, Neon, Carbon &amp; Argon native Vertex AI endpoints
+          </p>
+        </div>
 
-          <span className="font-mono-tabular text-xs text-ink-muted">
-            {enabledCount}/{models.length} enabled · {firstPartyCount} 1P Google
-          </span>
+        <div className="flex flex-col justify-between p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
+              3P Partner Models
+            </span>
+            <StatusTag label="MODEL GARDEN" tone="cobalt" mono />
+          </div>
+          <div className="mt-2 flex items-baseline gap-2">
+            <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-primary">
+              {thirdPartyModels.length}
+            </span>
+            <span className="font-mono-tabular text-xs text-ink-muted">
+              available · {thirdPartyEnabled} enabled
+            </span>
+          </div>
+          <p className="mt-1.5 text-[11.5px] text-ink-muted">
+            Anthropic Claude 5.x, OpenAI GPT-6.x &amp; xAI Grok partner catalog
+          </p>
+        </div>
+
+        <div className="flex flex-col justify-between p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
+              Gateway Enforcement Sync
+            </span>
+            <StatusTag label="SYNCED LIVE" tone="healthy" mono />
+          </div>
+          <div className="mt-2 flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-status-healthy" />
+            <span className="text-sm font-semibold text-ink-primary">
+              Synced live to Gateway Redis
+            </span>
+          </div>
+          <p className="mt-1.5 text-[11.5px] text-ink-muted">
+            Pricing, toggles &amp; 90% fallback targets propagate via{' '}
+            <code className="font-mono-tabular text-ink-secondary">agy:model:*</code> (15s TTL)
+          </p>
+        </div>
+      </section>
+
+      {/* Filter & Action Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="group"
+          aria-label="Filter by provider"
+          className="inline-flex flex-wrap rounded-lg border border-border bg-surface-subtle p-0.5"
+        >
+          {(['all', 'google', 'anthropic', 'openai', 'xai'] as ProviderFilter[]).map((p) => (
+            <button
+              key={p}
+              type="button"
+              id={`models-filter-${p}`}
+              onClick={() => setProviderFilter(p)}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                providerFilter === p
+                  ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                  : 'text-ink-secondary hover:text-ink-primary'
+              }`}
+            >
+              {p === 'all' ? `All Providers (${models.length})` : formatProviderLabel(p)}
+            </button>
+          ))}
         </div>
 
         <div className="flex items-center gap-2">
@@ -239,19 +414,56 @@ export function ModelsPage() {
             className="ledger-btn-primary"
           >
             <Plus className="h-3.5 w-3.5" />
-            Add Model Garden Model
+            Add Model
           </button>
         </div>
       </div>
 
-      {/* Subtle Propagation Info Strip */}
-      <div className="rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary">
-        <strong className="font-semibold text-ink-primary">Live Catalog Coupling:</strong> Enabling,
-        disabling, or repricing models here immediately updates real-time micro-USD budget
-        accounting in the Gateway and dynamically regenerates{' '}
-        <code className="font-mono-tabular text-ink-primary">admin_settings.json</code> under Ops
-        &amp; Guardrails.
-      </div>
+      {/* Inline Safe Delete Confirmation Banner */}
+      {deleteTarget ? (
+        <section
+          role="alertdialog"
+          aria-label="Confirm model deletion"
+          data-testid="delete-model-confirm-banner"
+          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-status-blocked-border bg-status-blocked-bg/55 p-4"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-blocked" />
+            <div className="text-xs">
+              <p className="font-semibold text-status-blocked">
+                Delete {deleteTarget.displayName} (
+                <code className="font-mono-tabular">{deleteTarget.modelId}</code>)?
+              </p>
+              <p className="mt-0.5 text-ink-secondary">
+                Removes this endpoint from the Control Plane catalog, deletes its live Gateway Redis
+                hash, and excludes it from generated MDM configurations.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              id="btn-cancel-delete-model"
+              disabled={deleting}
+              onClick={() => setDeleteTarget(null)}
+              className="ledger-btn-secondary text-xs"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              id="btn-confirm-delete-model"
+              data-testid="btn-confirm-delete-model"
+              disabled={deleting}
+              onClick={() => void handleConfirmDelete()}
+              className="ledger-btn-danger text-xs"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {deleting ? 'Deleting…' : 'Confirm Delete'}
+            </button>
+          </div>
+        </section>
+      ) : null}
 
       {/* Pricing Ledger Table */}
       <section className="ledger-surface overflow-hidden">
@@ -262,7 +474,7 @@ export function ModelsPage() {
           />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[960px] border-collapse text-left text-xs">
+            <table className="w-full min-w-[980px] border-collapse text-left text-xs">
               <thead>
                 <tr>
                   <th className="ledger-th">Model</th>
@@ -272,7 +484,7 @@ export function ModelsPage() {
                   <th className="ledger-th text-right">Output / 1M</th>
                   <th className="ledger-th text-right">Cached / 1M</th>
                   <th className="ledger-th text-right">Long Ctx</th>
-                  <th className="ledger-th">90% Downgrade Target</th>
+                  <th className="ledger-th">90% Downgrade</th>
                   <th className="ledger-th text-right">Actions</th>
                 </tr>
               </thead>
@@ -289,7 +501,7 @@ export function ModelsPage() {
                       <p className="font-semibold text-ink-primary">{m.displayName}</p>
                       <p className="font-mono-tabular text-[11px] text-ink-muted">{m.modelId}</p>
                     </td>
-                    <td className="px-3.5 py-3">
+                    <td className="px-3.5 py-3 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
                         <StatusTag
                           label={m.provider === 'google' ? '1P' : '3P'}
@@ -325,41 +537,72 @@ export function ModelsPage() {
                         />
                       </button>
                     </td>
-                    <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink-primary">
-                      {formatCurrency(m.inputUsdPer1m, 2)}
+                    <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink-primary whitespace-nowrap">
+                      {formatModelRate(m.inputUsdPer1m)}
                     </td>
-                    <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink-primary">
-                      {formatCurrency(m.outputUsdPer1m, 2)}
+                    <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink-primary whitespace-nowrap">
+                      {formatModelRate(m.outputUsdPer1m)}
                     </td>
-                    <td className="px-3.5 py-3 text-right font-mono-tabular text-status-healthy">
-                      {formatCurrency(m.cachedInputUsdPer1m, 2)}
+                    <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-status-healthy whitespace-nowrap">
+                      {formatModelRate(m.cachedInputUsdPer1m)}
                     </td>
-                    <td className="px-3.5 py-3 text-right font-mono-tabular text-ink-secondary">
+                    <td className="px-3.5 py-3 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
                       {m.longContextMultiplier > 1
                         ? `>${Math.round(m.longContextThreshold / 1000)}K ×${m.longContextMultiplier.toFixed(1)}`
-                        : '1.0×'}
+                        : m.longContextThreshold >= 1_000_000
+                          ? '1M · 1.0×'
+                          : '1.0×'}
                     </td>
-                    <td className="px-3.5 py-3 font-mono-tabular text-[11.5px]">
+                    <td className="px-3.5 py-3 font-mono-tabular text-[11.5px] whitespace-nowrap">
                       {m.downgradeTargetModelId ? (
                         <span className="inline-flex items-center gap-1 text-status-downgraded">
-                          <ArrowRight className="h-3 w-3" />
+                          <ArrowRight className="h-3 w-3 shrink-0" />
                           {m.downgradeTargetModelId}
                         </span>
                       ) : (
                         <span className="text-ink-muted">Economy floor</span>
                       )}
                     </td>
-                    <td className="px-3.5 py-3 text-right">
-                      <button
-                        type="button"
-                        id={`edit-model-${m.modelId}`}
-                        data-testid={`edit-model-${m.modelId}`}
-                        onClick={() => openEditDrawer(m)}
-                        className="ledger-btn-secondary px-2.5 py-1 text-[11.5px]"
-                      >
-                        <Edit3 className="h-3 w-3" />
-                        Edit Rates
-                      </button>
+                    <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          id={`test-model-${m.modelId}`}
+                          data-testid={`test-model-${m.modelId}`}
+                          disabled={!m.enabled}
+                          title={
+                            m.enabled
+                              ? `Run live Vertex AI gateway probe for ${m.displayName}`
+                              : 'Enable model to run a live probe'
+                          }
+                          onClick={() => openLiveTestDrawer(m)}
+                          className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
+                        >
+                          <Play className="h-3 w-3" />
+                          Test Live
+                        </button>
+                        <button
+                          type="button"
+                          id={`edit-model-${m.modelId}`}
+                          data-testid={`edit-model-${m.modelId}`}
+                          onClick={() => openEditDrawer(m)}
+                          className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          id={`delete-model-${m.modelId}`}
+                          data-testid={`delete-model-${m.modelId}`}
+                          aria-label={`Delete ${m.displayName}`}
+                          title={`Delete ${m.displayName}`}
+                          onClick={() => setDeleteTarget(m)}
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border bg-surface text-ink-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -368,6 +611,229 @@ export function ModelsPage() {
           </div>
         )}
       </section>
+
+      {/* Live Model Probe Drawer */}
+      <SlideOverDrawer
+        open={testingModel !== null}
+        onClose={() => setTestingModel(null)}
+        title={testingModel ? `Live Model Probe — ${testingModel.displayName}` : 'Live Model Probe'}
+        subtitle={
+          testingModel
+            ? `POST /api/v1/models/${testingModel.modelId}/test · Ephemeral 5m key revoked automatically`
+            : undefined
+        }
+        widthClass="max-w-xl"
+        testId="model-live-test-drawer"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setTestingModel(null)}
+              className="ledger-btn-secondary"
+            >
+              Close
+            </button>
+            <button
+              type="button"
+              id="btn-rerun-model-test"
+              data-testid="btn-rerun-model-test"
+              disabled={runningTest || !testingModel}
+              onClick={() => {
+                if (testingModel) {
+                  void executeLiveProbe(testingModel, testPrompt, Number(testMaxTokens) || 1024);
+                }
+              }}
+              className="ledger-btn-primary"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {runningTest ? 'Probing Gateway…' : 'Run Probe Again'}
+            </button>
+          </>
+        }
+      >
+        {testingModel ? (
+          <div className="space-y-5">
+            {/* Editable Probe Inputs */}
+            <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/40 p-4">
+              <div>
+                <label htmlFor="model-test-prompt" className="ledger-label">
+                  Probe Prompt
+                </label>
+                <textarea
+                  id="model-test-prompt"
+                  rows={2}
+                  value={testPrompt}
+                  onChange={(e) => setTestPrompt(e.target.value)}
+                  className="ledger-input resize-y font-mono-tabular text-xs"
+                />
+              </div>
+              <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="model-test-max-tokens" className="ledger-label">
+                    Max Output Tokens
+                  </label>
+                  <input
+                    id="model-test-max-tokens"
+                    type="number"
+                    min="16"
+                    max="8192"
+                    value={testMaxTokens}
+                    onChange={(e) => setTestMaxTokens(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                </div>
+                <div className="pt-5 text-xs text-ink-muted">
+                  Catalog rates:{' '}
+                  <span className="font-mono-tabular font-medium text-ink-primary">
+                    {formatModelRate(testingModel.inputUsdPer1m)} in /{' '}
+                    {formatModelRate(testingModel.outputUsdPer1m)} out
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Probe Status & Output */}
+            {runningTest ? (
+              <div
+                data-testid="model-test-loading"
+                className="space-y-3 rounded-lg border border-border bg-surface p-5 text-xs"
+              >
+                <div className="flex items-center gap-2.5 text-ink-primary">
+                  <RefreshCw className="h-4 w-4 animate-spin text-accent" />
+                  <span className="font-semibold">
+                    Executing live probe for {testingModel.modelId}…
+                  </span>
+                </div>
+                <p className="text-ink-muted">
+                  Minting 5-minute virtual key, invoking LiteLLM Gateway → Vertex AI, enforcing
+                  5-scope Redis budgets &amp; Model Armor SDP, and revoking ephemeral key on completion.
+                </p>
+              </div>
+            ) : testError ? (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 p-4 text-xs text-status-blocked"
+              >
+                <XCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{testError}</span>
+              </div>
+            ) : testResult ? (
+              <div className="space-y-4" data-testid="model-test-result">
+                {/* Execution Mode + Decision Header */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/50 px-3.5 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <StatusTag
+                      label={
+                        testResult.executionMode === 'live_gateway'
+                          ? 'LIVE VERTEX AI GATEWAY'
+                          : 'LOCAL DEV'
+                      }
+                      tone={testResult.executionMode === 'live_gateway' ? 'healthy' : 'alert'}
+                      mono
+                    />
+                    <StatusTag
+                      label={`HTTP ${testResult.httpStatus}`}
+                      tone={testResult.ok ? 'healthy' : 'blocked'}
+                      mono
+                    />
+                    <BudgetDecisionTag decision={testResult.budgetAction} />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Shield className="h-3.5 w-3.5 text-ink-muted" />
+                    <ModelArmorVerdictTag verdict={testResult.modelArmorVerdict} />
+                  </div>
+                </div>
+
+                {/* Metrics 4-Up Grid */}
+                <div className="grid grid-cols-2 divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+                  <div className="p-3">
+                    <span className="block text-[10.5px] font-semibold tracking-wider text-ink-muted uppercase">
+                      Served Model
+                    </span>
+                    <p className="mt-1 truncate font-mono-tabular text-xs font-semibold text-ink-primary">
+                      {testResult.servedModel}
+                    </p>
+                    {testResult.servedModel !== testResult.requestedModel ? (
+                      <span className="font-mono-tabular text-[10px] text-status-downgraded">
+                        from {testResult.requestedModel}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="p-3">
+                    <span className="block text-[10.5px] font-semibold tracking-wider text-ink-muted uppercase">
+                      Latency
+                    </span>
+                    <p className="mt-1 flex items-center gap-1 font-mono-tabular text-xs font-semibold text-ink-primary">
+                      <Clock className="h-3 w-3 text-accent" />
+                      {formatLatency(testResult.latencyMs)}
+                    </p>
+                  </div>
+                  <div className="p-3">
+                    <span className="block text-[10.5px] font-semibold tracking-wider text-ink-muted uppercase">
+                      Tokens
+                    </span>
+                    <p className="mt-1 font-mono-tabular text-xs font-semibold text-ink-primary">
+                      {formatTokens(testResult.usage.inputTokens)} in /{' '}
+                      {formatTokens(testResult.usage.outputTokens)} out
+                    </p>
+                    {testResult.usage.cachedInputTokens > 0 ||
+                    testResult.usage.thinkingTokens > 0 ? (
+                      <span className="font-mono-tabular text-[10px] text-ink-muted">
+                        {testResult.usage.cachedInputTokens > 0
+                          ? `${formatTokens(testResult.usage.cachedInputTokens)} cache `
+                          : ''}
+                        {testResult.usage.thinkingTokens > 0
+                          ? `${formatTokens(testResult.usage.thinkingTokens)} think`
+                          : ''}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="p-3">
+                    <span className="block text-[10.5px] font-semibold tracking-wider text-ink-muted uppercase">
+                      Settled Cost
+                    </span>
+                    <p className="mt-1 font-mono-tabular text-xs font-semibold text-ink-primary">
+                      {formatCurrency(testResult.usage.estimatedUsd, 4)}
+                    </p>
+                    <span className="font-mono-tabular text-[10px] text-ink-muted">
+                      {testResult.usage.costMicroUsd.toLocaleString()} µUSD
+                    </span>
+                  </div>
+                </div>
+
+                {/* Detected Model Armor Findings if any */}
+                {testResult.detectedFindings.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-status-alert-border bg-status-alert-bg/50 px-3.5 py-2 text-xs">
+                    <span className="font-semibold text-status-alert">SDP Findings:</span>
+                    {testResult.detectedFindings.map((f) => (
+                      <StatusTag key={f} label={f} tone="alert" mono />
+                    ))}
+                  </div>
+                ) : null}
+
+                {/* Response Text or Error */}
+                <div>
+                  <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                    {testResult.ok ? 'Vertex AI Response Output' : 'Gateway Error Response'}
+                  </p>
+                  {testResult.ok ? (
+                    <div
+                      data-testid="model-test-response-text"
+                      className="max-h-60 overflow-y-auto rounded-lg border border-border bg-[#FCFBF9] p-3.5 font-mono-tabular text-xs leading-relaxed text-ink-primary whitespace-pre-wrap"
+                    >
+                      {testResult.responseText || '(Empty response body)'}
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-status-blocked-border bg-status-blocked-bg/60 p-3.5 text-xs leading-relaxed text-status-blocked">
+                      {testResult.error || testResult.responseText || 'Upstream request failed'}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </SlideOverDrawer>
 
       {/* Model Editor Slide-Over Drawer */}
       <SlideOverDrawer
@@ -378,7 +844,7 @@ export function ModelsPage() {
             ? 'Add Vertex AI Model Garden Endpoint'
             : `Edit Pricing — ${displayName}`
         }
-        subtitle="Rates are stored in USD per 1M tokens and converted to integer micro-USD in Redis/SQL."
+        subtitle="Rates are stored in USD per 1M tokens and synced immediately to Gateway Redis."
         testId="model-editor-drawer"
         footer={
           <>
@@ -415,9 +881,9 @@ export function ModelsPage() {
             </div>
           ) : null}
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
             <div>
-              <label htmlFor="model-id-input" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="model-id-input" className="ledger-label">
                 Model ID
               </label>
               <input
@@ -426,7 +892,7 @@ export function ModelsPage() {
                 type="text"
                 required
                 disabled={editorMode === 'edit'}
-                placeholder="e.g. claude-haiku-5-0"
+                placeholder="e.g. claude-fable-5-2"
                 value={editingModelId}
                 onChange={(e) => setEditingModelId(e.target.value)}
                 className="ledger-input font-mono-tabular"
@@ -434,7 +900,7 @@ export function ModelsPage() {
             </div>
 
             <div>
-              <label htmlFor="model-name-input" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="model-name-input" className="ledger-label">
                 Display Name
               </label>
               <input
@@ -442,7 +908,7 @@ export function ModelsPage() {
                 data-testid="model-name-input"
                 type="text"
                 required
-                placeholder="Claude Haiku 5.0"
+                placeholder="Claude Fable 5.2"
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
                 className="ledger-input"
@@ -450,9 +916,9 @@ export function ModelsPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
             <div>
-              <label htmlFor="model-provider-select" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="model-provider-select" className="ledger-label">
                 Provider
               </label>
               <select
@@ -469,7 +935,7 @@ export function ModelsPage() {
             </div>
 
             <div>
-              <label htmlFor="model-tier-select" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="model-tier-select" className="ledger-label">
                 Routing Tier
               </label>
               <select
@@ -486,16 +952,16 @@ export function ModelsPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3 border-t border-border pt-4">
+          <div className="grid grid-cols-1 items-start gap-4 border-t border-border pt-4 sm:grid-cols-2">
             <div>
-              <label htmlFor="model-input-usd" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="model-input-usd" className="ledger-label">
                 Input USD / 1M
               </label>
               <input
                 id="model-input-usd"
                 data-testid="model-input-usd"
                 type="number"
-                step="0.01"
+                step="0.001"
                 min="0"
                 required
                 value={inputUsd}
@@ -504,14 +970,14 @@ export function ModelsPage() {
               />
             </div>
             <div>
-              <label htmlFor="model-output-usd" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="model-output-usd" className="ledger-label">
                 Output USD / 1M
               </label>
               <input
                 id="model-output-usd"
                 data-testid="model-output-usd"
                 type="number"
-                step="0.01"
+                step="0.001"
                 min="0"
                 required
                 value={outputUsd}
@@ -520,28 +986,29 @@ export function ModelsPage() {
               />
             </div>
             <div>
-              <label htmlFor="model-cached-usd" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="model-cached-usd" className="ledger-label">
                 Cached Input USD / 1M
               </label>
               <input
                 id="model-cached-usd"
                 type="number"
-                step="0.01"
+                step="0.001"
                 min="0"
                 required
                 value={cachedUsd}
                 onChange={(e) => setCachedUsd(e.target.value)}
                 className="ledger-input font-mono-tabular"
               />
+              <p className="ledger-hint">Supports sub-cent precision (e.g. 0.075).</p>
             </div>
             <div>
-              <label htmlFor="model-thinking-usd" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="model-thinking-usd" className="ledger-label">
                 Thinking Output USD / 1M
               </label>
               <input
                 id="model-thinking-usd"
                 type="number"
-                step="0.01"
+                step="0.001"
                 min="0"
                 required
                 value={thinkingUsd}
@@ -551,9 +1018,9 @@ export function ModelsPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
             <div>
-              <label htmlFor="model-lc-threshold" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="model-lc-threshold" className="ledger-label">
                 Long Context Threshold
               </label>
               <input
@@ -567,7 +1034,7 @@ export function ModelsPage() {
               />
             </div>
             <div>
-              <label htmlFor="model-lc-mult" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="model-lc-mult" className="ledger-label">
                 Long Context Multiplier
               </label>
               <input
@@ -583,7 +1050,7 @@ export function ModelsPage() {
           </div>
 
           <div>
-            <label htmlFor="model-downgrade-target" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+            <label htmlFor="model-downgrade-target" className="ledger-label">
               90% Downgrade Target Model
             </label>
             <select
@@ -611,7 +1078,7 @@ export function ModelsPage() {
               onChange={(e) => setEnabled(e.target.checked)}
               className="h-4 w-4 accent-accent"
             />
-            Publish model to Antigravity MDM catalog &amp; allow gateway routing
+            Publish model to Gateway Redis &amp; Antigravity MDM catalog
           </label>
 
           {/* Live Sample Cost Estimator */}

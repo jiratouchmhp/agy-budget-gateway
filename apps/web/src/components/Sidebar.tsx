@@ -42,6 +42,7 @@ interface NavGroup {
     label: string;
     icon: React.ReactNode;
     badge?: number;
+    pill?: string;
   }>;
 }
 
@@ -84,7 +85,8 @@ export function Sidebar({
   onOpenOnboarding,
   onSignOut,
 }: SidebarProps) {
-  const showSimulator = capabilities?.enableGatewaySimulator !== false;
+  const isLiveGateway = capabilities?.liveGatewayConnected === true;
+  const showSimulator = isLiveGateway || capabilities?.enableGatewaySimulator !== false;
   const userRole = whoAmI?.user?.role ?? null;
   const canViewIdentity =
     !whoAmI?.authenticated || userRole === 'org_admin' || userRole === 'bu_admin';
@@ -111,7 +113,14 @@ export function Sidebar({
       label: 'Gateway & Models',
       items: [
         ...(showSimulator
-          ? [{ id: 'simulator' as WorkspaceId, label: 'Live Simulator', icon: <Terminal className="h-4 w-4" /> }]
+          ? [
+              {
+                id: 'simulator' as WorkspaceId,
+                label: isLiveGateway ? 'Live LLM Console' : 'Live Simulator',
+                icon: <Terminal className="h-4 w-4" />,
+                pill: isLiveGateway ? 'LIVE' : undefined,
+              },
+            ]
           : []),
         { id: 'models', label: 'Model Catalog', icon: <Cpu className="h-4 w-4" /> },
         { id: 'ops', label: 'Ops & Guardrails', icon: <Sliders className="h-4 w-4" /> },
@@ -213,6 +222,13 @@ export function Sidebar({
                               className="font-mono-tabular rounded border border-status-alert-border bg-status-alert-bg px-1.5 py-0.5 text-[10.5px] font-semibold text-status-alert"
                             >
                               {item.badge}
+                            </span>
+                          ) : item.pill ? (
+                            <span
+                              data-testid={`nav-${item.id}-pill`}
+                              className="font-mono-tabular rounded border border-status-healthy-border bg-status-healthy-bg px-1.5 py-0.5 text-[9.5px] font-semibold tracking-wider text-status-healthy uppercase"
+                            >
+                              {item.pill}
                             </span>
                           ) : null}
                         </button>

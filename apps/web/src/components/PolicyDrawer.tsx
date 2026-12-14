@@ -76,7 +76,10 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
 
   const fallbackOptions = useMemo(() => {
     const flash = models.filter((m) => m.tier === 'flash' || m.tier === 'flash_lite');
-    const ids = flash.length > 0 ? flash.map((m) => m.modelId) : ['gemini-3.8-flash', 'gemini-3.1-flash-lite'];
+    const ids =
+      flash.length > 0
+        ? flash.map((m) => m.modelId)
+        : ['gemini-4-hydrogen', 'claude-haiku-5-5'];
     return Array.from(new Set(ids));
   }, [models]);
 
@@ -224,12 +227,9 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
             <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
               Spending Ceilings
             </h3>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
               <div>
-                <label
-                  htmlFor="policy-monthly-limit"
-                  className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                >
+                <label htmlFor="policy-monthly-limit" className="ledger-label">
                   Monthly Ceiling (USD)
                 </label>
                 <input
@@ -243,14 +243,12 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
                   onChange={(e) => setMonthlyUsdLimit(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
+                <p className="ledger-hint">Base recurring ceiling before temporary top-ups.</p>
               </div>
 
               <div>
-                <label
-                  htmlFor="policy-daily-limit"
-                  className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                >
-                  Daily Runaway-Loop Cap (USD)
+                <label htmlFor="policy-daily-limit" className="ledger-label">
+                  Daily Loop Cap (USD)
                 </label>
                 <input
                   id="policy-daily-limit"
@@ -263,8 +261,8 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
                   onChange={(e) => setDailyUsdLimit(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
-                <p className="mt-1 text-[11px] text-ink-muted">
-                  Stops runaway agent loops before draining monthly allocation.
+                <p className="ledger-hint">
+                  Stops runaway agent loops before draining monthly budget.
                 </p>
               </div>
             </div>
@@ -275,13 +273,10 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
             <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
               Graduated Enforcement Thresholds (%)
             </h3>
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
               <div>
-                <label
-                  htmlFor="policy-alert1"
-                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                >
-                  Alert 1
+                <label htmlFor="policy-alert1" className="ledger-label">
+                  Alert 1 (%)
                 </label>
                 <input
                   id="policy-alert1"
@@ -292,13 +287,11 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
                   onChange={(e) => setAlertPct1(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
+                <p className="ledger-hint">First threshold alert notification.</p>
               </div>
               <div>
-                <label
-                  htmlFor="policy-alert2"
-                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                >
-                  Alert 2
+                <label htmlFor="policy-alert2" className="ledger-label">
+                  Alert 2 (%)
                 </label>
                 <input
                   id="policy-alert2"
@@ -309,13 +302,14 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
                   onChange={(e) => setAlertPct2(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
+                <p className="ledger-hint">Escalation warning prior to downgrade.</p>
               </div>
               <div>
                 <label
                   htmlFor="policy-downgrade"
-                  className="mb-1 block text-[11px] font-medium text-status-downgraded"
+                  className="ledger-label text-status-downgraded"
                 >
-                  Downgrade
+                  Auto-Downgrade (%)
                 </label>
                 <input
                   id="policy-downgrade"
@@ -326,13 +320,14 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
                   onChange={(e) => setDowngradePct(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
+                <p className="ledger-hint">Routes Pro/Frontier models to economy floor.</p>
               </div>
               <div>
                 <label
                   htmlFor="policy-hardstop"
-                  className="mb-1 block text-[11px] font-medium text-status-blocked"
+                  className="ledger-label text-status-blocked"
                 >
-                  Hard Stop
+                  Hard Stop (%)
                 </label>
                 <input
                   id="policy-hardstop"
@@ -343,6 +338,7 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
                   onChange={(e) => setHardStopPct(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
+                <p className="ledger-hint">Fail-closed HTTP 429 until topped up.</p>
               </div>
             </div>
           </section>
@@ -371,7 +367,7 @@ export function PolicyDrawer({ target, models, onClose, onSaved }: PolicyDrawerP
                     <ArrowRight className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
                     <select
                       aria-label={`Downgrade target for ${sourceModel}`}
-                      value={downgradeMap[sourceModel] ?? 'gemini-3.8-flash'}
+                      value={downgradeMap[sourceModel] ?? 'gemini-4-hydrogen'}
                       onChange={(e) =>
                         setDowngradeMap((prev) => ({
                           ...prev,

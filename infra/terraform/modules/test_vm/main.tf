@@ -77,48 +77,37 @@ resource "google_compute_instance" "agy_test_vm" {
           }
         },
         "models": {
-          "defaultModelId": "gemini-2.5-flash",
+          "defaultModelId": "gemini-4-hydrogen",
           "list": [
             {
-              "modelId": "gemini-2.5-flash",
-              "displayName": "Gemini 2.5 Flash",
+              "modelId": "gemini-4-hydrogen",
+              "displayName": "Gemini 4 Hydrogen (Workhorse)",
               "provider": "google",
               "supportsThinking": true
             },
             {
-              "modelId": "gemini-2.5-pro",
-              "displayName": "Gemini 2.5 Pro",
+              "modelId": "gemini-4-neon",
+              "displayName": "Gemini 4 Neon (Balanced Pro)",
               "provider": "google",
               "supportsThinking": true
             },
             {
-              "modelId": "gemini-3.8-flash",
-              "displayName": "Gemini 3.8 Flash",
+              "modelId": "gemini-4-carbon",
+              "displayName": "Gemini 4 Carbon (Frontier Reasoning)",
               "provider": "google",
               "supportsThinking": true
-            },
-            {
-              "modelId": "gemini-3.1-pro-preview",
-              "displayName": "Gemini 3.1 Pro Preview",
-              "provider": "google",
-              "supportsThinking": true
-            },
-            {
-              "modelId": "gemini-3.1-flash-lite",
-              "displayName": "Gemini 3.1 Flash-Lite",
-              "provider": "google"
             },
             {
               "modelId": "gemini-4-argon",
-              "displayName": "Gemini 4 Argon",
+              "displayName": "Gemini 4 Argon (Frontier Reasoning)",
               "provider": "google",
               "supportsThinking": true
             }
           ],
           "tiers": {
-            "flashLite": ["gemini-3.1-flash-lite"],
-            "flash": ["gemini-2.5-flash", "gemini-3.8-flash"],
-            "pro": ["gemini-2.5-pro", "gemini-3.1-pro-preview", "gemini-4-argon"]
+            "flashLite": ["gemini-4-hydrogen"],
+            "flash": ["gemini-4-hydrogen"],
+            "pro": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]
           }
         },
         "authControls": {

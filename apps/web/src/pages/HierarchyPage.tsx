@@ -424,7 +424,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                             </div>
                           </div>
                         </td>
-                        <td className="px-3 py-3">
+                        <td className="px-3.5 py-3">
                           <UtilizationCell
                             spend={org.monthlySpendUsd}
                             effectiveLimit={org.effectiveLimitUsd}
@@ -434,11 +434,11 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                             policy={org.policy}
                           />
                         </td>
-                        <td className="px-3 py-3 font-mono-tabular text-ink-muted">—</td>
-                        <td className="px-3 py-3">
+                        <td className="px-3.5 py-3 font-mono-tabular text-ink-muted">—</td>
+                        <td className="px-3.5 py-3">
                           <BudgetStatusTag status={org.status} />
                         </td>
-                        <td className="px-3 py-3 text-right">
+                        <td className="px-3.5 py-3 text-right">
                           <div className="inline-flex items-center justify-end gap-1.5">
                             <button
                               type="button"
@@ -454,7 +454,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                   activeTopupUsd: org.activeTopupUsd,
                                 })
                               }
-                              className="ledger-btn-secondary px-2 py-1 text-[11.5px]"
+                              className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
                             >
                               <SlidersHorizontal className="h-3 w-3" />
                               Edit Budget
@@ -505,7 +505,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                       </div>
                                     </div>
                                   </td>
-                                  <td className="px-3 py-3">
+                                  <td className="px-3.5 py-3">
                                     <UtilizationCell
                                       spend={bu.monthlySpendUsd}
                                       effectiveLimit={bu.effectiveLimitUsd}
@@ -515,14 +515,14 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                       policy={bu.policy}
                                     />
                                   </td>
-                                  <td className="px-3 py-3 font-mono-tabular text-ink-muted">
+                                  <td className="px-3.5 py-3 font-mono-tabular text-ink-muted">
                                     —
                                   </td>
-                                  <td className="px-3 py-3">
+                                  <td className="px-3.5 py-3">
                                     <BudgetStatusTag status={bu.status} />
                                   </td>
-                                  <td className="px-3 py-3 text-right">
-                                    <div className="inline-flex items-center justify-end gap-1">
+                                  <td className="px-3.5 py-3 text-right">
+                                    <div className="inline-flex items-center justify-end gap-1.5">
                                       <button
                                         type="button"
                                         id={`edit-budget-bu-${bu.buId}`}
@@ -537,7 +537,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                             activeTopupUsd: bu.activeTopupUsd,
                                           })
                                         }
-                                        className="ledger-btn-secondary px-2 py-1 text-[11.5px]"
+                                        className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
                                       >
                                         <SlidersHorizontal className="h-3 w-3" />
                                         Budget
@@ -554,7 +554,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                             scopeName: bu.name,
                                           })
                                         }
-                                        className="ledger-btn-secondary px-2 py-1 text-[11.5px] text-accent"
+                                        className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
                                       >
                                         <Zap className="h-3 w-3" />
                                         Top-Up
@@ -605,7 +605,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                                 </div>
                                               </div>
                                             </td>
-                                            <td className="px-3 py-2.5">
+                                            <td className="px-3.5 py-2.5">
                                               <UtilizationCell
                                                 spend={team.monthlySpendUsd}
                                                 effectiveLimit={team.effectiveLimitUsd}
@@ -615,14 +615,14 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                                 policy={team.policy}
                                               />
                                             </td>
-                                            <td className="px-3 py-2.5 font-mono-tabular text-ink-muted">
+                                            <td className="px-3.5 py-2.5 font-mono-tabular text-ink-muted">
                                               —
                                             </td>
-                                            <td className="px-3 py-2.5">
+                                            <td className="px-3.5 py-2.5">
                                               <BudgetStatusTag status={team.status} />
                                             </td>
-                                            <td className="px-3 py-2.5 text-right">
-                                              <div className="inline-flex items-center justify-end gap-1">
+                                            <td className="px-3.5 py-2.5 text-right">
+                                              <div className="inline-flex items-center justify-end gap-1.5">
                                                 <button
                                                   type="button"
                                                   id={`edit-budget-team-${team.teamId}`}
@@ -637,7 +637,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                                       activeTopupUsd: team.activeTopupUsd,
                                                     })
                                                   }
-                                                  className="ledger-btn-secondary px-2 py-1 text-[11.5px]"
+                                                  className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
                                                 >
                                                   <SlidersHorizontal className="h-3 w-3" />
                                                   Budget
@@ -653,7 +653,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                                       scopeName: team.name,
                                                     })
                                                   }
-                                                  className="ledger-btn-secondary px-2 py-1 text-[11.5px] text-accent"
+                                                  className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
                                                 >
                                                   <Zap className="h-3 w-3" />
                                                   Top-Up
@@ -726,7 +726,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                                     <BudgetStatusTag status={user.status} />
                                                   </td>
                                                   <td className="px-3.5 py-2.5 text-right">
-                                                    <div className="inline-flex items-center justify-end gap-1">
+                                                    <div className="inline-flex items-center justify-end gap-1.5">
                                                       <button
                                                         type="button"
                                                         id={`edit-budget-user-${user.userId}`}
@@ -742,7 +742,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                                             activeTopupUsd: user.activeTopupUsd,
                                                           })
                                                         }
-                                                        className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                                                        className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
                                                       >
                                                         <SlidersHorizontal className="h-3 w-3" />
                                                         Budget
@@ -759,7 +759,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                                             scopeName: user.displayName,
                                                           })
                                                         }
-                                                        className="ledger-btn-secondary px-1.5 py-1 text-[11px] text-accent"
+                                                        className="ledger-btn-secondary h-7 w-7 p-0 text-accent"
                                                       >
                                                         <Zap className="h-3 w-3" />
                                                       </button>
@@ -773,7 +773,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                                             user,
                                                           })
                                                         }
-                                                        className="ledger-btn-secondary px-1.5 py-1 text-[11px]"
+                                                        className="ledger-btn-secondary h-7 w-7 p-0"
                                                       >
                                                         <Edit3 className="h-3 w-3" />
                                                       </button>
@@ -789,7 +789,7 @@ export function HierarchyPage({ initialStatusFilter = 'all' }: HierarchyPageProp
                                                         onClick={() =>
                                                           void handleSuspendOrOffboard(user)
                                                         }
-                                                        className={`rounded-md border px-1.5 py-1 text-[11px] transition-colors ${
+                                                        className={`inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
                                                           user.userStatus === 'active'
                                                             ? 'border-status-blocked-border bg-status-blocked-bg/70 text-status-blocked hover:bg-status-blocked-bg'
                                                             : 'border-status-healthy-border bg-status-healthy-bg text-status-healthy'

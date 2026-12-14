@@ -139,10 +139,10 @@ If you prefer not to run the setup scripts (or are copying snippets directly fro
 export AGY_LLM_GATEWAY_URL="https://agy-litellm-gateway-<ENV>-<PROJECT_NUMBER>.<REGION>.run.app"
 export AGY_LLM_GATEWAY_API_KEY="<PASTE_YOUR_VIRTUAL_KEY>"
 export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
-export AGY_LLM_GATEWAY_MODELS="gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"
-export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-3.1-flash-lite"
-export AGY_LLM_GATEWAY_TIER_FLASH="gemini-2.5-flash"
-export AGY_LLM_GATEWAY_TIER_PRO="gemini-2.5-pro"
+export AGY_LLM_GATEWAY_MODELS="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
+export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-4-hydrogen"
+export AGY_LLM_GATEWAY_TIER_FLASH="gemini-4-hydrogen"
+export AGY_LLM_GATEWAY_TIER_PRO="gemini-4-neon"
 ```
 
 **Windows PowerShell:**
@@ -151,10 +151,10 @@ export AGY_LLM_GATEWAY_TIER_PRO="gemini-2.5-pro"
 [Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_URL", "https://agy-litellm-gateway-<ENV>-<PROJECT_NUMBER>.<REGION>.run.app", "User")
 [Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_API_KEY", "<PASTE_YOUR_VIRTUAL_KEY>", "User")
 [Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_WIRE_PROTOCOL", "genai", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_MODELS", "gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_TIER_FLASH_LITE", "gemini-3.1-flash-lite", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_TIER_FLASH", "gemini-2.5-flash", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_TIER_PRO", "gemini-2.5-pro", "User")
+[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_MODELS", "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon", "User")
+[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_TIER_FLASH_LITE", "gemini-4-hydrogen", "User")
+[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_TIER_FLASH", "gemini-4-hydrogen", "User")
+[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_TIER_PRO", "gemini-4-neon", "User")
 ```
 
 Open a new terminal window after setting Windows User environment variables.
@@ -190,8 +190,10 @@ Configure gateway settings directly in the IDE Agent Server environment variable
 AGY_LLM_GATEWAY_URL=https://agy-litellm-gateway-<ENV>-<PROJECT_NUMBER>.<REGION>.run.app
 AGY_LLM_GATEWAY_API_KEY=<PASTE_YOUR_VIRTUAL_KEY>
 AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai
-AGY_LLM_GATEWAY_MODELS=gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash
-AGY_LLM_GATEWAY_TIER_FLASH_LITE=gemini-3.1-flash-lite
+AGY_LLM_GATEWAY_MODELS=gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon
+AGY_LLM_GATEWAY_TIER_FLASH_LITE=gemini-4-hydrogen
+AGY_LLM_GATEWAY_TIER_FLASH=gemini-4-hydrogen
+AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
 ```
 
 When MDM `admin_settings.json` is present on the host, `"wireProtocol": "genai"` is already enforced; only `AGY_LLM_GATEWAY_API_KEY` is needed in the IDE environment (Phase 1) or no key at all when using the Phase 2 loopback helper.
@@ -267,10 +269,10 @@ The helper automatically enforces a loopback-only `Host` allowlist (blocking DNS
 ```bash
 agy --version
 agy models
-agy --model gemini-2.5-flash -p "Reply with exactly LAPTOP_GATEWAY_OK"
+agy --model gemini-4-hydrogen -p "Reply with exactly LAPTOP_GATEWAY_OK"
 ```
 
-Expected result: `agy models` prints the configured Gemini models (`gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-3.1-flash-lite`, `gemini-3.8-flash`), and the prompt returns `LAPTOP_GATEWAY_OK` without a browser sign-in prompt.
+Expected result: `agy models` prints the configured Gemini 4 models (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`), and the prompt returns `LAPTOP_GATEWAY_OK` without a browser sign-in prompt.
 
 ### 2. Inspect Live Spend in the Developer Portal
 
@@ -283,11 +285,11 @@ Open the **Dev Portal** tab in your browser and verify that your recent request 
 
 ### 3. Observe 90% Auto-Downgrade Response Headers
 
-When any of your 5 scopes reaches `90%` utilization, Pro/Frontier requests automatically downgrade to Gemini Flash instead of failing. Inspect the response headers with `curl`:
+When any of your 5 scopes reaches `90%` utilization, Pro and Frontier requests (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`, and 3P partner models) automatically downgrade to `gemini-4-hydrogen` instead of failing. Inspect the response headers with `curl`:
 
 ```bash
 curl -i -N \
-  -X POST "${AGY_LLM_GATEWAY_URL}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse" \
+  -X POST "${AGY_LLM_GATEWAY_URL}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse" \
   -H "Authorization: Bearer ${AGY_LLM_GATEWAY_API_KEY}" \
   -H "Content-Type: application/json" \
   -H "User-Agent: antigravity/1.5.30 (aidev_client; auth_method=gateway)" \
@@ -298,7 +300,7 @@ During a downgrade, the HTTP `200` response includes:
 
 ```text
 X-AGY-Budget-Action: downgraded
-X-AGY-Served-Model: gemini-2.5-flash
+X-AGY-Served-Model: gemini-4-hydrogen
 X-AGY-Triggered-Scope: user_monthly
 ```
 

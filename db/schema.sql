@@ -106,12 +106,15 @@ CREATE TABLE IF NOT EXISTS budget_policies (
     downgrade_pct           INT NOT NULL DEFAULT 90 CHECK (downgrade_pct BETWEEN 1 AND 100),
     hard_stop_pct           INT NOT NULL DEFAULT 100 CHECK (hard_stop_pct BETWEEN 1 AND 100),
     downgrade_map_json      JSONB NOT NULL DEFAULT '{
-        "claude-opus-5-5": "gemini-3.8-flash",
-        "claude-sonnet-5-5": "gemini-3.8-flash",
-        "gemini-4-argon": "gemini-3.8-flash",
-        "gemini-3.1-pro-preview": "gemini-3.8-flash",
-        "gemini-2.5-pro": "gemini-2.5-flash",
-        "gpt-6-2-astra": "gemini-3.8-flash"
+        "gemini-4-argon": "gemini-4-hydrogen",
+        "gemini-4-carbon": "gemini-4-hydrogen",
+        "gemini-4-neon": "gemini-4-hydrogen",
+        "claude-fable-5-2": "gemini-4-hydrogen",
+        "claude-opus-5-5": "gemini-4-hydrogen",
+        "claude-sonnet-5-5": "gemini-4-hydrogen",
+        "gpt-6.3-astra": "gemini-4-hydrogen",
+        "gpt-6.2-sol": "gemini-4-hydrogen",
+        "grok-4.7": "gemini-4-hydrogen"
     }'::jsonb,
     temp_topup_usd          NUMERIC(12, 4) NOT NULL DEFAULT 0,
     temp_topup_expires_at   TIMESTAMPTZ,

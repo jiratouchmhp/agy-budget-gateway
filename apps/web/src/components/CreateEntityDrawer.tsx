@@ -357,11 +357,8 @@ export function CreateEntityDrawer({
 
           {state.kind === 'bu' || state.kind === 'team' ? (
             <div>
-              <label
-                htmlFor="entity-slug"
-                className="mb-1.5 block text-xs font-medium text-ink-secondary"
-              >
-                Slug Identifier <span className="text-ink-muted">(optional — auto-generated if blank)</span>
+              <label htmlFor="entity-slug" className="ledger-label">
+                Slug Identifier
               </label>
               <input
                 id="entity-slug"
@@ -371,15 +368,13 @@ export function CreateEntityDrawer({
                 onChange={(e) => setSlugId(e.target.value)}
                 className="ledger-input font-mono-tabular"
               />
+              <p className="ledger-hint">Optional — auto-generated from name if left blank.</p>
             </div>
           ) : null}
 
           {state.kind === 'bu' ? (
             <div>
-              <label
-                htmlFor="entity-cost-center"
-                className="mb-1.5 block text-xs font-medium text-ink-secondary"
-              >
+              <label htmlFor="entity-cost-center" className="ledger-label">
                 Finance Cost Center Code
               </label>
               <input
@@ -394,12 +389,9 @@ export function CreateEntityDrawer({
           ) : null}
 
           <div>
-            <label
-              htmlFor="entity-email"
-              className="mb-1.5 block text-xs font-medium text-ink-secondary"
-            >
+            <label htmlFor="entity-email" className="ledger-label">
               {state.kind === 'bu'
-                ? 'BU Admin Email (optional)'
+                ? 'BU Admin Email'
                 : state.kind === 'team'
                   ? 'Team Manager Email'
                   : 'Corporate Email'}
@@ -410,20 +402,20 @@ export function CreateEntityDrawer({
               type="email"
               required={state.kind === 'team' || state.kind === 'user'}
               disabled={state.kind === 'edit-user'}
-              placeholder="name@acme-enterprise.internal"
+              placeholder="name@company.example.com"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               className="ledger-input font-mono-tabular"
             />
+            {state.kind === 'bu' ? (
+              <p className="ledger-hint">Optional primary finance owner for this Business Unit.</p>
+            ) : null}
           </div>
 
           {state.kind === 'user' || state.kind === 'edit-user' ? (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
               <div>
-                <label
-                  htmlFor="entity-role"
-                  className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                >
+                <label htmlFor="entity-role" className="ledger-label">
                   Role
                 </label>
                 <select
@@ -442,10 +434,7 @@ export function CreateEntityDrawer({
 
               {state.kind === 'user' ? (
                 <div>
-                  <label
-                    htmlFor="entity-idp"
-                    className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                  >
+                  <label htmlFor="entity-idp" className="ledger-label">
                     Identity Provider
                   </label>
                   <select
@@ -462,10 +451,7 @@ export function CreateEntityDrawer({
                 </div>
               ) : (
                 <div>
-                  <label
-                    htmlFor="entity-status"
-                    className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                  >
+                  <label htmlFor="entity-status" className="ledger-label">
                     Account Status
                   </label>
                   <select
@@ -484,13 +470,10 @@ export function CreateEntityDrawer({
           ) : null}
 
           {state.kind !== 'edit-user' ? (
-            <div className="grid grid-cols-1 gap-4 border-t border-border pt-4 sm:grid-cols-2">
+            <div className="grid grid-cols-1 items-start gap-4 border-t border-border pt-4 sm:grid-cols-2">
               <div>
-                <label
-                  htmlFor="entity-monthly-limit"
-                  className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                >
-                  Initial Monthly Ceiling (USD)
+                <label htmlFor="entity-monthly-limit" className="ledger-label">
+                  Monthly Ceiling (USD)
                 </label>
                 <input
                   id="entity-monthly-limit"
@@ -502,15 +485,13 @@ export function CreateEntityDrawer({
                   onChange={(e) => setMonthlyUsdLimit(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
+                <p className="ledger-hint">Initial monthly budget allocation.</p>
               </div>
 
               {state.kind === 'user' ? (
                 <div>
-                  <label
-                    htmlFor="entity-daily-limit"
-                    className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                  >
-                    Daily Loop Guardrail (USD)
+                  <label htmlFor="entity-daily-limit" className="ledger-label">
+                    Daily Loop Cap (USD)
                   </label>
                   <input
                     id="entity-daily-limit"
@@ -521,6 +502,7 @@ export function CreateEntityDrawer({
                     onChange={(e) => setDailyUsdLimit(e.target.value)}
                     className="ledger-input font-mono-tabular"
                   />
+                  <p className="ledger-hint">Protects against runaway agent loops.</p>
                 </div>
               ) : null}
             </div>

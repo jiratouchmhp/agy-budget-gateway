@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
 import type { TraceDetailResponse, TraceSpan } from '@agy/shared';
-import { ChevronDown, ChevronRight, Clock, Layers } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Database,
+  ExternalLink,
+  Layers,
+} from 'lucide-react';
 import { getTraceDetail } from '../api/client';
 import { formatLatency } from '../utils/format';
 import { SlideOverDrawer } from './SlideOverDrawer';
@@ -32,10 +39,14 @@ export function TraceWaterfallDrawer({
     if (!traceId) {
       setTrace(null);
       setExpandedSpanId(null);
+      setError(null);
       return;
     }
 
-    if (preloadedSpans && preloadedSpans.length > 0) {
+    let cancelled = false;
+    const hasPreloaded = Boolean(preloadedSpans && preloadedSpans.length > 0);
+
+    if (hasPreloaded && preloadedSpans) {
       const totalDurationMs = Math.max(
         1,
         ...preloadedSpans.map((s) => s.startOffsetMs + s.durationMs),
@@ -49,10 +60,25 @@ export function TraceWaterfallDrawer({
       setExpandedSpanId(preloadedSpans[0]?.spanId ?? null);
       setError(null);
       setLoading(false);
-      return;
+
+      // Quietly enrich with backend trace (e.g. Cloud Trace URL & BigQuery spans) if available
+      getTraceDetail(traceId)
+        .then((res) => {
+          if (cancelled) return;
+          setTrace(res);
+          if (res.spans.length > 0) {
+            setExpandedSpanId((prev) => prev ?? res.spans[0].spanId);
+          }
+        })
+        .catch(() => {
+          // Keep preloaded spans cleanly with zero error state
+        });
+
+      return () => {
+        cancelled = true;
+      };
     }
 
-    let cancelled = false;
     setLoading(true);
     setError(null);
     getTraceDetail(traceId)
@@ -84,6 +110,26 @@ export function TraceWaterfallDrawer({
       subtitle={traceId ? `Trace ID: ${traceId}` : undefined}
       widthClass="max-w-2xl"
       testId="trace-waterfall-drawer"
+      footer={
+        <>
+          {trace?.cloudTraceUrl ? (
+            <a
+              href={trace.cloudTraceUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              id="btn-open-cloud-trace-footer"
+              data-testid="btn-open-cloud-trace"
+              className="ledger-btn-primary"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              Open in Google Cloud Trace
+            </a>
+          ) : null}
+          <button type="button" onClick={onClose} className="ledger-btn-secondary">
+            Close
+          </button>
+        </>
+      }
     >
       {loading ? (
         <div className="space-y-3 py-4">
@@ -97,6 +143,37 @@ export function TraceWaterfallDrawer({
         </div>
       ) : trace && trace.spans.length > 0 ? (
         <div className="space-y-5">
+          {/* Trace Source & Cloud Trace External Link Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/55 px-3.5 py-2.5 text-xs">
+            <div className="flex items-center gap-2">
+              <Database className="h-3.5 w-3.5 text-accent" />
+              <span className="font-medium text-ink-secondary">Telemetry Source:</span>
+              <StatusTag
+                label={
+                  trace.source === 'bigquery'
+                    ? 'BIGQUERY TELEMETRY'
+                    : trace.source === 'sql'
+                      ? 'SQL LEDGER'
+                      : 'LIVE SESSION'
+                }
+                tone={trace.source === 'bigquery' ? 'healthy' : 'neutral'}
+                mono
+              />
+            </div>
+
+            {trace.cloudTraceUrl ? (
+              <a
+                href={trace.cloudTraceUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-[11.5px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle/60"
+              >
+                <ExternalLink className="h-3 w-3" />
+                Open in Google Cloud Trace
+              </a>
+            ) : null}
+          </div>
+
           {/* Summary Metadata Bar */}
           <div className="grid grid-cols-3 divide-x divide-border rounded-lg border border-border bg-surface-subtle/60">
             <div className="p-3">
@@ -121,7 +198,10 @@ export function TraceWaterfallDrawer({
               <p className="text-[10.5px] font-semibold tracking-wider text-ink-muted uppercase">
                 Request ID
               </p>
-              <p className="mt-1 truncate font-mono-tabular text-xs font-medium text-ink-primary">
+              <p
+                title={trace.requestId}
+                className="mt-1 truncate font-mono-tabular text-xs font-medium text-ink-primary"
+              >
                 {trace.requestId}
               </p>
             </div>
@@ -143,7 +223,10 @@ export function TraceWaterfallDrawer({
             <div className="divide-y divide-border">
               {trace.spans.map((span) => {
                 const leftPct = Math.min(98, (span.startOffsetMs / totalMs) * 100);
-                const widthPct = Math.max(2.5, Math.min(100 - leftPct, (span.durationMs / totalMs) * 100));
+                const widthPct = Math.max(
+                  2.5,
+                  Math.min(100 - leftPct, (span.durationMs / totalMs) * 100),
+                );
                 const isExpanded = expandedSpanId === span.spanId;
                 const attrEntries = Object.entries(span.attributes ?? {});
 
@@ -154,7 +237,7 @@ export function TraceWaterfallDrawer({
                       onClick={() => setExpandedSpanId(isExpanded ? null : span.spanId)}
                       className="grid w-full grid-cols-12 items-center gap-2 px-3.5 py-3 text-left transition-colors hover:bg-surface-hover"
                     >
-                      <div className="col-span-5 flex items-center gap-1.5 min-w-0">
+                      <div className="col-span-5 flex min-w-0 items-center gap-1.5">
                         {isExpanded ? (
                           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
                         ) : (
@@ -206,7 +289,10 @@ export function TraceWaterfallDrawer({
                         {attrEntries.length > 0 ? (
                           <dl className="grid grid-cols-1 gap-x-4 gap-y-1.5 sm:grid-cols-2">
                             {attrEntries.map(([k, v]) => (
-                              <div key={k} className="flex items-baseline justify-between gap-2 border-b border-border/50 pb-1 text-[11.5px]">
+                              <div
+                                key={k}
+                                className="flex items-baseline justify-between gap-2 border-b border-border/50 pb-1 text-[11.5px]"
+                              >
                                 <dt className="truncate font-mono-tabular text-ink-muted">{k}</dt>
                                 <dd className="truncate font-mono-tabular font-medium text-ink-primary">
                                   {String(v)}

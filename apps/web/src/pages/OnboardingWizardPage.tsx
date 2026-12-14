@@ -544,9 +544,11 @@ export function OnboardingWizardPage({
         `export AGY_LLM_GATEWAY_URL="${gatewayHost}"`,
         `export AGY_LLM_GATEWAY_API_KEY="<PASTE_PERSONAL_KEY_FROM_DEV_PORTAL>"`,
         `export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"`,
-        `export AGY_LLM_GATEWAY_MODELS="gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"`,
-        `export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-3.1-flash-lite"`,
-        `agy models && agy --model gemini-2.5-flash -p "Verify enterprise gateway"`,
+        `export AGY_LLM_GATEWAY_MODELS="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"`,
+        `export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-4-hydrogen"`,
+        `export AGY_LLM_GATEWAY_TIER_FLASH="gemini-4-hydrogen"`,
+        `export AGY_LLM_GATEWAY_TIER_PRO="gemini-4-neon"`,
+        `agy models && agy --model gemini-4-hydrogen -p "Verify enterprise gateway"`,
       ].join('\n'),
     [gatewayHost],
   );
@@ -1374,65 +1376,62 @@ export function OnboardingWizardPage({
 
                   {/* Provider-specific fields */}
                   {activeProvider === 'gcp_cloud_identity' ? (
-                    <div className="space-y-4 rounded-lg border border-border bg-surface-subtle/40 p-4">
-                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+                    <div className="space-y-4 rounded-lg border border-border bg-surface-subtle/40 p-5">
+                      <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
                         <div>
-                          <label
-                            htmlFor="onboarding-gcp-domain"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
-                            Workspace / Argolis Domain
+                          <label htmlFor="onboarding-gcp-domain" className="ledger-label">
+                            Workspace / Cloud Identity Domain
                           </label>
                           <input
                             id="onboarding-gcp-domain"
                             data-testid="onboarding-gcp-domain"
                             type="text"
-                            placeholder="company.com"
+                            placeholder="company.example.com"
                             value={gcpDomain}
                             onChange={(e) => setGcpDomain(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">
+                            Primary corporate Google Workspace or Cloud Identity domain.
+                          </p>
                         </div>
                         <div>
-                          <label
-                            htmlFor="onboarding-gcp-customer-id"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
+                          <label htmlFor="onboarding-gcp-customer-id" className="ledger-label">
                             Directory Customer ID
                           </label>
                           <input
                             id="onboarding-gcp-customer-id"
                             data-testid="onboarding-gcp-customer-id"
                             type="text"
-                            placeholder="C0xxxxxxx"
+                            placeholder="C01234567"
                             value={gcpCustomerId}
                             onChange={(e) => setGcpCustomerId(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">
+                            Found in Google Admin Console under Account settings.
+                          </p>
                         </div>
                         <div>
-                          <label
-                            htmlFor="onboarding-gcp-client-id"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
-                            OAuth 2.0 Client ID <span className="text-ink-muted">(optional for OIDC SSO)</span>
+                          <label htmlFor="onboarding-gcp-client-id" className="ledger-label">
+                            OAuth 2.0 Client ID
                           </label>
                           <input
                             id="onboarding-gcp-client-id"
                             data-testid="onboarding-gcp-client-id"
                             type="text"
-                            placeholder="1234567890-abc.apps.googleusercontent.com"
+                            placeholder="123456789012-abc.apps.googleusercontent.com"
                             value={gcpClientId}
                             onChange={(e) => setGcpClientId(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">
+                            Optional — required only for direct browser OIDC SSO (not needed for IAP).
+                          </p>
                         </div>
                         <div>
-                          <label
-                            htmlFor="onboarding-sync-interval"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
-                            Directory Sync Interval (min)
+                          <label htmlFor="onboarding-sync-interval" className="ledger-label">
+                            Directory Sync Interval (Minutes)
                           </label>
                           <input
                             id="onboarding-sync-interval"
@@ -1441,8 +1440,11 @@ export function OnboardingWizardPage({
                             max="1440"
                             value={syncIntervalMinutes}
                             onChange={(e) => setSyncIntervalMinutes(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">
+                            Background group reconciliation cadence (5 to 1,440 minutes).
+                          </p>
                         </div>
                       </div>
 
@@ -1490,13 +1492,10 @@ export function OnboardingWizardPage({
                       </div>
                     </div>
                   ) : activeProvider === 'entra_id' ? (
-                    <div className="space-y-4 rounded-lg border border-border bg-surface-subtle/40 p-4">
-                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <div className="space-y-4 rounded-lg border border-border bg-surface-subtle/40 p-5">
+                      <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
                         <div>
-                          <label
-                            htmlFor="onboarding-entra-tenant"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
+                          <label htmlFor="onboarding-entra-tenant" className="ledger-label">
                             Entra Tenant ID
                           </label>
                           <input
@@ -1506,15 +1505,13 @@ export function OnboardingWizardPage({
                             placeholder="00000000-0000-0000-0000-000000000000"
                             value={entraTenantId}
                             onChange={(e) => setEntraTenantId(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">Microsoft Entra directory tenant UUID.</p>
                         </div>
                         <div>
-                          <label
-                            htmlFor="onboarding-entra-client"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
-                            App Registration Client ID
+                          <label htmlFor="onboarding-entra-client" className="ledger-label">
+                            Application Client ID
                           </label>
                           <input
                             id="onboarding-entra-client"
@@ -1523,15 +1520,13 @@ export function OnboardingWizardPage({
                             placeholder="11111111-1111-1111-1111-111111111111"
                             value={entraClientId}
                             onChange={(e) => setEntraClientId(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">Enterprise App Registration client UUID.</p>
                         </div>
                         <div>
-                          <label
-                            htmlFor="onboarding-entra-issuer"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
-                            OIDC Issuer URL (HTTPS)
+                          <label htmlFor="onboarding-entra-issuer" className="ledger-label">
+                            OIDC Issuer URL
                           </label>
                           <input
                             id="onboarding-entra-issuer"
@@ -1540,15 +1535,13 @@ export function OnboardingWizardPage({
                             placeholder="https://login.microsoftonline.com/<tenant-id>/v2.0"
                             value={entraIssuerUrl}
                             onChange={(e) => setEntraIssuerUrl(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">Must be HTTPS v2.0 discovery issuer.</p>
                         </div>
                         <div>
-                          <label
-                            htmlFor="onboarding-sync-interval-entra"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
-                            Directory Sync Interval (min)
+                          <label htmlFor="onboarding-sync-interval-entra" className="ledger-label">
+                            Directory Sync Interval (Minutes)
                           </label>
                           <input
                             id="onboarding-sync-interval-entra"
@@ -1557,8 +1550,9 @@ export function OnboardingWizardPage({
                             max="1440"
                             value={syncIntervalMinutes}
                             onChange={(e) => setSyncIntervalMinutes(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">Microsoft Graph polling cadence (5–1,440 min).</p>
                         </div>
                       </div>
 
@@ -1609,30 +1603,27 @@ export function OnboardingWizardPage({
                       </div>
                     </div>
                   ) : activeProvider === 'generic_oidc' ? (
-                    <div className="space-y-4 rounded-lg border border-border bg-surface-subtle/40 p-4">
-                      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                        <div>
-                          <label
-                            htmlFor="onboarding-oidc-issuer"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
-                            OIDC Issuer URL (HTTPS)
+                    <div className="space-y-4 rounded-lg border border-border bg-surface-subtle/40 p-5">
+                      <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
+                        <div className="md:col-span-2">
+                          <label htmlFor="onboarding-oidc-issuer" className="ledger-label">
+                            OIDC Issuer URL
                           </label>
                           <input
                             id="onboarding-oidc-issuer"
                             data-testid="onboarding-oidc-issuer"
                             type="url"
-                            placeholder="https://company.okta.com/oauth2/default"
+                            placeholder="https://idp.company.example.com/oauth2/default"
                             value={oidcIssuerUrl}
                             onChange={(e) => setOidcIssuerUrl(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">
+                            HTTPS OIDC discovery issuer exposing .well-known/openid-configuration.
+                          </p>
                         </div>
                         <div>
-                          <label
-                            htmlFor="onboarding-oidc-client-id"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
+                          <label htmlFor="onboarding-oidc-client-id" className="ledger-label">
                             OIDC Client ID
                           </label>
                           <input
@@ -1642,14 +1633,12 @@ export function OnboardingWizardPage({
                             placeholder="0oa1bcdef234567890"
                             value={oidcClientId}
                             onChange={(e) => setOidcClientId(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">Registered OAuth 2.0 / OIDC client identifier.</p>
                         </div>
                         <div>
-                          <label
-                            htmlFor="onboarding-oidc-groups-claim"
-                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                          >
+                          <label htmlFor="onboarding-oidc-groups-claim" className="ledger-label">
                             Groups Claim Name
                           </label>
                           <input
@@ -1659,8 +1648,9 @@ export function OnboardingWizardPage({
                             placeholder="groups"
                             value={oidcGroupsClaim}
                             onChange={(e) => setOidcGroupsClaim(e.target.value)}
-                            className="ledger-input font-mono-tabular text-xs"
+                            className="ledger-input font-mono-tabular"
                           />
+                          <p className="ledger-hint">JWT or userinfo claim carrying user group arrays.</p>
                         </div>
                       </div>
 
@@ -1927,12 +1917,9 @@ export function OnboardingWizardPage({
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                    <div>
-                      <label
-                        htmlFor="onboarding-org-name"
-                        className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                      >
+                  <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
+                    <div className="md:col-span-2">
+                      <label htmlFor="onboarding-org-name" className="ledger-label">
                         Organization Name
                       </label>
                       <input
@@ -1941,16 +1928,14 @@ export function OnboardingWizardPage({
                         type="text"
                         required
                         minLength={2}
+                        placeholder="Acme Enterprise AI"
                         value={orgName}
                         onChange={(e) => setOrgName(e.target.value)}
                         className="ledger-input"
                       />
                     </div>
                     <div>
-                      <label
-                        htmlFor="onboarding-org-cc"
-                        className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                      >
+                      <label htmlFor="onboarding-org-cc" className="ledger-label">
                         Cost Center Code
                       </label>
                       <input
@@ -1959,14 +1944,12 @@ export function OnboardingWizardPage({
                         placeholder="CC-AI-PLATFORM"
                         value={orgCostCenter}
                         onChange={(e) => setOrgCostCenter(e.target.value)}
-                        className="ledger-input font-mono-tabular text-xs"
+                        className="ledger-input font-mono-tabular"
                       />
+                      <p className="ledger-hint">Optional FinOps chargeback cost center tag.</p>
                     </div>
                     <div>
-                      <label
-                        htmlFor="onboarding-org-limit"
-                        className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                      >
+                      <label htmlFor="onboarding-org-limit" className="ledger-label">
                         Org Monthly Cap (USD)
                       </label>
                       <input
@@ -1980,6 +1963,7 @@ export function OnboardingWizardPage({
                         onChange={(e) => setOrgMonthlyUsdLimit(e.target.value)}
                         className="ledger-input font-mono-tabular"
                       />
+                      <p className="ledger-hint">Top-level monthly spend ceiling synced to Redis.</p>
                     </div>
                   </div>
 
@@ -2162,12 +2146,9 @@ export function OnboardingWizardPage({
                             <p className="text-[11px] font-semibold tracking-wide text-accent uppercase">
                               New Engineering Team
                             </p>
-                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            <div className="grid grid-cols-1 items-start gap-x-4 gap-y-3 sm:grid-cols-2">
                               <div>
-                                <label
-                                  htmlFor="onboarding-new-team-bu"
-                                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                                >
+                                <label htmlFor="onboarding-new-team-bu" className="ledger-label">
                                   Business Unit
                                 </label>
                                 <select
@@ -2175,7 +2156,7 @@ export function OnboardingWizardPage({
                                   data-testid="onboarding-new-team-bu"
                                   value={newTeamBuId || buRows[0]?.buId || ''}
                                   onChange={(e) => setNewTeamBuId(e.target.value)}
-                                  className="ledger-input py-1 text-xs"
+                                  className="ledger-input"
                                 >
                                   {buRows.map((b) => (
                                     <option key={b.buId} value={b.buId}>
@@ -2185,10 +2166,7 @@ export function OnboardingWizardPage({
                                 </select>
                               </div>
                               <div>
-                                <label
-                                  htmlFor="onboarding-new-team-name"
-                                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                                >
+                                <label htmlFor="onboarding-new-team-name" className="ledger-label">
                                   Team Name
                                 </label>
                                 <input
@@ -2198,14 +2176,11 @@ export function OnboardingWizardPage({
                                   placeholder="e.g. Core Platform SRE"
                                   value={newTeamName}
                                   onChange={(e) => setNewTeamName(e.target.value)}
-                                  className="ledger-input py-1 text-xs"
+                                  className="ledger-input"
                                 />
                               </div>
                               <div>
-                                <label
-                                  htmlFor="onboarding-new-team-limit"
-                                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                                >
+                                <label htmlFor="onboarding-new-team-limit" className="ledger-label">
                                   Monthly Cap (USD)
                                 </label>
                                 <input
@@ -2216,25 +2191,23 @@ export function OnboardingWizardPage({
                                   step="50"
                                   value={newTeamLimit}
                                   onChange={(e) => setNewTeamLimit(e.target.value)}
-                                  className="ledger-input py-1 font-mono-tabular text-xs"
+                                  className="ledger-input font-mono-tabular"
                                 />
                               </div>
                               <div>
-                                <label
-                                  htmlFor="onboarding-new-team-manager"
-                                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                                >
-                                  Manager Email <span className="text-ink-muted">(optional)</span>
+                                <label htmlFor="onboarding-new-team-manager" className="ledger-label">
+                                  Manager Email
                                 </label>
                                 <input
                                   id="onboarding-new-team-manager"
                                   data-testid="onboarding-new-team-manager"
                                   type="email"
-                                  placeholder={adminEmail || 'manager@company.com'}
+                                  placeholder={adminEmail || 'manager@company.example.com'}
                                   value={newTeamManagerEmail}
                                   onChange={(e) => setNewTeamManagerEmail(e.target.value)}
-                                  className="ledger-input py-1 text-xs"
+                                  className="ledger-input"
                                 />
+                                <p className="ledger-hint">Optional — defaults to org admin.</p>
                               </div>
                             </div>
                             <div className="flex items-center justify-end gap-2 pt-1">
@@ -2384,45 +2357,39 @@ export function OnboardingWizardPage({
                     <StatusTag label="OPTIONAL" tone="neutral" mono />
                   </div>
 
-                  <div className="flex flex-col gap-2.5 sm:flex-row sm:items-end">
-                    <div className="flex-1">
-                      <label
-                        htmlFor="onboarding-bq-table"
-                        className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                      >
-                        Fully Qualified Table Name (project.dataset.table)
-                      </label>
+                  <div>
+                    <label htmlFor="onboarding-bq-table" className="ledger-label">
+                      BigQuery Billing Export Table
+                    </label>
+                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
                       <input
                         id="onboarding-bq-table"
                         data-testid="onboarding-bq-table"
                         type="text"
-                        placeholder="my-gcp-project.billing_export.gcp_billing_export_v1_012345_6789AB_CDEF01"
+                        placeholder="demo-ai-project.billing_export.gcp_billing_export_v1_012345_6789AB_CDEF01"
                         value={bqBillingExportTable}
                         onChange={(e) => {
                           setBqBillingExportTable(e.target.value);
                           setBillingTestResult(null);
                         }}
-                        className="ledger-input font-mono-tabular text-xs"
+                        className="ledger-input flex-1 font-mono-tabular"
                       />
+                      <button
+                        type="button"
+                        id="btn-onboarding-test-billing"
+                        data-testid="btn-onboarding-test-billing"
+                        disabled={testingBilling || !bqBillingExportTable.trim()}
+                        onClick={() => void handleTestBillingTable()}
+                        className="ledger-btn-secondary h-9 shrink-0 px-3.5"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${testingBilling ? 'animate-spin' : ''}`} />
+                        {testingBilling ? 'Testing Table…' : 'Test BigQuery Table'}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      id="btn-onboarding-test-billing"
-                      data-testid="btn-onboarding-test-billing"
-                      disabled={testingBilling || !bqBillingExportTable.trim()}
-                      onClick={() => void handleTestBillingTable()}
-                      className="ledger-btn-secondary shrink-0 py-2"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${testingBilling ? 'animate-spin' : ''}`} />
-                      {testingBilling ? 'Testing Table…' : 'Test BigQuery Table'}
-                    </button>
+                    <p className="ledger-hint">
+                      Fully qualified <code className="font-mono-tabular">project.dataset.table</code>. Leaving blank safely displays Export Not Configured on FinOps Overview.
+                    </p>
                   </div>
-
-                  <p className="text-[11.5px] leading-relaxed text-ink-muted">
-                    Leaving this blank is safe: FinOps Overview will honestly display{' '}
-                    <span className="font-semibold text-ink-secondary">Export Not Configured</span>{' '}
-                    with zero placeholder data until Cloud Billing Export is linked.
-                  </p>
 
                   {billingTestResult ? (
                     <div
@@ -2670,103 +2637,106 @@ export function OnboardingWizardPage({
                             <div
                               key={row.localId}
                               data-testid={`onboarding-mapping-row-${idx}`}
-                              className="grid grid-cols-1 gap-3 p-4 lg:grid-cols-12 lg:items-end"
+                              className="space-y-3.5 p-4"
                             >
-                              <div className="lg:col-span-2">
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  Provider
-                                </label>
-                                <select
-                                  value={row.idpProvider}
-                                  onChange={(e) =>
-                                    updateMappingRow(row.localId, {
-                                      idpProvider: e.target.value as IdpProvider,
-                                    })
-                                  }
-                                  className="ledger-input py-1.5 text-xs"
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                                  Mapping Rule #{idx + 1}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label="Remove mapping rule"
+                                  onClick={() => removeMappingRow(row.localId)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-[11px] font-medium text-ink-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
                                 >
-                                  <option value="gcp_cloud_identity">Google Cloud Identity</option>
-                                  <option value="entra_id">Microsoft Entra ID</option>
-                                  <option value="generic_oidc">Generic OIDC SSO</option>
-                                </select>
+                                  <Trash2 className="h-3 w-3" />
+                                  Remove
+                                </button>
                               </div>
 
-                              <div className="lg:col-span-2">
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  IdP Group ID / Email
-                                </label>
-                                <input
-                                  type="text"
-                                  list="onboarding-discovered-groups-datalist"
-                                  placeholder="ai-admins@company.com"
-                                  value={row.idpGroupId}
-                                  onChange={(e) =>
-                                    updateMappingRow(row.localId, { idpGroupId: e.target.value })
-                                  }
-                                  className="ledger-input py-1.5 font-mono-tabular text-xs"
-                                />
-                              </div>
+                              <div className="grid grid-cols-1 items-start gap-x-5 gap-y-3.5 md:grid-cols-2">
+                                <div>
+                                  <label className="ledger-label">Identity Provider</label>
+                                  <select
+                                    value={row.idpProvider}
+                                    onChange={(e) =>
+                                      updateMappingRow(row.localId, {
+                                        idpProvider: e.target.value as IdpProvider,
+                                      })
+                                    }
+                                    className="ledger-input"
+                                  >
+                                    <option value="gcp_cloud_identity">Google Cloud Identity</option>
+                                    <option value="entra_id">Microsoft Entra ID</option>
+                                    <option value="generic_oidc">Generic OIDC SSO</option>
+                                  </select>
+                                </div>
 
-                              <div className="lg:col-span-2">
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  Group Label
-                                </label>
-                                <input
-                                  type="text"
-                                  placeholder="Platform Eng"
-                                  value={row.idpGroupName}
-                                  onChange={(e) =>
-                                    updateMappingRow(row.localId, { idpGroupName: e.target.value })
-                                  }
-                                  className="ledger-input py-1.5 text-xs"
-                                />
-                              </div>
+                                <div>
+                                  <label className="ledger-label">IdP Group ID / Email</label>
+                                  <input
+                                    type="text"
+                                    list="onboarding-discovered-groups-datalist"
+                                    placeholder="ai-admins@company.example.com"
+                                    value={row.idpGroupId}
+                                    onChange={(e) =>
+                                      updateMappingRow(row.localId, { idpGroupId: e.target.value })
+                                    }
+                                    className="ledger-input font-mono-tabular"
+                                  />
+                                </div>
 
-                              <div className="lg:col-span-3">
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  Target Team (from Step 2)
-                                </label>
-                                <select
-                                  value={row.teamId}
-                                  onChange={(e) =>
-                                    updateMappingRow(row.localId, { teamId: e.target.value })
-                                  }
-                                  className="ledger-input py-1.5 text-xs"
-                                >
-                                  {availableTeams.map((t) => (
-                                    <option key={t.teamId} value={t.teamId}>
-                                      {t.name} ({t.buName})
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
+                                <div>
+                                  <label className="ledger-label">Group Display Label</label>
+                                  <input
+                                    type="text"
+                                    placeholder="Platform Engineering"
+                                    value={row.idpGroupName}
+                                    onChange={(e) =>
+                                      updateMappingRow(row.localId, { idpGroupName: e.target.value })
+                                    }
+                                    className="ledger-input"
+                                  />
+                                </div>
 
-                              <div className="lg:col-span-2">
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  Assigned Role
-                                </label>
-                                <select
-                                  value={row.assignedRole}
-                                  onChange={(e) =>
-                                    updateMappingRow(row.localId, {
-                                      assignedRole: e.target.value as UserRole,
-                                    })
-                                  }
-                                  className="ledger-input py-1.5 text-xs"
-                                >
-                                  <option value="developer">Developer</option>
-                                  <option value="team_manager">Team Manager</option>
-                                  <option value="bu_admin">BU Admin</option>
-                                  <option value="org_admin">Org Admin</option>
-                                  <option value="finops_viewer">FinOps Viewer</option>
-                                </select>
-                              </div>
+                                <div>
+                                  <label className="ledger-label">Target Team</label>
+                                  <select
+                                    value={row.teamId}
+                                    onChange={(e) =>
+                                      updateMappingRow(row.localId, { teamId: e.target.value })
+                                    }
+                                    className="ledger-input"
+                                  >
+                                    {availableTeams.map((t) => (
+                                      <option key={t.teamId} value={t.teamId}>
+                                        {t.name} ({t.buName})
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
 
-                              <div className="flex items-end gap-2 lg:col-span-1">
-                                <div className="flex-1">
-                                  <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                    Prio
-                                  </label>
+                                <div>
+                                  <label className="ledger-label">Assigned RBAC Role</label>
+                                  <select
+                                    value={row.assignedRole}
+                                    onChange={(e) =>
+                                      updateMappingRow(row.localId, {
+                                        assignedRole: e.target.value as UserRole,
+                                      })
+                                    }
+                                    className="ledger-input"
+                                  >
+                                    <option value="developer">Developer</option>
+                                    <option value="team_manager">Team Manager</option>
+                                    <option value="bu_admin">BU Admin</option>
+                                    <option value="org_admin">Org Admin</option>
+                                    <option value="finops_viewer">FinOps Viewer</option>
+                                  </select>
+                                </div>
+
+                                <div>
+                                  <label className="ledger-label">Match Priority</label>
                                   <input
                                     type="number"
                                     min="1"
@@ -2775,17 +2745,10 @@ export function OnboardingWizardPage({
                                     onChange={(e) =>
                                       updateMappingRow(row.localId, { priority: e.target.value })
                                     }
-                                    className="ledger-input py-1.5 font-mono-tabular text-xs"
+                                    className="ledger-input font-mono-tabular"
                                   />
+                                  <p className="ledger-hint">Lower numbers match first.</p>
                                 </div>
-                                <button
-                                  type="button"
-                                  aria-label="Remove mapping rule"
-                                  onClick={() => removeMappingRow(row.localId)}
-                                  className="rounded-md border border-border bg-surface p-2 text-ink-muted hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
                               </div>
                             </div>
                           ))}
@@ -3321,79 +3284,84 @@ export function OnboardingWizardPage({
                             <div
                               key={row.localId}
                               data-testid={`onboarding-user-row-${idx}`}
-                              className="grid grid-cols-1 gap-3 p-4 lg:grid-cols-12 lg:items-end"
+                              className="space-y-3.5 p-4"
                             >
-                              <div className="lg:col-span-3">
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  Email
-                                </label>
-                                <input
-                                  type="email"
-                                  placeholder="engineer@company.com"
-                                  value={row.email}
-                                  onChange={(e) =>
-                                    updatePilotUserRow(row.localId, { email: e.target.value })
-                                  }
-                                  className="ledger-input py-1.5 text-xs"
-                                />
-                              </div>
-                              <div className="lg:col-span-2">
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  Display Name
-                                </label>
-                                <input
-                                  type="text"
-                                  placeholder="Jordan Lee"
-                                  value={row.displayName}
-                                  onChange={(e) =>
-                                    updatePilotUserRow(row.localId, { displayName: e.target.value })
-                                  }
-                                  className="ledger-input py-1.5 text-xs"
-                                />
-                              </div>
-                              <div className="lg:col-span-2">
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  Team
-                                </label>
-                                <select
-                                  value={row.teamId}
-                                  onChange={(e) =>
-                                    updatePilotUserRow(row.localId, { teamId: e.target.value })
-                                  }
-                                  className="ledger-input py-1.5 text-xs"
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                                  Exception User #{idx + 1}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label="Remove user row"
+                                  onClick={() => removePilotUserRow(row.localId)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-[11px] font-medium text-ink-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
                                 >
-                                  {availableTeams.map((t) => (
-                                    <option key={t.teamId} value={t.teamId}>
-                                      {t.name} ({t.buName})
-                                    </option>
-                                  ))}
-                                </select>
+                                  <Trash2 className="h-3 w-3" />
+                                  Remove
+                                </button>
                               </div>
-                              <div className="lg:col-span-2">
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  Role
-                                </label>
-                                <select
-                                  value={row.role}
-                                  onChange={(e) =>
-                                    updatePilotUserRow(row.localId, {
-                                      role: e.target.value as UserRole,
-                                    })
-                                  }
-                                  className="ledger-input py-1.5 text-xs"
-                                >
-                                  <option value="developer">Developer</option>
-                                  <option value="team_manager">Team Manager</option>
-                                  <option value="bu_admin">BU Admin</option>
-                                  <option value="org_admin">Org Admin</option>
-                                  <option value="finops_viewer">FinOps Viewer</option>
-                                </select>
-                              </div>
-                              <div className="grid grid-cols-2 gap-2 lg:col-span-2">
+
+                              <div className="grid grid-cols-1 items-start gap-x-5 gap-y-3.5 md:grid-cols-2">
                                 <div>
-                                  <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                    Mo ($)
-                                  </label>
+                                  <label className="ledger-label">Work Email</label>
+                                  <input
+                                    type="email"
+                                    placeholder="engineer@company.example.com"
+                                    value={row.email}
+                                    onChange={(e) =>
+                                      updatePilotUserRow(row.localId, { email: e.target.value })
+                                    }
+                                    className="ledger-input font-mono-tabular"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="ledger-label">Display Name</label>
+                                  <input
+                                    type="text"
+                                    placeholder="Jordan Lee"
+                                    value={row.displayName}
+                                    onChange={(e) =>
+                                      updatePilotUserRow(row.localId, { displayName: e.target.value })
+                                    }
+                                    className="ledger-input"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="ledger-label">Engineering Team</label>
+                                  <select
+                                    value={row.teamId}
+                                    onChange={(e) =>
+                                      updatePilotUserRow(row.localId, { teamId: e.target.value })
+                                    }
+                                    className="ledger-input"
+                                  >
+                                    {availableTeams.map((t) => (
+                                      <option key={t.teamId} value={t.teamId}>
+                                        {t.name} ({t.buName})
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                                <div>
+                                  <label className="ledger-label">Assigned Role</label>
+                                  <select
+                                    value={row.role}
+                                    onChange={(e) =>
+                                      updatePilotUserRow(row.localId, {
+                                        role: e.target.value as UserRole,
+                                      })
+                                    }
+                                    className="ledger-input"
+                                  >
+                                    <option value="developer">Developer</option>
+                                    <option value="team_manager">Team Manager</option>
+                                    <option value="bu_admin">BU Admin</option>
+                                    <option value="org_admin">Org Admin</option>
+                                    <option value="finops_viewer">FinOps Viewer</option>
+                                  </select>
+                                </div>
+                                <div>
+                                  <label className="ledger-label">Monthly Cap (USD)</label>
                                   <input
                                     type="number"
                                     min="0"
@@ -3403,13 +3371,11 @@ export function OnboardingWizardPage({
                                         monthlyUsdLimit: e.target.value,
                                       })
                                     }
-                                    className="ledger-input py-1.5 font-mono-tabular text-xs"
+                                    className="ledger-input font-mono-tabular"
                                   />
                                 </div>
                                 <div>
-                                  <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                    Day ($)
-                                  </label>
+                                  <label className="ledger-label">Daily Cap (USD)</label>
                                   <input
                                     type="number"
                                     min="0"
@@ -3419,19 +3385,9 @@ export function OnboardingWizardPage({
                                         dailyUsdLimit: e.target.value,
                                       })
                                     }
-                                    className="ledger-input py-1.5 font-mono-tabular text-xs"
+                                    className="ledger-input font-mono-tabular"
                                   />
                                 </div>
-                              </div>
-                              <div className="flex items-end justify-end lg:col-span-1">
-                                <button
-                                  type="button"
-                                  aria-label="Remove user row"
-                                  onClick={() => removePilotUserRow(row.localId)}
-                                  className="rounded-md border border-border bg-surface p-2 text-ink-muted hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
                               </div>
                             </div>
                           ))}
@@ -3492,79 +3448,84 @@ export function OnboardingWizardPage({
                           <div
                             key={row.localId}
                             data-testid={`onboarding-user-row-${idx}`}
-                            className="grid grid-cols-1 gap-3 p-4 lg:grid-cols-12 lg:items-end"
+                            className="space-y-3.5 p-4"
                           >
-                            <div className="lg:col-span-3">
-                              <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                Email
-                              </label>
-                              <input
-                                type="email"
-                                placeholder="engineer@company.com"
-                                value={row.email}
-                                onChange={(e) =>
-                                  updatePilotUserRow(row.localId, { email: e.target.value })
-                                }
-                                className="ledger-input py-1.5 text-xs"
-                              />
-                            </div>
-                            <div className="lg:col-span-2">
-                              <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                Display Name
-                              </label>
-                              <input
-                                type="text"
-                                placeholder="Jordan Lee"
-                                value={row.displayName}
-                                onChange={(e) =>
-                                  updatePilotUserRow(row.localId, { displayName: e.target.value })
-                                }
-                                className="ledger-input py-1.5 text-xs"
-                              />
-                            </div>
-                            <div className="lg:col-span-2">
-                              <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                Team
-                              </label>
-                              <select
-                                value={row.teamId}
-                                onChange={(e) =>
-                                  updatePilotUserRow(row.localId, { teamId: e.target.value })
-                                }
-                                className="ledger-input py-1.5 text-xs"
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                                Initial User #{idx + 1}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label="Remove initial user row"
+                                onClick={() => removePilotUserRow(row.localId)}
+                                className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2 py-1 text-[11px] font-medium text-ink-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
                               >
-                                {availableTeams.map((t) => (
-                                  <option key={t.teamId} value={t.teamId}>
-                                    {t.name} ({t.buName})
-                                  </option>
-                                ))}
-                              </select>
+                                <Trash2 className="h-3 w-3" />
+                                Remove
+                              </button>
                             </div>
-                            <div className="lg:col-span-2">
-                              <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                Role
-                              </label>
-                              <select
-                                value={row.role}
-                                onChange={(e) =>
-                                  updatePilotUserRow(row.localId, {
-                                    role: e.target.value as UserRole,
-                                  })
-                                }
-                                className="ledger-input py-1.5 text-xs"
-                              >
-                                <option value="developer">Developer</option>
-                                <option value="team_manager">Team Manager</option>
-                                <option value="bu_admin">BU Admin</option>
-                                <option value="org_admin">Org Admin</option>
-                                <option value="finops_viewer">FinOps Viewer</option>
-                              </select>
-                            </div>
-                            <div className="grid grid-cols-2 gap-2 lg:col-span-2">
+
+                            <div className="grid grid-cols-1 items-start gap-x-5 gap-y-3.5 md:grid-cols-2">
                               <div>
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  Mo ($)
-                                </label>
+                                <label className="ledger-label">Work Email</label>
+                                <input
+                                  type="email"
+                                  placeholder="engineer@company.example.com"
+                                  value={row.email}
+                                  onChange={(e) =>
+                                    updatePilotUserRow(row.localId, { email: e.target.value })
+                                  }
+                                  className="ledger-input font-mono-tabular"
+                                />
+                              </div>
+                              <div>
+                                <label className="ledger-label">Display Name</label>
+                                <input
+                                  type="text"
+                                  placeholder="Jordan Lee"
+                                  value={row.displayName}
+                                  onChange={(e) =>
+                                    updatePilotUserRow(row.localId, { displayName: e.target.value })
+                                  }
+                                  className="ledger-input"
+                                />
+                              </div>
+                              <div>
+                                <label className="ledger-label">Engineering Team</label>
+                                <select
+                                  value={row.teamId}
+                                  onChange={(e) =>
+                                    updatePilotUserRow(row.localId, { teamId: e.target.value })
+                                  }
+                                  className="ledger-input"
+                                >
+                                  {availableTeams.map((t) => (
+                                    <option key={t.teamId} value={t.teamId}>
+                                      {t.name} ({t.buName})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label className="ledger-label">Assigned Role</label>
+                                <select
+                                  value={row.role}
+                                  onChange={(e) =>
+                                    updatePilotUserRow(row.localId, {
+                                      role: e.target.value as UserRole,
+                                    })
+                                  }
+                                  className="ledger-input"
+                                >
+                                  <option value="developer">Developer</option>
+                                  <option value="team_manager">Team Manager</option>
+                                  <option value="bu_admin">BU Admin</option>
+                                  <option value="org_admin">Org Admin</option>
+                                  <option value="finops_viewer">FinOps Viewer</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label className="ledger-label">Monthly Cap (USD)</label>
                                 <input
                                   type="number"
                                   min="0"
@@ -3574,13 +3535,11 @@ export function OnboardingWizardPage({
                                       monthlyUsdLimit: e.target.value,
                                     })
                                   }
-                                  className="ledger-input py-1.5 font-mono-tabular text-xs"
+                                  className="ledger-input font-mono-tabular"
                                 />
                               </div>
                               <div>
-                                <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                  Day ($)
-                                </label>
+                                <label className="ledger-label">Daily Cap (USD)</label>
                                 <input
                                   type="number"
                                   min="0"
@@ -3590,36 +3549,27 @@ export function OnboardingWizardPage({
                                       dailyUsdLimit: e.target.value,
                                     })
                                   }
-                                  className="ledger-input py-1.5 font-mono-tabular text-xs"
+                                  className="ledger-input font-mono-tabular"
                                 />
                               </div>
-                            </div>
-                            <div className="flex items-end justify-end lg:col-span-1">
-                              <button
-                                type="button"
-                                aria-label="Remove initial user row"
-                                onClick={() => removePilotUserRow(row.localId)}
-                                className="rounded-md border border-border bg-surface p-2 text-ink-muted hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                            <div className="lg:col-span-5">
-                              <label className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                                Initial Password (min 10 chars)
-                              </label>
-                              <input
-                                type="password"
-                                minLength={10}
-                                placeholder="Temporary initial password"
-                                value={row.tempPassword}
-                                onChange={(e) =>
-                                  updatePilotUserRow(row.localId, {
-                                    tempPassword: e.target.value,
-                                  })
-                                }
-                                className="ledger-input py-1.5 text-xs"
-                              />
+                              <div className="md:col-span-2">
+                                <label className="ledger-label">Initial Password</label>
+                                <input
+                                  type="password"
+                                  minLength={10}
+                                  placeholder="Temporary initial password (min 10 characters)"
+                                  value={row.tempPassword}
+                                  onChange={(e) =>
+                                    updatePilotUserRow(row.localId, {
+                                      tempPassword: e.target.value,
+                                    })
+                                  }
+                                  className="ledger-input"
+                                />
+                                <p className="ledger-hint">
+                                  Optional — minimum 10 characters if setting a local password now.
+                                </p>
+                              </div>
                             </div>
                           </div>
                         ))}

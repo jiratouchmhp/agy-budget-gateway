@@ -500,10 +500,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                 className="space-y-4"
               >
                 <div>
-                  <label
-                    htmlFor="auth-login-email"
-                    className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                  >
+                  <label htmlFor="auth-login-email" className="ledger-label">
                     Bootstrap Admin Email
                   </label>
                   <input
@@ -512,7 +509,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     type="email"
                     autoComplete="email"
                     required
-                    placeholder="admin@company.com"
+                    placeholder="admin@company.example.com"
                     value={loginEmail}
                     onChange={(e) => setLoginEmail(e.target.value)}
                     className="ledger-input"
@@ -520,10 +517,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                 </div>
 
                 <div>
-                  <label
-                    htmlFor="auth-login-password"
-                    className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                  >
+                  <label htmlFor="auth-login-password" className="ledger-label">
                     One-Time Setup Password
                   </label>
                   <div className="relative">
@@ -676,10 +670,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     ) : null}
 
                     <div>
-                      <label
-                        htmlFor="auth-login-email"
-                        className="mb-1 block text-[11.5px] font-medium text-ink-secondary"
-                      >
+                      <label htmlFor="auth-login-email" className="ledger-label">
                         Admin Email
                       </label>
                       <input
@@ -688,18 +679,15 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         type="email"
                         autoComplete="email"
                         required
-                        placeholder="admin@company.com"
+                        placeholder="admin@company.example.com"
                         value={loginEmail}
                         onChange={(e) => setLoginEmail(e.target.value)}
-                        className="ledger-input py-1.5 text-xs"
+                        className="ledger-input"
                       />
                     </div>
 
                     <div>
-                      <label
-                        htmlFor="auth-login-password"
-                        className="mb-1 block text-[11.5px] font-medium text-ink-secondary"
-                      >
+                      <label htmlFor="auth-login-password" className="ledger-label">
                         Recovery Password
                       </label>
                       <div className="relative">
@@ -712,7 +700,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                           placeholder="Enter break-glass password"
                           value={loginPassword}
                           onChange={(e) => setLoginPassword(e.target.value)}
-                          className="ledger-input py-1.5 pr-9 text-xs"
+                          className="ledger-input pr-10"
                         />
                         <button
                           type="button"
@@ -823,10 +811,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                   </div>
 
                   <div>
-                    <label
-                      htmlFor="auth-login-email"
-                      className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                    >
+                    <label htmlFor="auth-login-email" className="ledger-label">
                       Work Email
                     </label>
                     <input
@@ -835,7 +820,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       type="email"
                       autoComplete="email"
                       required
-                      placeholder="you@company.com"
+                      placeholder="you@company.example.com"
                       value={loginEmail}
                       onChange={(e) => setLoginEmail(e.target.value)}
                       className="ledger-input"
@@ -843,10 +828,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                   </div>
 
                   <div>
-                    <label
-                      htmlFor="auth-login-password"
-                      className="mb-1.5 block text-xs font-medium text-ink-secondary"
-                    >
+                    <label htmlFor="auth-login-password" className="ledger-label">
                       Password
                     </label>
                     <div className="relative">
@@ -972,7 +954,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       placeholder={
                         capabilities.selfServeAllowedDomains[0]
                           ? `you@${capabilities.selfServeAllowedDomains[0]}`
-                          : 'you@company.com'
+                          : 'you@company.example.com'
                       }
                       value={registerEmail}
                       onChange={(e) => setRegisterEmail(e.target.value)}

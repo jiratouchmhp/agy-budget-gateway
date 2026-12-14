@@ -516,6 +516,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         bqBillingExportTable: input.bqBillingExportTable,
         updatedBy,
       });
+      await services.budgetEngine.syncOpsSettingsToRedis(opsSettings);
     }
 
     for (const policy of policiesToSync) {

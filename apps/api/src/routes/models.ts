@@ -1,14 +1,22 @@
+import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
   CreateModelCatalogInputSchema,
+  ModelLiveTestInputSchema,
   UpdateModelCatalogInputSchema,
   UpdateOpsSettingsInputSchema,
+  computeCostBreakdown,
   isSafeHttpsIssuerUrl,
+  resolveModelAlias,
+  type BudgetDecision,
   type IdpProvider,
+  type ModelArmorVerdict,
   type ModelCatalogEntry,
+  type ModelLiveTestResponse,
   type OpsCapabilities,
+  type User,
 } from '@agy/shared';
-import { parseOrReply, type AppServices } from './context.js';
+import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
 import { resolveOidcClientConfig } from './oidcSso.js';
 
 function getOidcProviderLabel(provider: IdpProvider): string {
@@ -47,6 +55,7 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     authMode: services.config.authMode,
     seedMode: services.config.seedMode,
     enableGatewaySimulator: services.config.enableGatewaySimulator,
+    liveGatewayConnected: services.litellmClient.isRemote,
     telemetrySource: services.bqTelemetry.isFinOpsEnabled ? 'bigquery' : 'sql',
     socViewerEnabled: services.bqTelemetry.isSocEnabled || !services.bqTelemetry.isFinOpsEnabled,
     billingExportConfigured,
@@ -88,6 +97,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         .send({ error: `Model '${input.modelId}' already exists`, code: 'MODEL_EXISTS' });
     }
     const created = await services.repo.createModel(input);
+    await services.budgetEngine.syncModelToRedis(created);
     return reply.code(201).send(created);
   });
 
@@ -98,8 +108,241 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     if (!updated) {
       return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
     }
+    await services.budgetEngine.syncModelToRedis(updated);
     return updated;
   });
+
+  app.delete<{ Params: { modelId: string } }>('/api/v1/models/:modelId', async (req, reply) => {
+    const deleted = await services.repo.deleteModel(req.params.modelId);
+    if (!deleted) {
+      return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
+    }
+    await services.budgetEngine.deleteModelFromRedis(req.params.modelId);
+    return { deleted: true, modelId: req.params.modelId };
+  });
+
+  app.post<{ Params: { modelId: string } }>(
+    '/api/v1/models/:modelId/test',
+    async (req, reply) => {
+      const input = parseOrReply(ModelLiveTestInputSchema, req.body ?? {}, reply);
+      if (!input) return;
+
+      const model = await services.repo.getModel(req.params.modelId);
+      if (!model) {
+        return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
+      }
+      if (!model.enabled) {
+        return reply.code(403).send({
+          error: `Model '${model.modelId}' is disabled by enterprise policy.`,
+          code: 'MODEL_DISABLED',
+        });
+      }
+
+      const prompt = input.prompt ?? 'Reply with OK and your model name in one short sentence.';
+      // Gemini 4 thinking models allocate thinkingTokens out of maxOutputTokens; default to 1024
+      // so short live probes never exhaust the budget during reasoning and return empty text.
+      const maxOutputTokens = input.maxOutputTokens ?? 1_024;
+
+      // Resolve an active user from signed-in session/IAP or fall back to first active DB user
+      const authUser = getAuthenticatedUser(req);
+      let actorUser: User | null = null;
+      if (authUser) {
+        const byId = await services.repo.getUser(authUser.userId);
+        if (byId && byId.status === 'active') {
+          actorUser = byId;
+        } else {
+          const byEmail = await services.repo.getUserByEmail(authUser.email);
+          if (byEmail && byEmail.status === 'active') {
+            actorUser = byEmail;
+          }
+        }
+      }
+      if (!actorUser) {
+        const activeUsers = await services.repo.listUsers({ status: 'active' });
+        actorUser = activeUsers[0] ?? null;
+      }
+      if (!actorUser) {
+        return reply.code(400).send({
+          error: 'No active user available to execute live model test.',
+          code: 'NO_ACTIVE_USER',
+        });
+      }
+
+      // Remote Live Gateway Path: real Vertex AI LLM call via LiteLLM Enterprise Gateway
+      if (services.litellmClient.isRemote) {
+        const tempKey = await services.litellmClient.generateKey({
+          user: actorUser,
+          alias: `ops-model-test-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+          authPhase: 'phase2_broker',
+          durationSeconds: 300,
+        });
+
+        try {
+          const liveRes = await services.litellmClient.invokeNativeGenAi({
+            modelId: model.modelId,
+            apiKey: tempKey.apiKey,
+            prompt,
+            maxOutputTokens,
+            clientSurface: 'ops-model-test',
+          });
+
+          const rawServed =
+            liveRes.agyHeaders['X-AGY-Served-Model'] || liveRes.modelVersion || model.modelId;
+          const servedModel = resolveModelAlias(rawServed);
+          const headerAction = (liveRes.agyHeaders['X-AGY-Budget-Action'] ?? '').toLowerCase();
+          let budgetAction: BudgetDecision = 'ALLOW';
+          if (liveRes.httpStatus === 429 || headerAction === 'blocked' || headerAction === 'block') {
+            budgetAction = 'BLOCK';
+          } else if (
+            headerAction === 'downgraded' ||
+            headerAction === 'downgrade' ||
+            (liveRes.ok && servedModel !== model.modelId)
+          ) {
+            budgetAction = 'DOWNGRADE';
+          }
+
+          const rawVerdict = (liveRes.agyHeaders['X-AGY-Model-Armor-Verdict'] ?? '').toUpperCase();
+          const modelArmorVerdict: ModelArmorVerdict =
+            rawVerdict === 'BLOCKED' ||
+            (liveRes.httpStatus === 400 && /model armor/i.test(liveRes.errorMessage ?? ''))
+              ? 'BLOCKED'
+              : rawVerdict === 'MASKED'
+                ? 'MASKED'
+                : 'PASS';
+
+          const detectedFindings = liveRes.agyHeaders['X-AGY-Model-Armor-Findings']
+            ? liveRes.agyHeaders['X-AGY-Model-Armor-Findings']
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [];
+
+          const servedCatalog = (await services.repo.getModel(servedModel)) ?? model;
+          const cost = computeCostBreakdown({
+            modelId: servedModel,
+            inputTokens: liveRes.usageMetadata.inputTokens,
+            cachedTokens: liveRes.usageMetadata.cachedInputTokens,
+            outputTokens: liveRes.usageMetadata.outputTokens,
+            thinkingTokens: liveRes.usageMetadata.thinkingTokens,
+            pricingEntry: servedCatalog,
+          });
+
+          const response: ModelLiveTestResponse = {
+            ok: liveRes.ok,
+            executionMode: 'live_gateway',
+            modelId: model.modelId,
+            requestedModel: model.modelId,
+            servedModel,
+            responseText: liveRes.responseText,
+            latencyMs: liveRes.latencyMs,
+            httpStatus: liveRes.httpStatus,
+            budgetAction,
+            modelArmorVerdict,
+            detectedFindings,
+            usage: {
+              inputTokens: liveRes.usageMetadata.inputTokens,
+              cachedInputTokens: liveRes.usageMetadata.cachedInputTokens,
+              outputTokens: liveRes.usageMetadata.outputTokens,
+              thinkingTokens: liveRes.usageMetadata.thinkingTokens,
+              costMicroUsd: cost.costMicroUsd,
+              estimatedUsd: cost.costUsd,
+              cacheSavingsUsd: cost.cacheSavingsUsd,
+            },
+            error: liveRes.errorMessage,
+          };
+          return response;
+        } finally {
+          await services.litellmClient.deleteKey(tempKey.keyHash).catch((err) => {
+            console.error(
+              '[models/test] Failed to revoke temporary 5m virtual key:',
+              err instanceof Error ? err.message : String(err),
+            );
+          });
+        }
+      }
+
+      // Offline Local Dev / Unit Test Path (explicitly marked `local_dev`)
+      const startedMs = Date.now();
+      const estInputTokens = Math.max(16, Math.ceil(prompt.length / 4));
+      const estOutputTokens = Math.min(maxOutputTokens, 64);
+      const estCost = computeCostBreakdown({
+        modelId: model.modelId,
+        inputTokens: estInputTokens,
+        cachedTokens: 0,
+        outputTokens: estOutputTokens,
+        thinkingTokens: 0,
+        pricingEntry: model,
+      });
+      const reservation = await services.budgetEngine.checkAndReserve({
+        user: actorUser,
+        requestedModel: model.modelId,
+        estReserveMicroUsd: Math.max(1_000, estCost.costMicroUsd),
+      });
+
+      if (reservation.action === 'BLOCK') {
+        const response: ModelLiveTestResponse = {
+          ok: false,
+          executionMode: 'local_dev',
+          modelId: model.modelId,
+          requestedModel: model.modelId,
+          servedModel: model.modelId,
+          responseText: '',
+          latencyMs: Math.max(1, Date.now() - startedMs),
+          httpStatus: 429,
+          budgetAction: 'BLOCK',
+          modelArmorVerdict: 'PASS',
+          detectedFindings: [],
+          usage: {
+            inputTokens: 0,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            thinkingTokens: 0,
+            costMicroUsd: 0,
+            estimatedUsd: 0,
+            cacheSavingsUsd: 0,
+          },
+          error: `Enterprise AI budget exhausted at scope '${reservation.triggeredScope}' (${reservation.highestPct}% used).`,
+        };
+        return response;
+      }
+
+      const servedCatalog = (await services.repo.getModel(reservation.servedModel)) ?? model;
+      const actualCost = computeCostBreakdown({
+        modelId: reservation.servedModel,
+        inputTokens: estInputTokens,
+        cachedTokens: 0,
+        outputTokens: estOutputTokens,
+        thinkingTokens: 0,
+        pricingEntry: servedCatalog,
+      });
+      await services.budgetEngine.settle(reservation, actualCost.costMicroUsd);
+
+      const response: ModelLiveTestResponse = {
+        ok: true,
+        executionMode: 'local_dev',
+        modelId: model.modelId,
+        requestedModel: model.modelId,
+        servedModel: reservation.servedModel,
+        responseText: `[Local Dev Mode] Budget check succeeded for ${reservation.servedModel} (no remote LiteLLM Gateway configured).`,
+        latencyMs: Math.max(1, Date.now() - startedMs),
+        httpStatus: 200,
+        budgetAction: reservation.wasDowngraded ? 'DOWNGRADE' : 'ALLOW',
+        modelArmorVerdict: 'PASS',
+        detectedFindings: [],
+        usage: {
+          inputTokens: estInputTokens,
+          cachedInputTokens: 0,
+          outputTokens: estOutputTokens,
+          thinkingTokens: 0,
+          costMicroUsd: actualCost.costMicroUsd,
+          estimatedUsd: actualCost.costUsd,
+          cacheSavingsUsd: actualCost.cacheSavingsUsd,
+        },
+        error: null,
+      };
+      return response;
+    },
+  );
 
   // -------------------------------------------------------------------------
   // Runtime Capabilities (public endpoint driving production vs. demo UI)
@@ -120,7 +363,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   app.put('/api/v1/ops/settings', async (req, reply) => {
     const input = parseOrReply(UpdateOpsSettingsInputSchema, req.body, reply);
     if (!input) return;
-    return services.repo.upsertOpsSettings(input);
+    const updated = await services.repo.upsertOpsSettings(input);
+    await services.budgetEngine.syncOpsSettingsToRedis(updated);
+    return updated;
   });
 
   // -------------------------------------------------------------------------
@@ -143,24 +388,20 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
     const enabledModels = models.filter((m) => m.enabled);
     const defaultFlash =
-      enabledModels.find((m) => m.modelId === 'gemini-2.5-flash') ??
-      enabledModels.find((m) => m.modelId === 'gemini-3.8-flash') ??
+      enabledModels.find((m) => m.modelId === 'gemini-4-hydrogen') ??
       enabledModels.find((m) => m.tier === 'flash') ??
       enabledModels[0];
 
-    const flashLiteTier = enabledModels
+    const flashTier = enabledModels.filter((m) => m.tier === 'flash').map((m) => m.modelId);
+    const explicitFlashLite = enabledModels
       .filter((m) => m.tier === 'flash_lite')
       .map((m) => m.modelId);
-    if (enabledModels.some((m) => m.modelId === 'gemini-3.1-flash-lite')) {
-      const idx = flashLiteTier.indexOf('gemini-3.1-flash-lite');
-      if (idx === -1) {
-        flashLiteTier.unshift('gemini-3.1-flash-lite');
-      } else if (idx > 0) {
-        flashLiteTier.splice(idx, 1);
-        flashLiteTier.unshift('gemini-3.1-flash-lite');
-      }
-    }
-    const flashTier = enabledModels.filter((m) => m.tier === 'flash').map((m) => m.modelId);
+    const flashLiteTier =
+      explicitFlashLite.length > 0
+        ? explicitFlashLite
+        : enabledModels.some((m) => m.modelId === 'gemini-4-hydrogen')
+          ? ['gemini-4-hydrogen']
+          : flashTier.slice(0, 1);
     const proTier = enabledModels
       .filter((m) => m.tier === 'pro' || m.tier === 'frontier')
       .map((m) => m.modelId);
@@ -207,7 +448,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       ...(caCertPath ? { caCertPath } : {}),
       gateway: gatewayConfig,
       models: {
-        defaultModelId: defaultFlash?.modelId ?? 'gemini-2.5-flash',
+        defaultModelId: defaultFlash?.modelId ?? 'gemini-4-hydrogen',
         list: modelList,
         tiers: {
           flashLite: flashLiteTier,

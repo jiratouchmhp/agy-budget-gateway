@@ -175,12 +175,9 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
             )}
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
             <div>
-              <label
-                htmlFor="topup-amount-usd"
-                className="mb-1.5 block text-xs font-medium text-ink-secondary"
-              >
+              <label htmlFor="topup-amount-usd" className="ledger-label">
                 Temporary Headroom (USD)
               </label>
               <input
@@ -197,11 +194,8 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
             </div>
 
             <div>
-              <label
-                htmlFor="topup-duration-days"
-                className="mb-1.5 block text-xs font-medium text-ink-secondary"
-              >
-                Auto-Expire Duration (Days)
+              <label htmlFor="topup-duration-days" className="ledger-label">
+                Auto-Expire Duration
               </label>
               <select
                 id="topup-duration-days"

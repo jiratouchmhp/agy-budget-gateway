@@ -27,10 +27,11 @@ import {
 type TabFilter = 'pending' | 'approved' | 'rejected' | 'all';
 
 interface TopUpsPageProps {
+  operatorEmail?: string | null;
   onPendingCountChange?: (count: number) => void;
 }
 
-export function TopUpsPage({ onPendingCountChange }: TopUpsPageProps) {
+export function TopUpsPage({ operatorEmail, onPendingCountChange }: TopUpsPageProps) {
   const { pushToast } = useToast();
   const [requests, setRequests] = useState<TopUpRequest[]>([]);
   const [hierarchy, setHierarchy] = useState<HierarchyTreeResponse | null>(null);
@@ -132,7 +133,7 @@ export function TopUpsPage({ onPendingCountChange }: TopUpsPageProps) {
     try {
       await decideTopUp(req.requestId, {
         decision,
-        approverEmail: 'finops-approver@acme-enterprise.internal',
+        approverEmail: operatorEmail || 'finops-approver@company.example.com',
         decisionNote:
           decisionNotes[req.requestId]?.trim() ||
           (decision === 'approved'
@@ -177,7 +178,7 @@ export function TopUpsPage({ onPendingCountChange }: TopUpsPageProps) {
           amountUsd: parsedUsd,
           durationDays: parsedDays,
           reason: justification.trim(),
-          operatorEmail: 'ops-oncall@acme-enterprise.internal',
+          operatorEmail: operatorEmail || 'ops-oncall@company.example.com',
         });
         pushToast({
           variant: 'success',
@@ -486,9 +487,9 @@ export function TopUpsPage({ onPendingCountChange }: TopUpsPageProps) {
             </select>
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
             <div>
-              <label htmlFor="tu-amount" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="tu-amount" className="ledger-label">
                 Additional USD
               </label>
               <input
@@ -504,7 +505,7 @@ export function TopUpsPage({ onPendingCountChange }: TopUpsPageProps) {
               />
             </div>
             <div>
-              <label htmlFor="tu-days" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="tu-days" className="ledger-label">
                 Duration (Days)
               </label>
               <input

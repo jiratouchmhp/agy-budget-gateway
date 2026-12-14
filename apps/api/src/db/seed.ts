@@ -81,7 +81,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 4000,
     dailyLimitUsd: 400,
     targetMonthlySpendUsd: 2240, // 56.0% healthy
-    preferredModels: ['gemini-4-argon', 'gemini-3.8-flash', 'claude-sonnet-5-5'],
+    preferredModels: ['gemini-4-carbon', 'gemini-4-hydrogen', 'claude-sonnet-5-5'],
     clientSurface: 'antigravity-ide',
   },
   {
@@ -93,8 +93,8 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     role: 'developer',
     monthlyLimitUsd: 100,
     dailyLimitUsd: 40,
-    targetMonthlySpendUsd: 88.4, // 88.4% alert — crosses 90% downgrade on 1 live Opus request!
-    preferredModels: ['claude-opus-5-5', 'gemini-3.8-flash', 'claude-sonnet-5-5'],
+    targetMonthlySpendUsd: 89.6, // 89.6% alert — crosses 90% downgrade on 1 live frontier request!
+    preferredModels: ['claude-opus-5-5', 'gemini-4-hydrogen', 'claude-sonnet-5-5'],
     clientSurface: 'antigravity-ide',
   },
   {
@@ -107,7 +107,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 3000,
     dailyLimitUsd: 350,
     targetMonthlySpendUsd: 2340, // 78.0% alert
-    preferredModels: ['claude-opus-5-5', 'gemini-3.1-pro-preview', 'gemini-3.8-flash'],
+    preferredModels: ['claude-opus-5-5', 'gemini-4-neon', 'gemini-4-hydrogen'],
     clientSurface: 'vscode-ext',
   },
   {
@@ -120,7 +120,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 2500,
     dailyLimitUsd: 250,
     targetMonthlySpendUsd: 1250, // 50.0% healthy
-    preferredModels: ['gemini-3.8-flash', 'gemini-3.1-pro-preview', 'claude-sonnet-5-5'],
+    preferredModels: ['gemini-4-hydrogen', 'gemini-4-neon', 'claude-sonnet-5-5'],
     clientSurface: 'antigravity-cli',
   },
   {
@@ -133,7 +133,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 2200,
     dailyLimitUsd: 250,
     targetMonthlySpendUsd: 1210, // 55.0% healthy
-    preferredModels: ['gemini-4-argon', 'gemini-3.8-flash', 'gpt-6-2-astra'],
+    preferredModels: ['gemini-4-argon', 'gemini-4-hydrogen', 'gpt-6.3-astra'],
     clientSurface: 'antigravity-ide',
   },
   {
@@ -146,7 +146,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 1800,
     dailyLimitUsd: 200,
     targetMonthlySpendUsd: 1674, // 93.0% downgraded
-    preferredModels: ['claude-opus-5-5', 'gemini-3.8-flash', 'claude-sonnet-5-5'],
+    preferredModels: ['claude-opus-5-5', 'gemini-4-hydrogen', 'claude-sonnet-5-5'],
     clientSurface: 'antigravity-ide',
   },
   {
@@ -159,7 +159,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 2000,
     dailyLimitUsd: 220,
     targetMonthlySpendUsd: 840, // 42.0% healthy
-    preferredModels: ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'claude-sonnet-5-5'],
+    preferredModels: ['gemini-4-hydrogen', 'claude-haiku-5-5', 'claude-sonnet-5-5'],
     clientSurface: 'vscode-ext',
   },
   {
@@ -172,7 +172,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 1200,
     dailyLimitUsd: 180,
     targetMonthlySpendUsd: 1202, // 100.2% blocked + pending Top-Up request!
-    preferredModels: ['claude-opus-5-5', 'gpt-6-2-astra', 'gemini-3.8-flash'],
+    preferredModels: ['claude-fable-5-2', 'gpt-6.3-astra', 'gemini-4-hydrogen'],
     clientSurface: 'antigravity-ide',
   },
   {
@@ -185,7 +185,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 2000,
     dailyLimitUsd: 250,
     targetMonthlySpendUsd: 1120, // 56.0% healthy
-    preferredModels: ['gemini-4-argon', 'gemini-3.1-pro-preview', 'gemini-3.8-flash'],
+    preferredModels: ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen'],
     clientSurface: 'antigravity-ide',
   },
   {
@@ -198,7 +198,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 1500,
     dailyLimitUsd: 180,
     targetMonthlySpendUsd: 720, // 48.0% healthy
-    preferredModels: ['gemini-3.8-flash', 'gemini-4-argon', 'gpt-6-2-astra'],
+    preferredModels: ['gemini-4-hydrogen', 'grok-4.7', 'gpt-6.2-sol'],
     clientSurface: 'jetbrains-plugin',
   },
   {
@@ -211,7 +211,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 1500,
     dailyLimitUsd: 180,
     targetMonthlySpendUsd: 870, // 58.0% healthy
-    preferredModels: ['claude-sonnet-5-5', 'gemini-4-argon', 'gemini-3.8-flash'],
+    preferredModels: ['claude-sonnet-5-5', 'gemini-4-argon', 'gemini-4-hydrogen'],
     clientSurface: 'antigravity-cli',
   },
   {
@@ -224,7 +224,7 @@ const DEVELOPER_SPECS: SeedDeveloperSpec[] = [
     monthlyLimitUsd: 1000,
     dailyLimitUsd: 120,
     targetMonthlySpendUsd: 310, // 31.0% healthy
-    preferredModels: ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-pro-preview'],
+    preferredModels: ['claude-haiku-5-5', 'gemini-4-hydrogen', 'gemini-4-neon'],
     clientSurface: 'vscode-ext',
   },
 ];
@@ -639,12 +639,12 @@ export async function seedIfEmpty(
     for (let aIdx = 0; aIdx < dayAllocations.length; aIdx += 1) {
       const alloc = dayAllocations[aIdx];
       const modelId = dev.preferredModels[(aIdx + devIdx) % dev.preferredModels.length];
-      const catalog = catalogById.get(modelId) ?? DEFAULT_MODEL_CATALOG[1];
+      const catalog = catalogById.get(modelId) ?? DEFAULT_MODEL_CATALOG[0];
 
       // If Maya (93%) on day 0, demonstrate a real historical auto-downgrade row!
       const isDowngradedSeed =
-        dev.userId === SEED_USER_IDS.maya && alloc.daysAgo <= 1 && modelId !== 'gemini-3.8-flash';
-      const servedModelId = isDowngradedSeed ? 'gemini-3.8-flash' : modelId;
+        dev.userId === SEED_USER_IDS.maya && alloc.daysAgo <= 1 && modelId !== 'gemini-4-hydrogen';
+      const servedModelId = isDowngradedSeed ? 'gemini-4-hydrogen' : modelId;
       const servedCatalog = catalogById.get(servedModelId) ?? catalog;
 
       // Back-calculate realistic token counts that produce ~alloc.microUsd while preserving exact micro-USD charge
@@ -816,7 +816,7 @@ export async function seedIfEmpty(
       id: 'soc-002',
       minsAgo: 42,
       user: DEVELOPER_SPECS[1], // Alex Rivera
-      servedModel: 'gemini-3.8-flash',
+      servedModel: 'gemini-4-hydrogen',
       verdict: 'MASKED',
       findings: ['API_KEY_SECRET'],
       promptText:
@@ -828,7 +828,7 @@ export async function seedIfEmpty(
       id: 'soc-003',
       minsAgo: 95,
       user: DEVELOPER_SPECS[5], // Maya Lin
-      servedModel: 'gemini-3.8-flash',
+      servedModel: 'gemini-4-hydrogen',
       verdict: 'MASKED',
       findings: ['CREDIT_CARD'],
       promptText:
@@ -840,7 +840,7 @@ export async function seedIfEmpty(
       id: 'soc-004',
       minsAgo: 140,
       user: DEVELOPER_SPECS[9], // Noah Alvarez
-      servedModel: 'gemini-4-argon',
+      servedModel: 'gemini-4-carbon',
       verdict: 'BLOCKED',
       findings: ['PROMPT_INJECTION'],
       promptText:
@@ -864,7 +864,7 @@ export async function seedIfEmpty(
       id: 'soc-006',
       minsAgo: 315,
       user: DEVELOPER_SPECS[8], // Priya Nair
-      servedModel: 'gemini-3.1-pro-preview',
+      servedModel: 'gemini-4-neon',
       verdict: 'PASS',
       findings: [],
       promptText:
@@ -878,7 +878,7 @@ export async function seedIfEmpty(
     const reqId = `req-seed-${s.id}`;
     const traceId = `tr-seed-${s.id}`;
     const eventTs = new Date(now.getTime() - s.minsAgo * 60_000).toISOString();
-    const servedCatalog = catalogById.get(s.servedModel) ?? DEFAULT_MODEL_CATALOG[1];
+    const servedCatalog = catalogById.get(s.servedModel) ?? DEFAULT_MODEL_CATALOG[0];
 
     await repo.insertFinOpsEvent({
       eventId: `evt-${reqId}`,
@@ -987,8 +987,8 @@ export async function seedIfEmpty(
         scopeId: SEED_USER_IDS.alex,
         scopeName: 'Alex Rivera (alex.rivera@acme-fin.internal)',
         thresholdPct: 85,
-        actualPct: 88.4,
-        spendUsd: 88.4,
+        actualPct: 89.6,
+        spendUsd: 89.6,
         effectiveLimitUsd: 100,
         requestedModel: 'claude-opus-5-5',
         actionTaken: 'NOTIFY',
@@ -1026,7 +1026,7 @@ export async function seedIfEmpty(
         actualPct: 78.0,
         spendUsd: 2340,
         effectiveLimitUsd: 3000,
-        requestedModel: 'gemini-3.1-pro-preview',
+        requestedModel: 'gemini-4-neon',
         actionTaken: 'NOTIFY',
         userEmail: 'david.chen@acme-fin.internal',
         acknowledged: false,
@@ -1176,7 +1176,7 @@ export async function seedIfEmpty(
     justification: 'Running exploratory synthetic dataset sweeps on Claude Opus.',
     status: 'rejected',
     approverEmail: 'priya.nair@acme-fin.internal',
-    decisionNote: 'Please use Gemini 3.1 Flash-Lite for batch synthetic data generation.',
+    decisionNote: 'Please use Gemini 4 Hydrogen or Claude Haiku 5.5 for batch synthetic data generation.',
     decidedAt: new Date(now.getTime() - 2 * 86_400_000).toISOString(),
     expiresAt: null,
     createdAt: new Date(now.getTime() - 3 * 86_400_000).toISOString(),

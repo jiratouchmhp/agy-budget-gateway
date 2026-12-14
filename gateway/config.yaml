@@ -3,34 +3,22 @@
 # Upstream Auth: Cloud Run Service Account ADC (roles/aiplatform.user) — zero static GCP keys
 
 model_list:
-  # --- 1P Google Gemini Models enabled via Vertex AI Model Garden ---
-  - model_name: gemini-2.5-flash
+  # --- 1P Google Gemini 4 Models enabled via Vertex AI Model Garden ---
+  - model_name: gemini-4-hydrogen
     litellm_params:
-      model: vertex_ai/gemini-2.5-flash
+      model: vertex_ai/gemini-4-hydrogen
       vertex_project: os.environ/GCP_PROJECT_ID
       vertex_location: global
 
-  - model_name: gemini-2.5-pro
+  - model_name: gemini-4-neon
     litellm_params:
-      model: vertex_ai/gemini-2.5-pro
+      model: vertex_ai/gemini-4-neon
       vertex_project: os.environ/GCP_PROJECT_ID
       vertex_location: global
 
-  - model_name: gemini-3.8-flash
+  - model_name: gemini-4-carbon
     litellm_params:
-      model: vertex_ai/gemini-3.8-flash
-      vertex_project: os.environ/GCP_PROJECT_ID
-      vertex_location: global
-
-  - model_name: gemini-3.1-flash-lite
-    litellm_params:
-      model: vertex_ai/gemini-3.1-flash-lite
-      vertex_project: os.environ/GCP_PROJECT_ID
-      vertex_location: global
-
-  - model_name: gemini-3.1-pro-preview
-    litellm_params:
-      model: vertex_ai/gemini-3.1-pro-preview
+      model: vertex_ai/gemini-4-carbon
       vertex_project: os.environ/GCP_PROJECT_ID
       vertex_location: global
 
@@ -40,12 +28,12 @@ model_list:
       vertex_project: os.environ/GCP_PROJECT_ID
       vertex_location: global
 
-  # --- Optional 3P Partner Models on Vertex AI Model Garden ---
-  # Commented out so /v1/models only advertises callable models enabled in the target project.
-  # Uncomment after enabling the corresponding publisher models in Model Garden:
-  # - model_name: claude-opus-5-5
+  # --- Optional 3P Partner Models on Vertex AI Model Garden (December 2026 Catalog) ---
+  # Commented out so /v1/models only advertises callable 1P models enabled in the target project.
+  # Uncomment after enabling the corresponding publisher models in Vertex AI Model Garden:
+  # - model_name: claude-haiku-5-5
   #   litellm_params:
-  #     model: vertex_ai/claude-opus-5-5
+  #     model: vertex_ai/claude-haiku-5-5
   #     vertex_project: os.environ/GCP_PROJECT_ID
   #     vertex_location: global
   #
@@ -55,9 +43,33 @@ model_list:
   #     vertex_project: os.environ/GCP_PROJECT_ID
   #     vertex_location: global
   #
-  # - model_name: gpt-6-2-astra
+  # - model_name: claude-opus-5-5
   #   litellm_params:
-  #     model: vertex_ai/openai/gpt-6.2-astra
+  #     model: vertex_ai/claude-opus-5-5
+  #     vertex_project: os.environ/GCP_PROJECT_ID
+  #     vertex_location: global
+  #
+  # - model_name: claude-fable-5-2
+  #   litellm_params:
+  #     model: vertex_ai/claude-fable-5-2
+  #     vertex_project: os.environ/GCP_PROJECT_ID
+  #     vertex_location: global
+  #
+  # - model_name: gpt-6.2-sol
+  #   litellm_params:
+  #     model: vertex_ai/openai/gpt-6.2-sol
+  #     vertex_project: os.environ/GCP_PROJECT_ID
+  #     vertex_location: global
+  #
+  # - model_name: gpt-6.3-astra
+  #   litellm_params:
+  #     model: vertex_ai/openai/gpt-6.3-astra
+  #     vertex_project: os.environ/GCP_PROJECT_ID
+  #     vertex_location: global
+  #
+  # - model_name: grok-4.7
+  #   litellm_params:
+  #     model: vertex_ai/xai/grok-4.7
   #     vertex_project: os.environ/GCP_PROJECT_ID
   #     vertex_location: global
 
@@ -67,41 +79,59 @@ router_settings:
   timeout: 3600 # Align with Cloud Run 60-minute streaming timeout
   allowed_fails: 3
   cooldown_time: 30
-  # Map unavailable preview/lite names & Antigravity thinking-tier suffixes cleanly
+  # Map Gemini 4 effort suffixes (-low/-medium/-high/-xhigh) & silent backwards-compatible legacy aliases
   model_group_alias:
-    # Preview/lite alias IDs -> verified callable Vertex AI Model Garden targets
-    gemini-3.1-flash-lite-preview: gemini-3.1-flash-lite
-    gemini-3.1-flash-lite-preview-low: gemini-3.1-flash-lite
-    gemini-3.1-flash-lite-preview-medium: gemini-3.1-flash-lite
-    gemini-3.1-flash-lite-preview-high: gemini-3.1-flash-lite
-    gemini-2.5-flash-lite: gemini-2.5-flash
-    gemini-2.5-flash-lite-low: gemini-2.5-flash
-    gemini-2.5-flash-lite-medium: gemini-2.5-flash
-    gemini-2.5-flash-lite-high: gemini-2.5-flash
-    # Thinking-tier / effort suffixes (-low / -medium / -high) for callable Gemini models
-    gemini-2.5-flash-low: gemini-2.5-flash
-    gemini-2.5-flash-medium: gemini-2.5-flash
-    gemini-2.5-flash-high: gemini-2.5-flash
-    gemini-2.5-pro-low: gemini-2.5-pro
-    gemini-2.5-pro-medium: gemini-2.5-pro
-    gemini-2.5-pro-high: gemini-2.5-pro
-    gemini-3.8-flash-low: gemini-3.8-flash
-    gemini-3.8-flash-medium: gemini-3.8-flash
-    gemini-3.8-flash-high: gemini-3.8-flash
-    gemini-3.1-flash-lite-low: gemini-3.1-flash-lite
-    gemini-3.1-flash-lite-medium: gemini-3.1-flash-lite
-    gemini-3.1-flash-lite-high: gemini-3.1-flash-lite
-    gemini-3.1-pro-preview-low: gemini-3.1-pro-preview
-    gemini-3.1-pro-preview-medium: gemini-3.1-pro-preview
-    gemini-3.1-pro-preview-high: gemini-3.1-pro-preview
+    # Thinking-tier / effort suffixes for active Gemini 4 1P models
+    gemini-4-hydrogen-low: gemini-4-hydrogen
+    gemini-4-hydrogen-medium: gemini-4-hydrogen
+    gemini-4-hydrogen-high: gemini-4-hydrogen
+    gemini-4-hydrogen-xhigh: gemini-4-hydrogen
+    gemini-4-neon-low: gemini-4-neon
+    gemini-4-neon-medium: gemini-4-neon
+    gemini-4-neon-high: gemini-4-neon
+    gemini-4-neon-xhigh: gemini-4-neon
+    gemini-4-carbon-low: gemini-4-carbon
+    gemini-4-carbon-medium: gemini-4-carbon
+    gemini-4-carbon-high: gemini-4-carbon
+    gemini-4-carbon-xhigh: gemini-4-carbon
     gemini-4-argon-low: gemini-4-argon
     gemini-4-argon-medium: gemini-4-argon
     gemini-4-argon-high: gemini-4-argon
+    gemini-4-argon-xhigh: gemini-4-argon
+    # Silent backwards-compatibility aliases for legacy Gemini 2.5 / 3.x CLI profiles
+    gemini-3.8-flash: gemini-4-hydrogen
+    gemini-3.8-flash-low: gemini-4-hydrogen
+    gemini-3.8-flash-medium: gemini-4-hydrogen
+    gemini-3.8-flash-high: gemini-4-hydrogen
+    gemini-3.1-flash-lite: gemini-4-hydrogen
+    gemini-3.1-flash-lite-low: gemini-4-hydrogen
+    gemini-3.1-flash-lite-medium: gemini-4-hydrogen
+    gemini-3.1-flash-lite-high: gemini-4-hydrogen
+    gemini-3.1-flash-lite-preview: gemini-4-hydrogen
+    gemini-3.1-flash-lite-preview-low: gemini-4-hydrogen
+    gemini-3.1-flash-lite-preview-medium: gemini-4-hydrogen
+    gemini-3.1-flash-lite-preview-high: gemini-4-hydrogen
+    gemini-2.5-flash: gemini-4-hydrogen
+    gemini-2.5-flash-low: gemini-4-hydrogen
+    gemini-2.5-flash-medium: gemini-4-hydrogen
+    gemini-2.5-flash-high: gemini-4-hydrogen
+    gemini-2.5-flash-lite: gemini-4-hydrogen
+    gemini-2.5-flash-lite-low: gemini-4-hydrogen
+    gemini-2.5-flash-lite-medium: gemini-4-hydrogen
+    gemini-2.5-flash-lite-high: gemini-4-hydrogen
+    gemini-3.1-pro-preview: gemini-4-neon
+    gemini-3.1-pro-preview-low: gemini-4-neon
+    gemini-3.1-pro-preview-medium: gemini-4-neon
+    gemini-3.1-pro-preview-high: gemini-4-neon
+    gemini-2.5-pro: gemini-4-neon
+    gemini-2.5-pro-low: gemini-4-neon
+    gemini-2.5-pro-medium: gemini-4-neon
+    gemini-2.5-pro-high: gemini-4-neon
   # Provider reliability fallbacks (separate from 90% budget downgrade in callbacks.py)
   fallbacks:
-    - gemini-2.5-pro: ["gemini-2.5-flash"]
-    - gemini-3.1-pro-preview: ["gemini-3.8-flash", "gemini-2.5-flash"]
-    - gemini-4-argon: ["gemini-3.1-pro-preview", "gemini-3.8-flash"]
+    - gemini-4-argon: ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
+    - gemini-4-carbon: ["gemini-4-neon", "gemini-4-hydrogen"]
+    - gemini-4-neon: ["gemini-4-hydrogen"]
 
 # --- Google Cloud Model Armor Guardrail ---
 # NOTE: LiteLLM v1.113+ built-in `model_armor` guardrail does NOT support native Google

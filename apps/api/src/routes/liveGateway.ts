@@ -2,10 +2,14 @@ import crypto from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
+  GatewaySimulateRequestSchema,
   computeCostBreakdown,
   resolveModelAlias,
+  type BudgetDecision,
+  type EnforcementScope,
   type FinOpsEvent,
   type GatewaySimulateResult,
+  type ModelArmorVerdict,
   type ModelCatalogEntry,
   type SocAuditEvent,
   type TraceSpan,
@@ -17,7 +21,7 @@ import {
   sanitizeResponseWithModelArmor,
   scanPromptWithModelArmor,
 } from '../services/modelArmorSim.js';
-import type { AppServices } from './context.js';
+import { parseOrReply, type AppServices } from './context.js';
 
 interface GenaiBody {
   contents?: Array<{
@@ -166,6 +170,301 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
   // Antigravity telemetry / internal control endpoints (must return 200 OK {})
   app.post('/gateway/:internalOp(^v1internal:.*)', async () => {
     return {};
+  });
+
+  // -------------------------------------------------------------------------
+  // Control Plane Authenticated Live Gateway Tester (`POST /api/v1/gateway/simulate`)
+  // - When `services.litellmClient.isRemote` is TRUE: ALWAYS executes a REAL call
+  //   against the live LiteLLM Enterprise Gateway (zero `modelArmorSim.ts` or mock text!).
+  //   Permitted for authenticated Ops Console users (`org_admin`, `bu_admin`, `team_manager`)
+  //   even when `enableGatewaySimulator === false`.
+  // - When `services.litellmClient.isRemote` is FALSE (local dev/tests): executes against
+  //   the local atomic budget engine and marks `executionMode: 'local_dev'`.
+  // -------------------------------------------------------------------------
+  app.post('/api/v1/gateway/simulate', async (req, reply) => {
+    const input = parseOrReply(GatewaySimulateRequestSchema, req.body, reply);
+    if (!input) return;
+
+    if (!services.litellmClient.isRemote && !services.config.enableGatewaySimulator) {
+      return reply.code(403).send({
+        error:
+          'Local gateway simulator is disabled in production when no remote LiteLLM Gateway is connected.',
+        code: 'SIMULATOR_DISABLED',
+      });
+    }
+
+    const user = await services.repo.getUser(input.userId);
+    if (!user) {
+      return reply.code(404).send({
+        error: `Target user '${input.userId}' not found.`,
+        code: 'USER_NOT_FOUND',
+      });
+    }
+    if (user.status !== 'active') {
+      return reply.code(403).send({
+        error: `Target user '${user.email}' is '${user.status}' and blocked from gateway access.`,
+        code: 'USER_INACTIVE',
+      });
+    }
+
+    const requestedModel = resolveModelAlias(input.modelId);
+
+    // LIVE REMOTE GATEWAY PROXY PATH (ZERO MOCKS, ZERO modelArmorSim.ts!)
+    if (services.litellmClient.isRemote) {
+      const callStartedIso = new Date().toISOString();
+      const preScopes = await services.budgetEngine.getUserScopeSnapshots(user);
+
+      let apiKeyToUse = input.apiKey?.trim() || '';
+      let ephemeralKeyHash: string | null = null;
+      if (!apiKeyToUse) {
+        const tempKey = await services.litellmClient.generateKey({
+          user,
+          alias: `ops-live-test-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+          authPhase: 'phase2_broker',
+          durationSeconds: 300,
+        });
+        apiKeyToUse = tempKey.apiKey;
+        ephemeralKeyHash = tempKey.keyHash;
+      }
+
+      try {
+        const liveRes = await services.litellmClient.invokeNativeGenAi({
+          modelId: requestedModel,
+          apiKey: apiKeyToUse,
+          prompt: input.prompt,
+          clientSurface: input.clientSurface || 'ops-live-tester',
+        });
+
+        const [postScopes, recentRedisAlerts] = await Promise.all([
+          services.budgetEngine.getUserScopeSnapshots(user, preScopes),
+          services.budgetEngine.listRecentRedisAlerts(20),
+        ]);
+
+        const rawServed =
+          liveRes.agyHeaders['X-AGY-Served-Model'] || liveRes.modelVersion || requestedModel;
+        const servedModel = resolveModelAlias(rawServed);
+        const headerAction = (liveRes.agyHeaders['X-AGY-Budget-Action'] ?? '').toLowerCase();
+        let budgetAction: BudgetDecision = 'ALLOW';
+        if (liveRes.httpStatus === 429 || headerAction === 'blocked' || headerAction === 'block') {
+          budgetAction = 'BLOCK';
+        } else if (
+          headerAction === 'downgraded' ||
+          headerAction === 'downgrade' ||
+          (liveRes.ok && servedModel !== requestedModel)
+        ) {
+          budgetAction = 'DOWNGRADE';
+        }
+
+        const triggeredScope =
+          ((liveRes.agyHeaders['X-AGY-Triggered-Scope'] || '').trim() as EnforcementScope) || null;
+
+        const rawVerdict = (liveRes.agyHeaders['X-AGY-Model-Armor-Verdict'] ?? '').toUpperCase();
+        const modelArmorVerdict: ModelArmorVerdict =
+          rawVerdict === 'BLOCKED' ||
+          (liveRes.httpStatus === 400 && /model armor/i.test(liveRes.errorMessage ?? ''))
+            ? 'BLOCKED'
+            : rawVerdict === 'MASKED'
+              ? 'MASKED'
+              : 'PASS';
+
+        const detectedFindings = liveRes.agyHeaders['X-AGY-Model-Armor-Findings']
+          ? liveRes.agyHeaders['X-AGY-Model-Armor-Findings']
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+
+        const servedCatalog =
+          (await services.repo.getModel(servedModel)) ??
+          (await services.repo.getModel(requestedModel));
+        const cost = computeCostBreakdown({
+          modelId: servedModel,
+          inputTokens: liveRes.usageMetadata.inputTokens,
+          cachedTokens: liveRes.usageMetadata.cachedInputTokens,
+          outputTokens: liveRes.usageMetadata.outputTokens,
+          thinkingTokens: liveRes.usageMetadata.thinkingTokens,
+          pricingEntry: servedCatalog ?? undefined,
+        });
+
+        const requestId =
+          liveRes.agyHeaders['X-AGY-Request-Id'] || `req-${crypto.randomUUID().slice(0, 12)}`;
+        const traceId =
+          liveRes.agyHeaders['X-AGY-Trace-Id'] || `tr-${crypto.randomBytes(8).toString('hex')}`;
+
+        const callStartMs = Date.parse(callStartedIso) - 2_000;
+        const alertsEmitted = recentRedisAlerts.filter(
+          (a) =>
+            (!a.userEmail || a.userEmail.toLowerCase() === user.email.toLowerCase()) &&
+            Date.parse(a.eventTs) >= callStartMs,
+        );
+
+        const spans: TraceSpan[] = [
+          {
+            spanId: `sp-${traceId.replace(/^tr-/, '').slice(0, 8)}-gw`,
+            traceId,
+            parentSpanId: null,
+            name: 'live_litellm_gateway_proxy',
+            service: 'agy-litellm-gateway',
+            startOffsetMs: 0,
+            durationMs: liveRes.latencyMs,
+            status: !liveRes.ok
+              ? 'error'
+              : budgetAction === 'DOWNGRADE' || modelArmorVerdict === 'MASKED'
+                ? 'warning'
+                : 'ok',
+            attributes: {
+              'execution.mode': 'live_gateway',
+              'http.status_code': liveRes.httpStatus,
+              'llm.requested_model': requestedModel,
+              'llm.served_model': servedModel,
+              'budget.action': budgetAction,
+              'model_armor.verdict': modelArmorVerdict,
+            },
+          },
+        ];
+
+        const result: GatewaySimulateResult = {
+          executionMode: 'live_gateway',
+          requestId,
+          traceId,
+          httpStatus: liveRes.httpStatus,
+          budgetAction,
+          triggeredScope,
+          requestedModel,
+          servedModel,
+          wasDowngraded: budgetAction === 'DOWNGRADE' || (liveRes.ok && servedModel !== requestedModel),
+          responseHeaders: liveRes.agyHeaders,
+          modelArmorVerdict,
+          detectedFindings,
+          redactedPrompt: '',
+          responseText: liveRes.responseText,
+          errorMessage: liveRes.errorMessage,
+          usage: {
+            inputTokens: liveRes.usageMetadata.inputTokens,
+            cachedInputTokens: liveRes.usageMetadata.cachedInputTokens,
+            outputTokens: liveRes.usageMetadata.outputTokens,
+            thinkingTokens: liveRes.usageMetadata.thinkingTokens,
+            costMicroUsd: cost.costMicroUsd,
+            estimatedUsd: cost.costUsd,
+            cacheSavingsUsd: cost.cacheSavingsUsd,
+          },
+          latencyMs: liveRes.latencyMs,
+          scopes: postScopes,
+          alertsEmitted,
+          spans,
+        };
+        return result;
+      } finally {
+        if (ephemeralKeyHash) {
+          await services.litellmClient.deleteKey(ephemeralKeyHash).catch((err) => {
+            console.error(
+              '[gateway/simulate] Failed to revoke temporary 5m virtual key:',
+              err instanceof Error ? err.message : String(err),
+            );
+          });
+        }
+      }
+    }
+
+    // LOCAL DEV / UNIT TEST PATH (`executionMode: 'local_dev'`)
+    const localInject = await app.inject({
+      method: 'POST',
+      url: `/gateway/v1beta/models/${encodeURIComponent(input.modelId)}:generateContent`,
+      headers: {
+        ...(input.apiKey
+          ? { authorization: `Bearer ${input.apiKey}` }
+          : { 'x-agy-simulate-user-id': input.userId }),
+        'x-agy-client-surface': input.clientSurface || 'simulator',
+      },
+      payload: {
+        prompt: input.prompt,
+        userId: input.userId,
+        clientSurface: input.clientSurface || 'simulator',
+        stream: false,
+        simulatedInputTokens: input.simulatedInputTokens,
+        simulatedCachedTokens: input.simulatedCachedTokens,
+        simulatedOutputTokens: input.simulatedOutputTokens,
+        simulatedThinkingTokens: input.simulatedThinkingTokens,
+      },
+    });
+
+    const parsed = localInject.json() as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && parsed._agyMetadata) {
+      return {
+        ...(parsed._agyMetadata as GatewaySimulateResult),
+        executionMode: 'local_dev' as const,
+      };
+    }
+    if (parsed && typeof parsed === 'object' && typeof parsed.requestId === 'string') {
+      const responseHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(localInject.headers)) {
+        if (k.toLowerCase().startsWith('x-agy-') && typeof v === 'string') {
+          responseHeaders[k] = v;
+        }
+      }
+      const normalized: GatewaySimulateResult = {
+        executionMode: 'local_dev',
+        requestId: String(parsed.requestId),
+        traceId: typeof parsed.traceId === 'string' ? parsed.traceId : '',
+        httpStatus:
+          typeof parsed.httpStatus === 'number' ? parsed.httpStatus : localInject.statusCode,
+        budgetAction:
+          typeof parsed.budgetAction === 'string'
+            ? (parsed.budgetAction as BudgetDecision)
+            : localInject.statusCode === 429
+              ? 'BLOCK'
+              : 'ALLOW',
+        triggeredScope:
+          typeof parsed.triggeredScope === 'string'
+            ? (parsed.triggeredScope as EnforcementScope)
+            : null,
+        requestedModel:
+          typeof parsed.requestedModel === 'string' ? parsed.requestedModel : requestedModel,
+        servedModel: typeof parsed.servedModel === 'string' ? parsed.servedModel : requestedModel,
+        wasDowngraded: Boolean(parsed.wasDowngraded),
+        responseHeaders:
+          parsed.responseHeaders && typeof parsed.responseHeaders === 'object'
+            ? (parsed.responseHeaders as Record<string, string>)
+            : responseHeaders,
+        modelArmorVerdict:
+          typeof parsed.modelArmorVerdict === 'string'
+            ? (parsed.modelArmorVerdict as ModelArmorVerdict)
+            : localInject.statusCode === 400
+              ? 'BLOCKED'
+              : 'PASS',
+        detectedFindings: Array.isArray(parsed.detectedFindings)
+          ? (parsed.detectedFindings as string[])
+          : [],
+        redactedPrompt: typeof parsed.redactedPrompt === 'string' ? parsed.redactedPrompt : '',
+        responseText: typeof parsed.responseText === 'string' ? parsed.responseText : '',
+        errorMessage:
+          typeof parsed.errorMessage === 'string'
+            ? parsed.errorMessage
+            : typeof parsed.error === 'string'
+              ? parsed.error
+              : null,
+        usage:
+          parsed.usage && typeof parsed.usage === 'object'
+            ? (parsed.usage as GatewaySimulateResult['usage'])
+            : {
+                inputTokens: 0,
+                cachedInputTokens: 0,
+                outputTokens: 0,
+                thinkingTokens: 0,
+                costMicroUsd: 0,
+                estimatedUsd: 0,
+                cacheSavingsUsd: 0,
+              },
+        latencyMs: typeof parsed.latencyMs === 'number' ? parsed.latencyMs : 0,
+        scopes: Array.isArray(parsed.scopes) ? (parsed.scopes as GatewaySimulateResult['scopes']) : [],
+        alertsEmitted: Array.isArray(parsed.alertsEmitted)
+          ? (parsed.alertsEmitted as GatewaySimulateResult['alertsEmitted'])
+          : [],
+        spans: Array.isArray(parsed.spans) ? (parsed.spans as TraceSpan[]) : [],
+      };
+      return normalized;
+    }
+    return reply.code(localInject.statusCode).send(parsed);
   });
 
   // Native Google `genai` Wire Protocol Live Gateway Endpoint
@@ -444,6 +743,7 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
 
       const errorMessage = `Enterprise AI budget exhausted at scope '${reservation.triggeredScope}' (${reservation.highestPct}% used). Request a temporary top-up at ${opsSettings.controlPlaneHost}/topups`;
       const resultPayload: GatewaySimulateResult = {
+        executionMode: 'local_dev',
         requestId,
         traceId,
         httpStatus: 429,
@@ -712,6 +1012,7 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
     }
 
     const agyMeta: GatewaySimulateResult = {
+      executionMode: 'local_dev',
       requestId,
       traceId,
       httpStatus: 200,

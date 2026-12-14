@@ -159,7 +159,8 @@ export function OpsSettingsPage({
       pushToast({
         variant: 'success',
         title: 'Operations & Guardrail settings saved',
-        description: 'Model Armor mode, circuit breakers, and MDM endpoints updated live.',
+        description:
+          'Model Armor mode, auto-downgrade, Redis breaker, and alert webhooks synced live to Gateway Redis.',
       });
       await loadMdm(mdmPhase);
     } catch (err) {
@@ -293,6 +294,24 @@ export function OpsSettingsPage({
         </section>
       ) : null}
 
+      {/* Live Redis Sync Notice */}
+      <div
+        data-testid="ops-redis-sync-notice"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-healthy-border bg-status-healthy-bg/50 px-4 py-2.5 text-xs text-ink-secondary"
+      >
+        <div className="flex items-center gap-2.5">
+          <ShieldCheck className="h-4 w-4 shrink-0 text-status-healthy" />
+          <span>
+            <strong className="font-semibold text-ink-primary">Live Gateway Redis Sync:</strong>{' '}
+            Model Armor enforcement mode, 90% Auto-Downgrade, Fail-Closed Redis breaker, and
+            Slack/Teams alert webhooks sync immediately to{' '}
+            <code className="font-mono-tabular text-ink-primary">agy:ops:settings</code> on save
+            (15s worker cache TTL).
+          </span>
+        </div>
+        <StatusTag label="LIVE REDIS SYNC" tone="healthy" mono />
+      </div>
+
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
       {/* LEFT COLUMN: Guardrails, Circuit Breakers & Alert Routing */}
       <form onSubmit={handleSave} className="space-y-5 xl:col-span-6">
@@ -413,10 +432,10 @@ export function OpsSettingsPage({
             <div className="flex items-center justify-between gap-4 p-3.5">
               <div>
                 <p className="text-xs font-semibold text-ink-primary">
-                  Enable 90% Auto-Downgrade to Flash
+                  Enable 90% Auto-Downgrade to Gemini 4 Hydrogen
                 </p>
                 <p className="mt-0.5 text-[11.5px] text-ink-muted">
-                  Automatically rewrite Opus / Argon / Pro traffic to Flash between 90% and 100%.
+                  Automatically rewrite Pro &amp; Frontier traffic (Neon, Carbon, Argon, Opus, Astra) to Gemini 4 Hydrogen between 90% and 100%.
                 </p>
               </div>
               <button
@@ -453,52 +472,84 @@ export function OpsSettingsPage({
             </p>
           </div>
 
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
             <div>
-              <label htmlFor="ops-slack" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="ops-slack" className="ledger-label">
                 Slack Incoming Webhook
               </label>
               <input
                 id="ops-slack"
                 type="url"
-                placeholder="https://hooks.slack.com/services/…"
+                placeholder="https://hooks.slack.com/services/T000/B000/XXX"
                 value={slackWebhookUrl}
                 onChange={(e) => setSlackWebhookUrl(e.target.value)}
-                className="ledger-input font-mono-tabular text-xs"
+                className="ledger-input font-mono-tabular"
               />
+              <p className="ledger-hint">HTTPS-only webhook synced live to Gateway Redis alerts.</p>
             </div>
 
             <div>
-              <label htmlFor="ops-teams" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="ops-teams" className="ledger-label">
                 Microsoft Teams Webhook
               </label>
               <input
                 id="ops-teams"
                 type="url"
-                placeholder="https://outlook.office.com/webhook/…"
+                placeholder="https://outlook.office.com/webhook/..."
                 value={teamsWebhookUrl}
                 onChange={(e) => setTeamsWebhookUrl(e.target.value)}
-                className="ledger-input font-mono-tabular text-xs"
+                className="ledger-input font-mono-tabular"
               />
+              <p className="ledger-hint">HTTPS-only connector receiving 70/85/90/100% alerts.</p>
             </div>
           </div>
 
           <div>
-            <label htmlFor="ops-emails" className="mb-1 block text-xs font-medium text-ink-secondary">
-              FinOps &amp; SOC Email Recipients (comma-separated)
+            <label htmlFor="ops-emails" className="ledger-label">
+              Alert Email Recipients
             </label>
             <input
               id="ops-emails"
               type="text"
+              placeholder="finops-alerts@company.example.com, soc-ai@company.example.com"
               value={alertEmailsRaw}
               onChange={(e) => setAlertEmailsRaw(e.target.value)}
-              className="ledger-input font-mono-tabular text-xs"
+              className="ledger-input font-mono-tabular"
             />
+            <p className="ledger-hint">Comma-separated FinOps and SOC distribution addresses.</p>
           </div>
 
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
             <div>
-              <label htmlFor="ops-retention" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="ops-gateway-host" className="ledger-label">
+                Gateway Public Host
+              </label>
+              <input
+                id="ops-gateway-host"
+                type="text"
+                placeholder="https://agy-gateway.company.example.com"
+                value={gatewayPublicHost}
+                onChange={(e) => setGatewayPublicHost(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">Published in MDM admin_settings.json &amp; Dev Portal snippets.</p>
+            </div>
+            <div>
+              <label htmlFor="ops-control-plane-host" className="ledger-label">
+                Control Plane Host
+              </label>
+              <input
+                id="ops-control-plane-host"
+                type="text"
+                placeholder="https://ai-portal.company.example.com"
+                value={controlPlaneHost}
+                onChange={(e) => setControlPlaneHost(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">Used in HTTP 429 top-up links and Phase 2 loopback helper.</p>
+            </div>
+            <div>
+              <label htmlFor="ops-retention" className="ledger-label">
                 CMEK Retention (Days)
               </label>
               <input
@@ -509,54 +560,45 @@ export function OpsSettingsPage({
                 max="3650"
                 value={promptAuditRetentionDays}
                 onChange={(e) => setPromptAuditRetentionDays(e.target.value)}
-                className="ledger-input font-mono-tabular text-xs"
+                className="ledger-input font-mono-tabular"
               />
+              <p className="ledger-hint">Plane B BigQuery SOC audit table partition TTL.</p>
             </div>
             <div>
-              <label htmlFor="ops-gateway-host" className="mb-1 block text-xs font-medium text-ink-secondary">
-                Gateway Public Host
-              </label>
-              <input
-                id="ops-gateway-host"
-                type="text"
-                value={gatewayPublicHost}
-                onChange={(e) => setGatewayPublicHost(e.target.value)}
-                className="ledger-input font-mono-tabular text-xs"
-              />
-            </div>
-            <div>
-              <label htmlFor="ops-reset-tz" className="mb-1 block text-xs font-medium text-ink-secondary">
-                Reset Timezone
+              <label htmlFor="ops-reset-tz" className="ledger-label">
+                Budget Reset Timezone
               </label>
               <input
                 id="ops-reset-tz"
                 type="text"
+                placeholder="UTC"
                 value={defaultResetTimezone}
                 onChange={(e) => setDefaultResetTimezone(e.target.value)}
-                className="ledger-input font-mono-tabular text-xs"
+                className="ledger-input font-mono-tabular"
               />
+              <p className="ledger-hint">IANA timezone for monthly and daily ceiling resets.</p>
             </div>
           </div>
 
           <div>
             <label
               htmlFor="ops-bq-billing-table"
-              className="mb-1 flex items-center gap-1.5 text-xs font-medium text-ink-secondary"
+              className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-ink-secondary"
             >
-              <Database className="h-3.5 w-3.5 text-ink-muted" />
-              BigQuery Cloud Billing Export Table (Optional)
+              <Database className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+              <span>BigQuery Cloud Billing Export Table</span>
             </label>
             <input
               id="ops-bq-billing-table"
               data-testid="ops-bq-billing-table"
               type="text"
-              placeholder="project.dataset.gcp_billing_export_v1_XXXXXX_XXXXXX_XXXXXX"
+              placeholder="demo-ai-project.billing_export.gcp_billing_export_v1_012345_6789AB_CDEF01"
               value={bqBillingExportTable}
               onChange={(e) => setBqBillingExportTable(e.target.value)}
-              className="ledger-input font-mono-tabular text-xs"
+              className="ledger-input font-mono-tabular"
             />
-            <p className="mt-1 text-[11px] text-ink-muted">
-              Leave blank to show Export Not Configured on the Overview ledger with zero synthetic data.
+            <p className="ledger-hint">
+              Optional — leave blank to display Export Not Configured on Overview with zero synthetic data.
             </p>
           </div>
 

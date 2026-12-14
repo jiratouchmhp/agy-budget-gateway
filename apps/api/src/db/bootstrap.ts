@@ -3,8 +3,10 @@ import {
   BootstrapConfigSchema,
   DEFAULT_DOWNGRADE_MAP,
   DEFAULT_MODEL_CATALOG,
+  DEPRECATED_LEGACY_MODEL_IDS,
   type BootstrapConfig,
   type IdpProvider,
+  type ModelCatalogEntry,
 } from '@agy/shared';
 import { isLocalAuthMode, type AppConfig } from '../config.js';
 import { hashPassword } from '../services/sessionAuth.js';
@@ -111,9 +113,53 @@ export function loadStarterBootstrapConfig(config: AppConfig): BootstrapConfig {
 export interface BootstrapProductionResult {
   seededHierarchy: boolean;
   modelsEnsured: number;
+  modelsPruned: number;
+  modelsRefreshed: number;
+  policiesMigrated: number;
   roleMappingsSeeded: number;
   adminEmailsEnsured: string[];
   onboardingCompleted: boolean;
+}
+
+const LEGACY_DOWNGRADE_TARGETS = new Set([
+  'gemini-3.8-flash',
+  'gemini-2.5-flash',
+  'gemini-3.1-flash-lite',
+]);
+
+function needsCanonicalCatalogRefresh(
+  existing: ModelCatalogEntry,
+  canonical: ModelCatalogEntry,
+): boolean {
+  if (
+    existing.downgradeTargetModelId &&
+    LEGACY_DOWNGRADE_TARGETS.has(existing.downgradeTargetModelId)
+  ) {
+    return true;
+  }
+  // Refresh known pre-December-2026 baseline rows when unchanged from legacy rates
+  if (
+    canonical.modelId === 'claude-sonnet-5-5' &&
+    existing.inputUsdPer1m === 3.0 &&
+    existing.outputUsdPer1m === 15.0
+  ) {
+    return true;
+  }
+  if (
+    canonical.modelId === 'claude-opus-5-5' &&
+    existing.inputUsdPer1m === 15.0 &&
+    existing.outputUsdPer1m === 75.0
+  ) {
+    return true;
+  }
+  if (
+    canonical.modelId === 'gemini-4-argon' &&
+    existing.longContextThreshold === 200_000 &&
+    existing.longContextMultiplier === 2.0
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -131,8 +177,19 @@ export async function bootstrapProductionData(
       const primaryAdminEmail =
         config.bootstrapAdminEmail || starter.initialAdmins[0]?.email || '';
 
-      // 1. Always ensure live 6-model Vertex AI catalog (3P models disabled by default until enabled)
+      // 1a. Automatically prune deprecated legacy model IDs (preserving any custom admin-created models)
+      let modelsPruned = 0;
+      for (const legacyModelId of DEPRECATED_LEGACY_MODEL_IDS) {
+        const deleted = await repo.deleteModel(legacyModelId);
+        if (deleted) {
+          modelsPruned += 1;
+        }
+      }
+
+      // 1b. Ensure canonical 11-model December 2026 catalog (Gemini 4 1P enabled; 3P ready to toggle)
+      //     and refresh stale pre-Dec-2026 baseline rates / legacy downgrade targets on canonical rows.
       let modelsEnsured = 0;
+      let modelsRefreshed = 0;
       for (const model of DEFAULT_MODEL_CATALOG) {
         const existing = await repo.getModel(model.modelId);
         if (!existing) {
@@ -151,6 +208,59 @@ export async function bootstrapProductionData(
             downgradeTargetModelId: model.downgradeTargetModelId,
           });
           modelsEnsured += 1;
+        } else if (needsCanonicalCatalogRefresh(existing, model)) {
+          await repo.updateModel(model.modelId, {
+            displayName: model.displayName,
+            provider: model.provider,
+            tier: model.tier,
+            inputUsdPer1m: model.inputUsdPer1m,
+            outputUsdPer1m: model.outputUsdPer1m,
+            cachedInputUsdPer1m: model.cachedInputUsdPer1m,
+            thinkingOutputUsdPer1m: model.thinkingOutputUsdPer1m,
+            longContextThreshold: model.longContextThreshold,
+            longContextMultiplier: model.longContextMultiplier,
+            downgradeTargetModelId: model.downgradeTargetModelId,
+          });
+          modelsRefreshed += 1;
+        }
+      }
+
+      // 1c. Migrate any existing budget_policies whose downgradeMap still targets legacy Flash models
+      let policiesMigrated = 0;
+      const existingPolicies = await repo.listBudgetPolicies();
+      for (const policy of existingPolicies) {
+        let changed = false;
+        const migratedEntries: Record<string, string> = {};
+        for (const [src, dst] of Object.entries(policy.downgradeMap)) {
+          if (LEGACY_DOWNGRADE_TARGETS.has(dst)) {
+            migratedEntries[src] = 'gemini-4-hydrogen';
+            changed = true;
+          } else {
+            migratedEntries[src] = dst;
+          }
+        }
+        if (changed) {
+          const mergedMap: Record<string, string> = {
+            ...DEFAULT_DOWNGRADE_MAP,
+            ...migratedEntries,
+          };
+          for (const legacySrc of DEPRECATED_LEGACY_MODEL_IDS) {
+            delete mergedMap[legacySrc];
+          }
+          await repo.upsertBudgetPolicy(policy.scopeType, policy.scopeId, {
+            monthlyUsdLimit: policy.monthlyUsdLimit,
+            dailyUsdLimit: policy.dailyUsdLimit,
+            alertPct1: policy.alertPct1,
+            alertPct2: policy.alertPct2,
+            downgradePct: policy.downgradePct,
+            hardStopPct: policy.hardStopPct,
+            downgradeMap: mergedMap,
+            tempTopupUsd: policy.tempTopupUsd,
+            tempTopupExpiresAt: policy.tempTopupExpiresAt,
+            resetTimezone: policy.resetTimezone,
+            updatedBy: 'system-bootstrap-migration',
+          });
+          policiesMigrated += 1;
         }
       }
 
@@ -441,6 +551,9 @@ export async function bootstrapProductionData(
       return {
         seededHierarchy,
         modelsEnsured,
+        modelsPruned,
+        modelsRefreshed,
+        policiesMigrated,
         roleMappingsSeeded,
         adminEmailsEnsured,
         onboardingCompleted: onboardingState.completed,

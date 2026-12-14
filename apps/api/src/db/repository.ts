@@ -187,6 +187,7 @@ export interface ControlPlaneRepository {
     modelId: string,
     input: UpdateModelCatalogInput,
   ): Promise<ModelCatalogEntry | null>;
+  deleteModel(modelId: string): Promise<boolean>;
 
   // Ops Settings
   hasOpsSettings(): Promise<boolean>;
@@ -1559,6 +1560,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         modelId,
       );
     return this.getModel(modelId);
+  }
+
+  public async deleteModel(modelId: string): Promise<boolean> {
+    const result = this.conn()
+      .prepare('DELETE FROM model_catalog WHERE model_id = ?')
+      .run(modelId);
+    return Number(result.changes) > 0;
   }
 
   // -------------------------------------------------------------------------

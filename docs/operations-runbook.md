@@ -17,7 +17,7 @@ All policies are authored in PostgreSQL (`agy_control_plane.budget_policies`) an
    - `monthlyUsdLimit`: Base monthly cap in USD.
    - `dailyUsdLimit`: Optional per-user daily cap (`user_daily`) to stop runaway agent loops before monthly quota is exhausted.
    - `alertPct1` (default `70`), `alertPct2` (default `85`), `downgradePct` (default `90`), `hardStopPct` (default `100`).
-   - `downgradeMap`: Model-to-Flash fallback mapping applied at `downgradePct`.
+   - `downgradeMap`: Model-to-economy fallback mapping applied at `downgradePct` (defaults to downgrading `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`, and 3P Pro/Frontier models to `gemini-4-hydrogen`; economy floor models `gemini-4-hydrogen` and `claude-haiku-5-5` are never downgraded).
 
 ### Via Control Plane REST API
 
@@ -113,14 +113,28 @@ gcloud pubsub subscriptions pull "agy-budget-alerts-sub-<ENV>" \
 
 ## 3. Model Catalog Pricing Updates & Cloud Billing Reconciliation
 
-### Updating Model Rates & Approved Models
+### Updating Model Rates, Live Redis Propagation & Approved Models
 
-1. Open **Model Catalog** in the Ops Console (or call `GET /api/v1/models`, `POST /api/v1/models`, `PATCH /api/v1/models/:modelId`).
-2. Update `inputUsdPer1m`, `outputUsdPer1m`, `cachedInputUsdPer1m`, `thinkingOutputUsdPer1m`, `longContextThreshold` (default `200000`), `longContextMultiplier` (default `2.0` for Gemini Pro/Argon), `enabled`, or `downgradeTargetModelId`.
-3. **Gateway Alignment:** The PostgreSQL `model_catalog` table drives the Control Plane UI, local simulator, and dynamic MDM JSON, while live LiteLLM Gateway cost calculation (`_compute_cost_micro_usd`) and 90% downgrade routing read `FALLBACK_PRICING_PER_1M` and `DEFAULT_DOWNGRADE_MAP` from [`gateway/callbacks.py`](../gateway/callbacks.py). When onboarding a new Vertex AI Model Garden model or updating live gateway rates/downgrade targets, also update:
-   - `model_list` and `router_settings.model_group_alias` in [`gateway/config.yaml`](../gateway/config.yaml)
-   - `FALLBACK_PRICING_PER_1M` and `DEFAULT_DOWNGRADE_MAP` in [`gateway/callbacks.py`](../gateway/callbacks.py)
-   - Rebuild and redeploy the gateway container image via `infra/scripts/deploy.sh` or Cloud Build + Terraform.
+1. Open **Model Catalog & Pricing** in the Ops Console (or call `GET /api/v1/models`, `POST /api/v1/models`, `PATCH /api/v1/models/:modelId`, `DELETE /api/v1/models/:modelId`). Production deployments maintain the 11-model latest-generation catalog (4 first-party Gemini 4 models enabled by default plus 7 latest 3P partner models across Anthropic, OpenAI, and xAI).
+2. Update `inputUsdPer1m`, `outputUsdPer1m`, `cachedInputUsdPer1m`, `thinkingOutputUsdPer1m`, `longContextThreshold`, `longContextMultiplier`, `enabled`, or `downgradeTargetModelId` (defaulting to `gemini-4-hydrogen` for Pro/Frontier models).
+3. **Live Redis Propagation (Zero Redeploy for Pricing & Guardrails):** Writes to PostgreSQL `model_catalog` and **Operations & Guardrails** (`PUT /api/v1/ops/settings`, including `autoDowngradeEnabled`, `modelArmorMode`, and `failClosedOnRedisError`) propagate immediately to Memorystore Redis (`agy:model:<model_id>` and Ops Guardrail hashes). Running LiteLLM Gateway workers refresh live model rates, downgrade targets, and guardrail settings from Redis on a 15-second in-memory cache (falling back to compiled defaults in [`gateway/callbacks.py`](../gateway/callbacks.py) only if Redis keys are absent), so pricing and guardrail changes apply without restarting or redeploying Cloud Run.
+4. **Adding New Upstream Model Garden Routes:** Rebuilding and redeploying the gateway image is required only when onboarding a new publisher route not yet declared in [`gateway/config.yaml`](../gateway/config.yaml):
+   - Enable the publisher model in the Vertex AI Model Garden console.
+   - Add or uncomment the `model_list` entry (and any effort suffix aliases in `router_settings.model_group_alias`) in [`gateway/config.yaml`](../gateway/config.yaml).
+   - Rebuild and redeploy via `infra/scripts/deploy.sh` or Cloud Build + Terraform, then toggle the model on in **Model Catalog & Pricing**.
+
+### Live LLM Test Console
+
+Platform administrators (`org_admin` and `bu_admin`) can verify end-to-end Vertex AI connectivity and gateway routing directly from **Model Catalog & Pricing** without installing the `agy` CLI, or invoke the endpoint directly:
+
+```bash
+curl -X POST "${CONTROL_PLANE_URL}/api/v1/models/gemini-4-hydrogen/test" \
+  -H "Authorization: Bearer <OIDC_OR_IAP_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Reply with exactly MODEL_TEST_OK"}'
+```
+
+In production Cloud Run deployments, `POST /api/v1/models/:modelId/test` routes through the live LiteLLM Gateway (`executionMode: "live_gateway"`) and returns `ok`, `servedModel`, `responseText`, `budgetAction`, `modelArmorVerdict`, `usage` (tokens and estimated USD cost), and `latencyMs`. In local `SEED_MODE=demo`, it exercises the built-in gateway simulator (`executionMode: "local_dev"`).
 
 ### Live Control Plane Cloud Billing Reconciliation
 
@@ -166,7 +180,7 @@ LIMIT 14;
 | `NOT_CONFIGURED` | No Cloud Billing export table is configured in `BQ_BILLING_EXPORT_TABLE` or `ops_settings.bqBillingExportTable` (`gcpBilledNetUsd` is returned as `null`; zero fabricated values). Connect your export table in Onboarding Step 2 or `PUT /api/v1/ops/settings`. |
 | `RECONCILED` | Gateway estimate is within `2%` of net Vertex AI Cloud Billing spend. No action required. |
 | `PENDING_BILLING_EXPORT` | Normal for today (`UTC`) and yesterday while Cloud Billing export finishes settling. |
-| `RATE_DRIFT_REVIEW` | Variance exceeds `2%`. Compare Vertex AI SKU list prices against `model_catalog` and `FALLBACK_PRICING_PER_1M` (check long-context `>200K` or cached-token rates). |
+| `RATE_DRIFT_REVIEW` | Variance exceeds `2%`. Compare Vertex AI SKU list prices against `model_catalog` (check cached-input rates such as `$0.075/1M` on `gemini-4-hydrogen` and per-model long-context rules: `>100K` `5.0x` on `claude-haiku-5-5`, `>200K` `2.0x` on `grok-4.7`, `>272K` `2.0x` on `gpt-6.2-sol`/`gpt-6.3-astra`, and `1M` `1.0x` on Gemini 4) and update rates live in **Model Catalog & Pricing** (propagates immediately via Redis). |
 | `MISSING_BILLING_DATA` | No Vertex AI rows found for a date older than 1 day. Verify the billing export table filter and project ID. |
 
 ---
@@ -268,11 +282,16 @@ LIMIT 50;
 
 Correlate a specific FinOps anomaly with its redacted SOC audit record using `request_id` or `trace_id`.
 
-### Cloud Trace
+### Cloud Trace & BigQuery Deep Linking
 
-1. Open **Cloud Trace -> Trace Explorer** in `<PROJECT_ID>` and filter by service name `agy-litellm-gateway-<ENV>`.
-2. Confirm spans record gateway latency, Redis checks, and upstream Vertex AI calls with **no** prompt or completion attributes (`turn_off_message_logging: true`).
-3. For local simulator traces (`SEED_MODE=demo`), inspect `GET /api/v1/logs/traces/:traceId` or open the **Observability & Audit** screen and click any row to open the Trace Waterfall drawer.
+1. Open **Observability & Audit** in the Ops Console and click any row in the FinOps or SOC event tables to query `GET /api/v1/logs/traces/:traceId`.
+2. In production Cloud Run deployments (`telemetrySource: "bigquery"`), `GET /api/v1/logs/traces/:traceId` resolves the live trace from BigQuery (`source: "bigquery"`) and returns a direct `cloudTraceUrl` deep link into **Google Cloud Trace Explorer** for `<PROJECT_ID>` filtered to that `trace_id`:
+   ```bash
+   curl "${CONTROL_PLANE_URL}/api/v1/logs/traces/<LIVE_TRACE_ID>" \
+     -H "Authorization: Bearer <OIDC_OR_IAP_TOKEN>"
+   ```
+3. Follow `cloudTraceUrl` (or open **Cloud Trace -> Trace Explorer** in `<PROJECT_ID>` filtered by service name `agy-litellm-gateway-<ENV>`) to inspect distributed OTLP spans for gateway latency, Redis checks, Model Armor calls, and upstream Vertex AI calls. Spans contain **no** prompt or completion attributes (`turn_off_message_logging: true`).
+4. In local development (`SEED_MODE=demo`), `GET /api/v1/logs/traces/:traceId` returns `source: "sql"` from simulated SQLite waterfall spans.
 
 ---
 
@@ -392,11 +411,7 @@ CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR="https://modelarmor.<REGION>.rep.goog
 
 - **Default Cloud DLP InfoTypes** (created by `bootstrap_gcp.sh` in `agy-sdp-inspect-<env>`): `US_SOCIAL_SECURITY_NUMBER`, `CREDIT_CARD_NUMBER`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `GCP_CREDENTIALS`, `GCP_API_KEY`, `AUTH_TOKEN`, `ENCRYPTION_KEY`, `IBAN_CODE`, `PASSPORT`, `STREET_ADDRESS` (`minLikelihood: POSSIBLE`), replaced with infoType labels by `agy-sdp-deidentify-<env>`.
 - **Adding Custom Detectors:** Update the Cloud DLP inspect template (`agy-sdp-inspect-<env>`) via the Sensitive Data Protection console or DLP API; Model Armor picks up template updates without redeploying Cloud Run.
-- **Native GenAI Guardrail Controls:** `NativeGenAIModelArmorCallback` runs fail-closed on `/v1beta/models/*:generateContent` and `:streamGenerateContent?alt=sse`. Runtime env vars on `agy-litellm-gateway-<env>`:
-  - `MODEL_ARMOR_ENABLED` (default `"true"`)
-  - `MODEL_ARMOR_FAIL_ON_ERROR` (default `"true"` — returns `HTTP 503` if Model Armor API fails)
-  - `MODEL_ARMOR_TIMEOUT_SEC` (default `"15.0"`)
-  - `MODEL_ARMOR_TEMPLATE_ID` and `MODEL_ARMOR_LOCATION`
+- **Native GenAI Guardrail Controls & Live Redis Guardrail Propagation:** `NativeGenAIModelArmorCallback` runs fail-closed on `/v1beta/models/*:generateContent` and `:streamGenerateContent?alt=sse`. Baseline environment defaults on `agy-litellm-gateway-<env>` (`MODEL_ARMOR_ENABLED="true"`, `MODEL_ARMOR_FAIL_ON_ERROR="true"`, `MODEL_ARMOR_TIMEOUT_SEC="15.0"`, `MODEL_ARMOR_TEMPLATE_ID`, `MODEL_ARMOR_LOCATION`) can be adjusted dynamically at runtime through **Operations & Guardrails** (`PUT /api/v1/ops/settings`), which propagates `modelArmorMode`, `failClosedOnRedisError`, and `autoDowngradeEnabled` live into Memorystore Redis without redeploying Cloud Run.
 - **Testing SDP Masking:** Cloud DLP's `US_SOCIAL_SECURITY_NUMBER` detector intentionally ignores the documentation placeholder `123-45-6789`. Test live masking using a synthetic non-placeholder pattern such as `123-45-6780` (as implemented in Gate 8 of `scripts/verify_multi_device_gateway.sh`).
 
 ---

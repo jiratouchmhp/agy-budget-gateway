@@ -598,9 +598,9 @@ export function IdentityPage() {
             </label>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-2">
             {/* Google Cloud Identity Fields */}
-            <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/35 p-4">
+            <div className="space-y-3.5 rounded-lg border border-border bg-surface-subtle/35 p-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-semibold text-ink-primary">Google Cloud Identity</h3>
                 {activeProvider === 'gcp_cloud_identity' ? (
@@ -610,57 +610,52 @@ export function IdentityPage() {
                 )}
               </div>
               <div>
-                <label
-                  htmlFor="gcp-domain"
-                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                >
+                <label htmlFor="gcp-domain" className="ledger-label">
                   Workspace / Cloud Identity Domain
                 </label>
                 <input
                   id="gcp-domain"
                   type="text"
-                  placeholder="company.com"
+                  placeholder="company.example.com"
                   value={gcpDomain}
                   onChange={(e) => setGcpDomain(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
+                  className="ledger-input font-mono-tabular"
                 />
               </div>
               <div>
-                <label
-                  htmlFor="gcp-customer-id"
-                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                >
+                <label htmlFor="gcp-customer-id" className="ledger-label">
                   Directory Customer ID
                 </label>
                 <input
                   id="gcp-customer-id"
                   data-testid="identity-gcp-customer-id"
                   type="text"
-                  placeholder="C0xxxxxxx"
+                  placeholder="C01234567"
                   value={gcpCustomerId}
                   onChange={(e) => setGcpCustomerId(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
+                  className="ledger-input font-mono-tabular"
                 />
               </div>
               <div>
-                <label
-                  htmlFor="gcp-client"
-                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                >
-                  OAuth 2.0 Client ID (Optional for OIDC SSO)
+                <label htmlFor="gcp-client" className="ledger-label">
+                  OAuth 2.0 Client ID
                 </label>
                 <input
                   id="gcp-client"
                   type="text"
+                  placeholder="123456789012-abc.apps.googleusercontent.com"
                   value={gcpClientId}
                   onChange={(e) => setGcpClientId(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
+                  className="ledger-input font-mono-tabular"
                 />
+                <p className="ledger-hint">
+                  Optional — required only for direct OIDC browser SSO.
+                </p>
               </div>
             </div>
 
             {/* Microsoft Entra ID Fields */}
-            <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/35 p-4">
+            <div className="space-y-3.5 rounded-lg border border-border bg-surface-subtle/35 p-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-semibold text-ink-primary">Microsoft Entra ID</h3>
                 {activeProvider === 'entra_id' ? (
@@ -670,54 +665,48 @@ export function IdentityPage() {
                 )}
               </div>
               <div>
-                <label
-                  htmlFor="entra-tenant"
-                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                >
+                <label htmlFor="entra-tenant" className="ledger-label">
                   Tenant ID
                 </label>
                 <input
                   id="entra-tenant"
                   type="text"
+                  placeholder="00000000-0000-0000-0000-000000000000"
                   value={entraTenantId}
                   onChange={(e) => setEntraTenantId(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
+                  className="ledger-input font-mono-tabular"
                 />
               </div>
               <div>
-                <label
-                  htmlFor="entra-client"
-                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                >
-                  App Registration Client ID
+                <label htmlFor="entra-client" className="ledger-label">
+                  Application Client ID
                 </label>
                 <input
                   id="entra-client"
                   type="text"
+                  placeholder="11111111-1111-1111-1111-111111111111"
                   value={entraClientId}
                   onChange={(e) => setEntraClientId(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
+                  className="ledger-input font-mono-tabular"
                 />
               </div>
               <div>
-                <label
-                  htmlFor="entra-issuer"
-                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                >
+                <label htmlFor="entra-issuer" className="ledger-label">
                   OIDC Issuer URL
                 </label>
                 <input
                   id="entra-issuer"
                   type="url"
+                  placeholder="https://login.microsoftonline.com/<tenant-id>/v2.0"
                   value={entraIssuerUrl}
                   onChange={(e) => setEntraIssuerUrl(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
+                  className="ledger-input font-mono-tabular"
                 />
               </div>
             </div>
 
             {/* Generic OIDC Fields */}
-            <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/35 p-4">
+            <div className="space-y-3.5 rounded-lg border border-border bg-surface-subtle/35 p-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-semibold text-ink-primary">
                   Generic OIDC (Okta / Ping / Keycloak / Auth0)
@@ -729,44 +718,37 @@ export function IdentityPage() {
                 )}
               </div>
               <div>
-                <label
-                  htmlFor="generic-oidc-issuer"
-                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                >
-                  OIDC Issuer URL (HTTPS)
+                <label htmlFor="generic-oidc-issuer" className="ledger-label">
+                  OIDC Issuer URL
                 </label>
                 <input
                   id="generic-oidc-issuer"
                   data-testid="identity-oidc-issuer"
                   type="url"
-                  placeholder="https://company.okta.com/oauth2/default"
+                  placeholder="https://idp.company.example.com/oauth2/default"
                   value={oidcIssuerUrl}
                   onChange={(e) => setOidcIssuerUrl(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
+                  className="ledger-input font-mono-tabular"
                 />
+                <p className="ledger-hint">HTTPS issuer URL serving OIDC discovery metadata.</p>
               </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
                 <div>
-                  <label
-                    htmlFor="generic-oidc-client"
-                    className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                  >
+                  <label htmlFor="generic-oidc-client" className="ledger-label">
                     OIDC Client ID
                   </label>
                   <input
                     id="generic-oidc-client"
                     data-testid="identity-oidc-client"
                     type="text"
+                    placeholder="0oa1bcdef234567890"
                     value={oidcClientId}
                     onChange={(e) => setOidcClientId(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular"
                   />
                 </div>
                 <div>
-                  <label
-                    htmlFor="generic-oidc-groups-claim"
-                    className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                  >
+                  <label htmlFor="generic-oidc-groups-claim" className="ledger-label">
                     Groups Claim Name
                   </label>
                   <input
@@ -776,14 +758,14 @@ export function IdentityPage() {
                     placeholder="groups"
                     value={oidcGroupsClaim}
                     onChange={(e) => setOidcGroupsClaim(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular"
                   />
                 </div>
               </div>
             </div>
 
             {/* Authorization Policy, Default Team & Sync Controls */}
-            <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/35 p-4">
+            <div className="space-y-3.5 rounded-lg border border-border bg-surface-subtle/35 p-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-semibold text-ink-primary">
                   Access Policy, Default Team &amp; Sync Cadence
@@ -793,39 +775,34 @@ export function IdentityPage() {
                 ) : null}
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
                 <div>
-                  <label
-                    htmlFor="idp-unmapped-policy"
-                    className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                  >
-                    Unmapped Authenticated User Policy
+                  <label htmlFor="idp-unmapped-policy" className="ledger-label">
+                    Unmapped User Policy
                   </label>
                   <select
                     id="idp-unmapped-policy"
                     data-testid="identity-unmapped-policy"
                     value={unmappedUserPolicy}
                     onChange={(e) => setUnmappedUserPolicy(e.target.value as UnmappedUserPolicy)}
-                    className="ledger-input text-xs"
+                    className="ledger-input"
                   >
                     <option value="deny">Strict: Deny unmapped users</option>
                     <option value="jit_default_team">JIT Auto-Enroll into Default Team</option>
                   </select>
+                  <p className="ledger-hint">Applies to SSO/IAP users outside mapped groups.</p>
                 </div>
 
                 <div>
-                  <label
-                    htmlFor="idp-default-team"
-                    className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                  >
-                    Default Team (JIT / Self-Registration)
+                  <label htmlFor="idp-default-team" className="ledger-label">
+                    Default Fallback Team
                   </label>
                   <select
                     id="idp-default-team"
                     data-testid="identity-default-team"
                     value={defaultTeamId}
                     onChange={(e) => setDefaultTeamId(e.target.value)}
-                    className="ledger-input text-xs"
+                    className="ledger-input"
                   >
                     <option value="">— Auto-select first active team —</option>
                     {allTeamsFlat.map((t) => (
@@ -834,16 +811,14 @@ export function IdentityPage() {
                       </option>
                     ))}
                   </select>
+                  <p className="ledger-hint">Used for JIT enrollment or self-registration.</p>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:items-end">
+              <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
                 <div>
-                  <label
-                    htmlFor="idp-sync-interval"
-                    className="mb-1 block text-[11px] font-medium text-ink-secondary"
-                  >
-                    Directory Sync Interval (Minutes)
+                  <label htmlFor="idp-sync-interval" className="ledger-label">
+                    Sync Interval (Minutes)
                   </label>
                   <input
                     id="idp-sync-interval"
@@ -852,11 +827,11 @@ export function IdentityPage() {
                     max="1440"
                     value={syncIntervalMinutes}
                     onChange={(e) => setSyncIntervalMinutes(e.target.value)}
-                    className="ledger-input font-mono-tabular text-xs"
+                    className="ledger-input font-mono-tabular"
                   />
                 </div>
 
-                <div className="space-y-2 pb-1">
+                <div className="flex min-h-[2.25rem] items-center pt-5">
                   {isStandaloneProvider(activeProvider) ? (
                     <label className="flex items-center gap-2 text-xs font-medium text-ink-primary">
                       <input
@@ -1149,10 +1124,7 @@ export function IdentityPage() {
           </div>
 
           <div>
-            <label
-              htmlFor="map-group-id"
-              className="mb-1.5 block text-xs font-medium text-ink-secondary"
-            >
+            <label htmlFor="map-group-id" className="ledger-label">
               IdP Group Object ID / Email
             </label>
             <input
@@ -1161,7 +1133,7 @@ export function IdentityPage() {
               type="text"
               list="identity-discovered-groups-list"
               required
-              placeholder="e.g. ai-sre@company.com or Entra group object ID"
+              placeholder="e.g. ai-sre@company.example.com or Entra group UUID"
               value={mapGroupId}
               onChange={(e) => {
                 const val = e.target.value;
@@ -1240,12 +1212,9 @@ export function IdentityPage() {
             </select>
           </div>
 
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
             <div>
-              <label
-                htmlFor="map-role"
-                className="mb-1.5 block text-xs font-medium text-ink-secondary"
-              >
+              <label htmlFor="map-role" className="ledger-label">
                 Assigned Role
               </label>
               <select
@@ -1262,11 +1231,8 @@ export function IdentityPage() {
               </select>
             </div>
             <div>
-              <label
-                htmlFor="map-priority"
-                className="mb-1.5 block text-xs font-medium text-ink-secondary"
-              >
-                Match Priority (Lower First)
+              <label htmlFor="map-priority" className="ledger-label">
+                Match Priority
               </label>
               <input
                 id="map-priority"
@@ -1277,6 +1243,7 @@ export function IdentityPage() {
                 onChange={(e) => setMapPriority(e.target.value)}
                 className="ledger-input font-mono-tabular"
               />
+              <p className="ledger-hint">Lower numbers evaluate first.</p>
             </div>
           </div>
         </form>

@@ -460,7 +460,7 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agy_auth_helper, "httpx", FakeHttpxModule),
         ):
             resp = await agy_auth_helper.proxy_to_enterprise_gateway(
-                "v1beta/models/gemini-3.8-flash:streamGenerateContent",
+                "v1beta/models/gemini-4-hydrogen:streamGenerateContent",
                 req,
             )
 
@@ -490,7 +490,7 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(recorder["stream"])
         self.assertEqual(
             sent["url"],
-            f"{agy_auth_helper.REMOTE_GATEWAY_URL.rstrip('/')}/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
+            f"{agy_auth_helper.REMOTE_GATEWAY_URL.rstrip('/')}/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse",
         )
         self.assertEqual(sent["headers"]["Authorization"], "Bearer sk-ephemeral-live")
         self.assertEqual(sent["headers"]["User-Agent"], "AntigravityIDE/2.4.0")
@@ -562,7 +562,7 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             resp = await agy_auth_helper.proxy_to_enterprise_gateway(
-                "v1beta/models/gemini-2.5-flash:streamGenerateContent",
+                "v1beta/models/gemini-4-hydrogen:streamGenerateContent",
                 req,
             )
             async for _ in resp.body_iterator:
@@ -613,7 +613,7 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agy_auth_helper, "httpx", fake_httpx),
         ):
             resp = await agy_auth_helper.proxy_to_enterprise_gateway(
-                "v1beta/models/gemini-2.5-pro:generateContent",
+                "v1beta/models/gemini-4-neon:generateContent",
                 req,
             )
             async for _ in resp.body_iterator:
@@ -634,13 +634,13 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
             return f"id-token-for-{audience}"
 
         gateway_paths = [
-            "v1beta/models/gemini-2.5-flash:streamGenerateContent",
-            "v1beta1/projects/p/locations/global/publishers/google/models/gemini-2.5-pro:generateContent",
+            "v1beta/models/gemini-4-hydrogen:streamGenerateContent",
+            "v1beta1/projects/p/locations/global/publishers/google/models/gemini-4-neon:generateContent",
             "v1/chat/completions",
             "key/generate",
             "chat/completions",
             "models",
-            "models/gemini-2.5-flash",
+            "models/gemini-4-hydrogen",
         ]
         control_plane_paths = [
             "",
@@ -841,7 +841,7 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agy_auth_helper, "httpx", fake_httpx),
         ):
             resp = await agy_auth_helper.proxy_to_enterprise_gateway(
-                "v1beta/models/gemini-2.5-flash:generateContent", req_placeholder
+                "v1beta/models/gemini-4-hydrogen:generateContent", req_placeholder
             )
             async for _ in resp.body_iterator:
                 pass
@@ -861,7 +861,7 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agy_auth_helper, "httpx", fake_httpx2),
         ):
             resp2 = await agy_auth_helper.proxy_to_enterprise_gateway(
-                "v1beta/models/gemini-2.5-flash:generateContent", req_goog
+                "v1beta/models/gemini-4-hydrogen:generateContent", req_goog
             )
             async for _ in resp2.body_iterator:
                 pass
@@ -885,7 +885,7 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agy_auth_helper, "httpx", fake_httpx3),
         ):
             resp3 = await agy_auth_helper.proxy_to_enterprise_gateway(
-                "v1beta/models/gemini-2.5-flash:generateContent", req_oidc
+                "v1beta/models/gemini-4-hydrogen:generateContent", req_oidc
             )
             async for _ in resp3.body_iterator:
                 pass
@@ -1006,7 +1006,7 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(agy_auth_helper, "httpx", Httpx401),
         ):
             resp = await agy_auth_helper.proxy_to_enterprise_gateway(
-                "v1beta/models/gemini-2.5-flash:generateContent",
+                "v1beta/models/gemini-4-hydrogen:generateContent",
                 FakeRequest(method="POST"),
             )
             async for _ in resp.body_iterator:
@@ -1155,12 +1155,15 @@ class TestMetadataIdentityTokenManager(unittest.IsolatedAsyncioTestCase):
 
 class TestMdmAdminSettings(unittest.TestCase):
     CALLABLE_MODELS = {
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-        "gemini-3.8-flash",
-        "gemini-3.1-flash-lite",
-        "gemini-3.1-pro-preview",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-4-carbon",
         "gemini-4-argon",
+    }
+    EXPECTED_TIERS = {
+        "flashLite": ["gemini-4-hydrogen"],
+        "flash": ["gemini-4-hydrogen"],
+        "pro": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"],
     }
 
     def test_phase1_admin_settings_valid_json(self) -> None:
@@ -1173,8 +1176,9 @@ class TestMdmAdminSettings(unittest.TestCase):
         self.assertTrue(cfg["gateway"]["url"].startswith("https://"))
         self.assertEqual(cfg["gateway"]["wireProtocol"], "genai")
         self.assertTrue(cfg["authControls"]["disableConsumerLogin"])
-        self.assertEqual(cfg["models"]["defaultModelId"], "gemini-3.8-flash")
+        self.assertEqual(cfg["models"]["defaultModelId"], "gemini-4-hydrogen")
         self.assertEqual({m["modelId"] for m in cfg["models"]["list"]}, self.CALLABLE_MODELS)
+        self.assertEqual(cfg["models"]["tiers"], self.EXPECTED_TIERS)
 
     def test_phase2_admin_settings_valid_json_and_targets_loopback(self) -> None:
         phase2_path = MDM_DIR / "admin_settings.phase2.json"
@@ -1187,7 +1191,9 @@ class TestMdmAdminSettings(unittest.TestCase):
         self.assertEqual(cfg["gateway"]["wireProtocol"], "genai")
         self.assertTrue(cfg["gateway"].get("apiKey"))
         self.assertTrue(cfg["authControls"]["disableConsumerLogin"])
+        self.assertEqual(cfg["models"]["defaultModelId"], "gemini-4-hydrogen")
         self.assertEqual({m["modelId"] for m in cfg["models"]["list"]}, self.CALLABLE_MODELS)
+        self.assertEqual(cfg["models"]["tiers"], self.EXPECTED_TIERS)
         self.assertEqual(
             cfg["gateway"]["customHeaders"]["X-Enterprise-Deployment"],
             "phase2-loopback-sso",

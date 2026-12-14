@@ -53,7 +53,7 @@ const WORKSPACE_META: Record<WorkspaceId, { title: string; subtitle: string }> =
   models: {
     title: 'Model Catalog & Pricing',
     subtitle:
-      'Control enabled Vertex AI Model Garden endpoints, micro-USD token rates, and 90% Flash fallback routing.',
+      'Manage Gemini 4 1P and 3P Vertex AI Model Garden rates, live gateway probes, and 90% Gemini 4 Hydrogen fallback routing.',
   },
   topups: {
     title: 'Top-Up Approvals',
@@ -140,6 +140,7 @@ export function App() {
   const [mode, setMode] = useState<AppMode>(initial.mode);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>(initial.workspace);
   const [hierarchyFilter, setHierarchyFilter] = useState<'all' | BudgetStatus>('all');
+  const [auditInitialPlane, setAuditInitialPlane] = useState<'finops' | 'soc' | 'alerts'>('finops');
   const [pendingTopupsCount, setPendingTopupsCount] = useState(0);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -202,7 +203,8 @@ export function App() {
   const isDeveloperLocked = userRole === 'developer' || isUnenrolledIap;
   const isOrgAdmin = userRole === 'org_admin';
   const canAccessOpsConsole = !isDeveloperLocked;
-  const showSimulator = capabilities?.enableGatewaySimulator !== false;
+  const isLiveGateway = capabilities?.liveGatewayConnected === true;
+  const showSimulator = isLiveGateway || capabilities?.enableGatewaySimulator !== false;
   const canViewIdentity =
     !isAuthenticated || userRole === 'org_admin' || userRole === 'bu_admin';
 
@@ -258,6 +260,7 @@ export function App() {
     canAccessOpsConsole,
     effectiveMode,
     effectiveWorkspace,
+    isLiveGateway,
   ]);
 
   // Keep browser title & URL synchronized when inside main shell
@@ -271,10 +274,14 @@ export function App() {
     ) {
       return;
     }
+    const workspaceTitle =
+      effectiveWorkspace === 'simulator' && isLiveGateway
+        ? 'Live LLM Console'
+        : WORKSPACE_META[effectiveWorkspace].title;
     const title =
       effectiveMode === 'portal'
         ? 'Developer Self-Serve Portal — Antigravity'
-        : `${WORKSPACE_META[effectiveWorkspace].title} — Antigravity FinOps`;
+        : `${workspaceTitle} — Antigravity FinOps`;
     document.title = title;
 
     const url = new URL(window.location.href);
@@ -297,6 +304,7 @@ export function App() {
     showOnboardingWizard,
     effectiveMode,
     effectiveWorkspace,
+    isLiveGateway,
   ]);
 
   async function handleAuthenticated(session: AuthSessionResponse) {
@@ -358,6 +366,7 @@ export function App() {
 
   function handleSelectWorkspace(ws: WorkspaceId) {
     if (ws !== 'hierarchy') setHierarchyFilter('all');
+    if (ws !== 'audit') setAuditInitialPlane('finops');
     if (ws === 'simulator' && !showSimulator) return;
     if (ws === 'identity' && !canViewIdentity) return;
     setMode('admin');
@@ -366,11 +375,17 @@ export function App() {
 
   function handleOverviewNavigate(
     ws: 'hierarchy' | 'topups' | 'simulator' | 'audit' | 'ops',
-    opts?: { hierarchyStatusFilter?: 'alert' | 'downgraded' | 'blocked' },
+    opts?: {
+      hierarchyStatusFilter?: 'alert' | 'downgraded' | 'blocked';
+      auditPlane?: 'finops' | 'soc' | 'alerts';
+    },
   ) {
     if (ws === 'simulator' && !showSimulator) return;
     if (ws === 'hierarchy' && opts?.hierarchyStatusFilter) {
       setHierarchyFilter(opts.hierarchyStatusFilter);
+    }
+    if (ws === 'audit') {
+      setAuditInitialPlane(opts?.auditPlane ?? 'finops');
     }
     setMode('admin');
     setActiveWorkspace(ws);
@@ -383,7 +398,13 @@ export function App() {
           subtitle:
             'Inspect your personal & team quotas, generate expiring Phase 1 virtual keys, or configure the Phase 2 loopback OIDC helper.',
         }
-      : WORKSPACE_META[effectiveWorkspace];
+      : effectiveWorkspace === 'simulator' && isLiveGateway
+        ? {
+            title: 'Live LLM Console',
+            subtitle:
+              'Execute real Vertex AI inference through the LiteLLM Enterprise Gateway, live 5-scope Redis budgets, and Model Armor SDP.',
+          }
+        : WORKSPACE_META[effectiveWorkspace];
 
   const transitionKey = effectiveMode === 'portal' ? 'portal' : effectiveWorkspace;
 
@@ -531,6 +552,11 @@ export function App() {
                   </p>
                 </div>
                 <div className="hidden shrink-0 items-center gap-2 sm:flex">
+                  {isLiveGateway ? (
+                    <span className="rounded border border-status-healthy-border bg-status-healthy-bg px-2 py-1 font-mono-tabular text-[10.5px] font-semibold text-status-healthy">
+                      LIVE GATEWAY
+                    </span>
+                  ) : null}
                   {capabilities?.telemetrySource === 'bigquery' ? (
                     <span className="rounded border border-status-healthy-border bg-status-healthy-bg px-2 py-1 font-mono-tabular text-[10.5px] font-semibold text-status-healthy">
                       LIVE BIGQUERY
@@ -575,6 +601,7 @@ export function App() {
                       <HierarchyPage initialStatusFilter={hierarchyFilter} />
                     ) : effectiveWorkspace === 'simulator' && showSimulator ? (
                       <SimulatorPage
+                        capabilities={capabilities}
                         onJumpToTopUps={() => {
                           setMode('admin');
                           setActiveWorkspace('topups');
@@ -583,7 +610,10 @@ export function App() {
                     ) : effectiveWorkspace === 'models' ? (
                       <ModelsPage />
                     ) : effectiveWorkspace === 'topups' ? (
-                      <TopUpsPage onPendingCountChange={setPendingTopupsCount} />
+                      <TopUpsPage
+                        operatorEmail={whoAmI?.user?.email}
+                        onPendingCountChange={setPendingTopupsCount}
+                      />
                     ) : effectiveWorkspace === 'identity' ? (
                       <IdentityPage />
                     ) : effectiveWorkspace === 'ops' ? (
@@ -596,7 +626,11 @@ export function App() {
                         onResetOnboarding={handleResetOnboarding}
                       />
                     ) : (
-                      <AuditLogsPage capabilities={capabilities} userRole={userRole} />
+                      <AuditLogsPage
+                        capabilities={capabilities}
+                        userRole={userRole}
+                        initialPlane={auditInitialPlane}
+                      />
                     )}
                   </motion.div>
                 </AnimatePresence>

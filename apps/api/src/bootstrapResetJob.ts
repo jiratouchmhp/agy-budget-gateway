@@ -13,6 +13,9 @@ const SCOPED_REDIS_PREFIXES = [
   'agy:spend:',
   'agy:inflight:',
   'agy:alerted:',
+  'agy:model:',
+  'agy:ops:',
+  'agy:alerts:',
 ] as const;
 
 export interface BootstrapResetJobResult extends BootstrapProductionResult {

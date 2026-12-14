@@ -189,6 +189,10 @@ export class BigQueryTelemetryService {
     return this.finopsTable;
   }
 
+  public get finopsProjectId(): string | null {
+    return this.finopsTable ? this.finopsTable.split('.')[0] || null : null;
+  }
+
   public get socTableFqn(): string {
     return this.socTable;
   }
@@ -647,6 +651,147 @@ export class BigQueryTelemetryService {
     });
 
     return { events, total };
+  }
+
+  /**
+   * Looks up a single real FinOps usage event by `trace_id` (or `request_id` fallback)
+   * from BigQuery Plane A so trace drawers render live Gateway telemetry even when local SQL
+   * has no local simulator spans.
+   */
+  public async getEventByTraceId(traceId: string): Promise<FinOpsEvent | null> {
+    if (!this.finopsTable || !traceId.trim()) return null;
+    const projectId = this.finopsTable.split('.')[0];
+    const sql = `
+      SELECT
+        FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
+        request_id,
+        COALESCE(trace_id, '') AS trace_id,
+        org_id,
+        bu_id,
+        team_id,
+        user_id,
+        user_email,
+        COALESCE(client_surface, 'antigravity') AS client_surface,
+        requested_model,
+        served_model,
+        budget_action,
+        triggered_scope,
+        COALESCE(input_tokens, 0) AS input_tokens,
+        COALESCE(cached_input_tokens, 0) AS cached_input_tokens,
+        COALESCE(output_tokens, 0) AS output_tokens,
+        COALESCE(thinking_tokens, 0) AS thinking_tokens,
+        COALESCE(estimated_usd, 0) AS estimated_usd,
+        COALESCE(latency_ms, 0) AS latency_ms,
+        COALESCE(http_status, 200) AS http_status
+      FROM \`${this.finopsTable}\`
+      WHERE trace_id = @traceId OR request_id = @traceId
+      ORDER BY event_ts DESC
+      LIMIT 1
+    `;
+    const rows = await this.runQuery(projectId, sql, [
+      {
+        name: 'traceId',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: traceId.trim() },
+      },
+    ]);
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    const requestId = toStr(r.request_id);
+    const servedModel = toStr(r.served_model);
+    const requestedModel = toStr(r.requested_model);
+    const budgetAction = toStr(r.budget_action, 'ALLOW') as BudgetDecision;
+    const inputTokens = toNum(r.input_tokens);
+    const cachedInputTokens = toNum(r.cached_input_tokens);
+    const outputTokens = toNum(r.output_tokens);
+    const thinkingTokens = toNum(r.thinking_tokens);
+    const estimatedUsd = toNum(r.estimated_usd);
+    const cacheSavingsUsd = computeCostBreakdown({
+      modelId: servedModel,
+      inputTokens,
+      cachedTokens: cachedInputTokens,
+      outputTokens,
+      thinkingTokens,
+    }).cacheSavingsUsd;
+
+    return {
+      eventId: `evt-${requestId}`,
+      requestId,
+      traceId: toStr(r.trace_id) || traceId.trim(),
+      eventTs: parseBqTimestamp(r.event_ts),
+      orgId: toStr(r.org_id),
+      buId: toStr(r.bu_id),
+      teamId: toStr(r.team_id),
+      userId: toStr(r.user_id),
+      userEmail: toStr(r.user_email),
+      clientSurface: toStr(r.client_surface, 'antigravity'),
+      requestedModel,
+      servedModel,
+      provider: inferModelProvider(servedModel),
+      budgetAction,
+      triggeredScope: toNullStr(r.triggered_scope) as EnforcementScope | null,
+      wasDowngraded: budgetAction === 'DOWNGRADE',
+      inputTokens,
+      cachedInputTokens,
+      outputTokens,
+      thinkingTokens,
+      costMicroUsd: usdToMicroUsd(estimatedUsd),
+      estimatedUsd,
+      cacheSavingsUsd,
+      latencyMs: toNum(r.latency_ms),
+      httpStatus: toNum(r.http_status, 200),
+    };
+  }
+
+  public async getSocAuditByTraceId(traceId: string): Promise<SocAuditEvent | null> {
+    if (!this.socTable || !traceId.trim()) return null;
+    const projectId = this.socTable.split('.')[0];
+    const sql = `
+      SELECT
+        FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
+        request_id,
+        COALESCE(trace_id, '') AS trace_id,
+        user_email,
+        bu_id,
+        team_id,
+        served_model,
+        COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
+        COALESCE(redacted_prompt_json, '[]') AS redacted_prompt_json,
+        COALESCE(redacted_response_text, '') AS redacted_response_text,
+        client_ip_hash
+      FROM \`${this.socTable}\`
+      WHERE trace_id = @traceId OR request_id = @traceId
+      ORDER BY event_ts DESC
+      LIMIT 1
+    `;
+    const rows = await this.runQuery(projectId, sql, [
+      {
+        name: 'traceId',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: traceId.trim() },
+      },
+    ]);
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    const requestId = toStr(r.request_id);
+    const verdict = toStr(r.model_armor_verdict, 'PASS') as ModelArmorVerdict;
+    const redactedPromptJson = toStr(r.redacted_prompt_json, '[]');
+    const redactedResponseText = toStr(r.redacted_response_text, '');
+    return {
+      auditId: `aud-${requestId}`,
+      requestId,
+      traceId: toStr(r.trace_id) || traceId.trim(),
+      eventTs: parseBqTimestamp(r.event_ts),
+      userEmail: toStr(r.user_email),
+      buId: toStr(r.bu_id),
+      teamId: toStr(r.team_id),
+      servedModel: toStr(r.served_model),
+      modelArmorVerdict: verdict,
+      detectedFindings: inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
+      redactedPromptJson,
+      redactedResponseText,
+      clientIpHash: toNullStr(r.client_ip_hash),
+    };
   }
 
   public async listSocAuditEvents(filter?: {

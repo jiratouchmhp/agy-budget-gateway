@@ -101,18 +101,46 @@
 
   .ledger-input {
     width: 100%;
+    min-width: 0;
+    min-height: 2.25rem;
     background-color: var(--color-surface);
     border: 1px solid var(--color-border);
     border-radius: 7px;
-    padding: 0.475rem 0.75rem;
-    font-size: 0.875rem;
+    padding: 0.45rem 0.75rem;
+    font-size: 0.8125rem;
     line-height: 1.25rem;
     color: var(--color-ink-primary);
-    transition: border-color 140ms ease, box-shadow 140ms ease;
+    transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+  }
+
+  textarea.ledger-input {
+    min-height: 4.75rem;
+    padding-top: 0.55rem;
+    padding-bottom: 0.55rem;
+  }
+
+  .ledger-label {
+    display: block;
+    margin-bottom: 0.375rem;
+    font-size: 0.75rem;
+    line-height: 1rem;
+    font-weight: 500;
+    color: var(--color-ink-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ledger-hint {
+    margin-top: 0.25rem;
+    font-size: 0.6875rem;
+    line-height: 1rem;
+    color: var(--color-ink-muted);
   }
 
   .ledger-input::placeholder {
     color: var(--color-ink-muted);
+    opacity: 0.85;
   }
 
   .ledger-input:hover:not(:disabled) {
@@ -122,7 +150,7 @@
   .ledger-input:focus {
     outline: none;
     border-color: var(--color-accent);
-    box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12);
+    box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
   }
 
   .ledger-input:disabled {

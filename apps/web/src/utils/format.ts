@@ -5,13 +5,48 @@
 
 export function formatCurrency(usd: number | null | undefined, decimals?: number): string {
   const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
-  const resolvedDecimals =
-    decimals !== undefined ? decimals : Math.abs(safe) > 0 && Math.abs(safe) < 1 ? 4 : 2;
+  let resolvedDecimals: number;
+  if (decimals !== undefined) {
+    resolvedDecimals = decimals;
+  } else if (Math.abs(safe) > 0 && Math.abs(safe) < 1) {
+    const abs = Math.abs(safe);
+    if (abs < 0.01 || Math.round(abs * 10_000) % 10 !== 0) {
+      resolvedDecimals = 4;
+    } else if (Math.round(abs * 1_000) % 10 !== 0) {
+      resolvedDecimals = 3;
+    } else {
+      resolvedDecimals = 2;
+    }
+  } else {
+    resolvedDecimals = 2;
+  }
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
     currency: 'USD',
     minimumFractionDigits: resolvedDecimals,
     maximumFractionDigits: resolvedDecimals,
+  }).format(safe);
+}
+
+/**
+ * Formats USD-per-1M-token model catalog rates with sub-cent precision:
+ * preserves 3 decimals when the 3rd decimal is non-zero (e.g. $0.075),
+ * 4 decimals if needed (e.g. $0.0025), and clean 2 decimals otherwise ($0.01, $1.50, $20.00).
+ */
+export function formatModelRate(usd: number | null | undefined): string {
+  const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
+  const abs = Math.abs(safe);
+  let decimals = 2;
+  if (Math.round(abs * 10_000) % 10 !== 0) {
+    decimals = 4;
+  } else if (Math.round(abs * 1_000) % 10 !== 0) {
+    decimals = 3;
+  }
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
   }).format(safe);
 }
 

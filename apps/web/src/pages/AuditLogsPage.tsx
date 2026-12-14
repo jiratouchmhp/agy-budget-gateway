@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import type {
+  BudgetAlertEvent,
   BudgetDecision,
   FinOpsEvent,
   ModelArmorVerdict,
@@ -9,6 +10,8 @@ import type {
 } from '@agy/shared';
 import {
   Activity,
+  Bell,
+  Check,
   ChevronDown,
   ChevronRight,
   Database,
@@ -18,22 +21,31 @@ import {
   ShieldCheck,
   ShieldOff,
 } from 'lucide-react';
-import { ApiError, getFinOpsLogs, getSocLogs } from '../api/client';
+import {
+  ApiError,
+  acknowledgeBudgetAlert,
+  getBudgetAlerts,
+  getFinOpsLogs,
+  getSocLogs,
+} from '../api/client';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import {
   BudgetDecisionTag,
   ModelArmorVerdictTag,
   StatusTag,
 } from '../components/StatusTag';
+import { useToast } from '../components/ToastProvider';
 import { TraceWaterfallDrawer } from '../components/TraceWaterfallDrawer';
 import {
   formatCurrency,
   formatDateTime,
   formatLatency,
+  formatScopeLabel,
   formatTokens,
 } from '../utils/format';
 
-type AuditPlane = 'finops' | 'soc';
+type AuditPlane = 'finops' | 'soc' | 'alerts';
+type AlertAckFilter = 'all' | 'unacked' | 'acked';
 
 const REDACTION_TOKEN_REGEX = /(\[[A-Z0-9_]+_REDACTED\])/g;
 
@@ -60,28 +72,58 @@ function HighlightedRedactedText({ text }: { text: string }) {
 interface AuditLogsPageProps {
   capabilities?: OpsCapabilities | null;
   userRole?: UserRole | null;
+  initialPlane?: AuditPlane;
 }
 
-export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
-  const [plane, setPlane] = useState<AuditPlane>('finops');
+export function AuditLogsPage({
+  capabilities,
+  userRole,
+  initialPlane = 'finops',
+}: AuditLogsPageProps) {
+  const { pushToast } = useToast();
+  const [plane, setPlane] = useState<AuditPlane>(initialPlane);
   const [finopsEvents, setFinopsEvents] = useState<FinOpsEvent[]>([]);
   const [socEvents, setSocEvents] = useState<SocAuditEvent[]>([]);
+  const [alerts, setAlerts] = useState<BudgetAlertEvent[]>([]);
+  const [unackedCount, setUnackedCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [socForbidden, setSocForbidden] = useState(false);
+  const [ackingAlertId, setAckingAlertId] = useState<string | null>(null);
 
   // Filters
   const [search, setSearch] = useState('');
   const [actionFilter, setActionFilter] = useState<'' | BudgetDecision>('');
   const [verdictFilter, setVerdictFilter] = useState<'' | ModelArmorVerdict>('');
+  const [alertAckFilter, setAlertAckFilter] = useState<AlertAckFilter>('all');
   const [expandedSocIds, setExpandedSocIds] = useState<Record<string, boolean>>({});
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
 
+  useEffect(() => {
+    setPlane(initialPlane);
+  }, [initialPlane]);
+
   const isBigQueryLive = capabilities?.telemetrySource === 'bigquery';
+  const isLiveGateway = capabilities?.liveGatewayConnected === true;
   const socDisabledByConfig = capabilities?.socViewerEnabled === false;
-  const simulatorEnabled = capabilities?.enableGatewaySimulator !== false;
+  const consoleEnabled = isLiveGateway || capabilities?.enableGatewaySimulator !== false;
   const roleDeniedSoc =
     Boolean(userRole) && userRole !== 'org_admin' && userRole !== 'bu_admin';
+
+  // Fetch unacknowledged alert badge quietly on mount
+  useEffect(() => {
+    let active = true;
+    getBudgetAlerts({ limit: 100, acknowledged: false })
+      .then((res) => {
+        if (active) setUnackedCount(res.alerts.length);
+      })
+      .catch(() => {
+        // Non-fatal badge lookup
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const loadLogs = useCallback(
     async (silent = false) => {
@@ -111,7 +153,7 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
             limit: 120,
           });
           setFinopsEvents(rows);
-        } else {
+        } else if (plane === 'soc') {
           const rows = await getSocLogs({
             search: search.trim() || undefined,
             verdict: verdictFilter || undefined,
@@ -123,19 +165,50 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
               Object.keys(prev).length > 0 ? prev : { [rows[0].auditId]: true },
             );
           }
+        } else {
+          const res = await getBudgetAlerts({
+            limit: 150,
+            acknowledged:
+              alertAckFilter === 'all'
+                ? undefined
+                : alertAckFilter === 'acked',
+          });
+          const q = search.trim().toLowerCase();
+          const filteredAlerts = q
+            ? res.alerts.filter((a) =>
+                [a.scopeName, a.scopeId, a.requestedModel, a.userEmail ?? '', a.actionTaken]
+                  .join(' ')
+                  .toLowerCase()
+                  .includes(q),
+              )
+            : res.alerts;
+          setAlerts(filteredAlerts);
+          if (alertAckFilter === 'all') {
+            setUnackedCount(res.alerts.filter((a) => !a.acknowledged).length);
+          } else if (alertAckFilter === 'unacked') {
+            setUnackedCount(res.alerts.length);
+          }
         }
       } catch (err) {
         if (plane === 'soc' && err instanceof ApiError && err.status === 403) {
           setSocForbidden(true);
           setSocEvents([]);
         } else {
-          setError(err instanceof Error ? err.message : 'Failed to load audit logs');
+          setError(err instanceof Error ? err.message : 'Failed to load observability records');
         }
       } finally {
         setLoading(false);
       }
     },
-    [plane, search, actionFilter, verdictFilter, socDisabledByConfig, roleDeniedSoc],
+    [
+      plane,
+      search,
+      actionFilter,
+      verdictFilter,
+      alertAckFilter,
+      socDisabledByConfig,
+      roleDeniedSoc,
+    ],
   );
 
   useEffect(() => {
@@ -145,6 +218,33 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
     return () => window.clearTimeout(timer);
   }, [loadLogs]);
 
+  async function handleAckAlert(alert: BudgetAlertEvent) {
+    setAckingAlertId(alert.alertId);
+    try {
+      await acknowledgeBudgetAlert(alert.alertId);
+      setAlerts((prev) =>
+        prev.map((a) => (a.alertId === alert.alertId ? { ...a, acknowledged: true } : a)),
+      );
+      setUnackedCount((c) => Math.max(0, c - 1));
+      pushToast({
+        variant: 'success',
+        title: `Acknowledged ${alert.thresholdPct}% alert for ${alert.scopeName}`,
+        description: 'Persisted across SQL ledger and live Gateway Redis alert store.',
+      });
+      if (alertAckFilter === 'unacked') {
+        void loadLogs(true);
+      }
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Acknowledge failed',
+        description: err instanceof Error ? err.message : 'Unable to acknowledge alert',
+      });
+    } finally {
+      setAckingAlertId(null);
+    }
+  }
+
   return (
     <div className="space-y-5" data-testid="audit-logs-page">
       {/* Split-Plane Switcher + Search/Filter Toolbar */}
@@ -152,7 +252,7 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
         <div
           role="tablist"
           aria-label="Observability split plane"
-          className="inline-flex rounded-lg border border-border bg-surface-subtle p-0.5"
+          className="inline-flex flex-wrap rounded-lg border border-border bg-surface-subtle p-0.5"
         >
           <button
             type="button"
@@ -161,13 +261,13 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
             role="tab"
             aria-selected={plane === 'finops'}
             onClick={() => setPlane('finops')}
-            className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
               plane === 'finops'
                 ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
                 : 'text-ink-secondary hover:text-ink-primary'
             }`}
           >
-            FinOps Metadata Ledger (No Prompts)
+            FinOps Ledger
           </button>
           <button
             type="button"
@@ -176,14 +276,35 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
             role="tab"
             aria-selected={plane === 'soc'}
             onClick={() => setPlane('soc')}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
               plane === 'soc'
                 ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
                 : 'text-ink-secondary hover:text-ink-primary'
             }`}
           >
             <Lock className="h-3 w-3 text-status-alert" />
-            SOC Prompt Audit (CMEK Restricted)
+            SOC Prompt Audit
+          </button>
+          <button
+            type="button"
+            id="audit-plane-alerts"
+            data-testid="audit-plane-alerts"
+            role="tab"
+            aria-selected={plane === 'alerts'}
+            onClick={() => setPlane('alerts')}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              plane === 'alerts'
+                ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                : 'text-ink-secondary hover:text-ink-primary'
+            }`}
+          >
+            <Bell className="h-3 w-3 text-status-alert" />
+            Gateway Alerts
+            {unackedCount > 0 ? (
+              <span className="rounded border border-status-alert-border bg-status-alert-bg px-1.5 py-0 font-mono-tabular text-[10px] font-semibold text-status-alert">
+                {unackedCount}
+              </span>
+            ) : null}
           </button>
         </div>
 
@@ -197,11 +318,13 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
               placeholder={
                 plane === 'finops'
                   ? 'Filter user, model, request ID…'
-                  : 'Filter user, finding, prompt…'
+                  : plane === 'soc'
+                    ? 'Filter user, finding, prompt…'
+                    : 'Filter scope, user, model…'
               }
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="ledger-input py-1.5 pl-8.5 text-xs"
+              className="ledger-input h-9 pl-8.5 text-xs"
             />
           </div>
 
@@ -211,25 +334,37 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
               aria-label="Filter by budget action"
               value={actionFilter}
               onChange={(e) => setActionFilter(e.target.value as '' | BudgetDecision)}
-              className="ledger-input w-40 py-1.5 text-xs"
+              className="ledger-input h-9 w-40 py-1 text-xs"
             >
               <option value="">All Decisions</option>
               <option value="ALLOW">ALLOW</option>
               <option value="DOWNGRADE">DOWNGRADE</option>
               <option value="BLOCK">BLOCK 429</option>
             </select>
-          ) : (
+          ) : plane === 'soc' ? (
             <select
               id="audit-verdict-filter"
               aria-label="Filter by Model Armor verdict"
               value={verdictFilter}
               onChange={(e) => setVerdictFilter(e.target.value as '' | ModelArmorVerdict)}
-              className="ledger-input w-40 py-1.5 text-xs"
+              className="ledger-input h-9 w-40 py-1 text-xs"
             >
               <option value="">All Verdicts</option>
               <option value="MASKED">SDP MASKED</option>
               <option value="BLOCKED">BLOCKED</option>
               <option value="PASS">PASS</option>
+            </select>
+          ) : (
+            <select
+              id="audit-alerts-filter"
+              aria-label="Filter by alert status"
+              value={alertAckFilter}
+              onChange={(e) => setAlertAckFilter(e.target.value as AlertAckFilter)}
+              className="ledger-input h-9 w-44 py-1 text-xs"
+            >
+              <option value="all">All Alerts</option>
+              <option value="unacked">Unacknowledged Only</option>
+              <option value="acked">Acknowledged</option>
             </select>
           )}
 
@@ -237,7 +372,7 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
             type="button"
             id="audit-refresh-btn"
             onClick={() => void loadLogs(false)}
-            className="ledger-btn-secondary py-1.5"
+            className="ledger-btn-secondary h-9 py-1"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             Refresh
@@ -252,8 +387,8 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
             <ShieldCheck className="h-4 w-4 shrink-0 text-accent" />
             <span>
               <strong className="font-semibold text-ink-primary">Plane A (BigQuery ag_finops):</strong>{' '}
-              Strictly metadata-only telemetry. Zero prompt or response payloads are stored or
-              exposed to FinOps or Engineering Managers.
+              Metadata-only FinOps ledger (zero prompt bodies). Click any row to open its OTel
+              waterfall and Google Cloud Trace link.
             </span>
           </div>
           <div className="flex items-center gap-1.5" data-testid="audit-telemetry-source-badge">
@@ -265,7 +400,7 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
             />
           </div>
         </div>
-      ) : (
+      ) : plane === 'soc' ? (
         <div
           data-testid="soc-separation-notice"
           className="flex flex-wrap items-start justify-between gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-4 py-3 text-xs text-ink-primary"
@@ -283,9 +418,23 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
               </p>
             </div>
           </div>
-          {isBigQueryLive ? (
-            <StatusTag label="Live BigQuery" tone="healthy" mono />
-          ) : null}
+          {isBigQueryLive ? <StatusTag label="Live BigQuery" tone="healthy" mono /> : null}
+        </div>
+      ) : (
+        <div
+          data-testid="alerts-source-notice"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary"
+        >
+          <div className="flex items-center gap-2.5">
+            <Bell className="h-4 w-4 shrink-0 text-status-alert" />
+            <span>
+              <strong className="font-semibold text-ink-primary">Live Gateway Threshold Alerts:</strong>{' '}
+              Merges real-time Redis alerts (
+              <code className="font-mono-tabular text-ink-primary">agy:alerts:recent</code>) and SQL
+              audit records across 70%, 85%, 90% downgrade, and 100% hard-stop events.
+            </span>
+          </div>
+          <StatusTag label="LIVE REDIS + SQL" tone="healthy" mono />
         </div>
       )}
 
@@ -300,25 +449,25 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
             <EmptyState
               title="No FinOps metadata events match"
               description={
-                simulatorEnabled
-                  ? 'Clear search filters or send a live request in the Simulator.'
+                consoleEnabled
+                  ? `Clear search filters or send a request in the ${isLiveGateway ? 'Live LLM Console' : 'Live Simulator'}.`
                   : 'Clear search filters or send your first gateway request via Antigravity CLI.'
               }
             />
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-xs">
+              <table className="w-full min-w-[960px] border-collapse text-left text-xs">
                 <thead>
                   <tr>
-                    <th className="ledger-th px-2.5">Timestamp</th>
-                    <th className="ledger-th px-2.5">User</th>
-                    <th className="ledger-th px-2.5">BU / Team</th>
-                    <th className="ledger-th px-2.5">Requested → Served</th>
-                    <th className="ledger-th px-2.5">Action</th>
-                    <th className="ledger-th px-2.5 text-right">Tokens / Cached</th>
-                    <th className="ledger-th px-2.5 text-right">USD</th>
-                    <th className="ledger-th px-2.5 text-right">Latency</th>
-                    <th className="ledger-th px-2.5 text-right">Trace</th>
+                    <th className="ledger-th">Timestamp</th>
+                    <th className="ledger-th">User</th>
+                    <th className="ledger-th">BU / Team</th>
+                    <th className="ledger-th">Requested → Served</th>
+                    <th className="ledger-th">Action</th>
+                    <th className="ledger-th text-right">Tokens / Cached</th>
+                    <th className="ledger-th text-right">Cost</th>
+                    <th className="ledger-th text-right">Latency</th>
+                    <th className="ledger-th text-right">Trace</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
@@ -326,12 +475,13 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
                     <tr
                       key={ev.eventId}
                       data-testid={`finops-row-${ev.eventId}`}
-                      className="transition-colors hover:bg-surface-hover"
+                      onClick={() => setSelectedTraceId(ev.traceId)}
+                      className="cursor-pointer transition-colors hover:bg-surface-hover"
                     >
-                      <td className="px-2.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
+                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
                         {formatDateTime(ev.eventTs)}
                       </td>
-                      <td className="max-w-[210px] px-2.5 py-2.5">
+                      <td className="max-w-[220px] px-3.5 py-2.5">
                         <p className="truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary">
                           {ev.userEmail}
                         </p>
@@ -339,11 +489,11 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
                           {ev.clientSurface} · HTTP {ev.httpStatus}
                         </p>
                       </td>
-                      <td className="px-2.5 py-2.5 font-mono-tabular text-[11px] whitespace-nowrap">
+                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] whitespace-nowrap">
                         <p className="text-ink-primary">{ev.buId}</p>
                         <p className="text-[10.5px] text-ink-muted">{ev.teamId}</p>
                       </td>
-                      <td className="px-2.5 py-2.5 font-mono-tabular text-[11.5px] whitespace-nowrap">
+                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11.5px] whitespace-nowrap">
                         {ev.wasDowngraded ? (
                           <div className="flex flex-col leading-tight">
                             <span className="text-[10.5px] text-ink-muted line-through">
@@ -358,10 +508,10 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
                           <span className="text-ink-primary">{ev.servedModel}</span>
                         )}
                       </td>
-                      <td className="px-2.5 py-2.5 whitespace-nowrap">
+                      <td className="px-3.5 py-2.5 whitespace-nowrap">
                         <BudgetDecisionTag decision={ev.budgetAction} />
                       </td>
-                      <td className="px-2.5 py-2.5 text-right font-mono-tabular text-[11px] whitespace-nowrap">
+                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-[11px] whitespace-nowrap">
                         <div className="text-ink-primary">
                           {formatTokens(ev.inputTokens + ev.outputTokens)}
                         </div>
@@ -371,19 +521,22 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
                           </div>
                         ) : null}
                       </td>
-                      <td className="px-2.5 py-2.5 text-right font-mono-tabular font-semibold text-ink-primary whitespace-nowrap">
+                      <td className="px-3.5 py-2.5 text-right font-mono-tabular font-semibold text-ink-primary whitespace-nowrap">
                         {formatCurrency(ev.estimatedUsd, 4)}
                       </td>
-                      <td className="px-2.5 py-2.5 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
+                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
                         {formatLatency(ev.latencyMs)}
                       </td>
-                      <td className="px-2.5 py-2.5 text-right whitespace-nowrap">
+                      <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
                         <button
                           type="button"
                           id={`view-trace-${ev.eventId}`}
                           data-testid={`view-trace-${ev.eventId}`}
-                          onClick={() => setSelectedTraceId(ev.traceId)}
-                          className="inline-flex items-center gap-1 rounded border border-border bg-surface px-2 py-1 font-mono-tabular text-[11px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedTraceId(ev.traceId);
+                          }}
+                          className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2.5 font-mono-tabular text-[11px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle"
                         >
                           <Activity className="h-3 w-3" />
                           Trace
@@ -396,7 +549,7 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
             </div>
           )}
         </section>
-      ) : (
+      ) : plane === 'soc' ? (
         /* Plane B: SOC Redacted Prompt Inspection Cards */
         <section className="space-y-3" data-testid="soc-audit-list">
           {socDisabledByConfig ? (
@@ -412,8 +565,8 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
                   SOC Prompt Audit Viewer Disabled
                 </h3>
                 <p className="mt-1 max-w-xl text-xs leading-relaxed text-ink-secondary">
-                  Plane B BigQuery SOC prompt viewing is disabled in this environment
-                  (<code className="font-mono-tabular">socViewerEnabled=false</code>). Only Plane A
+                  Plane B BigQuery SOC prompt viewing is disabled in this environment (
+                  <code className="font-mono-tabular">socViewerEnabled=false</code>). Only Plane A
                   metadata-only FinOps telemetry is queried by the Control Plane.
                 </p>
               </div>
@@ -437,7 +590,7 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
                   Separation-of-duties policy restricts Plane B redacted prompt audit records to{' '}
                   <code className="font-mono-tabular">org_admin</code> and{' '}
                   <code className="font-mono-tabular">bu_admin</code> accounts. Switch back to the
-                  Plane A FinOps Metadata Ledger to inspect spend, model mix, and token metrics.
+                  Plane A FinOps Ledger to inspect spend, model mix, and token metrics.
                 </p>
               </div>
             </div>
@@ -446,9 +599,9 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
               <EmptyState
                 title="No SOC audit records match"
                 description={
-                  simulatorEnabled
-                    ? 'Run the PII / Secret DLP Test preset in the Live Simulator to generate a masked Model Armor SDP record.'
-                    : 'Model Armor SDP audit entries will appear here automatically once live traffic passes through the gateway.'
+                  consoleEnabled
+                    ? `Run the Model Armor SDP masking preset in the ${isLiveGateway ? 'Live LLM Console' : 'Live Simulator'} to generate a redacted audit entry.`
+                    : 'Model Armor SDP audit entries appear here automatically once live traffic passes through the gateway.'
                 }
               />
             </div>
@@ -498,7 +651,7 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
                       <button
                         type="button"
                         onClick={() => setSelectedTraceId(item.traceId)}
-                        className="inline-flex items-center gap-1 rounded border border-border bg-surface px-2 py-1 font-mono-tabular text-[11px] font-medium text-accent hover:border-accent"
+                        className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2.5 font-mono-tabular text-[11px] font-medium text-accent hover:border-accent"
                       >
                         <Activity className="h-3 w-3" />
                         Trace
@@ -529,6 +682,106 @@ export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
                 </article>
               );
             })
+          )}
+        </section>
+      ) : (
+        /* Live Gateway Budget Alerts Ledger (SQL + Redis agy:alerts:recent) */
+        <section className="ledger-surface overflow-hidden" data-testid="gateway-alerts-table">
+          {alerts.length === 0 ? (
+            <EmptyState
+              title="No budget threshold alerts match"
+              description="Deduplicated 70%, 85%, 90% auto-downgrade, and 100% hard-stop alerts emitted by the LiteLLM Gateway appear here automatically."
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+                <thead>
+                  <tr>
+                    <th className="ledger-th">Timestamp</th>
+                    <th className="ledger-th">Scope</th>
+                    <th className="ledger-th">Threshold / Actual</th>
+                    <th className="ledger-th text-right">Spend / Effective Cap</th>
+                    <th className="ledger-th">Model / Engineer</th>
+                    <th className="ledger-th">Action</th>
+                    <th className="ledger-th text-right">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {alerts.map((alert) => (
+                    <tr
+                      key={alert.alertId}
+                      data-testid={`alert-row-${alert.alertId}`}
+                      className={`transition-colors hover:bg-surface-hover ${
+                        alert.acknowledged ? 'opacity-70' : ''
+                      }`}
+                    >
+                      <td className="px-3.5 py-3 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
+                        {formatDateTime(alert.eventTs)}
+                      </td>
+                      <td className="px-3.5 py-3">
+                        <p className="font-semibold text-ink-primary">{alert.scopeName}</p>
+                        <p className="font-mono-tabular text-[10.5px] text-ink-muted">
+                          {formatScopeLabel(alert.scopeType)} · {alert.scopeId}
+                        </p>
+                      </td>
+                      <td className="px-3.5 py-3 font-mono-tabular whitespace-nowrap">
+                        <span className="font-semibold text-ink-primary">
+                          ≥{alert.thresholdPct}%
+                        </span>
+                        <span className="ml-1.5 text-ink-secondary">
+                          ({alert.actualPct.toFixed(1)}% actual)
+                        </span>
+                      </td>
+                      <td className="px-3.5 py-3 text-right font-mono-tabular whitespace-nowrap">
+                        <span className="font-semibold text-ink-primary">
+                          {formatCurrency(alert.spendUsd, 2)}
+                        </span>
+                        <span className="text-ink-muted">
+                          {' '}
+                          / {formatCurrency(alert.effectiveLimitUsd, 0)}
+                        </span>
+                      </td>
+                      <td className="px-3.5 py-3 font-mono-tabular text-[11px]">
+                        <p className="text-ink-primary">{alert.requestedModel}</p>
+                        {alert.userEmail ? (
+                          <p className="truncate text-[10.5px] text-ink-muted">
+                            {alert.userEmail}
+                          </p>
+                        ) : null}
+                      </td>
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <BudgetDecisionTag
+                          decision={
+                            alert.actionTaken === 'BLOCK'
+                              ? 'BLOCK'
+                              : alert.actionTaken === 'DOWNGRADE'
+                                ? 'DOWNGRADE'
+                                : 'ALLOW'
+                          }
+                        />
+                      </td>
+                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                        {alert.acknowledged ? (
+                          <StatusTag label="Acknowledged" tone="neutral" />
+                        ) : (
+                          <button
+                            type="button"
+                            id={`ack-alert-${alert.alertId}`}
+                            data-testid={`ack-alert-${alert.alertId}`}
+                            disabled={ackingAlertId === alert.alertId}
+                            onClick={() => void handleAckAlert(alert)}
+                            className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
+                          >
+                            <Check className="h-3 w-3" />
+                            {ackingAlertId === alert.alertId ? 'Saving…' : 'Acknowledge'}
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </section>
       )}

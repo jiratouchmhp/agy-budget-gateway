@@ -6,10 +6,10 @@ Enterprise FinOps, identity, and inline security gateway for running **Google An
 
 This repository deploys a self-hosted governance gateway on Google Cloud for per-developer USD budgets, enterprise IdP authentication with live directory sync, and inline prompt DLP without commercial gateway licenses or IDE client modifications:
 
-- **Hierarchical 5-Scope USD Budgets:** Enforces atomic micro-USD limits (`$1.00 = 1,000,000` micro-USD) in Memorystore Redis across `user_daily -> user_monthly -> team_monthly -> bu_monthly -> org_monthly`. Threshold checks publish deduplicated Pub/Sub alerts at `70%`, `85%`, `90%`, and `100%`, downgrade Pro/Frontier requests to Gemini Flash at `90%`, and reject requests with `HTTP 429` plus a Top-Up link at `100%`. If Redis is unreachable, the gateway fails closed with `HTTP 503`.
-- **LiteLLM OSS Data Plane:** Builds from `ghcr.io/berriai/litellm:main-stable` (nonroot UID `65532`) and pins immutable `@sha256:` Artifact Registry digests on Cloud Run with a `3600s` streaming timeout. Custom callbacks preserve Gemini Enterprise attribution headers (`User-Agent`, `X-Goog-Api-Client`, `X-Goog-Ext-525006001-bin`) and normalize Go `protojson` schemas so 1P Gemini and 3P partner models work over the native Google GenAI (`v1beta`) wire protocol.
+- **Hierarchical 5-Scope USD Budgets & Live Redis Config Propagation:** Enforces atomic micro-USD limits (`$1.00 = 1,000,000` micro-USD) in Memorystore Redis across `user_daily -> user_monthly -> team_monthly -> bu_monthly -> org_monthly`. Threshold checks publish deduplicated Pub/Sub alerts at `70%`, `85%`, `90%`, and `100%`, downgrade Pro and Frontier requests (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`, and 3P partner models) to `gemini-4-hydrogen` at `90%`, and reject requests with `HTTP 429` plus a Top-Up link at `100%`. Control Plane updates to model pricing, downgrade targets, and Ops Guardrails (`PUT /api/v1/ops/settings`) propagate live into Redis so running gateway revisions pick up changes without a container redeploy. If Redis is unreachable, the gateway fails closed with `HTTP 503`.
+- **LiteLLM OSS Data Plane & Live LLM Test Console:** Builds from `ghcr.io/berriai/litellm:main-stable` (nonroot UID `65532`) and pins immutable `@sha256:` Artifact Registry digests on Cloud Run with a `3600s` streaming timeout. Ships with an 11-model latest-generation catalog (4 first-party **Gemini 4** models enabled by default plus 7 latest 3P partner models across Anthropic, OpenAI, and xAI ready for 1-click toggle). Custom callbacks preserve Gemini Enterprise attribution headers (`User-Agent`, `X-Goog-Api-Client`, `X-Goog-Ext-525006001-bin`) and normalize Go `protojson` schemas over the native Google GenAI (`v1beta`) wire protocol. Admins can probe any enabled model directly from **Model Catalog & Pricing** via the Live LLM Test Console (`POST /api/v1/models/:modelId/test`), executing live Vertex AI calls through the gateway (`executionMode: "live_gateway"`).
 - **3-Topology Authentication & Live IdP Directory Sync:** Supports `--auth-mode gcp_identity` (Cloud Run built-in IAP + keyless Google Cloud Identity Groups API sync), `--auth-mode oidc_sso` (browser OIDC Authorization Code + PKCE for Microsoft Entra ID with Microsoft Graph sync, Okta/Ping/Keycloak Generic OIDC, or Google OAuth2), and `--auth-mode local_pilot` (No-IdP Standalone local email/password with signed `agy_session` cookies; backwards-compatible alias `self_serve`) with zero `allUsers` IAM bindings. Production deployments default to zero-mock `SEED_MODE=bootstrap` using declarative starter templates under `config/` and a 4-step Admin Onboarding Wizard (`/api/v1/onboarding/*`). Developers mint expiring personal virtual keys (Phase 1) or run an OIDC PKCE loopback helper on `127.0.0.1:8787` holding 4-hour ephemeral keys in RAM only (Phase 2). Cloud Scheduler reconciles directory memberships and offboarding every 15 minutes.
-- **Inline Model Armor SDP & Live Split-Plane BigQuery Telemetry:** Scans native Google GenAI prompts and Server-Sent Events (SSE) streams fail-closed through regional **Google Cloud Model Armor** with Advanced Cloud DLP de-identification. Cost and token metadata write to `ag_finops` (FinOps IAM), while SDP-redacted prompts and responses write to CMEK-encrypted `ag_audit_prompts` (SOC IAM). The Control Plane (`apps/api/src/services/bigqueryTelemetry.ts`) queries live BigQuery `ag_finops`, optional `ag_audit_prompts` (controlled by `enable_console_soc_audit_viewer`), and optional Cloud Billing export (`BQ_BILLING_EXPORT_TABLE`) directly over BigQuery REST v2. Raw message logging to Cloud Trace is disabled.
+- **Inline Model Armor SDP, Live BigQuery Telemetry & Cloud Trace Deep Linking:** Scans native Google GenAI prompts and Server-Sent Events (SSE) streams fail-closed through regional **Google Cloud Model Armor** with Advanced Cloud DLP de-identification. Cost and token metadata write to `ag_finops` (FinOps IAM), while SDP-redacted prompts and responses write to CMEK-encrypted `ag_audit_prompts` (SOC IAM). The Control Plane (`apps/api/src/services/bigqueryTelemetry.ts`) queries live BigQuery `ag_finops`, optional `ag_audit_prompts` (controlled by `enable_console_soc_audit_viewer`), and optional Cloud Billing export (`BQ_BILLING_EXPORT_TABLE`) over BigQuery REST v2. Selecting any event row calls `GET /api/v1/logs/traces/:traceId`, returning `source: "bigquery"` telemetry and a direct `cloudTraceUrl` link into Google Cloud Trace Explorer. Raw message logging to Cloud Trace is disabled.
 
 ## Architecture Overview
 
@@ -58,7 +58,7 @@ flowchart TD
 
         subgraph UP["Inline Security & Model Inference"]
             MA["Google Cloud Model Armor (Regional SDP + PI/Jailbreak)"]
-            MG["Vertex AI Model Garden (1P Gemini + 3P Partner Models)"]
+            MG["Vertex AI Model Garden (1P Gemini 4 + 3P Partner Models)"]
         end
 
         subgraph OBS["Live Split-Plane BigQuery & Observability"]
@@ -88,7 +88,7 @@ flowchart TD
         CP <-->|"OIDC + Graph v1.0"| ENTRA
         CP <-->|"OIDC + Claims"| GOIDC
         CP <--> PG
-        CP <--> REDIS
+        CP <-->|"Policies, Pricing & Guardrails"| REDIS
         CP -->|"Mint / Revoke Keys"| GW
         CP -->|"Live Telemetry Queries"| BQ_FIN
         CP -. "Optional SOC Viewer" .-> BQ_SOC
@@ -110,6 +110,24 @@ flowchart TD
         GW --> TRACE
     end
 ```
+
+## Supported Model Catalog (December 2026)
+
+Production deployments (`SEED_MODE=bootstrap`) initialize an 11-model latest-generation catalog. All 4 first-party **Gemini 4** models start enabled; the 7 latest 3P partner models ship with standard December 2026 rates and start disabled until enabled in Vertex AI Model Garden and toggled on in **Model Catalog & Pricing** (and uncommented in [`gateway/config.yaml`](gateway/config.yaml)). Deprecated legacy rows (`gemini-2.5-*`, `gemini-3.1-*`, `gemini-3.8-flash`, `gpt-6-2-astra`) are pruned automatically on startup while keeping transparent backwards-compatible router aliases in LiteLLM.
+
+| Model ID | Display Name | Provider | Tier | Input / 1M | Output & Thinking / 1M | Cached Input / 1M | Long Context Rule | 90% Downgrade Target | Default Enabled |
+| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :---: |
+| `gemini-4-hydrogen` | Gemini 4 Hydrogen | `google` | `flash` | `$1.50` | `$7.50` | `$0.075` | 1M ctx (`1.0x`) | `null` *(Economy floor)* | `true` |
+| `gemini-4-neon` | Gemini 4 Neon | `google` | `pro` | `$3.00` | `$15.00` | `$0.15` | 1M ctx (`1.0x`) | `gemini-4-hydrogen` | `true` |
+| `gemini-4-carbon` | Gemini 4 Carbon | `google` | `frontier` | `$4.00` | `$20.00` | `$0.20` | 1M ctx (`1.0x`) | `gemini-4-hydrogen` | `true` |
+| `gemini-4-argon` | Gemini 4 Argon | `google` | `frontier` | `$4.00` | `$20.00` | `$0.20` | 1M ctx (`1.0x`) | `gemini-4-hydrogen` | `true` |
+| `claude-haiku-5-5` | Claude Haiku 5.5 | `anthropic` | `flash_lite` | `$0.10` | `$0.50` | `$0.01` | `>100K` (`5.0x`) | `null` *(Economy floor)* | `false` |
+| `claude-sonnet-5-5` | Claude Sonnet 5.5 | `anthropic` | `pro` | `$2.00` | `$10.00` | `$0.10` | 1M ctx (`1.0x`) | `gemini-4-hydrogen` | `false` |
+| `claude-opus-5-5` | Claude Opus 5.5 | `anthropic` | `frontier` | `$4.00` | `$20.00` | `$0.20` | 1M ctx (`1.0x`) | `gemini-4-hydrogen` | `false` |
+| `claude-fable-5-2` | Claude Fable 5.2 | `anthropic` | `frontier` | `$8.00` | `$40.00` | `$0.20` | 1M ctx (`1.0x`) | `gemini-4-hydrogen` | `false` |
+| `gpt-6.2-sol` | GPT-6.2 Sol | `openai` | `pro` | `$2.00` | `$10.00` | `$0.10` | `>272K` (`2.0x`) | `gemini-4-hydrogen` | `false` |
+| `gpt-6.3-astra` | GPT-6.3 Astra | `openai` | `frontier` | `$8.00` | `$40.00` | `$0.40` | `>272K` (`2.0x`) | `gemini-4-hydrogen` | `false` |
+| `grok-4.7` | Grok 4.7 | `xai` | `pro` | `$2.00` | `$6.00` | `$0.50` | `>200K` (`2.0x`) | `gemini-4-hydrogen` | `false` |
 
 ## Authentication Topologies
 
@@ -267,4 +285,4 @@ bash scripts/verify_multi_device_gateway.sh \
 | [Architecture Guide](docs/architecture.md) | Cloud & Security Architects | Plane separation, 3-topology auth & OIDC PKCE flow, live IdP directory sync, atomic 5-scope Redis Lua engine, `v1beta` GenAI callbacks, live BigQuery telemetry, IAM, and KMS |
 | [Deployment Guide](docs/deployment-guide.md) | Platform & Infrastructure Engineers | GCP prerequisites, `multi_device` vs. `internal_vpc`, `gcp_identity` / `oidc_sso` / `local_pilot`, `--gcp-customer-id`, `SEED_MODE=bootstrap`, `pilot` vs. `ha_prod` sizing, manual Terraform, verification, and teardown |
 | [Developer Onboarding Guide](docs/developer-onboarding.md) | Developers & Endpoint / MDM Admins | Google IAP, Enterprise OIDC SSO button, and Standalone Local sign-in flows, virtual key minting, macOS/Windows/Linux setup scripts, IDE surfaces, and Phase 1/2 MDM rollout |
-| [Operations Runbook](docs/operations-runbook.md) | Platform Ops, FinOps & SecOps | Budget management, top-up approvals & emergency overrides, live BigQuery reconciliation, Day-2 live directory sync & offboarding troubleshooting, staging resets, Model Armor tuning, and error triage |
+| [Operations Runbook](docs/operations-runbook.md) | Platform Ops, FinOps & SecOps | Budget management, top-up approvals & emergency overrides, live Redis pricing/guardrail propagation, Live LLM Test Console, BigQuery -> Cloud Trace deep linking, billing reconciliation, IdP sync/offboarding, and triage |

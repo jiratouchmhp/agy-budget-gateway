@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
+import type { Redis } from 'ioredis';
 import type { User, UserRole } from '@agy/shared';
 import { isPostgresUrl, loadConfig, type AppConfig } from './config.js';
 import { bootstrapProductionData } from './db/bootstrap.js';
@@ -54,6 +55,8 @@ export interface BuiltApp {
 export interface BuildAppServiceOverrides {
   bqTelemetry?: BigQueryTelemetryService;
   idpDirectorySync?: IdpDirectorySyncService;
+  litellmClient?: LiteLlmClient;
+  redisClient?: Redis;
   oidcFetchImpl?: FetchImpl;
 }
 
@@ -174,6 +177,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   }
   if (
     pathname.startsWith('/api/v1/budgets/') ||
+    pathname === '/api/v1/gateway/simulate' ||
     /^\/api\/v1\/topups\/[^/]+\/decide$/.test(pathname)
   ) {
     return ['org_admin', 'bu_admin', 'team_manager'];
@@ -306,13 +310,13 @@ export async function buildApp(
     }
   });
 
-  const budgetEngine = new BudgetEngine(repo, config);
+  const budgetEngine = new BudgetEngine(repo, config, serviceOverrides.redisClient);
   await budgetEngine.init();
 
   const idpAdapter = new IdpAdapter(config);
   const idpDirectorySync =
     serviceOverrides.idpDirectorySync ?? new IdpDirectorySyncService(config);
-  const litellmClient = new LiteLlmClient(config);
+  const litellmClient = serviceOverrides.litellmClient ?? new LiteLlmClient(config);
   const bqTelemetry = serviceOverrides.bqTelemetry ?? new BigQueryTelemetryService(config);
 
   const services: AppServices = {

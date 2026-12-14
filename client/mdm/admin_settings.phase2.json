@@ -11,34 +11,23 @@
     }
   },
   "models": {
-    "defaultModelId": "gemini-3.8-flash",
+    "defaultModelId": "gemini-4-hydrogen",
     "list": [
       {
-        "modelId": "gemini-3.8-flash",
-        "displayName": "Gemini 3.8 Flash (Workhorse)",
+        "modelId": "gemini-4-hydrogen",
+        "displayName": "Gemini 4 Hydrogen (Workhorse)",
         "provider": "google",
         "supportsThinking": true
       },
       {
-        "modelId": "gemini-2.5-flash",
-        "displayName": "Gemini 2.5 Flash (GA Workhorse)",
+        "modelId": "gemini-4-neon",
+        "displayName": "Gemini 4 Neon (Balanced Pro)",
         "provider": "google",
         "supportsThinking": true
       },
       {
-        "modelId": "gemini-3.1-flash-lite",
-        "displayName": "Gemini 3.1 Flash-Lite (Fast Utility)",
-        "provider": "google"
-      },
-      {
-        "modelId": "gemini-2.5-pro",
-        "displayName": "Gemini 2.5 Pro (GA Reasoning)",
-        "provider": "google",
-        "supportsThinking": true
-      },
-      {
-        "modelId": "gemini-3.1-pro-preview",
-        "displayName": "Gemini 3.1 Pro Preview (Advanced Reasoning)",
+        "modelId": "gemini-4-carbon",
+        "displayName": "Gemini 4 Carbon (Frontier Reasoning)",
         "provider": "google",
         "supportsThinking": true
       },
@@ -50,9 +39,9 @@
       }
     ],
     "tiers": {
-      "flashLite": ["gemini-3.1-flash-lite"],
-      "flash": ["gemini-3.8-flash", "gemini-2.5-flash"],
-      "pro": ["gemini-4-argon", "gemini-3.1-pro-preview", "gemini-2.5-pro"]
+      "flashLite": ["gemini-4-hydrogen"],
+      "flash": ["gemini-4-hydrogen"],
+      "pro": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]
     }
   },
   "authControls": {

@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BudgetStatus,
   BusinessUnitNode,
+  GatewaySimulateResult,
   HierarchyTreeResponse,
   ModelCatalogEntry,
+  OpsCapabilities,
   OrgNode,
   TeamNode,
   TraceSpan,
@@ -17,6 +19,7 @@ import {
   ChevronDown,
   ChevronUp,
   Play,
+  RefreshCw,
   Shield,
   ShieldAlert,
   Sparkles,
@@ -25,6 +28,7 @@ import {
 import {
   getHierarchy,
   getModels,
+  simulateGatewayRequest,
   streamGatewayRequest,
   type LiveGatewayStreamOutcome,
 } from '../api/client';
@@ -41,12 +45,14 @@ import { TraceWaterfallDrawer } from '../components/TraceWaterfallDrawer';
 import {
   formatCurrency,
   formatLatency,
+  formatModelRate,
   formatPercent,
   formatScopeLabel,
   formatTokens,
 } from '../utils/format';
 
 interface SimulatorPageProps {
+  capabilities?: OpsCapabilities | null;
   onJumpToTopUps: () => void;
 }
 
@@ -57,22 +63,53 @@ interface FlattenedUser {
   org: OrgNode;
 }
 
-interface PromptPreset {
+interface LivePromptPreset {
   id: string;
   label: string;
   badge: string;
+  recommendedModelId?: string;
   prompt: string;
+}
+
+interface LocalDevPreset extends LivePromptPreset {
   inputTokens: number;
   cachedTokens: number;
   outputTokens: number;
   thinkingTokens: number;
 }
 
-const PROMPT_PRESETS: PromptPreset[] = [
+const LIVE_GATEWAY_PRESETS: LivePromptPreset[] = [
+  {
+    id: 'hydrogen-check',
+    label: 'Quick Gemini 4 Hydrogen latency check',
+    badge: 'Gemini 4 1P',
+    recommendedModelId: 'gemini-4-hydrogen',
+    prompt:
+      'Reply in one crisp sentence confirming model readiness and why enterprise AI budget governance matters for engineering teams.',
+  },
+  {
+    id: 'neon-downgrade',
+    label: 'Test 90% auto-downgrade with Gemini 4 Neon',
+    badge: 'Neon → Hydrogen',
+    recommendedModelId: 'gemini-4-neon',
+    prompt:
+      'Compare context prompt caching versus 90% automatic model tier cascading for reducing monthly Vertex AI inference spend in 3 concise bullet points.',
+  },
+  {
+    id: 'model-armor-sdp',
+    label: 'Test Model Armor SDP masking (synthetic SSN 123-45-6780)',
+    badge: 'Model Armor SDP',
+    prompt:
+      'Compliance verification test: a synthetic support case references test SSN 123-45-6780 and test email audit-test@company.example.com. Confirm receipt in one sentence without repeating sensitive identifiers.',
+  },
+];
+
+const LOCAL_DEV_PRESETS: LocalDevPreset[] = [
   {
     id: 'standard',
-    label: 'Standard Refactoring',
+    label: 'Standard Gemini 4 Hydrogen Check',
     badge: '~18K tok',
+    recommendedModelId: 'gemini-4-hydrogen',
     prompt:
       'Refactor the Cloud SQL connection pooling layer to support IAM auth token rotation without dropping inflight transactions. Return concise TypeScript diff notes.',
     inputTokens: 16_000,
@@ -84,8 +121,9 @@ const PROMPT_PRESETS: PromptPreset[] = [
     id: 'heavy-loop',
     label: 'Heavy Agentic Loop (~120K tokens)',
     badge: '~120K tok',
+    recommendedModelId: 'gemini-4-neon',
     prompt:
-      'Analyze the entire 48-file payment reconciliation monorepo, trace the micro-USD rounding edge cases across Redis Lua settlement and BigQuery export views, and emit a complete test matrix.',
+      'Analyze the 48-file payment reconciliation monorepo, trace micro-USD rounding edge cases across Redis Lua settlement and BigQuery export views, and emit a complete test matrix.',
     inputTokens: 120_000,
     cachedTokens: 18_000,
     outputTokens: 12_000,
@@ -93,10 +131,10 @@ const PROMPT_PRESETS: PromptPreset[] = [
   },
   {
     id: 'dlp-test',
-    label: 'PII / Secret DLP Test',
+    label: 'Model Armor SDP Masking (synthetic SSN 123-45-6780)',
     badge: 'Model Armor SDP',
     prompt:
-      'Debug why customer onboarding failed for SSN 123-45-6789 using backup credential sk-ant-api03-TEST9876543210abcdef1234567890 and billing card 4532-1190-8834-0012.',
+      'Debug why synthetic customer onboarding failed for SSN 123-45-6780 using synthetic test email ops-test@company.example.com.',
     inputTokens: 14_000,
     cachedTokens: 6_000,
     outputTokens: 1_200,
@@ -104,34 +142,40 @@ const PROMPT_PRESETS: PromptPreset[] = [
   },
 ];
 
+type ConsoleOutcome = LiveGatewayStreamOutcome | GatewaySimulateResult;
+
 interface SessionRunItem {
   id: string;
   timestamp: string;
   userEmail: string;
-  outcome: LiveGatewayStreamOutcome;
+  outcome: ConsoleOutcome;
 }
 
-export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
+export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPageProps) {
   const { pushToast } = useToast();
+  const isLiveGateway = capabilities?.liveGatewayConnected === true;
+
   const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [selectedUserId, setSelectedUserId] = useState('');
-  const [selectedModelId, setSelectedModelId] = useState('claude-opus-5-5');
-  const [prompt, setPrompt] = useState(PROMPT_PRESETS[0].prompt);
-  const [inputTokens, setInputTokens] = useState(PROMPT_PRESETS[0].inputTokens);
-  const [cachedTokens, setCachedTokens] = useState(PROMPT_PRESETS[0].cachedTokens);
-  const [outputTokens, setOutputTokens] = useState(PROMPT_PRESETS[0].outputTokens);
-  const [thinkingTokens, setThinkingTokens] = useState(PROMPT_PRESETS[0].thinkingTokens);
+  const [selectedModelId, setSelectedModelId] = useState('gemini-4-hydrogen');
+  const [prompt, setPrompt] = useState(
+    isLiveGateway ? LIVE_GATEWAY_PRESETS[0].prompt : LOCAL_DEV_PRESETS[0].prompt,
+  );
+  const [inputTokens, setInputTokens] = useState(LOCAL_DEV_PRESETS[0].inputTokens);
+  const [cachedTokens, setCachedTokens] = useState(LOCAL_DEV_PRESETS[0].cachedTokens);
+  const [outputTokens, setOutputTokens] = useState(LOCAL_DEV_PRESETS[0].outputTokens);
+  const [thinkingTokens, setThinkingTokens] = useState(LOCAL_DEV_PRESETS[0].thinkingTokens);
   const [showAdvancedTokens, setShowAdvancedTokens] = useState(false);
 
-  const [streaming, setStreaming] = useState(false);
+  const [running, setRunning] = useState(false);
   const [burstStep, setBurstStep] = useState<string | null>(null);
   const [liveStreamText, setLiveStreamText] = useState('');
   const [liveHeaders, setLiveHeaders] = useState<Record<string, string>>({});
-  const [lastOutcome, setLastOutcome] = useState<LiveGatewayStreamOutcome | null>(null);
+  const [lastOutcome, setLastOutcome] = useState<ConsoleOutcome | null>(null);
   const [history, setHistory] = useState<SessionRunItem[]>([]);
   const [showHeaders, setShowHeaders] = useState(false);
 
@@ -147,12 +191,20 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
     try {
       const [h, m] = await Promise.all([getHierarchy(), getModels()]);
       setTree(h);
-      const enabledModels = m.filter((item) => item.enabled);
-      setModels(enabledModels.length > 0 ? enabledModels : m);
+
+      // Prefer enabled models sorted with 1P Google models first
+      const enabledModels = m
+        .filter((item) => item.enabled)
+        .sort((a, b) => {
+          if (a.provider === 'google' && b.provider !== 'google') return -1;
+          if (a.provider !== 'google' && b.provider === 'google') return 1;
+          return 0;
+        });
+      const availableModels = enabledModels.length > 0 ? enabledModels : m;
+      setModels(availableModels);
 
       setSelectedUserId((prev) => {
         if (prev) return prev;
-        // Prefer an active developer near alert/downgrade threshold for immediate evaluation clarity
         const allUsers: UserNode[] = [];
         for (const org of h.organizations) {
           for (const bu of org.businessUnits) {
@@ -162,27 +214,34 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
           }
         }
         const preferred =
-          allUsers.find((u) => u.userStatus === 'active' && u.utilizationPct >= 75 && u.utilizationPct < 100) ??
+          allUsers.find(
+            (u) => u.userStatus === 'active' && u.utilizationPct >= 75 && u.utilizationPct < 100,
+          ) ??
           allUsers.find((u) => u.userStatus === 'active') ??
           allUsers[0];
         return preferred?.userId ?? '';
       });
 
       setSelectedModelId((prev) => {
-        const list = enabledModels.length > 0 ? enabledModels : m;
-        if (list.some((item) => item.modelId === prev)) return prev;
+        if (availableModels.some((item) => item.modelId === prev)) return prev;
         return (
-          list.find((item) => item.modelId === 'claude-opus-5-5')?.modelId ??
-          list[0]?.modelId ??
-          'claude-opus-5-5'
+          availableModels.find((item) => item.modelId === 'gemini-4-hydrogen')?.modelId ??
+          availableModels[0]?.modelId ??
+          'gemini-4-hydrogen'
         );
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to initialize simulator');
+      setError(
+        err instanceof Error
+          ? err.message
+          : isLiveGateway
+            ? 'Failed to initialize Live LLM Console'
+            : 'Failed to initialize gateway simulator',
+      );
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isLiveGateway]);
 
   useEffect(() => {
     void loadData(false);
@@ -211,40 +270,73 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
     [flatUsers, selectedUserId],
   );
 
-  function applyPreset(preset: PromptPreset) {
+  function applyLivePreset(preset: LivePromptPreset) {
+    setPrompt(preset.prompt);
+    if (
+      preset.recommendedModelId &&
+      models.some((m) => m.modelId === preset.recommendedModelId)
+    ) {
+      setSelectedModelId(preset.recommendedModelId);
+    }
+  }
+
+  function applyLocalPreset(preset: LocalDevPreset) {
     setPrompt(preset.prompt);
     setInputTokens(preset.inputTokens);
     setCachedTokens(preset.cachedTokens);
     setOutputTokens(preset.outputTokens);
     setThinkingTokens(preset.thinkingTokens);
+    if (
+      preset.recommendedModelId &&
+      models.some((m) => m.modelId === preset.recommendedModelId)
+    ) {
+      setSelectedModelId(preset.recommendedModelId);
+    }
   }
 
-  async function executeSingleRequest(): Promise<LiveGatewayStreamOutcome | null> {
+  async function executeSingleRequest(): Promise<ConsoleOutcome | null> {
     if (!currentCtx) return null;
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
 
     setLiveStreamText('');
     setLiveHeaders({});
 
-    const outcome = await streamGatewayRequest({
-      userId: currentCtx.user.userId,
-      modelId: selectedModelId,
-      prompt: prompt.trim() || 'Hello from Antigravity simulator',
-      simulatedInputTokens: inputTokens,
-      simulatedCachedTokens: cachedTokens,
-      simulatedOutputTokens: outputTokens,
-      simulatedThinkingTokens: thinkingTokens,
-      clientSurface: 'ops-simulator',
-      signal: controller.signal,
-      onHeaders: (hdrs) => {
-        setLiveHeaders(hdrs);
-      },
-      onChunk: (_delta, accumulated) => {
-        setLiveStreamText(accumulated);
-      },
-    });
+    let outcome: ConsoleOutcome;
+
+    if (isLiveGateway) {
+      // REAL Live LiteLLM Enterprise Gateway -> Vertex AI -> Model Armor call (zero mock text!)
+      outcome = await simulateGatewayRequest({
+        userId: currentCtx.user.userId,
+        modelId: selectedModelId,
+        prompt:
+          prompt.trim() ||
+          'Reply in one crisp sentence confirming Vertex AI gateway readiness.',
+        clientSurface: 'ops-live-console',
+        stream: false,
+      });
+      setLiveStreamText(outcome.responseText);
+    } else {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      outcome = await streamGatewayRequest({
+        userId: currentCtx.user.userId,
+        modelId: selectedModelId,
+        prompt: prompt.trim() || 'Hello from Antigravity simulator',
+        simulatedInputTokens: inputTokens,
+        simulatedCachedTokens: cachedTokens,
+        simulatedOutputTokens: outputTokens,
+        simulatedThinkingTokens: thinkingTokens,
+        clientSurface: 'ops-simulator',
+        signal: controller.signal,
+        onHeaders: (hdrs) => {
+          setLiveHeaders(hdrs);
+        },
+        onChunk: (_delta, accumulated) => {
+          setLiveStreamText(accumulated);
+        },
+      });
+    }
 
     setLastOutcome(outcome);
     setLiveHeaders(outcome.responseHeaders);
@@ -264,13 +356,13 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
   }
 
   async function handleSendLive() {
-    if (!currentCtx || streaming) return;
-    setStreaming(true);
+    if (!currentCtx || running) return;
+    setRunning(true);
     setBurstStep(null);
     try {
       const outcome = await executeSingleRequest();
       if (!outcome) return;
-      if (outcome.budgetAction === 'BLOCK') {
+      if (outcome.budgetAction === 'BLOCK' || outcome.httpStatus === 429) {
         pushToast({
           variant: 'error',
           title: 'HTTP 429 — Hard Budget Stop Enforced',
@@ -280,31 +372,40 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
         pushToast({
           variant: 'warning',
           title: `90% Auto-Downgrade: ${outcome.requestedModel} → ${outcome.servedModel}`,
-          description: `Request served transparently via Flash tier (${formatCurrency(outcome.usage.estimatedUsd, 4)}).`,
+          description: `Request served transparently via economy tier (${formatCurrency(outcome.usage.estimatedUsd, 4)}).`,
         });
       } else if (outcome.modelArmorVerdict === 'MASKED') {
         pushToast({
           variant: 'info',
           title: 'Model Armor SDP Masked Sensitive Entities',
-          description: `Findings redacted before persistence: ${outcome.detectedFindings.join(', ')}`,
+          description:
+            outcome.detectedFindings.length > 0
+              ? `Findings redacted: ${outcome.detectedFindings.join(', ')}`
+              : 'Sensitive identifiers were masked inline by Model Armor SDP.',
+        });
+      } else if (outcome.httpStatus >= 400) {
+        pushToast({
+          variant: 'error',
+          title: `Gateway returned HTTP ${outcome.httpStatus}`,
+          description: outcome.errorMessage ?? 'Upstream inference request did not succeed.',
         });
       }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         pushToast({
           variant: 'error',
-          title: 'Gateway stream failed',
+          title: isLiveGateway ? 'Live gateway request failed' : 'Gateway stream failed',
           description: err instanceof Error ? err.message : 'Unable to reach live gateway endpoint',
         });
       }
     } finally {
-      setStreaming(false);
+      setRunning(false);
     }
   }
 
   async function handleSimulateBurst() {
-    if (!currentCtx || streaming) return;
-    setStreaming(true);
+    if (!currentCtx || running || isLiveGateway) return;
+    setRunning(true);
     try {
       for (let i = 1; i <= 3; i += 1) {
         setBurstStep(`Request ${i} of 3`);
@@ -331,7 +432,7 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
       }
     } finally {
       setBurstStep(null);
-      setStreaming(false);
+      setRunning(false);
     }
   }
 
@@ -397,35 +498,46 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
   ];
 
   const selectedModel = models.find((m) => m.modelId === selectedModelId);
+  const outcomeIsLive = lastOutcome?.executionMode === 'live_gateway';
+  const normalizedHeaders = Object.entries(liveHeaders).filter(([k]) => {
+    const lower = k.toLowerCase();
+    return lower.startsWith('x-agy') || lower === 'content-type' || lower === 'retry-after';
+  });
 
   return (
     <div className="grid grid-cols-1 gap-6 xl:grid-cols-12" data-testid="simulator-page">
       {/* LEFT PANEL: Request Builder + Live 5-Scope Budget Monitor */}
       <div className="space-y-5 xl:col-span-5">
         <section className="ledger-surface space-y-4 p-5">
-          <div className="border-b border-border pb-3">
-            <h2 className="text-[14.5px] font-semibold text-ink-primary">
-              Gateway Request Parameters
-            </h2>
-            <p className="mt-0.5 font-mono-tabular text-[11px] text-ink-muted">
-              POST /gateway/v1beta/models/{selectedModelId}:streamGenerateContent?alt=sse
-            </p>
+          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3">
+            <div className="min-w-0">
+              <h2 className="text-[14.5px] font-semibold text-ink-primary">
+                {isLiveGateway ? 'Live Vertex AI Request Builder' : 'Gateway Request Parameters'}
+              </h2>
+              <p className="mt-0.5 truncate font-mono-tabular text-[11px] text-ink-muted">
+                {isLiveGateway
+                  ? `POST /api/v1/gateway/simulate → ${selectedModelId}`
+                  : `POST /gateway/v1beta/models/${selectedModelId}:streamGenerateContent?alt=sse`}
+              </p>
+            </div>
+            <StatusTag
+              label={isLiveGateway ? 'LIVE VERTEX AI GATEWAY' : 'LOCAL DEV'}
+              tone={isLiveGateway ? 'healthy' : 'alert'}
+              mono
+            />
           </div>
 
           {/* User Selector */}
           <div>
-            <label
-              htmlFor="sim-user-select"
-              className="mb-1.5 block text-xs font-medium text-ink-secondary"
-            >
-              Simulate As Engineer (Live Hierarchy)
+            <label htmlFor="sim-user-select" className="ledger-label">
+              {isLiveGateway ? 'Execute As Engineer (Live Hierarchy)' : 'Simulate As Engineer (Live Hierarchy)'}
             </label>
             <select
               id="sim-user-select"
               data-testid="sim-user-select"
               value={selectedUserId}
               onChange={(e) => setSelectedUserId(e.target.value)}
-              className="ledger-input text-xs"
+              className="ledger-input"
             >
               {tree.organizations.map((org) =>
                 org.businessUnits.map((bu) =>
@@ -446,13 +558,14 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
 
           {/* Model Selector */}
           <div>
-            <div className="mb-1.5 flex items-center justify-between">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
               <label htmlFor="sim-model-select" className="text-xs font-medium text-ink-secondary">
-                Requested Vertex AI Model Garden Endpoint
+                Requested Vertex AI Model
               </label>
               {selectedModel ? (
                 <span className="font-mono-tabular text-[11px] text-ink-muted">
-                  ${selectedModel.inputUsdPer1m}/${selectedModel.outputUsdPer1m} per 1M
+                  {formatModelRate(selectedModel.inputUsdPer1m)} /{' '}
+                  {formatModelRate(selectedModel.outputUsdPer1m)} per 1M
                 </span>
               ) : null}
             </div>
@@ -461,54 +574,69 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
               data-testid="sim-model-select"
               value={selectedModelId}
               onChange={(e) => setSelectedModelId(e.target.value)}
-              className="ledger-input font-mono-tabular text-xs"
+              className="ledger-input font-mono-tabular"
             >
               {models.map((m) => (
                 <option key={m.modelId} value={m.modelId}>
-                  {m.modelId} — {m.displayName} ({m.provider})
+                  {m.modelId} — {m.displayName} ({m.provider === 'google' ? '1P' : '3P'})
                 </option>
               ))}
             </select>
             {selectedModel?.downgradeTargetModelId ? (
-              <p className="mt-1 font-mono-tabular text-[11px] text-ink-muted">
+              <p className="ledger-hint font-mono-tabular">
                 At ≥90% utilization, auto-downgrades to{' '}
                 <span className="font-semibold text-status-downgraded">
                   {selectedModel.downgradeTargetModelId}
                 </span>
               </p>
-            ) : null}
+            ) : (
+              <p className="ledger-hint">Economy floor model (never downgraded further).</p>
+            )}
           </div>
 
           {/* Prompt Presets */}
           <div>
-            <span className="mb-1.5 block text-xs font-medium text-ink-secondary">
-              Scenario Presets
+            <span className="ledger-label">
+              {isLiveGateway ? 'Live Verification Presets' : 'Scenario Presets'}
             </span>
             <div className="flex flex-wrap gap-1.5">
-              {PROMPT_PRESETS.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  id={`sim-preset-${preset.id}`}
-                  data-testid={`sim-preset-${preset.id}`}
-                  onClick={() => applyPreset(preset)}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-subtle/80 px-2.5 py-1.5 text-[11.5px] font-medium text-ink-primary transition-colors hover:border-border-strong hover:bg-surface"
-                >
-                  <span>{preset.label}</span>
-                  <span className="font-mono-tabular text-[10px] text-ink-muted">
-                    {preset.badge}
-                  </span>
-                </button>
-              ))}
+              {isLiveGateway
+                ? LIVE_GATEWAY_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      id={`sim-preset-${preset.id}`}
+                      data-testid={`sim-preset-${preset.id}`}
+                      onClick={() => applyLivePreset(preset)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-subtle/80 px-2.5 py-1.5 text-left text-[11.5px] font-medium text-ink-primary transition-colors hover:border-border-strong hover:bg-surface"
+                    >
+                      <span>{preset.label}</span>
+                      <span className="shrink-0 font-mono-tabular text-[10px] text-ink-muted">
+                        {preset.badge}
+                      </span>
+                    </button>
+                  ))
+                : LOCAL_DEV_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      id={`sim-preset-${preset.id}`}
+                      data-testid={`sim-preset-${preset.id}`}
+                      onClick={() => applyLocalPreset(preset)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-subtle/80 px-2.5 py-1.5 text-left text-[11.5px] font-medium text-ink-primary transition-colors hover:border-border-strong hover:bg-surface"
+                    >
+                      <span>{preset.label}</span>
+                      <span className="shrink-0 font-mono-tabular text-[10px] text-ink-muted">
+                        {preset.badge}
+                      </span>
+                    </button>
+                  ))}
             </div>
           </div>
 
           {/* Prompt Textarea */}
           <div>
-            <label
-              htmlFor="sim-prompt-textarea"
-              className="mb-1.5 block text-xs font-medium text-ink-secondary"
-            >
+            <label htmlFor="sim-prompt-textarea" className="ledger-label">
               Prompt Payload
             </label>
             <textarea
@@ -517,84 +645,86 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
               rows={3}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
-              className="ledger-input resize-y text-xs leading-relaxed"
+              className="ledger-input resize-y leading-relaxed"
             />
           </div>
 
-          {/* Token Simulation Load Override */}
-          <div className="rounded-lg border border-border bg-surface-subtle/50">
-            <button
-              type="button"
-              id="sim-toggle-tokens"
-              onClick={() => setShowAdvancedTokens((v) => !v)}
-              className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-ink-secondary hover:text-ink-primary"
-            >
-              <span>
-                Simulated Token Load:{' '}
-                <strong className="font-mono-tabular text-ink-primary">
-                  {formatTokens(inputTokens)} in · {formatTokens(cachedTokens)} cached ·{' '}
-                  {formatTokens(outputTokens)} out
-                </strong>
-              </span>
+          {/* Local Dev Token Load Override (HIDDEN when connected to live Vertex AI Gateway) */}
+          {!isLiveGateway ? (
+            <div className="rounded-lg border border-border bg-surface-subtle/50">
+              <button
+                type="button"
+                id="sim-toggle-tokens"
+                onClick={() => setShowAdvancedTokens((v) => !v)}
+                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-ink-secondary hover:text-ink-primary"
+              >
+                <span>
+                  Simulated Token Load:{' '}
+                  <strong className="font-mono-tabular text-ink-primary">
+                    {formatTokens(inputTokens)} in · {formatTokens(cachedTokens)} cached ·{' '}
+                    {formatTokens(outputTokens)} out
+                  </strong>
+                </span>
+                {showAdvancedTokens ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
               {showAdvancedTokens ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
-            </button>
-            {showAdvancedTokens ? (
-              <div className="grid grid-cols-2 gap-3 border-t border-border p-3">
-                <div>
-                  <label className="mb-1 block text-[11px] text-ink-muted">Input Tokens</label>
-                  <input
-                    id="sim-input-tokens"
-                    type="number"
-                    min="100"
-                    step="1000"
-                    value={inputTokens}
-                    onChange={(e) => setInputTokens(Number(e.target.value) || 0)}
-                    className="ledger-input py-1 font-mono-tabular text-xs"
-                  />
+                <div className="grid grid-cols-2 items-start gap-3 border-t border-border p-3">
+                  <div>
+                    <label className="ledger-label">Input Tokens</label>
+                    <input
+                      id="sim-input-tokens"
+                      type="number"
+                      min="100"
+                      step="1000"
+                      value={inputTokens}
+                      onChange={(e) => setInputTokens(Number(e.target.value) || 0)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </div>
+                  <div>
+                    <label className="ledger-label">Cached Tokens</label>
+                    <input
+                      id="sim-cached-tokens"
+                      type="number"
+                      min="0"
+                      step="1000"
+                      value={cachedTokens}
+                      onChange={(e) => setCachedTokens(Number(e.target.value) || 0)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </div>
+                  <div>
+                    <label className="ledger-label">Output Tokens</label>
+                    <input
+                      id="sim-output-tokens"
+                      type="number"
+                      min="50"
+                      step="500"
+                      value={outputTokens}
+                      onChange={(e) => setOutputTokens(Number(e.target.value) || 0)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </div>
+                  <div>
+                    <label className="ledger-label">Thinking Tokens</label>
+                    <input
+                      id="sim-thinking-tokens"
+                      type="number"
+                      min="0"
+                      step="500"
+                      value={thinkingTokens}
+                      onChange={(e) => setThinkingTokens(Number(e.target.value) || 0)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-ink-muted">Cached Tokens</label>
-                  <input
-                    id="sim-cached-tokens"
-                    type="number"
-                    min="0"
-                    step="1000"
-                    value={cachedTokens}
-                    onChange={(e) => setCachedTokens(Number(e.target.value) || 0)}
-                    className="ledger-input py-1 font-mono-tabular text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-ink-muted">Output Tokens</label>
-                  <input
-                    id="sim-output-tokens"
-                    type="number"
-                    min="50"
-                    step="500"
-                    value={outputTokens}
-                    onChange={(e) => setOutputTokens(Number(e.target.value) || 0)}
-                    className="ledger-input py-1 font-mono-tabular text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-ink-muted">Thinking Tokens</label>
-                  <input
-                    id="sim-thinking-tokens"
-                    type="number"
-                    min="0"
-                    step="500"
-                    value={thinkingTokens}
-                    onChange={(e) => setThinkingTokens(Number(e.target.value) || 0)}
-                    className="ledger-input py-1 font-mono-tabular text-xs"
-                  />
-                </div>
-              </div>
-            ) : null}
-          </div>
+              ) : null}
+            </div>
+          ) : null}
 
           {/* Execute Actions */}
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
@@ -602,24 +732,36 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
               type="button"
               id="sim-send-btn"
               data-testid="sim-send-btn"
-              disabled={streaming}
+              disabled={running}
               onClick={() => void handleSendLive()}
               className="ledger-btn-primary flex-1 py-2"
             >
-              <Play className="h-3.5 w-3.5" />
-              {streaming && !burstStep ? 'Streaming SSE…' : 'Send Live Request'}
+              {running ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+              {running && !burstStep
+                ? isLiveGateway
+                  ? 'Invoking Vertex AI…'
+                  : 'Streaming SSE…'
+                : isLiveGateway
+                  ? 'Send Live LLM Request'
+                  : 'Send Live Request'}
             </button>
-            <button
-              type="button"
-              id="sim-burst-btn"
-              data-testid="sim-burst-btn"
-              disabled={streaming}
-              onClick={() => void handleSimulateBurst()}
-              className="ledger-btn-secondary py-2"
-            >
-              <Zap className="h-3.5 w-3.5 text-status-downgraded" />
-              {burstStep ? burstStep : 'Simulate Burst ×3'}
-            </button>
+            {!isLiveGateway ? (
+              <button
+                type="button"
+                id="sim-burst-btn"
+                data-testid="sim-burst-btn"
+                disabled={running}
+                onClick={() => void handleSimulateBurst()}
+                className="ledger-btn-secondary py-2"
+              >
+                <Zap className="h-3.5 w-3.5 text-status-downgraded" />
+                {burstStep ? burstStep : 'Simulate Burst ×3'}
+              </button>
+            ) : null}
           </div>
         </section>
 
@@ -631,7 +773,7 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
                 Live 5-Scope Enforcement Stack
               </h2>
               <p className="text-[11.5px] text-ink-muted">
-                Strictest scope governs every request (atomic micro-USD reservation)
+                Strictest scope governs every request (atomic Redis micro-USD settlement)
               </p>
             </div>
             <StatusTag
@@ -664,7 +806,7 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
         </section>
       </div>
 
-      {/* RIGHT PANEL: Live SSE Console, Enforcement Verdicts & Trace Inspection */}
+      {/* RIGHT PANEL: Live Vertex AI Console, Enforcement Verdicts & Trace Inspection */}
       <div className="space-y-5 xl:col-span-7">
         {/* Outcome Banner */}
         {lastOutcome ? (
@@ -763,12 +905,47 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
                       {lastOutcome.triggeredScope
                         ? ` on ${formatScopeLabel(lastOutcome.triggeredScope)}`
                         : ''}
-                      . Transparently served by economy Flash tier at{' '}
+                      . Transparently served by economy tier at{' '}
                       <strong className="font-mono-tabular text-ink-primary">
                         {formatCurrency(lastOutcome.usage.estimatedUsd, 4)}
-                      </strong>
-                      .
+                      </strong>{' '}
+                      ({lastOutcome.usage.costMicroUsd.toLocaleString()} µUSD).
                     </p>
+                  </div>
+                </div>
+                {lastOutcome.traceId ? (
+                  <button
+                    type="button"
+                    id="sim-inspect-trace-btn"
+                    onClick={() =>
+                      setTraceDrawer({
+                        traceId: lastOutcome.traceId,
+                        spans: lastOutcome.spans,
+                      })
+                    }
+                    className="ledger-btn-secondary shrink-0 text-xs"
+                  >
+                    <Activity className="h-3.5 w-3.5 text-accent" />
+                    Inspect OTel Trace
+                  </button>
+                ) : null}
+              </div>
+            </section>
+          ) : lastOutcome.httpStatus >= 400 ? (
+            <section
+              data-testid="sim-error-banner"
+              className="ledger-surface border-status-blocked-border bg-status-blocked-bg/65 p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-status-blocked" />
+                  <div>
+                    <span className="font-mono-tabular font-semibold text-status-blocked">
+                      HTTP {lastOutcome.httpStatus} · {lastOutcome.servedModel}
+                    </span>
+                    {lastOutcome.errorMessage ? (
+                      <p className="mt-0.5 text-ink-primary">{lastOutcome.errorMessage}</p>
+                    ) : null}
                   </div>
                 </div>
                 {lastOutcome.traceId ? (
@@ -795,17 +972,18 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
               className="ledger-surface border-status-healthy-border bg-status-healthy-bg/65 p-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
                   <CheckCircle2 className="h-4 w-4 shrink-0 text-status-healthy" />
                   <span className="font-mono-tabular font-semibold text-status-healthy">
                     HTTP {lastOutcome.httpStatus} · ALLOW
                   </span>
-                  <span className="font-mono-tabular text-ink-primary">
+                  <span className="font-mono-tabular font-medium text-ink-primary">
                     {lastOutcome.servedModel}
                   </span>
                   <span className="text-border-strong">·</span>
                   <span className="font-mono-tabular text-ink-secondary">
-                    {formatCurrency(lastOutcome.usage.estimatedUsd, 4)} ·{' '}
+                    {formatCurrency(lastOutcome.usage.estimatedUsd, 4)} (
+                    {lastOutcome.usage.costMicroUsd.toLocaleString()} µUSD) ·{' '}
                     {formatLatency(lastOutcome.latencyMs)}
                   </span>
                 </div>
@@ -831,35 +1009,46 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
           )
         ) : null}
 
-        {/* Live Streaming SSE Console */}
+        {/* Live Output Console */}
         <section className="ledger-surface overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle/60 px-4 py-3">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Sparkles className="h-4 w-4 text-accent" />
               <h2 className="text-[13.5px] font-semibold text-ink-primary">
-                Live SSE Stream Console
+                {isLiveGateway ? 'Vertex AI Gateway Response Console' : 'Live SSE Stream Console'}
               </h2>
-              {streaming ? (
-                <StatusTag label="STREAMING SSE" tone="healthy" mono />
+              {running ? (
+                <StatusTag
+                  label={isLiveGateway ? 'CALLING VERTEX AI' : 'STREAMING SSE'}
+                  tone="healthy"
+                  mono
+                />
               ) : lastOutcome ? (
-                <BudgetDecisionTag decision={lastOutcome.budgetAction} />
+                <>
+                  <StatusTag
+                    label={outcomeIsLive ? 'LIVE VERTEX AI GATEWAY' : 'LOCAL DEV'}
+                    tone={outcomeIsLive ? 'healthy' : 'alert'}
+                    mono
+                  />
+                  <BudgetDecisionTag decision={lastOutcome.budgetAction} />
+                </>
               ) : null}
             </div>
             <div className="flex items-center gap-2">
-              {Object.keys(liveHeaders).length > 0 ? (
+              {normalizedHeaders.length > 0 ? (
                 <button
                   type="button"
                   id="sim-toggle-headers"
                   onClick={() => setShowHeaders((v) => !v)}
                   className="text-xs font-medium text-ink-secondary hover:text-ink-primary"
                 >
-                  {showHeaders ? 'Hide' : 'Show'} X-AGY Headers
+                  {showHeaders ? 'Hide' : 'Show'} X-AGY Headers ({normalizedHeaders.length})
                 </button>
               ) : null}
             </div>
           </div>
 
-          {/* Model Armor SDP Verdict Strip */}
+          {/* Model Armor SDP + Real Token / Cost Telemetry Strip */}
           {lastOutcome ? (
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-2">
@@ -870,47 +1059,54 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
                   <StatusTag key={finding} label={finding} tone="alert" mono />
                 ))}
               </div>
-              <div className="flex items-center gap-3 font-mono-tabular text-[11px] text-ink-muted">
+              <div className="flex flex-wrap items-center gap-3 font-mono-tabular text-[11px] text-ink-muted">
                 <span>In {formatTokens(lastOutcome.usage.inputTokens)}</span>
-                <span>Cache {formatTokens(lastOutcome.usage.cachedInputTokens)}</span>
+                {lastOutcome.usage.cachedInputTokens > 0 ? (
+                  <span className="text-status-healthy">
+                    Cache {formatTokens(lastOutcome.usage.cachedInputTokens)}
+                  </span>
+                ) : null}
                 <span>Out {formatTokens(lastOutcome.usage.outputTokens)}</span>
+                {lastOutcome.usage.thinkingTokens > 0 ? (
+                  <span>Think {formatTokens(lastOutcome.usage.thinkingTokens)}</span>
+                ) : null}
+                <span>{formatLatency(lastOutcome.latencyMs)}</span>
                 <span className="font-semibold text-ink-primary">
-                  {formatCurrency(lastOutcome.usage.estimatedUsd, 4)}
+                  {formatCurrency(lastOutcome.usage.estimatedUsd, 4)} (
+                  {lastOutcome.usage.costMicroUsd.toLocaleString()} µUSD)
                 </span>
               </div>
             </div>
           ) : null}
 
           {/* Collapsible X-AGY Response Headers */}
-          {showHeaders && Object.keys(liveHeaders).length > 0 ? (
+          {showHeaders && normalizedHeaders.length > 0 ? (
             <div className="border-b border-border bg-surface-subtle/50 px-4 py-3 font-mono-tabular text-[11px]">
-              <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
-                {Object.entries(liveHeaders)
-                  .filter(
-                    ([k]) =>
-                      k.startsWith('x-agy') ||
-                      k === 'content-type' ||
-                      k === 'retry-after',
-                  )
-                  .map(([k, v]) => (
-                    <div key={k} className="flex items-baseline gap-2 truncate">
-                      <span className="font-semibold text-ink-secondary">{k}:</span>
-                      <span className="truncate text-ink-primary">{v}</span>
-                    </div>
-                  ))}
+              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                {normalizedHeaders.map(([k, v]) => (
+                  <div key={k} className="flex items-baseline gap-2 truncate">
+                    <span className="font-semibold text-ink-secondary">{k}:</span>
+                    <span className="truncate text-ink-primary">{v}</span>
+                  </div>
+                ))}
               </div>
             </div>
           ) : null}
 
-          {/* Stream Output Body */}
+          {/* Response Output Body */}
           <div
             data-testid="sim-stream-output"
-            className="min-h-[220px] max-h-[340px] overflow-y-auto bg-[#FCFBF9] p-4 font-mono-tabular text-xs leading-relaxed text-ink-primary whitespace-pre-wrap"
+            className="min-h-[220px] max-h-[360px] overflow-y-auto bg-[#FCFBF9] p-4 font-mono-tabular text-xs leading-relaxed text-ink-primary whitespace-pre-wrap"
           >
-            {liveStreamText ? (
+            {running && isLiveGateway && !liveStreamText ? (
+              <span className="inline-flex items-center gap-2 text-ink-secondary">
+                <RefreshCw className="h-3.5 w-3.5 animate-spin text-accent" />
+                Sending live inference request through LiteLLM Enterprise Gateway → Vertex AI…
+              </span>
+            ) : liveStreamText ? (
               <>
                 {liveStreamText}
-                {streaming ? (
+                {running && !isLiveGateway ? (
                   <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-accent align-middle" />
                 ) : null}
               </>
@@ -918,15 +1114,15 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
               <span className="text-status-blocked">{lastOutcome.errorMessage}</span>
             ) : (
               <span className="text-ink-muted">
-                Select an engineer and model on the left, then click &ldquo;Send Live Request&rdquo;
-                or &ldquo;Simulate Burst ×3&rdquo; to execute real Server-Sent Events traffic
-                through the atomic 5-scope budget engine.
+                {isLiveGateway
+                  ? 'Select an engineer and Gemini 4 / Model Garden endpoint on the left, then click "Send Live LLM Request" to execute real inference through the LiteLLM Enterprise Gateway, Redis 5-scope budgets, and Google Cloud Model Armor.'
+                  : 'Select an engineer and model on the left, then click "Send Live Request" or "Simulate Burst ×3" to execute local Server-Sent Events traffic through the atomic 5-scope budget engine.'}
               </span>
             )}
           </div>
 
           {/* Redacted Prompt Comparison when Model Armor SDP masked entities */}
-          {lastOutcome?.modelArmorVerdict === 'MASKED' ? (
+          {lastOutcome?.modelArmorVerdict === 'MASKED' && lastOutcome.redactedPrompt ? (
             <div className="border-t border-status-alert-border bg-status-alert-bg/40 px-4 py-3 text-xs">
               <p className="font-semibold text-status-alert">
                 Redacted Prompt Stored in CMEK SOC Audit Plane
@@ -950,8 +1146,8 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
           </div>
           {history.length === 0 ? (
             <p className="px-4 py-6 text-center text-xs text-ink-muted">
-              Executed gateway requests in this session will be listed here with direct OTel trace
-              links.
+              Executed gateway requests in this session appear here with served model, real cost,
+              and OTel trace links.
             </p>
           ) : (
             <div className="overflow-x-auto">
@@ -961,17 +1157,18 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
                     <th className="ledger-th">Time</th>
                     <th className="ledger-th">Model Flow</th>
                     <th className="ledger-th">Decision</th>
-                    <th className="ledger-th text-right">USD</th>
+                    <th className="ledger-th text-right">Latency</th>
+                    <th className="ledger-th text-right">Cost</th>
                     <th className="ledger-th text-right">Trace</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
                   {history.map((item) => (
                     <tr key={item.id} className="hover:bg-surface-hover">
-                      <td className="px-3.5 py-2 font-mono-tabular text-[11px] text-ink-muted">
+                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
                         {item.timestamp}
                       </td>
-                      <td className="px-3.5 py-2 font-mono-tabular text-[11.5px] text-ink-primary">
+                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11.5px] text-ink-primary whitespace-nowrap">
                         {item.outcome.wasDowngraded ? (
                           <span>
                             {item.outcome.requestedModel}{' '}
@@ -982,13 +1179,16 @@ export function SimulatorPage({ onJumpToTopUps }: SimulatorPageProps) {
                           item.outcome.servedModel
                         )}
                       </td>
-                      <td className="px-3.5 py-2">
+                      <td className="px-3.5 py-2.5 whitespace-nowrap">
                         <BudgetDecisionTag decision={item.outcome.budgetAction} />
                       </td>
-                      <td className="px-3.5 py-2 text-right font-mono-tabular text-ink-primary">
+                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
+                        {formatLatency(item.outcome.latencyMs)}
+                      </td>
+                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-primary whitespace-nowrap">
                         {formatCurrency(item.outcome.usage.estimatedUsd, 4)}
                       </td>
-                      <td className="px-3.5 py-2 text-right">
+                      <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
                         {item.outcome.traceId ? (
                           <button
                             type="button"

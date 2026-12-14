@@ -4,14 +4,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Redis } from 'ioredis';
 import {
   BootstrapConfigSchema,
   DEFAULT_DOWNGRADE_MAP,
+  DEPRECATED_LEGACY_MODEL_IDS,
+  GatewaySimulateResultSchema,
   IdpSyncResultSchema,
+  ModelLiveTestResponseSchema,
   OpsCapabilitiesSchema,
   computeCostBreakdown,
   isSafeHttpsIssuerUrl,
   resolveModelAlias,
+  type TraceDetailResponse,
   type User,
 } from '@agy/shared';
 import { buildDatabaseUrlFromEnv, loadConfig } from '../config.js';
@@ -531,28 +536,46 @@ describe('Argolis Production Hardening', () => {
       expect(isSafeHttpsIssuerUrl('https://localhost/oidc')).toBe(false);
     });
 
-    it('prices gemini-2.5-flash and gemini-2.5-pro accurately and resolves aliases', () => {
-      expect(DEFAULT_DOWNGRADE_MAP['gemini-2.5-pro']).toBe('gemini-2.5-flash');
-      expect(resolveModelAlias('vertex_ai/gemini-2.5-flash-high')).toBe('gemini-2.5-flash');
-      expect(resolveModelAlias('models/gemini-2.5-pro-low')).toBe('gemini-2.5-pro');
-      expect(resolveModelAlias('gemini-3.1-flash-lite-preview')).toBe('gemini-3.1-flash-lite');
+    it('prices Gemini 4 and latest 3P models accurately and resolves -xhigh and legacy aliases', () => {
+      expect(DEFAULT_DOWNGRADE_MAP['gemini-4-neon']).toBe('gemini-4-hydrogen');
+      expect(DEFAULT_DOWNGRADE_MAP['gemini-4-carbon']).toBe('gemini-4-hydrogen');
+      expect(DEFAULT_DOWNGRADE_MAP['claude-fable-5-2']).toBe('gemini-4-hydrogen');
+      expect(resolveModelAlias('vertex_ai/gemini-4-hydrogen-xhigh')).toBe('gemini-4-hydrogen');
+      expect(resolveModelAlias('models/gemini-4-carbon-xhigh')).toBe('gemini-4-carbon');
+      expect(resolveModelAlias('vertex_ai/gemini-2.5-flash-high')).toBe('gemini-4-hydrogen');
+      expect(resolveModelAlias('models/gemini-2.5-pro-low')).toBe('gemini-4-neon');
+      expect(resolveModelAlias('gemini-3.1-flash-lite-preview')).toBe('gemini-4-hydrogen');
+      expect(resolveModelAlias('gpt-6-2-astra')).toBe('gpt-6.3-astra');
+      expect(resolveModelAlias('grok-4-7')).toBe('grok-4.7');
+      expect(resolveModelAlias('fable-5-2')).toBe('claude-fable-5-2');
 
-      const flashCost = computeCostBreakdown({
-        modelId: 'gemini-2.5-flash',
+      const hydrogenCost = computeCostBreakdown({
+        modelId: 'gemini-4-hydrogen',
         inputTokens: 1_000_000,
         outputTokens: 1_000_000,
         cachedTokens: 0,
       });
-      expect(flashCost.costUsd).toBeCloseTo(2.8, 4);
+      expect(hydrogenCost.costUsd).toBeCloseTo(9.0, 4);
 
-      const proLongCost = computeCostBreakdown({
-        modelId: 'gemini-2.5-pro',
-        inputTokens: 250_000,
+      const haikuLongCost = computeCostBreakdown({
+        modelId: 'claude-haiku-5-5',
+        inputTokens: 150_000,
         outputTokens: 10_000,
         cachedTokens: 0,
       });
-      expect(proLongCost.longContextApplied).toBe(true);
-      expect(proLongCost.multiplier).toBe(2.0);
+      expect(haikuLongCost.longContextApplied).toBe(true);
+      expect(haikuLongCost.multiplier).toBe(5.0);
+      expect(haikuLongCost.costMicroUsd).toBe(100_000);
+
+      const astraLongCost = computeCostBreakdown({
+        modelId: 'gpt-6.3-astra',
+        inputTokens: 300_000,
+        outputTokens: 10_000,
+        cachedTokens: 50_000,
+      });
+      expect(astraLongCost.longContextApplied).toBe(true);
+      expect(astraLongCost.multiplier).toBe(2.0);
+      expect(astraLongCost.costMicroUsd).toBe(4_820_000);
     });
 
     it('enforces CORS allowlist, disables simulator header in production, and seeds gcpClientId from oidcClientId', async () => {
@@ -617,7 +640,7 @@ describe('Argolis Production Hardening', () => {
         // 3. Unauthenticated X-AGY-Simulate-User-Id impersonation is blocked in production
         const simBlocked = await app.inject({
           method: 'POST',
-          url: '/gateway/v1beta/models/gemini-2.5-flash:generateContent',
+          url: '/gateway/v1beta/models/gemini-4-hydrogen:generateContent',
           headers: { 'x-agy-simulate-user-id': SEED_USER_IDS.elena },
           payload: { prompt: 'Should fail when simulator disabled' },
         });
@@ -630,7 +653,7 @@ describe('Argolis Production Hardening', () => {
   });
 
   describe('Multi-device Cloud Run IAP, MDM CA omission & dynamic host sync', () => {
-    it('omits caCertPath from /api/v1/ops/mdm-config/phase1 when CORP_CA_CERT_PATH="" and includes gemini-3.1-flash-lite', async () => {
+    it('omits caCertPath from /api/v1/ops/mdm-config/phase1 when CORP_CA_CERT_PATH="" and includes gemini-4-hydrogen', async () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mdm-noca-'));
       tempDirs.push(dir);
       process.env.CORP_CA_CERT_PATH = '';
@@ -642,6 +665,7 @@ describe('Argolis Production Hardening', () => {
         sqlitePath: path.join(dir, 'mdm.db'),
         redisUrl: '',
         litellmInternalUrl: '',
+        seedMode: 'bootstrap',
         gatewayPublicHost: 'https://agy-litellm-gateway-prod-123456789012.asia-southeast1.run.app',
         controlPlaneHost: 'https://agy-control-plane-prod-123456789012.asia-southeast1.run.app',
         webDistDir: path.join(dir, 'no-web'),
@@ -658,10 +682,22 @@ describe('Argolis Production Hardening', () => {
         const models = body.models as {
           defaultModelId: string;
           list: Array<{ modelId: string }>;
-          tiers: { flashLite: string[] };
+          tiers: { flashLite: string[]; flash: string[]; pro: string[] };
         };
-        expect(models.list.map((m) => m.modelId)).toContain('gemini-3.1-flash-lite');
-        expect(models.tiers.flashLite).toContain('gemini-3.1-flash-lite');
+        expect(models.defaultModelId).toBe('gemini-4-hydrogen');
+        expect(models.list.map((m) => m.modelId)).toEqual(
+          expect.arrayContaining([
+            'gemini-4-hydrogen',
+            'gemini-4-neon',
+            'gemini-4-carbon',
+            'gemini-4-argon',
+          ]),
+        );
+        expect(models.tiers.flashLite).toContain('gemini-4-hydrogen');
+        expect(models.tiers.flash).toContain('gemini-4-hydrogen');
+        expect(models.tiers.pro).toEqual(
+          expect.arrayContaining(['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon']),
+        );
       } finally {
         await app.close();
       }
@@ -981,9 +1017,10 @@ describe('Argolis Production Hardening', () => {
         const models = (await prod.app.inject({ method: 'GET', url: '/api/v1/models' })).json().models;
         const enabledModels = models.filter((m: { enabled: boolean }) => m.enabled);
         const disabledModels = models.filter((m: { enabled: boolean }) => !m.enabled);
-        expect(enabledModels).toHaveLength(6);
+        expect(models).toHaveLength(11);
+        expect(enabledModels).toHaveLength(4);
         expect(enabledModels.every((m: { provider: string }) => m.provider === 'google')).toBe(true);
-        expect(disabledModels).toHaveLength(3);
+        expect(disabledModels).toHaveLength(7);
 
         const overview = (await prod.app.inject({ method: 'GET', url: '/api/v1/overview' })).json();
         expect(overview.kpis.monthlySpendUsd).toBe(0);
@@ -1069,7 +1106,7 @@ describe('Argolis Production Hardening', () => {
                 {
                   f: [
                     { v: yesterdayStr },
-                    { v: 'gemini-2.5-flash' },
+                    { v: 'gemini-4-hydrogen' },
                     { v: '12.50' },
                     { v: '1000000' },
                     { v: '400000' },
@@ -1081,7 +1118,7 @@ describe('Argolis Production Hardening', () => {
                 {
                   f: [
                     { v: todayStr },
-                    { v: 'gemini-2.5-pro' },
+                    { v: 'gemini-4-neon' },
                     { v: '3.25' },
                     { v: '200000' },
                     { v: '50000' },
@@ -1113,7 +1150,7 @@ describe('Argolis Production Hardening', () => {
               rows: [
                 {
                   f: [
-                    { v: 'gemini-2.5-flash' },
+                    { v: 'gemini-4-hydrogen' },
                     { v: '42' },
                     { v: '1000000' },
                     { v: '400000' },
@@ -1205,7 +1242,7 @@ describe('Argolis Production Hardening', () => {
                     { v: 'admin@enterprise.io' },
                     { v: 'bu-engineering' },
                     { v: 'team-platform' },
-                    { v: 'gemini-2.5-flash' },
+                    { v: 'gemini-4-hydrogen' },
                     { v: 'MASKED' },
                     { v: '[{"role":"user","text":"SSN [US_SOCIAL_SECURITY_NUMBER]"}]' },
                     { v: 'Redacted cleanly.' },
@@ -1259,8 +1296,8 @@ describe('Argolis Production Hardening', () => {
                   { v: 'u-live-1' },
                   { v: 'admin@enterprise.io' },
                   { v: 'antigravity' },
-                  { v: 'gemini-2.5-pro' },
-                  { v: 'gemini-2.5-flash' },
+                  { v: 'gemini-4-neon' },
+                  { v: 'gemini-4-hydrogen' },
                   { v: 'DOWNGRADE' },
                   { v: 'user_monthly' },
                   { v: '1200' },
@@ -2806,6 +2843,694 @@ describe('Argolis Production Hardening', () => {
       expect(res.warning).toContain('0 visible groups');
       expect(res.actionRequired).toContain('Groups Reader');
       expect(res.actionRequired).toContain(saEmail);
+    });
+  });
+
+  describe('Gemini 4 Catalog Migration, Live Gateway Proxy, BigQuery Traces & Redis Alerts', () => {
+    it('automatically prunes DEPRECATED_LEGACY_MODEL_IDS, preserves custom models, refreshes stale canonical pricing, and migrates legacy budget downgrade maps on bootstrap', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-legacy-prune-'));
+      tempDirs.push(dir);
+      const dbFile = path.join(dir, 'migrate.db');
+
+      // Seed an existing production DB with legacy models, stale pricing, a custom admin model, and legacy downgradeMap
+      const first = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: dbFile,
+        redisUrl: '',
+        litellmInternalUrl: '',
+        seedMode: 'bootstrap',
+        authMode: 'dev_open',
+        webDistDir: path.join(dir, 'no-web'),
+      });
+      try {
+        for (const legacyId of DEPRECATED_LEGACY_MODEL_IDS) {
+          await first.services.repo.createModel({
+            modelId: legacyId,
+            displayName: `Legacy ${legacyId}`,
+            provider: legacyId.startsWith('gpt') ? 'openai' : 'google',
+            tier: 'flash',
+            enabled: true,
+            inputUsdPer1m: 0.3,
+            outputUsdPer1m: 2.5,
+            downgradeTargetModelId: null,
+          });
+        }
+        await first.services.repo.createModel({
+          modelId: 'custom-corp-finetune-v1',
+          displayName: 'Custom Corp Fine-Tune v1',
+          provider: 'google',
+          tier: 'pro',
+          enabled: true,
+          inputUsdPer1m: 1.75,
+          outputUsdPer1m: 8.5,
+          downgradeTargetModelId: 'gemini-4-hydrogen',
+        });
+        await first.services.repo.updateModel('claude-opus-5-5', {
+          inputUsdPer1m: 15.0,
+          outputUsdPer1m: 75.0,
+          cachedInputUsdPer1m: 1.5,
+          downgradeTargetModelId: 'gemini-3.8-flash',
+        });
+        await first.services.repo.upsertBudgetPolicy('org', 'org-enterprise', {
+          monthlyUsdLimit: 5000,
+          downgradeMap: {
+            'claude-opus-5-5': 'gemini-3.8-flash',
+            'gemini-2.5-pro': 'gemini-2.5-flash',
+          },
+        });
+      } finally {
+        await first.app.close();
+      }
+
+      // Reboot in bootstrap mode -> legacy models pruned, custom model kept, stale pricing & policy migrated!
+      const second = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: dbFile,
+        redisUrl: '',
+        litellmInternalUrl: '',
+        seedMode: 'bootstrap',
+        authMode: 'dev_open',
+        webDistDir: path.join(dir, 'no-web'),
+      });
+      try {
+        const models = (await second.app.inject({ method: 'GET', url: '/api/v1/models' })).json()
+          .models as Array<{
+          modelId: string;
+          inputUsdPer1m: number;
+          outputUsdPer1m: number;
+          downgradeTargetModelId: string | null;
+        }>;
+        const ids = models.map((m) => m.modelId);
+        expect(models).toHaveLength(12); // 11 canonical + 1 custom admin model
+        for (const legacyId of DEPRECATED_LEGACY_MODEL_IDS) {
+          expect(ids).not.toContain(legacyId);
+        }
+        expect(ids).toContain('custom-corp-finetune-v1');
+
+        const opus = models.find((m) => m.modelId === 'claude-opus-5-5')!;
+        expect(opus.inputUsdPer1m).toBe(4.0);
+        expect(opus.outputUsdPer1m).toBe(20.0);
+        expect(opus.downgradeTargetModelId).toBe('gemini-4-hydrogen');
+
+        const orgPolicy = await second.services.repo.getBudgetPolicy('org', 'org-enterprise');
+        expect(orgPolicy?.downgradeMap['claude-opus-5-5']).toBe('gemini-4-hydrogen');
+        expect(orgPolicy?.downgradeMap['gemini-4-neon']).toBe('gemini-4-hydrogen');
+        expect(orgPolicy?.downgradeMap['gemini-2.5-pro']).toBeUndefined();
+      } finally {
+        await second.app.close();
+      }
+    });
+
+    it('proxies POST /api/v1/models/:modelId/test to remote LiteLLM Gateway and always cleans up temporary 5m virtual keys', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-model-live-test-'));
+      tempDirs.push(dir);
+      const deletedHashes: string[] = [];
+      const capturedMaxTokens: number[] = [];
+      let failNextGenAi = false;
+
+      const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+
+        if (url.endsWith('/key/generate')) {
+          return new Response(
+            JSON.stringify({
+              key: 'sk-temp-model-probe-key-12345',
+              token: 'hash-temp-probe-001',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url.endsWith('/key/delete')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { keys?: string[] };
+          deletedHashes.push(...(parsed.keys ?? []));
+          return new Response(JSON.stringify({ deleted_keys: parsed.keys ?? [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url.includes('/v1beta/models/gemini-4-neon:generateContent')) {
+          expect(headers.Authorization).toBe('Bearer sk-temp-model-probe-key-12345');
+          const reqJson = JSON.parse(String(init?.body ?? '{}')) as {
+            generationConfig?: { maxOutputTokens?: number };
+          };
+          if (typeof reqJson.generationConfig?.maxOutputTokens === 'number') {
+            capturedMaxTokens.push(reqJson.generationConfig.maxOutputTokens);
+          }
+          if (failNextGenAi) {
+            return new Response(
+              JSON.stringify({ detail: 'Enterprise AI budget exhausted at scope user_monthly' }),
+              {
+                status: 429,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-AGY-Budget-Action': 'blocked',
+                },
+              },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                { content: { parts: [{ text: 'OK — live Gemini 4 Neon response.' }] } },
+              ],
+              usageMetadata: {
+                promptTokenCount: 200,
+                cachedContentTokenCount: 50,
+                candidatesTokenCount: 40,
+                thoughtsTokenCount: 10,
+              },
+              modelVersion: 'gemini-4-neon',
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                'X-AGY-Budget-Action': 'allowed',
+                'X-AGY-Served-Model': 'gemini-4-neon',
+                'X-AGY-Model-Armor-Verdict': 'PASS',
+              },
+            },
+          );
+        }
+
+        throw new Error(`Unexpected LiteLLM URL: ${url}`);
+      }) as unknown as FetchImpl;
+
+      const remoteConfig = loadConfig({
+        litellmInternalUrl: 'https://agy-litellm-gateway.example.run.app',
+        litellmMasterKey: 'sk-master-test',
+        litellmIamAudience: '',
+      });
+      const litellmClient = new LiteLlmClient(remoteConfig, { fetchImpl: mockFetch });
+
+      const { app } = await buildApp(
+        {
+          nodeEnv: 'test',
+          logLevel: 'silent',
+          databaseUrl: '',
+          sqlitePath: path.join(dir, 'live-test.db'),
+          redisUrl: '',
+          litellmInternalUrl: remoteConfig.litellmInternalUrl,
+          litellmMasterKey: remoteConfig.litellmMasterKey,
+          seedMode: 'bootstrap',
+          authMode: 'dev_open',
+          bootstrapAdminEmail: 'admin@company.example.com',
+          webDistDir: path.join(dir, 'no-web'),
+        },
+        { litellmClient },
+      );
+
+      try {
+        // Capabilities advertise liveGatewayConnected: true
+        const caps = OpsCapabilitiesSchema.parse(
+          (await app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' })).json(),
+        );
+        expect(caps.liveGatewayConnected).toBe(true);
+
+        // 1. Successful live Vertex AI probe via LiteLLM Gateway
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/v1/models/gemini-4-neon/test',
+          payload: { prompt: 'Say OK' },
+        });
+        expect(res.statusCode).toBe(200);
+        const body = ModelLiveTestResponseSchema.parse(res.json());
+        expect(body.ok).toBe(true);
+        expect(body.executionMode).toBe('live_gateway');
+        expect(body.servedModel).toBe('gemini-4-neon');
+        expect(body.responseText).toBe('OK — live Gemini 4 Neon response.');
+        expect(body.budgetAction).toBe('ALLOW');
+        expect(body.modelArmorVerdict).toBe('PASS');
+        expect(body.usage.inputTokens).toBe(200);
+        expect(body.usage.cachedInputTokens).toBe(50);
+        expect(body.usage.outputTokens).toBe(40);
+        expect(body.usage.thinkingTokens).toBe(10);
+        expect(body.usage.costMicroUsd).toBeGreaterThan(0);
+        expect(capturedMaxTokens[0]).toBe(1024);
+        expect(deletedHashes).toEqual(['hash-temp-probe-001']);
+
+        // 2. Non-2xx (429) probe STILL revokes temporary key in finally
+        failNextGenAi = true;
+        const res429 = await app.inject({
+          method: 'POST',
+          url: '/api/v1/models/gemini-4-neon/test',
+          payload: { prompt: 'Say OK' },
+        });
+        expect(res429.statusCode).toBe(200);
+        const body429 = ModelLiveTestResponseSchema.parse(res429.json());
+        expect(body429.ok).toBe(false);
+        expect(body429.httpStatus).toBe(429);
+        expect(body429.budgetAction).toBe('BLOCK');
+        expect(deletedHashes).toEqual(['hash-temp-probe-001', 'hash-temp-probe-001']);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('proxies POST /api/v1/gateway/simulate to live LiteLLM Gateway for authenticated Ops users even when enableGatewaySimulator=false while blocking mock headers & developers', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-live-sim-proxy-'));
+      tempDirs.push(dir);
+      const deletedHashes: string[] = [];
+
+      const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+        if (url.endsWith('/key/generate')) {
+          return new Response(
+            JSON.stringify({
+              key: 'sk-temp-sim-proxy-key',
+              token: 'hash-temp-sim-001',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/key/delete')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { keys?: string[] };
+          deletedHashes.push(...(parsed.keys ?? []));
+          return new Response(JSON.stringify({ deleted_keys: parsed.keys ?? [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/v1beta/models/gemini-4-carbon:generateContent')) {
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [{ text: 'Real Vertex AI output after 90% downgrade to Hydrogen.' }],
+                  },
+                },
+              ],
+              usageMetadata: {
+                promptTokenCount: 500,
+                cachedContentTokenCount: 100,
+                candidatesTokenCount: 80,
+                thoughtsTokenCount: 0,
+              },
+              modelVersion: 'gemini-4-hydrogen',
+            }),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                'X-AGY-Budget-Action': 'downgraded',
+                'X-AGY-Requested-Model': 'gemini-4-carbon',
+                'X-AGY-Served-Model': 'gemini-4-hydrogen',
+                'X-AGY-Triggered-Scope': 'user_monthly',
+                'X-AGY-Model-Armor-Verdict': 'MASKED',
+                'X-AGY-Model-Armor-Findings': 'US_SOCIAL_SECURITY_NUMBER',
+                'X-AGY-Request-Id': 'req-live-gw-1',
+                'X-AGY-Trace-Id': 'tr-live-gw-1',
+              },
+            },
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as unknown as FetchImpl;
+
+      const remoteConfig = loadConfig({
+        litellmInternalUrl: 'https://agy-litellm-gateway.example.run.app',
+        litellmMasterKey: 'sk-master-test',
+        litellmIamAudience: '',
+      });
+      const litellmClient = new LiteLlmClient(remoteConfig, { fetchImpl: mockFetch });
+
+      const { app, services } = await buildApp(
+        {
+          nodeEnv: 'production',
+          logLevel: 'silent',
+          databaseUrl: '',
+          sqlitePath: path.join(dir, 'live-sim.db'),
+          redisUrl: '',
+          litellmInternalUrl: remoteConfig.litellmInternalUrl,
+          litellmMasterKey: remoteConfig.litellmMasterKey,
+          seedMode: 'bootstrap',
+          authMode: 'gcp_identity',
+          trustIapHeaders: true,
+          enableGatewaySimulator: false,
+          bootstrapAdminEmail: 'admin@company.example.com',
+          sessionSecret: 'test-session-secret-for-prod-sim-12345',
+          webDistDir: path.join(dir, 'no-web'),
+        },
+        { litellmClient },
+      );
+
+      try {
+        const admin = (await services.repo.getUserByEmail('admin@company.example.com'))!;
+        const dev = await services.repo.createUser({
+          email: 'dev@company.example.com',
+          displayName: 'Dev User',
+          orgId: admin.orgId,
+          buId: admin.buId,
+          teamId: admin.teamId,
+          role: 'developer',
+          status: 'active',
+        });
+
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:admin@company.example.com',
+        };
+        const devHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:dev@company.example.com',
+        };
+
+        // 1. Authenticated org_admin runs REAL live gateway test via POST /api/v1/gateway/simulate
+        const simRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/gateway/simulate',
+          headers: adminHeaders,
+          payload: {
+            userId: admin.userId,
+            modelId: 'gemini-4-carbon',
+            prompt: 'Test real gateway call with SSN 123-45-6780',
+          },
+        });
+        expect(simRes.statusCode).toBe(200);
+        const simBody = GatewaySimulateResultSchema.parse(simRes.json());
+        expect(simBody.executionMode).toBe('live_gateway');
+        expect(simBody.httpStatus).toBe(200);
+        expect(simBody.budgetAction).toBe('DOWNGRADE');
+        expect(simBody.wasDowngraded).toBe(true);
+        expect(simBody.requestedModel).toBe('gemini-4-carbon');
+        expect(simBody.servedModel).toBe('gemini-4-hydrogen');
+        expect(simBody.triggeredScope).toBe('user_monthly');
+        expect(simBody.modelArmorVerdict).toBe('MASKED');
+        expect(simBody.detectedFindings).toEqual(['US_SOCIAL_SECURITY_NUMBER']);
+        expect(simBody.responseText).toBe(
+          'Real Vertex AI output after 90% downgrade to Hydrogen.',
+        );
+        expect(simBody.usage.inputTokens).toBe(500);
+        expect(simBody.usage.outputTokens).toBe(80);
+        expect(simBody.scopes).toHaveLength(5);
+        expect(deletedHashes).toEqual(['hash-temp-sim-001']);
+
+        // 2. Developer role is denied on POST /api/v1/gateway/simulate
+        const devDenied = await app.inject({
+          method: 'POST',
+          url: '/api/v1/gateway/simulate',
+          headers: devHeaders,
+          payload: {
+            userId: dev.userId,
+            modelId: 'gemini-4-hydrogen',
+            prompt: 'Should be forbidden',
+          },
+        });
+        expect(devDenied.statusCode).toBe(403);
+        expect(devDenied.json().code).toBe('FORBIDDEN_ROLE');
+
+        // 3. Unauthenticated X-AGY-Simulate-User-Id on /gateway/v1beta/* stays strictly blocked!
+        const unauthMock = await app.inject({
+          method: 'POST',
+          url: '/gateway/v1beta/models/gemini-4-hydrogen:generateContent',
+          headers: { 'x-agy-simulate-user-id': admin.userId },
+          payload: { prompt: 'Should stay blocked' },
+        });
+        expect(unauthMock.statusCode).toBe(403);
+        expect(unauthMock.json().code).toBe('SIMULATOR_DISABLED');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('falls back to BigQuery on GET /api/v1/logs/traces/:traceId returning source=bigquery and cloudTraceUrl, and merges + acks live Redis alerts', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bq-trace-redis-alerts-'));
+      tempDirs.push(dir);
+
+      const mockBqFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith('http://metadata.google.internal/')) {
+          return new Response(JSON.stringify({ access_token: 'bq-tok-trace' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query: string };
+        if (body.query.includes('ag_audit_prompts.prompt_audit_events')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'event_ts', type: 'STRING' },
+                  { name: 'request_id', type: 'STRING' },
+                  { name: 'trace_id', type: 'STRING' },
+                  { name: 'user_email', type: 'STRING' },
+                  { name: 'bu_id', type: 'STRING' },
+                  { name: 'team_id', type: 'STRING' },
+                  { name: 'served_model', type: 'STRING' },
+                  { name: 'model_armor_verdict', type: 'STRING' },
+                  { name: 'redacted_prompt_json', type: 'STRING' },
+                  { name: 'redacted_response_text', type: 'STRING' },
+                  { name: 'client_ip_hash', type: 'STRING' },
+                ],
+              },
+              rows: [
+                {
+                  f: [
+                    { v: '2026-12-14T02:00:00.000Z' },
+                    { v: 'req-bq-trace-42' },
+                    { v: 'tr-bq-trace-42' },
+                    { v: 'admin@company.example.com' },
+                    { v: 'bu-engineering' },
+                    { v: 'team-platform' },
+                    { v: 'gemini-4-hydrogen' },
+                    { v: 'MASKED' },
+                    { v: '[{"role":"user","text":"SSN [US_SOCIAL_SECURITY_NUMBER]"}]' },
+                    { v: 'Handled safely.' },
+                    { v: null },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (body.query.includes('WHERE trace_id = @traceId')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'event_ts', type: 'STRING' },
+                  { name: 'request_id', type: 'STRING' },
+                  { name: 'trace_id', type: 'STRING' },
+                  { name: 'org_id', type: 'STRING' },
+                  { name: 'bu_id', type: 'STRING' },
+                  { name: 'team_id', type: 'STRING' },
+                  { name: 'user_id', type: 'STRING' },
+                  { name: 'user_email', type: 'STRING' },
+                  { name: 'client_surface', type: 'STRING' },
+                  { name: 'requested_model', type: 'STRING' },
+                  { name: 'served_model', type: 'STRING' },
+                  { name: 'budget_action', type: 'STRING' },
+                  { name: 'triggered_scope', type: 'STRING' },
+                  { name: 'input_tokens', type: 'INT64' },
+                  { name: 'cached_input_tokens', type: 'INT64' },
+                  { name: 'output_tokens', type: 'INT64' },
+                  { name: 'thinking_tokens', type: 'INT64' },
+                  { name: 'estimated_usd', type: 'NUMERIC' },
+                  { name: 'latency_ms', type: 'INT64' },
+                  { name: 'http_status', type: 'INT64' },
+                ],
+              },
+              rows: [
+                {
+                  f: [
+                    { v: '2026-12-14T02:00:00.000Z' },
+                    { v: 'req-bq-trace-42' },
+                    { v: 'tr-bq-trace-42' },
+                    { v: 'org-enterprise' },
+                    { v: 'bu-engineering' },
+                    { v: 'team-platform' },
+                    { v: 'u-1' },
+                    { v: 'admin@company.example.com' },
+                    { v: 'antigravity' },
+                    { v: 'gemini-4-neon' },
+                    { v: 'gemini-4-hydrogen' },
+                    { v: 'DOWNGRADE' },
+                    { v: 'user_monthly' },
+                    { v: '10000' },
+                    { v: '2000' },
+                    { v: '1500' },
+                    { v: '0' },
+                    { v: '0.0234' },
+                    { v: '740' },
+                    { v: '200' },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        // Overview empty fallback queries
+        return new Response(
+          JSON.stringify({ jobComplete: true, schema: { fields: [] }, rows: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as FetchImpl;
+
+      // In-memory Redis double verifying model/ops sync + live gateway alert merge & ack persistence
+      const hashes = new Map<string, Record<string, string>>();
+      const lists = new Map<string, string[]>();
+      const sets = new Map<string, Set<string>>();
+      lists.set('agy:alerts:recent', [
+        JSON.stringify({
+          alertId: 'alt-gw-live-001',
+          eventTs: '2026-12-14T02:05:00.000Z',
+          scopeType: 'user_monthly',
+          scopeId: 'u-live-1',
+          scopeName: 'admin@company.example.com',
+          thresholdPct: 90,
+          actualPct: 92.5,
+          spendUsd: 92.5,
+          effectiveLimitUsd: 100,
+          requestedModel: 'gemini-4-carbon',
+          actionTaken: 'DOWNGRADE',
+          userEmail: 'admin@company.example.com',
+          acknowledged: false,
+        }),
+      ]);
+
+      const mockRedis = {
+        ping: async () => 'PONG',
+        hset: async (key: string, data: Record<string, string>) => {
+          hashes.set(key, { ...(hashes.get(key) ?? {}), ...data });
+          return 1;
+        },
+        del: async (...keys: string[]) => {
+          let count = 0;
+          for (const k of keys) {
+            if (hashes.delete(k)) count += 1;
+          }
+          return count;
+        },
+        mget: async (...keys: string[]) => keys.map(() => null),
+        lrange: async (key: string, start: number, stop: number) =>
+          (lists.get(key) ?? []).slice(start, stop + 1),
+        smembers: async (key: string) => Array.from(sets.get(key) ?? []),
+        sadd: async (key: string, member: string) => {
+          const s = sets.get(key) ?? new Set<string>();
+          s.add(member);
+          sets.set(key, s);
+          return 1;
+        },
+        expire: async () => 1,
+        pipeline: () => {
+          const ops: Array<() => void> = [];
+          const pipe = {
+            hset: (key: string, data: Record<string, string>) => {
+              ops.push(() => {
+                hashes.set(key, { ...(hashes.get(key) ?? {}), ...data });
+              });
+              return pipe;
+            },
+            del: (key: string) => {
+              ops.push(() => {
+                hashes.delete(key);
+              });
+              return pipe;
+            },
+            exec: async () => {
+              for (const fn of ops) fn();
+              return ops.map(() => [null, 'OK']);
+            },
+          };
+          return pipe;
+        },
+        quit: async () => 'OK',
+        disconnect: () => {},
+      } as unknown as Redis;
+
+      const bqService = new BigQueryTelemetryService(
+        {
+          bqFinopsTable: 'demo-ai-project.ag_finops.inference_usage_events',
+          bqSocAuditTable: 'demo-ai-project.ag_audit_prompts.prompt_audit_events',
+          bqBillingExportTable: '',
+        },
+        { fetchImpl: mockBqFetch },
+      );
+
+      const { app } = await buildApp(
+        {
+          nodeEnv: 'test',
+          logLevel: 'silent',
+          databaseUrl: '',
+          sqlitePath: path.join(dir, 'bq-trace.db'),
+          redisUrl: '',
+          litellmInternalUrl: '',
+          seedMode: 'bootstrap',
+          authMode: 'dev_open',
+          bqFinopsTable: 'demo-ai-project.ag_finops.inference_usage_events',
+          bqSocAuditTable: 'demo-ai-project.ag_audit_prompts.prompt_audit_events',
+          webDistDir: path.join(dir, 'no-web'),
+        },
+        { bqTelemetry: bqService, redisClient: mockRedis },
+      );
+
+      try {
+        // 1. Verify startup synced canonical models & ops settings to Redis
+        expect(hashes.get('agy:model:gemini-4-hydrogen')?.enabled).toBe('true');
+        expect(hashes.get('agy:model:gemini-4-hydrogen')?.input_usd_per_1m).toBe('1.5');
+        expect(hashes.get('agy:model:claude-fable-5-2')?.enabled).toBe('false');
+        expect(hashes.get('agy:ops:settings')?.model_armor_mode).toBe('enforce_mask');
+
+        // 2. Verify BigQuery fallback on GET /api/v1/logs/traces/:traceId
+        const traceRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/traces/tr-bq-trace-42',
+        });
+        expect(traceRes.statusCode).toBe(200);
+        const trace = traceRes.json() as TraceDetailResponse;
+        expect(trace.source).toBe('bigquery');
+        expect(trace.traceId).toBe('tr-bq-trace-42');
+        expect(trace.requestId).toBe('req-bq-trace-42');
+        expect(trace.totalDurationMs).toBe(740);
+        expect(trace.cloudTraceUrl).toBe(
+          'https://console.cloud.google.com/traces/explorer;query=trace_id%3Dtr-bq-trace-42?project=demo-ai-project',
+        );
+        expect(trace.spans.map((s) => s.name)).toEqual([
+          'gateway_auth',
+          'redis_budget_check',
+          'model_armor_scan',
+          'vertex_ai_stream',
+        ]);
+        expect(trace.spans[2].attributes['model_armor.verdict']).toBe('MASKED');
+
+        // 3. Verify live Redis Gateway alerts merge into /api/v1/logs/alerts & /api/v1/overview
+        const alertsBefore = (await app.inject({ method: 'GET', url: '/api/v1/logs/alerts' })).json();
+        expect(alertsBefore.alerts).toHaveLength(1);
+        expect(alertsBefore.alerts[0].alertId).toBe('alt-gw-live-001');
+        expect(alertsBefore.alerts[0].acknowledged).toBe(false);
+
+        const overviewBefore = (await app.inject({ method: 'GET', url: '/api/v1/overview' })).json();
+        expect(overviewBefore.recentAlerts.some((a: { alertId: string }) => a.alertId === 'alt-gw-live-001')).toBe(true);
+
+        // 4. Acknowledge live Redis alert -> persists in `agy:alerts:acked`
+        const ackRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/logs/alerts/alt-gw-live-001/ack',
+        });
+        expect(ackRes.statusCode).toBe(200);
+        expect(ackRes.json().acknowledged).toBe(true);
+        expect(sets.get('agy:alerts:acked')?.has('alt-gw-live-001')).toBe(true);
+
+        const alertsAfter = (await app.inject({ method: 'GET', url: '/api/v1/logs/alerts' })).json();
+        expect(alertsAfter.alerts[0].acknowledged).toBe(true);
+      } finally {
+        await app.close();
+      }
     });
   });
 });

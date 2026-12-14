@@ -15,6 +15,7 @@ import {
   getUtcMonthStartIso,
 } from '../services/budgetEngine.js';
 import { buildHierarchyTree, type AppServices } from './context.js';
+import { listMergedBudgetAlerts } from './logs.js';
 
 export function registerOverviewRoutes(app: FastifyInstance, services: AppServices): void {
   app.get('/api/v1/overview', async () => {
@@ -47,7 +48,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
           ? services.bqTelemetry.getModelSpendBreakdown(monthStartIso)
           : services.repo.getModelSpendBreakdown(monthStartIso),
         services.repo.listModels(),
-        services.repo.listBudgetAlerts({ limit: 20 }),
+        listMergedBudgetAlerts(services, { limit: 20 }),
         services.repo.listTopUpRequests({ status: 'pending' }),
         billingExportTable
           ? services.bqTelemetry

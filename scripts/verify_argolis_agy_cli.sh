@@ -18,10 +18,10 @@ export PATH="/usr/local/bin:${HOME}/.local/bin:${PATH}"
 
 PROXY_URL="${PROXY_URL:-http://127.0.0.1:8787}"
 PROJECT_ID="${1:-${PROJECT_ID:-${GCP_PROJECT_ID:-}}}"
-FLASH_MODEL="${FLASH_MODEL:-gemini-2.5-flash}"
-PRO_MODEL="${PRO_MODEL:-gemini-2.5-pro}"
-FLASH_LITE_MODEL="${FLASH_LITE_MODEL:-gemini-3.1-flash-lite}"
-AGY_MODELS_CSV="${AGY_MODELS_CSV:-gemini-2.5-flash,gemini-2.5-pro,gemini-3.8-flash,gemini-3.1-pro-preview,gemini-3.1-flash-lite,gemini-4-argon}"
+FLASH_MODEL="${FLASH_MODEL:-gemini-4-hydrogen}"
+PRO_MODEL="${PRO_MODEL:-gemini-4-neon}"
+FLASH_LITE_MODEL="${FLASH_LITE_MODEL:-gemini-4-hydrogen}"
+AGY_MODELS_CSV="${AGY_MODELS_CSV:-gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon}"
 MDM_SETTINGS_PATH="/etc/antigravity/admin_settings.json"
 MDM_TEMPLATE_PATH="/etc/antigravity/admin_settings.json.template"
 UA="antigravity/1.2.15 (aidev_client; auth_method=gateway)"
@@ -260,8 +260,8 @@ AGY_LLM_GATEWAY_TIER_FLASH="${FLASH_MODEL}" \
 AGY_LLM_GATEWAY_TIER_PRO="${PRO_MODEL}" \
   timeout 45 agy models </dev/null >"${MODELS_OUT}" 2>&1 \
   || fail "Gate 4 failed: 'agy models' failed: $(cat "${MODELS_OUT}")"
-grep -Eq "gemini-2\.5-flash|gemini-3\.8-flash" "${MODELS_OUT}" \
-  || fail "Gate 4 failed: 'agy models' did not list configured models: $(cat "${MODELS_OUT}")"
+grep -Eq "gemini-4-hydrogen|gemini-4-neon" "${MODELS_OUT}" \
+  || fail "Gate 4 failed: 'agy models' did not list configured Gemini 4 models: $(cat "${MODELS_OUT}")"
 info "agy models succeeded: $(tr '\n' ' ' < "${MODELS_OUT}" | head -c 200)"
 
 LIVE_OUT="${TMP_DIR}/agy_live.txt"
@@ -329,7 +329,7 @@ else:
             "tiers": {
                 "flashLite": [flash_lite_model],
                 "flash": [flash_model],
-                "pro": [pro_model],
+                "pro": [m for m in model_ids if m in ("gemini-4-neon", "gemini-4-carbon", "gemini-4-argon")] or [pro_model],
             },
         },
         "authControls": {
@@ -362,8 +362,8 @@ env -u AGY_LLM_GATEWAY_URL \
   AGY_LLM_GATEWAY_API_KEY="${VIRTUAL_KEY}" \
   timeout 45 agy models </dev/null >"${MDM_MODELS_OUT}" 2>&1 \
   || fail "Gate 4b failed: MDM 'agy models' failed: $(cat "${MDM_MODELS_OUT}")"
-grep -Eq "gemini-2\.5-flash|gemini-3\.8-flash" "${MDM_MODELS_OUT}" \
-  || fail "Gate 4b failed: MDM 'agy models' did not list MDM catalog models: $(cat "${MDM_MODELS_OUT}")"
+grep -Eq "gemini-4-hydrogen|gemini-4-neon" "${MDM_MODELS_OUT}" \
+  || fail "Gate 4b failed: MDM 'agy models' did not list MDM Gemini 4 catalog models: $(cat "${MDM_MODELS_OUT}")"
 
 MDM_LIVE_OUT="${TMP_DIR}/agy_mdm_live.txt"
 env -u AGY_LLM_GATEWAY_URL \
@@ -387,9 +387,9 @@ pass "Gate 4b: MDM ${MDM_SETTINGS_PATH} (0644 root-owned, zero AGY_LLM_GATEWAY_U
 echo ""
 
 # ------------------------------------------------------------------------------
-# Gate 5: 90% Budget Auto-Downgrade (Pro -> Flash + X-AGY-Budget-Action header)
+# Gate 5: 90% Budget Auto-Downgrade (gemini-4-neon -> gemini-4-hydrogen + header)
 # ------------------------------------------------------------------------------
-echo "==> [Gate 5/8] Testing 90% budget auto-downgrade (${PRO_MODEL} -> Flash)..."
+echo "==> [Gate 5/8] Testing 90% budget auto-downgrade (${PRO_MODEL} -> ${FLASH_MODEL})..."
 # Gateway pre-call reservation defaults to $0.25 (250,000 micro-USD).
 # Read the user's current live monthlySpendUsd after Gate 4 so projected spend
 # (current_spend + $0.25) lands cleanly at ~94% (>= 90% downgrade, < 100% block).
@@ -439,9 +439,9 @@ grep -Eqi '^HTTP/[0-9.]+ 200' "${DOWNGRADE_HEADERS}" \
 grep -Eqi '^x-agy-budget-action:[[:space:]]*downgraded' "${DOWNGRADE_HEADERS}" \
   || fail "Gate 5 failed: missing 'X-AGY-Budget-Action: downgraded' header. Headers: $(cat "${DOWNGRADE_HEADERS}")"
 SERVED_MODEL_HDR="$(grep -Ei '^x-agy-served-model:' "${DOWNGRADE_HEADERS}" | head -n1 | cut -d: -f2- | xargs || true)"
-[[ "${SERVED_MODEL_HDR,,}" == *"flash"* ]] \
-  || fail "Gate 5 failed: expected Flash model in X-AGY-Served-Model header, got '${SERVED_MODEL_HDR}'. Headers: $(cat "${DOWNGRADE_HEADERS}")"
-pass "Gate 5: 90% auto-downgrade enforced (X-AGY-Budget-Action: downgraded, X-AGY-Served-Model: ${SERVED_MODEL_HDR})"
+[[ "${SERVED_MODEL_HDR,,}" == *"${FLASH_MODEL,,}"* ]] \
+  || fail "Gate 5 failed: expected ${FLASH_MODEL} in X-AGY-Served-Model header, got '${SERVED_MODEL_HDR}'. Headers: $(cat "${DOWNGRADE_HEADERS}")"
+pass "Gate 5: 90% auto-downgrade enforced (${PRO_MODEL} -> ${SERVED_MODEL_HDR}, X-AGY-Budget-Action: downgraded)"
 echo ""
 
 # ------------------------------------------------------------------------------

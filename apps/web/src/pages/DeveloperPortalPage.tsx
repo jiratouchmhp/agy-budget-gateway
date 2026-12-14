@@ -463,11 +463,13 @@ export function DeveloperPortalPage({
 export AGY_LLM_GATEWAY_URL="${gatewayUrl}"
 export AGY_LLM_GATEWAY_API_KEY="${activeKeyToken}"
 export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
-export AGY_LLM_GATEWAY_MODELS="gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"
-export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-3.1-flash-lite"
+export AGY_LLM_GATEWAY_MODELS="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
+export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-4-hydrogen"
+export AGY_LLM_GATEWAY_TIER_FLASH="gemini-4-hydrogen"
+export AGY_LLM_GATEWAY_TIER_PRO="gemini-4-neon"
 
 # Verify connectivity via Antigravity CLI
-agy models && agy --model gemini-2.5-flash -p "Explain binary search in Go"`,
+agy models && agy --model gemini-4-hydrogen -p "Explain binary search in Go"`,
     },
     windows: {
       label: 'Windows PowerShell',
@@ -475,12 +477,14 @@ agy models && agy --model gemini-2.5-flash -p "Explain binary search in Go"`,
       code: `$env:AGY_LLM_GATEWAY_URL = "${gatewayUrl}"
 $env:AGY_LLM_GATEWAY_API_KEY = "${activeKeyToken}"
 $env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai"
-$env:AGY_LLM_GATEWAY_MODELS = "gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"
-$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = "gemini-3.1-flash-lite"
+$env:AGY_LLM_GATEWAY_MODELS = "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
+$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = "gemini-4-hydrogen"
+$env:AGY_LLM_GATEWAY_TIER_FLASH = "gemini-4-hydrogen"
+$env:AGY_LLM_GATEWAY_TIER_PRO = "gemini-4-neon"
 
 # Verify connectivity via Antigravity CLI
 agy models
-agy --model gemini-2.5-flash -p "Explain binary search in Go"`,
+agy --model gemini-4-hydrogen -p "Explain binary search in Go"`,
     },
     jetbrains: {
       label: 'JetBrains ACP',
@@ -489,8 +493,10 @@ agy --model gemini-2.5-flash -p "Explain binary search in Go"`,
 AGY_LLM_GATEWAY_URL=${gatewayUrl}
 AGY_LLM_GATEWAY_API_KEY=${activeKeyToken}
 AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai
-AGY_LLM_GATEWAY_MODELS=gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash
-AGY_LLM_GATEWAY_TIER_FLASH_LITE=gemini-3.1-flash-lite
+AGY_LLM_GATEWAY_MODELS=gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon
+AGY_LLM_GATEWAY_TIER_FLASH_LITE=gemini-4-hydrogen
+AGY_LLM_GATEWAY_TIER_FLASH=gemini-4-hydrogen
+AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
 
 # Note: ACP requires wireProtocol "genai" (pinned in MDM admin_settings.json).`,
     },
@@ -700,10 +706,10 @@ AGY_LLM_GATEWAY_TIER_FLASH_LITE=gemini-3.1-flash-lite
 
           <form
             onSubmit={handleGeneratePhase1Key}
-            className="grid grid-cols-1 gap-3 sm:grid-cols-12"
+            className="grid grid-cols-1 items-end gap-3 sm:grid-cols-12"
           >
             <div className="sm:col-span-6">
-              <label htmlFor="portal-key-alias" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="portal-key-alias" className="ledger-label">
                 Workstation / Key Alias
               </label>
               <input
@@ -713,18 +719,18 @@ AGY_LLM_GATEWAY_TIER_FLASH_LITE=gemini-3.1-flash-lite
                 required
                 value={keyAlias}
                 onChange={(e) => setKeyAlias(e.target.value)}
-                className="ledger-input font-mono-tabular text-xs"
+                className="ledger-input font-mono-tabular"
               />
             </div>
             <div className="sm:col-span-3">
-              <label htmlFor="portal-key-ttl" className="mb-1 block text-xs font-medium text-ink-secondary">
+              <label htmlFor="portal-key-ttl" className="ledger-label">
                 Expiry TTL
               </label>
               <select
                 id="portal-key-ttl"
                 value={durationDays}
                 onChange={(e) => setDurationDays(e.target.value)}
-                className="ledger-input font-mono-tabular text-xs"
+                className="ledger-input font-mono-tabular"
               >
                 <option value="7">7 days</option>
                 <option value="14">14 days</option>
@@ -733,13 +739,13 @@ AGY_LLM_GATEWAY_TIER_FLASH_LITE=gemini-3.1-flash-lite
                 <option value="90">90 days</option>
               </select>
             </div>
-            <div className="flex items-end sm:col-span-3">
+            <div className="sm:col-span-3">
               <button
                 type="submit"
                 id="btn-generate-personal-key"
                 data-testid="btn-generate-personal-key"
                 disabled={issuingKey || currentCtx.user.userStatus !== 'active'}
-                className="ledger-btn-primary w-full py-2 text-xs"
+                className="ledger-btn-primary h-9 w-full text-xs"
               >
                 {issuingKey ? 'Minting…' : 'Generate Key'}
               </button>

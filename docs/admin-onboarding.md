@@ -41,8 +41,8 @@ Every starter file is validated against `BootstrapConfigSchema` (`packages/share
 ### What `SEED_MODE=bootstrap` Initializes
 
 On first boot (when `organizations` is empty), `bootstrapProductionData` (`apps/api/src/db/bootstrap.ts`) idempotently provisions:
-- The 6-model Vertex AI catalog (`google` 1P models enabled; 3P partner models disabled until enabled in Vertex AI Model Garden and toggled on).
-- Clean `ops_settings` and `idp_config` aligned to `AUTH_MODE`, `IDP_PROVIDER`, `GCP_DIRECTORY_CUSTOMER_ID`, `GATEWAY_PUBLIC_HOST`, `CONTROL_PLANE_HOST`, and optional `BQ_BILLING_EXPORT_TABLE`.
+- The 11-model latest-generation Vertex AI catalog: 4 first-party **Gemini 4** models (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`) enabled by default with `gemini-4-hydrogen` as the 90% downgrade floor, plus 7 latest 3P partner models (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `gpt-6.2-sol`, `gpt-6.3-astra`, `grok-4.7`) pre-loaded with December 2026 pricing and disabled until enabled in Vertex AI Model Garden and toggled on. On every bootstrap startup, deprecated built-in legacy rows (`gemini-2.5-*`, `gemini-3.1-*`, `gemini-3.8-flash`, `gpt-6-2-astra`) are pruned automatically while preserving custom admin-added models, and legacy policy downgrade maps migrate to `gemini-4-hydrogen`.
+- Clean `ops_settings` and `idp_config` aligned to `AUTH_MODE`, `IDP_PROVIDER`, `GCP_DIRECTORY_CUSTOMER_ID`, `GATEWAY_PUBLIC_HOST`, `CONTROL_PLANE_HOST`, and optional `BQ_BILLING_EXPORT_TABLE`, synced live to Memorystore Redis alongside model pricing and Ops Guardrails.
 - Starter Organization, Business Units, Teams, and Redis-synced budget policies.
 - Any `roleMappings` declared in the bootstrap file (deduplicated by `idpProvider:idpGroupId`).
 - Active `org_admin` accounts for `initialAdmins` plus `BOOTSTRAP_ADMIN_EMAIL` (`admin_user_email`), hashing `BOOTSTRAP_ADMIN_PASSWORD` with `scrypt` only when a password hash is not already present.
@@ -233,7 +233,11 @@ Endpoints: `POST /api/v1/onboarding/sync-idp-users`, `POST /api/v1/onboarding/us
    - **External IdP (`oidc_sso`):** Verify that at least one corporate SSO `org_admin` account exists (from Step 4 sync or Step 3 `org_admin` group mapping), then enable `retireBootstrapAdmin: true` so `idp_config.bootstrapAdminRetired` is set to `true`. Local password sign-in (`POST /api/v1/auth/login`) is permanently blocked afterward (`HTTP 403` `BOOTSTRAP_ADMIN_RETIRED`).
    - **Google IAP (`gcp_identity`):** Password login is already disabled by `AUTH_MODE=gcp_identity`; completing onboarding activates the console directly.
    - **Standalone Local (`local_pilot`):** Optionally pass `newAdminPassword` (minimum 10 characters) to rotate away from the initial Secret Manager bootstrap password.
-4. **Distribute Developer Rollout Links** (see [Developer Onboarding Guide](developer-onboarding.md)):
+4. **Verify Live Model Connectivity & Telemetry:**
+   - Open **Model Catalog & Pricing** and run a test prompt against `gemini-4-hydrogen` in the **Live LLM Test Console** (`POST /api/v1/models/gemini-4-hydrogen/test`). Confirm `executionMode: "live_gateway"` returns a real Vertex AI `responseText`, `modelArmorVerdict`, and token `usage` without installing a workstation CLI.
+   - Any pricing edits, downgrade target updates, or **Operations & Guardrails** changes (`autoDowngradeEnabled`, `modelArmorMode`, `failClosedOnRedisError`) propagate live to Memorystore Redis for immediate gateway enforcement.
+   - Open **Observability & Audit** and select a live FinOps or SOC row to inspect its BigQuery telemetry (`source: "bigquery"`) and open the `cloudTraceUrl` deep link in Google Cloud Trace Explorer.
+5. **Distribute Developer Rollout Links** (see [Developer Onboarding Guide](developer-onboarding.md)):
    - **Admin Console & Developer Portal URL** (`admin_console_url`) and **Gateway Endpoint URL** (`gateway_endpoint_url`).
    - **Local Registration Invite Code** (only when `--auth-mode local_pilot --require-invite-code` is enabled):
      ```bash

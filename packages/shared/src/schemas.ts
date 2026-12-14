@@ -89,6 +89,8 @@ export const TraceSpanStatusSchema = z.enum(['ok', 'warning', 'error']);
 
 export const AlertActionTakenSchema = z.enum(['NOTIFY', 'DOWNGRADE', 'BLOCK']);
 
+export const ExecutionModeSchema = z.enum(['live_gateway', 'local_dev']);
+
 const SlugIdSchema = z
   .string()
   .trim()
@@ -924,6 +926,7 @@ export const GatewaySimulateRequestSchema = z.object({
 });
 
 export const GatewaySimulateResultSchema = z.object({
+  executionMode: ExecutionModeSchema.optional(),
   requestId: z.string(),
   traceId: z.string(),
   httpStatus: z.number().int(),
@@ -951,6 +954,35 @@ export const GatewaySimulateResultSchema = z.object({
   scopes: z.array(ScopeCheckSnapshotSchema),
   alertsEmitted: z.array(BudgetAlertEventSchema),
   spans: z.array(TraceSpanSchema),
+});
+
+export const ModelLiveTestInputSchema = z.object({
+  prompt: z.string().trim().min(1).max(4_000).optional(),
+  maxOutputTokens: z.number().int().min(1).max(8_192).optional(),
+});
+
+export const ModelLiveTestResponseSchema = z.object({
+  ok: z.boolean(),
+  executionMode: ExecutionModeSchema,
+  modelId: z.string(),
+  requestedModel: z.string(),
+  servedModel: z.string(),
+  responseText: z.string(),
+  latencyMs: z.number().int().min(0),
+  httpStatus: z.number().int(),
+  budgetAction: BudgetDecisionSchema,
+  modelArmorVerdict: ModelArmorVerdictSchema,
+  detectedFindings: z.array(z.string()),
+  usage: z.object({
+    inputTokens: z.number().int().min(0),
+    cachedInputTokens: z.number().int().min(0),
+    outputTokens: z.number().int().min(0),
+    thinkingTokens: z.number().int().min(0),
+    costMicroUsd: z.number().int().min(0),
+    estimatedUsd: z.number().min(0),
+    cacheSavingsUsd: z.number().min(0),
+  }),
+  error: z.string().nullable().optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -1072,6 +1104,7 @@ export const OpsCapabilitiesSchema = z.object({
   authMode: AuthModeSchema,
   seedMode: SeedModeSchema,
   enableGatewaySimulator: z.boolean(),
+  liveGatewayConnected: z.boolean().default(false),
   telemetrySource: z.enum(['bigquery', 'sql']),
   socViewerEnabled: z.boolean(),
   billingExportConfigured: z.boolean(),

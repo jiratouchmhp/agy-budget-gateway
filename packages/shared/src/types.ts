@@ -77,6 +77,8 @@ export type TraceSpanStatus = 'ok' | 'warning' | 'error';
 
 export type AlertActionTaken = 'NOTIFY' | 'DOWNGRADE' | 'BLOCK';
 
+export type ExecutionMode = 'live_gateway' | 'local_dev';
+
 // ---------------------------------------------------------------------------
 // (a) Organizational Hierarchy CRUD & Live Tree
 // ---------------------------------------------------------------------------
@@ -722,6 +724,8 @@ export interface TraceDetailResponse {
   requestId: string;
   totalDurationMs: number;
   spans: TraceSpan[];
+  cloudTraceUrl?: string | null;
+  source?: 'sql' | 'bigquery';
 }
 
 export interface BudgetAlertEvent {
@@ -823,6 +827,7 @@ export interface GatewaySimulateRequest {
 }
 
 export interface GatewaySimulateResult {
+  executionMode?: ExecutionMode;
   requestId: string;
   traceId: string;
   httpStatus: number;
@@ -850,6 +855,35 @@ export interface GatewaySimulateResult {
   scopes: ScopeCheckSnapshot[];
   alertsEmitted: BudgetAlertEvent[];
   spans: TraceSpan[];
+}
+
+export interface ModelLiveTestInput {
+  prompt?: string;
+  maxOutputTokens?: number;
+}
+
+export interface ModelLiveTestResponse {
+  ok: boolean;
+  executionMode: ExecutionMode;
+  modelId: string;
+  requestedModel: string;
+  servedModel: string;
+  responseText: string;
+  latencyMs: number;
+  httpStatus: number;
+  budgetAction: BudgetDecision;
+  modelArmorVerdict: ModelArmorVerdict;
+  detectedFindings: string[];
+  usage: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    thinkingTokens: number;
+    costMicroUsd: number;
+    estimatedUsd: number;
+    cacheSavingsUsd: number;
+  };
+  error?: string | null;
 }
 
 export interface ApiErrorResponse {
@@ -940,6 +974,7 @@ export interface OpsCapabilities {
   authMode: AuthMode;
   seedMode: SeedMode;
   enableGatewaySimulator: boolean;
+  liveGatewayConnected: boolean;
   telemetrySource: 'bigquery' | 'sql';
   socViewerEnabled: boolean;
   billingExportConfigured: boolean;

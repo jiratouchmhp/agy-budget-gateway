@@ -11,7 +11,7 @@ import {
   TrendingDown,
   X,
 } from 'lucide-react';
-import { decideTopUp, getOverview } from '../api/client';
+import { acknowledgeBudgetAlert, decideTopUp, getOverview } from '../api/client';
 import { AnimatedNumber } from '../components/AnimatedNumber';
 import { BudgetBar } from '../components/BudgetBar';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
@@ -40,7 +40,10 @@ interface OverviewPageProps {
   onboardingCompleted?: boolean;
   onNavigate: (
     workspace: 'hierarchy' | 'topups' | 'simulator' | 'audit' | 'ops',
-    opts?: { hierarchyStatusFilter?: 'alert' | 'downgraded' | 'blocked' },
+    opts?: {
+      hierarchyStatusFilter?: 'alert' | 'downgraded' | 'blocked';
+      auditPlane?: 'finops' | 'soc' | 'alerts';
+    },
   ) => void;
   onOpenPortal?: () => void;
   onOpenOnboarding?: () => void;
@@ -64,6 +67,7 @@ export function OverviewPage({
   const [error, setError] = useState<string | null>(null);
   const [showCacheOverlay, setShowCacheOverlay] = useState(true);
   const [decidingId, setDecidingId] = useState<string | null>(null);
+  const [ackingAlertId, setAckingAlertId] = useState<string | null>(null);
 
   const loadOverview = useCallback(
     async (silent = false) => {
@@ -119,6 +123,27 @@ export function OverviewPage({
     }
   }
 
+  async function handleQuickAckAlert(alertId: string) {
+    setAckingAlertId(alertId);
+    try {
+      await acknowledgeBudgetAlert(alertId);
+      pushToast({
+        variant: 'success',
+        title: 'Alert acknowledged',
+        description: 'Recorded across SQL ledger and live Gateway Redis alert store.',
+      });
+      await loadOverview(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Acknowledge failed',
+        description: err instanceof Error ? err.message : 'Unable to acknowledge alert',
+      });
+    } finally {
+      setAckingAlertId(null);
+    }
+  }
+
   if (loading && !data) {
     return <LoadingLedger rows={5} />;
   }
@@ -133,7 +158,8 @@ export function OverviewPage({
   const totalSpend14d = data.dailySeries.reduce((acc, d) => acc + d.totalUsd, 0);
   const total1p14d = data.dailySeries.reduce((acc, d) => acc + d.firstPartyUsd, 0);
   const total3p14d = data.dailySeries.reduce((acc, d) => acc + d.thirdPartyUsd, 0);
-  const simulatorEnabled = capabilities?.enableGatewaySimulator !== false;
+  const isLiveGateway = capabilities?.liveGatewayConnected === true;
+  const consoleEnabled = isLiveGateway || capabilities?.enableGatewaySimulator !== false;
   const billingNotConfigured = kpis.reconciliationStatus === 'NOT_CONFIGURED';
   const isZeroTrafficStart = kpis.monthlySpendUsd === 0 && kpis.totalRequestsMonth === 0;
 
@@ -150,19 +176,20 @@ export function OverviewPage({
           </span>
           <span className="text-border-strong">·</span>
           <span>Updated {formatRelativeTime(data.generatedAt)}</span>
+          {isLiveGateway ? <StatusTag label="Live Gateway" tone="healthy" mono /> : null}
           {capabilities?.telemetrySource === 'bigquery' ? (
             <StatusTag label="Live BigQuery" tone="healthy" mono />
           ) : null}
         </div>
         <div className="flex items-center gap-2">
-          {simulatorEnabled ? (
+          {consoleEnabled ? (
             <button
               type="button"
               id="overview-open-simulator"
               onClick={() => onNavigate('simulator')}
               className="ledger-btn-secondary"
             >
-              Test Live Gateway
+              {isLiveGateway ? 'Open Live LLM Console' : 'Test Live Gateway'}
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           ) : null}
@@ -183,7 +210,7 @@ export function OverviewPage({
       {isZeroTrafficStart ? (
         <section
           data-testid="overview-zero-spend-callout"
-          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/50 p-4"
+          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/45 px-5 py-4"
         >
           <div className="flex items-start gap-3">
             <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-accent-border bg-surface text-accent">
@@ -191,11 +218,11 @@ export function OverviewPage({
             </span>
             <div>
               <p className="text-[13.5px] font-semibold text-ink-primary">
-                Clean environment ready — $0.00 spend recorded for {data.billingMonth}
+                Environment ready — $0.00 settled spend recorded for {data.billingMonth}
               </p>
               <p className="mt-0.5 text-xs leading-relaxed text-ink-secondary">
-                Live spend, model attribution, and cache savings populate automatically as soon as
-                your first engineer sends a request through the Antigravity Gateway.
+                Live spend, Gemini 4 vs. 3P attribution, and prompt cache savings populate
+                automatically as soon as your first request flows through the Gateway.
               </p>
             </div>
           </div>
@@ -209,6 +236,17 @@ export function OverviewPage({
               >
                 <Sparkles className="h-3.5 w-3.5" />
                 Finish 4-Step Setup
+              </button>
+            ) : null}
+            {isLiveGateway ? (
+              <button
+                type="button"
+                id="overview-zero-live-console"
+                onClick={() => onNavigate('simulator')}
+                className="ledger-btn-primary text-xs"
+              >
+                Run First Live LLM Call
+                <ArrowRight className="h-3.5 w-3.5" />
               </button>
             ) : null}
             {onOpenPortal ? (
@@ -232,7 +270,7 @@ export function OverviewPage({
         className="ledger-surface grid grid-cols-1 overflow-hidden md:grid-cols-2 xl:grid-cols-4"
       >
         {/* KPI 1: Org Monthly Spend vs Ceiling */}
-        <div className="border-b border-border p-5 md:border-r xl:border-b-0">
+        <div className="flex flex-col justify-between border-b border-border p-5 md:border-r xl:border-b-0">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
               Org Monthly Spend
@@ -241,7 +279,7 @@ export function OverviewPage({
               {formatPercent(kpis.orgUtilizationPct)}
             </span>
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
+          <div className="mt-2.5 flex items-baseline gap-2">
             <AnimatedNumber
               value={kpis.monthlySpendUsd}
               format="currency"
@@ -251,13 +289,13 @@ export function OverviewPage({
               / {formatCurrency(kpis.orgMonthlyLimitUsd, 0)}
             </span>
           </div>
-          <div className="mt-3">
+          <div className="mt-3.5">
             <BudgetBar utilizationPct={kpis.orgUtilizationPct} compact />
           </div>
         </div>
 
         {/* KPI 2: Active Downgrades & Hard Stops */}
-        <div className="border-b border-border p-5 xl:border-r xl:border-b-0">
+        <div className="flex flex-col justify-between border-b border-border p-5 xl:border-r xl:border-b-0">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
               Active Enforcement
@@ -271,7 +309,7 @@ export function OverviewPage({
               Inspect
             </button>
           </div>
-          <div className="mt-2 flex items-baseline gap-5">
+          <div className="mt-2.5 flex items-baseline gap-5">
             <div>
               <AnimatedNumber
                 value={kpis.activeDowngradesCount}
@@ -289,13 +327,13 @@ export function OverviewPage({
               <span className="ml-1.5 text-xs text-ink-secondary">Blocked</span>
             </div>
           </div>
-          <p className="mt-2.5 text-[11.5px] text-ink-muted">
-            90% Flash routing · 100% fail-closed HTTP 429
+          <p className="mt-3 text-[11.5px] text-ink-muted">
+            90% Hydrogen fallback · 100% HTTP 429
           </p>
         </div>
 
         {/* KPI 3: Prompt Cache Savings */}
-        <div className="border-b border-border p-5 md:border-r md:border-b-0">
+        <div className="flex flex-col justify-between border-b border-border p-5 md:border-r md:border-b-0">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
               Prompt Cache Savings
@@ -305,7 +343,7 @@ export function OverviewPage({
               {formatPercent(kpis.cacheHitRatePct)} hit
             </span>
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
+          <div className="mt-2.5 flex items-baseline gap-2">
             <AnimatedNumber
               value={kpis.cacheSavingsUsd}
               format="currency"
@@ -313,48 +351,63 @@ export function OverviewPage({
             />
             <span className="text-xs text-ink-muted">saved MTD</span>
           </div>
-          <p className="mt-2.5 font-mono-tabular text-[11.5px] text-ink-muted">
-            {kpis.totalRequestsMonth.toLocaleString('en-US')} settled requests
+          <p className="mt-3 font-mono-tabular text-[11.5px] text-ink-muted">
+            {kpis.totalRequestsMonth.toLocaleString('en-US')} settled request
+            {kpis.totalRequestsMonth === 1 ? '' : 's'}
           </p>
         </div>
 
         {/* KPI 4: Daily Billing Reconciliation */}
-        <div className="p-5" data-testid="kpi-billing-recon">
+        <div className="flex flex-col justify-between p-5" data-testid="kpi-billing-recon">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
               Cloud Billing Recon
             </span>
-            <ReconciliationStatusTag status={kpis.reconciliationStatus} />
+            {billingNotConfigured ? (
+              <button
+                type="button"
+                id="kpi-billing-not-configured-pill"
+                data-testid="kpi-billing-not-configured-pill"
+                title="Attach BigQuery Cloud Billing Export in Operations & Guardrails"
+                onClick={() => onNavigate('ops')}
+                className="group inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[11px] font-medium leading-4 text-ink-secondary transition-colors hover:border-accent hover:bg-accent-subtle hover:text-accent"
+              >
+                <span>Export Not Configured</span>
+                <ArrowRight className="h-2.5 w-2.5 transition-transform group-hover:translate-x-0.5" />
+              </button>
+            ) : (
+              <ReconciliationStatusTag status={kpis.reconciliationStatus} />
+            )}
           </div>
           {billingNotConfigured ? (
             <>
-              <div className="mt-2 flex items-baseline gap-2">
+              <div className="mt-2.5 flex items-baseline gap-2">
                 <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-muted">
                   —
                 </span>
-                <span className="text-xs text-ink-muted">no billing table linked</span>
+                <span className="text-xs text-ink-muted">billing export unlinked</span>
               </div>
-              <p className="mt-2.5 text-[11.5px] text-ink-muted">
-                Configure BigQuery billing export in{' '}
+              <p className="mt-3 text-[11.5px] text-ink-muted">
+                Attach export table in{' '}
                 <button
                   type="button"
                   onClick={() => onNavigate('ops')}
                   className="font-medium text-accent hover:underline"
                 >
-                  Ops &amp; Guardrails
+                  Operations &amp; Guardrails
                 </button>
               </p>
             </>
           ) : (
             <>
-              <div className="mt-2 flex items-baseline gap-2">
+              <div className="mt-2.5 flex items-baseline gap-2">
                 <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-primary">
                   {kpis.reconciliationDriftPct >= 0 ? '+' : ''}
                   {kpis.reconciliationDriftPct.toFixed(2)}%
                 </span>
                 <span className="text-xs text-ink-muted">variance vs. GCP</span>
               </div>
-              <p className="mt-2.5 text-[11.5px] text-ink-muted">
+              <p className="mt-3 text-[11.5px] text-ink-muted">
                 BigQuery daily ledger cross-check (threshold ±2.0%)
               </p>
             </>
@@ -434,8 +487,8 @@ export function OverviewPage({
               <EmptyState
                 title="No settled model usage yet"
                 description={
-                  simulatorEnabled
-                    ? 'Send a request in the Live Simulator or via Antigravity CLI to see real-time per-model attribution.'
+                  consoleEnabled
+                    ? `Send a request in the ${isLiveGateway ? 'Live LLM Console' : 'Live Simulator'} or via Antigravity CLI to see real-time per-model attribution.`
                     : 'Mint a personal virtual key in the Developer Portal and run a prompt with agy to see live per-model attribution.'
                 }
               />
@@ -528,7 +581,18 @@ export function OverviewPage({
                   Gateway real-time micro-USD estimates vs. Cloud Billing BigQuery net export
                 </p>
               </div>
-              <ReconciliationStatusTag status={kpis.reconciliationStatus} />
+              {billingNotConfigured ? (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('ops')}
+                  className="group inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-accent hover:bg-accent-subtle hover:text-accent"
+                >
+                  <span>Export Not Configured</span>
+                  <ArrowRight className="h-3 w-3 transition-transform group-hover:translate-x-0.5" />
+                </button>
+              ) : (
+                <ReconciliationStatusTag status={kpis.reconciliationStatus} />
+              )}
             </div>
 
             {billingNotConfigured ? (
@@ -547,17 +611,18 @@ export function OverviewPage({
                     <p className="mt-1 max-w-xl text-xs leading-relaxed text-ink-secondary">
                       No BigQuery billing export table is linked yet. Link your{' '}
                       <code className="font-mono-tabular">gcp_billing_export_v1_*</code> table in
-                      Ops &amp; Guardrails or Step 3 of the Setup Wizard to compare real GCP net
-                      billing against gateway estimates.
+                      Operations &amp; Guardrails (or Step 2 of the Setup Wizard) to compare real
+                      GCP net billing against gateway estimates.
                     </p>
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => (isOrgAdmin && onOpenOnboarding ? onOpenOnboarding() : onNavigate('ops'))}
+                  onClick={() => onNavigate('ops')}
                   className="ledger-btn-secondary shrink-0 text-xs"
                 >
-                  Configure Billing Export
+                  Configure in Ops &amp; Guardrails
+                  <ArrowRight className="h-3.5 w-3.5" />
                 </button>
               </div>
             ) : (
@@ -684,23 +749,23 @@ export function OverviewPage({
               <div className="flex items-center gap-2">
                 <ShieldAlert className="h-4 w-4 text-status-alert" />
                 <h2 className="text-[14.5px] font-semibold text-ink-primary">
-                  Recent Budget Alerts
+                  Recent Gateway Alerts
                 </h2>
               </div>
               <button
                 type="button"
                 id="overview-view-audit-btn"
-                onClick={() => onNavigate('audit')}
+                onClick={() => onNavigate('audit', { auditPlane: 'alerts' })}
                 className="text-xs font-medium text-accent hover:underline"
               >
-                Audit log
+                View all alerts
               </button>
             </div>
 
             {data.recentAlerts.length === 0 ? (
               <EmptyState
                 title="No recent threshold alerts"
-                description="Deduplicated 70%, 85%, 90%, and 100% enforcement events appear here."
+                description="Live Gateway 70%, 85%, 90%, and 100% enforcement alerts appear here automatically."
               />
             ) : (
               <ul className="divide-y divide-border">
@@ -729,9 +794,24 @@ export function OverviewPage({
                         {formatCurrency(alert.spendUsd, 0)} / {formatCurrency(alert.effectiveLimitUsd, 0)}
                       </span>
                     </div>
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-ink-muted">
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-ink-muted">
                       <span className="truncate font-mono-tabular">{alert.requestedModel}</span>
-                      <span>{formatDateTime(alert.eventTs)}</span>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span>{formatDateTime(alert.eventTs)}</span>
+                        {!alert.acknowledged ? (
+                          <button
+                            type="button"
+                            disabled={ackingAlertId === alert.alertId}
+                            onClick={() => void handleQuickAckAlert(alert.alertId)}
+                            className="inline-flex items-center gap-0.5 rounded border border-border bg-surface px-1.5 py-0.5 text-[10.5px] font-medium text-accent hover:border-accent hover:bg-accent-subtle"
+                          >
+                            <Check className="h-2.5 w-2.5" />
+                            Ack
+                          </button>
+                        ) : (
+                          <span className="text-[10.5px] text-ink-muted">Acked</span>
+                        )}
+                      </div>
                     </div>
                   </li>
                 ))}

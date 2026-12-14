@@ -24,7 +24,10 @@ import type {
   DiscoveredIdpGroup,
   EmergencyTopUpInput,
   EnforcementScope,
+  ExecutionMode,
   FinOpsEvent,
+  GatewaySimulateRequest,
+  GatewaySimulateResult,
   HierarchyTreeResponse,
   IdpConfig,
   IdpGroupMapping,
@@ -36,6 +39,8 @@ import type {
   IssuedKey,
   ModelArmorVerdict,
   ModelCatalogEntry,
+  ModelLiveTestInput,
+  ModelLiveTestResponse,
   OnboardingCompleteInput,
   OnboardingHierarchySummary,
   OnboardingState,
@@ -532,6 +537,30 @@ export async function updateModel(
   });
 }
 
+export async function deleteModel(
+  modelId: string,
+): Promise<{ deleted: boolean; modelId: string }> {
+  return requestJson<{ deleted: boolean; modelId: string }>(
+    `/api/v1/models/${encodeURIComponent(modelId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+export async function testModelLive(
+  modelId: string,
+  input: ModelLiveTestInput = {},
+): Promise<ModelLiveTestResponse> {
+  return requestJson<ModelLiveTestResponse>(
+    `/api/v1/models/${encodeURIComponent(modelId)}/test`,
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Top-Up Approvals & Emergency Top-Up
 // ---------------------------------------------------------------------------
@@ -768,6 +797,50 @@ export async function getTraceDetail(traceId: string): Promise<TraceDetailRespon
   return requestJson<TraceDetailResponse>(`/api/v1/logs/traces/${encodeURIComponent(traceId)}`);
 }
 
+export async function getBudgetAlerts(params?: {
+  limit?: number;
+  acknowledged?: boolean;
+}): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
+  const qs = toQueryString({
+    limit: params?.limit ?? 100,
+    acknowledged:
+      params?.acknowledged === undefined ? undefined : params.acknowledged ? 'true' : 'false',
+  });
+  const data = await requestJson<{ alerts?: BudgetAlertEvent[]; total?: number }>(
+    `/api/v1/logs/alerts${qs}`,
+  );
+  const alerts = unwrapArray<BudgetAlertEvent>(data, ['alerts', 'items', 'data']);
+  return {
+    alerts,
+    total: typeof data.total === 'number' ? data.total : alerts.length,
+  };
+}
+
+export async function acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent> {
+  return requestJson<BudgetAlertEvent>(
+    `/api/v1/logs/alerts/${encodeURIComponent(alertId)}/ack`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated Live Gateway Execution (`POST /api/v1/gateway/simulate`)
+// Routes directly to remote LiteLLM Enterprise Gateway -> Vertex AI -> Model Armor
+// when `liveGatewayConnected === true`, or local budget engine when offline.
+// ---------------------------------------------------------------------------
+
+export async function simulateGatewayRequest(
+  input: GatewaySimulateRequest,
+): Promise<GatewaySimulateResult> {
+  return requestJson<GatewaySimulateResult>('/api/v1/gateway/simulate', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Live Gateway SSE Streaming Client
 // ---------------------------------------------------------------------------
@@ -788,6 +861,7 @@ export interface LiveGatewayStreamParams {
 }
 
 export interface LiveGatewayStreamOutcome {
+  executionMode?: ExecutionMode;
   requestId: string;
   traceId: string;
   httpStatus: number;
@@ -928,6 +1002,7 @@ export async function streamGatewayRequest(
     >;
 
     return {
+      executionMode: 'local_dev',
       requestId:
         (typeof agyMeta.requestId === 'string' && agyMeta.requestId) ||
         headerRequestId ||
@@ -1137,6 +1212,7 @@ export async function streamGatewayRequest(
   }
 
   return {
+    executionMode: 'local_dev',
     requestId: requestId || `req_${Date.now()}`,
     traceId,
     httpStatus: res.status,
