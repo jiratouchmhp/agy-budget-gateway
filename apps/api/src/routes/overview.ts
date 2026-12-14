@@ -7,6 +7,7 @@ import {
   type DailySpendPoint,
   type ModelSpendBreakdown,
   type OverviewStats,
+  type ReconciliationStatus,
 } from '@agy/shared';
 import {
   getUtcBillingMonth,
@@ -23,20 +24,47 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const fourteenDaysAgoIso = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 13, 0, 0, 0, 0),
     ).toISOString();
+    const sevenDaysAgoDate = getUtcDateKey(
+      new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 6)),
+    );
 
-    const [tree, dailyAggRows, modelAggRows, catalog, alertsRes, pendingTopups] =
+    const opsSettings = await services.repo.getOpsSettings();
+    const billingExportTable = (
+      opsSettings.bqBillingExportTable ||
+      services.config.bqBillingExportTable ||
+      ''
+    ).trim();
+
+    const useBigQueryFinOps = services.bqTelemetry.isFinOpsEnabled;
+
+    const [tree, dailyAggRows, modelAggRows, catalog, alertsRes, pendingTopups, billingMap] =
       await Promise.all([
         buildHierarchyTree(services),
-        services.repo.getDailySpendSeries(fourteenDaysAgoIso),
-        services.repo.getModelSpendBreakdown(monthStartIso),
+        useBigQueryFinOps
+          ? services.bqTelemetry.getDailySpendSeries(fourteenDaysAgoIso)
+          : services.repo.getDailySpendSeries(fourteenDaysAgoIso),
+        useBigQueryFinOps
+          ? services.bqTelemetry.getModelSpendBreakdown(monthStartIso)
+          : services.repo.getModelSpendBreakdown(monthStartIso),
         services.repo.listModels(),
         services.repo.listBudgetAlerts({ limit: 20 }),
         services.repo.listTopUpRequests({ status: 'pending' }),
+        billingExportTable
+          ? services.bqTelemetry
+              .getBillingReconciliation(sevenDaysAgoDate, billingExportTable)
+              .catch((err) => {
+                console.error(
+                  '[overview] BigQuery Cloud Billing reconciliation query failed:',
+                  err instanceof Error ? err.message : String(err),
+                );
+                return null;
+              })
+          : Promise.resolve(null),
       ]);
 
     const primaryOrg = tree.organizations[0];
     const monthlySpendUsd = primaryOrg?.monthlySpendUsd ?? 0;
-    const orgMonthlyLimitUsd = primaryOrg?.effectiveLimitUsd ?? 25_000;
+    const orgMonthlyLimitUsd = primaryOrg?.effectiveLimitUsd ?? 5_000;
     const orgUtilizationPct = computeUtilizationPct(monthlySpendUsd, orgMonthlyLimitUsd);
 
     // Build complete 14-day contiguous daily series (1P Gemini vs 3P partner models + cache savings)
@@ -110,46 +138,85 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         ? Number(((totalCachedTokens / totalInputTokens) * 100).toFixed(1))
         : 0;
 
-    // Build 7-day Cloud Billing Reconciliation rows (today = PENDING_BILLING_EXPORT, prior 6d = RECONCILED)
+    // Honest 7-day Cloud Billing Reconciliation (zero synthetic/hardcoded drift samples!)
     const todayKey = getUtcDateKey(now);
+    const yesterdayKey = getUtcDateKey(
+      new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1)),
+    );
     const last7 = dailySeries.slice(-7).reverse();
-    const driftSamples = [0.0021, -0.0018, 0.0032, 0.0014, -0.0025, 0.0019];
-    const reconciliationRows: BillingReconciliationRow[] = last7.map((pt, idx) => {
-      if (pt.date === todayKey) {
-        return {
-          usageDate: pt.date,
-          gatewayEstimatedUsd: Number(pt.totalUsd.toFixed(2)),
-          gcpBilledNetUsd: null,
-          varianceUsd: null,
-          variancePct: null,
-          status: 'PENDING_BILLING_EXPORT',
-        };
-      }
-      const driftRatio = driftSamples[(idx - 1) % driftSamples.length] ?? 0.002;
-      const billed = Number((pt.totalUsd * (1 + driftRatio)).toFixed(2));
-      const varianceUsd = Number((billed - pt.totalUsd).toFixed(2));
-      const variancePct =
-        pt.totalUsd > 0 ? Number(((varianceUsd / pt.totalUsd) * 100).toFixed(2)) : 0;
-      return {
+
+    let reconciliationStatus: ReconciliationStatus;
+    let avgAbsDriftPct = 0;
+    let reconciliationRows: BillingReconciliationRow[];
+
+    if (!billingExportTable || !billingMap) {
+      reconciliationStatus = 'NOT_CONFIGURED';
+      reconciliationRows = last7.map((pt) => ({
         usageDate: pt.date,
         gatewayEstimatedUsd: Number(pt.totalUsd.toFixed(2)),
-        gcpBilledNetUsd: billed,
-        varianceUsd,
-        variancePct,
-        status: Math.abs(variancePct) > 2.0 ? 'RATE_DRIFT_REVIEW' : 'RECONCILED',
-      };
-    });
+        gcpBilledNetUsd: null,
+        varianceUsd: null,
+        variancePct: null,
+        status: 'PENDING_BILLING_EXPORT',
+      }));
+    } else {
+      reconciliationRows = last7.map((pt) => {
+        const estimated = Number(pt.totalUsd.toFixed(4));
+        const billedRaw = billingMap.get(pt.date);
 
-    const reconciledRows = reconciliationRows.filter((r) => r.variancePct !== null);
-    const avgAbsDriftPct =
-      reconciledRows.length > 0
-        ? Number(
-            (
-              reconciledRows.reduce((sum, r) => sum + Math.abs(r.variancePct ?? 0), 0) /
-              reconciledRows.length
-            ).toFixed(2),
-          )
-        : 0;
+        if (billedRaw === undefined) {
+          const isRecentLag = pt.date === todayKey || pt.date === yesterdayKey;
+          return {
+            usageDate: pt.date,
+            gatewayEstimatedUsd: Number(estimated.toFixed(2)),
+            gcpBilledNetUsd: null,
+            varianceUsd: null,
+            variancePct: null,
+            status: isRecentLag || estimated === 0 ? 'PENDING_BILLING_EXPORT' : 'MISSING_BILLING_DATA',
+          };
+        }
+
+        const billed = Number(billedRaw.toFixed(2));
+        const estRounded = Number(estimated.toFixed(2));
+        const varianceUsd = Number((billed - estRounded).toFixed(2));
+        const variancePct =
+          estRounded > 0
+            ? Number(((varianceUsd / estRounded) * 100).toFixed(2))
+            : billed > 0
+              ? 100
+              : 0;
+        const status: ReconciliationStatus =
+          Math.abs(variancePct) > 2.0 ? 'RATE_DRIFT_REVIEW' : 'RECONCILED';
+
+        return {
+          usageDate: pt.date,
+          gatewayEstimatedUsd: estRounded,
+          gcpBilledNetUsd: billed,
+          varianceUsd,
+          variancePct,
+          status,
+        };
+      });
+
+      const reconciledRows = reconciliationRows.filter((r) => r.variancePct !== null);
+      avgAbsDriftPct =
+        reconciledRows.length > 0
+          ? Number(
+              (
+                reconciledRows.reduce((sum, r) => sum + Math.abs(r.variancePct ?? 0), 0) /
+                reconciledRows.length
+              ).toFixed(2),
+            )
+          : 0;
+
+      if (reconciledRows.length === 0) {
+        reconciliationStatus = 'PENDING_BILLING_EXPORT';
+      } else if (reconciledRows.some((r) => r.status === 'RATE_DRIFT_REVIEW') || avgAbsDriftPct > 2.0) {
+        reconciliationStatus = 'RATE_DRIFT_REVIEW';
+      } else {
+        reconciliationStatus = 'RECONCILED';
+      }
+    }
 
     const response: OverviewStats = {
       billingMonth,
@@ -164,7 +231,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         cacheSavingsUsd: Number(totalCacheSavingsUsd.toFixed(2)),
         cacheHitRatePct,
         totalRequestsMonth,
-        reconciliationStatus: avgAbsDriftPct > 2.0 ? 'RATE_DRIFT_REVIEW' : 'RECONCILED',
+        reconciliationStatus,
         reconciliationDriftPct: avgAbsDriftPct,
       },
       dailySeries,

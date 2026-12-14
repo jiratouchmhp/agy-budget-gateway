@@ -19,8 +19,12 @@ output "soc_audit_table_fqn" {
 }
 
 output "budget_alerts_topic_id" {
-  description = "Pub/Sub topic ID receiving 70%/85%/90%/100% hierarchical budget threshold alerts."
+  description = "Pub/Sub topic ID receiving 70%/85%/90%/100% hierarchical budget threshold alerts (exported after topic publisher IAM completes)."
   value       = google_pubsub_topic.budget_alerts.id
+  depends_on = [
+    google_pubsub_topic_iam_member.gateway_budget_alerts_publisher,
+    google_pubsub_topic_iam_member.control_plane_budget_alerts_publisher,
+  ]
 }
 
 output "budget_alerts_dlq_topic_id" {

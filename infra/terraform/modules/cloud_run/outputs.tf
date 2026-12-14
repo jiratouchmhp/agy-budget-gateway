@@ -12,3 +12,18 @@ output "idp_sync_scheduler_job_id" {
   description = "Resource ID of the 15-minute Cloud Scheduler IdP offboarding sync job."
   value       = google_cloud_scheduler_job.idp_directory_sync.id
 }
+
+output "idp_sync_job_name" {
+  description = "Cloud Run v2 Job name executing 15-minute IdP directory sync in multi_device or IAP mode (empty otherwise)."
+  value       = try(google_cloud_run_v2_job.idp_directory_sync[0].name, "")
+}
+
+output "bootstrap_reset_job_name" {
+  description = "Cloud Run v2 Job name for cleanly purging demo rows and re-bootstrapping starter configuration."
+  value       = google_cloud_run_v2_job.bootstrap_reset.name
+}
+
+output "control_plane_sa_email" {
+  description = "Control Plane service account email (used for Google Admin Console Cloud Identity Groups Reader assignment)."
+  value       = var.control_plane_sa_email
+}

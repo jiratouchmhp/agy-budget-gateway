@@ -61,7 +61,9 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     const health = healthRes.json();
     expect(health.status).toBe('ok');
     expect(health.dbDriver).toBe('sqlite');
+    expect(health.dbConnected).toBe(true);
     expect(health.redisMode).toBe('local');
+    expect(health.policiesSynced).toBe(true);
 
     const overviewRes = await app.inject({ method: 'GET', url: '/api/v1/overview' });
     expect(overviewRes.statusCode).toBe(200);
@@ -73,6 +75,8 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(overview.modelBreakdown.length).toBeGreaterThanOrEqual(5);
     expect(overview.reconciliationRows).toHaveLength(7);
     expect(overview.reconciliationRows[0].status).toBe('PENDING_BILLING_EXPORT');
+    expect(overview.kpis.reconciliationStatus).toBe('NOT_CONFIGURED');
+    expect(overview.reconciliationRows.every((r) => r.gcpBilledNetUsd === null)).toBe(true);
   });
 
   it('returns seeded Org -> BU -> Team -> User tree with expected utilization spectrum', async () => {
@@ -204,7 +208,10 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     const listRes = await app.inject({ method: 'GET', url: '/api/v1/models' });
     expect(listRes.statusCode).toBe(200);
     const { models } = listRes.json() as { models: ModelCatalogEntry[] };
-    expect(models).toHaveLength(7);
+    expect(models).toHaveLength(9);
+    expect(models.map((m) => m.modelId)).toEqual(
+      expect.arrayContaining(['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.8-flash']),
+    );
 
     // Add a new model & disable an existing model
     const addModelRes = await app.inject({
@@ -246,14 +253,20 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(opsPut.statusCode).toBe(200);
     expect(opsPut.json().gatewayPublicHost).toBe('https://gw.acme-fin.corp');
 
-    // Verify dynamic Phase 1 MDM config reflects live catalog + gateway host
+    // Verify dynamic Phase 1 MDM config reflects live catalog + gateway host + default CA cert path
     const mdm1Res = await app.inject({ method: 'GET', url: '/api/v1/ops/mdm-config/phase1' });
     expect(mdm1Res.statusCode).toBe(200);
     const mdm1 = mdm1Res.json();
+    expect(mdm1.caCertPath).toBe('/etc/antigravity/corp-ca.pem');
     expect(mdm1.gateway.url).toBe('https://gw.acme-fin.corp');
     expect(mdm1.gateway.wireProtocol).toBe('genai');
     expect(mdm1.authControls.disableConsumerLogin).toBe(true);
+    expect(mdm1.models.defaultModelId).toBe('gemini-2.5-flash');
+    expect(mdm1.models.tiers.flashLite).toContain('gemini-3.1-flash-lite');
     const mdm1Ids = mdm1.models.list.map((m: { modelId: string }) => m.modelId);
+    expect(mdm1Ids).toContain('gemini-2.5-flash');
+    expect(mdm1Ids).toContain('gemini-2.5-pro');
+    expect(mdm1Ids).toContain('gemini-3.1-flash-lite');
     expect(mdm1Ids).toContain('grok-4-enterprise');
     expect(mdm1Ids).not.toContain('gpt-6-2-astra');
 
@@ -551,14 +564,41 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
   });
 
   it('supports Phase 1 key issuance, Phase 2 /api/v1/auth/exchange, IdP sync, and instant user offboarding (401 immediately)', async () => {
-    // Verify portal profile endpoint
+    // Verify portal profile endpoint & real agy CLI setup snippets
     const meRes = await app.inject({
       method: 'GET',
       url: `/api/v1/portal/me?userId=${SEED_USER_IDS.hannah}`,
     });
     expect(meRes.statusCode).toBe(200);
-    expect(meRes.json().user.email).toBe('hannah.brooks@acme-fin.internal');
-    expect(meRes.json().setupSnippets.macosLinux).toContain('AGY_GATEWAY_URL');
+    const meBody = meRes.json();
+    expect(meBody.user.email).toBe('hannah.brooks@acme-fin.internal');
+    expect(meBody.setupSnippets.macosLinux).toContain('AGY_LLM_GATEWAY_URL=');
+    expect(meBody.setupSnippets.macosLinux).toContain('AGY_LLM_GATEWAY_API_KEY=');
+    expect(meBody.setupSnippets.macosLinux).toContain('AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"');
+    expect(meBody.setupSnippets.macosLinux).toContain(
+      'AGY_LLM_GATEWAY_MODELS="gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"',
+    );
+    expect(meBody.setupSnippets.macosLinux).toContain(
+      'AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-3.1-flash-lite"',
+    );
+    expect(meBody.setupSnippets.macosLinux).toContain('agy models');
+    expect(meBody.setupSnippets.macosLinux).toContain('agy --model gemini-2.5-flash -p');
+    expect(meBody.setupSnippets.macosLinux).not.toContain('AGY_GATEWAY_URL');
+    expect(meBody.setupSnippets.macosLinux).not.toContain('antigravity auth configure');
+    expect(meBody.setupSnippets.windowsPowerShell).toContain('$env:AGY_LLM_GATEWAY_URL');
+    expect(meBody.setupSnippets.windowsPowerShell).toContain('$env:AGY_LLM_GATEWAY_API_KEY');
+    expect(meBody.setupSnippets.windowsPowerShell).toContain('$env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai"');
+    expect(meBody.setupSnippets.windowsPowerShell).toContain(
+      '$env:AGY_LLM_GATEWAY_MODELS = "gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"',
+    );
+    expect(meBody.setupSnippets.windowsPowerShell).toContain(
+      '$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = "gemini-3.1-flash-lite"',
+    );
+    expect(meBody.setupSnippets.windowsPowerShell).toContain('agy models');
+    expect(meBody.setupSnippets.windowsPowerShell).toContain('agy --model gemini-2.5-flash -p');
+    expect(meBody.setupSnippets.phase2Helper).toContain('AGY_CONTROL_PLANE_URL=');
+    expect(meBody.setupSnippets.phase2Helper).toContain('AGY_REMOTE_GATEWAY_URL=');
+    expect(meBody.setupSnippets.phase2Helper).not.toContain('--control-plane');
 
     // Phase 1: Issue personal 30d virtual key
     const issueRes = await app.inject({
@@ -587,7 +627,9 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     expect(exchangeRes.statusCode).toBe(200);
     const exchanged = exchangeRes.json() as TokenExchangeResponse;
     expect(exchanged.ephemeralKey).toMatch(/^sk-agy-p2-/);
+    expect(exchanged.ephemeral_key).toBe(exchanged.ephemeralKey);
     expect(exchanged.ttlSeconds).toBe(14_400);
+    expect(exchanged.ttl_seconds).toBe(14_400);
     expect(exchanged.authPhase).toBe('phase2_broker');
 
     // Both keys authenticate live gateway requests cleanly
@@ -638,6 +680,9 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     const syncRes = await app.inject({ method: 'POST', url: '/api/v1/identity/sync' });
     expect(syncRes.statusCode).toBe(200);
     expect(syncRes.json().usersChecked).toBeGreaterThanOrEqual(12);
+    expect(syncRes.json().syncMode).toBe('jit_claims_only');
+    expect(typeof syncRes.json().groupsDiscovered).toBe('number');
+    expect(syncRes.json().usersCreated).toBe(0);
 
     // Instant offboard & revoke all keys for Hannah
     const revokeRes = await app.inject({
@@ -684,5 +729,183 @@ describe('Antigravity Control Plane & Live Gateway Integration Suite', () => {
     const alertsRes = await app.inject({ method: 'GET', url: '/api/v1/logs/alerts' });
     expect(alertsRes.statusCode).toBe(200);
     expect(alertsRes.json().alerts.length).toBeGreaterThan(0);
+  });
+
+  it('enforces validation, atomic top-up decisions, suspension key revocation, unique default aliases, and SSRF guards', async () => {
+    // 1. Default Phase 1 key aliases include unique suffix so same-day re-issuance never collides
+    const k1Res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/portal/keys/issue',
+      payload: { userId: SEED_USER_IDS.noah, durationDays: 7 },
+    });
+    const k2Res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/portal/keys/issue',
+      payload: { userId: SEED_USER_IDS.noah, durationDays: 7 },
+    });
+    expect(k1Res.statusCode).toBe(201);
+    expect(k2Res.statusCode).toBe(201);
+    const k1 = k1Res.json() as IssueKeyResponse;
+    const k2 = k2Res.json() as IssueKeyResponse;
+    expect(k1.keyAlias).not.toBe(k2.keyAlias);
+
+    // 2. Suspending a user via PATCH immediately revokes all active virtual keys
+    const suspendRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/hierarchy/users/${SEED_USER_IDS.noah}`,
+      payload: { status: 'suspended' },
+    });
+    expect(suspendRes.statusCode).toBe(200);
+    const suspendedGwCall = await app.inject({
+      method: 'POST',
+      url: '/gateway/v1beta/models/gemini-2.5-flash:generateContent',
+      headers: { authorization: `Bearer ${k1.apiKey}` },
+      payload: { prompt: 'Must be rejected after suspension' },
+    });
+    expect(suspendedGwCall.statusCode).toBe(401);
+
+    // Restore Noah to active
+    await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/hierarchy/users/${SEED_USER_IDS.noah}`,
+      payload: { status: 'active' },
+    });
+
+    // 3. Preserves custom downgradeMap when omitted on PUT /api/v1/budgets/* and validates tempTopupExpiresAt
+    const customMapRes = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/budgets/user/${SEED_USER_IDS.noah}`,
+      payload: {
+        monthlyUsdLimit: 1500,
+        downgradeMap: { 'claude-opus-5-5': 'gemini-2.5-flash' },
+      },
+    });
+    expect(customMapRes.statusCode).toBe(200);
+    expect(customMapRes.json().downgradeMap).toEqual({ 'claude-opus-5-5': 'gemini-2.5-flash' });
+
+    const limitOnlyRes = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/budgets/user/${SEED_USER_IDS.noah}`,
+      payload: {
+        monthlyUsdLimit: 1600,
+        tempTopupExpiresAt: '',
+      },
+    });
+    expect(limitOnlyRes.statusCode).toBe(200);
+    expect(limitOnlyRes.json().downgradeMap).toEqual({ 'claude-opus-5-5': 'gemini-2.5-flash' });
+    expect(limitOnlyRes.json().tempTopupExpiresAt).toBeNull();
+
+    const badDateRes = await app.inject({
+      method: 'PUT',
+      url: `/api/v1/budgets/user/${SEED_USER_IDS.noah}`,
+      payload: {
+        monthlyUsdLimit: 1600,
+        tempTopupExpiresAt: 'not-a-valid-iso-timestamp',
+      },
+    });
+    expect(badDateRes.statusCode).toBe(400);
+
+    // 4. Atomic top-up approval prevents double-credit on repeat decision
+    const createTopup = await app.inject({
+      method: 'POST',
+      url: '/api/v1/topups',
+      payload: {
+        requesterUserId: SEED_USER_IDS.noah,
+        scopeType: 'user',
+        scopeId: SEED_USER_IDS.noah,
+        requestedUsd: 50,
+        durationDays: 3,
+        justification: 'Double-approval race guard verification',
+      },
+    });
+    expect(createTopup.statusCode).toBe(201);
+    const reqId = (createTopup.json() as TopUpRequest).requestId;
+
+    const firstDecide = await app.inject({
+      method: 'POST',
+      url: `/api/v1/topups/${reqId}/decide`,
+      payload: { decision: 'approved', approverEmail: 'priya.nair@acme-fin.internal' },
+    });
+    expect(firstDecide.statusCode).toBe(200);
+    expect(firstDecide.json().policy.tempTopupUsd).toBe(50);
+
+    const secondDecide = await app.inject({
+      method: 'POST',
+      url: `/api/v1/topups/${reqId}/decide`,
+      payload: { decision: 'approved', approverEmail: 'priya.nair@acme-fin.internal' },
+    });
+    expect(secondDecide.statusCode).toBe(409);
+
+    // 5. SSRF guard rejects non-HTTPS and metadata/private entraIssuerUrl & oidcIssuerUrl
+    const ssrfRes = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/identity/config',
+      payload: { entraIssuerUrl: 'http://metadata.google.internal/computeMetadata/v1' },
+    });
+    expect(ssrfRes.statusCode).toBe(400);
+
+    const ssrfOidcRes = await app.inject({
+      method: 'PUT',
+      url: '/api/v1/identity/config',
+      payload: { oidcIssuerUrl: 'https://169.254.169.254/latest/meta-data' },
+    });
+    expect(ssrfOidcRes.statusCode).toBe(400);
+
+    // 6. Rejects mismatched standalone buId on user PATCH & duplicate orgId
+    const mismatchBuRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/hierarchy/users/${SEED_USER_IDS.noah}`,
+      payload: { buId: SEED_BU_IDS.platform },
+    });
+    expect(mismatchBuRes.statusCode).toBe(400);
+
+    const dupOrgRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/hierarchy/orgs',
+      payload: { orgId: SEED_ORG_ID, name: 'Duplicate Org' },
+    });
+    expect(dupOrgRes.statusCode).toBe(409);
+  });
+
+  it('supports GET /api/v1/portal/whoami and idempotent POST /api/v1/portal/self-enroll', async () => {
+    const whoRes = await app.inject({ method: 'GET', url: '/api/v1/portal/whoami' });
+    expect(whoRes.statusCode).toBe(200);
+    const who = whoRes.json();
+    expect(who.authenticated).toBe(false);
+    expect(who.authSource).toBe('none');
+    expect(who.email).toBeNull();
+    expect(who.user).toBeNull();
+    expect(who.defaultTeamId).toBe(SEED_TEAM_IDS.cloudInfra);
+
+    const enrollRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/portal/self-enroll',
+      payload: {
+        email: 'pilot.dev@acme-fin.internal',
+        displayName: 'Pilot Developer',
+        teamId: SEED_TEAM_IDS.paymentsCore,
+      },
+    });
+    expect(enrollRes.statusCode).toBe(201);
+    const enrolled = enrollRes.json();
+    expect(enrolled.created).toBe(true);
+    expect(enrolled.user.email).toBe('pilot.dev@acme-fin.internal');
+    expect(enrolled.user.role).toBe('developer');
+    expect(enrolled.user.status).toBe('active');
+    expect(enrolled.user.teamId).toBe(SEED_TEAM_IDS.paymentsCore);
+    expect(enrolled.policy.monthlyUsdLimit).toBe(100);
+    expect(enrolled.policy.dailyUsdLimit).toBe(25);
+
+    const repeatRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/portal/self-enroll',
+      payload: {
+        email: 'pilot.dev@acme-fin.internal',
+      },
+    });
+    expect(repeatRes.statusCode).toBe(200);
+    const repeated = repeatRes.json();
+    expect(repeated.created).toBe(false);
+    expect(repeated.user.userId).toBe(enrolled.user.userId);
   });
 });

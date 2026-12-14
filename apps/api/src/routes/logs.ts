@@ -20,6 +20,9 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
   app.get('/api/v1/logs/finops', async (req, reply) => {
     const query = parseOrReply(FinOpsLogsQuerySchema, req.query, reply);
     if (!query) return;
+    if (services.bqTelemetry.isFinOpsEnabled) {
+      return services.bqTelemetry.listFinOpsEvents(query);
+    }
     return services.repo.listFinOpsEvents(query);
   });
 
@@ -27,6 +30,9 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
   app.get('/api/v1/logs/soc', async (req, reply) => {
     const query = parseOrReply(SocLogsQuerySchema, req.query, reply);
     if (!query) return;
+    if (services.bqTelemetry.isSocEnabled) {
+      return services.bqTelemetry.listSocAuditEvents(query);
+    }
     return services.repo.listSocAuditEvents(query);
   });
 

@@ -1,12 +1,18 @@
 import { createRemoteJWKSet, jwtVerify } from 'jose';
-import type {
-  IdpConfig,
-  IdpGroupMapping,
-  IdpProvider,
-  IdpSyncResult,
+import {
+  DEFAULT_BUDGET_THRESHOLDS,
+  DEFAULT_DOWNGRADE_MAP,
+  isSafeHttpsIssuerUrl,
+  type IdpConfig,
+  type IdpGroupMapping,
+  type IdpProvider,
+  type IdpSyncResult,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
+import { loadStarterBootstrapConfig } from '../db/bootstrap.js';
 import type { ControlPlaneRepository } from '../db/repository.js';
+import type { BudgetEngine } from './budgetEngine.js';
+import { IdpDirectorySyncService } from './idpDirectorySync.js';
 import type { LiteLlmClient } from './litellmClient.js';
 
 export interface VerifiedOidcClaims {
@@ -19,8 +25,35 @@ export interface VerifiedOidcClaims {
 }
 
 /**
- * Pluggable Enterprise Identity Provider Adapter (Microsoft Entra ID & Google Cloud Identity).
- * - When `OIDC_ENFORCE=true`: performs full cryptographic JWKS verification using `jose`.
+ * Extracts normalized group identifiers from an OIDC ID token or `/userinfo` payload
+ * using the configured claim name (default: `'groups'`).
+ */
+export function extractGroupsFromClaims(
+  payload: Record<string, unknown>,
+  claimName = 'groups',
+): string[] {
+  const key = claimName.trim() || 'groups';
+  const raw = payload[key];
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => String(item).trim())
+      .filter((item) => item.length > 0);
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    return raw
+      .split(/[,\s]+/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+  }
+  return [];
+}
+
+/**
+ * Pluggable Enterprise Identity Provider Adapter
+ * (Google Cloud Identity, Microsoft Entra ID, Generic OIDC, and Standalone Local).
+ * - When `OIDC_ENFORCE=true`: performs full cryptographic JWKS verification using `jose`,
+ *   enforces `https://` non-private/non-metadata discovery URLs (SSRF guard), ignores client
+ *   provider overrides, and validates `email_verified` + hosted domain (`hd`) for Google tokens.
  * - In local/dev mode (`OIDC_ENFORCE=false`): cleanly validates structured demo tokens and
  *   decodes unsigned/dev JWT payloads for zero-SaaS local testing.
  */
@@ -31,7 +64,15 @@ export class IdpAdapter {
 
   private async resolveJwksUri(issuerUrl: string): Promise<string> {
     if (this.config.oidcJwksUri) {
+      if (!isSafeHttpsIssuerUrl(this.config.oidcJwksUri)) {
+        throw new Error('Configured OIDC_JWKS_URI must be a safe https:// URL');
+      }
       return this.config.oidcJwksUri;
+    }
+    if (!isSafeHttpsIssuerUrl(issuerUrl)) {
+      throw new Error(
+        `Unsafe OIDC issuer URL rejected (must be https:// on a non-private, non-metadata host): ${issuerUrl}`,
+      );
     }
     const cleanIssuer = issuerUrl.replace(/\/+$/, '');
     const discoveryUrl = `${cleanIssuer}/.well-known/openid-configuration`;
@@ -42,6 +83,9 @@ export class IdpAdapter {
     const doc = (await res.json()) as { jwks_uri?: string };
     if (!doc.jwks_uri) {
       throw new Error(`OIDC discovery document missing jwks_uri at ${discoveryUrl}`);
+    }
+    if (!isSafeHttpsIssuerUrl(doc.jwks_uri)) {
+      throw new Error(`Unsafe jwks_uri rejected in OIDC discovery document: ${doc.jwks_uri}`);
     }
     return doc.jwks_uri;
   }
@@ -60,21 +104,30 @@ export class IdpAdapter {
     idpConfig: IdpConfig,
     overrideProvider?: IdpProvider,
   ): Promise<VerifiedOidcClaims> {
-    const provider = overrideProvider ?? idpConfig.activeProvider;
+    // In enforced mode, never trust client-supplied provider overrides
+    const provider = this.config.oidcEnforce
+      ? idpConfig.activeProvider
+      : (overrideProvider ?? idpConfig.activeProvider);
     const trimmed = token.trim();
     if (!trimmed) {
       throw new Error('Empty OIDC token');
     }
 
+    const groupsClaim = idpConfig.oidcGroupsClaim || 'groups';
+
     if (this.config.oidcEnforce) {
-      const issuer =
-        provider === 'gcp_cloud_identity'
-          ? 'https://accounts.google.com'
-          : idpConfig.entraIssuerUrl || this.config.oidcIssuerUrl;
-      const audience =
-        provider === 'gcp_cloud_identity'
-          ? idpConfig.gcpClientId
-          : idpConfig.entraClientId || this.config.oidcClientId;
+      let issuer = '';
+      let audience = '';
+      if (provider === 'gcp_cloud_identity') {
+        issuer = 'https://accounts.google.com';
+        audience = idpConfig.gcpClientId || this.config.oidcClientId;
+      } else if (provider === 'generic_oidc') {
+        issuer = idpConfig.oidcIssuerUrl || this.config.oidcIssuerUrl;
+        audience = idpConfig.oidcClientId || this.config.oidcClientId;
+      } else {
+        issuer = idpConfig.entraIssuerUrl || this.config.oidcIssuerUrl;
+        audience = idpConfig.entraClientId || this.config.oidcClientId;
+      }
 
       const jwks = await this.getJwks(issuer);
       const { payload } = await jwtVerify(trimmed, jwks, {
@@ -88,13 +141,33 @@ export class IdpAdapter {
       }
       const emailRaw =
         payload.email ?? payload.preferred_username ?? payload.upn ?? null;
-      const groups = Array.isArray(payload.groups)
-        ? payload.groups.map((g) => String(g))
-        : [];
+      const normalizedEmail = emailRaw ? String(emailRaw).toLowerCase() : null;
+
+      if (provider === 'gcp_cloud_identity') {
+        if (payload.email_verified !== true) {
+          throw new Error('Google OIDC token email is not verified');
+        }
+        const isAllowlistedServiceAccount =
+          normalizedEmail !== null &&
+          this.config.oidcAllowedServiceAccounts.includes(normalizedEmail);
+        const requiredDomain = (this.config.oidcGcpDomain || idpConfig.gcpDomain || '')
+          .trim()
+          .toLowerCase();
+        if (requiredDomain && !isAllowlistedServiceAccount) {
+          const tokenHd = typeof payload.hd === 'string' ? payload.hd.trim().toLowerCase() : '';
+          if (tokenHd !== requiredDomain) {
+            throw new Error(
+              `Google OIDC token hosted domain '${tokenHd || '<none>'}' does not match required domain '${requiredDomain}'`,
+            );
+          }
+        }
+      }
+
+      const groups = extractGroupsFromClaims(payload as Record<string, unknown>, groupsClaim);
       return {
         provider,
         subject,
-        email: emailRaw ? String(emailRaw).toLowerCase() : null,
+        email: normalizedEmail,
         displayName: payload.name ? String(payload.name) : null,
         groups,
         verifiedByJwks: true,
@@ -103,7 +176,7 @@ export class IdpAdapter {
 
     // Local / Dev token validation:
     // 1) Structured demo tokens: "dev-oidc:<email-or-id>", "entra-demo:<email>", "gcp-demo:<email>"
-    const demoMatch = /^(dev-oidc|entra-demo|gcp-demo):(.+)$/i.exec(trimmed);
+    const demoMatch = /^(dev-oidc|entra-demo|gcp-demo|oidc-demo):(.+)$/i.exec(trimmed);
     if (demoMatch) {
       const prefix = demoMatch[1].toLowerCase();
       const target = demoMatch[2].trim();
@@ -112,7 +185,9 @@ export class IdpAdapter {
           ? 'gcp_cloud_identity'
           : prefix === 'entra-demo'
             ? 'entra_id'
-            : provider;
+            : prefix === 'oidc-demo'
+              ? 'generic_oidc'
+              : provider;
       const isEmail = target.includes('@');
       return {
         provider: resolvedProvider,
@@ -139,9 +214,7 @@ export class IdpAdapter {
         if (!subject && !emailRaw) {
           throw new Error('JWT payload missing sub/oid/email claim');
         }
-        const groups = Array.isArray(payload.groups)
-          ? payload.groups.map((g) => String(g))
-          : [];
+        const groups = extractGroupsFromClaims(payload, groupsClaim);
         return {
           provider,
           subject: subject || `jwt:${String(emailRaw)}`,
@@ -184,47 +257,250 @@ export class IdpAdapter {
     return matches[0] ?? null;
   }
 
+  private getDefaultUserPolicySpec(config: AppConfig): {
+    monthlyUsdLimit: number;
+    dailyUsdLimit: number | null;
+    alertPct1: number;
+    alertPct2: number;
+    downgradePct: number;
+    hardStopPct: number;
+  } {
+    try {
+      const starter = loadStarterBootstrapConfig(config);
+      return starter.defaultUserPolicy;
+    } catch {
+      return {
+        monthlyUsdLimit: 100,
+        dailyUsdLimit: 25,
+        alertPct1: DEFAULT_BUDGET_THRESHOLDS.alertPct1,
+        alertPct2: DEFAULT_BUDGET_THRESHOLDS.alertPct2,
+        downgradePct: DEFAULT_BUDGET_THRESHOLDS.downgradePct,
+        hardStopPct: DEFAULT_BUDGET_THRESHOLDS.hardStopPct,
+      };
+    }
+  }
+
+  private async revokeUserVirtualKeys(
+    repo: ControlPlaneRepository,
+    litellmClient: LiteLlmClient,
+    userId: string,
+    email: string,
+    reason: string,
+    syncedAt: string,
+  ): Promise<number> {
+    let keysRevoked = 0;
+    const revoked = await repo.revokeAllUserKeys(userId, reason, syncedAt);
+    for (const key of revoked) {
+      try {
+        await litellmClient.deleteKey(key.litellmKeyHash);
+        keysRevoked += 1;
+      } catch (err) {
+        console.error(
+          `[IdpAdapter] Failed to delete LiteLLM key ${key.keyId} for ${email} during directory sync:`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+    return keysRevoked;
+  }
+
   /**
-   * Runs directory sync against `idp_group_mappings` and revokes any lingering keys
-   * belonging to offboarded/suspended users when `autoOffboardEnabled` is true.
+   * Runs live IdP directory reconciliation (Google Cloud Identity Groups API or
+   * Microsoft Entra ID Graph API when configured) and enforces key revocation for
+   * offboarded, disabled, or removed users when `autoOffboardEnabled` is true.
    */
   public async runDirectorySync(
     repo: ControlPlaneRepository,
     litellmClient: LiteLlmClient,
+    budgetEngine?: BudgetEngine,
+    configOverride?: AppConfig,
+    directorySyncService?: IdpDirectorySyncService,
   ): Promise<IdpSyncResult> {
+    const effectiveConfig = configOverride ?? this.config;
+    const dirSync = directorySyncService ?? new IdpDirectorySyncService(effectiveConfig);
     const syncedAt = new Date().toISOString();
     const idpConfig = await repo.getIdpConfig();
+    const activeProvider = idpConfig.activeProvider;
     const users = await repo.listUsers();
     const mappings = await repo.listIdpGroupMappings();
+    const providerMappings = mappings.filter((m) => m.idpProvider === activeProvider);
+    const bootstrapAdminEmail = effectiveConfig.bootstrapAdminEmail.trim().toLowerCase();
+    const defaultPolicy = this.getDefaultUserPolicySpec(effectiveConfig);
 
+    const liveResult = await dirSync.fetchMappedMemberships(idpConfig, mappings);
+
+    let usersCreated = 0;
     let usersUpdated = 0;
     let usersOffboarded = 0;
     let keysRevoked = 0;
+    const processedUserIds = new Set<string>();
 
+    if (liveResult.syncMode === 'directory_api_live') {
+      const discoveredByEmail = new Map<string, (typeof liveResult.members)[number]>();
+      for (const member of liveResult.members) {
+        discoveredByEmail.set(member.email.toLowerCase(), member);
+      }
+
+      // 1. Reconcile all members returned by the live IdP directory
+      for (const member of liveResult.members) {
+        const emailLower = member.email.toLowerCase();
+        let existing = await repo.getUserByEmail(emailLower);
+        if (!existing) {
+          existing = await repo.getUserByIdpSubject(activeProvider, member.idpSubject);
+        }
+
+        if (!member.accountEnabled) {
+          if (existing) {
+            processedUserIds.add(existing.userId);
+            if (emailLower !== bootstrapAdminEmail && idpConfig.autoOffboardEnabled) {
+              await repo.updateUser(existing.userId, {
+                status: 'offboarded',
+                lastIdpSyncAt: syncedAt,
+              });
+              keysRevoked += await this.revokeUserVirtualKeys(
+                repo,
+                litellmClient,
+                existing.userId,
+                existing.email,
+                'idp_sync_account_disabled',
+                syncedAt,
+              );
+              usersOffboarded += 1;
+            } else {
+              await repo.updateUser(existing.userId, { lastIdpSyncAt: syncedAt });
+            }
+            usersUpdated += 1;
+          }
+          continue;
+        }
+
+        const bestMapping = this.resolveMappingForGroups(
+          activeProvider,
+          member.groupIds,
+          providerMappings,
+        );
+        if (!bestMapping) {
+          continue;
+        }
+
+        const targetTeam = await repo.getTeam(bestMapping.teamId);
+        if (!targetTeam) {
+          continue;
+        }
+
+        if (!existing) {
+          const created = await repo.createUser({
+            email: emailLower,
+            displayName: member.displayName,
+            orgId: targetTeam.orgId,
+            buId: targetTeam.buId,
+            teamId: targetTeam.teamId,
+            role: bestMapping.assignedRole,
+            status: 'active',
+            idpProvider: activeProvider,
+            idpSubject: member.idpSubject,
+            lastIdpSyncAt: syncedAt,
+          });
+          const policy = await repo.upsertBudgetPolicy('user', created.userId, {
+            monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
+            dailyUsdLimit: defaultPolicy.dailyUsdLimit,
+            alertPct1: defaultPolicy.alertPct1,
+            alertPct2: defaultPolicy.alertPct2,
+            downgradePct: defaultPolicy.downgradePct,
+            hardStopPct: defaultPolicy.hardStopPct,
+            downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+            updatedBy: 'idp-directory-sync',
+          });
+          if (budgetEngine) {
+            await budgetEngine.syncPolicyToRedis(policy);
+          }
+          usersCreated += 1;
+          processedUserIds.add(created.userId);
+        } else {
+          const nextStatus = existing.status === 'suspended' ? 'active' : existing.status;
+          await repo.updateUser(existing.userId, {
+            displayName: member.displayName || existing.displayName,
+            buId: targetTeam.buId,
+            teamId: targetTeam.teamId,
+            role: bestMapping.assignedRole,
+            status: nextStatus,
+            lastIdpSyncAt: syncedAt,
+          });
+          if (!(await repo.getBudgetPolicy('user', existing.userId))) {
+            const policy = await repo.upsertBudgetPolicy('user', existing.userId, {
+              monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
+              dailyUsdLimit: defaultPolicy.dailyUsdLimit,
+              alertPct1: defaultPolicy.alertPct1,
+              alertPct2: defaultPolicy.alertPct2,
+              downgradePct: defaultPolicy.downgradePct,
+              hardStopPct: defaultPolicy.hardStopPct,
+              downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+              updatedBy: 'idp-directory-sync',
+            });
+            if (budgetEngine) {
+              await budgetEngine.syncPolicyToRedis(policy);
+            }
+          }
+          usersUpdated += 1;
+          processedUserIds.add(existing.userId);
+        }
+      }
+
+      // 2. Auto-offboard active IdP-managed users absent from ALL mapped groups
+      if (idpConfig.autoOffboardEnabled && liveResult.groupsDiscovered > 0) {
+        for (const user of users) {
+          if (processedUserIds.has(user.userId)) continue;
+          const emailLower = user.email.toLowerCase();
+          if (user.idpProvider !== activeProvider) continue;
+          if (emailLower === bootstrapAdminEmail) continue;
+          if (discoveredByEmail.has(emailLower)) continue;
+
+          if (user.status === 'active') {
+            await repo.updateUser(user.userId, {
+              status: 'offboarded',
+              lastIdpSyncAt: syncedAt,
+            });
+            keysRevoked += await this.revokeUserVirtualKeys(
+              repo,
+              litellmClient,
+              user.userId,
+              user.email,
+              'idp_sync_removed_from_mapped_groups',
+              syncedAt,
+            );
+            usersOffboarded += 1;
+            usersUpdated += 1;
+            processedUserIds.add(user.userId);
+          }
+        }
+      }
+    }
+
+    // 3. Local revocation & alignment enforcement for all remaining users
     for (const user of users) {
+      if (processedUserIds.has(user.userId)) continue;
+
       if (user.status === 'offboarded' || user.status === 'suspended') {
         if (user.status === 'offboarded') {
           usersOffboarded += 1;
         }
         if (idpConfig.autoOffboardEnabled) {
-          const revoked = await repo.revokeAllUserKeys(
+          keysRevoked += await this.revokeUserVirtualKeys(
+            repo,
+            litellmClient,
             user.userId,
+            user.email,
             `idp_sync_${user.status}`,
             syncedAt,
           );
-          for (const key of revoked) {
-            await litellmClient.deleteKey(key.litellmKeyHash);
-          }
-          keysRevoked += revoked.length;
         }
         await repo.updateUser(user.userId, { lastIdpSyncAt: syncedAt });
         usersUpdated += 1;
         continue;
       }
 
-      // Active user: verify team mapping alignment if an active provider mapping exists
       const teamMapping = mappings.find(
-        (m) => m.idpProvider === idpConfig.activeProvider && m.teamId === user.teamId,
+        (m) => m.idpProvider === activeProvider && m.teamId === user.teamId,
       );
       if (teamMapping && teamMapping.buId !== user.buId) {
         await repo.updateUser(user.userId, {
@@ -240,12 +516,17 @@ export class IdpAdapter {
     await repo.upsertIdpConfig({ lastSyncAt: syncedAt });
 
     return {
-      provider: idpConfig.activeProvider,
+      provider: activeProvider,
+      syncMode: liveResult.syncMode,
       syncedAt,
-      usersChecked: users.length,
+      groupsDiscovered: liveResult.groupsDiscovered,
+      usersChecked: users.length + usersCreated,
+      usersCreated,
       usersUpdated,
       usersOffboarded,
       keysRevoked,
+      warning: liveResult.warning,
+      actionRequired: liveResult.actionRequired,
     };
   }
 }

@@ -1,4 +1,4 @@
-import type { FastifyReply } from 'fastify';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { ZodType, ZodTypeDef } from 'zod';
 import {
   DEFAULT_BUDGET_THRESHOLDS,
@@ -12,14 +12,22 @@ import {
   type BusinessUnitNode,
   type HierarchyTreeResponse,
   type HierarchyTreeTotals,
+  type IdpProvider,
   type OrgNode,
+  type PortalAuthSource,
   type ScopeBudgetMetrics,
   type ScopeType,
   type TeamNode,
+  type User,
   type UserNode,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
-import type { ControlPlaneRepository, ScopeAggregate } from '../db/repository.js';
+import type {
+  ControlPlaneRepository,
+  ScopeAggregate,
+  ScopeSpendRollup,
+} from '../db/repository.js';
+import type { BigQueryTelemetryService } from '../services/bigqueryTelemetry.js';
 import {
   getUtcBillingMonth,
   getUtcDayStartIso,
@@ -27,14 +35,169 @@ import {
   type BudgetEngine,
 } from '../services/budgetEngine.js';
 import type { IdpAdapter } from '../services/idpAdapter.js';
-import type { LiteLlmClient } from '../services/litellmClient.js';
+import type { IdpDirectorySyncService } from '../services/idpDirectorySync.js';
+import type { FetchImpl, LiteLlmClient } from '../services/litellmClient.js';
 
 export interface AppServices {
   config: AppConfig;
   repo: ControlPlaneRepository;
   budgetEngine: BudgetEngine;
   idpAdapter: IdpAdapter;
+  idpDirectorySync: IdpDirectorySyncService;
   litellmClient: LiteLlmClient;
+  bqTelemetry: BigQueryTelemetryService;
+  sessionSecret: string;
+  oidcFetchImpl?: FetchImpl;
+}
+
+function deriveDisplayNameFromEmail(email: string): string {
+  const localPart = email.split('@')[0] ?? '';
+  const formatted = localPart
+    .split(/[._+-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
+    .trim();
+  return formatted.length >= 2 ? formatted.slice(0, 120) : email.slice(0, 120);
+}
+
+/**
+ * Resolves an allowlisted GCP automation service account (`OIDC_ALLOWED_SERVICE_ACCOUNTS`)
+ * to a synthetic active `org_admin` user. Used for both direct OIDC Bearer tokens and
+ * Cloud Run built-in IAP requests where IAP strips `Authorization` and forwards the
+ * verified service account email in `X-Goog-Authenticated-User-Email`.
+ */
+export function resolveAllowlistedServiceAccountUser(
+  services: AppServices,
+  params: {
+    email: string | null | undefined;
+    subject?: string | null;
+    provider: IdpProvider;
+    displayName?: string | null;
+  },
+): User | null {
+  const emailLower = params.email?.trim().toLowerCase() ?? '';
+  if (!emailLower || !services.config.oidcAllowedServiceAccounts.includes(emailLower)) {
+    return null;
+  }
+  const nowIso = new Date().toISOString();
+  const subject = params.subject?.trim() || emailLower;
+  return {
+    userId: `sa:${subject}`,
+    idpProvider: params.provider,
+    idpSubject: subject,
+    email: emailLower,
+    displayName: params.displayName?.trim() || emailLower,
+    orgId: 'system',
+    buId: 'system',
+    teamId: 'system',
+    role: 'org_admin',
+    status: 'active',
+    lastIdpSyncAt: nowIso,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+/**
+ * Attempts live Google Cloud Identity group lookup for an IAP-authenticated user who is not
+ * yet in `users`. If any group matches `idp_group_mappings`, creates the active user with their
+ * mapped BU/Team/Role and syncs their default budget policy to Redis immediately.
+ */
+export async function tryAutoProvisionIapUser(
+  services: AppServices,
+  iapIdentity: IapIdentity,
+): Promise<User | null> {
+  const emailLower = iapIdentity.email.trim().toLowerCase();
+  const [idpConfig, mappings] = await Promise.all([
+    services.repo.getIdpConfig(),
+    services.repo.listIdpGroupMappings(),
+  ]);
+  const gcpMappings = mappings.filter((m) => m.idpProvider === 'gcp_cloud_identity');
+  if (gcpMappings.length === 0) {
+    return null;
+  }
+
+  const groupResult = await services.idpDirectorySync.lookupUserGroups(idpConfig, emailLower);
+  if (groupResult.groups.length === 0) {
+    return null;
+  }
+
+  const matched = services.idpAdapter.resolveMappingForGroups(
+    'gcp_cloud_identity',
+    groupResult.groups,
+    gcpMappings,
+  );
+  if (!matched) {
+    return null;
+  }
+
+  const targetTeam = await services.repo.getTeam(matched.teamId);
+  if (!targetTeam || !targetTeam.active) {
+    return null;
+  }
+
+  let created: User;
+  try {
+    created = await services.repo.createUser({
+      email: emailLower,
+      displayName: deriveDisplayNameFromEmail(emailLower),
+      orgId: targetTeam.orgId,
+      buId: targetTeam.buId,
+      teamId: targetTeam.teamId,
+      role: matched.assignedRole,
+      status: 'active',
+      idpProvider: 'gcp_cloud_identity',
+      idpSubject: `iap:${iapIdentity.subject || emailLower}`,
+    });
+  } catch {
+    const raced = await services.repo.getUserByEmail(emailLower);
+    return raced;
+  }
+
+  const policy = await services.repo.upsertBudgetPolicy('user', created.userId, {
+    monthlyUsdLimit: 100,
+    dailyUsdLimit: 25,
+    downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+    updatedBy: `iap-group-jit:${matched.idpGroupId}`,
+  });
+  await services.budgetEngine.syncPolicyToRedis(policy);
+  return created;
+}
+
+const authenticatedUsers = new WeakMap<FastifyRequest, User>();
+const authenticatedSources = new WeakMap<FastifyRequest, PortalAuthSource>();
+
+export function setAuthenticatedUser(
+  req: FastifyRequest,
+  user: User,
+  source: PortalAuthSource = 'oidc',
+): void {
+  authenticatedUsers.set(req, user);
+  authenticatedSources.set(req, source);
+}
+
+export function getAuthenticatedUser(req: FastifyRequest): User | undefined {
+  return authenticatedUsers.get(req);
+}
+
+export function getAuthenticatedSource(req: FastifyRequest): PortalAuthSource | undefined {
+  return authenticatedSources.get(req);
+}
+
+export interface IapIdentity {
+  email: string;
+  subject?: string;
+}
+
+const iapIdentities = new WeakMap<FastifyRequest, IapIdentity>();
+
+export function setIapIdentity(req: FastifyRequest, identity: IapIdentity): void {
+  iapIdentities.set(req, identity);
+}
+
+export function getIapIdentity(req: FastifyRequest): IapIdentity | undefined {
+  return iapIdentities.get(req);
 }
 
 export function parseOrReply<TOut, TIn = TOut>(
@@ -71,6 +234,47 @@ function makeFallbackPolicy(scopeType: ScopeType, scopeId: string): BudgetPolicy
     resetTimezone: 'UTC',
     updatedBy: null,
     updatedAt: new Date().toISOString(),
+  };
+}
+
+function mergeScopeAggregate(
+  agg: ScopeAggregate | undefined,
+  bqAgg: ScopeAggregate | undefined,
+  redisSpendMicro: number,
+): ScopeAggregate | undefined {
+  const spendMicroUsd = Math.max(
+    agg?.spendMicroUsd ?? 0,
+    bqAgg?.spendMicroUsd ?? 0,
+    redisSpendMicro,
+  );
+  const requestCount = Math.max(agg?.requestCount ?? 0, bqAgg?.requestCount ?? 0);
+  const downgradedCount = Math.max(agg?.downgradedCount ?? 0, bqAgg?.downgradedCount ?? 0);
+  const blockedCount = Math.max(agg?.blockedCount ?? 0, bqAgg?.blockedCount ?? 0);
+  if (
+    !agg &&
+    !bqAgg &&
+    spendMicroUsd <= 0 &&
+    requestCount <= 0 &&
+    downgradedCount <= 0 &&
+    blockedCount <= 0
+  ) {
+    return undefined;
+  }
+  return {
+    spendMicroUsd,
+    requestCount,
+    downgradedCount,
+    blockedCount,
+  };
+}
+
+function emptyRollup(): ScopeSpendRollup {
+  return {
+    monthlyByUser: new Map(),
+    dailyByUser: new Map(),
+    monthlyByTeam: new Map(),
+    monthlyByBu: new Map(),
+    monthlyByOrg: new Map(),
   };
 }
 
@@ -121,15 +325,37 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
   const monthStartIso = getUtcMonthStartIso(now);
   const dayStartIso = getUtcDayStartIso(now);
 
-  const [orgs, bus, teams, users, policies, rollup, activeKeys] = await Promise.all([
+  const [orgs, bus, teams, users, policies, rollup, bqRollup, activeKeys] = await Promise.all([
     services.repo.listOrganizations(),
     services.repo.listBusinessUnits(),
     services.repo.listTeams(),
     services.repo.listUsers(),
     services.repo.listBudgetPolicies(),
     services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
+    services.bqTelemetry.isFinOpsEnabled
+      ? services.bqTelemetry
+          .getScopeSpendSummary({ monthStartIso, dayStartIso })
+          .catch((err) => {
+            console.error(
+              '[buildHierarchyTree] BigQuery scope summary failed (falling back to SQL/Redis):',
+              err instanceof Error ? err.message : String(err),
+            );
+            return emptyRollup();
+          })
+      : Promise.resolve(emptyRollup()),
     services.repo.listIssuedKeys({ activeOnly: true }),
   ]);
+
+  // Merge live Memorystore Redis spend & inflight counters written by LiteLLM callbacks.py
+  const redisSnap = await services.budgetEngine.getLiveRedisSpendSnapshot(
+    {
+      orgIds: orgs.map((o) => o.orgId),
+      buIds: bus.map((b) => b.buId),
+      teamIds: teams.map((t) => t.teamId),
+      userIds: users.map((u) => u.userId),
+    },
+    now,
+  );
 
   const policyMap = new Map<string, BudgetPolicy>();
   for (const p of policies) {
@@ -162,12 +388,19 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
 
     const metrics = buildMetrics({
       policy: getPolicy('user', u.userId),
-      agg: rollup.monthlyByUser.get(u.userId),
-      dailyMicroUsd: rollup.dailyByUser.get(u.userId) ?? 0,
-      inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd(
-        'user_monthly',
-        u.userId,
-        now,
+      agg: mergeScopeAggregate(
+        rollup.monthlyByUser.get(u.userId),
+        bqRollup.monthlyByUser.get(u.userId),
+        redisSnap.monthlyByUser.get(u.userId) ?? 0,
+      ),
+      dailyMicroUsd: Math.max(
+        rollup.dailyByUser.get(u.userId) ?? 0,
+        bqRollup.dailyByUser.get(u.userId) ?? 0,
+        redisSnap.dailyByUser.get(u.userId) ?? 0,
+      ),
+      inflightMicroUsd: Math.max(
+        services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+        redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
       ),
       now,
     });
@@ -194,12 +427,15 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
     const teamUsers = userNodesByTeam.get(t.teamId) ?? [];
     const metrics = buildMetrics({
       policy: getPolicy('team', t.teamId),
-      agg: rollup.monthlyByTeam.get(t.teamId),
+      agg: mergeScopeAggregate(
+        rollup.monthlyByTeam.get(t.teamId),
+        bqRollup.monthlyByTeam.get(t.teamId),
+        redisSnap.monthlyByTeam.get(t.teamId) ?? 0,
+      ),
       dailyMicroUsd: 0,
-      inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd(
-        'team_monthly',
-        t.teamId,
-        now,
+      inflightMicroUsd: Math.max(
+        services.budgetEngine.getLocalInflightMicroUsd('team_monthly', t.teamId, now),
+        redisSnap.inflightMonthlyByTeam.get(t.teamId) ?? 0,
       ),
       now,
     });
@@ -220,9 +456,16 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
     const buUserCount = buTeams.reduce((acc, t) => acc + t.userCount, 0);
     const metrics = buildMetrics({
       policy: getPolicy('bu', b.buId),
-      agg: rollup.monthlyByBu.get(b.buId),
+      agg: mergeScopeAggregate(
+        rollup.monthlyByBu.get(b.buId),
+        bqRollup.monthlyByBu.get(b.buId),
+        redisSnap.monthlyByBu.get(b.buId) ?? 0,
+      ),
       dailyMicroUsd: 0,
-      inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('bu_monthly', b.buId, now),
+      inflightMicroUsd: Math.max(
+        services.budgetEngine.getLocalInflightMicroUsd('bu_monthly', b.buId, now),
+        redisSnap.inflightMonthlyByBu.get(b.buId) ?? 0,
+      ),
       now,
     });
     const node: BusinessUnitNode = {
@@ -243,9 +486,16 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
     const userCount = orgBus.reduce((acc, b) => acc + b.userCount, 0);
     const metrics = buildMetrics({
       policy: getPolicy('org', o.orgId),
-      agg: rollup.monthlyByOrg.get(o.orgId),
+      agg: mergeScopeAggregate(
+        rollup.monthlyByOrg.get(o.orgId),
+        bqRollup.monthlyByOrg.get(o.orgId),
+        redisSnap.monthlyByOrg.get(o.orgId) ?? 0,
+      ),
       dailyMicroUsd: 0,
-      inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('org_monthly', o.orgId, now),
+      inflightMicroUsd: Math.max(
+        services.budgetEngine.getLocalInflightMicroUsd('org_monthly', o.orgId, now),
+        redisSnap.inflightMonthlyByOrg.get(o.orgId) ?? 0,
+      ),
       now,
     });
     return {

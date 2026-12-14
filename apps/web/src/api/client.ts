@@ -5,6 +5,10 @@
  */
 
 import type {
+  AuthLoginInput,
+  AuthMode,
+  AuthRegisterInput,
+  AuthSessionResponse,
   BudgetAlertEvent,
   BudgetDecision,
   BudgetPolicy,
@@ -17,25 +21,40 @@ import type {
   CreateTopUpInput,
   CreateUserInput,
   DecideTopUpInput,
+  DiscoveredIdpGroup,
   EmergencyTopUpInput,
   EnforcementScope,
   FinOpsEvent,
   HierarchyTreeResponse,
   IdpConfig,
   IdpGroupMapping,
+  IdpProvider,
+  IdpSyncMode,
   IdpSyncResult,
   IssueKeyInput,
   IssueKeyResponse,
   IssuedKey,
   ModelArmorVerdict,
   ModelCatalogEntry,
+  OnboardingCompleteInput,
+  OnboardingHierarchySummary,
+  OnboardingState,
+  OnboardingStatusResponse,
+  OnboardingTestBillingResponse,
+  OnboardingTestIdpResponse,
+  OpsCapabilities,
   OpsSettings,
   Organization,
   OverviewStats,
+  PortalWhoAmIResponse,
+  PublicTeamOption,
   RevokeUserInput,
   RevokeUserResponse,
   ScopeCheckSnapshot,
   ScopeType,
+  SeedMode,
+  SelfEnrollInput,
+  SelfEnrollResponse,
   SocAuditEvent,
   Team,
   TokenExchangeInput,
@@ -45,6 +64,7 @@ import type {
   TopUpStatus,
   TraceDetailResponse,
   TraceSpan,
+  UnmappedUserPolicy,
   UpdateBUInput,
   UpdateIdpConfigInput,
   UpdateIdpGroupMappingInput,
@@ -54,6 +74,7 @@ import type {
   UpdateUserInput,
   UpsertBudgetPolicyInput,
   User,
+  UserRole,
 } from '@agy/shared';
 
 export class ApiError extends Error {
@@ -77,7 +98,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     ...((init?.headers as Record<string, string> | undefined) ?? {}),
   };
 
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetch(url, { ...init, credentials: 'include', headers });
   const text = await res.text();
   let parsed: unknown = null;
   if (text) {
@@ -134,18 +155,271 @@ function toQueryString(params: Record<string, string | number | undefined | null
 export interface HealthResponse {
   status: string;
   service?: string;
+  authMode?: AuthMode;
+  seedMode?: SeedMode;
+  telemetrySource?: 'bigquery' | 'sql';
   dbDriver?: string;
+  dbConnected?: boolean;
   redisMode?: string;
+  redisConnected?: boolean;
+  policiesSynced?: boolean;
   litellmMode?: string;
   timestamp?: string;
 }
 
 export async function getHealth(): Promise<HealthResponse> {
-  return requestJson<HealthResponse>('/healthz');
+  return requestJson<HealthResponse>('/api/v1/health');
+}
+
+export async function getCapabilities(): Promise<OpsCapabilities> {
+  return requestJson<OpsCapabilities>('/api/v1/ops/capabilities');
 }
 
 export async function getOverview(): Promise<OverviewStats> {
   return requestJson<OverviewStats>('/api/v1/overview');
+}
+
+// ---------------------------------------------------------------------------
+// Self-Serve Session Authentication
+// ---------------------------------------------------------------------------
+
+export async function getAuthTeams(): Promise<PublicTeamOption[]> {
+  const data = await requestJson<{ teams?: PublicTeamOption[] }>('/api/v1/auth/teams');
+  return unwrapArray<PublicTeamOption>(data, ['teams', 'items', 'data']);
+}
+
+export async function loginUser(input: AuthLoginInput): Promise<AuthSessionResponse> {
+  return requestJson<AuthSessionResponse>('/api/v1/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function registerUser(input: AuthRegisterInput): Promise<AuthSessionResponse> {
+  return requestJson<AuthSessionResponse>('/api/v1/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function logoutUser(): Promise<{ authenticated: boolean }> {
+  return requestJson<{ authenticated: boolean }>('/api/v1/auth/logout', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function getOidcLoginUrl(): string {
+  return '/api/v1/auth/oidc/start';
+}
+
+// ---------------------------------------------------------------------------
+// 4-Step First-Time Admin Onboarding Wizard
+// ---------------------------------------------------------------------------
+
+export interface OnboardingTestIdpInput {
+  provider: IdpProvider;
+  entraTenantId?: string;
+  entraClientId?: string;
+  entraIssuerUrl?: string;
+  gcpDomain?: string;
+  gcpCustomerId?: string;
+  gcpClientId?: string;
+  oidcIssuerUrl?: string;
+  oidcClientId?: string;
+}
+
+export interface OnboardingSaveIdpInput {
+  activeProvider: IdpProvider;
+  entraTenantId?: string;
+  entraClientId?: string;
+  entraIssuerUrl?: string;
+  gcpClientId?: string;
+  gcpDomain?: string;
+  gcpCustomerId?: string;
+  oidcIssuerUrl?: string;
+  oidcClientId?: string;
+  oidcGroupsClaim?: string;
+  allowLocalSelfRegistration?: boolean;
+  unmappedUserPolicy?: UnmappedUserPolicy;
+  defaultTeamId?: string | null;
+  syncIntervalMinutes?: number;
+  autoOffboardEnabled?: boolean;
+}
+
+export interface OnboardingRoleMappingRuleInput {
+  idpProvider: IdpProvider;
+  idpGroupId: string;
+  idpGroupName: string;
+  orgId?: string;
+  buId?: string;
+  teamId: string;
+  assignedRole?: UserRole;
+  priority?: number;
+}
+
+export interface OnboardingSaveRoleMappingsInput {
+  replaceExisting?: boolean;
+  mappings: OnboardingRoleMappingRuleInput[];
+  unmappedUserPolicy?: UnmappedUserPolicy;
+  defaultTeamId?: string | null;
+}
+
+export interface OnboardingTestBillingInput {
+  bqBillingExportTable: string;
+}
+
+export interface OnboardingNewTeamInput {
+  buId: string;
+  teamId?: string;
+  name: string;
+  managerEmail?: string | null;
+  monthlyUsdLimit: number;
+}
+
+export interface OnboardingSaveBillingInput {
+  orgId?: string;
+  orgName?: string;
+  orgCostCenter?: string | null;
+  orgMonthlyUsdLimit?: number;
+  businessUnits?: Array<{
+    buId: string;
+    name?: string;
+    monthlyUsdLimit: number;
+  }>;
+  teams?: Array<{
+    teamId: string;
+    name?: string;
+    monthlyUsdLimit: number;
+  }>;
+  newTeams?: OnboardingNewTeamInput[];
+  alertPct1?: number;
+  alertPct2?: number;
+  downgradePct?: number;
+  hardStopPct?: number;
+  bqBillingExportTable?: string | null;
+}
+
+export interface OnboardingUserItemInput {
+  email: string;
+  displayName: string;
+  teamId: string;
+  role?: UserRole;
+  monthlyUsdLimit?: number;
+  dailyUsdLimit?: number | null;
+  tempPassword?: string;
+}
+
+export interface OnboardingSaveUsersInput {
+  users: OnboardingUserItemInput[];
+}
+
+export interface OnboardingSyncIdpUsersResponse {
+  syncResult: IdpSyncResult;
+  hierarchySummary: OnboardingHierarchySummary;
+  onboardingState: OnboardingState;
+}
+
+export async function getOnboardingStatus(): Promise<OnboardingStatusResponse> {
+  return requestJson<OnboardingStatusResponse>('/api/v1/onboarding/status');
+}
+
+export async function testOnboardingIdp(
+  input: OnboardingTestIdpInput,
+): Promise<OnboardingTestIdpResponse> {
+  return requestJson<OnboardingTestIdpResponse>('/api/v1/onboarding/test-idp', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function saveOnboardingIdp(
+  input: OnboardingSaveIdpInput,
+): Promise<{ idpConfig: IdpConfig; onboardingState: OnboardingState }> {
+  return requestJson<{ idpConfig: IdpConfig; onboardingState: OnboardingState }>(
+    '/api/v1/onboarding/idp',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export async function saveOnboardingRoleMappings(
+  input: OnboardingSaveRoleMappingsInput,
+): Promise<{ mappings: IdpGroupMapping[]; idpConfig: IdpConfig; onboardingState: OnboardingState }> {
+  return requestJson<{
+    mappings: IdpGroupMapping[];
+    idpConfig: IdpConfig;
+    onboardingState: OnboardingState;
+  }>('/api/v1/onboarding/role-mappings', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function testOnboardingBilling(
+  input: OnboardingTestBillingInput,
+): Promise<OnboardingTestBillingResponse> {
+  return requestJson<OnboardingTestBillingResponse>('/api/v1/onboarding/test-billing', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function saveOnboardingBilling(
+  input: OnboardingSaveBillingInput,
+): Promise<{
+  organization: Organization;
+  opsSettings: OpsSettings;
+  createdTeams: Team[];
+  syncedPoliciesCount: number;
+  onboardingState: OnboardingState;
+}> {
+  return requestJson('/api/v1/onboarding/billing', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function syncOnboardingIdpUsers(): Promise<OnboardingSyncIdpUsersResponse> {
+  return requestJson<OnboardingSyncIdpUsersResponse>('/api/v1/onboarding/sync-idp-users', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function saveOnboardingUsers(
+  input: OnboardingSaveUsersInput,
+): Promise<{
+  createdCount: number;
+  updatedCount: number;
+  users: User[];
+  onboardingState: OnboardingState;
+}> {
+  return requestJson('/api/v1/onboarding/users', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function completeOnboarding(
+  input: OnboardingCompleteInput = {},
+): Promise<{ onboardingState: OnboardingState; idpConfig: IdpConfig }> {
+  return requestJson<{ onboardingState: OnboardingState; idpConfig: IdpConfig }>(
+    '/api/v1/onboarding/complete',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export async function resetOnboarding(): Promise<{ onboardingState: OnboardingState }> {
+  return requestJson<{ onboardingState: OnboardingState }>('/api/v1/onboarding/reset', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -318,6 +592,19 @@ export async function updateIdpConfig(input: UpdateIdpConfigInput): Promise<IdpC
   });
 }
 
+export interface DiscoverIdentityGroupsResponse {
+  provider: IdpProvider;
+  syncMode: IdpSyncMode;
+  groups: DiscoveredIdpGroup[];
+  warning: string | null;
+  actionRequired: string | null;
+  controlPlaneServiceAccountEmail: string | null;
+}
+
+export async function discoverIdentityGroups(): Promise<DiscoverIdentityGroupsResponse> {
+  return requestJson<DiscoverIdentityGroupsResponse>('/api/v1/identity/discover-groups');
+}
+
 export async function runIdpSync(): Promise<IdpSyncResult> {
   return requestJson<IdpSyncResult>('/api/v1/identity/sync', {
     method: 'POST',
@@ -388,6 +675,19 @@ export async function revokeUser(
 // ---------------------------------------------------------------------------
 // Developer Self-Serve Portal & Auth Token Broker
 // ---------------------------------------------------------------------------
+
+export async function getPortalWhoAmI(): Promise<PortalWhoAmIResponse> {
+  return requestJson<PortalWhoAmIResponse>('/api/v1/portal/whoami');
+}
+
+export async function selfEnrollDeveloper(
+  input: SelfEnrollInput = {},
+): Promise<SelfEnrollResponse> {
+  return requestJson<SelfEnrollResponse>('/api/v1/portal/self-enroll', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
 
 export async function issuePersonalKey(input: IssueKeyInput): Promise<IssueKeyResponse> {
   return requestJson<IssueKeyResponse>('/api/v1/portal/keys/issue', {
@@ -575,6 +875,7 @@ export async function streamGatewayRequest(
 
   const res = await fetch(url, {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify(body),
     signal: params.signal,

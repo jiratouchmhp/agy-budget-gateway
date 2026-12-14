@@ -3,7 +3,7 @@
 # Upstream Auth: Cloud Run Service Account ADC (roles/aiplatform.user) — zero static GCP keys
 
 model_list:
-  # --- 1P Google Gemini Models on Agent Platform (GA + Preview) ---
+  # --- 1P Google Gemini Models enabled via Vertex AI Model Garden ---
   - model_name: gemini-2.5-flash
     litellm_params:
       model: vertex_ai/gemini-2.5-flash
@@ -40,24 +40,26 @@ model_list:
       vertex_project: os.environ/GCP_PROJECT_ID
       vertex_location: global
 
-  # --- 3P Partner Models on Vertex AI Model Garden (Enable in Model Garden first) ---
-  - model_name: claude-opus-5-5
-    litellm_params:
-      model: vertex_ai/claude-opus-5-5
-      vertex_project: os.environ/GCP_PROJECT_ID
-      vertex_location: global
-
-  - model_name: claude-sonnet-5-5
-    litellm_params:
-      model: vertex_ai/claude-sonnet-5-5
-      vertex_project: os.environ/GCP_PROJECT_ID
-      vertex_location: global
-
-  - model_name: gpt-6-2-astra
-    litellm_params:
-      model: vertex_ai/openai/gpt-6.2-astra
-      vertex_project: os.environ/GCP_PROJECT_ID
-      vertex_location: global
+  # --- Optional 3P Partner Models on Vertex AI Model Garden ---
+  # Commented out so /v1/models only advertises callable models enabled in the target project.
+  # Uncomment after enabling the corresponding publisher models in Model Garden:
+  # - model_name: claude-opus-5-5
+  #   litellm_params:
+  #     model: vertex_ai/claude-opus-5-5
+  #     vertex_project: os.environ/GCP_PROJECT_ID
+  #     vertex_location: global
+  #
+  # - model_name: claude-sonnet-5-5
+  #   litellm_params:
+  #     model: vertex_ai/claude-sonnet-5-5
+  #     vertex_project: os.environ/GCP_PROJECT_ID
+  #     vertex_location: global
+  #
+  # - model_name: gpt-6-2-astra
+  #   litellm_params:
+  #     model: vertex_ai/openai/gpt-6.2-astra
+  #     vertex_project: os.environ/GCP_PROJECT_ID
+  #     vertex_location: global
 
 router_settings:
   routing_strategy: simple-shuffle
@@ -65,8 +67,18 @@ router_settings:
   timeout: 3600 # Align with Cloud Run 60-minute streaming timeout
   allowed_fails: 3
   cooldown_time: 30
-  # Map Antigravity thinking-tier suffixes & shorthand aliases cleanly
+  # Map unavailable preview/lite names & Antigravity thinking-tier suffixes cleanly
   model_group_alias:
+    # Preview/lite alias IDs -> verified callable Vertex AI Model Garden targets
+    gemini-3.1-flash-lite-preview: gemini-3.1-flash-lite
+    gemini-3.1-flash-lite-preview-low: gemini-3.1-flash-lite
+    gemini-3.1-flash-lite-preview-medium: gemini-3.1-flash-lite
+    gemini-3.1-flash-lite-preview-high: gemini-3.1-flash-lite
+    gemini-2.5-flash-lite: gemini-2.5-flash
+    gemini-2.5-flash-lite-low: gemini-2.5-flash
+    gemini-2.5-flash-lite-medium: gemini-2.5-flash
+    gemini-2.5-flash-lite-high: gemini-2.5-flash
+    # Thinking-tier / effort suffixes (-low / -medium / -high) for callable Gemini models
     gemini-2.5-flash-low: gemini-2.5-flash
     gemini-2.5-flash-medium: gemini-2.5-flash
     gemini-2.5-flash-high: gemini-2.5-flash
@@ -76,19 +88,31 @@ router_settings:
     gemini-3.8-flash-low: gemini-3.8-flash
     gemini-3.8-flash-medium: gemini-3.8-flash
     gemini-3.8-flash-high: gemini-3.8-flash
+    gemini-3.1-flash-lite-low: gemini-3.1-flash-lite
+    gemini-3.1-flash-lite-medium: gemini-3.1-flash-lite
+    gemini-3.1-flash-lite-high: gemini-3.1-flash-lite
+    gemini-3.1-pro-preview-low: gemini-3.1-pro-preview
+    gemini-3.1-pro-preview-medium: gemini-3.1-pro-preview
+    gemini-3.1-pro-preview-high: gemini-3.1-pro-preview
     gemini-4-argon-low: gemini-4-argon
     gemini-4-argon-medium: gemini-4-argon
     gemini-4-argon-high: gemini-4-argon
-    opus-5-5: claude-opus-5-5
-    claude-opus-5-5-thinking: claude-opus-5-5
-    sonnet-5-5: claude-sonnet-5-5
   # Provider reliability fallbacks (separate from 90% budget downgrade in callbacks.py)
   fallbacks:
     - gemini-2.5-pro: ["gemini-2.5-flash"]
+    - gemini-3.1-pro-preview: ["gemini-3.8-flash", "gemini-2.5-flash"]
     - gemini-4-argon: ["gemini-3.1-pro-preview", "gemini-3.8-flash"]
-    - claude-opus-5-5: ["claude-sonnet-5-5"]
 
-# --- Inline Google Cloud Model Armor Guardrail (Requires LiteLLM >= v1.101.0 for streaming SDP) ---
+# --- Google Cloud Model Armor Guardrail ---
+# NOTE: LiteLLM v1.113+ built-in `model_armor` guardrail does NOT support native Google
+# GenAI (/v1beta/models/*:streamGenerateContent) and classifies raw Gemini SSE streams as
+# OPAQUE_SSE (failing closed with HTTP 500 when default_on: true).
+# Therefore:
+#   - Built-in `gcp-model-armor-sdp` is kept opt-in (`default_on: false`) for OpenAI/Anthropic
+#     routes that explicitly request it via `guardrails: ["gcp-model-armor-sdp"]`.
+#   - Native Google GenAI requests (:generateContent & :streamGenerateContent) are scanned
+#     directly fail-closed via `callbacks.native_model_armor` using regional Model Armor REST
+#     (:sanitizeUserPrompt + :sanitizeModelResponse).
 guardrails:
   - guardrail_name: gcp-model-armor-sdp
     litellm_params:
@@ -102,17 +126,19 @@ guardrails:
       fail_on_error: true
       sanitize_error_detail: true
       skip_unscannable_attachments: true
-      default_on: true
+      default_on: false
 
 litellm_settings:
   drop_params: true
   modify_params: true
   set_verbose: false
-  # 1. AntigravityCompatCallback: protojson normalization + User-Agent/X-Goog-Api-Client preservation
-  # 2. HierarchicalBudgetCallback: atomic Redis Org/BU/Team/User caps, 90% downgrade, split-plane BQ logs
-  # 3. otel: OTLP trace spans to local Cloud Run sidecar -> Google Cloud Trace
+  # 1. AntigravityCompatCallback: protojson normalization + User-Agent/X-Goog-* preservation
+  # 2. NativeGenAIModelArmorCallback: direct regional Model Armor SDP on native GenAI prompts & SSE
+  # 3. HierarchicalBudgetCallback: atomic Redis ZSET Org/BU/Team/User caps, 90% downgrade, split-plane BQ
+  # 4. otel: OTLP trace spans to local Cloud Run sidecar -> Google Cloud Trace
   callbacks:
     - callbacks.antigravity_compat
+    - callbacks.native_model_armor
     - callbacks.hierarchical_budget
     - otel
   # Prevent raw prompt/completion bodies from leaking into Cloud Trace spans

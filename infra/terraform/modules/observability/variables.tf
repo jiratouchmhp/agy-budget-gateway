@@ -19,7 +19,7 @@ variable "gateway_sa_email" {
 }
 
 variable "control_plane_sa_email" {
-  description = "Control Plane service account email granted READER access strictly to metadata-only ag_finops."
+  description = "Control Plane service account email granted READER access to ag_finops and (when enable_console_soc_audit_viewer is true) ag_audit_prompts."
   type        = string
 }
 
@@ -50,4 +50,10 @@ variable "prompt_audit_retention_days" {
   description = "Default table and partition expiration in days for Model Armor SDP-redacted SOC prompt audit records."
   type        = number
   default     = 90
+}
+
+variable "enable_console_soc_audit_viewer" {
+  description = "When true, grants control_plane_sa BigQuery READER access on ag_audit_prompts so org_admin/bu_admin users can view live Model Armor redacted SOC logs in the Console."
+  type        = bool
+  default     = true
 }

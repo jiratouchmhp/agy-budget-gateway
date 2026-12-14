@@ -59,6 +59,19 @@ def _install_dependency_stubs() -> None:
         fastapi_mod.Request = Request
 
     if not hasattr(fastapi_mod, "Response"):
+        class _StubMutableHeaders(dict):
+            def __init__(self, initial: Optional[Dict[str, str]] = None) -> None:
+                super().__init__(initial or {})
+                self._all: List[tuple[str, str]] = list((initial or {}).items())
+
+            def append(self, key: str, value: str) -> None:
+                self._all.append((key, value))
+                super().__setitem__(key, value)
+
+            def getlist(self, key: str) -> List[str]:
+                lk = key.lower()
+                return [v for k, v in self._all if k.lower() == lk]
+
         class Response:
             def __init__(
                 self,
@@ -69,7 +82,7 @@ def _install_dependency_stubs() -> None:
             ) -> None:
                 self.content = content
                 self.status_code = status_code
-                self.headers = dict(headers or {})
+                self.headers = _StubMutableHeaders(headers)
                 self.media_type = media_type
 
         fastapi_mod.Response = Response
@@ -156,14 +169,37 @@ class FakeRequest:
         headers: Optional[Dict[str, str]] = None,
         query: str = "",
         body: bytes = b"{}",
+        raw_path: Optional[bytes] = None,
+        url_path: str = "",
     ) -> None:
         self.method = method
         self.headers = dict(headers or {})
-        self.url = SimpleNamespace(query=query)
+        self.url = SimpleNamespace(query=query, path=url_path)
         self._body = body
+        self.scope = {"raw_path": raw_path} if raw_path is not None else {}
 
     async def body(self) -> bytes:
         return self._body
+
+
+class MultiValueHeaders:
+    """httpx.Headers stand-in preserving duplicate header keys like Set-Cookie."""
+
+    def __init__(self, pairs: List[tuple[str, str]]) -> None:
+        self._pairs = list(pairs)
+
+    def multi_items(self) -> List[tuple[str, str]]:
+        return list(self._pairs)
+
+    def items(self) -> List[tuple[str, str]]:
+        return list(self._pairs)
+
+    def get(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        lk = key.lower()
+        for k, v in self._pairs:
+            if k.lower() == lk:
+                return v
+        return default
 
 
 class FakeUpstreamResponse:
@@ -171,11 +207,14 @@ class FakeUpstreamResponse:
         self,
         chunks: List[bytes],
         status_code: int = 200,
-        headers: Optional[Dict[str, str]] = None,
+        headers: Optional[Any] = None,
     ) -> None:
         self._chunks = chunks
         self.status_code = status_code
-        self.headers = dict(headers or {})
+        if isinstance(headers, MultiValueHeaders):
+            self.headers = headers
+        else:
+            self.headers = dict(headers or {})
         self.closed = False
 
     async def aiter_bytes(self):
@@ -191,13 +230,14 @@ class FakeHttpxClient:
         self._upstream = upstream_resp
         self._recorder = recorder
         self.closed = False
+        self.is_closed = False
 
     def build_request(
         self,
         method: str,
         url: str,
         headers: Dict[str, str],
-        content: bytes,
+        content: Any,
     ) -> Dict[str, Any]:
         req = {"method": method, "url": url, "headers": headers, "content": content}
         self._recorder["request"] = req
@@ -209,6 +249,7 @@ class FakeHttpxClient:
 
     async def aclose(self) -> None:
         self.closed = True
+        self.is_closed = True
 
 
 class TestEphemeralTokenManager(unittest.IsolatedAsyncioTestCase):
@@ -431,13 +472,17 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.media_type, "text/event-stream")
         self.assertEqual(collected, [b"data: {\"delta\":\"hello\"}\n\n", b"data: [DONE]\n\n"])
         self.assertTrue(upstream.closed)
+        # Pooled client stays open across requests and closes cleanly on shutdown
+        self.assertFalse(fake_client.closed)
+        await agy_auth_helper.close_shared_http_client()
         self.assertTrue(fake_client.closed)
 
-        # Hop-by-hop response headers stripped; gateway headers preserved
+        # Hop-by-hop response headers stripped & content-type not duplicated in headers; gateway headers preserved
         lower_resp_headers = {k.lower(): v for k, v in resp.headers.items()}
         self.assertNotIn("transfer-encoding", lower_resp_headers)
         self.assertNotIn("content-encoding", lower_resp_headers)
         self.assertNotIn("content-length", lower_resp_headers)
+        self.assertNotIn("content-type", lower_resp_headers)
         self.assertEqual(resp.headers.get("X-AGY-Budget-Action"), "downgraded")
 
         # Outbound request URL and headers verified
@@ -687,6 +732,345 @@ class TestProxyToEnterpriseGateway(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(recorder["client_kwargs"]["verify"], "/etc/ssl/certs/corp-root.pem")
 
+    async def test_host_header_blocks_dns_rebinding_and_allows_loopback(self) -> None:
+        recorder: Dict[str, Any] = {}
+        fake_httpx, _, _ = self._make_fake_httpx_module(recorder)
+
+        for bad_host in ("evil.attacker.com:8787", "127.0.0.1.evil.com:8787", "127.0.0.1:99999"):
+            evil_req = FakeRequest(
+                method="POST",
+                headers={"Host": bad_host},
+            )
+            with mock.patch.object(agy_auth_helper, "AGY_PROXY_CONTROL_PLANE", True):
+                resp = await agy_auth_helper.proxy_to_enterprise_gateway("api/v1/topups", evil_req)
+            self.assertEqual(resp.status_code, 403)
+
+        for good_host in ("127.0.0.1:8787", "localhost:8787", "127.0.0.1:18787", "localhost:18787", "[::1]:18787"):
+            good_req = FakeRequest(
+                method="GET",
+                headers={"Host": good_host, "Authorization": "Bearer sk-ok"},
+            )
+            with (
+                mock.patch.object(agy_auth_helper, "AGY_PASSTHROUGH_KEY_MODE", True),
+                mock.patch.object(agy_auth_helper, "httpx", fake_httpx),
+            ):
+                ok_resp = await agy_auth_helper.proxy_to_enterprise_gateway("v1/models", good_req)
+                async for _ in ok_resp.body_iterator:
+                    pass
+            self.assertEqual(ok_resp.status_code, 200)
+
+    async def test_csrf_blocks_cross_origin_and_cross_site_requests(self) -> None:
+        with mock.patch.object(agy_auth_helper, "AGY_PROXY_CONTROL_PLANE", True):
+            bad_origin = await agy_auth_helper.proxy_to_enterprise_gateway(
+                "api/v1/topups",
+                FakeRequest(
+                    method="POST",
+                    headers={"Host": "127.0.0.1:8787", "Origin": "https://evil.example"},
+                ),
+            )
+            self.assertEqual(bad_origin.status_code, 403)
+
+            bad_port_origin = await agy_auth_helper.proxy_to_enterprise_gateway(
+                "api/v1/topups",
+                FakeRequest(
+                    method="POST",
+                    headers={"Host": "127.0.0.1:8787", "Origin": "http://localhost:3000"},
+                ),
+            )
+            self.assertEqual(bad_port_origin.status_code, 403)
+
+            bad_sec_fetch = await agy_auth_helper.proxy_to_enterprise_gateway(
+                "api/v1/budgets",
+                FakeRequest(
+                    method="GET",
+                    headers={"Host": "localhost:8787", "Sec-Fetch-Site": "cross-site"},
+                ),
+            )
+            self.assertEqual(bad_sec_fetch.status_code, 403)
+
+        recorder: Dict[str, Any] = {}
+        fake_httpx, _, _ = self._make_fake_httpx_module(recorder)
+        with (
+            mock.patch.object(agy_auth_helper, "AGY_PROXY_CONTROL_PLANE", True),
+            mock.patch.object(agy_auth_helper, "httpx", fake_httpx),
+        ):
+            for host_hdr, origin_hdr in (
+                ("localhost:8787", "http://localhost:8787"),
+                ("127.0.0.1:18787", "http://127.0.0.1:18787"),
+            ):
+                good_origin = await agy_auth_helper.proxy_to_enterprise_gateway(
+                    "api/v1/topups",
+                    FakeRequest(
+                        method="POST",
+                        headers={"Host": host_hdr, "Origin": origin_hdr},
+                    ),
+                )
+                async for _ in good_origin.body_iterator:
+                    pass
+                self.assertEqual(good_origin.status_code, 200)
+
+    async def test_path_traversal_rejected_before_backend_classification(self) -> None:
+        self.assertFalse(agy_auth_helper._is_gateway_path("v1beta/../api/v1/topups"))
+        self.assertFalse(agy_auth_helper._is_gateway_path("v1beta/%2e%2e/api/v1/topups"))
+
+        for bad_path, raw_path in (
+            ("v1beta/../api/v1/topups", None),
+            ("v1beta/%2e%2e/api/v1/topups", None),
+            ("api/v1/topups", b"/v1beta/../api/v1/topups"),
+        ):
+            resp = await agy_auth_helper.proxy_to_enterprise_gateway(
+                bad_path,
+                FakeRequest(method="POST", raw_path=raw_path),
+            )
+            self.assertEqual(resp.status_code, 400)
+
+    async def test_passthrough_placeholder_sentinel_and_x_goog_api_key_handling(self) -> None:
+        # 1. MDM placeholder key falls back to AGY_STATIC_API_KEY instead of forwarding dummy string
+        recorder: Dict[str, Any] = {}
+        fake_httpx, _, _ = self._make_fake_httpx_module(recorder)
+        req_placeholder = FakeRequest(
+            method="POST",
+            headers={
+                "Authorization": "Bearer local-loopback-managed-by-agy-auth-helper",
+                "x-goog-api-key": "local-loopback-managed-by-agy-auth-helper",
+            },
+        )
+        with (
+            mock.patch.object(agy_auth_helper, "AGY_PASSTHROUGH_KEY_MODE", True),
+            mock.patch.object(agy_auth_helper, "AGY_STATIC_API_KEY", "sk-real-static"),
+            mock.patch.object(agy_auth_helper, "httpx", fake_httpx),
+        ):
+            resp = await agy_auth_helper.proxy_to_enterprise_gateway(
+                "v1beta/models/gemini-2.5-flash:generateContent", req_placeholder
+            )
+            async for _ in resp.body_iterator:
+                pass
+        self.assertEqual(recorder["request"]["headers"]["Authorization"], "Bearer sk-real-static")
+        self.assertNotIn("x-goog-api-key", {k.lower() for k in recorder["request"]["headers"]})
+
+        # 2. Passthrough accepts real x-goog-api-key, promotes to Authorization, and strips x-goog-api-key
+        recorder2: Dict[str, Any] = {}
+        fake_httpx2, _, _ = self._make_fake_httpx_module(recorder2)
+        req_goog = FakeRequest(
+            method="POST",
+            headers={"x-goog-api-key": "sk-goog-virtual-key"},
+        )
+        with (
+            mock.patch.object(agy_auth_helper, "AGY_PASSTHROUGH_KEY_MODE", True),
+            mock.patch.object(agy_auth_helper, "AGY_STATIC_API_KEY", ""),
+            mock.patch.object(agy_auth_helper, "httpx", fake_httpx2),
+        ):
+            resp2 = await agy_auth_helper.proxy_to_enterprise_gateway(
+                "v1beta/models/gemini-2.5-flash:generateContent", req_goog
+            )
+            async for _ in resp2.body_iterator:
+                pass
+        self.assertEqual(recorder2["request"]["headers"]["Authorization"], "Bearer sk-goog-virtual-key")
+        self.assertNotIn("x-goog-api-key", {k.lower() for k in recorder2["request"]["headers"]})
+
+        # 3. OIDC mode strips incoming x-goog-api-key to prevent conflicting dual auth headers
+        recorder3: Dict[str, Any] = {}
+        fake_httpx3, _, _ = self._make_fake_httpx_module(recorder3)
+        req_oidc = FakeRequest(
+            method="POST",
+            headers={"x-goog-api-key": "sk-should-be-stripped"},
+        )
+        with (
+            mock.patch.object(agy_auth_helper, "AGY_PASSTHROUGH_KEY_MODE", False),
+            mock.patch.object(
+                agy_auth_helper.token_mgr,
+                "get_valid_key",
+                new=mock.AsyncMock(return_value="sk-ephemeral-only"),
+            ),
+            mock.patch.object(agy_auth_helper, "httpx", fake_httpx3),
+        ):
+            resp3 = await agy_auth_helper.proxy_to_enterprise_gateway(
+                "v1beta/models/gemini-2.5-flash:generateContent", req_oidc
+            )
+            async for _ in resp3.body_iterator:
+                pass
+        self.assertEqual(recorder3["request"]["headers"]["Authorization"], "Bearer sk-ephemeral-only")
+        self.assertNotIn("x-goog-api-key", {k.lower() for k in recorder3["request"]["headers"]})
+
+    async def test_pooled_client_reused_across_requests_and_closed_on_lifespan(self) -> None:
+        created: List[FakeHttpxClient] = []
+        recorder: Dict[str, Any] = {}
+
+        class CountingHttpxModule:
+            @staticmethod
+            def Timeout(timeout: float, connect: float = 15.0) -> tuple[float, float]:
+                return (timeout, connect)
+
+            @staticmethod
+            def AsyncClient(**kwargs: Any) -> FakeHttpxClient:
+                client = FakeHttpxClient(
+                    FakeUpstreamResponse(chunks=[b"ok"], status_code=200, headers={}),
+                    recorder,
+                )
+                created.append(client)
+                return client
+
+        with (
+            mock.patch.object(agy_auth_helper, "AGY_PASSTHROUGH_KEY_MODE", True),
+            mock.patch.object(agy_auth_helper, "httpx", CountingHttpxModule),
+        ):
+            async with agy_auth_helper._lifespan(agy_auth_helper.app):
+                for _ in range(2):
+                    resp = await agy_auth_helper.proxy_to_enterprise_gateway(
+                        "v1/models", FakeRequest(method="GET", headers={"Authorization": "Bearer k"})
+                    )
+                    async for _ in resp.body_iterator:
+                        pass
+                self.assertEqual(len(created), 1)
+                self.assertFalse(created[0].closed)
+            self.assertTrue(created[0].closed)
+
+    async def test_preserves_multi_value_set_cookie_and_strips_rfc9110_hop_by_hop_headers(self) -> None:
+        recorder: Dict[str, Any] = {}
+        upstream = FakeUpstreamResponse(
+            chunks=[b"ok"],
+            status_code=200,
+            headers=MultiValueHeaders([
+                ("Content-Type", "application/json"),
+                ("Set-Cookie", "sid=aaa; HttpOnly"),
+                ("Set-Cookie", "csrf=bbb; SameSite=Lax"),
+                ("Connection", "keep-alive, X-Custom-Hop"),
+                ("Keep-Alive", "timeout=5"),
+                ("X-Custom-Hop", "drop-me"),
+                ("Upgrade", "h2c"),
+                ("Proxy-Authenticate", "Basic"),
+                ("Transfer-Encoding", "chunked"),
+                ("X-AGY-Budget-Action", "downgraded"),
+            ]),
+        )
+        fake_client = FakeHttpxClient(upstream, recorder)
+
+        class MultiHeaderHttpx:
+            @staticmethod
+            def Timeout(timeout: float, connect: float = 15.0) -> tuple[float, float]:
+                return (timeout, connect)
+
+            @staticmethod
+            def AsyncClient(**kwargs: Any) -> FakeHttpxClient:
+                return fake_client
+
+        with (
+            mock.patch.object(agy_auth_helper, "AGY_PROXY_CONTROL_PLANE", True),
+            mock.patch.object(agy_auth_helper, "httpx", MultiHeaderHttpx),
+        ):
+            resp = await agy_auth_helper.proxy_to_enterprise_gateway(
+                "api/v1/session", FakeRequest(method="GET")
+            )
+            async for _ in resp.body_iterator:
+                pass
+
+        self.assertEqual(resp.media_type, "application/json")
+        self.assertEqual(
+            resp.headers.getlist("Set-Cookie"),
+            ["sid=aaa; HttpOnly", "csrf=bbb; SameSite=Lax"],
+        )
+        lower_keys = {k.lower() for k in resp.headers.keys()}
+        for forbidden in (
+            "content-type",
+            "connection",
+            "keep-alive",
+            "x-custom-hop",
+            "upgrade",
+            "proxy-authenticate",
+            "transfer-encoding",
+        ):
+            self.assertNotIn(forbidden, lower_keys)
+        self.assertEqual(resp.headers.get("X-AGY-Budget-Action"), "downgraded")
+
+    async def test_ephemeral_token_invalidated_on_upstream_401(self) -> None:
+        recorder: Dict[str, Any] = {}
+        upstream_401 = FakeUpstreamResponse(chunks=[b'{"error":"expired"}'], status_code=401, headers={})
+        fake_client = FakeHttpxClient(upstream_401, recorder)
+
+        class Httpx401:
+            @staticmethod
+            def Timeout(timeout: float, connect: float = 15.0) -> tuple[float, float]:
+                return (timeout, connect)
+
+            @staticmethod
+            def AsyncClient(**kwargs: Any) -> FakeHttpxClient:
+                return fake_client
+
+        mgr = agy_auth_helper.EphemeralTokenManager()
+        mgr._ephemeral_key = "sk-stale-key"
+        mgr._expires_epoch = agy_auth_helper.time.time() + 10_000
+
+        with (
+            mock.patch.object(agy_auth_helper, "AGY_PASSTHROUGH_KEY_MODE", False),
+            mock.patch.object(agy_auth_helper, "token_mgr", mgr),
+            mock.patch.object(agy_auth_helper, "httpx", Httpx401),
+        ):
+            resp = await agy_auth_helper.proxy_to_enterprise_gateway(
+                "v1beta/models/gemini-2.5-flash:generateContent",
+                FakeRequest(method="POST"),
+            )
+            async for _ in resp.body_iterator:
+                pass
+
+        self.assertEqual(resp.status_code, 401)
+        self.assertIsNone(mgr._ephemeral_key)
+        self.assertEqual(mgr._expires_epoch, 0.0)
+
+    async def test_oversized_request_body_rejected_with_413(self) -> None:
+        with mock.patch.object(agy_auth_helper, "MAX_REQUEST_BODY_BYTES", 10):
+            resp = await agy_auth_helper.proxy_to_enterprise_gateway(
+                "v1/models",
+                FakeRequest(method="POST", body=b"01234567890", headers={"Content-Length": "11"}),
+            )
+        self.assertEqual(resp.status_code, 413)
+
+    async def test_pkce_callback_server_ignores_favicon_and_captures_code(self) -> None:
+        import threading
+        import urllib.error
+        import urllib.request
+
+        auth_box: Dict[str, Optional[str]] = {"code": None, "error": None}
+        done = threading.Event()
+        srv = agy_auth_helper.EphemeralTokenManager._build_pkce_server(
+            port=0,
+            expected_state="state-xyz",
+            auth_code_box=auth_box,
+            done_event=done,
+        )
+        self.assertTrue(srv.allow_reuse_address)
+        port = srv.server_address[1]
+
+        def _run_srv() -> None:
+            while not done.is_set():
+                srv.handle_request()
+
+        thread = threading.Thread(target=_run_srv, daemon=True)
+        thread.start()
+        try:
+            # 1. Browser /favicon.ico request gets 404 and MUST NOT finish login
+            with self.assertRaises(urllib.error.HTTPError) as err_cm:
+                await asyncio.to_thread(
+                    urllib.request.urlopen, f"http://127.0.0.1:{port}/favicon.ico"
+                )
+            self.assertEqual(err_cm.exception.code, 404)
+            self.assertFalse(done.is_set())
+            self.assertIsNone(auth_box["code"])
+
+            # 2. Real /callback request captures auth code and completes login
+            resp_code = await asyncio.to_thread(
+                lambda: urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/callback?state=state-xyz&code=auth-code-999"
+                ).status
+            )
+            self.assertEqual(resp_code, 200)
+            self.assertTrue(done.wait(2.0))
+            self.assertEqual(auth_box["code"], "auth-code-999")
+            self.assertIsNone(auth_box["error"])
+        finally:
+            done.set()
+            thread.join(timeout=2.0)
+            srv.server_close()
+
 
 class TestMetadataIdentityTokenManager(unittest.IsolatedAsyncioTestCase):
     async def test_fetches_and_caches_id_token_for_45_minutes_per_audience(self) -> None:
@@ -770,28 +1154,40 @@ class TestMetadataIdentityTokenManager(unittest.IsolatedAsyncioTestCase):
 
 
 class TestMdmAdminSettings(unittest.TestCase):
+    CALLABLE_MODELS = {
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-3.8-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-pro-preview",
+        "gemini-4-argon",
+    }
+
     def test_phase1_admin_settings_valid_json(self) -> None:
         phase1_path = MDM_DIR / "admin_settings.phase1.json"
         self.assertTrue(phase1_path.is_file(), f"Missing {phase1_path}")
         cfg = json.loads(phase1_path.read_text(encoding="utf-8"))
 
+        self.assertEqual(cfg["caCertPath"], "/etc/antigravity/corp-ca.pem")
         self.assertTrue(cfg["gateway"]["enabled"])
         self.assertTrue(cfg["gateway"]["url"].startswith("https://"))
         self.assertEqual(cfg["gateway"]["wireProtocol"], "genai")
         self.assertTrue(cfg["authControls"]["disableConsumerLogin"])
         self.assertEqual(cfg["models"]["defaultModelId"], "gemini-3.8-flash")
-        self.assertGreaterEqual(len(cfg["models"]["list"]), 1)
+        self.assertEqual({m["modelId"] for m in cfg["models"]["list"]}, self.CALLABLE_MODELS)
 
     def test_phase2_admin_settings_valid_json_and_targets_loopback(self) -> None:
         phase2_path = MDM_DIR / "admin_settings.phase2.json"
         self.assertTrue(phase2_path.is_file(), f"Missing {phase2_path}")
         cfg = json.loads(phase2_path.read_text(encoding="utf-8"))
 
+        self.assertEqual(cfg["caCertPath"], "/etc/antigravity/corp-ca.pem")
         self.assertTrue(cfg["gateway"]["enabled"])
         self.assertEqual(cfg["gateway"]["url"], "http://127.0.0.1:8787")
         self.assertEqual(cfg["gateway"]["wireProtocol"], "genai")
         self.assertTrue(cfg["gateway"].get("apiKey"))
         self.assertTrue(cfg["authControls"]["disableConsumerLogin"])
+        self.assertEqual({m["modelId"] for m in cfg["models"]["list"]}, self.CALLABLE_MODELS)
         self.assertEqual(
             cfg["gateway"]["customHeaders"]["X-Enterprise-Deployment"],
             "phase2-loopback-sso",
@@ -805,10 +1201,9 @@ class TestMdmAdminSettings(unittest.TestCase):
             cfg = json.loads((MDM_DIR / filename).read_text(encoding="utf-8"))
             mdm_models = {m["modelId"] for m in cfg["models"]["list"]}
             self.assertIn(cfg["models"]["defaultModelId"], mdm_models)
-            self.assertTrue(
-                mdm_models.issubset(gateway_models),
-                f"{filename} models {mdm_models - gateway_models} missing from gateway/config.yaml",
-            )
+            self.assertEqual(mdm_models, gateway_models)
+            for tier_models in cfg["models"]["tiers"].values():
+                self.assertTrue(set(tier_models).issubset(mdm_models))
 
 
 if __name__ == "__main__":

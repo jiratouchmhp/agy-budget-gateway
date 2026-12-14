@@ -1,36 +1,59 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
+  DiscoveredIdpGroup,
   HierarchyTreeResponse,
   IdpConfig,
   IdpGroupMapping,
   IdpProvider,
   IdpSyncResult,
+  UnmappedUserPolicy,
   UserNode,
   UserRole,
 } from '@agy/shared';
 import {
+  AlertTriangle,
+  CheckCircle2,
   KeyRound,
   Plus,
   RefreshCw,
   Save,
+  Search,
   ShieldOff,
   Trash2,
 } from 'lucide-react';
 import {
   createIdpMapping,
   deleteIdpMapping,
+  discoverIdentityGroups,
   getHierarchy,
   getIdpConfig,
   getIdpMappings,
   revokeUser,
   runIdpSync,
   updateIdpConfig,
+  type DiscoverIdentityGroupsResponse,
 } from '../api/client';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import { StatusTag, UserStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
-import { formatDateTime, formatRelativeTime, formatRoleLabel } from '../utils/format';
+import {
+  formatDateTime,
+  formatIdpProviderLabel,
+  formatRelativeTime,
+  formatRoleLabel,
+  formatSyncModeLabel,
+} from '../utils/format';
+
+function isStandaloneProvider(provider: IdpProvider): boolean {
+  return provider === 'standalone_local' || provider === 'self_serve';
+}
+
+function providerTagTone(provider: IdpProvider): 'healthy' | 'cobalt' | 'neutral' {
+  if (provider === 'gcp_cloud_identity') return 'healthy';
+  if (provider === 'entra_id' || provider === 'generic_oidc') return 'cobalt';
+  return 'neutral';
+}
 
 export function IdentityPage() {
   const { pushToast } = useToast();
@@ -41,21 +64,33 @@ export function IdentityPage() {
   const [error, setError] = useState<string | null>(null);
 
   // Editable IdP Config form state
-  const [activeProvider, setActiveProvider] = useState<IdpProvider>('entra_id');
+  const [activeProvider, setActiveProvider] = useState<IdpProvider>('gcp_cloud_identity');
   const [entraTenantId, setEntraTenantId] = useState('');
   const [entraClientId, setEntraClientId] = useState('');
   const [entraIssuerUrl, setEntraIssuerUrl] = useState('');
   const [gcpClientId, setGcpClientId] = useState('');
   const [gcpDomain, setGcpDomain] = useState('');
+  const [gcpCustomerId, setGcpCustomerId] = useState('');
+  const [oidcIssuerUrl, setOidcIssuerUrl] = useState('');
+  const [oidcClientId, setOidcClientId] = useState('');
+  const [oidcGroupsClaim, setOidcGroupsClaim] = useState('groups');
+  const [unmappedUserPolicy, setUnmappedUserPolicy] = useState<UnmappedUserPolicy>('deny');
+  const [defaultTeamId, setDefaultTeamId] = useState('');
+  const [allowLocalSelfRegistration, setAllowLocalSelfRegistration] = useState(false);
+  const [bootstrapAdminRetired, setBootstrapAdminRetired] = useState(false);
   const [syncIntervalMinutes, setSyncIntervalMinutes] = useState('15');
   const [autoOffboardEnabled, setAutoOffboardEnabled] = useState(true);
   const [savingConfig, setSavingConfig] = useState(false);
+
+  // Live Discovery & Directory Sync state
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverResult, setDiscoverResult] = useState<DiscoverIdentityGroupsResponse | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [lastSyncResult, setLastSyncResult] = useState<IdpSyncResult | null>(null);
 
   // Add Mapping Drawer
   const [mappingDrawerOpen, setMappingDrawerOpen] = useState(false);
-  const [mapProvider, setMapProvider] = useState<IdpProvider>('entra_id');
+  const [mapProvider, setMapProvider] = useState<IdpProvider>('gcp_cloud_identity');
   const [mapGroupId, setMapGroupId] = useState('');
   const [mapGroupName, setMapGroupName] = useState('');
   const [mapBuId, setMapBuId] = useState('');
@@ -82,6 +117,14 @@ export function IdentityPage() {
       setEntraIssuerUrl(cfg.entraIssuerUrl);
       setGcpClientId(cfg.gcpClientId);
       setGcpDomain(cfg.gcpDomain);
+      setGcpCustomerId(cfg.gcpCustomerId ?? '');
+      setOidcIssuerUrl(cfg.oidcIssuerUrl ?? '');
+      setOidcClientId(cfg.oidcClientId ?? '');
+      setOidcGroupsClaim(cfg.oidcGroupsClaim || 'groups');
+      setUnmappedUserPolicy(cfg.unmappedUserPolicy ?? 'deny');
+      setDefaultTeamId(cfg.defaultTeamId ?? '');
+      setAllowLocalSelfRegistration(Boolean(cfg.allowLocalSelfRegistration));
+      setBootstrapAdminRetired(Boolean(cfg.bootstrapAdminRetired));
       setSyncIntervalMinutes(String(cfg.syncIntervalMinutes));
       setAutoOffboardEnabled(cfg.autoOffboardEnabled);
       setMappings(maps);
@@ -104,6 +147,18 @@ export function IdentityPage() {
     [businessUnits, mapBuId],
   );
   const availableTeams = useMemo(() => selectedBU?.teams ?? [], [selectedBU]);
+
+  const allTeamsFlat = useMemo(() => {
+    const out: Array<{ teamId: string; name: string; buId: string; buName: string }> = [];
+    for (const bu of businessUnits) {
+      for (const team of bu.teams) {
+        if (team.active) {
+          out.push({ teamId: team.teamId, name: team.name, buId: bu.buId, buName: bu.name });
+        }
+      }
+    }
+    return out;
+  }, [businessUnits]);
 
   useEffect(() => {
     if (!mappingDrawerOpen) return;
@@ -132,6 +187,8 @@ export function IdentityPage() {
     return out;
   }, [hierarchy]);
 
+  const discoveredGroups: DiscoveredIdpGroup[] = discoverResult?.groups ?? [];
+
   async function handleSaveIdpConfig(e: React.FormEvent) {
     e.preventDefault();
     setSavingConfig(true);
@@ -143,6 +200,14 @@ export function IdentityPage() {
         entraIssuerUrl: entraIssuerUrl.trim(),
         gcpClientId: gcpClientId.trim(),
         gcpDomain: gcpDomain.trim(),
+        gcpCustomerId: gcpCustomerId.trim(),
+        oidcIssuerUrl: oidcIssuerUrl.trim(),
+        oidcClientId: oidcClientId.trim(),
+        oidcGroupsClaim: oidcGroupsClaim.trim() || 'groups',
+        unmappedUserPolicy,
+        defaultTeamId: defaultTeamId || null,
+        allowLocalSelfRegistration,
+        bootstrapAdminRetired,
         syncIntervalMinutes: Math.max(5, Math.round(Number(syncIntervalMinutes) || 15)),
         autoOffboardEnabled,
       });
@@ -150,9 +215,7 @@ export function IdentityPage() {
       pushToast({
         variant: 'success',
         title: 'IdP configuration updated',
-        description: `Active identity provider set to ${
-          activeProvider === 'entra_id' ? 'Microsoft Entra ID' : 'Google Cloud Identity'
-        }.`,
+        description: `Active identity provider set to ${formatIdpProviderLabel(activeProvider)}.`,
       });
     } catch (err) {
       pushToast({
@@ -165,15 +228,44 @@ export function IdentityPage() {
     }
   }
 
+  async function handleDiscoverGroups() {
+    setDiscovering(true);
+    try {
+      const res = await discoverIdentityGroups();
+      setDiscoverResult(res);
+      pushToast({
+        variant: res.warning || res.actionRequired ? 'warning' : 'success',
+        title:
+          res.groups.length > 0
+            ? `Discovered ${res.groups.length} live IdP group(s)`
+            : `Group discovery finished (${formatSyncModeLabel(res.syncMode)})`,
+        description:
+          res.warning ??
+          `Click any discovered group below to prefill a mapping rule.`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Group discovery failed',
+        description: err instanceof Error ? err.message : 'Unable to discover live IdP groups',
+      });
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
   async function handleRunSync() {
     setSyncing(true);
     try {
       const res = await runIdpSync();
       setLastSyncResult(res);
       pushToast({
-        variant: 'success',
-        title: 'Directory sync completed',
-        description: `Checked ${res.usersChecked} users · ${res.usersUpdated} updated · ${res.usersOffboarded} offboarded · ${res.keysRevoked} key(s) revoked.`,
+        variant: res.actionRequired || res.warning ? 'warning' : 'success',
+        title:
+          res.syncMode === 'directory_api_live'
+            ? 'Live directory sync completed'
+            : `Directory sync finished (${formatSyncModeLabel(res.syncMode)})`,
+        description: `${res.groupsDiscovered} groups · ${res.usersCreated} created · ${res.usersUpdated} updated · ${res.usersOffboarded} offboarded · ${res.keysRevoked} key(s) revoked.`,
       });
       await loadData(true);
     } catch (err) {
@@ -185,6 +277,14 @@ export function IdentityPage() {
     } finally {
       setSyncing(false);
     }
+  }
+
+  function openMappingDrawerWithGroup(group?: DiscoveredIdpGroup) {
+    setMapProvider(group?.provider ?? activeProvider);
+    setMapGroupId(group?.groupId ?? '');
+    setMapGroupName(group?.displayName ?? '');
+    setMappingError(null);
+    setMappingDrawerOpen(true);
   }
 
   async function handleCreateMapping(e: React.FormEvent) {
@@ -206,7 +306,7 @@ export function IdentityPage() {
       pushToast({
         variant: 'success',
         title: `Mapping rule "${mapGroupName.trim()}" added`,
-        description: 'New SSO logins matching this IdP group will inherit the target Team budget.',
+        description: 'New SSO logins and directory syncs matching this group inherit the target Team budget.',
       });
       setMappingDrawerOpen(false);
       setMapGroupId('');
@@ -264,6 +364,11 @@ export function IdentityPage() {
   if (error && !config) return <ErrorBanner message={error} onRetry={() => void loadData(false)} />;
   if (!config) return null;
 
+  const syncIsFullyHealthy =
+    lastSyncResult?.syncMode === 'directory_api_live' &&
+    !lastSyncResult.warning &&
+    !lastSyncResult.actionRequired;
+
   return (
     <div className="space-y-6" data-testid="identity-page">
       {/* SECTION 1: Pluggable IdP Configuration */}
@@ -271,17 +376,28 @@ export function IdentityPage() {
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-4">
           <div>
             <h2 className="text-[15px] font-semibold text-ink-primary">
-              Pluggable Enterprise Identity Provider (OIDC &amp; Group Sync)
+              Pluggable Enterprise Identity Provider (OIDC &amp; Live Directory Sync)
             </h2>
             <p className="mt-0.5 text-xs text-ink-secondary">
-              Configure Microsoft Entra ID or Google Cloud Identity for SSO claims resolution and
-              automated offboarding revocation.
+              Configure Google Cloud Identity, Microsoft Entra ID, Generic OIDC, or Standalone Local
+              authentication, plus unmapped-user policy and automated offboarding.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono-tabular text-[11px] text-ink-muted">
               Last sync: {formatRelativeTime(config.lastSyncAt)}
             </span>
+            <button
+              type="button"
+              id="btn-discover-idp-groups"
+              data-testid="btn-discover-idp-groups"
+              disabled={discovering}
+              onClick={() => void handleDiscoverGroups()}
+              className="ledger-btn-secondary"
+            >
+              <Search className={`h-3.5 w-3.5 ${discovering ? 'animate-pulse' : ''}`} />
+              {discovering ? 'Discovering Groups…' : 'Discover Live Groups'}
+            </button>
             <button
               type="button"
               id="btn-run-idp-sync"
@@ -296,26 +412,138 @@ export function IdentityPage() {
           </div>
         </div>
 
+        {/* Honest Directory Sync Status Banner */}
         {lastSyncResult ? (
           <div
             data-testid="idp-sync-banner"
-            className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-status-healthy-border bg-status-healthy-bg/70 px-4 py-2.5 text-xs"
+            className={`mt-4 space-y-2 rounded-lg border px-4 py-3 text-xs ${
+              syncIsFullyHealthy
+                ? 'border-status-healthy-border bg-status-healthy-bg/70'
+                : lastSyncResult.syncMode === 'standalone_local' &&
+                    !lastSyncResult.warning &&
+                    !lastSyncResult.actionRequired
+                  ? 'border-border bg-surface-subtle/60'
+                  : 'border-status-alert-border bg-status-alert-bg/65'
+            }`}
           >
-            <span className="font-medium text-status-healthy">
-              Directory sync completed ({lastSyncResult.provider}) at{' '}
-              {formatDateTime(lastSyncResult.syncedAt)}
-            </span>
-            <span className="font-mono-tabular text-ink-primary">
-              {lastSyncResult.usersChecked} checked · {lastSyncResult.usersUpdated} updated ·{' '}
-              {lastSyncResult.usersOffboarded} offboarded · {lastSyncResult.keysRevoked} keys
-              revoked
-            </span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {syncIsFullyHealthy ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-status-healthy" />
+                ) : (
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-status-alert" />
+                )}
+                <span className="font-semibold text-ink-primary">
+                  Directory sync ({formatIdpProviderLabel(lastSyncResult.provider)}) at{' '}
+                  {formatDateTime(lastSyncResult.syncedAt)}
+                </span>
+                <StatusTag
+                  label={formatSyncModeLabel(lastSyncResult.syncMode)}
+                  tone={
+                    lastSyncResult.syncMode === 'directory_api_live'
+                      ? 'healthy'
+                      : lastSyncResult.syncMode === 'jit_claims_only'
+                        ? 'alert'
+                        : 'neutral'
+                  }
+                  mono
+                />
+              </div>
+              <span className="font-mono-tabular text-ink-primary">
+                {lastSyncResult.groupsDiscovered} groups · {lastSyncResult.usersChecked} checked ·{' '}
+                {lastSyncResult.usersCreated} created · {lastSyncResult.usersUpdated} updated ·{' '}
+                {lastSyncResult.usersOffboarded} offboarded · {lastSyncResult.keysRevoked} keys
+                revoked
+              </span>
+            </div>
+
+            {lastSyncResult.warning ? (
+              <p className="text-ink-primary">{lastSyncResult.warning}</p>
+            ) : null}
+            {lastSyncResult.actionRequired ? (
+              <p className="leading-relaxed text-ink-secondary">
+                <strong className="font-semibold text-status-alert">Action Required:</strong>{' '}
+                {lastSyncResult.actionRequired}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* Live Discovered Groups Result Banner */}
+        {discoverResult ? (
+          <div
+            data-testid="idp-discover-banner"
+            className={`mt-4 space-y-2.5 rounded-lg border px-4 py-3 text-xs ${
+              discoverResult.syncMode === 'directory_api_live' && !discoverResult.warning
+                ? 'border-status-healthy-border bg-status-healthy-bg/55'
+                : discoverResult.warning || discoverResult.actionRequired
+                  ? 'border-status-alert-border bg-status-alert-bg/55'
+                  : 'border-border bg-surface-subtle/50'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-ink-primary">
+                  Group Discovery ({formatIdpProviderLabel(discoverResult.provider)})
+                </span>
+                <StatusTag
+                  label={formatSyncModeLabel(discoverResult.syncMode)}
+                  tone={
+                    discoverResult.syncMode === 'directory_api_live'
+                      ? 'healthy'
+                      : discoverResult.syncMode === 'jit_claims_only'
+                        ? 'alert'
+                        : 'neutral'
+                  }
+                  mono
+                />
+                <StatusTag
+                  label={`${discoverResult.groups.length} GROUPS FOUND`}
+                  tone={discoverResult.groups.length > 0 ? 'cobalt' : 'neutral'}
+                  mono
+                />
+              </div>
+              {discoverResult.controlPlaneServiceAccountEmail ? (
+                <span className="font-mono-tabular text-[11px] text-ink-muted">
+                  SA: {discoverResult.controlPlaneServiceAccountEmail}
+                </span>
+              ) : null}
+            </div>
+
+            {discoverResult.warning ? (
+              <p className="text-ink-primary">{discoverResult.warning}</p>
+            ) : null}
+            {discoverResult.actionRequired ? (
+              <p className="leading-relaxed text-ink-secondary">
+                <strong className="font-semibold text-status-alert">Action Required:</strong>{' '}
+                {discoverResult.actionRequired}
+              </p>
+            ) : null}
+
+            {discoverResult.groups.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {discoverResult.groups.map((g) => (
+                  <button
+                    key={g.groupId}
+                    type="button"
+                    onClick={() => openMappingDrawerWithGroup(g)}
+                    className="inline-flex items-center gap-1.5 rounded border border-border bg-surface px-2.5 py-1 text-[11px] transition-colors hover:border-accent hover:bg-accent-subtle/50"
+                  >
+                    <Plus className="h-3 w-3 text-accent" />
+                    <span className="font-medium text-ink-primary">{g.displayName}</span>
+                    <code className="font-mono-tabular text-[10px] text-ink-muted">
+                      {g.groupId}
+                    </code>
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </div>
         ) : null}
 
         <form onSubmit={handleSaveIdpConfig} className="mt-5 space-y-5">
-          {/* Provider Switch */}
-          <div className="flex flex-wrap items-center justify-between gap-4">
+          {/* Provider Switch (4 Providers) */}
+          <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
               <span className="mb-1.5 block text-xs font-medium text-ink-secondary">
                 Active Primary Provider
@@ -323,34 +551,37 @@ export function IdentityPage() {
               <div
                 role="radiogroup"
                 aria-label="Primary identity provider"
-                className="inline-flex rounded-lg border border-border bg-surface-subtle p-0.5"
+                className="inline-flex flex-wrap rounded-lg border border-border bg-surface-subtle p-0.5"
               >
-                <button
-                  type="button"
-                  id="idp-select-entra"
-                  data-testid="idp-select-entra"
-                  onClick={() => setActiveProvider('entra_id')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                    activeProvider === 'entra_id'
-                      ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                      : 'text-ink-secondary hover:text-ink-primary'
-                  }`}
-                >
-                  Microsoft Entra ID (Azure AD)
-                </button>
-                <button
-                  type="button"
-                  id="idp-select-gcp"
-                  data-testid="idp-select-gcp"
-                  onClick={() => setActiveProvider('gcp_cloud_identity')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                    activeProvider === 'gcp_cloud_identity'
-                      ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                      : 'text-ink-secondary hover:text-ink-primary'
-                  }`}
-                >
-                  Google Cloud Identity
-                </button>
+                {(
+                  [
+                    { id: 'gcp_cloud_identity' as IdpProvider, label: 'Google Cloud Identity' },
+                    { id: 'entra_id' as IdpProvider, label: 'Microsoft Entra ID' },
+                    { id: 'generic_oidc' as IdpProvider, label: 'Generic OIDC' },
+                    { id: 'standalone_local' as IdpProvider, label: 'Standalone Local' },
+                  ] as const
+                ).map((opt) => {
+                  const selected =
+                    opt.id === 'standalone_local'
+                      ? isStandaloneProvider(activeProvider)
+                      : activeProvider === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      id={`idp-select-${opt.id}`}
+                      data-testid={`idp-select-${opt.id}`}
+                      onClick={() => setActiveProvider(opt.id)}
+                      className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                        selected
+                          ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                          : 'text-ink-secondary hover:text-ink-primary'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -367,8 +598,68 @@ export function IdentityPage() {
             </label>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            {/* Entra ID Fields */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            {/* Google Cloud Identity Fields */}
+            <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/35 p-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold text-ink-primary">Google Cloud Identity</h3>
+                {activeProvider === 'gcp_cloud_identity' ? (
+                  <StatusTag label="PRIMARY" tone="healthy" mono />
+                ) : (
+                  <StatusTag label="STANDBY" tone="neutral" mono />
+                )}
+              </div>
+              <div>
+                <label
+                  htmlFor="gcp-domain"
+                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                >
+                  Workspace / Cloud Identity Domain
+                </label>
+                <input
+                  id="gcp-domain"
+                  type="text"
+                  placeholder="company.com"
+                  value={gcpDomain}
+                  onChange={(e) => setGcpDomain(e.target.value)}
+                  className="ledger-input font-mono-tabular text-xs"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="gcp-customer-id"
+                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                >
+                  Directory Customer ID
+                </label>
+                <input
+                  id="gcp-customer-id"
+                  data-testid="identity-gcp-customer-id"
+                  type="text"
+                  placeholder="C0xxxxxxx"
+                  value={gcpCustomerId}
+                  onChange={(e) => setGcpCustomerId(e.target.value)}
+                  className="ledger-input font-mono-tabular text-xs"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="gcp-client"
+                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                >
+                  OAuth 2.0 Client ID (Optional for OIDC SSO)
+                </label>
+                <input
+                  id="gcp-client"
+                  type="text"
+                  value={gcpClientId}
+                  onChange={(e) => setGcpClientId(e.target.value)}
+                  className="ledger-input font-mono-tabular text-xs"
+                />
+              </div>
+            </div>
+
+            {/* Microsoft Entra ID Fields */}
             <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/35 p-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-semibold text-ink-primary">Microsoft Entra ID</h3>
@@ -379,7 +670,10 @@ export function IdentityPage() {
                 )}
               </div>
               <div>
-                <label htmlFor="entra-tenant" className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                <label
+                  htmlFor="entra-tenant"
+                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                >
                   Tenant ID
                 </label>
                 <input
@@ -391,7 +685,10 @@ export function IdentityPage() {
                 />
               </div>
               <div>
-                <label htmlFor="entra-client" className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                <label
+                  htmlFor="entra-client"
+                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                >
                   App Registration Client ID
                 </label>
                 <input
@@ -403,7 +700,10 @@ export function IdentityPage() {
                 />
               </div>
               <div>
-                <label htmlFor="entra-issuer" className="mb-1 block text-[11px] font-medium text-ink-secondary">
+                <label
+                  htmlFor="entra-issuer"
+                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                >
                   OIDC Issuer URL
                 </label>
                 <input
@@ -416,53 +716,171 @@ export function IdentityPage() {
               </div>
             </div>
 
-            {/* GCP Cloud Identity Fields */}
+            {/* Generic OIDC Fields */}
             <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/35 p-4">
               <div className="flex items-center justify-between">
-                <h3 className="text-xs font-semibold text-ink-primary">Google Cloud Identity</h3>
-                {activeProvider === 'gcp_cloud_identity' ? (
+                <h3 className="text-xs font-semibold text-ink-primary">
+                  Generic OIDC (Okta / Ping / Keycloak / Auth0)
+                </h3>
+                {activeProvider === 'generic_oidc' ? (
                   <StatusTag label="PRIMARY" tone="healthy" mono />
                 ) : (
                   <StatusTag label="STANDBY" tone="neutral" mono />
                 )}
               </div>
               <div>
-                <label htmlFor="gcp-domain" className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                  Workspace / Cloud Identity Domain
+                <label
+                  htmlFor="generic-oidc-issuer"
+                  className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                >
+                  OIDC Issuer URL (HTTPS)
                 </label>
                 <input
-                  id="gcp-domain"
-                  type="text"
-                  value={gcpDomain}
-                  onChange={(e) => setGcpDomain(e.target.value)}
+                  id="generic-oidc-issuer"
+                  data-testid="identity-oidc-issuer"
+                  type="url"
+                  placeholder="https://company.okta.com/oauth2/default"
+                  value={oidcIssuerUrl}
+                  onChange={(e) => setOidcIssuerUrl(e.target.value)}
                   className="ledger-input font-mono-tabular text-xs"
                 />
               </div>
-              <div>
-                <label htmlFor="gcp-client" className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                  OAuth 2.0 Client ID
-                </label>
-                <input
-                  id="gcp-client"
-                  type="text"
-                  value={gcpClientId}
-                  onChange={(e) => setGcpClientId(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
-                />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="generic-oidc-client"
+                    className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                  >
+                    OIDC Client ID
+                  </label>
+                  <input
+                    id="generic-oidc-client"
+                    data-testid="identity-oidc-client"
+                    type="text"
+                    value={oidcClientId}
+                    onChange={(e) => setOidcClientId(e.target.value)}
+                    className="ledger-input font-mono-tabular text-xs"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="generic-oidc-groups-claim"
+                    className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                  >
+                    Groups Claim Name
+                  </label>
+                  <input
+                    id="generic-oidc-groups-claim"
+                    data-testid="identity-oidc-groups-claim"
+                    type="text"
+                    placeholder="groups"
+                    value={oidcGroupsClaim}
+                    onChange={(e) => setOidcGroupsClaim(e.target.value)}
+                    className="ledger-input font-mono-tabular text-xs"
+                  />
+                </div>
               </div>
-              <div>
-                <label htmlFor="idp-sync-interval" className="mb-1 block text-[11px] font-medium text-ink-secondary">
-                  Cloud Scheduler Reconciliation Interval (Minutes)
-                </label>
-                <input
-                  id="idp-sync-interval"
-                  type="number"
-                  min="5"
-                  max="1440"
-                  value={syncIntervalMinutes}
-                  onChange={(e) => setSyncIntervalMinutes(e.target.value)}
-                  className="ledger-input font-mono-tabular text-xs"
-                />
+            </div>
+
+            {/* Authorization Policy, Default Team & Sync Controls */}
+            <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/35 p-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold text-ink-primary">
+                  Access Policy, Default Team &amp; Sync Cadence
+                </h3>
+                {isStandaloneProvider(activeProvider) ? (
+                  <StatusTag label="STANDALONE LOCAL" tone="cobalt" mono />
+                ) : null}
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="idp-unmapped-policy"
+                    className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                  >
+                    Unmapped Authenticated User Policy
+                  </label>
+                  <select
+                    id="idp-unmapped-policy"
+                    data-testid="identity-unmapped-policy"
+                    value={unmappedUserPolicy}
+                    onChange={(e) => setUnmappedUserPolicy(e.target.value as UnmappedUserPolicy)}
+                    className="ledger-input text-xs"
+                  >
+                    <option value="deny">Strict: Deny unmapped users</option>
+                    <option value="jit_default_team">JIT Auto-Enroll into Default Team</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="idp-default-team"
+                    className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                  >
+                    Default Team (JIT / Self-Registration)
+                  </label>
+                  <select
+                    id="idp-default-team"
+                    data-testid="identity-default-team"
+                    value={defaultTeamId}
+                    onChange={(e) => setDefaultTeamId(e.target.value)}
+                    className="ledger-input text-xs"
+                  >
+                    <option value="">— Auto-select first active team —</option>
+                    {allTeamsFlat.map((t) => (
+                      <option key={t.teamId} value={t.teamId}>
+                        {t.name} ({t.buName})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:items-end">
+                <div>
+                  <label
+                    htmlFor="idp-sync-interval"
+                    className="mb-1 block text-[11px] font-medium text-ink-secondary"
+                  >
+                    Directory Sync Interval (Minutes)
+                  </label>
+                  <input
+                    id="idp-sync-interval"
+                    type="number"
+                    min="5"
+                    max="1440"
+                    value={syncIntervalMinutes}
+                    onChange={(e) => setSyncIntervalMinutes(e.target.value)}
+                    className="ledger-input font-mono-tabular text-xs"
+                  />
+                </div>
+
+                <div className="space-y-2 pb-1">
+                  {isStandaloneProvider(activeProvider) ? (
+                    <label className="flex items-center gap-2 text-xs font-medium text-ink-primary">
+                      <input
+                        id="idp-allow-local-reg"
+                        type="checkbox"
+                        checked={allowLocalSelfRegistration}
+                        onChange={(e) => setAllowLocalSelfRegistration(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-accent"
+                      />
+                      Allow developer self-registration
+                    </label>
+                  ) : (
+                    <label className="flex items-center gap-2 text-xs font-medium text-ink-primary">
+                      <input
+                        id="idp-retire-bootstrap"
+                        type="checkbox"
+                        checked={bootstrapAdminRetired}
+                        onChange={(e) => setBootstrapAdminRetired(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-accent"
+                      />
+                      Retire local bootstrap admin password
+                    </label>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -490,19 +908,15 @@ export function IdentityPage() {
               IdP Group → Business Unit &amp; Team Mapping Rules
             </h2>
             <p className="text-xs text-ink-muted">
-              Deterministic priority ordering resolves OIDC group claims to exact budget hierarchy
-              scopes.
+              Deterministic priority ordering resolves OIDC group claims and directory sync
+              memberships to exact budget hierarchy scopes.
             </p>
           </div>
           <button
             type="button"
             id="btn-add-mapping"
             data-testid="btn-add-mapping"
-            onClick={() => {
-              setMapProvider(activeProvider);
-              setMappingError(null);
-              setMappingDrawerOpen(true);
-            }}
+            onClick={() => openMappingDrawerWithGroup()}
             className="ledger-btn-primary"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -513,7 +927,7 @@ export function IdentityPage() {
         {mappings.length === 0 ? (
           <EmptyState
             title="No IdP group mappings configured"
-            description="Create a rule binding an Entra ID security group or Google Group to a BU and Team."
+            description="Discover live groups above or create a rule binding a Google Group, Entra ID Security Group, or OIDC group claim to a BU and Team."
           />
         ) : (
           <div className="overflow-x-auto">
@@ -537,8 +951,8 @@ export function IdentityPage() {
                   >
                     <td className="px-3.5 py-3">
                       <StatusTag
-                        label={m.idpProvider === 'entra_id' ? 'Entra ID' : 'GCP Identity'}
-                        tone={m.idpProvider === 'entra_id' ? 'cobalt' : 'healthy'}
+                        label={formatIdpProviderLabel(m.idpProvider)}
+                        tone={providerTagTone(m.idpProvider)}
                       />
                     </td>
                     <td className="px-3.5 py-3">
@@ -625,8 +1039,8 @@ export function IdentityPage() {
                   <td className="px-3.5 py-3">
                     <div className="flex flex-wrap items-center gap-2">
                       <StatusTag
-                        label={user.idpProvider === 'entra_id' ? 'Entra ID' : 'GCP Identity'}
-                        tone={user.idpProvider === 'entra_id' ? 'cobalt' : 'healthy'}
+                        label={formatIdpProviderLabel(user.idpProvider)}
+                        tone={providerTagTone(user.idpProvider)}
                       />
                       {user.activeKeyCount === 0 ? (
                         <span className="text-ink-muted">0 active keys</span>
@@ -674,7 +1088,7 @@ export function IdentityPage() {
         open={mappingDrawerOpen}
         onClose={() => setMappingDrawerOpen(false)}
         title="Add IdP Group Mapping Rule"
-        subtitle="Maps an OIDC security group claim to a Business Unit, Team, and default RBAC role."
+        subtitle="Maps an IdP security group claim to a Business Unit, Team, and default RBAC role."
         testId="add-mapping-drawer"
         footer={
           <>
@@ -706,24 +1120,69 @@ export function IdentityPage() {
             </div>
           ) : null}
 
+          <datalist id="identity-discovered-groups-list">
+            {discoveredGroups.map((g) => (
+              <option key={g.groupId} value={g.groupId}>
+                {g.displayName}
+              </option>
+            ))}
+          </datalist>
+
           <div>
-            <label htmlFor="map-provider" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+            <label
+              htmlFor="map-provider"
+              className="mb-1.5 block text-xs font-medium text-ink-secondary"
+            >
               Identity Provider
             </label>
             <select
               id="map-provider"
-              value={mapProvider}
+              value={isStandaloneProvider(mapProvider) ? 'standalone_local' : mapProvider}
               onChange={(e) => setMapProvider(e.target.value as IdpProvider)}
               className="ledger-input"
             >
-              <option value="entra_id">Microsoft Entra ID</option>
               <option value="gcp_cloud_identity">Google Cloud Identity</option>
+              <option value="entra_id">Microsoft Entra ID</option>
+              <option value="generic_oidc">Generic OIDC SSO</option>
+              <option value="standalone_local">Standalone Local (No IdP)</option>
             </select>
           </div>
 
           <div>
-            <label htmlFor="map-group-name" className="mb-1.5 block text-xs font-medium text-ink-secondary">
-              IdP Group Name
+            <label
+              htmlFor="map-group-id"
+              className="mb-1.5 block text-xs font-medium text-ink-secondary"
+            >
+              IdP Group Object ID / Email
+            </label>
+            <input
+              id="map-group-id"
+              data-testid="map-group-id"
+              type="text"
+              list="identity-discovered-groups-list"
+              required
+              placeholder="e.g. ai-sre@company.com or Entra group object ID"
+              value={mapGroupId}
+              onChange={(e) => {
+                const val = e.target.value;
+                setMapGroupId(val);
+                if (!mapGroupName.trim()) {
+                  const found = discoveredGroups.find(
+                    (g) => g.groupId.toLowerCase() === val.trim().toLowerCase(),
+                  );
+                  if (found) setMapGroupName(found.displayName);
+                }
+              }}
+              className="ledger-input font-mono-tabular"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="map-group-name"
+              className="mb-1.5 block text-xs font-medium text-ink-secondary"
+            >
+              IdP Group Display Label
             </label>
             <input
               id="map-group-name"
@@ -738,23 +1197,10 @@ export function IdentityPage() {
           </div>
 
           <div>
-            <label htmlFor="map-group-id" className="mb-1.5 block text-xs font-medium text-ink-secondary">
-              IdP Group Object ID / Email
-            </label>
-            <input
-              id="map-group-id"
-              data-testid="map-group-id"
-              type="text"
-              required
-              placeholder="e.g. grp-entra-sre-009 or ai-sre@acme.internal"
-              value={mapGroupId}
-              onChange={(e) => setMapGroupId(e.target.value)}
-              className="ledger-input font-mono-tabular"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="map-bu" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+            <label
+              htmlFor="map-bu"
+              className="mb-1.5 block text-xs font-medium text-ink-secondary"
+            >
               Target Business Unit
             </label>
             <select
@@ -773,7 +1219,10 @@ export function IdentityPage() {
           </div>
 
           <div>
-            <label htmlFor="map-team" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+            <label
+              htmlFor="map-team"
+              className="mb-1.5 block text-xs font-medium text-ink-secondary"
+            >
               Target Team
             </label>
             <select
@@ -793,7 +1242,10 @@ export function IdentityPage() {
 
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label htmlFor="map-role" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+              <label
+                htmlFor="map-role"
+                className="mb-1.5 block text-xs font-medium text-ink-secondary"
+              >
                 Assigned Role
               </label>
               <select
@@ -810,7 +1262,10 @@ export function IdentityPage() {
               </select>
             </div>
             <div>
-              <label htmlFor="map-priority" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+              <label
+                htmlFor="map-priority"
+                className="mb-1.5 block text-xs font-medium text-ink-secondary"
+              >
                 Match Priority (Lower First)
               </label>
               <input

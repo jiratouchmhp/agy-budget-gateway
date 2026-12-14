@@ -1,4 +1,5 @@
 import React from 'react';
+import type { OpsCapabilities, PortalWhoAmIResponse } from '@agy/shared';
 import {
   Activity,
   BarChart3,
@@ -6,14 +7,21 @@ import {
   Cpu,
   KeyRound,
   Layers,
+  LogOut,
   Menu,
   ShieldCheck,
   Sliders,
+  Sparkles,
   Terminal,
   UserCheck,
   X,
 } from 'lucide-react';
 import type { HealthResponse } from '../api/client';
+import {
+  formatAuthModeLabel,
+  formatIdpProviderLabel,
+  formatRoleLabel,
+} from '../utils/format';
 
 export type WorkspaceId =
   | 'overview'
@@ -43,11 +51,18 @@ interface SidebarProps {
   pendingTopupsCount: number;
   health: HealthResponse | null;
   billingMonth: string | null;
+  capabilities?: OpsCapabilities | null;
+  whoAmI?: PortalWhoAmIResponse | null;
+  onboardingCompleted?: boolean;
+  canAccessOpsConsole?: boolean;
+  signingOut?: boolean;
   mobileOpen: boolean;
   onCloseMobile: () => void;
   onOpenMobile: () => void;
   onSelectWorkspace: (ws: WorkspaceId) => void;
   onSwitchMode: (mode: AppMode) => void;
+  onOpenOnboarding?: () => void;
+  onSignOut?: () => void;
 }
 
 export function Sidebar({
@@ -56,12 +71,28 @@ export function Sidebar({
   pendingTopupsCount,
   health,
   billingMonth,
+  capabilities,
+  whoAmI,
+  onboardingCompleted = true,
+  canAccessOpsConsole = true,
+  signingOut = false,
   mobileOpen,
   onCloseMobile,
   onOpenMobile,
   onSelectWorkspace,
   onSwitchMode,
+  onOpenOnboarding,
+  onSignOut,
 }: SidebarProps) {
+  const showSimulator = capabilities?.enableGatewaySimulator !== false;
+  const userRole = whoAmI?.user?.role ?? null;
+  const canViewIdentity =
+    !whoAmI?.authenticated || userRole === 'org_admin' || userRole === 'bu_admin';
+  const showSetupShortcut =
+    Boolean(onOpenOnboarding) &&
+    !onboardingCompleted &&
+    (userRole === 'org_admin' || capabilities?.authMode === 'dev_open');
+
   const navGroups: NavGroup[] = [
     {
       label: 'FinOps Governance',
@@ -79,7 +110,9 @@ export function Sidebar({
     {
       label: 'Gateway & Models',
       items: [
-        { id: 'simulator', label: 'Live Simulator', icon: <Terminal className="h-4 w-4" /> },
+        ...(showSimulator
+          ? [{ id: 'simulator' as WorkspaceId, label: 'Live Simulator', icon: <Terminal className="h-4 w-4" /> }]
+          : []),
         { id: 'models', label: 'Model Catalog', icon: <Cpu className="h-4 w-4" /> },
         { id: 'ops', label: 'Ops & Guardrails', icon: <Sliders className="h-4 w-4" /> },
       ],
@@ -87,7 +120,9 @@ export function Sidebar({
     {
       label: 'Security & Audit',
       items: [
-        { id: 'identity', label: 'Identity & Access', icon: <UserCheck className="h-4 w-4" /> },
+        ...(canViewIdentity
+          ? [{ id: 'identity' as WorkspaceId, label: 'Identity & Access', icon: <UserCheck className="h-4 w-4" /> }]
+          : []),
         { id: 'audit', label: 'Observability & Audit', icon: <Activity className="h-4 w-4" /> },
       ],
     },
@@ -101,8 +136,12 @@ export function Sidebar({
           type="button"
           id="brand-home-btn"
           onClick={() => {
-            onSwitchMode('admin');
-            onSelectWorkspace('overview');
+            if (canAccessOpsConsole) {
+              onSwitchMode('admin');
+              onSelectWorkspace('overview');
+            } else {
+              onSwitchMode('portal');
+            }
             onCloseMobile();
           }}
           className="flex items-center gap-2.5 text-left"
@@ -200,66 +239,150 @@ export function Sidebar({
             <div className="rounded-lg border border-border bg-surface p-3 text-xs leading-relaxed text-ink-secondary">
               <div className="flex items-center gap-1.5 font-semibold text-ink-primary">
                 <ShieldCheck className="h-3.5 w-3.5 text-accent" />
-                SSO Identity Bound
+                {capabilities?.activeIdpProvider
+                  ? formatIdpProviderLabel(capabilities.activeIdpProvider)
+                  : 'Identity Bound'}
               </div>
               <p className="mt-1 text-[11.5px] text-ink-muted">
-                Every personal or loopback key inherits your Entra ID / Cloud Identity Business Unit
-                and Team budget hierarchy automatically.
+                Every personal or loopback key inherits your Business Unit and Team budget
+                hierarchy automatically.
               </p>
             </div>
           </div>
         )}
       </nav>
 
-      {/* Bottom Mode Switcher & Runtime Status */}
-      <div className="border-t border-border p-3">
-        <p className="mb-1.5 px-1 text-[10px] font-semibold tracking-[0.07em] text-ink-muted uppercase">
-          Experience Mode
-        </p>
-        <div
-          role="tablist"
-          aria-label="Console mode switch"
-          className="grid grid-cols-2 rounded-lg border border-border bg-surface-subtle p-0.5"
-        >
+      {/* Bottom Setup Shortcut, Mode Switcher, Identity & Runtime Status */}
+      <div className="space-y-3 border-t border-border p-3">
+        {showSetupShortcut ? (
           <button
             type="button"
-            id="mode-switch-admin"
-            data-testid="mode-switch-admin"
-            role="tab"
-            aria-selected={mode === 'admin'}
+            id="btn-sidebar-setup-wizard"
+            data-testid="btn-sidebar-setup-wizard"
             onClick={() => {
-              onSwitchMode('admin');
+              onOpenOnboarding?.();
               onCloseMobile();
             }}
-            className={`rounded-md px-2 py-1.5 text-[11.5px] font-medium transition-colors ${
-              mode === 'admin'
-                ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                : 'text-ink-secondary hover:text-ink-primary'
-            }`}
+            className="flex w-full items-center justify-between gap-2 rounded-lg border border-accent-border bg-accent-subtle/75 px-2.5 py-2 text-left text-xs font-semibold text-accent transition-colors hover:bg-accent-subtle"
           >
-            Ops Console
+            <span className="flex items-center gap-2 truncate">
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">Resume Setup Wizard</span>
+            </span>
+            <span className="font-mono-tabular text-[10px] uppercase">4 Steps</span>
           </button>
-          <button
-            type="button"
-            id="mode-switch-portal"
-            data-testid="mode-switch-portal"
-            role="tab"
-            aria-selected={mode === 'portal'}
-            onClick={() => {
-              onSwitchMode('portal');
-              onCloseMobile();
-            }}
-            className={`rounded-md px-2 py-1.5 text-[11.5px] font-medium transition-colors ${
-              mode === 'portal'
-                ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                : 'text-ink-secondary hover:text-ink-primary'
-            }`}
-          >
-            Dev Portal
-          </button>
-        </div>
+        ) : null}
 
-        <div className="mt-3 flex items-center justify-between px-1 text-[11px] text-ink-muted">
+        {canAccessOpsConsole ? (
+          <div>
+            <p className="mb-1.5 px-1 text-[10px] font-semibold tracking-[0.07em] text-ink-muted uppercase">
+              Experience Mode
+            </p>
+            <div
+              role="tablist"
+              aria-label="Console mode switch"
+              className="grid grid-cols-2 rounded-lg border border-border bg-surface-subtle p-0.5"
+            >
+              <button
+                type="button"
+                id="mode-switch-admin"
+                data-testid="mode-switch-admin"
+                role="tab"
+                aria-selected={mode === 'admin'}
+                onClick={() => {
+                  onSwitchMode('admin');
+                  onCloseMobile();
+                }}
+                className={`rounded-md px-2 py-1.5 text-[11.5px] font-medium transition-colors ${
+                  mode === 'admin'
+                    ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                    : 'text-ink-secondary hover:text-ink-primary'
+                }`}
+              >
+                Ops Console
+              </button>
+              <button
+                type="button"
+                id="mode-switch-portal"
+                data-testid="mode-switch-portal"
+                role="tab"
+                aria-selected={mode === 'portal'}
+                onClick={() => {
+                  onSwitchMode('portal');
+                  onCloseMobile();
+                }}
+                className={`rounded-md px-2 py-1.5 text-[11.5px] font-medium transition-colors ${
+                  mode === 'portal'
+                    ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                    : 'text-ink-secondary hover:text-ink-primary'
+                }`}
+              >
+                Dev Portal
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {whoAmI?.authenticated && (whoAmI.user || whoAmI.email) ? (
+          <div
+            data-testid="sidebar-user-card"
+            className="rounded-lg border border-border bg-surface p-2.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate font-mono-tabular text-[11px] font-medium text-ink-primary">
+                {whoAmI.user?.email ?? whoAmI.email}
+              </span>
+            </div>
+            <div className="mt-1.5 flex items-center justify-between gap-2">
+              <span
+                data-testid="sidebar-user-role"
+                className="inline-flex items-center rounded border border-[#BFDBFE] bg-[#EFF6FF] px-1.5 py-0.5 text-[10px] font-semibold text-[#1D4ED8]"
+              >
+                {whoAmI.user ? formatRoleLabel(whoAmI.user.role) : 'IAP Pending'}
+              </span>
+              {whoAmI.authSource === 'session' && onSignOut ? (
+                <button
+                  type="button"
+                  id="btn-sidebar-signout"
+                  data-testid="btn-sidebar-signout"
+                  disabled={signingOut}
+                  onClick={() => onSignOut()}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-status-blocked disabled:opacity-50"
+                >
+                  <LogOut className="h-3 w-3" />
+                  {signingOut ? 'Signing out…' : 'Sign Out'}
+                </button>
+              ) : (
+                <span className="font-mono-tabular text-[10px] text-ink-muted uppercase">
+                  {whoAmI.authSource}
+                </span>
+              )}
+            </div>
+          </div>
+        ) : null}
+
+        {capabilities ? (
+          <div
+            data-testid="sidebar-auth-badges"
+            className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-border bg-surface-subtle/60 px-2 py-1.5 text-[10px]"
+          >
+            <span
+              data-testid="sidebar-auth-mode-badge"
+              className="rounded border border-[#BFDBFE] bg-[#EFF6FF] px-1.5 py-0.5 font-mono-tabular font-semibold text-[#1D4ED8]"
+            >
+              {formatAuthModeLabel(capabilities.authMode)}
+            </span>
+            <span
+              data-testid="sidebar-idp-provider-badge"
+              className="truncate font-medium text-ink-secondary"
+              title={formatIdpProviderLabel(capabilities.activeIdpProvider)}
+            >
+              {formatIdpProviderLabel(capabilities.activeIdpProvider)}
+            </span>
+          </div>
+        ) : null}
+
+        <div className="flex items-center justify-between px-1 text-[11px] text-ink-muted">
           <span className="truncate font-mono-tabular">
             {billingMonth ? `Period ${billingMonth}` : 'Live Ledger'}
           </span>
@@ -269,7 +392,11 @@ export function Sidebar({
               health?.status === 'ok' ? 'text-status-healthy' : 'text-ink-muted'
             }`}
           >
-            {health?.status === 'ok' ? (health.dbDriver?.toUpperCase() ?? 'API OK') : 'Connecting'}
+            {health?.status === 'ok'
+              ? capabilities?.telemetrySource === 'bigquery'
+                ? 'BQ LIVE'
+                : (health.dbDriver?.toUpperCase() ?? 'API OK')
+              : 'Connecting'}
           </span>
         </div>
       </div>

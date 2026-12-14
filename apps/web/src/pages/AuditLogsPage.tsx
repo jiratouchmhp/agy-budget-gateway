@@ -3,18 +3,22 @@ import type {
   BudgetDecision,
   FinOpsEvent,
   ModelArmorVerdict,
+  OpsCapabilities,
   SocAuditEvent,
+  UserRole,
 } from '@agy/shared';
 import {
   Activity,
   ChevronDown,
   ChevronRight,
+  Database,
   Lock,
   RefreshCw,
   Search,
   ShieldCheck,
+  ShieldOff,
 } from 'lucide-react';
-import { getFinOpsLogs, getSocLogs } from '../api/client';
+import { ApiError, getFinOpsLogs, getSocLogs } from '../api/client';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import {
   BudgetDecisionTag,
@@ -53,12 +57,18 @@ function HighlightedRedactedText({ text }: { text: string }) {
   );
 }
 
-export function AuditLogsPage() {
+interface AuditLogsPageProps {
+  capabilities?: OpsCapabilities | null;
+  userRole?: UserRole | null;
+}
+
+export function AuditLogsPage({ capabilities, userRole }: AuditLogsPageProps) {
   const [plane, setPlane] = useState<AuditPlane>('finops');
   const [finopsEvents, setFinopsEvents] = useState<FinOpsEvent[]>([]);
   const [socEvents, setSocEvents] = useState<SocAuditEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [socForbidden, setSocForbidden] = useState(false);
 
   // Filters
   const [search, setSearch] = useState('');
@@ -67,10 +77,32 @@ export function AuditLogsPage() {
   const [expandedSocIds, setExpandedSocIds] = useState<Record<string, boolean>>({});
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
 
+  const isBigQueryLive = capabilities?.telemetrySource === 'bigquery';
+  const socDisabledByConfig = capabilities?.socViewerEnabled === false;
+  const simulatorEnabled = capabilities?.enableGatewaySimulator !== false;
+  const roleDeniedSoc =
+    Boolean(userRole) && userRole !== 'org_admin' && userRole !== 'bu_admin';
+
   const loadLogs = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       setError(null);
+      setSocForbidden(false);
+
+      if (plane === 'soc') {
+        if (socDisabledByConfig) {
+          setSocEvents([]);
+          setLoading(false);
+          return;
+        }
+        if (roleDeniedSoc) {
+          setSocEvents([]);
+          setSocForbidden(true);
+          setLoading(false);
+          return;
+        }
+      }
+
       try {
         if (plane === 'finops') {
           const rows = await getFinOpsLogs({
@@ -93,12 +125,17 @@ export function AuditLogsPage() {
           }
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load audit logs');
+        if (plane === 'soc' && err instanceof ApiError && err.status === 403) {
+          setSocForbidden(true);
+          setSocEvents([]);
+        } else {
+          setError(err instanceof Error ? err.message : 'Failed to load audit logs');
+        }
       } finally {
         setLoading(false);
       }
     },
-    [plane, search, actionFilter, verdictFilter],
+    [plane, search, actionFilter, verdictFilter, socDisabledByConfig, roleDeniedSoc],
   );
 
   useEffect(() => {
@@ -210,30 +247,45 @@ export function AuditLogsPage() {
 
       {/* Separation-of-Duties Context Strip */}
       {plane === 'finops' ? (
-        <div className="flex items-center gap-2.5 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary">
-          <ShieldCheck className="h-4 w-4 shrink-0 text-accent" />
-          <span>
-            <strong className="font-semibold text-ink-primary">Plane A (BigQuery ag_finops):</strong>{' '}
-            Strictly metadata-only telemetry. Zero prompt or response payloads are stored or
-            exposed to FinOps or Engineering Managers.
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary">
+          <div className="flex items-center gap-2.5">
+            <ShieldCheck className="h-4 w-4 shrink-0 text-accent" />
+            <span>
+              <strong className="font-semibold text-ink-primary">Plane A (BigQuery ag_finops):</strong>{' '}
+              Strictly metadata-only telemetry. Zero prompt or response payloads are stored or
+              exposed to FinOps or Engineering Managers.
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5" data-testid="audit-telemetry-source-badge">
+            <Database className="h-3.5 w-3.5 text-accent" />
+            <StatusTag
+              label={isBigQueryLive ? 'Live BigQuery' : 'SQL Ledger'}
+              tone={isBigQueryLive ? 'healthy' : 'neutral'}
+              mono
+            />
+          </div>
         </div>
       ) : (
         <div
           data-testid="soc-separation-notice"
-          className="flex items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-4 py-3 text-xs text-ink-primary"
+          className="flex flex-wrap items-start justify-between gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-4 py-3 text-xs text-ink-primary"
         >
-          <Lock className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" />
-          <div>
-            <p className="font-semibold text-status-alert">
-              Plane B (BigQuery ag_audit_prompts) — InfoSec Separation-of-Duties Restricted View
-            </p>
-            <p className="mt-0.5 text-ink-secondary">
-              Encrypted at rest with Cloud KMS CMEK (90-day rotation &amp; table TTL). Inline Google
-              Cloud Model Armor SDP redacts detected secrets and PII tokens prior to write. Every
-              read is logged to Cloud Audit Logs.
-            </p>
+          <div className="flex items-start gap-2.5">
+            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" />
+            <div>
+              <p className="font-semibold text-status-alert">
+                Plane B (BigQuery ag_audit_prompts) — InfoSec Separation-of-Duties Restricted View
+              </p>
+              <p className="mt-0.5 text-ink-secondary">
+                Encrypted at rest with Cloud KMS CMEK (90-day rotation &amp; table TTL). Inline Google
+                Cloud Model Armor SDP redacts detected secrets and PII tokens prior to write. Every
+                read is logged to Cloud Audit Logs.
+              </p>
+            </div>
           </div>
+          {isBigQueryLive ? (
+            <StatusTag label="Live BigQuery" tone="healthy" mono />
+          ) : null}
         </div>
       )}
 
@@ -247,7 +299,11 @@ export function AuditLogsPage() {
           {finopsEvents.length === 0 ? (
             <EmptyState
               title="No FinOps metadata events match"
-              description="Clear search filters or send a live request in the Simulator."
+              description={
+                simulatorEnabled
+                  ? 'Clear search filters or send a live request in the Simulator.'
+                  : 'Clear search filters or send your first gateway request via Antigravity CLI.'
+              }
             />
           ) : (
             <div className="overflow-x-auto">
@@ -343,11 +399,57 @@ export function AuditLogsPage() {
       ) : (
         /* Plane B: SOC Redacted Prompt Inspection Cards */
         <section className="space-y-3" data-testid="soc-audit-list">
-          {socEvents.length === 0 ? (
+          {socDisabledByConfig ? (
+            <div
+              data-testid="soc-viewer-disabled"
+              className="ledger-surface flex items-start gap-3.5 p-6"
+            >
+              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-subtle text-ink-secondary">
+                <ShieldOff className="h-4 w-4" />
+              </span>
+              <div>
+                <h3 className="text-sm font-semibold text-ink-primary">
+                  SOC Prompt Audit Viewer Disabled
+                </h3>
+                <p className="mt-1 max-w-xl text-xs leading-relaxed text-ink-secondary">
+                  Plane B BigQuery SOC prompt viewing is disabled in this environment
+                  (<code className="font-mono-tabular">socViewerEnabled=false</code>). Only Plane A
+                  metadata-only FinOps telemetry is queried by the Control Plane.
+                </p>
+              </div>
+            </div>
+          ) : socForbidden ? (
+            <div
+              data-testid="soc-viewer-forbidden"
+              className="ledger-surface flex items-start gap-3.5 border-status-alert-border bg-status-alert-bg/40 p-6"
+            >
+              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-status-alert-border bg-surface text-status-alert">
+                <Lock className="h-4 w-4" />
+              </span>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-semibold text-ink-primary">
+                    Restricted InfoSec Access (HTTP 403)
+                  </h3>
+                  <StatusTag label="ORG / BU ADMIN ONLY" tone="alert" mono />
+                </div>
+                <p className="mt-1 max-w-xl text-xs leading-relaxed text-ink-secondary">
+                  Separation-of-duties policy restricts Plane B redacted prompt audit records to{' '}
+                  <code className="font-mono-tabular">org_admin</code> and{' '}
+                  <code className="font-mono-tabular">bu_admin</code> accounts. Switch back to the
+                  Plane A FinOps Metadata Ledger to inspect spend, model mix, and token metrics.
+                </p>
+              </div>
+            </div>
+          ) : socEvents.length === 0 ? (
             <div className="ledger-surface">
               <EmptyState
                 title="No SOC audit records match"
-                description="Run the PII / Secret DLP Test preset in the Live Simulator to generate a masked Model Armor SDP record."
+                description={
+                  simulatorEnabled
+                    ? 'Run the PII / Secret DLP Test preset in the Live Simulator to generate a masked Model Armor SDP record.'
+                    : 'Model Armor SDP audit entries will appear here automatically once live traffic passes through the gateway.'
+                }
               />
             </div>
           ) : (

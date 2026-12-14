@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -d "/app/.venv/bin" ]]; then
+  export PATH="/app/.venv/bin:${PATH}"
+fi
+
 # Build DATABASE_URL safely from PG* env vars when DATABASE_URL is not already set.
 if [[ -z "${DATABASE_URL:-}" && -n "${PGHOST:-}" ]]; then
   DATABASE_URL="$(python3 -c '
@@ -24,6 +28,8 @@ else:
 fi
 
 # Materialize inline Memorystore Redis TLS CA certificate (expanding literal \n if single-line).
+# Export BOTH REDIS_CA_CERT_PATH (used by callbacks.py) and REDIS_SSL_CA_CERTS /
+# REDIS_SSL_CERT_REQS (read by LiteLLM's internal _redis.py TLS client).
 if [[ -n "${REDIS_CA_CERT:-}" ]]; then
   (
     umask 077
@@ -39,9 +45,22 @@ with open("/tmp/redis-ca.pem", "w", encoding="utf-8") as fh:
   )
   chmod 600 /tmp/redis-ca.pem
   export REDIS_CA_CERT_PATH="/tmp/redis-ca.pem"
+  export REDIS_SSL_CA_CERTS="/tmp/redis-ca.pem"
+  export REDIS_SSL_CERT_REQS="${REDIS_SSL_CERT_REQS:-required}"
+elif [[ -n "${REDIS_CA_CERT_PATH:-}" && -z "${REDIS_SSL_CA_CERTS:-}" ]]; then
+  export REDIS_SSL_CA_CERTS="${REDIS_CA_CERT_PATH}"
+  export REDIS_SSL_CERT_REQS="${REDIS_SSL_CERT_REQS:-required}"
 fi
 
 # Default Model Armor guardrail region to GCP_REGION or asia-southeast1.
 export MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION:-${GCP_REGION:-asia-southeast1}}"
+
+# Single-process idempotent Prisma schema pre-flight before spawning multi-worker
+# LiteLLM processes (avoids cold-start schema race conditions across workers).
+if [[ -n "${DATABASE_URL:-}" && "${DISABLE_SCHEMA_UPDATE:-false}" != "true" ]]; then
+  echo "[entrypoint] Running single-process LiteLLM Prisma schema pre-flight..." >&2
+  DISABLE_SCHEMA_UPDATE=false litellm --config /app/config.yaml --skip_server_startup
+  export DISABLE_SCHEMA_UPDATE="true"
+fi
 
 exec litellm --config /app/config.yaml --port "${PORT:-8080}" --num_workers "${LITELLM_WORKERS:-2}" "$@"

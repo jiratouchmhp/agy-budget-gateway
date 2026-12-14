@@ -1,3 +1,38 @@
+output "access_mode" {
+  description = "Active deployment access mode ('multi_device' or 'internal_vpc')."
+  value       = var.access_mode
+}
+
+output "auth_mode" {
+  description = "Active Control Plane authentication mode ('gcp_identity', 'oidc_sso', 'local_pilot', or legacy 'self_serve')."
+  value       = var.auth_mode
+}
+
+output "gcp_directory_customer_id" {
+  description = "Configured Google Workspace / Cloud Identity directory customer ID (e.g., C0xxxxxxx) for live Cloud Identity Groups API sync."
+  value       = var.gcp_directory_customer_id
+}
+
+output "seed_mode" {
+  description = "Active database seeding mode ('bootstrap', 'demo', or 'none')."
+  value       = var.seed_mode
+}
+
+output "admin_console_url" {
+  description = "Effective HTTPS URL for the Admin Console & Developer Portal (deterministic Cloud Run v2 HTTPS URL in multi_device mode, or corporate/custom URL)."
+  value       = local.effective_control_plane_public_url
+}
+
+output "gateway_endpoint_url" {
+  description = "Effective HTTPS URL for the LiteLLM Enterprise Gateway (deterministic Cloud Run v2 HTTPS URL in multi_device mode, or corporate/custom URL)."
+  value       = local.effective_gateway_public_url
+}
+
+output "control_plane_iap_enabled" {
+  description = "Whether Cloud Run built-in Identity-Aware Proxy (IAP) is enabled on the Control Plane Admin Console."
+  value       = local.effective_enable_cp_iap
+}
+
 output "vpc_id" {
   description = "Private VPC network ID hosting the Antigravity Enterprise Gateway stack."
   value       = module.networking.vpc_id
@@ -9,33 +44,43 @@ output "vpc_name" {
 }
 
 output "internal_alb_url_map_id" {
-  description = "Regional Internal HTTPS ALB URL map ID routing /v1beta/*, /v1beta1/*, /v1beta:*, /v1/*, /api/*, and /."
+  description = "Regional Internal HTTPS ALB URL map ID routing /v1beta/*, /v1beta1/*, /v1beta:*, /v1/*, /api/*, and / (empty when enable_internal_alb is false)."
   value       = module.networking.internal_alb_url_map_id
 }
 
 output "internal_alb_ip" {
-  description = "Private IPv4 address of the Internal HTTPS ALB (populated once internal_alb_ssl_certificate_id is configured or create_self_signed_internal_cert is true)."
+  description = "Private IPv4 address of the Internal HTTPS ALB (populated when enable_internal_alb is true and an SSL cert is configured; empty otherwise)."
   value       = module.networking.internal_alb_ip
 }
 
 output "internal_ca_cert_pem" {
-  description = "PEM-encoded self-signed Internal Root CA certificate (populated when create_self_signed_internal_cert is true and internal_alb_ssl_certificate_id is empty)."
+  description = "PEM-encoded self-signed Internal Root CA certificate (populated when enable_internal_alb and create_self_signed_internal_cert are true and internal_alb_ssl_certificate_id is empty)."
   value       = module.networking.internal_ca_cert_pem
 }
 
 output "gateway_service_uri" {
-  description = "Internal Cloud Run URI for the LiteLLM OSS Gateway (fronted by the Internal HTTPS ALB)."
+  description = "Cloud Run URI for the LiteLLM OSS Gateway."
   value       = module.cloud_run.gateway_service_uri
 }
 
 output "control_plane_service_uri" {
-  description = "Internal Cloud Run URI for the Control Plane API, Admin UI, and Phase 2 Token Broker."
+  description = "Cloud Run URI for the Control Plane API, Admin UI, and Phase 2 Token Broker."
   value       = module.cloud_run.control_plane_service_uri
 }
 
 output "idp_sync_scheduler_job_id" {
   description = "15-minute Cloud Scheduler job ID reconciling Entra ID / Cloud Identity offboarding."
   value       = module.cloud_run.idp_sync_scheduler_job_id
+}
+
+output "idp_sync_job_name" {
+  description = "Cloud Run v2 Job name executing 15-minute IdP directory sync in multi_device or IAP mode (empty otherwise)."
+  value       = module.cloud_run.idp_sync_job_name
+}
+
+output "bootstrap_reset_job_name" {
+  description = "Cloud Run v2 Job name for cleanly purging demo data and re-bootstrapping starter configuration."
+  value       = module.cloud_run.bootstrap_reset_job_name
 }
 
 output "gateway_service_account_email" {
@@ -45,6 +90,11 @@ output "gateway_service_account_email" {
 
 output "control_plane_service_account_email" {
   description = "Service account running the Control Plane and Token Broker."
+  value       = module.security.control_plane_sa_email
+}
+
+output "control_plane_sa_email" {
+  description = "Control Plane service account email (used for Google Admin Console Cloud Identity Groups Reader assignment)."
   value       = module.security.control_plane_sa_email
 }
 

@@ -10,15 +10,19 @@ RUN corepack enable && corepack prepare pnpm@10.6.5 --activate
 # Copy workspace manifests first for layer caching
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/tsconfig.json ./packages/shared/
-COPY apps/api/package.json apps/api/tsconfig.json ./apps/api/
+COPY apps/api/package.json apps/api/tsconfig.json apps/api/tsconfig.build.json ./apps/api/
 COPY apps/web/package.json ./apps/web/
 
-RUN pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile
+# Strip unreachable corp-internal airlock mirror tarball overrides while preserving
+# exact locked versions and sha512 integrity hashes, then strictly enforce --frozen-lockfile.
+RUN sed -i -E 's/, tarball: http:\/\/airlock-proxy\.uplink\.goog:999\/[^}]+\}/\}/g' pnpm-lock.yaml \
+ && pnpm install --frozen-lockfile
 
 # Copy source trees
 COPY packages/shared/src ./packages/shared/src
 COPY apps/api/src ./apps/api/src
 COPY apps/web ./apps/web
+COPY config ./config
 COPY gateway/redis_budget.lua ./gateway/redis_budget.lua
 
 # Build shared contracts, backend API, and frontend SPA
@@ -39,6 +43,7 @@ ENV NODE_ENV=production \
     PORT=8080 \
     HOST=0.0.0.0 \
     WEB_DIST_DIR=/app/apps/web/dist \
+    BOOTSTRAP_CONFIG_PATH=/app/config/starter-bootstrap.json \
     REDIS_LUA_PATH=/app/gateway/redis_budget.lua \
     SQLITE_PATH=/tmp/agy-control-plane.db
 
@@ -51,6 +56,7 @@ COPY --from=builder --chown=node:node /workspace/apps/api/package.json ./apps/ap
 COPY --from=builder --chown=node:node /workspace/apps/api/dist ./apps/api/dist
 COPY --from=builder --chown=node:node /workspace/apps/api/node_modules ./apps/api/node_modules
 COPY --from=builder --chown=node:node /workspace/apps/web/dist ./apps/web/dist
+COPY --from=builder --chown=node:node /workspace/config ./config
 COPY --from=builder --chown=node:node /workspace/gateway/redis_budget.lua ./gateway/redis_budget.lua
 
 USER node

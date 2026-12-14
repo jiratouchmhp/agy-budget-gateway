@@ -9,6 +9,7 @@ resource "google_sql_database_instance" "agy_pg" {
   deletion_protection = var.deletion_protection
 
   settings {
+    edition           = "ENTERPRISE"
     tier              = var.pg_tier
     availability_type = var.pg_availability_type
 
@@ -38,6 +39,12 @@ resource "google_sql_database" "control_plane_db" {
   instance = google_sql_database_instance.agy_pg.name
 }
 
+# NOTE (Terraform state hygiene):
+# In production, store Terraform state in a CMEK-encrypted remote GCS backend.
+# Once standardized on Terraform >= 1.11 and google provider >= 6.23, migrate
+# `data.google_secret_manager_secret_version.pg_password` + `password` to an
+# `ephemeral "google_secret_manager_secret_version"` with `password_wo` /
+# `password_wo_version` so DB passwords never persist in terraform.tfstate.
 data "google_secret_manager_secret_version" "pg_password" {
   project = var.project_id
   secret  = var.pg_password_secret_id

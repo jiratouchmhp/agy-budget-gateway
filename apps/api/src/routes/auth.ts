@@ -1,0 +1,263 @@
+import crypto from 'node:crypto';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import {
+  AuthLoginInputSchema,
+  AuthRegisterInputSchema,
+  DEFAULT_DOWNGRADE_MAP,
+  type AuthSessionResponse,
+  type PublicTeamOption,
+} from '@agy/shared';
+import {
+  isExternalIdpProvider,
+  isLocalAuthMode,
+  isStandaloneIdpProvider,
+} from '../config.js';
+import {
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  createSessionToken,
+  hashPassword,
+  verifyPassword,
+} from '../services/sessionAuth.js';
+import { parseOrReply, type AppServices } from './context.js';
+
+function isSecureCookieRequest(req: FastifyRequest, nodeEnv: string): boolean {
+  if (nodeEnv === 'production') return true;
+  const rawProto = req.headers['x-forwarded-proto'];
+  const proto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)?.split(',')[0]?.trim();
+  return proto === 'https' || req.protocol === 'https';
+}
+
+function timingSafeInviteCodeMatch(provided: string, expected: string): boolean {
+  const providedDigest = crypto.createHash('sha256').update(provided).digest();
+  const expectedDigest = crypto.createHash('sha256').update(expected).digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
+
+export function registerAuthRoutes(app: FastifyInstance, services: AppServices): void {
+  // Public minimal list of active teams for the Self-Serve registration dropdown
+  // (exposes zero spend, budgets, or emails)
+  app.get('/api/v1/auth/teams', async () => {
+    const [bus, teams] = await Promise.all([
+      services.repo.listBusinessUnits(),
+      services.repo.listTeams(),
+    ]);
+    const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
+    const activeTeams: PublicTeamOption[] = teams
+      .filter((t) => t.active)
+      .map((t) => ({
+        teamId: t.teamId,
+        name: t.name,
+        buId: t.buId,
+        buName: buNameById.get(t.buId) ?? t.buId,
+      }))
+      .sort((a, b) => a.buName.localeCompare(b.buName) || a.name.localeCompare(b.name));
+
+    return { teams: activeTeams };
+  });
+
+  // Standalone Local Developer Registration
+  // Only permitted when onboardingCompleted === true, activeProvider is standalone_local/self_serve,
+  // allowLocalSelfRegistration === true, and authMode is local_pilot/self_serve.
+  app.post('/api/v1/auth/register', async (req, reply) => {
+    if (!isLocalAuthMode(services.config.authMode)) {
+      return reply.code(403).send({
+        error: 'Local self-registration is only available in standalone local mode',
+        code: 'SELF_SERVE_DISABLED',
+      });
+    }
+
+    const [onboardingState, idpConfig] = await Promise.all([
+      services.repo.getOnboardingState(),
+      services.repo.getIdpConfig(),
+    ]);
+
+    if (!onboardingState.completed) {
+      return reply.code(403).send({
+        error:
+          'Initial platform onboarding must be completed by an administrator before developer registration is enabled.',
+        code: 'ONBOARDING_REQUIRED',
+      });
+    }
+
+    if (!isStandaloneIdpProvider(idpConfig.activeProvider)) {
+      return reply.code(403).send({
+        error:
+          'Local self-registration is disabled because an enterprise identity provider is configured. Sign in with SSO.',
+        code: 'SELF_SERVE_DISABLED',
+      });
+    }
+
+    if (!idpConfig.allowLocalSelfRegistration) {
+      return reply.code(403).send({
+        error:
+          'Local self-registration is disabled by your organization administrator. Ask your admin to provision your account.',
+        code: 'SELF_REGISTRATION_DISABLED',
+      });
+    }
+
+    const input = parseOrReply(AuthRegisterInputSchema, req.body, reply);
+    if (!input) return;
+
+    // 1. Optional email domain allowlist check
+    if (services.config.selfServeAllowedDomains.length > 0) {
+      const domain = input.email.split('@')[1]?.toLowerCase() ?? '';
+      if (!services.config.selfServeAllowedDomains.includes(domain)) {
+        return reply.code(403).send({
+          error: `Email domain '@${domain}' is not permitted for self-serve registration`,
+          code: 'DOMAIN_NOT_ALLOWED',
+        });
+      }
+    }
+
+    // 2. Optional registration invite code check
+    if (services.config.selfServeInviteCode.length > 0) {
+      const providedCode = input.inviteCode?.trim() ?? '';
+      if (
+        !providedCode ||
+        !timingSafeInviteCodeMatch(providedCode, services.config.selfServeInviteCode)
+      ) {
+        return reply.code(403).send({
+          error: 'Invalid or missing registration invite code',
+          code: 'INVALID_INVITE_CODE',
+        });
+      }
+    }
+
+    // 3. Validate active target team & email uniqueness
+    const team = await services.repo.getTeam(input.teamId);
+    if (!team) {
+      return reply.code(404).send({
+        error: `Team '${input.teamId}' not found`,
+        code: 'TEAM_NOT_FOUND',
+      });
+    }
+    if (!team.active) {
+      return reply.code(400).send({
+        error: `Team '${input.teamId}' is not active`,
+        code: 'TEAM_INACTIVE',
+      });
+    }
+
+    const existing = await services.repo.getUserByEmail(input.email);
+    if (existing) {
+      return reply.code(409).send({
+        error: `An account with email '${input.email}' already exists`,
+        code: 'EMAIL_EXISTS',
+      });
+    }
+
+    // 4. Create active developer account + scrypt password hash + default budget policy
+    const passwordHash = hashPassword(input.password);
+    const localProvider =
+      idpConfig.activeProvider === 'standalone_local' ? 'standalone_local' : 'self_serve';
+    const createdUser = await services.repo.createUser({
+      email: input.email,
+      displayName: input.displayName,
+      orgId: team.orgId,
+      buId: team.buId,
+      teamId: team.teamId,
+      role: 'developer',
+      status: 'active',
+      idpProvider: localProvider,
+      idpSubject: `${localProvider}:${input.email}`,
+    });
+    await services.repo.setUserPasswordHash(createdUser.userId, passwordHash);
+
+    const policy = await services.repo.upsertBudgetPolicy('user', createdUser.userId, {
+      monthlyUsdLimit: 100,
+      dailyUsdLimit: 25,
+      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+      updatedBy: 'self-serve-register',
+    });
+    await services.budgetEngine.syncPolicyToRedis(policy);
+
+    const token = await createSessionToken(createdUser, services.sessionSecret);
+    reply.header(
+      'Set-Cookie',
+      buildSessionCookieHeader(token, {
+        secure: isSecureCookieRequest(req, services.config.nodeEnv),
+      }),
+    );
+
+    const response: AuthSessionResponse = {
+      authenticated: true,
+      user: createdUser,
+      onboardingCompleted: onboardingState.completed,
+    };
+    return reply.code(201).send(response);
+  });
+
+  // Email + Password Login (Day-0 Bootstrap Admin OR Standalone Local Mode; retired once external IdP takes over)
+  app.post('/api/v1/auth/login', async (req, reply) => {
+    if (services.config.authMode === 'gcp_identity') {
+      return reply.code(403).send({
+        error: 'Password login is disabled when AUTH_MODE=gcp_identity. Sign in via Google Cloud Identity SSO.',
+        code: 'SELF_SERVE_DISABLED',
+      });
+    }
+
+    const [onboardingState, idpConfig] = await Promise.all([
+      services.repo.getOnboardingState(),
+      services.repo.getIdpConfig(),
+    ]);
+
+    if (
+      idpConfig.bootstrapAdminRetired &&
+      isExternalIdpProvider(idpConfig.activeProvider)
+    ) {
+      return reply.code(403).send({
+        error: 'Local bootstrap password has been retired. Sign in with your enterprise IdP.',
+        code: 'BOOTSTRAP_ADMIN_RETIRED',
+      });
+    }
+
+    const input = parseOrReply(AuthLoginInputSchema, req.body, reply);
+    if (!input) return;
+
+    const [user, storedHash] = await Promise.all([
+      services.repo.getUserByEmail(input.email),
+      services.repo.getUserPasswordHashByEmail(input.email),
+    ]);
+
+    if (!user || !storedHash || !verifyPassword(input.password, storedHash)) {
+      return reply.code(401).send({
+        error: 'Invalid email or password',
+        code: 'INVALID_CREDENTIALS',
+      });
+    }
+
+    if (user.status !== 'active') {
+      return reply.code(403).send({
+        error: `Access denied: enterprise account is '${user.status}'`,
+        code: 'USER_INACTIVE',
+      });
+    }
+
+    const token = await createSessionToken(user, services.sessionSecret);
+    reply.header(
+      'Set-Cookie',
+      buildSessionCookieHeader(token, {
+        secure: isSecureCookieRequest(req, services.config.nodeEnv),
+      }),
+    );
+
+    const response: AuthSessionResponse = {
+      authenticated: true,
+      user,
+      onboardingCompleted: onboardingState.completed,
+    };
+    return reply.code(200).send(response);
+  });
+
+  // Logout (clears `agy_session` cookie)
+  app.post('/api/v1/auth/logout', async (req, reply) => {
+    reply.header(
+      'Set-Cookie',
+      buildClearSessionCookieHeader({
+        secure: isSecureCookieRequest(req, services.config.nodeEnv),
+      }),
+    );
+    return reply.code(200).send({ authenticated: false });
+  });
+}

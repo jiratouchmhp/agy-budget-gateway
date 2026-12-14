@@ -17,6 +17,18 @@ export interface GeneratedVirtualKey {
   source: 'litellm' | 'local';
 }
 
+export class LiteLlmUpstreamError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+
+  constructor(message: string, statusCode = 502, code = 'LITELLM_UPSTREAM_ERROR') {
+    super(message);
+    this.name = 'LiteLlmUpstreamError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
 export function hashVirtualKey(rawKey: string): string {
   return crypto.createHash('sha256').update(rawKey.trim()).digest('hex');
 }
@@ -39,6 +51,16 @@ export interface LiteLlmClientOptions {
   now?: () => number;
 }
 
+function isTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === 'TimeoutError' ||
+    err.name === 'AbortError' ||
+    err.message.toLowerCase().includes('timed out') ||
+    err.message.toLowerCase().includes('aborted')
+  );
+}
+
 /**
  * LiteLLM OSS Virtual Key Client.
  * - In GCP / Docker mode (`LITELLM_INTERNAL_URL` set): proxies `/key/generate` & `/key/delete`
@@ -46,6 +68,7 @@ export interface LiteLlmClientOptions {
  * - When `LITELLM_IAM_AUDIENCE` is set: fetches and caches a GCP OIDC identity token from the
  *   metadata server and attaches `X-Serverless-Authorization: Bearer <idToken>` alongside
  *   `Authorization: Bearer <litellmMasterKey>` for Cloud Run IAM service-to-service auth.
+ *   Automatically invalidates and refreshes the cached ID token once on early 401/403 responses.
  * - In Local Dev mode (`LITELLM_INTERNAL_URL` unset): mints cryptographically random
  *   `sk-agy-...` keys and hashes them with SHA-256 for persistence in `issued_keys`.
  */
@@ -67,6 +90,10 @@ export class LiteLlmClient {
 
   public get isRemote(): boolean {
     return this.config.litellmInternalUrl.length > 0;
+  }
+
+  public invalidateCachedIdToken(): void {
+    this.cachedIdToken = null;
   }
 
   /**
@@ -109,32 +136,60 @@ export class LiteLlmClient {
 
   private async fetchOidcIdentityToken(audience: string): Promise<string> {
     if (this.metadataFetcher) {
-      const token = (await this.metadataFetcher(audience)).trim();
-      if (!token) {
-        throw new Error('Metadata fetcher returned an empty OIDC identity token.');
+      try {
+        const token = (await this.metadataFetcher(audience)).trim();
+        if (!token) {
+          throw new LiteLlmUpstreamError(
+            'Metadata fetcher returned an empty OIDC identity token.',
+            502,
+            'METADATA_AUTH_ERROR',
+          );
+        }
+        return token;
+      } catch (err) {
+        if (err instanceof LiteLlmUpstreamError) throw err;
+        throw new LiteLlmUpstreamError(
+          `Metadata fetcher failed: ${err instanceof Error ? err.message : String(err)}`,
+          isTimeoutError(err) ? 504 : 502,
+          isTimeoutError(err) ? 'METADATA_TIMEOUT' : 'METADATA_AUTH_ERROR',
+        );
       }
-      return token;
     }
 
     const metadataUrl = `${GCP_METADATA_IDENTITY_BASE_URL}?audience=${encodeURIComponent(audience)}&format=full`;
-    const res = await this.fetchImpl(metadataUrl, {
-      method: 'GET',
-      headers: {
-        'Metadata-Flavor': 'Google',
-      },
-      signal: AbortSignal.timeout(METADATA_FETCH_TIMEOUT_MS),
-    });
+    let res: Response;
+    try {
+      res = await this.fetchImpl(metadataUrl, {
+        method: 'GET',
+        headers: {
+          'Metadata-Flavor': 'Google',
+        },
+        signal: AbortSignal.timeout(METADATA_FETCH_TIMEOUT_MS),
+      });
+    } catch (err) {
+      throw new LiteLlmUpstreamError(
+        `GCP metadata server OIDC identity fetch failed: ${err instanceof Error ? err.message : String(err)}`,
+        isTimeoutError(err) ? 504 : 502,
+        isTimeoutError(err) ? 'METADATA_TIMEOUT' : 'METADATA_AUTH_ERROR',
+      );
+    }
 
     if (!res.ok) {
       const bodyText = await res.text().catch(() => '');
-      throw new Error(
+      throw new LiteLlmUpstreamError(
         `GCP metadata server OIDC identity fetch failed (${res.status}): ${bodyText.slice(0, 200)}`,
+        502,
+        'METADATA_AUTH_ERROR',
       );
     }
 
     const token = (await res.text()).trim();
     if (!token) {
-      throw new Error('GCP metadata server returned an empty OIDC identity token.');
+      throw new LiteLlmUpstreamError(
+        'GCP metadata server returned an empty OIDC identity token.',
+        502,
+        'METADATA_AUTH_ERROR',
+      );
     }
     return token;
   }
@@ -151,6 +206,48 @@ export class LiteLlmClient {
     return headers;
   }
 
+  private async postLiteLlm(
+    endpointPath: string,
+    payload: unknown,
+    timeoutMs: number,
+  ): Promise<Response> {
+    const url = `${this.config.litellmInternalUrl}${endpointPath}`;
+    const body = JSON.stringify(payload);
+
+    const execute = async (): Promise<Response> => {
+      const headers = await this.buildRequestHeaders();
+      try {
+        return await this.fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        if (err instanceof LiteLlmUpstreamError) throw err;
+        const timedOut = isTimeoutError(err);
+        throw new LiteLlmUpstreamError(
+          `LiteLLM ${endpointPath} ${timedOut ? 'timed out' : 'request failed'}: ${err instanceof Error ? err.message : String(err)}`,
+          timedOut ? 504 : 502,
+          timedOut ? 'LITELLM_TIMEOUT' : 'LITELLM_UNREACHABLE',
+        );
+      }
+    };
+
+    const firstRes = await execute();
+    if (
+      (firstRes.status === 401 || firstRes.status === 403) &&
+      this.config.litellmIamAudience.trim().length > 0
+    ) {
+      // Drain body before retrying with a freshly minted Cloud Run OIDC ID token
+      await firstRes.text().catch(() => '');
+      this.invalidateCachedIdToken();
+      return execute();
+    }
+
+    return firstRes;
+  }
+
   public async generateKey(input: GenerateVirtualKeyInput): Promise<GeneratedVirtualKey> {
     const expiresAt = new Date(Date.now() + input.durationSeconds * 1000).toISOString();
 
@@ -159,14 +256,14 @@ export class LiteLlmClient {
         input.durationSeconds >= 86_400
           ? `${Math.ceil(input.durationSeconds / 86_400)}d`
           : `${Math.ceil(input.durationSeconds / 3600)}h`;
-      const headers = await this.buildRequestHeaders();
 
-      const res = await this.fetchImpl(`${this.config.litellmInternalUrl}/key/generate`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
+      // Note: Intentionally omit top-level `team_id` so Postgres-backed LiteLLM does not
+      // reject issuance with HTTP 400 ("Team doesn't exist in db"); `gateway/callbacks.py`
+      // reads org_id/bu_id/team_id/user_id/user_email directly from `metadata`.
+      const res = await this.postLiteLlm(
+        '/key/generate',
+        {
           user_id: input.user.userId,
-          team_id: input.user.teamId,
           key_alias: input.alias,
           duration: durationStr,
           metadata: {
@@ -177,13 +274,17 @@ export class LiteLlmClient {
             user_email: input.user.email,
             auth_phase: input.authPhase,
           },
-        }),
-        signal: AbortSignal.timeout(8_000),
-      });
+        },
+        8_000,
+      );
 
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
-        throw new Error(`LiteLLM /key/generate failed (${res.status}): ${bodyText.slice(0, 200)}`);
+        throw new LiteLlmUpstreamError(
+          `LiteLLM /key/generate failed (${res.status}): ${bodyText.slice(0, 200)}`,
+          502,
+          'LITELLM_KEY_GENERATE_FAILED',
+        );
       }
 
       const payload = (await res.json()) as {
@@ -193,7 +294,11 @@ export class LiteLlmClient {
       };
       const rawKey = payload.key ?? '';
       if (!rawKey) {
-        throw new Error('LiteLLM /key/generate returned empty key.');
+        throw new LiteLlmUpstreamError(
+          'LiteLLM /key/generate returned empty key.',
+          502,
+          'LITELLM_EMPTY_KEY',
+        );
       }
       const keyHash = payload.token || hashVirtualKey(rawKey);
       return {
@@ -221,16 +326,13 @@ export class LiteLlmClient {
     if (!this.isRemote) {
       return;
     }
-    try {
-      const headers = await this.buildRequestHeaders();
-      await this.fetchImpl(`${this.config.litellmInternalUrl}/key/delete`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ keys: [keyHash] }),
-        signal: AbortSignal.timeout(5_000),
-      });
-    } catch {
-      // Key is already marked revoked in Control Plane DB; log/reconcile on next sync.
+    const res = await this.postLiteLlm('/key/delete', { keys: [keyHash] }, 5_000);
+    if (res.ok || res.status === 404) {
+      return;
     }
+    const bodyText = await res.text().catch(() => '');
+    const msg = `LiteLLM /key/delete failed (${res.status}): ${bodyText.slice(0, 200)}`;
+    console.error('[LiteLlmClient]', msg);
+    throw new LiteLlmUpstreamError(msg, 502, 'LITELLM_KEY_DELETE_FAILED');
   }
 }

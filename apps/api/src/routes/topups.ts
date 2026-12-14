@@ -4,8 +4,9 @@ import {
   DecideTopUpInputSchema,
   EmergencyTopUpInputSchema,
   TopUpsQuerySchema,
+  type BudgetPolicy,
 } from '@agy/shared';
-import { parseOrReply, type AppServices } from './context.js';
+import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
 
 export function registerTopUpRoutes(app: FastifyInstance, services: AppServices): void {
   // List Top-Up requests
@@ -21,9 +22,34 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     const input = parseOrReply(CreateTopUpInputSchema, req.body, reply);
     if (!input) return;
 
-    let requesterUserId = input.requesterUserId;
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role === 'developer') {
+      if (input.scopeType === 'user' && input.scopeId !== authUser.userId) {
+        return reply.code(403).send({
+          error: 'Developers can only request personal top-ups for their own account',
+          code: 'FORBIDDEN_USER_SCOPE',
+        });
+      }
+      if (input.scopeType === 'team' && input.scopeId !== authUser.teamId) {
+        return reply.code(403).send({
+          error: 'Developers can only request team top-ups for their own team',
+          code: 'FORBIDDEN_USER_SCOPE',
+        });
+      }
+      if (input.scopeType === 'bu' && input.scopeId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'Developers can only request BU top-ups for their own business unit',
+          code: 'FORBIDDEN_USER_SCOPE',
+        });
+      }
+    }
+
+    let requesterUserId =
+      authUser && authUser.role === 'developer' ? authUser.userId : input.requesterUserId;
     if (!requesterUserId) {
-      if (input.scopeType === 'user') {
+      if (authUser) {
+        requesterUserId = authUser.userId;
+      } else if (input.scopeType === 'user') {
         requesterUserId = input.scopeId;
       } else {
         const allUsers = await services.repo.listUsers();
@@ -61,53 +87,73 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     return reply.code(201).send(created);
   });
 
-  // Approve or Reject a pending Top-Up request (immediately unlocks blocked scopes!)
+  // Approve or Reject a pending Top-Up request (atomic transition prevents double-credit race)
   app.post<{ Params: { id: string } }>('/api/v1/topups/:id/decide', async (req, reply) => {
     const input = parseOrReply(DecideTopUpInputSchema, req.body, reply);
     if (!input) return;
 
-    const existing = await services.repo.getTopUpRequest(req.params.id);
-    if (!existing) {
+    const authUser = getAuthenticatedUser(req);
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const approverEmail = input.approverEmail ?? authUser?.email ?? 'org-admin@enterprise.local';
+
+    const txResult = await services.repo.withTransaction(async () => {
+      const existing = await services.repo.getTopUpRequest(req.params.id);
+      if (!existing) {
+        return { kind: 'not_found' as const };
+      }
+      if (existing.status !== 'pending') {
+        return { kind: 'already_decided' as const, status: existing.status };
+      }
+
+      const expiresAt =
+        input.decision === 'approved'
+          ? new Date(now.getTime() + existing.durationDays * 86_400_000).toISOString()
+          : null;
+
+      // Atomically claim the pending request FIRST (`WHERE request_id = $6 AND status = 'pending'`)
+      const updatedTopup = await services.repo.updateTopUpDecision(existing.requestId, {
+        status: input.decision,
+        approverEmail,
+        decisionNote: input.decisionNote ?? null,
+        decidedAt: nowIso,
+        expiresAt,
+      });
+      if (!updatedTopup) {
+        return { kind: 'already_decided' as const, status: 'decided' };
+      }
+
+      let updatedPolicy: BudgetPolicy | null = null;
+      if (input.decision === 'approved' && expiresAt) {
+        updatedPolicy = await services.repo.applyTopUpToPolicy(
+          existing.scopeType,
+          existing.scopeId,
+          existing.requestedUsd,
+          expiresAt,
+          approverEmail,
+        );
+      }
+
+      return { kind: 'ok' as const, topup: updatedTopup, policy: updatedPolicy };
+    });
+
+    if (txResult.kind === 'not_found') {
       return reply.code(404).send({ error: 'Top-up request not found', code: 'NOT_FOUND' });
     }
-    if (existing.status !== 'pending') {
+    if (txResult.kind === 'already_decided') {
       return reply.code(409).send({
-        error: `Top-up request is already '${existing.status}'`,
+        error: `Top-up request is already '${txResult.status}'`,
         code: 'ALREADY_DECIDED',
       });
     }
 
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const approverEmail = input.approverEmail ?? 'priya.nair@acme-fin.internal';
-    let expiresAt: string | null = null;
-    let updatedPolicy = null;
-
-    if (input.decision === 'approved') {
-      expiresAt = new Date(now.getTime() + existing.durationDays * 86_400_000).toISOString();
-      updatedPolicy = await services.repo.applyTopUpToPolicy(
-        existing.scopeType,
-        existing.scopeId,
-        existing.requestedUsd,
-        expiresAt,
-        approverEmail,
-      );
-      if (updatedPolicy) {
-        await services.budgetEngine.syncPolicyToRedis(updatedPolicy);
-      }
+    if (txResult.policy) {
+      await services.budgetEngine.syncPolicyToRedis(txResult.policy);
     }
 
-    const updatedTopup = await services.repo.updateTopUpDecision(existing.requestId, {
-      status: input.decision,
-      approverEmail,
-      decisionNote: input.decisionNote ?? null,
-      decidedAt: nowIso,
-      expiresAt,
-    });
-
     return {
-      topup: updatedTopup,
-      policy: updatedPolicy,
+      topup: txResult.topup,
+      policy: txResult.policy,
     };
   });
 
@@ -116,10 +162,11 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     const input = parseOrReply(EmergencyTopUpInputSchema, req.body, reply);
     if (!input) return;
 
+    const authUser = getAuthenticatedUser(req);
     const now = new Date();
     const nowIso = now.toISOString();
     const expiresAt = new Date(now.getTime() + input.durationDays * 86_400_000).toISOString();
-    const operatorEmail = input.operatorEmail ?? 'ops-oncall@acme-fin.internal';
+    const operatorEmail = input.operatorEmail ?? authUser?.email ?? 'ops-oncall@enterprise.local';
 
     const updatedPolicy = await services.repo.applyTopUpToPolicy(
       input.scopeType,

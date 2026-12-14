@@ -24,26 +24,26 @@ output "psa_network_id" {
 }
 
 output "gateway_neg_id" {
-  description = "Serverless NEG ID targeting the LiteLLM OSS Gateway Cloud Run service."
-  value       = google_compute_region_network_endpoint_group.gateway_neg.id
+  description = "Serverless NEG ID targeting the LiteLLM OSS Gateway Cloud Run service (empty when enable_internal_alb is false)."
+  value       = try(google_compute_region_network_endpoint_group.gateway_neg[0].id, "")
 }
 
 output "control_plane_neg_id" {
-  description = "Serverless NEG ID targeting the Control Plane & Admin UI Cloud Run service."
-  value       = google_compute_region_network_endpoint_group.control_plane_neg.id
+  description = "Serverless NEG ID targeting the Control Plane & Admin UI Cloud Run service (empty when enable_internal_alb is false)."
+  value       = try(google_compute_region_network_endpoint_group.control_plane_neg[0].id, "")
 }
 
 output "internal_alb_url_map_id" {
-  description = "Regional Internal HTTPS ALB URL map ID routing /v1beta/*, /v1beta1/*, /v1beta:*, /v1/*, /api/*, and /."
-  value       = google_compute_region_url_map.internal_alb.id
+  description = "Regional Internal HTTPS ALB URL map ID routing /v1beta/*, /v1beta1/*, /v1beta:*, /v1/*, /api/*, and / (empty when enable_internal_alb is false)."
+  value       = try(google_compute_region_url_map.internal_alb[0].id, "")
 }
 
 output "internal_alb_ip" {
-  description = "Private IPv4 address of the Internal HTTPS ALB forwarding rule (populated once internal_alb_ssl_certificate_id is set or create_self_signed_internal_cert is true)."
-  value       = try(google_compute_address.internal_alb_ip[0].address, null)
+  description = "Private IPv4 address of the Internal HTTPS ALB forwarding rule (populated when enable_internal_alb is true and an SSL cert is configured; empty otherwise)."
+  value       = try(google_compute_address.internal_alb_ip[0].address, "")
 }
 
 output "internal_ca_cert_pem" {
-  description = "PEM-encoded self-signed Internal Root CA certificate (populated when create_self_signed_internal_cert is true and internal_alb_ssl_certificate_id is empty)."
+  description = "PEM-encoded self-signed Internal Root CA certificate (populated when enable_internal_alb and create_self_signed_internal_cert are true and internal_alb_ssl_certificate_id is empty)."
   value       = try(tls_self_signed_cert.internal_ca[0].cert_pem, "")
 }

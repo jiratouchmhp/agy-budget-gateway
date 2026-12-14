@@ -24,6 +24,12 @@ variable "proxy_only_subnet_cidr" {
   default     = "10.42.240.0/23"
 }
 
+variable "enable_internal_alb" {
+  description = "When true, provisions the Regional Internal HTTPS ALB (proxy-only subnet, serverless NEGs, backend services, URL map, TLS certs, forwarding rule, and Private Cloud DNS). When false (multi_device mode), keeps only the private VPC, subnet, Cloud NAT, IAP SSH firewall, and PSA peering for Cloud SQL & Redis."
+  type        = bool
+  default     = true
+}
+
 variable "gateway_service_name" {
   description = "Deterministic Cloud Run service name for the LiteLLM OSS Gateway serverless NEG."
   type        = string
@@ -44,4 +50,16 @@ variable "create_self_signed_internal_cert" {
   description = "When true and internal_alb_ssl_certificate_id is empty, provisions an internal Root CA, a Regional SSL certificate for agy-gateway.corp.internal & ai-portal.corp.internal, and a Private Cloud DNS zone (corp.internal)."
   type        = bool
   default     = false
+}
+
+variable "gateway_public_url" {
+  description = "Private corporate HTTPS URL for the Antigravity Gateway (hostname extracted for host-based Internal ALB routing)."
+  type        = string
+  default     = "https://agy-gateway.corp.internal"
+}
+
+variable "control_plane_public_url" {
+  description = "Private corporate HTTPS URL for the Control Plane & Admin UI (hostname extracted for host-based Internal ALB routing)."
+  type        = string
+  default     = "https://ai-portal.corp.internal"
 }

@@ -18,6 +18,108 @@ variable "environment" {
   default     = "prod"
 }
 
+variable "access_mode" {
+  description = "Deployment access profile: 'multi_device' (public HTTPS Cloud Run Gateway with invoker_iam_disabled = true + Cloud Run built-in IAP Admin Console; zero VM/ALB) or 'internal_vpc' (INGRESS_TRAFFIC_INTERNAL_ONLY + Regional Internal HTTPS ALB + Private Cloud DNS)."
+  type        = string
+  default     = "internal_vpc"
+
+  validation {
+    condition     = contains(["multi_device", "internal_vpc"], var.access_mode)
+    error_message = "access_mode must be either 'multi_device' or 'internal_vpc'."
+  }
+}
+
+variable "enable_internal_alb" {
+  description = "Optional override to provision the Regional Internal HTTPS ALB, proxy-only subnet, internal SSL certificate, and Private Cloud DNS. Defaults to true when access_mode is 'internal_vpc' and false when 'multi_device'."
+  type        = bool
+  default     = null
+  nullable    = true
+}
+
+variable "enable_control_plane_iap" {
+  description = "Optional override to enable Cloud Run built-in Identity-Aware Proxy (IAP) on the Control Plane Admin Console. Defaults to true when access_mode is 'multi_device' and auth_mode is 'gcp_identity', and false otherwise."
+  type        = bool
+  default     = null
+  nullable    = true
+}
+
+variable "auth_mode" {
+  description = "Control Plane authentication mode: 'gcp_identity' (Cloud Run built-in IAP / Google Cloud Identity SSO), 'oidc_sso' (OIDC Authorization Code + PKCE SSO for Entra ID / Okta / Google OAuth with Day-0 bootstrap admin), or 'local_pilot' (standalone local email/password with optional self-registration; 'self_serve' accepted as backwards-compatible alias)."
+  type        = string
+  default     = "gcp_identity"
+
+  validation {
+    condition     = contains(["gcp_identity", "oidc_sso", "local_pilot", "self_serve"], var.auth_mode)
+    error_message = "auth_mode must be 'gcp_identity', 'oidc_sso', 'local_pilot', or 'self_serve'."
+  }
+}
+
+variable "gcp_directory_customer_id" {
+  description = "Google Workspace / Cloud Identity directory customer ID (e.g., C0xxxxxxx) for live Cloud Identity Groups API sync."
+  type        = string
+  default     = ""
+}
+
+variable "seed_mode" {
+  description = "Initial database seeding mode: 'bootstrap' (production default: zero mock spend/users, loads starter-bootstrap config), 'demo' (synthetic evaluation data), or 'none'."
+  type        = string
+  default     = "bootstrap"
+
+  validation {
+    condition     = contains(["bootstrap", "demo", "none"], var.seed_mode)
+    error_message = "seed_mode must be 'bootstrap', 'demo', or 'none'."
+  }
+}
+
+variable "bootstrap_config_file" {
+  description = "Path to declarative Day-1 starter bootstrap JSON file (relative to infra/terraform or absolute). Ignored if bootstrap_config_json is set or empty."
+  type        = string
+  default     = "../../config/starter-bootstrap.json"
+}
+
+variable "bootstrap_config_json" {
+  description = "Optional raw JSON string override for the Day-1 starter bootstrap configuration (takes precedence over bootstrap_config_file when non-empty)."
+  type        = string
+  default     = ""
+}
+
+variable "enable_console_soc_audit_viewer" {
+  description = "When true, grants control_plane_sa BigQuery READER access on ag_audit_prompts and Cloud KMS cryptoKeyDecrypter on the SOC CMEK key so org_admin/bu_admin users can inspect live Model Armor redacted SOC logs in the Admin Console. Set false for strict air-gapped SOC deployments."
+  type        = bool
+  default     = true
+}
+
+variable "bq_billing_export_table" {
+  description = "Optional BigQuery Standard Cloud Billing Export table FQN (project.dataset.gcp_billing_export_v1_...) for real Cloud Billing reconciliation in the Overview dashboard."
+  type        = string
+  default     = ""
+}
+
+variable "self_serve_allowed_domains" {
+  description = "Optional list of email domains permitted to self-register when auth_mode is 'local_pilot' or 'self_serve' (e.g., [\"corp.com\", \"partner.org\"]). Empty allows any domain."
+  type        = list(string)
+  default     = []
+}
+
+variable "self_serve_require_invite_code" {
+  description = "When true in 'local_pilot' or 'self_serve' auth_mode, mounts Secret Manager secret agy-self-serve-invite-code-<env> as SELF_SERVE_INVITE_CODE on the Control Plane to gate self-registration."
+  type        = bool
+  default     = false
+}
+
+variable "iap_access_members" {
+  description = "IAM principals granted roles/iap.httpsResourceAccessor on the Cloud Run Control Plane when IAP is enabled (e.g., [\"user:admin@corp.com\", \"domain:corp.com\"]). Never include 'allUsers' or 'allAuthenticatedUsers'."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for m in var.iap_access_members : !contains(["allUsers", "allAuthenticatedUsers"], trimspace(m))
+    ])
+    error_message = "iap_access_members must never include 'allUsers' or 'allAuthenticatedUsers'."
+  }
+}
+
 # ------------------------------------------------------------------------------
 # Networking & Internal HTTPS ALB
 # ------------------------------------------------------------------------------
@@ -108,15 +210,15 @@ variable "control_plane_image" {
 }
 
 variable "gateway_public_url" {
-  description = "Private corporate HTTPS URL for the Antigravity Gateway (used in generated MDM snippets)."
+  description = "HTTPS URL for the Antigravity Gateway (used in generated MDM snippets and Developer Portal). Leave empty to auto-resolve the deterministic Cloud Run v2 HTTPS URL in 'multi_device' mode or 'https://agy-gateway.corp.internal' in 'internal_vpc' mode."
   type        = string
-  default     = "https://agy-gateway.corp.internal"
+  default     = ""
 }
 
 variable "control_plane_public_url" {
-  description = "Private corporate HTTPS URL for the Admin Console & Top-Up Portal (linked in HTTP 429 budget errors)."
+  description = "HTTPS URL for the Admin Console & Top-Up Portal (linked in HTTP 429 budget errors). Leave empty to auto-resolve the deterministic Cloud Run v2 HTTPS URL in 'multi_device' mode or 'https://ai-portal.corp.internal' in 'internal_vpc' mode."
   type        = string
-  default     = "https://ai-portal.corp.internal"
+  default     = ""
 }
 
 # ------------------------------------------------------------------------------
@@ -135,13 +237,13 @@ variable "model_armor_location" {
 }
 
 variable "argolis_require_invoker_iam" {
-  description = "When true, keeps Cloud Run IAM invoker enforcement ON and uses X-Serverless-Authorization with zero Argolis S0 org policy overrides. When false, sets invoker_iam_disabled = true (no public IAM bindings)."
+  description = "When true (default), keeps Cloud Run IAM invoker enforcement ON and uses X-Serverless-Authorization with zero Argolis S0 org policy overrides. When false, sets invoker_iam_disabled = true (requires private VPN/VPC-SC or IAP)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "admin_user_email" {
-  description = "Optional admin user email (e.g., admin@jiratouch.altostrat.com) granted roles/run.invoker and BigQuery dataset READER roles."
+  description = "Optional admin user email (e.g., admin@corp.com) granted roles/run.invoker and BigQuery dataset READER roles."
   type        = string
   default     = ""
 }
@@ -165,24 +267,30 @@ variable "prompt_audit_retention_days" {
 }
 
 variable "idp_provider" {
-  description = "Primary enterprise IdP adapter ('entra_id' or 'gcp_cloud_identity')."
+  description = "Primary enterprise IdP adapter ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', or legacy 'self_serve')."
   type        = string
   default     = "entra_id"
 
   validation {
-    condition     = contains(["entra_id", "gcp_cloud_identity"], var.idp_provider)
-    error_message = "idp_provider must be either 'entra_id' or 'gcp_cloud_identity'."
+    condition     = contains(["entra_id", "gcp_cloud_identity", "generic_oidc", "standalone_local", "self_serve"], var.idp_provider)
+    error_message = "idp_provider must be 'entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', or 'self_serve'."
   }
 }
 
 variable "oidc_issuer_url" {
-  description = "OIDC Issuer URL (e.g., https://login.microsoftonline.com/<TENANT_ID>/v2.0 or https://accounts.google.com)."
+  description = "OIDC Issuer URL (e.g., https://login.microsoftonline.com/<TENANT_ID>/v2.0, https://accounts.google.com, or https://<ORG>.okta.com/oauth2/default)."
   type        = string
 }
 
 variable "oidc_client_id" {
   description = "OIDC Application Client ID."
   type        = string
+}
+
+variable "oidc_enforce" {
+  description = "When true (default), sets OIDC_ENFORCE=true on the Control Plane for strict cryptographic OIDC verification in production (set false for Argolis/dev E2E)."
+  type        = bool
+  default     = true
 }
 
 # ------------------------------------------------------------------------------

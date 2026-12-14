@@ -1,5 +1,6 @@
 -- Antigravity Enterprise Hierarchical Budget & IdP Control Plane Schema (PostgreSQL 16)
 -- Database: agy_control_plane
+-- Kept strictly synchronized with `apps/api/src/db/pgRepository.ts` (`PgControlPlaneRepository.init()`).
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
@@ -30,7 +31,7 @@ CREATE TABLE IF NOT EXISTS teams (
     org_id            TEXT NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
     name              TEXT NOT NULL,
     manager_email     TEXT NOT NULL,
-    litellm_team_id   TEXT UNIQUE, -- Synced LiteLLM OSS team identifier
+    litellm_team_id   TEXT UNIQUE,
     active            BOOLEAN NOT NULL DEFAULT TRUE,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -38,10 +39,11 @@ CREATE TABLE IF NOT EXISTS teams (
 
 CREATE TABLE IF NOT EXISTS users (
     user_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity')),
-    idp_subject       TEXT NOT NULL, -- Immutable Entra oid or Google sub
+    idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    idp_subject       TEXT NOT NULL, -- Immutable Entra oid, Google sub, OIDC sub, or local subject
     email             TEXT NOT NULL UNIQUE,
     display_name      TEXT,
+    password_hash     TEXT,          -- Optional scrypt password hash for Day-0 bootstrap or local_pilot (never returned in DTOs)
     org_id            TEXT NOT NULL REFERENCES organizations(org_id),
     bu_id             TEXT NOT NULL REFERENCES business_units(bu_id),
     team_id           TEXT NOT NULL REFERENCES teams(team_id),
@@ -55,17 +57,40 @@ CREATE TABLE IF NOT EXISTS users (
     UNIQUE (idp_provider, idp_subject)
 );
 
--- 2. IdP Group -> Hierarchy Auto-Mapping Rules (Entra Group Object ID or Cloud Identity Group Email)
+-- 2. Enterprise IdP Configuration & Group -> Hierarchy Auto-Mapping Rules
+CREATE TABLE IF NOT EXISTS idp_config (
+    id                             TEXT PRIMARY KEY,
+    active_provider                TEXT NOT NULL CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    entra_tenant_id                TEXT NOT NULL,
+    entra_client_id                TEXT NOT NULL,
+    entra_issuer_url               TEXT NOT NULL,
+    gcp_client_id                  TEXT NOT NULL,
+    gcp_domain                     TEXT NOT NULL,
+    gcp_customer_id                TEXT NOT NULL DEFAULT '',
+    oidc_issuer_url                TEXT NOT NULL DEFAULT '',
+    oidc_client_id                 TEXT NOT NULL DEFAULT '',
+    oidc_groups_claim              TEXT NOT NULL DEFAULT 'groups',
+    unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
+    default_team_id                TEXT,
+    allow_local_self_registration  BOOLEAN NOT NULL DEFAULT FALSE,
+    bootstrap_admin_retired        BOOLEAN NOT NULL DEFAULT FALSE,
+    sync_interval_minutes          INT NOT NULL DEFAULT 15,
+    last_sync_at                   TIMESTAMPTZ,
+    auto_offboard_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at                     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS idp_group_mappings (
     mapping_id        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity')),
-    idp_group_id      TEXT NOT NULL, -- Entra Group GUID or Google Group email
+    idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    idp_group_id      TEXT NOT NULL, -- Entra Group GUID, Google Group email, or OIDC group claim
     idp_group_name    TEXT,
     org_id            TEXT NOT NULL REFERENCES organizations(org_id),
     bu_id             TEXT NOT NULL REFERENCES business_units(bu_id),
     team_id           TEXT NOT NULL REFERENCES teams(team_id),
     assigned_role     TEXT NOT NULL DEFAULT 'developer',
     priority          INT NOT NULL DEFAULT 100, -- Lower number wins if user is in multiple mapped groups
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (idp_provider, idp_group_id)
 );
 
@@ -85,6 +110,7 @@ CREATE TABLE IF NOT EXISTS budget_policies (
         "claude-sonnet-5-5": "gemini-3.8-flash",
         "gemini-4-argon": "gemini-3.8-flash",
         "gemini-3.1-pro-preview": "gemini-3.8-flash",
+        "gemini-2.5-pro": "gemini-2.5-flash",
         "gpt-6-2-astra": "gemini-3.8-flash"
     }'::jsonb,
     temp_topup_usd          NUMERIC(12, 4) NOT NULL DEFAULT 0,
@@ -95,10 +121,58 @@ CREATE TABLE IF NOT EXISTS budget_policies (
     UNIQUE (scope_type, scope_id)
 );
 
--- 4. Issued Gateway Virtual Keys Registry (Tracks Phase 1 30d keys & Phase 2 4h ephemeral keys)
+-- 4. Model Garden Catalog & Pricing Table
+CREATE TABLE IF NOT EXISTS model_catalog (
+    model_id                   TEXT PRIMARY KEY,
+    display_name               TEXT NOT NULL,
+    provider                   TEXT NOT NULL,
+    tier                       TEXT NOT NULL,
+    enabled                    BOOLEAN NOT NULL DEFAULT TRUE,
+    input_usd_per_1m           NUMERIC(12, 6) NOT NULL,
+    output_usd_per_1m          NUMERIC(12, 6) NOT NULL,
+    cached_input_usd_per_1m    NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    thinking_output_usd_per_1m NUMERIC(12, 6) NOT NULL DEFAULT 0,
+    long_context_threshold     INT NOT NULL DEFAULT 200000,
+    long_context_multiplier    NUMERIC(6, 3) NOT NULL DEFAULT 1.0,
+    downgrade_target_model_id  TEXT,
+    updated_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 5. Operations & Guardrail Settings
+CREATE TABLE IF NOT EXISTS ops_settings (
+    id                           TEXT PRIMARY KEY,
+    model_armor_mode             TEXT NOT NULL,
+    model_armor_template_id      TEXT NOT NULL,
+    fail_closed_on_redis_error   BOOLEAN NOT NULL DEFAULT TRUE,
+    slack_webhook_url            TEXT,
+    teams_webhook_url            TEXT,
+    alert_email_recipients_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    default_reset_timezone       TEXT NOT NULL DEFAULT 'UTC',
+    gateway_public_host          TEXT NOT NULL,
+    control_plane_host           TEXT NOT NULL,
+    prompt_audit_retention_days  INT NOT NULL DEFAULT 90,
+    auto_downgrade_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+    bq_billing_export_table      TEXT,
+    updated_by                   TEXT,
+    updated_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 5b. First-Time Admin Onboarding Wizard State
+CREATE TABLE IF NOT EXISTS onboarding_state (
+    id                    TEXT PRIMARY KEY DEFAULT 'default',
+    completed             BOOLEAN NOT NULL DEFAULT FALSE,
+    current_step          INT NOT NULL DEFAULT 1,
+    steps_completed_json  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    completed_by          TEXT,
+    completed_at          TIMESTAMPTZ,
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 6. Issued Gateway Virtual Keys Registry (Tracks Phase 1 30d keys & Phase 2 4h ephemeral keys)
 CREATE TABLE IF NOT EXISTS issued_keys (
     key_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id             UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    key_prefix          TEXT NOT NULL DEFAULT 'sk-agy-****',
     litellm_key_hash    TEXT NOT NULL UNIQUE,
     key_alias           TEXT NOT NULL,
     auth_phase          TEXT NOT NULL CHECK (auth_phase IN ('phase1_portal', 'phase2_broker')),
@@ -108,7 +182,7 @@ CREATE TABLE IF NOT EXISTS issued_keys (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 5. Self-Service Manager Top-Up Approval Workflow
+-- 7. Self-Service Manager Top-Up Approval Workflow
 CREATE TABLE IF NOT EXISTS topup_requests (
     request_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     requester_user_id   UUID NOT NULL REFERENCES users(user_id),
@@ -120,45 +194,96 @@ CREATE TABLE IF NOT EXISTS topup_requests (
     status              TEXT NOT NULL DEFAULT 'pending'
                         CHECK (status IN ('pending', 'approved', 'rejected', 'expired')),
     approver_email      TEXT,
+    decision_note       TEXT,
     decided_at          TIMESTAMPTZ,
+    expires_at          TIMESTAMPTZ,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 6. Model Garden USD Pricing Cache (Synced daily from Cloud Billing Pricing Export)
-CREATE TABLE IF NOT EXISTS model_pricing_cache (
-    model_id                        TEXT PRIMARY KEY,
-    provider                        TEXT NOT NULL, -- google, anthropic, openai, xai
-    input_usd_per_1m                NUMERIC(12, 6) NOT NULL,
-    output_usd_per_1m               NUMERIC(12, 6) NOT NULL,
-    cached_input_usd_per_1m         NUMERIC(12, 6) NOT NULL DEFAULT 0,
-    thinking_output_usd_per_1m      NUMERIC(12, 6) NOT NULL DEFAULT 0,
-    long_context_threshold_tokens   INT NOT NULL DEFAULT 200000,
-    long_context_multiplier         NUMERIC(6, 3) NOT NULL DEFAULT 2.000,
-    effective_from                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+-- 8. Plane A: Metadata-only FinOps Usage Events (Zero prompt/response bodies)
+CREATE TABLE IF NOT EXISTS finops_events (
+    event_id             TEXT PRIMARY KEY,
+    request_id           TEXT NOT NULL UNIQUE,
+    trace_id             TEXT NOT NULL,
+    event_ts             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    org_id               TEXT NOT NULL,
+    bu_id                TEXT NOT NULL,
+    team_id              TEXT NOT NULL,
+    user_id              TEXT NOT NULL,
+    user_email           TEXT NOT NULL,
+    client_surface       TEXT NOT NULL,
+    requested_model      TEXT NOT NULL,
+    served_model         TEXT NOT NULL,
+    provider             TEXT NOT NULL,
+    budget_action        TEXT NOT NULL,
+    triggered_scope      TEXT,
+    was_downgraded       BOOLEAN NOT NULL DEFAULT FALSE,
+    input_tokens         INT NOT NULL DEFAULT 0,
+    cached_input_tokens  INT NOT NULL DEFAULT 0,
+    output_tokens        INT NOT NULL DEFAULT 0,
+    thinking_tokens      INT NOT NULL DEFAULT 0,
+    cost_micro_usd       BIGINT NOT NULL DEFAULT 0,
+    estimated_usd        NUMERIC(14, 6) NOT NULL DEFAULT 0,
+    cache_savings_usd    NUMERIC(14, 6) NOT NULL DEFAULT 0,
+    latency_ms           INT NOT NULL DEFAULT 0,
+    http_status          INT NOT NULL DEFAULT 200
 );
 
--- 7. Durable Budget Ledger (Audit trail for monthly rollups & Redis warm-restart recovery)
-CREATE TABLE IF NOT EXISTS budget_ledger_events (
-    event_id            BIGSERIAL PRIMARY KEY,
-    request_id          TEXT NOT NULL UNIQUE,
-    event_ts            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    org_id              TEXT NOT NULL,
-    bu_id               TEXT NOT NULL,
-    team_id             TEXT NOT NULL,
-    user_id             UUID NOT NULL,
-    requested_model     TEXT NOT NULL,
-    served_model        TEXT NOT NULL,
-    was_downgraded      BOOLEAN NOT NULL DEFAULT FALSE,
-    input_tokens        INT NOT NULL DEFAULT 0,
-    cached_tokens       INT NOT NULL DEFAULT 0,
-    output_tokens       INT NOT NULL DEFAULT 0,
-    thinking_tokens     INT NOT NULL DEFAULT 0,
-    cost_micro_usd      BIGINT NOT NULL DEFAULT 0
+-- 9. Plane B: SOC Redacted Prompt & Response Audit Events (Model Armor SDP)
+CREATE TABLE IF NOT EXISTS soc_audit_events (
+    audit_id                TEXT PRIMARY KEY,
+    request_id              TEXT NOT NULL,
+    trace_id                TEXT NOT NULL,
+    event_ts                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    user_email              TEXT NOT NULL,
+    bu_id                   TEXT NOT NULL,
+    team_id                 TEXT NOT NULL,
+    served_model            TEXT NOT NULL,
+    model_armor_verdict     TEXT NOT NULL,
+    detected_findings_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    redacted_prompt_json    TEXT NOT NULL,
+    redacted_response_text  TEXT NOT NULL,
+    client_ip_hash          TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_ledger_org_ts ON budget_ledger_events (org_id, event_ts DESC);
-CREATE INDEX IF NOT EXISTS idx_ledger_bu_ts ON budget_ledger_events (bu_id, event_ts DESC);
-CREATE INDEX IF NOT EXISTS idx_ledger_team_ts ON budget_ledger_events (team_id, event_ts DESC);
-CREATE INDEX IF NOT EXISTS idx_ledger_user_ts ON budget_ledger_events (user_id, event_ts DESC);
+-- 10. OpenTelemetry Waterfall Trace Spans
+CREATE TABLE IF NOT EXISTS trace_spans (
+    span_id          TEXT PRIMARY KEY,
+    trace_id         TEXT NOT NULL,
+    request_id       TEXT NOT NULL,
+    parent_span_id   TEXT,
+    name             TEXT NOT NULL,
+    service          TEXT NOT NULL,
+    start_offset_ms  DOUBLE PRECISION NOT NULL,
+    duration_ms      DOUBLE PRECISION NOT NULL,
+    status           TEXT NOT NULL,
+    attributes_json  JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+-- 11. Deduplicated Budget Threshold Alerts
+CREATE TABLE IF NOT EXISTS budget_alerts (
+    alert_id             TEXT PRIMARY KEY,
+    dedup_key            TEXT NOT NULL UNIQUE,
+    event_ts             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    scope_type           TEXT NOT NULL,
+    scope_id             TEXT NOT NULL,
+    scope_name           TEXT NOT NULL,
+    threshold_pct        INT NOT NULL,
+    actual_pct           DOUBLE PRECISION NOT NULL,
+    spend_usd            NUMERIC(14, 4) NOT NULL,
+    effective_limit_usd  NUMERIC(14, 4) NOT NULL,
+    requested_model      TEXT NOT NULL,
+    action_taken         TEXT NOT NULL,
+    user_email           TEXT,
+    acknowledged         BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+CREATE INDEX IF NOT EXISTS idx_pg_finops_ts ON finops_events (event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_user_ts ON finops_events (user_id, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_team_ts ON finops_events (team_id, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_bu_ts ON finops_events (bu_id, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_finops_org_ts ON finops_events (org_id, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_soc_ts ON soc_audit_events (event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
+CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_issued_keys_active ON issued_keys (user_id) WHERE revoked_at IS NULL;

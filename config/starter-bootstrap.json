@@ -1,0 +1,69 @@
+{
+  "organization": {
+    "orgId": "org-enterprise",
+    "name": "Enterprise AI Platform",
+    "costCenter": "CC-AI-PLATFORM",
+    "monthlyUsdLimit": 5000
+  },
+  "businessUnits": [
+    {
+      "buId": "bu-engineering",
+      "name": "Engineering",
+      "costCenter": "CC-ENG",
+      "monthlyUsdLimit": 3500,
+      "teams": [
+        {
+          "teamId": "team-platform",
+          "name": "Platform Engineering",
+          "managerEmail": "admin@example.com",
+          "monthlyUsdLimit": 1500
+        },
+        {
+          "teamId": "team-product",
+          "name": "Product Engineering",
+          "managerEmail": "admin@example.com",
+          "monthlyUsdLimit": 1500
+        }
+      ]
+    },
+    {
+      "buId": "bu-pilot",
+      "name": "AI Pilot",
+      "costCenter": "CC-PILOT",
+      "monthlyUsdLimit": 1500,
+      "teams": [
+        {
+          "teamId": "team-early-adopters",
+          "name": "Early Adopters",
+          "managerEmail": "admin@example.com",
+          "monthlyUsdLimit": 1000
+        }
+      ]
+    }
+  ],
+  "defaultUserPolicy": {
+    "monthlyUsdLimit": 100,
+    "dailyUsdLimit": 25,
+    "alertPct1": 70,
+    "alertPct2": 85,
+    "downgradePct": 90,
+    "hardStopPct": 100
+  },
+  "idp": {
+    "gcpDomain": "",
+    "gcpCustomerId": "",
+    "gcpClientId": "",
+    "entraTenantId": "",
+    "entraClientId": "",
+    "entraIssuerUrl": "",
+    "oidcIssuerUrl": "",
+    "oidcClientId": "",
+    "oidcGroupsClaim": "groups",
+    "unmappedUserPolicy": "deny",
+    "defaultTeamId": "team-early-adopters",
+    "allowLocalSelfRegistration": false,
+    "autoOffboardEnabled": true
+  },
+  "roleMappings": [],
+  "initialAdmins": []
+}

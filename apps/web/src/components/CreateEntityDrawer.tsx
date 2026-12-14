@@ -454,8 +454,10 @@ export function CreateEntityDrawer({
                     onChange={(e) => setIdpProvider(e.target.value as IdpProvider)}
                     className="ledger-input"
                   >
-                    <option value="entra_id">Microsoft Entra ID</option>
                     <option value="gcp_cloud_identity">Google Cloud Identity</option>
+                    <option value="entra_id">Microsoft Entra ID</option>
+                    <option value="generic_oidc">Generic OIDC SSO</option>
+                    <option value="standalone_local">Standalone Local (No IdP)</option>
                   </select>
                 </div>
               ) : (

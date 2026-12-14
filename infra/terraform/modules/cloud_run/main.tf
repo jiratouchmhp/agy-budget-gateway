@@ -1,3 +1,138 @@
+terraform {
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = ">= 6.0.0"
+    }
+    google-beta = {
+      source  = "hashicorp/google-beta"
+      version = ">= 6.0.0"
+    }
+  }
+}
+
+# ------------------------------------------------------------------------------
+# 0. Terraform-Managed Runtime Secrets (OTel Sidecar Config & Redis AUTH)
+# ------------------------------------------------------------------------------
+# Traces-only OpenTelemetry Collector config so `roles/cloudtrace.agent` alone
+# suffices without granting Cloud Monitoring metric-writer permissions.
+locals {
+  # Route 15-minute IdP sync through a Cloud Run v2 Job (invoked via Cloud Scheduler
+  # oauth_token against run.googleapis.com) in multi_device mode (gcp_identity IAP,
+  # oidc_sso, and local_pilot/self_serve cookie auth) or whenever Control Plane IAP is enabled.
+  use_idp_sync_job = var.access_mode == "multi_device" || var.enable_control_plane_iap
+
+  # Plan-time-known IAP principals (humans, groups, domains).
+  # Note: idp_sync_sa_email is bound in a dedicated `count` resource below so fresh
+  # customer deployments never hit "Invalid for_each argument" when the SA is newly created.
+  iap_human_members = toset(distinct(compact(concat(
+    var.iap_access_members,
+    var.admin_user_email != "" ? ["user:${var.admin_user_email}"] : [],
+  ))))
+
+  cors_allowed_origins = distinct(compact(concat(
+    [
+      var.control_plane_public_url,
+      var.gateway_public_url,
+    ],
+    var.access_mode == "multi_device" && var.project_number != "" ? [
+      "https://${var.control_plane_service_name}-${var.project_number}.${var.region}.run.app",
+      "https://${var.gateway_service_name}-${var.project_number}.${var.region}.run.app",
+    ] : [],
+    var.enable_test_vm ? [
+      "http://localhost:8787",
+      "http://127.0.0.1:8787",
+    ] : [],
+  )))
+
+  otel_collector_config_yaml = <<-EOT
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+    receivers:
+      otlp:
+        protocols:
+          http:
+            endpoint: 127.0.0.1:4318
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_percentage: 75
+        spike_limit_percentage: 20
+      batch:
+        send_batch_size: 200
+        timeout: 5s
+    exporters:
+      googlecloud: {}
+    service:
+      telemetry:
+        metrics:
+          level: none
+      extensions:
+        - health_check
+      pipelines:
+        traces:
+          receivers:
+            - otlp
+          processors:
+            - memory_limiter
+            - batch
+          exporters:
+            - googlecloud
+  EOT
+}
+
+resource "google_secret_manager_secret" "otel_config" {
+  project   = var.project_id
+  secret_id = "agy-otel-config-${var.environment}"
+
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_version" "otel_config" {
+  secret      = google_secret_manager_secret.otel_config.id
+  secret_data = local.otel_collector_config_yaml
+}
+
+resource "google_secret_manager_secret_iam_member" "otel_config_gateway_accessor" {
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.otel_config.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.gateway_sa_email}"
+}
+
+# Store Memorystore Redis AUTH password in Secret Manager so it never appears
+# as a plaintext environment variable in Cloud Run revision specs or audit logs.
+resource "google_secret_manager_secret" "redis_auth" {
+  project   = var.project_id
+  secret_id = "agy-redis-auth-${var.environment}"
+
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_version" "redis_auth" {
+  secret      = google_secret_manager_secret.redis_auth.id
+  secret_data = var.redis_auth_string
+}
+
+resource "google_secret_manager_secret_iam_member" "redis_auth_gateway_accessor" {
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.redis_auth.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.gateway_sa_email}"
+}
+
+resource "google_secret_manager_secret_iam_member" "redis_auth_control_plane_accessor" {
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.redis_auth.secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.control_plane_sa_email}"
+}
+
 # ------------------------------------------------------------------------------
 # 1. LiteLLM OSS Gateway (Data Plane — 3600s SSE Timeout, OTel Sidecar)
 # ------------------------------------------------------------------------------
@@ -6,17 +141,14 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
   name     = var.gateway_service_name
   location = var.region
 
-  # Keep INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER so the gateway is NEVER reachable
-  # from the public internet — only via the corporate private Internal HTTPS ALB.
-  ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
-
-  # When argolis_require_invoker_iam is true, Cloud Run IAM invoker stays enforced
-  # and callers pass a Google OIDC identity token in `X-Serverless-Authorization`
-  # while keeping `Authorization: Bearer <litellm-virtual-key>` intact (zero S0 overrides).
-  # When false (customer prod behind VPN/VPC-SC), `invoker_iam_disabled = true` avoids
-  # ever adding a public unauthenticated IAM policy binding.
-  invoker_iam_disabled = !var.argolis_require_invoker_iam
-  custom_audiences     = [var.gateway_public_url]
+  # In 'multi_device' mode, INGRESS_TRAFFIC_ALL lets macOS/Windows/Linux laptops
+  # connect directly over Google-trusted HTTPS with bearer virtual API keys
+  # (invoker_iam_disabled = true, zero allUsers IAM bindings).
+  # In 'internal_vpc' mode, INGRESS_TRAFFIC_INTERNAL_ONLY restricts traffic strictly
+  # to the Regional Internal HTTPS ALB (INTERNAL_MANAGED) and private VPC egress.
+  ingress              = var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
+  invoker_iam_disabled = var.access_mode == "multi_device" ? true : !var.argolis_require_invoker_iam
+  custom_audiences     = compact([var.gateway_public_url])
 
   template {
     service_account = var.gateway_sa_email
@@ -35,9 +167,21 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
       egress = "PRIVATE_RANGES_ONLY"
     }
 
+    volumes {
+      name = "otel-config"
+      secret {
+        secret = google_secret_manager_secret.otel_config.secret_id
+        items {
+          version = "latest"
+          path    = "config.yaml"
+        }
+      }
+    }
+
     containers {
-      name  = "litellm-gateway"
-      image = var.gateway_image
+      name       = "litellm-gateway"
+      image      = var.gateway_image
+      depends_on = ["otel-collector"]
 
       ports {
         container_port = 8080
@@ -49,6 +193,28 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
           memory = "8Gi"
         }
         cpu_idle = false
+      }
+
+      # Generous startup window for cold Cloud SQL Prisma schema push + multi-worker boot.
+      startup_probe {
+        http_get {
+          path = "/health/liveliness"
+          port = 8080
+        }
+        initial_delay_seconds = 15
+        period_seconds        = 10
+        timeout_seconds       = 5
+        failure_threshold     = 24
+      }
+
+      liveness_probe {
+        http_get {
+          path = "/health/liveliness"
+          port = 8080
+        }
+        period_seconds    = 30
+        timeout_seconds   = 5
+        failure_threshold = 3
       }
 
       env {
@@ -91,7 +257,7 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         name = "PGPASSWORD"
         value_source {
           secret_key_ref {
-            secret  = var.secret_ids["agy-pg-password"]
+            secret  = var.gateway_secret_ids["agy-pg-password"]
             version = "latest"
           }
         }
@@ -105,8 +271,13 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         value = tostring(var.redis_port)
       }
       env {
-        name  = "REDIS_PASSWORD"
-        value = var.redis_auth_string
+        name = "REDIS_PASSWORD"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.redis_auth.secret_id
+            version = "latest"
+          }
+        }
       }
       env {
         name  = "REDIS_SSL"
@@ -115,6 +286,10 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
       env {
         name  = "REDIS_CA_CERT"
         value = var.redis_server_ca_cert
+      }
+      env {
+        name  = "REDIS_SSL_CA_CERTS"
+        value = "/tmp/redis-ca.pem"
       }
       env {
         name  = "BUDGET_ALERTS_TOPIC"
@@ -140,7 +315,7 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         name = "LITELLM_MASTER_KEY"
         value_source {
           secret_key_ref {
-            secret  = var.secret_ids["agy-litellm-master-key"]
+            secret  = var.gateway_secret_ids["agy-litellm-master-key"]
             version = "latest"
           }
         }
@@ -149,21 +324,60 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         name = "LITELLM_SALT_KEY"
         value_source {
           secret_key_ref {
-            secret  = var.secret_ids["agy-litellm-salt-key"]
+            secret  = var.gateway_secret_ids["agy-litellm-salt-key"]
             version = "latest"
           }
         }
       }
       env {
+        name  = "OTEL_EXPORTER"
+        value = "otlp_http"
+      }
+      env {
         name  = "OTEL_EXPORTER_OTLP_ENDPOINT"
         value = "http://127.0.0.1:4318"
+      }
+      env {
+        name  = "OTEL_EXPORTER_OTLP_PROTOCOL"
+        value = "http/protobuf"
+      }
+      env {
+        name  = "OTEL_SERVICE_NAME"
+        value = var.gateway_service_name
       }
     }
 
     # OpenTelemetry Collector sidecar -> Google Cloud Trace (prompt bodies excluded)
     containers {
       name  = "otel-collector"
-      image = "us-docker.pkg.dev/cloud-ops-agents-artifacts/google-cloud-opentelemetry-collector/otelcol-google:latest"
+      image = "us-docker.pkg.dev/cloud-ops-agents-artifacts/google-cloud-opentelemetry-collector/otelcol-google:0.166.0"
+      args  = ["--config=/etc/otelcol-google/config.yaml"]
+
+      volume_mounts {
+        name       = "otel-config"
+        mount_path = "/etc/otelcol-google"
+      }
+
+      startup_probe {
+        http_get {
+          path = "/"
+          port = 13133
+        }
+        initial_delay_seconds = 2
+        period_seconds        = 5
+        timeout_seconds       = 3
+        failure_threshold     = 12
+      }
+
+      liveness_probe {
+        http_get {
+          path = "/"
+          port = 13133
+        }
+        period_seconds    = 30
+        timeout_seconds   = 5
+        failure_threshold = 3
+      }
 
       resources {
         limits = {
@@ -173,6 +387,13 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
       }
     }
   }
+
+  depends_on = [
+    google_secret_manager_secret_version.otel_config,
+    google_secret_manager_secret_iam_member.otel_config_gateway_accessor,
+    google_secret_manager_secret_version.redis_auth,
+    google_secret_manager_secret_iam_member.redis_auth_gateway_accessor,
+  ]
 }
 
 # Explicit least-privilege Cloud Run invoker bindings for the LiteLLM Gateway.
@@ -205,13 +426,23 @@ resource "google_cloud_run_v2_service_iam_member" "gateway_admin_invoker" {
 # ------------------------------------------------------------------------------
 # 2. Control Plane API + Compiled React Admin UI & Developer Portal
 # ------------------------------------------------------------------------------
+# Ensure Google's IAP service agent exists before enabling Cloud Run IAP or granting
+# roles/run.invoker to it on fresh customer projects.
+resource "google_project_service_identity" "iap_sa" {
+  count    = var.enable_control_plane_iap ? 1 : 0
+  provider = google-beta
+  project  = var.project_id
+  service  = "iap.googleapis.com"
+}
+
 resource "google_cloud_run_v2_service" "control_plane" {
   project              = var.project_id
   name                 = var.control_plane_service_name
   location             = var.region
-  ingress              = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
-  invoker_iam_disabled = !var.argolis_require_invoker_iam
-  custom_audiences     = [var.control_plane_public_url]
+  ingress              = var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
+  iap_enabled          = var.enable_control_plane_iap
+  invoker_iam_disabled = var.enable_control_plane_iap ? false : (var.access_mode == "multi_device" ? true : !var.argolis_require_invoker_iam)
+  custom_audiences     = compact([var.control_plane_public_url])
 
   template {
     service_account = var.control_plane_sa_email
@@ -222,12 +453,15 @@ resource "google_cloud_run_v2_service" "control_plane" {
       max_instance_count = 5
     }
 
+    # ALL_TRAFFIC ensures calls to LITELLM_INTERNAL_URL (*.a.run.app) traverse
+    # agy_subnet via Private Google Access and satisfy litellm_gateway's internal
+    # ingress restriction, while external OIDC endpoints egress via Cloud NAT.
     vpc_access {
       network_interfaces {
         network    = var.vpc_name
         subnetwork = var.subnet_name
       }
-      egress = "PRIVATE_RANGES_ONLY"
+      egress = "ALL_TRAFFIC"
     }
 
     containers {
@@ -243,6 +477,27 @@ resource "google_cloud_run_v2_service" "control_plane" {
           cpu    = "2"
           memory = "2Gi"
         }
+      }
+
+      startup_probe {
+        http_get {
+          path = "/healthz"
+          port = 8080
+        }
+        initial_delay_seconds = 5
+        period_seconds        = 5
+        timeout_seconds       = 5
+        failure_threshold     = 18
+      }
+
+      liveness_probe {
+        http_get {
+          path = "/healthz"
+          port = 8080
+        }
+        period_seconds    = 30
+        timeout_seconds   = 5
+        failure_threshold = 3
       }
 
       env {
@@ -262,8 +517,56 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = var.region
       }
       env {
+        name  = "AUTH_MODE"
+        value = var.auth_mode
+      }
+      env {
+        name  = "SEED_MODE"
+        value = var.seed_mode
+      }
+      env {
+        name  = "BOOTSTRAP_CONFIG_JSON"
+        value = var.bootstrap_config_json
+      }
+      env {
+        name  = "BOOTSTRAP_ADMIN_EMAIL"
+        value = var.admin_user_email
+      }
+      env {
+        name  = "ENABLE_GATEWAY_SIMULATOR"
+        value = "false"
+      }
+      env {
         name  = "IDP_PROVIDER"
         value = var.idp_provider
+      }
+      env {
+        name  = "GCP_DIRECTORY_CUSTOMER_ID"
+        value = var.gcp_directory_customer_id
+      }
+      env {
+        name  = "OIDC_ENFORCE"
+        value = var.oidc_enforce ? "true" : "false"
+      }
+      env {
+        name  = "OIDC_ALLOWED_SERVICE_ACCOUNTS"
+        value = var.idp_sync_sa_email
+      }
+      env {
+        name  = "CORS_ALLOWED_ORIGINS"
+        value = join(",", local.cors_allowed_origins)
+      }
+      env {
+        name  = "TRUST_IAP_HEADERS"
+        value = var.enable_control_plane_iap ? "true" : "false"
+      }
+      env {
+        name  = "SYNC_PUBLIC_HOSTS_FROM_ENV"
+        value = "true"
+      }
+      env {
+        name  = "CORP_CA_CERT_PATH"
+        value = var.access_mode == "multi_device" ? "" : "/etc/antigravity/corp-ca.pem"
       }
       env {
         name  = "OIDC_ISSUER_URL"
@@ -277,7 +580,7 @@ resource "google_cloud_run_v2_service" "control_plane" {
         name = "OIDC_CLIENT_SECRET"
         value_source {
           secret_key_ref {
-            secret  = var.secret_ids["agy-oidc-client-secret"]
+            secret  = var.control_plane_secret_ids["agy-oidc-client-secret"]
             version = "latest"
           }
         }
@@ -288,13 +591,13 @@ resource "google_cloud_run_v2_service" "control_plane" {
       }
       env {
         name  = "LITELLM_IAM_AUDIENCE"
-        value = var.argolis_require_invoker_iam ? google_cloud_run_v2_service.litellm_gateway.uri : ""
+        value = (var.access_mode == "multi_device" || !var.argolis_require_invoker_iam) ? "" : google_cloud_run_v2_service.litellm_gateway.uri
       }
       env {
         name = "LITELLM_MASTER_KEY"
         value_source {
           secret_key_ref {
-            secret  = var.secret_ids["agy-litellm-master-key"]
+            secret  = var.control_plane_secret_ids["agy-litellm-master-key"]
             version = "latest"
           }
         }
@@ -323,7 +626,7 @@ resource "google_cloud_run_v2_service" "control_plane" {
         name = "PGPASSWORD"
         value_source {
           secret_key_ref {
-            secret  = var.secret_ids["agy-pg-password"]
+            secret  = var.control_plane_secret_ids["agy-pg-password"]
             version = "latest"
           }
         }
@@ -337,8 +640,13 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = tostring(var.redis_port)
       }
       env {
-        name  = "REDIS_PASSWORD"
-        value = var.redis_auth_string
+        name = "REDIS_PASSWORD"
+        value_source {
+          secret_key_ref {
+            secret  = google_secret_manager_secret.redis_auth.secret_id
+            version = "latest"
+          }
+        }
       }
       env {
         name  = "REDIS_SSL"
@@ -357,6 +665,22 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = var.finops_table_fqn
       }
       env {
+        name  = "BQ_SOC_AUDIT_TABLE"
+        value = var.enable_console_soc_audit_viewer ? var.soc_audit_table_fqn : ""
+      }
+      env {
+        name  = "BQ_BILLING_EXPORT_TABLE"
+        value = var.bq_billing_export_table
+      }
+      env {
+        name  = "MODEL_ARMOR_TEMPLATE_ID"
+        value = var.model_armor_template_id
+      }
+      env {
+        name  = "MODEL_ARMOR_LOCATION"
+        value = var.model_armor_location != "" ? var.model_armor_location : var.region
+      }
+      env {
         name  = "GATEWAY_PUBLIC_HOST"
         value = var.gateway_public_url
       }
@@ -364,8 +688,80 @@ resource "google_cloud_run_v2_service" "control_plane" {
         name  = "CONTROL_PLANE_HOST"
         value = var.control_plane_public_url
       }
+      env {
+        name  = "SELF_SERVE_ALLOWED_DOMAINS"
+        value = join(",", var.self_serve_allowed_domains)
+      }
+      env {
+        name = "SESSION_SECRET"
+        value_source {
+          secret_key_ref {
+            secret  = var.control_plane_secret_ids["agy-session-secret"]
+            version = "latest"
+          }
+        }
+      }
+      env {
+        name = "BOOTSTRAP_ADMIN_PASSWORD"
+        value_source {
+          secret_key_ref {
+            secret  = var.control_plane_secret_ids["agy-bootstrap-admin-password"]
+            version = "latest"
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = var.self_serve_require_invite_code ? [1] : []
+        content {
+          name = "SELF_SERVE_INVITE_CODE"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-self-serve-invite-code"]
+              version = "latest"
+            }
+          }
+        }
+      }
     }
   }
+
+  depends_on = [
+    google_secret_manager_secret_version.redis_auth,
+    google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
+    google_project_service_identity.iap_sa,
+  ]
+}
+
+# Grant Google's IAP service agent roles/run.invoker on Control Plane when IAP is enabled.
+resource "google_cloud_run_v2_service_iam_member" "control_plane_iap_invoker" {
+  count    = var.enable_control_plane_iap ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.control_plane.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.project_number != "" ? "service-${var.project_number}@gcp-sa-iap.iam.gserviceaccount.com" : google_project_service_identity.iap_sa[0].email}"
+
+  depends_on = [google_project_service_identity.iap_sa]
+}
+
+# Grant roles/iap.httpsResourceAccessor to configured human/group/domain principals.
+resource "google_iap_web_cloud_run_service_iam_member" "control_plane_iap_accessors" {
+  for_each               = var.enable_control_plane_iap ? local.iap_human_members : toset([])
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.control_plane.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = each.value
+}
+
+# Grant roles/iap.httpsResourceAccessor to Cloud Scheduler's IdP sync SA when IAP is enabled.
+resource "google_iap_web_cloud_run_service_iam_member" "control_plane_iap_idp_sync_accessor" {
+  count                  = var.enable_control_plane_iap ? 1 : 0
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.control_plane.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = "serviceAccount:${var.idp_sync_sa_email}"
 }
 
 # Explicit least-privilege Cloud Run invoker bindings for the Control Plane.
@@ -396,11 +792,178 @@ resource "google_cloud_run_v2_service_iam_member" "control_plane_admin_invoker" 
 }
 
 # ------------------------------------------------------------------------------
-# 3. Cloud Scheduler — Automated 15-Minute Entra ID / Cloud Identity Offboarding
+# 3. Cloud Scheduler + Cloud Run Job — Automated 15-Minute IdP Offboarding Sync
 # ------------------------------------------------------------------------------
-# Calls POST /api/v1/identity/sync with an OIDC token signed by `idp_sync_sa`.
-# NOTE: In strict VPC-SC perimeters where Cloud Scheduler cannot invoke *.run.app
-# directly, route this job through a Cloud Run Job or private Internal ALB endpoint.
+# In `multi_device` mode (`gcp_identity` IAP, `oidc_sso`, and `local_pilot`/`self_serve`
+# session auth) or whenever Cloud Run IAP is enabled, route Cloud Scheduler to a dedicated
+# Cloud Run v2 Job via `oauth_token` against `run.googleapis.com`. This avoids
+# IAP/session-auth conflicts on *.run.app while remaining 100% compatible with
+# strict OIDC_ENFORCE=true and VPC Service Controls.
+resource "google_cloud_run_v2_job" "idp_directory_sync" {
+  count               = local.use_idp_sync_job ? 1 : 0
+  project             = var.project_id
+  name                = "agy-idp-directory-sync-job-${var.environment}"
+  location            = var.region
+  deletion_protection = false
+
+  template {
+    task_count = 1
+
+    template {
+      service_account = var.control_plane_sa_email
+      timeout         = "180s"
+      max_retries     = 1
+
+      vpc_access {
+        network_interfaces {
+          network    = var.vpc_name
+          subnetwork = var.subnet_name
+        }
+        egress = "ALL_TRAFFIC"
+      }
+
+      containers {
+        image   = var.control_plane_image
+        command = ["node", "apps/api/dist/idpSyncJob.js"]
+
+        resources {
+          limits = {
+            cpu    = "1"
+            memory = "1Gi"
+          }
+        }
+
+        env {
+          name  = "NODE_ENV"
+          value = "production"
+        }
+        env {
+          name  = "GCP_PROJECT_ID"
+          value = var.project_id
+        }
+        env {
+          name  = "GCP_REGION"
+          value = var.region
+        }
+        env {
+          name  = "IDP_PROVIDER"
+          value = var.idp_provider
+        }
+        env {
+          name  = "GCP_DIRECTORY_CUSTOMER_ID"
+          value = var.gcp_directory_customer_id
+        }
+        env {
+          name  = "BOOTSTRAP_ADMIN_EMAIL"
+          value = var.admin_user_email
+        }
+        env {
+          name  = "OIDC_ISSUER_URL"
+          value = var.oidc_issuer_url
+        }
+        env {
+          name  = "OIDC_CLIENT_ID"
+          value = var.oidc_client_id
+        }
+        env {
+          name = "OIDC_CLIENT_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-oidc-client-secret"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "LITELLM_INTERNAL_URL"
+          value = google_cloud_run_v2_service.litellm_gateway.uri
+        }
+        env {
+          name  = "LITELLM_IAM_AUDIENCE"
+          value = (var.access_mode == "multi_device" || !var.argolis_require_invoker_iam) ? "" : google_cloud_run_v2_service.litellm_gateway.uri
+        }
+        env {
+          name = "LITELLM_MASTER_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-litellm-master-key"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "PGHOST"
+          value = var.cloud_sql_private_ip
+        }
+        env {
+          name  = "PGPORT"
+          value = "5432"
+        }
+        env {
+          name  = "PGDATABASE"
+          value = var.control_plane_db_name
+        }
+        env {
+          name  = "PGUSER"
+          value = var.pg_user
+        }
+        env {
+          name  = "PGSSLMODE"
+          value = "require"
+        }
+        env {
+          name = "PGPASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-pg-password"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "REDIS_HOST"
+          value = var.redis_host
+        }
+        env {
+          name  = "REDIS_PORT"
+          value = tostring(var.redis_port)
+        }
+        env {
+          name = "REDIS_PASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.redis_auth.secret_id
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "REDIS_SSL"
+          value = "true"
+        }
+        env {
+          name  = "REDIS_CA_CERT"
+          value = var.redis_server_ca_cert
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_secret_manager_secret_version.redis_auth,
+    google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
+  ]
+}
+
+resource "google_cloud_run_v2_job_iam_member" "idp_sync_job_invoker" {
+  count    = local.use_idp_sync_job ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_job.idp_directory_sync[0].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.idp_sync_sa_email}"
+}
+
 resource "google_cloud_scheduler_job" "idp_directory_sync" {
   project          = var.project_id
   region           = var.region
@@ -416,20 +979,312 @@ resource "google_cloud_scheduler_job" "idp_directory_sync" {
 
   http_target {
     http_method = "POST"
-    uri         = "${google_cloud_run_v2_service.control_plane.uri}/api/v1/identity/sync"
+    uri         = local.use_idp_sync_job ? "https://run.googleapis.com/v2/projects/${var.project_id}/locations/${var.region}/jobs/${google_cloud_run_v2_job.idp_directory_sync[0].name}:run" : "${google_cloud_run_v2_service.control_plane.uri}/api/v1/identity/sync"
     headers = {
       "Content-Type" = "application/json"
     }
-    body = base64encode(jsonencode({
+    body = local.use_idp_sync_job ? base64encode("{}") : base64encode(jsonencode({
       source   = "cloud_scheduler"
       provider = var.idp_provider
     }))
 
-    oidc_token {
-      service_account_email = var.idp_sync_sa_email
-      audience              = google_cloud_run_v2_service.control_plane.uri
+    dynamic "oauth_token" {
+      for_each = local.use_idp_sync_job ? [1] : []
+      content {
+        service_account_email = var.idp_sync_sa_email
+        scope                 = "https://www.googleapis.com/auth/cloud-platform"
+      }
+    }
+
+    dynamic "oidc_token" {
+      for_each = local.use_idp_sync_job ? [] : [1]
+      content {
+        service_account_email = var.idp_sync_sa_email
+        audience              = google_cloud_run_v2_service.control_plane.uri
+      }
     }
   }
 
-  depends_on = [google_cloud_run_v2_service_iam_member.control_plane_idp_sync_invoker]
+  depends_on = [
+    google_cloud_run_v2_service_iam_member.control_plane_idp_sync_invoker,
+    google_iap_web_cloud_run_service_iam_member.control_plane_iap_idp_sync_accessor,
+    google_cloud_run_v2_job_iam_member.idp_sync_job_invoker,
+  ]
+}
+
+# ------------------------------------------------------------------------------
+# 4. On-Demand Cloud Run Job — Clean Bootstrap Reset (Purge Demo & Re-Bootstrap)
+# ------------------------------------------------------------------------------
+# Operators can cleanly purge legacy demo rows from `agy_control_plane` and
+# re-apply the declarative starter bootstrap config anytime without touching
+# the `litellm` database or any non-`agy-*` resources:
+#   gcloud run jobs execute agy-bootstrap-reset-job-<env> --region=<region> --wait
+resource "google_cloud_run_v2_job" "bootstrap_reset" {
+  project             = var.project_id
+  name                = "agy-bootstrap-reset-job-${var.environment}"
+  location            = var.region
+  deletion_protection = false
+
+  template {
+    task_count = 1
+
+    template {
+      service_account = var.control_plane_sa_email
+      timeout         = "300s"
+      max_retries     = 0
+
+      vpc_access {
+        network_interfaces {
+          network    = var.vpc_name
+          subnetwork = var.subnet_name
+        }
+        egress = "ALL_TRAFFIC"
+      }
+
+      containers {
+        image   = var.control_plane_image
+        command = ["node", "apps/api/dist/bootstrapResetJob.js"]
+
+        resources {
+          limits = {
+            cpu    = "1"
+            memory = "1Gi"
+          }
+        }
+
+        env {
+          name  = "NODE_ENV"
+          value = "production"
+        }
+        env {
+          name  = "GCP_PROJECT_ID"
+          value = var.project_id
+        }
+        env {
+          name  = "GCP_REGION"
+          value = var.region
+        }
+        env {
+          name  = "AUTH_MODE"
+          value = var.auth_mode
+        }
+        env {
+          name  = "SEED_MODE"
+          value = var.seed_mode
+        }
+        env {
+          name  = "BOOTSTRAP_CONFIG_JSON"
+          value = var.bootstrap_config_json
+        }
+        env {
+          name  = "BOOTSTRAP_ADMIN_EMAIL"
+          value = var.admin_user_email
+        }
+        env {
+          name  = "ENABLE_GATEWAY_SIMULATOR"
+          value = "false"
+        }
+        env {
+          name  = "IDP_PROVIDER"
+          value = var.idp_provider
+        }
+        env {
+          name  = "GCP_DIRECTORY_CUSTOMER_ID"
+          value = var.gcp_directory_customer_id
+        }
+        env {
+          name  = "OIDC_ENFORCE"
+          value = var.oidc_enforce ? "true" : "false"
+        }
+        env {
+          name  = "OIDC_ALLOWED_SERVICE_ACCOUNTS"
+          value = var.idp_sync_sa_email
+        }
+        env {
+          name  = "CORS_ALLOWED_ORIGINS"
+          value = join(",", local.cors_allowed_origins)
+        }
+        env {
+          name  = "TRUST_IAP_HEADERS"
+          value = var.enable_control_plane_iap ? "true" : "false"
+        }
+        env {
+          name  = "SYNC_PUBLIC_HOSTS_FROM_ENV"
+          value = "true"
+        }
+        env {
+          name  = "CORP_CA_CERT_PATH"
+          value = var.access_mode == "multi_device" ? "" : "/etc/antigravity/corp-ca.pem"
+        }
+        env {
+          name  = "OIDC_ISSUER_URL"
+          value = var.oidc_issuer_url
+        }
+        env {
+          name  = "OIDC_CLIENT_ID"
+          value = var.oidc_client_id
+        }
+        env {
+          name = "OIDC_CLIENT_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-oidc-client-secret"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "LITELLM_INTERNAL_URL"
+          value = google_cloud_run_v2_service.litellm_gateway.uri
+        }
+        env {
+          name  = "LITELLM_IAM_AUDIENCE"
+          value = (var.access_mode == "multi_device" || !var.argolis_require_invoker_iam) ? "" : google_cloud_run_v2_service.litellm_gateway.uri
+        }
+        env {
+          name = "LITELLM_MASTER_KEY"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-litellm-master-key"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "PGHOST"
+          value = var.cloud_sql_private_ip
+        }
+        env {
+          name  = "PGPORT"
+          value = "5432"
+        }
+        env {
+          name  = "PGDATABASE"
+          value = var.control_plane_db_name
+        }
+        env {
+          name  = "PGUSER"
+          value = var.pg_user
+        }
+        env {
+          name  = "PGSSLMODE"
+          value = "require"
+        }
+        env {
+          name = "PGPASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-pg-password"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "REDIS_HOST"
+          value = var.redis_host
+        }
+        env {
+          name  = "REDIS_PORT"
+          value = tostring(var.redis_port)
+        }
+        env {
+          name = "REDIS_PASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.redis_auth.secret_id
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name  = "REDIS_SSL"
+          value = "true"
+        }
+        env {
+          name  = "REDIS_CA_CERT"
+          value = var.redis_server_ca_cert
+        }
+        env {
+          name  = "BUDGET_ALERTS_TOPIC"
+          value = var.budget_alerts_topic_id
+        }
+        env {
+          name  = "BQ_FINOPS_TABLE"
+          value = var.finops_table_fqn
+        }
+        env {
+          name  = "BQ_SOC_AUDIT_TABLE"
+          value = var.enable_console_soc_audit_viewer ? var.soc_audit_table_fqn : ""
+        }
+        env {
+          name  = "BQ_BILLING_EXPORT_TABLE"
+          value = var.bq_billing_export_table
+        }
+        env {
+          name  = "MODEL_ARMOR_TEMPLATE_ID"
+          value = var.model_armor_template_id
+        }
+        env {
+          name  = "MODEL_ARMOR_LOCATION"
+          value = var.model_armor_location != "" ? var.model_armor_location : var.region
+        }
+        env {
+          name  = "GATEWAY_PUBLIC_HOST"
+          value = var.gateway_public_url
+        }
+        env {
+          name  = "CONTROL_PLANE_HOST"
+          value = var.control_plane_public_url
+        }
+        env {
+          name  = "SELF_SERVE_ALLOWED_DOMAINS"
+          value = join(",", var.self_serve_allowed_domains)
+        }
+        env {
+          name = "SESSION_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-session-secret"]
+              version = "latest"
+            }
+          }
+        }
+        env {
+          name = "BOOTSTRAP_ADMIN_PASSWORD"
+          value_source {
+            secret_key_ref {
+              secret  = var.control_plane_secret_ids["agy-bootstrap-admin-password"]
+              version = "latest"
+            }
+          }
+        }
+        dynamic "env" {
+          for_each = var.self_serve_require_invite_code ? [1] : []
+          content {
+            name = "SELF_SERVE_INVITE_CODE"
+            value_source {
+              secret_key_ref {
+                secret  = var.control_plane_secret_ids["agy-self-serve-invite-code"]
+                version = "latest"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  depends_on = [
+    google_secret_manager_secret_version.redis_auth,
+    google_secret_manager_secret_iam_member.redis_auth_control_plane_accessor,
+  ]
+}
+
+resource "google_cloud_run_v2_job_iam_member" "bootstrap_reset_admin_invoker" {
+  count    = var.admin_user_email != "" ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_job.bootstrap_reset.name
+  role     = "roles/run.invoker"
+  member   = "user:${var.admin_user_email}"
 }

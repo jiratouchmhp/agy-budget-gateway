@@ -27,12 +27,36 @@ provider "google-beta" {
   region  = var.region
 }
 
+data "google_project" "current" {
+  project_id = var.project_id
+}
+
 locals {
   gateway_service_name       = "agy-litellm-gateway-${var.environment}"
   control_plane_service_name = "agy-control-plane-${var.environment}"
+
+  effective_enable_internal_alb = var.enable_internal_alb != null ? var.enable_internal_alb : (var.access_mode == "internal_vpc")
+  effective_enable_cp_iap       = var.enable_control_plane_iap != null ? var.enable_control_plane_iap : (var.access_mode == "multi_device" && var.auth_mode == "gcp_identity")
+
+  bootstrap_config_resolved_path = var.bootstrap_config_file == "" ? "" : (
+    startswith(var.bootstrap_config_file, "/") ? var.bootstrap_config_file : "${path.module}/${var.bootstrap_config_file}"
+  )
+  effective_bootstrap_config_json = trimspace(var.bootstrap_config_json) != "" ? trimspace(var.bootstrap_config_json) : (
+    local.bootstrap_config_resolved_path == "" ? "" : (
+      fileexists(local.bootstrap_config_resolved_path) ? jsonencode(jsondecode(file(local.bootstrap_config_resolved_path))) : (
+        var.bootstrap_config_file == "../../config/starter-bootstrap.json" ? "" : jsonencode(jsondecode(file(local.bootstrap_config_resolved_path)))
+      )
+    )
+  )
+
+  default_gateway_url = var.access_mode == "multi_device" ? "https://${local.gateway_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://agy-gateway.corp.internal"
+  default_cp_url      = var.access_mode == "multi_device" ? "https://${local.control_plane_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://ai-portal.corp.internal"
+
+  effective_gateway_public_url       = var.gateway_public_url != "" ? var.gateway_public_url : local.default_gateway_url
+  effective_control_plane_public_url = var.control_plane_public_url != "" ? var.control_plane_public_url : local.default_cp_url
 }
 
-# 1. Private VPC, Subnet, Cloud NAT, IAP Firewall, PSA Peering & Internal HTTPS ALB
+# 1. Private VPC, Subnet, Cloud NAT, IAP Firewall, PSA Peering & Optional Internal HTTPS ALB
 module "networking" {
   source = "./modules/networking"
 
@@ -41,8 +65,11 @@ module "networking" {
   environment                      = var.environment
   vpc_cidr                         = var.vpc_cidr
   proxy_only_subnet_cidr           = var.proxy_only_subnet_cidr
+  enable_internal_alb              = local.effective_enable_internal_alb
   gateway_service_name             = local.gateway_service_name
   control_plane_service_name       = local.control_plane_service_name
+  gateway_public_url               = local.effective_gateway_public_url
+  control_plane_public_url         = local.effective_control_plane_public_url
   internal_alb_ssl_certificate_id  = var.internal_alb_ssl_certificate_id
   create_self_signed_internal_cert = var.create_self_signed_internal_cert
 }
@@ -51,10 +78,12 @@ module "networking" {
 module "security" {
   source = "./modules/security"
 
-  project_id     = var.project_id
-  region         = var.region
-  environment    = var.environment
-  enable_test_vm = var.enable_test_vm
+  project_id                      = var.project_id
+  region                          = var.region
+  environment                     = var.environment
+  enable_test_vm                  = var.enable_test_vm
+  admin_user_email                = var.admin_user_email
+  enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
 }
 
 # 3. Cloud SQL PostgreSQL 16 & Memorystore Redis 7.2
@@ -68,7 +97,7 @@ module "data" {
   pg_tier               = var.pg_tier
   pg_availability_type  = var.pg_availability_type
   pg_user               = var.pg_user
-  pg_password_secret_id = module.security.secret_ids["agy-pg-password"]
+  pg_password_secret_id = lookup(module.security.secret_ids, "agy-pg-password", "agy-pg-password-${var.environment}")
   deletion_protection   = var.pg_deletion_protection
   redis_tier            = var.redis_tier
   redis_memory_size_gb  = var.redis_memory_size_gb
@@ -78,57 +107,72 @@ module "data" {
 module "observability" {
   source = "./modules/observability"
 
-  project_id                  = var.project_id
-  region                      = var.region
-  environment                 = var.environment
-  gateway_sa_email            = module.security.gateway_sa_email
-  control_plane_sa_email      = module.security.control_plane_sa_email
-  finops_viewer_group_email   = var.finops_viewer_group_email
-  soc_audit_group_email       = var.soc_audit_group_email
-  admin_user_email            = var.admin_user_email
-  soc_audit_cmek_key_id       = module.security.soc_audit_cmek_key_id
-  prompt_audit_retention_days = var.prompt_audit_retention_days
+  project_id                      = var.project_id
+  region                          = var.region
+  environment                     = var.environment
+  gateway_sa_email                = module.security.gateway_sa_email
+  control_plane_sa_email          = module.security.control_plane_sa_email
+  finops_viewer_group_email       = var.finops_viewer_group_email
+  soc_audit_group_email           = var.soc_audit_group_email
+  admin_user_email                = var.admin_user_email
+  soc_audit_cmek_key_id           = module.security.soc_audit_cmek_key_id
+  prompt_audit_retention_days     = var.prompt_audit_retention_days
+  enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
 }
 
-# 5. Cloud Run Services (LiteLLM Gateway + OTel Sidecar, Control Plane) & IdP Sync Scheduler
+# 5. Cloud Run Services (LiteLLM Gateway + OTel Sidecar, Control Plane) & IdP Sync / Bootstrap Reset Jobs
 module "cloud_run" {
   source = "./modules/cloud_run"
 
-  project_id                  = var.project_id
-  region                      = var.region
-  environment                 = var.environment
-  vpc_name                    = module.networking.vpc_name
-  subnet_name                 = module.networking.subnet_name
-  gateway_service_name        = local.gateway_service_name
-  control_plane_service_name  = local.control_plane_service_name
-  gateway_image               = var.gateway_image
-  control_plane_image         = var.control_plane_image
-  gateway_sa_email            = module.security.gateway_sa_email
-  control_plane_sa_email      = module.security.control_plane_sa_email
-  idp_sync_sa_email           = module.security.idp_sync_sa_email
-  secret_ids                  = module.security.secret_ids
-  cloud_sql_private_ip        = module.data.cloud_sql_private_ip
-  litellm_db_name             = module.data.litellm_db_name
-  control_plane_db_name       = module.data.control_plane_db_name
-  pg_user                     = module.data.pg_user_name
-  redis_host                  = module.data.redis_host
-  redis_port                  = module.data.redis_port
-  redis_auth_string           = module.data.redis_auth_string
-  redis_server_ca_cert        = module.data.redis_server_ca_cert
-  model_armor_template_id     = var.model_armor_template_id
-  model_armor_location        = var.model_armor_location
-  budget_alerts_topic_id      = module.observability.budget_alerts_topic_id
-  finops_table_fqn            = module.observability.finops_table_fqn
-  soc_audit_table_fqn         = module.observability.soc_audit_table_fqn
-  idp_provider                = var.idp_provider
-  oidc_issuer_url             = var.oidc_issuer_url
-  oidc_client_id              = var.oidc_client_id
-  gateway_public_url          = var.gateway_public_url
-  control_plane_public_url    = var.control_plane_public_url
-  argolis_require_invoker_iam = var.argolis_require_invoker_iam
-  enable_test_vm              = var.enable_test_vm
-  test_vm_sa_email            = module.security.test_vm_sa_email
-  admin_user_email            = var.admin_user_email
+  project_id                      = var.project_id
+  project_number                  = data.google_project.current.number
+  region                          = var.region
+  environment                     = var.environment
+  access_mode                     = var.access_mode
+  auth_mode                       = var.auth_mode
+  seed_mode                       = var.seed_mode
+  bootstrap_config_json           = local.effective_bootstrap_config_json
+  enable_control_plane_iap        = local.effective_enable_cp_iap
+  enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
+  bq_billing_export_table         = var.bq_billing_export_table
+  self_serve_allowed_domains      = var.self_serve_allowed_domains
+  self_serve_require_invite_code  = var.self_serve_require_invite_code
+  iap_access_members              = var.iap_access_members
+  vpc_name                        = module.networking.vpc_name
+  subnet_name                     = module.networking.subnet_name
+  gateway_service_name            = local.gateway_service_name
+  control_plane_service_name      = local.control_plane_service_name
+  gateway_image                   = var.gateway_image
+  control_plane_image             = var.control_plane_image
+  gateway_sa_email                = module.security.gateway_sa_email
+  control_plane_sa_email          = module.security.control_plane_sa_email
+  idp_sync_sa_email               = module.security.idp_sync_sa_email
+  gateway_secret_ids              = module.security.gateway_secret_ids
+  control_plane_secret_ids        = module.security.control_plane_secret_ids
+  cloud_sql_private_ip            = module.data.cloud_sql_private_ip
+  litellm_db_name                 = module.data.litellm_db_name
+  control_plane_db_name           = module.data.control_plane_db_name
+  pg_user                         = module.data.pg_user_name
+  redis_host                      = module.data.redis_host
+  redis_port                      = module.data.redis_port
+  redis_auth_string               = module.data.redis_auth_string
+  redis_server_ca_cert            = module.data.redis_server_ca_cert
+  model_armor_template_id         = var.model_armor_template_id
+  model_armor_location            = var.model_armor_location
+  budget_alerts_topic_id          = module.observability.budget_alerts_topic_id
+  finops_table_fqn                = module.observability.finops_table_fqn
+  soc_audit_table_fqn             = module.observability.soc_audit_table_fqn
+  idp_provider                    = var.idp_provider
+  gcp_directory_customer_id       = var.gcp_directory_customer_id
+  oidc_issuer_url                 = var.oidc_issuer_url
+  oidc_client_id                  = var.oidc_client_id
+  oidc_enforce                    = var.oidc_enforce
+  gateway_public_url              = local.effective_gateway_public_url
+  control_plane_public_url        = local.effective_control_plane_public_url
+  argolis_require_invoker_iam     = var.argolis_require_invoker_iam
+  enable_test_vm                  = var.enable_test_vm
+  test_vm_sa_email                = module.security.test_vm_sa_email
+  admin_user_email                = var.admin_user_email
 }
 
 # 6. Optional Private IAP-Accessible Antigravity CLI Test VM (Zero Public IP)
@@ -144,8 +188,8 @@ module "test_vm" {
   subnet_id                 = module.networking.subnet_id
   service_account_email     = module.security.test_vm_sa_email
   internal_ca_cert_pem      = module.networking.internal_ca_cert_pem
-  gateway_public_url        = var.gateway_public_url
-  control_plane_public_url  = var.control_plane_public_url
+  gateway_public_url        = local.effective_gateway_public_url
+  control_plane_public_url  = local.effective_control_plane_public_url
   gateway_service_uri       = module.cloud_run.gateway_service_uri
   control_plane_service_uri = module.cloud_run.control_plane_service_uri
 

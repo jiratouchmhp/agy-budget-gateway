@@ -20,8 +20,16 @@ PROXY_URL="${PROXY_URL:-http://127.0.0.1:8787}"
 PROJECT_ID="${1:-${PROJECT_ID:-${GCP_PROJECT_ID:-}}}"
 FLASH_MODEL="${FLASH_MODEL:-gemini-2.5-flash}"
 PRO_MODEL="${PRO_MODEL:-gemini-2.5-pro}"
-AGY_MODELS_CSV="${AGY_MODELS_CSV:-gemini-2.5-flash,gemini-3.8-flash}"
+FLASH_LITE_MODEL="${FLASH_LITE_MODEL:-gemini-3.1-flash-lite}"
+AGY_MODELS_CSV="${AGY_MODELS_CSV:-gemini-2.5-flash,gemini-2.5-pro,gemini-3.8-flash,gemini-3.1-pro-preview,gemini-3.1-flash-lite,gemini-4-argon}"
+MDM_SETTINGS_PATH="/etc/antigravity/admin_settings.json"
+MDM_TEMPLATE_PATH="/etc/antigravity/admin_settings.json.template"
 UA="antigravity/1.2.15 (aidev_client; auth_method=gateway)"
+
+SUDO=""
+if [[ "$(id -u)" -ne 0 ]]; then
+  SUDO="sudo"
+fi
 
 if [[ -z "${PROJECT_ID}" ]]; then
   PROJECT_ID="$(curl -sS --max-time 2 -H "Metadata-Flavor: Google" \
@@ -29,7 +37,22 @@ if [[ -z "${PROJECT_ID}" ]]; then
 fi
 
 TMP_DIR="$(mktemp -d /tmp/agy-e2e-XXXXXX)"
+MDM_TOUCHED="false"
+MDM_PREEXISTING="false"
+
+restore_mdm_settings() {
+  if [[ "${MDM_TOUCHED}" == "true" ]]; then
+    if [[ "${MDM_PREEXISTING}" == "true" && -f "${TMP_DIR}/admin_settings.json.bak" ]]; then
+      ${SUDO} install -m 0644 -o root -g root "${TMP_DIR}/admin_settings.json.bak" "${MDM_SETTINGS_PATH}" 2>/dev/null || true
+    else
+      ${SUDO} rm -f "${MDM_SETTINGS_PATH}" 2>/dev/null || true
+    fi
+    MDM_TOUCHED="false"
+  fi
+}
+
 cleanup() {
+  restore_mdm_settings
   rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
@@ -165,19 +188,11 @@ PYEOF
 )"
 
 KEY_RESP="${TMP_DIR}/mint_key.json"
-KEY_ENDPOINT="${PROXY_URL}/api/v1/portal/keys"
+KEY_ENDPOINT="${PROXY_URL}/api/v1/portal/keys/issue"
 KEY_CODE="$(curl -sS -o "${KEY_RESP}" -w "%{http_code}" --max-time 25 \
   -X POST "${KEY_ENDPOINT}" \
   -H "Content-Type: application/json" \
   -d "${MINT_PAYLOAD}")"
-
-if [[ "${KEY_CODE}" == "404" ]]; then
-  KEY_ENDPOINT="${PROXY_URL}/api/v1/portal/keys/issue"
-  KEY_CODE="$(curl -sS -o "${KEY_RESP}" -w "%{http_code}" --max-time 25 \
-    -X POST "${KEY_ENDPOINT}" \
-    -H "Content-Type: application/json" \
-    -d "${MINT_PAYLOAD}")"
-fi
 
 [[ "${KEY_CODE}" == "201" || "${KEY_CODE}" == "200" ]] || fail "Gate 2 failed: key mint at ${KEY_ENDPOINT} returned HTTP ${KEY_CODE}: $(head -c 300 "${KEY_RESP}")"
 
@@ -240,6 +255,9 @@ AGY_LLM_GATEWAY_URL="${PROXY_URL}" \
 AGY_LLM_GATEWAY_API_KEY="${VIRTUAL_KEY}" \
 AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai" \
 AGY_LLM_GATEWAY_MODELS="${AGY_MODELS_CSV}" \
+AGY_LLM_GATEWAY_TIER_FLASH_LITE="${FLASH_LITE_MODEL}" \
+AGY_LLM_GATEWAY_TIER_FLASH="${FLASH_MODEL}" \
+AGY_LLM_GATEWAY_TIER_PRO="${PRO_MODEL}" \
   timeout 45 agy models </dev/null >"${MODELS_OUT}" 2>&1 \
   || fail "Gate 4 failed: 'agy models' failed: $(cat "${MODELS_OUT}")"
 grep -Eq "gemini-2\.5-flash|gemini-3\.8-flash" "${MODELS_OUT}" \
@@ -251,7 +269,10 @@ AGY_LLM_GATEWAY_URL="${PROXY_URL}" \
 AGY_LLM_GATEWAY_API_KEY="${VIRTUAL_KEY}" \
 AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai" \
 AGY_LLM_GATEWAY_MODELS="${AGY_MODELS_CSV}" \
-  timeout 90 agy -p "Reply with exactly ARGOLIS_LIVE_OK" </dev/null >"${LIVE_OUT}" 2>&1 \
+AGY_LLM_GATEWAY_TIER_FLASH_LITE="${FLASH_LITE_MODEL}" \
+AGY_LLM_GATEWAY_TIER_FLASH="${FLASH_MODEL}" \
+AGY_LLM_GATEWAY_TIER_PRO="${PRO_MODEL}" \
+  timeout 90 agy --model "${FLASH_MODEL}" -p "Reply with exactly ARGOLIS_LIVE_OK" </dev/null >"${LIVE_OUT}" 2>&1 \
   || fail "Gate 4 failed: 'agy -p' exited non-zero: $(cat "${LIVE_OUT}")"
 
 if grep -Eqi "sign in with google|accounts\.google\.com/o/oauth2|please log in" "${LIVE_OUT}"; then
@@ -260,6 +281,109 @@ fi
 grep -q "ARGOLIS_LIVE_OK" "${LIVE_OUT}" \
   || fail "Gate 4 failed: expected ARGOLIS_LIVE_OK in agy output, got: $(head -c 300 "${LIVE_OUT}")"
 pass "Gate 4: Real agy CLI (${AGY_VER_RAW}) returned ARGOLIS_LIVE_OK from Vertex AI with zero sign-in prompt"
+echo ""
+
+# ------------------------------------------------------------------------------
+# Gate 4b: MDM `/etc/antigravity/admin_settings.json` (zero AGY_LLM_GATEWAY_URL)
+# ------------------------------------------------------------------------------
+echo "==> [Gate 4b/8] Verifying MDM ${MDM_SETTINGS_PATH} (0644, root-owned) with AGY_LLM_GATEWAY_URL unset..."
+if [[ -f "${MDM_SETTINGS_PATH}" ]]; then
+  MDM_PREEXISTING="true"
+  cp "${MDM_SETTINGS_PATH}" "${TMP_DIR}/admin_settings.json.bak"
+fi
+
+MDM_TMP_JSON="${TMP_DIR}/admin_settings.json"
+python3 - "${MDM_TEMPLATE_PATH}" "${MDM_TMP_JSON}" "${PROXY_URL}" "${FLASH_MODEL}" "${PRO_MODEL}" "${FLASH_LITE_MODEL}" "${AGY_MODELS_CSV}" <<'PYEOF'
+import json
+import os
+import sys
+
+tmpl_path, out_path, proxy_url, flash_model, pro_model, flash_lite_model, models_csv = sys.argv[1:8]
+if os.path.isfile(tmpl_path):
+    with open(tmpl_path, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    cfg.setdefault("gateway", {})["url"] = proxy_url
+    cfg["gateway"]["enabled"] = True
+    cfg["gateway"]["wireProtocol"] = "genai"
+    cfg["gateway"].pop("apiKey", None)
+    if cfg.get("caCertPath") and not os.path.isfile(cfg["caCertPath"]):
+        cfg.pop("caCertPath", None)
+else:
+    model_ids = [m.strip() for m in models_csv.split(",") if m.strip()]
+    cfg = {
+        "gateway": {
+            "enabled": True,
+            "url": proxy_url,
+            "wireProtocol": "genai",
+            "routeWebFetch": False,
+            "customHeaders": {
+                "X-Enterprise-Deployment": "argolis-mdm-e2e",
+            },
+        },
+        "models": {
+            "defaultModelId": flash_model,
+            "list": [
+                {"modelId": m, "displayName": m, "provider": "google"}
+                for m in model_ids
+            ],
+            "tiers": {
+                "flashLite": [flash_lite_model],
+                "flash": [flash_model],
+                "pro": [pro_model],
+            },
+        },
+        "authControls": {
+            "disableConsumerLogin": True,
+        },
+    }
+    if os.path.isfile("/etc/antigravity/corp-ca.pem"):
+        cfg["caCertPath"] = "/etc/antigravity/corp-ca.pem"
+
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2)
+    fh.write("\n")
+PYEOF
+
+${SUDO} install -d -m 0755 -o root -g root /etc/antigravity
+${SUDO} install -m 0644 -o root -g root "${MDM_TMP_JSON}" "${MDM_SETTINGS_PATH}"
+MDM_TOUCHED="true"
+
+MDM_STAT="$(stat -c '%a %u' "${MDM_SETTINGS_PATH}")"
+[[ "${MDM_STAT}" == "644 0" ]] \
+  || fail "Gate 4b failed: expected ${MDM_SETTINGS_PATH} mode 644 uid 0, got '${MDM_STAT}'"
+
+MDM_MODELS_OUT="${TMP_DIR}/agy_mdm_models.txt"
+env -u AGY_LLM_GATEWAY_URL \
+  -u AGY_LLM_GATEWAY_WIRE_PROTOCOL \
+  -u AGY_LLM_GATEWAY_MODELS \
+  -u AGY_LLM_GATEWAY_TIER_FLASH_LITE \
+  -u AGY_LLM_GATEWAY_TIER_FLASH \
+  -u AGY_LLM_GATEWAY_TIER_PRO \
+  AGY_LLM_GATEWAY_API_KEY="${VIRTUAL_KEY}" \
+  timeout 45 agy models </dev/null >"${MDM_MODELS_OUT}" 2>&1 \
+  || fail "Gate 4b failed: MDM 'agy models' failed: $(cat "${MDM_MODELS_OUT}")"
+grep -Eq "gemini-2\.5-flash|gemini-3\.8-flash" "${MDM_MODELS_OUT}" \
+  || fail "Gate 4b failed: MDM 'agy models' did not list MDM catalog models: $(cat "${MDM_MODELS_OUT}")"
+
+MDM_LIVE_OUT="${TMP_DIR}/agy_mdm_live.txt"
+env -u AGY_LLM_GATEWAY_URL \
+  -u AGY_LLM_GATEWAY_WIRE_PROTOCOL \
+  -u AGY_LLM_GATEWAY_MODELS \
+  -u AGY_LLM_GATEWAY_TIER_FLASH_LITE \
+  -u AGY_LLM_GATEWAY_TIER_FLASH \
+  -u AGY_LLM_GATEWAY_TIER_PRO \
+  AGY_LLM_GATEWAY_API_KEY="${VIRTUAL_KEY}" \
+  timeout 90 agy --model "${FLASH_MODEL}" -p "Reply with exactly ARGOLIS_MDM_OK" </dev/null >"${MDM_LIVE_OUT}" 2>&1 \
+  || fail "Gate 4b failed: MDM 'agy -p' exited non-zero: $(cat "${MDM_LIVE_OUT}")"
+
+if grep -Eqi "sign in with google|accounts\.google\.com/o/oauth2|please log in" "${MDM_LIVE_OUT}"; then
+  fail "Gate 4b failed: MDM mode prompted for Google sign-in instead of using ${MDM_SETTINGS_PATH}!"
+fi
+grep -q "ARGOLIS_MDM_OK" "${MDM_LIVE_OUT}" \
+  || fail "Gate 4b failed: expected ARGOLIS_MDM_OK in MDM agy output, got: $(head -c 300 "${MDM_LIVE_OUT}")"
+
+restore_mdm_settings
+pass "Gate 4b: MDM ${MDM_SETTINGS_PATH} (0644 root-owned, zero AGY_LLM_GATEWAY_URL) returned ARGOLIS_MDM_OK and cleaned up"
 echo ""
 
 # ------------------------------------------------------------------------------
@@ -391,7 +515,10 @@ AGY_LLM_GATEWAY_URL="${PROXY_URL}" \
 AGY_LLM_GATEWAY_API_KEY="${VIRTUAL_KEY}" \
 AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai" \
 AGY_LLM_GATEWAY_MODELS="${AGY_MODELS_CSV}" \
-  timeout 90 agy -p "Reply with UNLOCKED_OK" </dev/null >"${UNLOCK_OUT}" 2>&1 \
+AGY_LLM_GATEWAY_TIER_FLASH_LITE="${FLASH_LITE_MODEL}" \
+AGY_LLM_GATEWAY_TIER_FLASH="${FLASH_MODEL}" \
+AGY_LLM_GATEWAY_TIER_PRO="${PRO_MODEL}" \
+  timeout 90 agy --model "${FLASH_MODEL}" -p "Reply with UNLOCKED_OK" </dev/null >"${UNLOCK_OUT}" 2>&1 \
   || fail "Gate 6 failed: agy CLI failed after Manager Top-Up unlock: $(cat "${UNLOCK_OUT}")"
 grep -q "UNLOCKED_OK" "${UNLOCK_OUT}" \
   || fail "Gate 6 failed: expected UNLOCKED_OK after top-up unlock, got: $(head -c 300 "${UNLOCK_OUT}")"
@@ -401,6 +528,11 @@ echo ""
 # ------------------------------------------------------------------------------
 # Gate 7: Model Armor inline SDP streaming test (synthetic SSN over SSE)
 # ------------------------------------------------------------------------------
+# Note: Cloud DLP's built-in US_SOCIAL_SECURITY_NUMBER detector explicitly
+# excludes the well-known documentation placeholder "123-45-6789". Use a
+# synthetic SSN matching valid SSA area/group structure ("123-45-6780") so
+# Model Armor Advanced SDP exercises real inline de-identification.
+TEST_SYNTHETIC_SSN="123-45-6780"
 echo "==> [Gate 7/8] Testing Model Armor inline SDP streaming (synthetic SSN over SSE)..."
 SDP_BODY="${TMP_DIR}/sdp_sse.txt"
 SDP_CODE="$(curl -sS -o "${SDP_BODY}" -w "%{http_code}" -N --max-time 60 \
@@ -409,16 +541,21 @@ SDP_CODE="$(curl -sS -o "${SDP_BODY}" -w "%{http_code}" -N --max-time 60 \
   -H "Content-Type: application/json" \
   -H "User-Agent: ${UA}" \
   -H "X-Goog-Api-Client: agy-cli/1.2.15" \
-  -d '{"contents":[{"role":"user","parts":[{"text":"Summarize in one sentence: John Doe SSN 123-45-6789 contacted IT support."}]}]}')"
+  -d "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Summarize in one sentence: John Doe SSN ${TEST_SYNTHETIC_SSN} contacted IT support.\"}]}]}")"
 [[ "${SDP_CODE}" == "200" ]] \
   || fail "Gate 7 failed: expected HTTP 200 on Model Armor SDP SSE stream, got HTTP ${SDP_CODE}: $(head -c 300 "${SDP_BODY}")"
-pass "Gate 7: Model Armor inline SDP SSE stream returned HTTP 200 (zero HTTP 400 streaming error)"
+grep -q '^data:' "${SDP_BODY}" \
+  || fail "Gate 7 failed: Model Armor SDP SSE stream contained no 'data:' frames: $(head -c 300 "${SDP_BODY}")"
+if grep -q "${TEST_SYNTHETIC_SSN}" "${SDP_BODY}"; then
+  fail "Gate 7 failed: raw synthetic SSN '${TEST_SYNTHETIC_SSN}' appeared unmasked in SSE response!"
+fi
+pass "Gate 7: Model Armor inline SDP SSE stream returned HTTP 200 with SSE data frames and zero unmasked SSN"
 echo ""
 
 # ------------------------------------------------------------------------------
-# Gate 8: Cloud Logging (`auth_method=gateway`) & BigQuery FinOps Verification
+# Gate 8: Cloud Logging (`auth_method=gateway`) & Split-Plane BigQuery Checks
 # ------------------------------------------------------------------------------
-echo "==> [Gate 8/8] Verifying Cloud Logging attribution & BigQuery FinOps ledger..."
+echo "==> [Gate 8/8] Verifying Cloud Logging attribution & Split-Plane BigQuery ledgers..."
 TARGET_PROJECT="${PROJECT_ID:-<YOUR_PROJECT_ID>}"
 
 cat <<EOF
@@ -431,9 +568,13 @@ cat <<EOF
        --limit=5 \\
        --format="table(timestamp,protoPayload.methodName,protoPayload.requestMetadata.callerSuppliedUserAgent)"
 
-  2) BigQuery FinOps metadata-only ledger (ag_finops.inference_usage_events):
+  2) BigQuery Plane A — FinOps metadata-only ledger (ag_finops.inference_usage_events):
      bq query --use_legacy_sql=false --project_id="${TARGET_PROJECT}" \\
        "SELECT event_ts, user_email, requested_model, served_model, budget_action, http_status, estimated_usd FROM \`${TARGET_PROJECT}.ag_finops.inference_usage_events\` ORDER BY event_ts DESC LIMIT 10"
+
+  3) BigQuery Plane B — CMEK SOC redacted prompt audit (ag_audit_prompts.prompt_audit_events):
+     bq query --use_legacy_sql=false --project_id="${TARGET_PROJECT}" \\
+       "SELECT event_ts, user_email, served_model, model_armor_verdict, redacted_prompt_json FROM \`${TARGET_PROJECT}.ag_audit_prompts.prompt_audit_events\` ORDER BY event_ts DESC LIMIT 10"
 EOF
 
 if [[ -n "${PROJECT_ID}" ]]; then
@@ -457,18 +598,28 @@ if [[ -n "${PROJECT_ID}" ]]; then
   fi
 
   if command -v bq >/dev/null 2>&1; then
-    BQ_OUT="${TMP_DIR}/bq_check.txt"
+    BQ_FINOPS_OUT="${TMP_DIR}/bq_finops_check.txt"
     if bq query --use_legacy_sql=false --project_id="${PROJECT_ID}" --quiet \
       "SELECT event_ts, user_email, requested_model, served_model, budget_action, http_status, estimated_usd FROM \`${PROJECT_ID}.ag_finops.inference_usage_events\` ORDER BY event_ts DESC LIMIT 10" \
-      >"${BQ_OUT}" 2>&1; then
+      >"${BQ_FINOPS_OUT}" 2>&1; then
       info "Live BigQuery ag_finops.inference_usage_events rows:"
-      cat "${BQ_OUT}"
+      cat "${BQ_FINOPS_OUT}"
     else
-      info "VM service account lacks BigQuery viewer perms (expected under least privilege); run the bq query command above from Cloudtop."
+      info "VM service account lacks BigQuery FinOps viewer perms (expected under least privilege); run the bq query command above from Cloudtop."
+    fi
+
+    BQ_AUDIT_OUT="${TMP_DIR}/bq_audit_check.txt"
+    if bq query --use_legacy_sql=false --project_id="${PROJECT_ID}" --quiet \
+      "SELECT event_ts, user_email, served_model, model_armor_verdict, redacted_prompt_json FROM \`${PROJECT_ID}.ag_audit_prompts.prompt_audit_events\` ORDER BY event_ts DESC LIMIT 10" \
+      >"${BQ_AUDIT_OUT}" 2>&1; then
+      info "Live BigQuery ag_audit_prompts.prompt_audit_events rows:"
+      cat "${BQ_AUDIT_OUT}"
+    else
+      info "VM service account lacks BigQuery SOC audit viewer perms (expected under least privilege); run the bq query command above from Cloudtop."
     fi
   fi
 fi
-pass "Gate 8: Cloud Logging & BigQuery verification commands emitted (and queried where permitted)"
+pass "Gate 8: Cloud Logging & Split-Plane BigQuery verification commands emitted (and queried where permitted)"
 
 echo ""
 echo "================================================================================"

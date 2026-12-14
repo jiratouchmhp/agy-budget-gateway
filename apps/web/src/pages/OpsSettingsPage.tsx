@@ -1,6 +1,16 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { ModelArmorMode, OpsSettings } from '@agy/shared';
-import { Check, Copy, Download, RefreshCw, Save, ShieldCheck } from 'lucide-react';
+import type { ModelArmorMode, OpsCapabilities, OpsSettings } from '@agy/shared';
+import {
+  Check,
+  Copy,
+  Database,
+  Download,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
 import { getMdmConfig, getOpsSettings, updateOpsSettings } from '../api/client';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { StatusTag } from '../components/StatusTag';
@@ -30,12 +40,29 @@ icacls "C:\\ProgramData\\Antigravity\\admin_settings.json" /inheritance:r /grant
   },
 };
 
-export function OpsSettingsPage() {
+interface OpsSettingsPageProps {
+  capabilities?: OpsCapabilities | null;
+  isOrgAdmin?: boolean;
+  onboardingCompleted?: boolean;
+  operatorEmail?: string | null;
+  onOpenOnboarding?: () => void;
+  onResetOnboarding?: () => Promise<void> | void;
+}
+
+export function OpsSettingsPage({
+  capabilities,
+  isOrgAdmin = false,
+  onboardingCompleted = true,
+  operatorEmail,
+  onOpenOnboarding,
+  onResetOnboarding,
+}: OpsSettingsPageProps) {
   const { pushToast } = useToast();
   const [settings, setSettings] = useState<OpsSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [resettingWizard, setResettingWizard] = useState(false);
 
   // Form controls
   const [modelArmorMode, setModelArmorMode] = useState<ModelArmorMode>('enforce_mask');
@@ -49,6 +76,7 @@ export function OpsSettingsPage() {
   const [gatewayPublicHost, setGatewayPublicHost] = useState('');
   const [controlPlaneHost, setControlPlaneHost] = useState('');
   const [defaultResetTimezone, setDefaultResetTimezone] = useState('UTC');
+  const [bqBillingExportTable, setBqBillingExportTable] = useState('');
 
   // Live MDM Generator state
   const [mdmPhase, setMdmPhase] = useState<MdmPhase>('phase1');
@@ -87,6 +115,7 @@ export function OpsSettingsPage() {
       setGatewayPublicHost(s.gatewayPublicHost);
       setControlPlaneHost(s.controlPlaneHost);
       setDefaultResetTimezone(s.defaultResetTimezone);
+      setBqBillingExportTable(s.bqBillingExportTable ?? '');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load Ops settings');
     } finally {
@@ -123,7 +152,8 @@ export function OpsSettingsPage() {
         gatewayPublicHost: gatewayPublicHost.trim(),
         controlPlaneHost: controlPlaneHost.trim(),
         defaultResetTimezone,
-        updatedBy: 'ops-console@acme-enterprise.internal',
+        bqBillingExportTable: bqBillingExportTable.trim() || null,
+        updatedBy: operatorEmail ?? 'ops-console',
       });
       setSettings(updated);
       pushToast({
@@ -188,8 +218,82 @@ export function OpsSettingsPage() {
     },
   ];
 
+  const showWizardCard =
+    Boolean(onOpenOnboarding) && (isOrgAdmin || capabilities?.authMode === 'dev_open');
+
+  async function handleResetWizardClick() {
+    if (!onResetOnboarding) return;
+    setResettingWizard(true);
+    try {
+      await onResetOnboarding();
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Unable to reset onboarding wizard',
+        description: err instanceof Error ? err.message : 'Reset request failed',
+      });
+    } finally {
+      setResettingWizard(false);
+    }
+  }
+
   return (
-    <div className="grid grid-cols-1 gap-6 xl:grid-cols-12" data-testid="ops-settings-page">
+    <div className="space-y-6" data-testid="ops-settings-page">
+      {showWizardCard ? (
+        <section
+          data-testid="ops-setup-wizard-card"
+          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/40 p-4"
+        >
+          <div className="flex items-start gap-3">
+            <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-accent-border bg-surface text-accent">
+              <Sparkles className="h-4 w-4" />
+            </span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-[14px] font-semibold text-ink-primary">
+                  First-Time Setup Wizard
+                </h2>
+                <StatusTag
+                  label={onboardingCompleted ? 'COMPLETED' : 'INCOMPLETE'}
+                  tone={onboardingCompleted ? 'healthy' : 'alert'}
+                  mono
+                />
+              </div>
+              <p className="mt-0.5 text-xs text-ink-secondary">
+                Re-open the 4-step guided onboarding flow anytime to verify OIDC discovery, edit
+                IdP group role mappings, tune starter budget caps, or link BigQuery Cloud Billing.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              id="btn-ops-open-wizard"
+              data-testid="btn-ops-open-wizard"
+              onClick={() => onOpenOnboarding?.()}
+              className="ledger-btn-primary text-xs"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Open Setup Wizard
+            </button>
+            {onResetOnboarding ? (
+              <button
+                type="button"
+                id="btn-ops-reset-wizard"
+                data-testid="btn-ops-reset-wizard"
+                disabled={resettingWizard}
+                onClick={() => void handleResetWizardClick()}
+                className="ledger-btn-secondary text-xs"
+              >
+                <RotateCcw className={`h-3.5 w-3.5 ${resettingWizard ? 'animate-spin' : ''}`} />
+                {resettingWizard ? 'Resetting…' : 'Reset & Restart'}
+              </button>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
       {/* LEFT COLUMN: Guardrails, Circuit Breakers & Alert Routing */}
       <form onSubmit={handleSave} className="space-y-5 xl:col-span-6">
         {/* Model Armor Guardrail */}
@@ -434,6 +538,28 @@ export function OpsSettingsPage() {
             </div>
           </div>
 
+          <div>
+            <label
+              htmlFor="ops-bq-billing-table"
+              className="mb-1 flex items-center gap-1.5 text-xs font-medium text-ink-secondary"
+            >
+              <Database className="h-3.5 w-3.5 text-ink-muted" />
+              BigQuery Cloud Billing Export Table (Optional)
+            </label>
+            <input
+              id="ops-bq-billing-table"
+              data-testid="ops-bq-billing-table"
+              type="text"
+              placeholder="project.dataset.gcp_billing_export_v1_XXXXXX_XXXXXX_XXXXXX"
+              value={bqBillingExportTable}
+              onChange={(e) => setBqBillingExportTable(e.target.value)}
+              className="ledger-input font-mono-tabular text-xs"
+            />
+            <p className="mt-1 text-[11px] text-ink-muted">
+              Leave blank to show Export Not Configured on the Overview ledger with zero synthetic data.
+            </p>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
             <span className="font-mono-tabular text-[11px] text-ink-muted">
               Last saved {formatDateTime(settings.updatedAt)}
@@ -596,6 +722,7 @@ export function OpsSettingsPage() {
             </pre>
           </div>
         </section>
+      </div>
       </div>
     </div>
   );

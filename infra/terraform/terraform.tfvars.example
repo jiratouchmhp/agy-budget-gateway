@@ -1,6 +1,12 @@
 # ==============================================================================
-# Antigravity Enterprise Budget Gateway — Terraform Variables Template
+# Antigravity Enterprise Budget Gateway — Private VPC Production Template
 # ==============================================================================
+# Strict private-network deployment (`access_mode = "internal_vpc"`):
+#   - Both Cloud Run services enforce `INGRESS_TRAFFIC_INTERNAL_ONLY`.
+#   - Traffic enters strictly via the Regional Internal HTTPS ALB + Corp PKI TLS.
+#   - Looking for zero-VM multi-device laptop rollouts with Cloud Run built-in IAP?
+#     See `terraform.tfvars.multi-device.example` instead.
+#
 # Quickstart:
 #   1. Run `bash ../../infra/scripts/bootstrap_gcp.sh`
 #   2. Build & push Gateway + Control Plane images to Artifact Registry
@@ -9,14 +15,37 @@
 #        terraform init && terraform plan && terraform apply
 # ==============================================================================
 
-# --- REQUIRED: Target GCP Project & Region ---
-project_id  = "my-corp-agy-governance-prod"
-region      = "us-central1"
-environment = "prod"
+# --- REQUIRED: Target GCP Project, Region, Access & Auth Mode ---
+# auth_mode options:
+#   - "gcp_identity" : Google Cloud Identity / Workspace SSO (Cloud Run IAP in multi_device mode)
+#   - "oidc_sso"     : OIDC Authorization Code + PKCE SSO (Microsoft Entra ID / Okta / Google OAuth)
+#   - "local_pilot"  : Standalone no-IdP local email/password mode (legacy alias: "self_serve")
+project_id               = "my-corp-agy-governance-prod"
+region                   = "us-central1"
+environment              = "prod"
+access_mode              = "internal_vpc"
+auth_mode                = "oidc_sso"
+enable_internal_alb      = true
+enable_control_plane_iap = false
+iap_access_members       = []
+
+# --- Zero-Mock Starter Bootstrap & Live BigQuery Telemetry ---
+# Customer IdP starter templates under config/:
+#   - ../../config/starter-bootstrap.json                          (neutral default)
+#   - ../../config/starter-bootstrap.gcp-identity.example.json     (Google Cloud Identity / Workspace)
+#   - ../../config/starter-bootstrap.entra-id.example.json         (Microsoft Entra ID)
+#   - ../../config/starter-bootstrap.oidc.example.json             (Generic OIDC: Okta / Ping / Keycloak)
+#   - ../../config/starter-bootstrap.standalone.example.json       (No-IdP Standalone Local)
+seed_mode                       = "bootstrap" # "bootstrap" (prod default: $0 mock spend), "demo", or "none"
+bootstrap_config_file           = "../../config/starter-bootstrap.json" # Or copy/customize one of the IdP starter templates above
+enable_console_soc_audit_viewer = true # Set false for strict air-gapped SOC deployments
+bq_billing_export_table         = "" # Optional: "my-billing-proj.billing_export.gcp_billing_export_v1_XXXXXX"
+self_serve_allowed_domains      = [] # Optional domain allowlist when auth_mode = "local_pilot"
+self_serve_require_invite_code  = false
 
 # --- REQUIRED: Artifact Registry Image URIs (from Step 2 `gcloud builds submit`) ---
-# Pin LiteLLM OSS to >= v1.111.0 (nonroot + Model Armor streaming SDP fix).
-gateway_image       = "us-central1-docker.pkg.dev/my-corp-agy-governance-prod/agy-governance/agy-litellm-gateway:v1.111.0"
+# Built from ghcr.io/berriai/litellm:main-stable + Control Plane Dockerfile.
+gateway_image       = "us-central1-docker.pkg.dev/my-corp-agy-governance-prod/agy-governance/agy-litellm-gateway:main-stable"
 control_plane_image = "us-central1-docker.pkg.dev/my-corp-agy-governance-prod/agy-governance/agy-control-plane:v1.0.0"
 
 # --- REQUIRED: Split-Plane Observability IAM Groups ---
@@ -25,12 +54,18 @@ finops_viewer_group_email = "finops-viewers@corp.com"
 # SOC investigators receive exclusive read access to the CMEK-encrypted redacted prompt audit dataset.
 soc_audit_group_email = "secops-audit@corp.com"
 
-# --- REQUIRED: Enterprise Identity Provider (Microsoft Entra ID or Google Cloud Identity) ---
-idp_provider    = "entra_id" # "entra_id" or "gcp_cloud_identity"
-oidc_issuer_url = "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0"
-oidc_client_id  = "11111111-2222-3333-4444-555555555555"
+# --- REQUIRED: Enterprise Identity Provider ---
+# idp_provider options: "entra_id", "gcp_cloud_identity", "generic_oidc", or "standalone_local"
+idp_provider                = "entra_id"
+gcp_directory_customer_id   = "" # Set to Google Workspace / Cloud Identity customer ID (e.g., "C0xxxxxxx") when idp_provider = "gcp_cloud_identity"
+oidc_issuer_url             = "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0"
+oidc_client_id              = "11111111-2222-3333-4444-555555555555"
+oidc_enforce                = true
+argolis_require_invoker_iam = true
 
 # --- OPTIONAL: Corporate Internal Hostnames & TLS Certificate ---
+# Leave empty in internal_vpc mode to default to https://agy-gateway.corp.internal
+# and https://ai-portal.corp.internal.
 gateway_public_url       = "https://agy-gateway.corp.internal"
 control_plane_public_url = "https://ai-portal.corp.internal"
 # After uploading your corp PKI regional SSL cert (`gcloud compute ssl-certificates create --region=...`),

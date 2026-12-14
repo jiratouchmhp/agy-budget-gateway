@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Bootstrap required Google Cloud APIs (including Cloud Scheduler, IAP & Cloud DNS),
+# Bootstrap required Google Cloud APIs (including Cloud Scheduler, IAP, Cloud Identity & Cloud DNS),
 # Artifact Registry, region-aware Model Armor baseline template, and initial Secret Manager
 # secret versions prior to Terraform apply.
 set -euo pipefail
@@ -32,22 +32,36 @@ REQUIRED_APIS=(
   cloudscheduler.googleapis.com
   cloudbuild.googleapis.com
   iap.googleapis.com
+  cloudidentity.googleapis.com
   dns.googleapis.com
   iam.googleapis.com
   cloudresourcemanager.googleapis.com
 )
 
 echo "==> [1/5] Enabling required Google Cloud APIs in project ${PROJECT_ID}..."
-gcloud services enable "${REQUIRED_APIS[@]}" --project="${PROJECT_ID}" --quiet
+# Service Usage API enforces a hard maximum batch size of 20 services per call.
+BATCH_SIZE=15
+TOTAL_APIS="${#REQUIRED_APIS[@]}"
+for ((idx = 0; idx < TOTAL_APIS; idx += BATCH_SIZE)); do
+  batch=("${REQUIRED_APIS[@]:idx:BATCH_SIZE}")
+  gcloud services enable "${batch[@]}" --project="${PROJECT_ID}" --quiet
+done
 
-echo "==> [2/5] Verifying critical APIs (including Cloud Scheduler, IAP & Cloud DNS) are active..."
+echo "==> [2/5] Verifying critical APIs (including Cloud Scheduler, IAP, Cloud Identity & Cloud DNS) are active..."
 ENABLED_SERVICES="$(gcloud services list --enabled --project="${PROJECT_ID}" --format='value(config.name)' --quiet)"
 for api in \
   "cloudscheduler.googleapis.com" \
   "run.googleapis.com" \
   "aiplatform.googleapis.com" \
   "modelarmor.googleapis.com" \
+  "dlp.googleapis.com" \
+  "sqladmin.googleapis.com" \
+  "redis.googleapis.com" \
+  "cloudkms.googleapis.com" \
+  "servicenetworking.googleapis.com" \
+  "secretmanager.googleapis.com" \
   "iap.googleapis.com" \
+  "cloudidentity.googleapis.com" \
   "dns.googleapis.com"; do
   if ! printf '%s\n' "${ENABLED_SERVICES}" | grep -qx "${api}"; then
     echo "ERROR: Required API '${api}' is not enabled in project ${PROJECT_ID}." >&2
@@ -71,35 +85,235 @@ else
     --quiet
 fi
 
-echo "==> [4/5] Creating region-aware baseline Model Armor template (${MODEL_ARMOR_TEMPLATE} in ${REGION})..."
-# NOTE: Attach your organization's Cloud DLP Inspect & De-identify templates for
-# Advanced Sensitive Data Protection (SDP) masking on streamed responses.
+echo "==> [4/5] Configuring Advanced Cloud DLP SDP templates & regional Model Armor template (${MODEL_ARMOR_TEMPLATE} in ${REGION})..."
+# Ensure the Model Armor service agent exists and holds Cloud DLP reader/user roles
+# required for inline Advanced SDP de-identification on prompts and streamed responses.
+gcloud beta services identity create \
+  --service=modelarmor.googleapis.com \
+  --project="${PROJECT_ID}" \
+  --quiet >/dev/null 2>&1 || true
+
+PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)' --quiet)"
+MA_SERVICE_AGENT="service-${PROJECT_NUMBER}@gcp-sa-modelarmor.iam.gserviceaccount.com"
+for dlp_role in roles/dlp.reader roles/dlp.user; do
+  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+    --member="serviceAccount:${MA_SERVICE_AGENT}" \
+    --role="${dlp_role}" \
+    --condition=None \
+    --quiet >/dev/null
+done
+echo "  [OK] Verified ${MA_SERVICE_AGENT} holds roles/dlp.reader and roles/dlp.user."
+
+DLP_INSPECT_TEMPLATE_ID="${DLP_INSPECT_TEMPLATE_ID:-agy-sdp-inspect-${ENV_NAME}}"
+DLP_DEIDENTIFY_TEMPLATE_ID="${DLP_DEIDENTIFY_TEMPLATE_ID:-agy-sdp-deidentify-${ENV_NAME}}"
+DLP_INSPECT_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${REGION}/inspectTemplates/${DLP_INSPECT_TEMPLATE_ID}"
+DLP_DEIDENTIFY_TEMPLATE_NAME="projects/${PROJECT_ID}/locations/${REGION}/deidentifyTemplates/${DLP_DEIDENTIFY_TEMPLATE_ID}"
+
+# Create regional Cloud DLP inspect & deidentify templates idempotently via ADC
+# (never prints tokens or invokes `gcloud auth print-access-token`).
+GCLOUD_SDK_ROOT="$(gcloud info --format='value(installation.sdk_root)' 2>/dev/null || true)"
+if [[ -z "${GCLOUD_SDK_ROOT}" && -d "${HOME}/google-cloud-sdk" ]]; then
+  GCLOUD_SDK_ROOT="${HOME}/google-cloud-sdk"
+fi
+
+python3 - "${PROJECT_ID}" "${REGION}" "${DLP_INSPECT_TEMPLATE_ID}" "${DLP_DEIDENTIFY_TEMPLATE_ID}" "${GCLOUD_SDK_ROOT}" <<'PYEOF'
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+project_id, region, inspect_id, deid_id, sdk_root = sys.argv[1:6]
+if sdk_root:
+    tp = os.path.join(sdk_root, "lib", "third_party")
+    if os.path.isdir(tp) and tp not in sys.path:
+        sys.path.insert(0, tp)
+
+
+def get_adc_access_token() -> str:
+    try:
+        import google.auth
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        if hasattr(creds, "with_quota_project"):
+            creds = creds.with_quota_project(project_id)
+        creds.refresh(GoogleAuthRequest())
+        if creds.token:
+            return str(creds.token)
+    except Exception:
+        pass
+
+    # Pure stdlib ADC fallback (authorized_user JSON or GCE metadata server)
+    adc_path = os.environ.get(
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        os.path.expanduser("~/.config/gcloud/application_default_credentials.json"),
+    )
+    if os.path.isfile(adc_path):
+        with open(adc_path, "r", encoding="utf-8") as fh:
+            adc = json.load(fh)
+        if adc.get("type") == "authorized_user":
+            form = urllib.parse.urlencode(
+                {
+                    "client_id": adc["client_id"],
+                    "client_secret": adc["client_secret"],
+                    "refresh_token": adc["refresh_token"],
+                    "grant_type": "refresh_token",
+                }
+            ).encode("utf-8")
+            req = urllib.request.Request(
+                "https://oauth2.googleapis.com/token",
+                data=form,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return str(json.loads(resp.read().decode("utf-8"))["access_token"])
+
+    meta_req = urllib.request.Request(
+        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+        headers={"Metadata-Flavor": "Google"},
+    )
+    with urllib.request.urlopen(meta_req, timeout=5) as resp:
+        return str(json.loads(resp.read().decode("utf-8"))["access_token"])
+
+
+token = get_adc_access_token()
+base_headers = {
+    "Authorization": f"Bearer {token}",
+    "x-goog-user-project": project_id,
+    "Content-Type": "application/json",
+}
+
+
+def api_request(method: str, url: str, body: dict | None = None) -> tuple[int, str]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, headers=base_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace")
+
+
+def ensure_template(kind: str, template_id: str, payload: dict) -> None:
+    parent = f"https://dlp.googleapis.com/v2/projects/{project_id}/locations/{region}/{kind}"
+    status, _ = api_request("GET", f"{parent}/{template_id}")
+    if status == 200:
+        print(f"  Cloud DLP {kind}/{template_id} already exists in {region}.")
+        return
+    if status != 404:
+        sys.stderr.write(f"ERROR: Failed checking Cloud DLP {kind}/{template_id} (HTTP {status}).\n")
+        sys.exit(1)
+    create_status, create_body = api_request("POST", parent, payload)
+    if create_status in (200, 201, 409):
+        print(f"  [OK] Created Cloud DLP {kind}/{template_id} in {region}.")
+        return
+    sys.stderr.write(
+        f"ERROR: Failed creating Cloud DLP {kind}/{template_id} (HTTP {create_status}): {create_body[:400]}\n"
+    )
+    sys.exit(1)
+
+
+inspect_payload = {
+    "templateId": inspect_id,
+    "inspectTemplate": {
+        "displayName": "Antigravity Gateway SDP Inspect",
+        "description": "Detects PII and cloud credentials for Model Armor inline SDP de-identification.",
+        "inspectConfig": {
+            "infoTypes": [
+                {"name": "US_SOCIAL_SECURITY_NUMBER"},
+                {"name": "CREDIT_CARD_NUMBER"},
+                {"name": "EMAIL_ADDRESS"},
+                {"name": "PHONE_NUMBER"},
+                {"name": "GCP_CREDENTIALS"},
+                {"name": "GCP_API_KEY"},
+                {"name": "AUTH_TOKEN"},
+                {"name": "ENCRYPTION_KEY"},
+                {"name": "IBAN_CODE"},
+                {"name": "PASSPORT"},
+                {"name": "STREET_ADDRESS"},
+            ],
+            "minLikelihood": "POSSIBLE",
+        },
+    },
+}
+
+deidentify_payload = {
+    "templateId": deid_id,
+    "deidentifyTemplate": {
+        "displayName": "Antigravity Gateway SDP De-identify",
+        "description": "Masks detected PII/credentials with their infoType label for inline Model Armor streaming.",
+        "deidentifyConfig": {
+            "infoTypeTransformations": {
+                "transformations": [
+                    {
+                        "primitiveTransformation": {
+                            "replaceWithInfoTypeConfig": {}
+                        }
+                    }
+                ]
+            }
+        },
+    },
+}
+
+ensure_template("inspectTemplates", inspect_id, inspect_payload)
+ensure_template("deidentifyTemplates", deid_id, deidentify_payload)
+PYEOF
+
+# Regional Model Armor commands require the regional endpoint override whenever REGION != global.
+run_ma_gcloud() {
+  if [[ "${REGION}" != "global" ]]; then
+    CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR="https://modelarmor.${REGION}.rep.googleapis.com/" \
+      gcloud "$@"
+  else
+    gcloud "$@"
+  fi
+}
+
 # Malicious URI filtering is only supported in full-support Model Armor regions;
 # limited-support regions (such as asia-southeast1 / Singapore) omit that flag.
-if gcloud model-armor templates describe "${MODEL_ARMOR_TEMPLATE}" \
+if EXISTING_DEID="$(run_ma_gcloud model-armor templates describe "${MODEL_ARMOR_TEMPLATE}" \
   --location="${REGION}" \
   --project="${PROJECT_ID}" \
-  --quiet >/dev/null 2>&1; then
-  echo "  Model Armor template '${MODEL_ARMOR_TEMPLATE}' already exists in ${REGION}."
+  --format="value(filterConfig.sdpSettings.advancedConfig.deidentifyTemplate)" \
+  --quiet 2>/dev/null)"; then
+  if [[ -n "${EXISTING_DEID}" ]]; then
+    echo "  Model Armor template '${MODEL_ARMOR_TEMPLATE}' already exists in ${REGION} with Advanced SDP (${EXISTING_DEID})."
+  else
+    echo "  Model Armor template '${MODEL_ARMOR_TEMPLATE}' exists in ${REGION} without Advanced SDP de-identification; upgrading..."
+    run_ma_gcloud model-armor templates update "${MODEL_ARMOR_TEMPLATE}" \
+      --location="${REGION}" \
+      --project="${PROJECT_ID}" \
+      --advanced-config-inspect-template="${DLP_INSPECT_TEMPLATE_NAME}" \
+      --advanced-config-deidentify-template="${DLP_DEIDENTIFY_TEMPLATE_NAME}" \
+      --template-metadata-log-sanitize-operations \
+      --quiet
+    echo "  [OK] Upgraded '${MODEL_ARMOR_TEMPLATE}' to Advanced SDP de-identification."
+  fi
 else
   MA_CREATE_ARGS=(
     --location="${REGION}"
     --project="${PROJECT_ID}"
     --pi-and-jailbreak-filter-settings-enforcement=enabled
     --pi-and-jailbreak-filter-settings-confidence-level=medium-and-above
-    --basic-config-filter-enforcement=enabled
+    --advanced-config-inspect-template="${DLP_INSPECT_TEMPLATE_NAME}"
+    --advanced-config-deidentify-template="${DLP_DEIDENTIFY_TEMPLATE_NAME}"
+    --template-metadata-log-sanitize-operations
     --quiet
   )
   case "${REGION}" in
     us-central1|us-east1|us-east4|us-west1|europe-west1|europe-west3|europe-west4|europe-west9|europe-southwest1|us|eu|global)
       MA_CREATE_ARGS+=(--malicious-uri-filter-settings-enforcement=enabled)
-      echo "  Using full Model Armor filter set (PI/Jailbreak + Malicious URI + Basic SDP) for ${REGION}."
+      echo "  Using full Model Armor filter set (PI/Jailbreak + Malicious URI + Advanced SDP) for ${REGION}."
       ;;
     *)
-      echo "  Using regional Model Armor filter set (PI/Jailbreak + Basic SDP; Malicious URI omitted) for ${REGION}."
+      echo "  Using regional Model Armor filter set (PI/Jailbreak + Advanced SDP; Malicious URI omitted) for ${REGION}."
       ;;
   esac
-  gcloud model-armor templates create "${MODEL_ARMOR_TEMPLATE}" "${MA_CREATE_ARGS[@]}"
+  run_ma_gcloud model-armor templates create "${MODEL_ARMOR_TEMPLATE}" "${MA_CREATE_ARGS[@]}"
 fi
 
 echo "==> [5/5] Seeding Secret Manager secret versions (if absent)..."
@@ -109,11 +323,11 @@ seed_secret() {
   if ! gcloud secrets describe "${name}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
     gcloud secrets create "${name}" --replication-policy="automatic" --project="${PROJECT_ID}" --quiet
   fi
-  if ! gcloud secrets versions list "${name}" --project="${PROJECT_ID}" --format="value(name)" --quiet | grep -q .; then
+  if ! gcloud secrets versions list "${name}" --project="${PROJECT_ID}" --filter="state=ENABLED" --format="value(name)" --quiet | grep -q .; then
     printf "%s" "${value}" | gcloud secrets versions add "${name}" --data-file=- --project="${PROJECT_ID}" --quiet >/dev/null
     echo "  Seeded initial version for ${name}"
   else
-    echo "  Secret ${name} already has a version; skipping."
+    echo "  Secret ${name} already has an enabled version; skipping."
   fi
 }
 
@@ -123,6 +337,11 @@ seed_secret "agy-pg-password-${ENV_NAME}" "$(openssl rand -base64 24 | tr -d '\n
 # Seed a placeholder OIDC client secret version so Cloud Run starts cleanly out-of-the-box;
 # replace with your Entra ID / Google Cloud Identity client secret for production OIDC SSO.
 seed_secret "agy-oidc-client-secret-${ENV_NAME}" "${OIDC_CLIENT_SECRET_INITIAL:-placeholder-oidc-client-secret-replace-me}"
+# Seed Control Plane session signing secret, initial bootstrap admin password, and optional
+# self-serve registration invite code (values are never printed to stdout).
+seed_secret "agy-session-secret-${ENV_NAME}" "$(openssl rand -hex 32)"
+seed_secret "agy-bootstrap-admin-password-${ENV_NAME}" "$(openssl rand -base64 24 | tr -d '\n' | tr '+/' '-_')"
+seed_secret "agy-self-serve-invite-code-${ENV_NAME}" "${SELF_SERVE_INVITE_CODE_INITIAL:-agy-invite-$(openssl rand -hex 12)}"
 
 GW_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-litellm-gateway:${GW_IMAGE_TAG}"
 CP_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-control-plane:${CP_IMAGE_TAG}"
@@ -167,7 +386,7 @@ cd infra/terraform
 cp terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars (project_id, gateway_image, control_plane_image, IAM groups, OIDC)
 terraform init
-for s in agy-litellm-master-key agy-litellm-salt-key agy-pg-password agy-oidc-client-secret; do
+for s in agy-pg-password agy-litellm-master-key agy-litellm-salt-key agy-oidc-client-secret agy-session-secret agy-bootstrap-admin-password agy-self-serve-invite-code; do
   terraform import "module.security.google_secret_manager_secret.secrets[\"\${s}\"]" "projects/${PROJECT_ID}/secrets/\${s}-${ENV_NAME}" || true
 done
 

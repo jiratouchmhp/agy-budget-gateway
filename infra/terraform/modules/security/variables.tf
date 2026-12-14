@@ -18,3 +18,15 @@ variable "enable_test_vm" {
   type        = bool
   default     = false
 }
+
+variable "admin_user_email" {
+  description = "Optional admin user email granted roles/iam.serviceAccountTokenCreator on idp_sync_sa for programmatic IAP verification."
+  type        = string
+  default     = ""
+}
+
+variable "enable_console_soc_audit_viewer" {
+  description = "When true, grants control_plane_sa roles/cloudkms.cryptoKeyDecrypter on the SOC prompt-audit CMEK key so admins can view redacted SOC logs in the Console."
+  type        = bool
+  default     = true
+}

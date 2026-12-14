@@ -3,6 +3,12 @@ variable "project_id" {
   type        = string
 }
 
+variable "project_number" {
+  description = "Numeric Google Cloud project number used for deterministic Cloud Run v2 URLs and the IAP service agent identity."
+  type        = string
+  default     = ""
+}
+
 variable "region" {
   description = "GCP region for Cloud Run services and Cloud Scheduler."
   type        = string
@@ -11,6 +17,94 @@ variable "region" {
 variable "environment" {
   description = "Deployment environment suffix (e.g., pilot, prod)."
   type        = string
+}
+
+variable "access_mode" {
+  description = "Deployment access profile ('multi_device' or 'internal_vpc')."
+  type        = string
+  default     = "internal_vpc"
+
+  validation {
+    condition     = contains(["multi_device", "internal_vpc"], var.access_mode)
+    error_message = "access_mode must be either 'multi_device' or 'internal_vpc'."
+  }
+}
+
+variable "auth_mode" {
+  description = "Control Plane authentication mode ('gcp_identity' for Cloud Run IAP SSO, 'oidc_sso' for OIDC Auth Code + PKCE SSO, or 'local_pilot' / legacy 'self_serve' for built-in signed session cookies)."
+  type        = string
+  default     = "gcp_identity"
+
+  validation {
+    condition     = contains(["gcp_identity", "oidc_sso", "local_pilot", "self_serve"], var.auth_mode)
+    error_message = "auth_mode must be 'gcp_identity', 'oidc_sso', 'local_pilot', or 'self_serve'."
+  }
+}
+
+variable "gcp_directory_customer_id" {
+  description = "Google Workspace / Cloud Identity directory customer ID (e.g., C0xxxxxxx) for live Cloud Identity Groups API sync."
+  type        = string
+  default     = ""
+}
+
+variable "seed_mode" {
+  description = "Initial Control Plane database seed mode ('bootstrap', 'demo', or 'none')."
+  type        = string
+  default     = "bootstrap"
+
+  validation {
+    condition     = contains(["bootstrap", "demo", "none"], var.seed_mode)
+    error_message = "seed_mode must be 'bootstrap', 'demo', or 'none'."
+  }
+}
+
+variable "bootstrap_config_json" {
+  description = "Declarative Day-1 starter bootstrap JSON passed to Control Plane and bootstrap reset job."
+  type        = string
+  default     = ""
+}
+
+variable "enable_console_soc_audit_viewer" {
+  description = "When true, passes BQ_SOC_AUDIT_TABLE to Control Plane so org_admin/bu_admin users can view Model Armor redacted SOC logs in the Console."
+  type        = bool
+  default     = true
+}
+
+variable "bq_billing_export_table" {
+  description = "Optional BigQuery Standard Cloud Billing Export table FQN for real Cloud Billing reconciliation."
+  type        = string
+  default     = ""
+}
+
+variable "self_serve_allowed_domains" {
+  description = "Optional list of email domains permitted to self-register in 'local_pilot' or 'self_serve' auth_mode."
+  type        = list(string)
+  default     = []
+}
+
+variable "self_serve_require_invite_code" {
+  description = "When true, mounts Secret Manager secret agy-self-serve-invite-code-<env> as SELF_SERVE_INVITE_CODE on the Control Plane."
+  type        = bool
+  default     = false
+}
+
+variable "enable_control_plane_iap" {
+  description = "When true, enables Cloud Run built-in Identity-Aware Proxy (IAP) on the Control Plane service and grants roles/iap.httpsResourceAccessor to authorized principals."
+  type        = bool
+  default     = false
+}
+
+variable "iap_access_members" {
+  description = "IAM principals granted roles/iap.httpsResourceAccessor on the Cloud Run Control Plane when IAP is enabled (never includes allUsers or allAuthenticatedUsers)."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for m in var.iap_access_members : !contains(["allUsers", "allAuthenticatedUsers"], trimspace(m))
+    ])
+    error_message = "iap_access_members must never include 'allUsers' or 'allAuthenticatedUsers'."
+  }
 }
 
 variable "vpc_name" {
@@ -58,8 +152,13 @@ variable "idp_sync_sa_email" {
   type        = string
 }
 
-variable "secret_ids" {
-  description = "Map of logical secret names to Secret Manager secret IDs (from modules/security)."
+variable "gateway_secret_ids" {
+  description = "Map of Gateway secret names to Secret Manager secret IDs chained through gateway_sa secretAccessor IAM grants."
+  type        = map(string)
+}
+
+variable "control_plane_secret_ids" {
+  description = "Map of Control Plane secret names to Secret Manager secret IDs chained through control_plane_sa secretAccessor IAM grants."
   type        = map(string)
 }
 
@@ -133,18 +232,24 @@ variable "soc_audit_table_fqn" {
 }
 
 variable "idp_provider" {
-  description = "Active enterprise IdP adapter ('entra_id' or 'gcp_cloud_identity')."
+  description = "Active enterprise IdP adapter ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', or legacy 'self_serve')."
   type        = string
 }
 
 variable "oidc_issuer_url" {
-  description = "OIDC issuer URL for Entra ID or Google Cloud Identity."
+  description = "OIDC issuer URL for Entra ID, Google Cloud Identity, or Generic OIDC (Okta / Ping / Keycloak / Auth0)."
   type        = string
 }
 
 variable "oidc_client_id" {
   description = "OIDC application client ID."
   type        = string
+}
+
+variable "oidc_enforce" {
+  description = "When true, passes OIDC_ENFORCE=true to the Control Plane to require cryptographic OIDC verification in production (set false for Argolis/dev E2E)."
+  type        = bool
+  default     = true
 }
 
 variable "gateway_public_url" {
@@ -158,9 +263,9 @@ variable "control_plane_public_url" {
 }
 
 variable "argolis_require_invoker_iam" {
-  description = "When true, keeps Cloud Run IAM invoker enforcement ON (invoker_iam_disabled = false) using X-Serverless-Authorization with zero Argolis S0 org policy overrides. When false, sets invoker_iam_disabled = true (no public IAM bindings)."
+  description = "When true (default), keeps Cloud Run IAM invoker enforcement ON (invoker_iam_disabled = false) using X-Serverless-Authorization with zero Argolis S0 org policy overrides. When false, sets invoker_iam_disabled = true (requires VPN/VPC-SC or IAP)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "enable_test_vm" {

@@ -244,6 +244,13 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       user = keyOwner;
       authMechanism = issuedKey.authPhase === 'phase2_broker' ? 'phase2_ephemeral_key' : 'phase1_virtual_key';
     } else if (simUserHeader || body.userId) {
+      if (!services.config.enableGatewaySimulator) {
+        return reply.code(403).send({
+          error:
+            'Gateway user simulation is disabled in production. Authenticate with a valid enterprise virtual API key.',
+          code: 'SIMULATOR_DISABLED',
+        });
+      }
       const targetUserId = simUserHeader || String(body.userId);
       const simUser = await services.repo.getUser(targetUserId);
       if (!simUser) {

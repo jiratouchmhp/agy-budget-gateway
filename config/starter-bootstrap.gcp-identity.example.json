@@ -1,0 +1,113 @@
+{
+  "organization": {
+    "orgId": "org-enterprise",
+    "name": "Enterprise AI Platform",
+    "costCenter": "CC-AI-PLATFORM",
+    "monthlyUsdLimit": 5000
+  },
+  "businessUnits": [
+    {
+      "buId": "bu-engineering",
+      "name": "Engineering",
+      "costCenter": "CC-ENG",
+      "monthlyUsdLimit": 3500,
+      "teams": [
+        {
+          "teamId": "team-platform",
+          "name": "Platform Engineering",
+          "managerEmail": "platform-lead@company.example",
+          "monthlyUsdLimit": 1500
+        },
+        {
+          "teamId": "team-product",
+          "name": "Product Engineering",
+          "managerEmail": "product-lead@company.example",
+          "monthlyUsdLimit": 1500
+        }
+      ]
+    },
+    {
+      "buId": "bu-pilot",
+      "name": "AI Pilot",
+      "costCenter": "CC-PILOT",
+      "monthlyUsdLimit": 1500,
+      "teams": [
+        {
+          "teamId": "team-early-adopters",
+          "name": "Early Adopters",
+          "managerEmail": "ai-pilot-lead@company.example",
+          "monthlyUsdLimit": 1000
+        }
+      ]
+    }
+  ],
+  "defaultUserPolicy": {
+    "monthlyUsdLimit": 100,
+    "dailyUsdLimit": 25,
+    "alertPct1": 70,
+    "alertPct2": 85,
+    "downgradePct": 90,
+    "hardStopPct": 100
+  },
+  "idp": {
+    "activeProvider": "gcp_cloud_identity",
+    "gcpDomain": "company.example",
+    "gcpCustomerId": "C0xxxxxxx",
+    "gcpClientId": "",
+    "unmappedUserPolicy": "deny",
+    "defaultTeamId": "team-early-adopters",
+    "allowLocalSelfRegistration": false,
+    "autoOffboardEnabled": true
+  },
+  "roleMappings": [
+    {
+      "idpProvider": "gcp_cloud_identity",
+      "idpGroupId": "ai-platform-admins@company.example",
+      "idpGroupName": "AI Platform Admins",
+      "teamId": "team-platform",
+      "assignedRole": "org_admin",
+      "priority": 10
+    },
+    {
+      "idpProvider": "gcp_cloud_identity",
+      "idpGroupId": "ai-finops-viewers@company.example",
+      "idpGroupName": "AI FinOps Analysts",
+      "teamId": "team-platform",
+      "assignedRole": "finops_viewer",
+      "priority": 20
+    },
+    {
+      "idpProvider": "gcp_cloud_identity",
+      "idpGroupId": "eng-platform-leads@company.example",
+      "idpGroupName": "Platform Engineering Leads",
+      "teamId": "team-platform",
+      "assignedRole": "team_manager",
+      "priority": 30
+    },
+    {
+      "idpProvider": "gcp_cloud_identity",
+      "idpGroupId": "eng-platform@company.example",
+      "idpGroupName": "Platform Engineering",
+      "teamId": "team-platform",
+      "assignedRole": "developer",
+      "priority": 40
+    },
+    {
+      "idpProvider": "gcp_cloud_identity",
+      "idpGroupId": "eng-product@company.example",
+      "idpGroupName": "Product Engineering",
+      "teamId": "team-product",
+      "assignedRole": "developer",
+      "priority": 50
+    },
+    {
+      "idpProvider": "gcp_cloud_identity",
+      "idpGroupId": "ai-pilot-users@company.example",
+      "idpGroupName": "AI Early Adopters",
+      "teamId": "team-early-adopters",
+      "assignedRole": "developer",
+      "priority": 100
+    }
+  ],
+  "initialAdmins": []
+}

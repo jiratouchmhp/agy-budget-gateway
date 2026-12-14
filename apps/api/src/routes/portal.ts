@@ -1,12 +1,27 @@
+import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
+  DEFAULT_DOWNGRADE_MAP,
   IssueKeyInputSchema,
+  SelfEnrollInputSchema,
   TokenExchangeInputSchema,
   type IssueKeyResponse,
+  type PortalWhoAmIResponse,
   type ResolvedUserHierarchy,
+  type SelfEnrollResponse,
   type TokenExchangeResponse,
+  type User,
 } from '@agy/shared';
-import { buildHierarchyTree, parseOrReply, type AppServices } from './context.js';
+import {
+  buildHierarchyTree,
+  getAuthenticatedSource,
+  getAuthenticatedUser,
+  getIapIdentity,
+  parseOrReply,
+  resolveAllowlistedServiceAccountUser,
+  tryAutoProvisionIapUser,
+  type AppServices,
+} from './context.js';
 
 function toResolvedHierarchy(user: {
   orgId: string;
@@ -28,11 +43,249 @@ function toResolvedHierarchy(user: {
   };
 }
 
+function isAdminRole(role: string): boolean {
+  return role === 'org_admin' || role === 'bu_admin';
+}
+
+function deriveDisplayNameFromEmail(email: string): string {
+  const localPart = email.split('@')[0] ?? '';
+  const formatted = localPart
+    .split(/[._+-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ')
+    .trim();
+  return formatted.length >= 2 ? formatted.slice(0, 120) : email.slice(0, 120);
+}
+
 export function registerPortalRoutes(app: FastifyInstance, services: AppServices): void {
+  // Identify signed-in user via session cookie, OIDC Bearer, or Google Cloud Run IAP headers
+  app.get('/api/v1/portal/whoami', async (req) => {
+    const authUser = getAuthenticatedUser(req);
+    const authSource = getAuthenticatedSource(req);
+    const iapIdentity = getIapIdentity(req);
+    const [teams, onboardingState, idpConfig] = await Promise.all([
+      services.repo.listTeams(),
+      services.repo.getOnboardingState(),
+      services.repo.getIdpConfig(),
+    ]);
+    const configuredDefaultTeam = idpConfig.defaultTeamId
+      ? teams.find((t) => t.teamId === idpConfig.defaultTeamId && t.active)
+      : undefined;
+    const defaultTeam = configuredDefaultTeam ?? teams.find((t) => t.active) ?? teams[0] ?? null;
+    const defaultTeamId = defaultTeam?.teamId ?? null;
+    const onboardingCompleted = onboardingState.completed;
+
+    if (authUser) {
+      const response: PortalWhoAmIResponse = {
+        authenticated: true,
+        authSource: authSource ?? 'oidc',
+        email: authUser.email,
+        user: authUser,
+        defaultTeamId,
+        onboardingCompleted,
+        canSelfEnroll: false,
+      };
+      return response;
+    }
+
+    if (iapIdentity) {
+      let matchedUser = await services.repo.getUserByEmail(iapIdentity.email);
+      if (!matchedUser) {
+        matchedUser = resolveAllowlistedServiceAccountUser(services, {
+          email: iapIdentity.email,
+          subject: iapIdentity.subject,
+          provider: 'gcp_cloud_identity',
+        });
+      }
+      if (!matchedUser) {
+        matchedUser = await tryAutoProvisionIapUser(services, iapIdentity);
+      }
+      const canSelfEnroll =
+        matchedUser === null && idpConfig.unmappedUserPolicy === 'jit_default_team';
+      const response: PortalWhoAmIResponse = {
+        authenticated: true,
+        authSource: 'iap',
+        email: iapIdentity.email,
+        user: matchedUser,
+        defaultTeamId,
+        onboardingCompleted,
+        canSelfEnroll,
+      };
+      return response;
+    }
+
+    const response: PortalWhoAmIResponse = {
+      authenticated: false,
+      authSource: 'none',
+      email: null,
+      user: null,
+      defaultTeamId,
+      onboardingCompleted,
+      canSelfEnroll: services.config.authMode === 'dev_open',
+    };
+    return response;
+  });
+
+  // Self-enroll an IAP-authenticated (or pilot) developer with default personal quota
+  app.post('/api/v1/portal/self-enroll', async (req, reply) => {
+    const input = parseOrReply(SelfEnrollInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const authUser = getAuthenticatedUser(req);
+    const iapIdentity = getIapIdentity(req);
+
+    // When IAP identity is present, ALWAYS bind email to the IAP header to prevent spoofing
+    let effectiveEmail: string | undefined;
+    if (iapIdentity) {
+      effectiveEmail = iapIdentity.email.toLowerCase();
+    } else if (authUser && !isAdminRole(authUser.role)) {
+      effectiveEmail = authUser.email.toLowerCase();
+    } else {
+      effectiveEmail = input.email?.toLowerCase() ?? authUser?.email.toLowerCase();
+    }
+
+    if (!effectiveEmail) {
+      return reply.code(400).send({
+        error: 'Email is required for self-enrollment when no IAP identity is present',
+        code: 'EMAIL_REQUIRED',
+      });
+    }
+
+    const existing = await services.repo.getUserByEmail(effectiveEmail);
+    if (existing) {
+      const existingPolicy = await services.repo.getBudgetPolicy('user', existing.userId);
+      const response: SelfEnrollResponse = {
+        user: existing,
+        policy: existingPolicy,
+        created: false,
+      };
+      return reply.code(200).send(response);
+    }
+
+    const idpConfig = await services.repo.getIdpConfig();
+
+    // In gcp_identity IAP mode, attempt live Google Cloud Identity group match first,
+    // and strictly enforce unmappedUserPolicy ('deny' vs 'jit_default_team').
+    if (iapIdentity && services.config.authMode === 'gcp_identity') {
+      const autoProvisioned = await tryAutoProvisionIapUser(services, iapIdentity);
+      if (autoProvisioned) {
+        const policy = await services.repo.getBudgetPolicy('user', autoProvisioned.userId);
+        const response: SelfEnrollResponse = {
+          user: autoProvisioned,
+          policy,
+          created: true,
+        };
+        return reply.code(201).send(response);
+      }
+      if (idpConfig.unmappedUserPolicy === 'deny') {
+        return reply.code(403).send({
+          error:
+            'Your account is not in an authorized IdP group mapped to a team. Contact your organization administrator for access.',
+          code: 'UNMAPPED_IDP_GROUP',
+        });
+      }
+    }
+
+    let targetTeam = input.teamId ? await services.repo.getTeam(input.teamId) : null;
+    if (input.teamId) {
+      if (!targetTeam) {
+        return reply.code(404).send({
+          error: `Team '${input.teamId}' not found`,
+          code: 'TEAM_NOT_FOUND',
+        });
+      }
+      if (!targetTeam.active) {
+        return reply.code(400).send({
+          error: `Team '${input.teamId}' is not active`,
+          code: 'TEAM_INACTIVE',
+        });
+      }
+    } else {
+      const teams = await services.repo.listTeams();
+      const configuredDefault = idpConfig.defaultTeamId
+        ? teams.find((t) => t.teamId === idpConfig.defaultTeamId && t.active)
+        : undefined;
+      targetTeam = configuredDefault ?? teams.find((t) => t.active) ?? teams[0] ?? null;
+      if (!targetTeam) {
+        return reply.code(400).send({
+          error: 'No active team available for developer self-enrollment',
+          code: 'NO_ACTIVE_TEAM',
+        });
+      }
+    }
+
+    const displayName = input.displayName ?? deriveDisplayNameFromEmail(effectiveEmail);
+    const idpProvider = iapIdentity ? 'gcp_cloud_identity' : idpConfig.activeProvider;
+    const idpSubject = iapIdentity
+      ? `iap:${iapIdentity.subject || effectiveEmail}`
+      : `self-enroll:${effectiveEmail}`;
+
+    let createdUser: User;
+    try {
+      createdUser = await services.repo.createUser({
+        email: effectiveEmail,
+        displayName,
+        orgId: targetTeam.orgId,
+        buId: targetTeam.buId,
+        teamId: targetTeam.teamId,
+        role: 'developer',
+        status: 'active',
+        idpProvider,
+        idpSubject,
+      });
+    } catch (err) {
+      const raced = await services.repo.getUserByEmail(effectiveEmail);
+      if (raced) {
+        const racedPolicy = await services.repo.getBudgetPolicy('user', raced.userId);
+        const response: SelfEnrollResponse = {
+          user: raced,
+          policy: racedPolicy,
+          created: false,
+        };
+        return reply.code(200).send(response);
+      }
+      throw err;
+    }
+
+    const policy = await services.repo.upsertBudgetPolicy('user', createdUser.userId, {
+      monthlyUsdLimit: 100,
+      dailyUsdLimit: 25,
+      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+      updatedBy: iapIdentity ? `iap-self-enroll:${effectiveEmail}` : 'portal-self-enroll',
+    });
+    await services.budgetEngine.syncPolicyToRedis(policy);
+
+    const response: SelfEnrollResponse = {
+      user: createdUser,
+      policy,
+      created: true,
+    };
+    return reply.code(201).send(response);
+  });
+
   // Developer Self-Serve Portal Context
   app.get<{ Querystring: { userId?: string; email?: string } }>(
     '/api/v1/portal/me',
     async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      let requestedUserId = req.query.userId;
+      let requestedEmail = req.query.email;
+
+      if (authUser && !isAdminRole(authUser.role)) {
+        if (
+          (requestedUserId && requestedUserId !== authUser.userId) ||
+          (requestedEmail && requestedEmail.toLowerCase() !== authUser.email.toLowerCase())
+        ) {
+          return reply.code(403).send({
+            error: 'Cannot inspect another user portal profile without admin role',
+            code: 'FORBIDDEN_USER_SCOPE',
+          });
+        }
+        requestedUserId = authUser.userId;
+        requestedEmail = undefined;
+      }
+
       const [tree, opsSettings] = await Promise.all([
         buildHierarchyTree(services),
         services.repo.getOpsSettings(),
@@ -47,16 +300,23 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       );
 
       let match = allUsers.find((entry) => {
-        if (req.query.userId) return entry.user.userId === req.query.userId;
-        if (req.query.email) {
-          return entry.user.email.toLowerCase() === req.query.email.toLowerCase();
+        if (requestedUserId) return entry.user.userId === requestedUserId;
+        if (requestedEmail) {
+          return entry.user.email.toLowerCase() === requestedEmail.toLowerCase();
         }
         return false;
       });
 
-      if (!match && !req.query.userId && !req.query.email) {
-        // Default to Alex Rivera or first active developer for instant portal demo
+      if (!match && !requestedUserId && !requestedEmail) {
+        const iap = getIapIdentity(req);
+        // Prefer authenticated session/OIDC user, then IAP user, else demo/first active user
         match =
+          (authUser
+            ? allUsers.find((e) => e.user.userId === authUser.userId)
+            : undefined) ??
+          (iap
+            ? allUsers.find((e) => e.user.email.toLowerCase() === iap.email.toLowerCase())
+            : undefined) ??
           allUsers.find((e) => e.user.email === 'alex.rivera@acme-fin.internal') ??
           allUsers.find((e) => e.user.userStatus === 'active') ??
           allUsers[0];
@@ -104,10 +364,29 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         keys,
         recentTopups,
         setupSnippets: {
-          macosLinux: `export AGY_GATEWAY_URL="${gwHost}"\nexport AGY_API_KEY="<PASTE_YOUR_PERSONAL_KEY>"\nantigravity auth configure --gateway-url "$AGY_GATEWAY_URL" --api-key "$AGY_API_KEY"`,
-          windowsPowerShell: `$env:AGY_GATEWAY_URL = "${gwHost}"\n$env:AGY_API_KEY = "<PASTE_YOUR_PERSONAL_KEY>"\nantigravity auth configure --gateway-url $env:AGY_GATEWAY_URL --api-key $env:AGY_API_KEY`,
-          phase2Helper: `python3 client/loopback_helper/agy_auth_helper.py \\\n  --control-plane "${cpHost}" \\\n  --gateway "${gwHost}" \\\n  --listen 127.0.0.1:8787`,
-          curlTest: `curl -N -X POST "${gwHost}/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse" \\\n  -H "Authorization: Bearer <PASTE_YOUR_PERSONAL_KEY>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"Summarize our gateway budget status"}]}]}'`,
+          macosLinux: [
+            `export AGY_LLM_GATEWAY_URL="${gwHost}"`,
+            `export AGY_LLM_GATEWAY_API_KEY="<PASTE_YOUR_PERSONAL_KEY>"`,
+            `export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"`,
+            `export AGY_LLM_GATEWAY_MODELS="gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"`,
+            `export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-3.1-flash-lite"`,
+            `agy models && agy --model gemini-2.5-flash -p "Hello via Enterprise Gateway"`,
+          ].join('\n'),
+          windowsPowerShell: [
+            `$env:AGY_LLM_GATEWAY_URL = "${gwHost}"`,
+            `$env:AGY_LLM_GATEWAY_API_KEY = "<PASTE_YOUR_PERSONAL_KEY>"`,
+            `$env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai"`,
+            `$env:AGY_LLM_GATEWAY_MODELS = "gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"`,
+            `$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = "gemini-3.1-flash-lite"`,
+            `agy models`,
+            `agy --model gemini-2.5-flash -p "Hello via Enterprise Gateway"`,
+          ].join('\n'),
+          phase2Helper: [
+            `export AGY_CONTROL_PLANE_URL="${cpHost}"`,
+            `export AGY_REMOTE_GATEWAY_URL="${gwHost}"`,
+            `python3 client/loopback_helper/agy_auth_helper.py`,
+          ].join('\n'),
+          curlTest: `curl -N -X POST "${gwHost}/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse" \\\n  -H "Authorization: Bearer <PASTE_YOUR_PERSONAL_KEY>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"Summarize our gateway budget status"}]}]}'`,
         },
       };
     },
@@ -117,6 +396,14 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
   app.post('/api/v1/portal/keys/issue', async (req, reply) => {
     const input = parseOrReply(IssueKeyInputSchema, req.body, reply);
     if (!input) return;
+
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && !isAdminRole(authUser.role) && input.userId !== authUser.userId) {
+      return reply.code(403).send({
+        error: 'Cannot issue virtual keys for another user without admin role',
+        code: 'FORBIDDEN_USER_SCOPE',
+      });
+    }
 
     const user = await services.repo.getUser(input.userId);
     if (!user) {
@@ -129,8 +416,10 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    const uniqueSuffix = crypto.randomBytes(3).toString('hex');
     const alias =
-      input.alias ?? `${user.email.split('@')[0]}-portal-${new Date().toISOString().slice(0, 10)}`;
+      input.alias ??
+      `${user.email.split('@')[0]}-portal-${new Date().toISOString().slice(0, 10)}-${uniqueSuffix}`;
     const generated = await services.litellmClient.generateKey({
       user,
       alias,
@@ -165,6 +454,15 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     if (!existing) {
       return reply.code(404).send({ error: 'Issued key not found', code: 'KEY_NOT_FOUND' });
     }
+
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && !isAdminRole(authUser.role) && existing.userId !== authUser.userId) {
+      return reply.code(403).send({
+        error: 'Cannot revoke another user virtual key without admin role',
+        code: 'FORBIDDEN_USER_SCOPE',
+      });
+    }
+
     const revokedAt = new Date().toISOString();
     await services.repo.revokeIssuedKey(existing.keyId, 'developer_portal_revoked', revokedAt);
     await services.litellmClient.deleteKey(existing.litellmKeyHash);
@@ -195,21 +493,20 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
-    let resolvedUser = null;
+    let resolvedUser: User | null = null;
     if (rawOidcToken) {
       try {
         const claims = await services.idpAdapter.verifyOidcToken(
           rawOidcToken,
           idpConfig,
-          input.idpProvider,
+          services.config.oidcEnforce ? undefined : input.idpProvider,
         );
-        if (claims.email) {
+        // Always match immutable (idp_provider, idp_subject) before mutable email
+        resolvedUser = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
+        if (!resolvedUser && claims.email) {
           resolvedUser = await services.repo.getUserByEmail(claims.email);
         }
-        if (!resolvedUser) {
-          resolvedUser = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
-        }
-        if (!resolvedUser) {
+        if (!resolvedUser && !services.config.oidcEnforce) {
           resolvedUser = await services.repo.getUser(claims.subject);
         }
       } catch (err) {
@@ -243,7 +540,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     }
 
     const ttlSeconds = 4 * 3600; // 4-hour ephemeral key
-    const alias = `${resolvedUser.email.split('@')[0]}-phase2-4h-${Date.now().toString(36)}`;
+    const alias = `${resolvedUser.email.split('@')[0]}-phase2-4h-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
     const generated = await services.litellmClient.generateKey({
       user: resolvedUser,
       alias,
@@ -263,9 +560,11 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     const response: TokenExchangeResponse = {
       keyId: record.keyId,
       ephemeralKey: generated.apiKey,
+      ephemeral_key: generated.apiKey,
       keyPrefix: record.keyPrefix,
       expiresAt: record.expiresAt,
       ttlSeconds,
+      ttl_seconds: ttlSeconds,
       authPhase: 'phase2_broker',
       hierarchy: toResolvedHierarchy(resolvedUser),
     };

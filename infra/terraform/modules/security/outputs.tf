@@ -1,16 +1,29 @@
 output "gateway_sa_email" {
-  description = "Email of the least-privilege LiteLLM OSS Gateway service account."
+  description = "Email of the least-privilege LiteLLM OSS Gateway service account (exported after project & secret IAM grants complete)."
   value       = google_service_account.gateway_sa.email
+  depends_on = [
+    google_project_iam_member.gateway_iam,
+    google_secret_manager_secret_iam_member.gateway_secret_access,
+  ]
 }
 
 output "control_plane_sa_email" {
-  description = "Email of the least-privilege Control Plane & Token Broker service account."
+  description = "Email of the least-privilege Control Plane & Token Broker service account (exported after project, secret & optional KMS IAM grants complete)."
   value       = google_service_account.control_plane_sa.email
+  depends_on = [
+    google_project_iam_member.control_plane_iam,
+    google_secret_manager_secret_iam_member.control_plane_secret_access,
+    google_kms_crypto_key_iam_member.control_plane_soc_cmek_decrypter,
+  ]
 }
 
 output "idp_sync_sa_email" {
-  description = "Email of the dedicated Cloud Scheduler IdP directory sync service account."
+  description = "Email of the dedicated Cloud Scheduler IdP directory sync service account (exported after scheduler tokenCreator grant completes)."
   value       = google_service_account.idp_sync_sa.email
+  depends_on = [
+    google_project_iam_member.idp_sync_iam,
+    google_service_account_iam_member.cloudscheduler_idp_sync_token_creator,
+  ]
 }
 
 output "soc_audit_cmek_key_id" {
@@ -19,10 +32,34 @@ output "soc_audit_cmek_key_id" {
 }
 
 output "secret_ids" {
-  description = "Map of logical secret names to provisioned Secret Manager secret IDs."
+  description = "Map of logical secret names to provisioned Secret Manager secret IDs (exported after SA secretAccessor IAM grants complete)."
   value = {
     for name, secret in google_secret_manager_secret.secrets : name => secret.secret_id
   }
+  depends_on = [
+    google_secret_manager_secret_iam_member.gateway_secret_access,
+    google_secret_manager_secret_iam_member.control_plane_secret_access,
+  ]
+}
+
+output "gateway_secret_ids" {
+  description = "Map of Gateway secret names to canonical Secret Manager secret resource IDs (exported after gateway_sa secretAccessor bindings complete)."
+  value = {
+    for name in local.gateway_secret_names : name => "projects/${var.project_id}/secrets/${google_secret_manager_secret.secrets[name].secret_id}"
+  }
+  depends_on = [
+    google_secret_manager_secret_iam_member.gateway_secret_access,
+  ]
+}
+
+output "control_plane_secret_ids" {
+  description = "Map of Control Plane secret names to canonical Secret Manager secret resource IDs (exported after control_plane_sa secretAccessor bindings complete)."
+  value = {
+    for name in local.control_plane_secret_names : name => "projects/${var.project_id}/secrets/${google_secret_manager_secret.secrets[name].secret_id}"
+  }
+  depends_on = [
+    google_secret_manager_secret_iam_member.control_plane_secret_access,
+  ]
 }
 
 output "test_vm_sa_email" {

@@ -5,13 +5,37 @@
  */
 
 import { z } from 'zod';
-import { DEFAULT_BUDGET_THRESHOLDS, DEFAULT_DOWNGRADE_MAP } from './pricing.js';
+import { DEFAULT_BUDGET_THRESHOLDS } from './pricing.js';
 
 // ---------------------------------------------------------------------------
 // Core Enum Schemas
 // ---------------------------------------------------------------------------
 
-export const IdpProviderSchema = z.enum(['entra_id', 'gcp_cloud_identity']);
+export const IdpProviderSchema = z.enum([
+  'gcp_cloud_identity',
+  'entra_id',
+  'generic_oidc',
+  'standalone_local',
+  'self_serve',
+]);
+
+export const AuthModeSchema = z.enum([
+  'gcp_identity',
+  'oidc_sso',
+  'local_pilot',
+  'self_serve',
+  'dev_open',
+]);
+
+export const UnmappedUserPolicySchema = z.enum(['deny', 'jit_default_team']);
+
+export const IdpSyncModeSchema = z.enum([
+  'directory_api_live',
+  'jit_claims_only',
+  'standalone_local',
+]);
+
+export const SeedModeSchema = z.enum(['bootstrap', 'demo', 'none']);
 
 export const UserRoleSchema = z.enum([
   'developer',
@@ -51,11 +75,14 @@ export const TopUpStatusSchema = z.enum(['pending', 'approved', 'rejected', 'exp
 
 export const AuthPhaseSchema = z.enum(['phase1_portal', 'phase2_broker']);
 
+export const PortalAuthSourceSchema = z.enum(['iap', 'oidc', 'session', 'none']);
+
 export const ReconciliationStatusSchema = z.enum([
   'RECONCILED',
   'PENDING_BILLING_EXPORT',
   'MISSING_BILLING_DATA',
   'RATE_DRIFT_REVIEW',
+  'NOT_CONFIGURED',
 ]);
 
 export const TraceSpanStatusSchema = z.enum(['ok', 'warning', 'error']);
@@ -83,6 +110,113 @@ const OptionalNullableUrlSchema = z
 const OptionalNullableEmailSchema = z
   .union([z.literal(''), z.null(), z.string().trim().email()])
   .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableIsoDatetimeSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .datetime({ offset: true, message: 'Must be a valid ISO-8601 datetime with timezone offset' }),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const BQ_TABLE_FQN_REGEX = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+$/;
+
+/**
+ * Strictly validates a BigQuery fully-qualified table identifier (`project.dataset.table`)
+ * so table references interpolated into SQL cannot carry injection payloads.
+ */
+export function isValidBigQueryTableFqn(raw: string): boolean {
+  return BQ_TABLE_FQN_REGEX.test(raw.trim());
+}
+
+const OptionalNullableBigQueryTableSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .refine(
+        isValidBigQueryTableFqn,
+        'BigQuery table must match project.dataset.table (letters, digits, _, -)',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+/**
+ * Validates that an OIDC issuer or JWKS URL uses `https://` and does not target
+ * cloud metadata servers, loopback addresses, or RFC1918 / link-local / internal hosts (SSRF guard).
+ */
+export function isSafeHttpsIssuerUrl(raw: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+
+  if (
+    host === 'localhost' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host.endsWith('.internal') ||
+    host.endsWith('.local') ||
+    host.endsWith('.localhost')
+  ) {
+    return false;
+  }
+
+  // IPv6 literals: reject loopback, unspecified, link-local, unique-local, IPv4-mapped
+  if (host.includes(':')) {
+    if (
+      host === '::1' ||
+      host === '::' ||
+      host.startsWith('fe80:') ||
+      host.startsWith('fc') ||
+      host.startsWith('fd') ||
+      host.startsWith('::ffff:')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  // Reject single-label internal hostnames (e.g. "redis", "postgres", "metadata")
+  if (!host.includes('.')) {
+    return false;
+  }
+
+  // Reject private/loopback/link-local/CGNAT/reserved IPv4 literals
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map(Number);
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return false;
+    }
+    const [a, b] = octets;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
 
 // ---------------------------------------------------------------------------
 // (a) Organizational Hierarchy CRUD Schemas
@@ -235,9 +369,9 @@ export const UpsertBudgetPolicyInputSchema = z
     alertPct2: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.alertPct2),
     downgradePct: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.downgradePct),
     hardStopPct: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.hardStopPct),
-    downgradeMap: z.record(z.string(), z.string()).default(() => ({ ...DEFAULT_DOWNGRADE_MAP })),
+    downgradeMap: z.record(z.string(), z.string()).optional(),
     tempTopupUsd: z.number().min(0).max(1_000_000).optional(),
-    tempTopupExpiresAt: z.string().nullable().optional(),
+    tempTopupExpiresAt: OptionalNullableIsoDatetimeSchema.optional(),
     resetTimezone: z.string().trim().min(1).max(64).default('UTC'),
     updatedBy: z.string().trim().max(120).optional(),
   })
@@ -379,6 +513,7 @@ export const OpsSettingsSchema = z.object({
   controlPlaneHost: z.string().trim().min(1).max(256),
   promptAuditRetentionDays: z.number().int().min(1).max(3650),
   autoDowngradeEnabled: z.boolean(),
+  bqBillingExportTable: z.string().nullable().default(null),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -395,6 +530,7 @@ export const UpdateOpsSettingsInputSchema = z.object({
   controlPlaneHost: z.string().trim().min(1).max(256).optional(),
   promptAuditRetentionDays: z.number().int().min(1).max(3650).optional(),
   autoDowngradeEnabled: z.boolean().optional(),
+  bqBillingExportTable: OptionalNullableBigQueryTableSchema.optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });
 
@@ -449,6 +585,30 @@ export const EmergencyTopUpInputSchema = z.object({
 // (f) Identity & Access Schemas
 // ---------------------------------------------------------------------------
 
+const OptionalSafeHttpsIssuerUrlSchema = z.union([
+  z.literal(''),
+  z
+    .string()
+    .trim()
+    .url()
+    .refine(
+      isSafeHttpsIssuerUrl,
+      'Issuer URL must be an https:// URL targeting a non-private, non-metadata host',
+    ),
+]);
+
+const OptionalNullableTeamIdSchema = z
+  .union([z.literal(''), z.null(), z.string().trim().min(1).max(64)])
+  .transform((val) => (val === '' ? null : val));
+
+export const DiscoveredIdpGroupSchema = z.object({
+  groupId: z.string().min(1),
+  displayName: z.string().min(1),
+  resourceName: z.string().optional(),
+  memberCount: z.number().int().min(0).optional(),
+  provider: IdpProviderSchema,
+});
+
 export const IdpConfigSchema = z.object({
   activeProvider: IdpProviderSchema,
   entraTenantId: z.string(),
@@ -456,6 +616,14 @@ export const IdpConfigSchema = z.object({
   entraIssuerUrl: z.string(),
   gcpClientId: z.string(),
   gcpDomain: z.string(),
+  gcpCustomerId: z.string().default(''),
+  oidcIssuerUrl: z.string().default(''),
+  oidcClientId: z.string().default(''),
+  oidcGroupsClaim: z.string().default('groups'),
+  unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
+  defaultTeamId: z.string().nullable().default(null),
+  allowLocalSelfRegistration: z.boolean().default(false),
+  bootstrapAdminRetired: z.boolean().default(false),
   syncIntervalMinutes: z.number().int().min(1).max(1440),
   lastSyncAt: z.string().nullable(),
   autoOffboardEnabled: z.boolean(),
@@ -464,13 +632,35 @@ export const IdpConfigSchema = z.object({
 
 export const UpdateIdpConfigInputSchema = z.object({
   activeProvider: IdpProviderSchema.optional(),
-  entraTenantId: z.string().trim().min(1).max(128).optional(),
-  entraClientId: z.string().trim().min(1).max(128).optional(),
-  entraIssuerUrl: z.string().trim().url().optional(),
-  gcpClientId: z.string().trim().min(1).max(256).optional(),
-  gcpDomain: z.string().trim().min(1).max(128).optional(),
+  entraTenantId: z.string().trim().max(128).optional(),
+  entraClientId: z.string().trim().max(128).optional(),
+  entraIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  gcpClientId: z.string().trim().max(256).optional(),
+  gcpDomain: z.string().trim().max(128).optional(),
+  gcpCustomerId: z.string().trim().max(64).optional(),
+  oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  oidcClientId: z.string().trim().max(256).optional(),
+  oidcGroupsClaim: z.string().trim().min(1).max(64).optional(),
+  unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  defaultTeamId: OptionalNullableTeamIdSchema.optional(),
+  allowLocalSelfRegistration: z.boolean().optional(),
+  bootstrapAdminRetired: z.boolean().optional(),
   syncIntervalMinutes: z.number().int().min(5).max(1440).optional(),
   autoOffboardEnabled: z.boolean().optional(),
+});
+
+export const IdpSyncResultSchema = z.object({
+  provider: IdpProviderSchema,
+  syncMode: IdpSyncModeSchema,
+  syncedAt: z.string(),
+  groupsDiscovered: z.number().int().min(0),
+  usersChecked: z.number().int().min(0),
+  usersCreated: z.number().int().min(0),
+  usersUpdated: z.number().int().min(0),
+  usersOffboarded: z.number().int().min(0),
+  keysRevoked: z.number().int().min(0),
+  warning: z.string().nullable(),
+  actionRequired: z.string().nullable(),
 });
 
 export const IdpGroupMappingSchema = z.object({
@@ -532,6 +722,44 @@ export const TokenExchangeInputSchema = z.object({
   userId: z.string().trim().min(1).optional(),
   email: z.string().trim().email().optional(),
   idpProvider: IdpProviderSchema.optional(),
+});
+
+export const PortalWhoAmIResponseSchema = z.object({
+  authenticated: z.boolean(),
+  authSource: PortalAuthSourceSchema,
+  email: z.string().email().nullable(),
+  user: UserSchema.nullable(),
+  defaultTeamId: z.string().nullable(),
+  onboardingCompleted: z.boolean().default(true),
+  canSelfEnroll: z.boolean().default(false),
+});
+
+export const SelfEnrollInputSchema = z.object({
+  email: z
+    .union([
+      z.literal(''),
+      z
+        .string()
+        .trim()
+        .email()
+        .transform((v) => v.toLowerCase()),
+    ])
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+  displayName: z
+    .union([z.literal(''), z.string().trim().min(2).max(120)])
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+  teamId: z
+    .union([z.literal(''), z.string().trim().min(1).max(64)])
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+});
+
+export const SelfEnrollResponseSchema = z.object({
+  user: UserSchema,
+  policy: BudgetPolicySchema.nullable(),
+  created: z.boolean(),
 });
 
 export const RevokeUserInputSchema = z.object({
@@ -749,4 +977,270 @@ export const SocLogsQuerySchema = z.object({
 export const TopUpsQuerySchema = z.object({
   status: TopUpStatusSchema.optional(),
   scopeType: TopUpScopeTypeSchema.optional(),
+});
+
+// ---------------------------------------------------------------------------
+// (h) Starter Bootstrap, Capabilities, Session Auth & First-Time Onboarding Schemas
+// ---------------------------------------------------------------------------
+
+export const BootstrapTeamSpecSchema = z.object({
+  teamId: SlugIdSchema,
+  name: z.string().trim().min(2).max(120),
+  managerEmail: z.string().trim().email().optional(),
+  monthlyUsdLimit: z.number().min(0).max(1_000_000),
+});
+
+export const BootstrapBusinessUnitSpecSchema = z.object({
+  buId: SlugIdSchema,
+  name: z.string().trim().min(2).max(120),
+  costCenter: z.string().trim().max(64).nullable().optional(),
+  buAdminEmail: OptionalNullableEmailSchema.optional(),
+  monthlyUsdLimit: z.number().min(0).max(5_000_000),
+  teams: z.array(BootstrapTeamSpecSchema).min(1),
+});
+
+export const BootstrapDefaultUserPolicySchema = z
+  .object({
+    monthlyUsdLimit: z.number().min(0).max(500_000).default(100),
+    dailyUsdLimit: z.number().min(0).max(100_000).nullable().default(25),
+    alertPct1: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.alertPct1),
+    alertPct2: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.alertPct2),
+    downgradePct: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.downgradePct),
+    hardStopPct: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.hardStopPct),
+  })
+  .refine((v) => v.alertPct1 <= v.alertPct2 && v.alertPct2 <= v.downgradePct && v.downgradePct <= v.hardStopPct, {
+    message: 'Budget threshold percentages must be monotonically non-decreasing',
+  });
+
+export const BootstrapInitialAdminSchema = z.object({
+  email: z.string().trim().email().transform((v) => v.toLowerCase()),
+  displayName: z.string().trim().min(2).max(120).optional(),
+  teamId: SlugIdSchema.optional(),
+  role: UserRoleSchema.default('org_admin'),
+  monthlyUsdLimit: z.number().min(0).max(500_000).optional(),
+  dailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
+});
+
+export const BootstrapIdpConfigSchema = z.object({
+  activeProvider: IdpProviderSchema.optional(),
+  gcpDomain: z.string().trim().max(128).optional(),
+  gcpCustomerId: z.string().trim().max(64).optional(),
+  gcpClientId: z.string().trim().max(256).optional(),
+  entraTenantId: z.string().trim().max(128).optional(),
+  entraClientId: z.string().trim().max(128).optional(),
+  entraIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  oidcClientId: z.string().trim().max(256).optional(),
+  oidcGroupsClaim: z.string().trim().min(1).max(64).optional(),
+  unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  defaultTeamId: OptionalNullableTeamIdSchema.optional(),
+  allowLocalSelfRegistration: z.boolean().optional(),
+  autoOffboardEnabled: z.boolean().optional(),
+});
+
+export const BootstrapRoleMappingSchema = z.object({
+  idpProvider: IdpProviderSchema.optional(),
+  idpGroupId: z.string().trim().min(2).max(200),
+  idpGroupName: z.string().trim().min(2).max(150),
+  teamId: SlugIdSchema,
+  assignedRole: UserRoleSchema.default('developer'),
+  priority: z.number().int().min(1).max(1000).default(100),
+});
+
+export const BootstrapConfigSchema = z.object({
+  organization: z.object({
+    orgId: SlugIdSchema,
+    name: z.string().trim().min(2).max(120),
+    costCenter: z.string().trim().max(64).nullable().optional(),
+    monthlyUsdLimit: z.number().min(0).max(10_000_000),
+  }),
+  businessUnits: z.array(BootstrapBusinessUnitSpecSchema).min(1),
+  defaultUserPolicy: BootstrapDefaultUserPolicySchema.default({
+    monthlyUsdLimit: 100,
+    dailyUsdLimit: 25,
+    alertPct1: 70,
+    alertPct2: 85,
+    downgradePct: 90,
+    hardStopPct: 100,
+  }),
+  idp: BootstrapIdpConfigSchema.optional(),
+  roleMappings: z.array(BootstrapRoleMappingSchema).max(100).optional(),
+  initialAdmins: z.array(BootstrapInitialAdminSchema).default([]),
+});
+
+export const OpsCapabilitiesSchema = z.object({
+  authMode: AuthModeSchema,
+  seedMode: SeedModeSchema,
+  enableGatewaySimulator: z.boolean(),
+  telemetrySource: z.enum(['bigquery', 'sql']),
+  socViewerEnabled: z.boolean(),
+  billingExportConfigured: z.boolean(),
+  selfServeInviteRequired: z.boolean(),
+  selfServeAllowedDomains: z.array(z.string()),
+  onboardingCompleted: z.boolean(),
+  activeIdpProvider: IdpProviderSchema,
+  oidcSsoReady: z.boolean(),
+  oidcProviderLabel: z.string(),
+  unmappedUserPolicy: UnmappedUserPolicySchema,
+  allowLocalSelfRegistration: z.boolean(),
+  bootstrapAdminRetired: z.boolean(),
+  controlPlaneServiceAccountEmail: z.string().nullable(),
+});
+
+export const OnboardingStateSchema = z.object({
+  completed: z.boolean(),
+  currentStep: z.number().int().min(1).max(4),
+  stepsCompleted: z.record(z.string(), z.boolean()),
+  completedBy: z.string().nullable(),
+  completedAt: z.string().nullable(),
+  updatedAt: z.string(),
+});
+
+export const AuthRegisterInputSchema = z.object({
+  email: z.string().trim().email().transform((v) => v.toLowerCase()),
+  displayName: z.string().trim().min(2).max(120),
+  password: z.string().min(10, 'Password must be at least 10 characters').max(128),
+  teamId: z.string().trim().min(1).max(64),
+  inviteCode: z.string().trim().max(128).optional(),
+});
+
+export const AuthLoginInputSchema = z.object({
+  email: z.string().trim().email().transform((v) => v.toLowerCase()),
+  password: z.string().min(1, 'Password is required').max(128),
+});
+
+export const OnboardingTestIdpInputSchema = z.object({
+  provider: IdpProviderSchema,
+  entraTenantId: z.string().trim().max(128).optional(),
+  entraClientId: z.string().trim().max(128).optional(),
+  entraIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  gcpDomain: z.string().trim().max(128).optional(),
+  gcpCustomerId: z.string().trim().max(64).optional(),
+  gcpClientId: z.string().trim().max(256).optional(),
+  oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  oidcClientId: z.string().trim().max(256).optional(),
+});
+
+export const OnboardingSaveIdpInputSchema = z.object({
+  activeProvider: IdpProviderSchema,
+  entraTenantId: z.string().trim().max(128).optional(),
+  entraClientId: z.string().trim().max(128).optional(),
+  entraIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  gcpClientId: z.string().trim().max(256).optional(),
+  gcpDomain: z.string().trim().max(128).optional(),
+  gcpCustomerId: z.string().trim().max(64).optional(),
+  oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  oidcClientId: z.string().trim().max(256).optional(),
+  oidcGroupsClaim: z.string().trim().min(1).max(64).optional(),
+  allowLocalSelfRegistration: z.boolean().optional(),
+  unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  defaultTeamId: OptionalNullableTeamIdSchema.optional(),
+  syncIntervalMinutes: z.number().int().min(5).max(1440).optional(),
+  autoOffboardEnabled: z.boolean().optional(),
+});
+
+export const OnboardingRoleMappingRuleSchema = z.object({
+  idpProvider: IdpProviderSchema,
+  idpGroupId: z.string().trim().min(2).max(200),
+  idpGroupName: z.string().trim().min(2).max(150),
+  orgId: z.string().trim().min(1).optional(),
+  buId: z.string().trim().min(1).optional(),
+  teamId: z.string().trim().min(1),
+  assignedRole: UserRoleSchema.default('developer'),
+  priority: z.number().int().min(1).max(1000).default(100),
+});
+
+export const OnboardingSaveRoleMappingsInputSchema = z.object({
+  replaceExisting: z.boolean().default(false),
+  mappings: z.array(OnboardingRoleMappingRuleSchema).max(100),
+  unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  defaultTeamId: OptionalNullableTeamIdSchema.optional(),
+});
+
+export const OnboardingTestBillingInputSchema = z.object({
+  bqBillingExportTable: z
+    .string()
+    .trim()
+    .refine(
+      isValidBigQueryTableFqn,
+      'BigQuery table must match project.dataset.table (letters, digits, _, -)',
+    ),
+});
+
+export const OnboardingNewTeamInputSchema = z.object({
+  buId: z.string().trim().min(1),
+  teamId: SlugIdSchema.optional(),
+  name: z.string().trim().min(2).max(120),
+  managerEmail: OptionalNullableEmailSchema.optional(),
+  monthlyUsdLimit: z.number().min(0).max(1_000_000),
+});
+
+export const OnboardingSaveBillingInputSchema = z
+  .object({
+    orgId: z.string().trim().min(1).optional(),
+    orgName: z.string().trim().min(2).max(120).optional(),
+    orgCostCenter: z.string().trim().max(64).nullable().optional(),
+    orgMonthlyUsdLimit: z.number().min(0).max(10_000_000).optional(),
+    businessUnits: z
+      .array(
+        z.object({
+          buId: z.string().trim().min(1),
+          name: z.string().trim().min(2).max(120).optional(),
+          monthlyUsdLimit: z.number().min(0).max(5_000_000),
+        }),
+      )
+      .optional(),
+    teams: z
+      .array(
+        z.object({
+          teamId: z.string().trim().min(1),
+          name: z.string().trim().min(2).max(120).optional(),
+          monthlyUsdLimit: z.number().min(0).max(1_000_000),
+        }),
+      )
+      .optional(),
+    newTeams: z.array(OnboardingNewTeamInputSchema).max(50).optional(),
+    alertPct1: z.number().int().min(1).max(100).optional(),
+    alertPct2: z.number().int().min(1).max(100).optional(),
+    downgradePct: z.number().int().min(1).max(100).optional(),
+    hardStopPct: z.number().int().min(1).max(100).optional(),
+    bqBillingExportTable: OptionalNullableBigQueryTableSchema.optional(),
+  })
+  .refine(
+    (v) => {
+      const a1 = v.alertPct1 ?? DEFAULT_BUDGET_THRESHOLDS.alertPct1;
+      const a2 = v.alertPct2 ?? DEFAULT_BUDGET_THRESHOLDS.alertPct2;
+      const dg = v.downgradePct ?? DEFAULT_BUDGET_THRESHOLDS.downgradePct;
+      const hs = v.hardStopPct ?? DEFAULT_BUDGET_THRESHOLDS.hardStopPct;
+      return a1 <= a2 && a2 <= dg && dg <= hs;
+    },
+    { message: 'Budget threshold percentages must satisfy alertPct1 <= alertPct2 <= downgradePct <= hardStopPct' },
+  );
+
+export const OnboardingCompleteInputSchema = z.object({
+  retireBootstrapAdmin: z.boolean().optional(),
+  newAdminPassword: z
+    .union([
+      z.literal(''),
+      z.string().min(10, 'Admin password must be at least 10 characters').max(128),
+    ])
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+});
+
+export const OnboardingUserItemSchema = z.object({
+  email: z.string().trim().email().transform((v) => v.toLowerCase()),
+  displayName: z.string().trim().min(2).max(120),
+  teamId: z.string().trim().min(1),
+  role: UserRoleSchema.default('developer'),
+  monthlyUsdLimit: z.number().min(0).max(500_000).default(100),
+  dailyUsdLimit: z.number().min(0).max(100_000).nullable().default(25),
+  tempPassword: z
+    .union([z.literal(''), z.string().min(10, 'Temporary password must be at least 10 characters').max(128)])
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+});
+
+export const OnboardingSaveUsersInputSchema = z.object({
+  users: z.array(OnboardingUserItemSchema).max(100),
 });

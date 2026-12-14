@@ -1,18 +1,27 @@
-# Pin LiteLLM OSS official nonroot image by immutable SHA256 digest in production!
+# Pin LiteLLM OSS official non-root image by immutable SHA256 digest in production!
 # Rationale:
-#   - ghcr.io/berriai/litellm-non_root:main-stable ships nonroot runtime, pre-generated
-#     Prisma client, and the Google Cloud Model Armor streaming SDP masking fix.
+#   - ghcr.io/berriai/litellm:main-stable is the active consolidated non-root image
+#     (native UID 65532:65532 with pre-baked /opt/prisma offline CLI/engines and
+#     Wolfi runtime using /app/.venv).
 #   - Replace with your verified SHA256 digest in Artifact Registry for prod:
-#     e.g. <REGION>-docker.pkg.dev/<PROJECT>/<REPO>/litellm-non_root@sha256:<PINNED_SHA256_DIGEST>
-ARG LITELLM_IMAGE=ghcr.io/berriai/litellm-non_root:main-stable
+#     e.g. <REGION>-docker.pkg.dev/<PROJECT>/<REPO>/litellm@sha256:<PINNED_SHA256_DIGEST>
+ARG LITELLM_IMAGE=ghcr.io/berriai/litellm:main-stable
 FROM ${LITELLM_IMAGE}
 
 USER root
-RUN pip install --no-cache-dir \
+# The Wolfi runtime stage ships /app/.venv without pip/uv; borrow uv temporarily
+# to install gateway callback dependencies directly into /app/.venv/bin/python.
+COPY --from=ghcr.io/astral-sh/uv:0.9.26 /uv /usr/local/bin/uv
+RUN uv pip install --python /app/.venv/bin/python --no-cache \
     "redis>=5.2.0" \
     "google-cloud-pubsub>=2.27.0" \
     "google-cloud-bigquery>=3.27.0" \
-    "opentelemetry-exporter-otlp-proto-http>=1.28.0"
+    "google-auth>=2.35.0" \
+    "httpx>=0.27.0" \
+    "opentelemetry-exporter-otlp-proto-http>=1.28.0" && \
+    rm -f /usr/local/bin/uv && \
+    chown -R 65532:0 /app/.venv && \
+    /app/.venv/bin/python -c "import redis.asyncio, google.cloud.pubsub_v1, google.cloud.bigquery, google.auth, httpx, opentelemetry.exporter.otlp.proto.http"
 
 WORKDIR /app
 COPY --chown=65532:65532 entrypoint.sh /app/entrypoint.sh
@@ -25,7 +34,8 @@ RUN chmod 755 /app /app/entrypoint.sh && \
 USER 65532:65532
 ENV PORT=8080 \
     PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app
+    PYTHONPATH=/app \
+    PATH="/app/.venv/bin:${PATH}"
 
 EXPOSE 8080
 

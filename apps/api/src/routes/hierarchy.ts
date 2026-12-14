@@ -24,6 +24,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
   app.post('/api/v1/hierarchy/orgs', async (req, reply) => {
     const input = parseOrReply(CreateOrgInputSchema, req.body, reply);
     if (!input) return;
+    if (input.orgId && (await services.repo.getOrganization(input.orgId))) {
+      return reply
+        .code(409)
+        .send({ error: `Organization '${input.orgId}' already exists`, code: 'ORG_EXISTS' });
+    }
     const org = await services.repo.createOrganization(input);
     const policy = await services.repo.upsertBudgetPolicy('org', org.orgId, {
       monthlyUsdLimit: input.monthlyUsdLimit ?? 25_000,
@@ -53,6 +58,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     if (!org) {
       return reply.code(404).send({ error: `Organization '${input.orgId}' not found`, code: 'ORG_NOT_FOUND' });
     }
+    if (input.buId && (await services.repo.getBusinessUnit(input.buId))) {
+      return reply
+        .code(409)
+        .send({ error: `Business unit '${input.buId}' already exists`, code: 'BU_EXISTS' });
+    }
     const businessUnit = await services.repo.createBusinessUnit(input);
     const policy = await services.repo.upsertBudgetPolicy('bu', businessUnit.buId, {
       monthlyUsdLimit: input.monthlyUsdLimit ?? 5_000,
@@ -81,6 +91,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     const bu = await services.repo.getBusinessUnit(input.buId);
     if (!bu) {
       return reply.code(404).send({ error: `Business unit '${input.buId}' not found`, code: 'BU_NOT_FOUND' });
+    }
+    if (input.teamId && (await services.repo.getTeam(input.teamId))) {
+      return reply
+        .code(409)
+        .send({ error: `Team '${input.teamId}' already exists`, code: 'TEAM_EXISTS' });
     }
     const team = await services.repo.createTeam({
       ...input,
@@ -144,6 +159,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     const input = parseOrReply(UpdateUserInputSchema, req.body, reply);
     if (!input) return;
 
+    const existing = await services.repo.getUser(req.params.userId);
+    if (!existing) {
+      return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+    }
+
     const patch = { ...input };
     if (patch.teamId) {
       const targetTeam = await services.repo.getTeam(patch.teamId);
@@ -152,6 +172,18 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
       // Keep BU consistent with reassigned team
       patch.buId = targetTeam.buId;
+    } else if (patch.buId) {
+      const targetBu = await services.repo.getBusinessUnit(patch.buId);
+      if (!targetBu) {
+        return reply.code(404).send({ error: `Business unit '${patch.buId}' not found`, code: 'BU_NOT_FOUND' });
+      }
+      const currentTeam = await services.repo.getTeam(existing.teamId);
+      if (currentTeam && currentTeam.buId !== targetBu.buId) {
+        return reply.code(400).send({
+          error: `Cannot assign buId '${targetBu.buId}' while user remains in team '${currentTeam.teamId}' (belongs to '${currentTeam.buId}'). Reassign teamId as well.`,
+          code: 'BU_TEAM_MISMATCH',
+        });
+      }
     }
 
     const updated = await services.repo.updateUser(req.params.userId, patch);
@@ -159,14 +191,21 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
     }
 
-    // Automatically revoke all active keys if user is offboarded
-    if (patch.status === 'offboarded') {
-      const revoked = await services.repo.revokeAllUserKeys(
-        updated.userId,
-        'user_status_offboarded',
-      );
+    // Immediately revoke all active virtual keys in DB and LiteLLM on offboarding OR suspension
+    if (patch.status === 'offboarded' || patch.status === 'suspended') {
+      const reason =
+        patch.status === 'offboarded' ? 'user_status_offboarded' : 'user_status_suspended';
+      const revoked = await services.repo.revokeAllUserKeys(updated.userId, reason);
+      let firstDeleteError: unknown = null;
       for (const k of revoked) {
-        await services.litellmClient.deleteKey(k.litellmKeyHash);
+        try {
+          await services.litellmClient.deleteKey(k.litellmKeyHash);
+        } catch (err) {
+          if (!firstDeleteError) firstDeleteError = err;
+        }
+      }
+      if (firstDeleteError) {
+        throw firstDeleteError;
       }
     }
 

@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { OverviewStats } from '@agy/shared';
+import type { OpsCapabilities, OverviewStats } from '@agy/shared';
 import {
   ArrowRight,
   Check,
+  Database,
+  KeyRound,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
   TrendingDown,
   X,
 } from 'lucide-react';
@@ -31,14 +34,29 @@ import {
 } from '../utils/format';
 
 interface OverviewPageProps {
+  capabilities?: OpsCapabilities | null;
+  approverEmail?: string | null;
+  isOrgAdmin?: boolean;
+  onboardingCompleted?: boolean;
   onNavigate: (
-    workspace: 'hierarchy' | 'topups' | 'simulator' | 'audit',
+    workspace: 'hierarchy' | 'topups' | 'simulator' | 'audit' | 'ops',
     opts?: { hierarchyStatusFilter?: 'alert' | 'downgraded' | 'blocked' },
   ) => void;
+  onOpenPortal?: () => void;
+  onOpenOnboarding?: () => void;
   onPendingTopupsChange?: (count: number) => void;
 }
 
-export function OverviewPage({ onNavigate, onPendingTopupsChange }: OverviewPageProps) {
+export function OverviewPage({
+  capabilities,
+  approverEmail,
+  isOrgAdmin = false,
+  onboardingCompleted = true,
+  onNavigate,
+  onOpenPortal,
+  onOpenOnboarding,
+  onPendingTopupsChange,
+}: OverviewPageProps) {
   const { pushToast } = useToast();
   const [data, setData] = useState<OverviewStats | null>(null);
   const [loading, setLoading] = useState(true);
@@ -75,7 +93,7 @@ export function OverviewPage({ onNavigate, onPendingTopupsChange }: OverviewPage
     try {
       await decideTopUp(requestId, {
         decision,
-        approverEmail: 'finops-lead@acme-enterprise.internal',
+        ...(approverEmail ? { approverEmail } : {}),
         decisionNote:
           decision === 'approved'
             ? 'Quick-approved from Overview ledger'
@@ -115,12 +133,15 @@ export function OverviewPage({ onNavigate, onPendingTopupsChange }: OverviewPage
   const totalSpend14d = data.dailySeries.reduce((acc, d) => acc + d.totalUsd, 0);
   const total1p14d = data.dailySeries.reduce((acc, d) => acc + d.firstPartyUsd, 0);
   const total3p14d = data.dailySeries.reduce((acc, d) => acc + d.thirdPartyUsd, 0);
+  const simulatorEnabled = capabilities?.enableGatewaySimulator !== false;
+  const billingNotConfigured = kpis.reconciliationStatus === 'NOT_CONFIGURED';
+  const isZeroTrafficStart = kpis.monthlySpendUsd === 0 && kpis.totalRequestsMonth === 0;
 
   return (
     <div className="space-y-6" data-testid="overview-page">
       {/* Inline Action Strip */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 text-xs text-ink-secondary">
+        <div className="flex flex-wrap items-center gap-3 text-xs text-ink-secondary">
           <span>
             Billing Cycle:{' '}
             <strong className="font-mono-tabular font-semibold text-ink-primary">
@@ -129,17 +150,22 @@ export function OverviewPage({ onNavigate, onPendingTopupsChange }: OverviewPage
           </span>
           <span className="text-border-strong">·</span>
           <span>Updated {formatRelativeTime(data.generatedAt)}</span>
+          {capabilities?.telemetrySource === 'bigquery' ? (
+            <StatusTag label="Live BigQuery" tone="healthy" mono />
+          ) : null}
         </div>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            id="overview-open-simulator"
-            onClick={() => onNavigate('simulator')}
-            className="ledger-btn-secondary"
-          >
-            Test Live Gateway
-            <ArrowRight className="h-3.5 w-3.5" />
-          </button>
+          {simulatorEnabled ? (
+            <button
+              type="button"
+              id="overview-open-simulator"
+              onClick={() => onNavigate('simulator')}
+              className="ledger-btn-secondary"
+            >
+              Test Live Gateway
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          ) : null}
           <button
             type="button"
             id="overview-refresh-btn"
@@ -152,6 +178,53 @@ export function OverviewPage({ onNavigate, onPendingTopupsChange }: OverviewPage
           </button>
         </div>
       </div>
+
+      {/* Zero-Traffic Production Bootstrap Callout */}
+      {isZeroTrafficStart ? (
+        <section
+          data-testid="overview-zero-spend-callout"
+          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/50 p-4"
+        >
+          <div className="flex items-start gap-3">
+            <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-accent-border bg-surface text-accent">
+              <Sparkles className="h-4 w-4" />
+            </span>
+            <div>
+              <p className="text-[13.5px] font-semibold text-ink-primary">
+                Clean environment ready — $0.00 spend recorded for {data.billingMonth}
+              </p>
+              <p className="mt-0.5 text-xs leading-relaxed text-ink-secondary">
+                Live spend, model attribution, and cache savings populate automatically as soon as
+                your first engineer sends a request through the Antigravity Gateway.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {isOrgAdmin && !onboardingCompleted && onOpenOnboarding ? (
+              <button
+                type="button"
+                id="overview-resume-onboarding"
+                onClick={onOpenOnboarding}
+                className="ledger-btn-primary text-xs"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Finish 4-Step Setup
+              </button>
+            ) : null}
+            {onOpenPortal ? (
+              <button
+                type="button"
+                id="overview-open-portal"
+                onClick={onOpenPortal}
+                className="ledger-btn-secondary text-xs"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-accent" />
+                Mint Personal Key in Dev Portal
+              </button>
+            ) : null}
+          </div>
+        </section>
+      ) : null}
 
       {/* Unified Horizontal Financial KPI Strip */}
       <section
@@ -246,23 +319,46 @@ export function OverviewPage({ onNavigate, onPendingTopupsChange }: OverviewPage
         </div>
 
         {/* KPI 4: Daily Billing Reconciliation */}
-        <div className="p-5">
+        <div className="p-5" data-testid="kpi-billing-recon">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
               Cloud Billing Recon
             </span>
             <ReconciliationStatusTag status={kpis.reconciliationStatus} />
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-primary">
-              {kpis.reconciliationDriftPct >= 0 ? '+' : ''}
-              {kpis.reconciliationDriftPct.toFixed(2)}%
-            </span>
-            <span className="text-xs text-ink-muted">variance vs. GCP</span>
-          </div>
-          <p className="mt-2.5 text-[11.5px] text-ink-muted">
-            BigQuery daily ledger cross-check (threshold ±2.0%)
-          </p>
+          {billingNotConfigured ? (
+            <>
+              <div className="mt-2 flex items-baseline gap-2">
+                <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-muted">
+                  —
+                </span>
+                <span className="text-xs text-ink-muted">no billing table linked</span>
+              </div>
+              <p className="mt-2.5 text-[11.5px] text-ink-muted">
+                Configure BigQuery billing export in{' '}
+                <button
+                  type="button"
+                  onClick={() => onNavigate('ops')}
+                  className="font-medium text-accent hover:underline"
+                >
+                  Ops &amp; Guardrails
+                </button>
+              </p>
+            </>
+          ) : (
+            <>
+              <div className="mt-2 flex items-baseline gap-2">
+                <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-primary">
+                  {kpis.reconciliationDriftPct >= 0 ? '+' : ''}
+                  {kpis.reconciliationDriftPct.toFixed(2)}%
+                </span>
+                <span className="text-xs text-ink-muted">variance vs. GCP</span>
+              </div>
+              <p className="mt-2.5 text-[11.5px] text-ink-muted">
+                BigQuery daily ledger cross-check (threshold ±2.0%)
+              </p>
+            </>
+          )}
         </div>
       </section>
 
@@ -337,7 +433,11 @@ export function OverviewPage({ onNavigate, onPendingTopupsChange }: OverviewPage
             {data.modelBreakdown.length === 0 ? (
               <EmptyState
                 title="No settled model usage yet"
-                description="Send a request in the Live Simulator to see real-time per-model attribution."
+                description={
+                  simulatorEnabled
+                    ? 'Send a request in the Live Simulator or via Antigravity CLI to see real-time per-model attribution.'
+                    : 'Mint a personal virtual key in the Developer Portal and run a prompt with agy to see live per-model attribution.'
+                }
               />
             ) : (
               <div className="overflow-x-auto">
@@ -418,8 +518,8 @@ export function OverviewPage({ onNavigate, onPendingTopupsChange }: OverviewPage
           </section>
 
           {/* Daily Cloud Billing Reconciliation Ledger */}
-          <section className="ledger-surface overflow-hidden">
-            <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+          <section className="ledger-surface overflow-hidden" data-testid="overview-billing-recon-section">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-3.5">
               <div>
                 <h2 className="text-[14.5px] font-semibold text-ink-primary">
                   Daily Cloud Billing Reconciliation
@@ -428,43 +528,76 @@ export function OverviewPage({ onNavigate, onPendingTopupsChange }: OverviewPage
                   Gateway real-time micro-USD estimates vs. Cloud Billing BigQuery net export
                 </p>
               </div>
+              <ReconciliationStatusTag status={kpis.reconciliationStatus} />
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr>
-                    <th className="ledger-th">Usage Date</th>
-                    <th className="ledger-th text-right">Gateway Est.</th>
-                    <th className="ledger-th text-right">GCP Billed Net</th>
-                    <th className="ledger-th text-right">Variance</th>
-                    <th className="ledger-th text-right">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {data.reconciliationRows.slice(0, 6).map((row) => (
-                    <tr key={row.usageDate} className="hover:bg-surface-hover">
-                      <td className="px-3.5 py-2.5 font-mono-tabular font-medium text-ink-primary">
-                        {row.usageDate}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary">
-                        {formatCurrency(row.gatewayEstimatedUsd, 2)}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-primary">
-                        {row.gcpBilledNetUsd !== null ? formatCurrency(row.gcpBilledNetUsd, 2) : '—'}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary">
-                        {row.variancePct !== null
-                          ? `${row.variancePct >= 0 ? '+' : ''}${row.variancePct.toFixed(2)}%`
-                          : 'Awaiting export'}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right">
-                        <ReconciliationStatusTag status={row.status} />
-                      </td>
+
+            {billingNotConfigured ? (
+              <div
+                data-testid="overview-billing-not-configured"
+                className="flex flex-col items-start justify-between gap-4 px-5 py-6 sm:flex-row sm:items-center"
+              >
+                <div className="flex items-start gap-3">
+                  <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-border bg-surface-subtle text-ink-secondary">
+                    <Database className="h-4 w-4" />
+                  </span>
+                  <div>
+                    <p className="text-xs font-semibold text-ink-primary">
+                      Cloud Billing BigQuery Export Not Configured
+                    </p>
+                    <p className="mt-1 max-w-xl text-xs leading-relaxed text-ink-secondary">
+                      No BigQuery billing export table is linked yet. Link your{' '}
+                      <code className="font-mono-tabular">gcp_billing_export_v1_*</code> table in
+                      Ops &amp; Guardrails or Step 3 of the Setup Wizard to compare real GCP net
+                      billing against gateway estimates.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => (isOrgAdmin && onOpenOnboarding ? onOpenOnboarding() : onNavigate('ops'))}
+                  className="ledger-btn-secondary shrink-0 text-xs"
+                >
+                  Configure Billing Export
+                </button>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th className="ledger-th">Usage Date</th>
+                      <th className="ledger-th text-right">Gateway Est.</th>
+                      <th className="ledger-th text-right">GCP Billed Net</th>
+                      <th className="ledger-th text-right">Variance</th>
+                      <th className="ledger-th text-right">Status</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {data.reconciliationRows.slice(0, 6).map((row) => (
+                      <tr key={row.usageDate} className="hover:bg-surface-hover">
+                        <td className="px-3.5 py-2.5 font-mono-tabular font-medium text-ink-primary">
+                          {row.usageDate}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary">
+                          {formatCurrency(row.gatewayEstimatedUsd, 2)}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-primary">
+                          {row.gcpBilledNetUsd !== null ? formatCurrency(row.gcpBilledNetUsd, 2) : '—'}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary">
+                          {row.variancePct !== null
+                            ? `${row.variancePct >= 0 ? '+' : ''}${row.variancePct.toFixed(2)}%`
+                            : 'Awaiting export'}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right">
+                          <ReconciliationStatusTag status={row.status} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </section>
         </div>
 

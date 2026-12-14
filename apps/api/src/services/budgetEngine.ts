@@ -26,6 +26,7 @@ import type { ControlPlaneRepository } from '../db/repository.js';
 
 export class BudgetServiceUnavailableError extends Error {
   public readonly statusCode = 503;
+  public readonly code = 'BUDGET_ENGINE_UNAVAILABLE';
   constructor(message: string) {
     super(message);
     this.name = 'BudgetServiceUnavailableError';
@@ -70,6 +71,40 @@ export interface BudgetReservationContext {
   scopesBefore: ScopeCheckSnapshot[];
   alertsEmitted: BudgetAlertEvent[];
   usedRedis: boolean;
+}
+
+export interface LiveRedisSpendSnapshot {
+  monthlyByUser: Map<string, number>;
+  dailyByUser: Map<string, number>;
+  monthlyByTeam: Map<string, number>;
+  monthlyByBu: Map<string, number>;
+  monthlyByOrg: Map<string, number>;
+  inflightMonthlyByUser: Map<string, number>;
+  inflightDailyByUser: Map<string, number>;
+  inflightMonthlyByTeam: Map<string, number>;
+  inflightMonthlyByBu: Map<string, number>;
+  inflightMonthlyByOrg: Map<string, number>;
+}
+
+function emptyLiveRedisSnapshot(): LiveRedisSpendSnapshot {
+  return {
+    monthlyByUser: new Map(),
+    dailyByUser: new Map(),
+    monthlyByTeam: new Map(),
+    monthlyByBu: new Map(),
+    monthlyByOrg: new Map(),
+    inflightMonthlyByUser: new Map(),
+    inflightDailyByUser: new Map(),
+    inflightMonthlyByTeam: new Map(),
+    inflightMonthlyByBu: new Map(),
+    inflightMonthlyByOrg: new Map(),
+  };
+}
+
+function parseRedisMicroUsd(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 const FALLBACK_LUA_SCRIPT = `
@@ -170,6 +205,7 @@ export function buildRedisOptions(
   const options: RedisOptions = {
     maxRetriesPerRequest: 2,
     connectTimeout: 3_000,
+    commandTimeout: 3_000,
     lazyConnect: true,
   };
   if (config.redisCaCert || config.redisSsl) {
@@ -183,7 +219,9 @@ export function buildRedisOptions(
 /**
  * Atomic 5-Scope Micro-USD Hierarchical Budget Engine.
  * Evaluates: `user_daily` -> `user_monthly` -> `team_monthly` -> `bu_monthly` -> `org_monthly`.
- * - Production GCP / Docker mode (`REDIS_URL` set): executes `gateway/redis_budget.lua` via `ioredis`.
+ * - Production GCP / Docker mode (`REDIS_URL` set): executes `gateway/redis_budget.lua` via `ioredis`,
+ *   auto-reloads Lua + re-syncs all `agy:policy:*` hashes and warms spend counters on reconnect,
+ *   and merges live Redis spend written by LiteLLM `callbacks.py` into Control Plane readouts.
  * - Local Dev / Test mode: serialized atomic in-process inflight reservations + SQLite ledger.
  */
 export class BudgetEngine {
@@ -192,6 +230,10 @@ export class BudgetEngine {
   private readonly luaSource: string;
   private readonly localInflight = new Map<string, number>();
   private lockChain: Promise<void> = Promise.resolve();
+  private _redisConnected = false;
+  private _policiesSynced = false;
+  private _lastRedisError: string | null = null;
+  private _resyncInFlight: Promise<void> | null = null;
 
   constructor(
     private readonly repo: ControlPlaneRepository,
@@ -208,25 +250,129 @@ export class BudgetEngine {
     return this.config.redisUrl ? 'redis' : 'local';
   }
 
+  public get redisConnected(): boolean {
+    return this._redisConnected;
+  }
+
+  public get policiesSynced(): boolean {
+    return this.mode === 'redis' ? this._policiesSynced : true;
+  }
+
+  public get lastRedisError(): string | null {
+    return this._lastRedisError;
+  }
+
   public async init(): Promise<void> {
-    if (!this.config.redisUrl) return;
-    this.redis = new Redis(this.config.redisUrl, buildRedisOptions(this.config));
+    if (!this.config.redisUrl) {
+      this._policiesSynced = true;
+      return;
+    }
+
+    const client = new Redis(this.config.redisUrl, buildRedisOptions(this.config));
+    this.redis = client;
+
+    // Always attach an 'error' listener immediately so socket/TLS/AUTH errors never crash Node.js
+    client.on('error', (err) => {
+      this._redisConnected = false;
+      this._lastRedisError = err instanceof Error ? err.message : String(err);
+      console.error('[BudgetEngine] Redis connection error:', this._lastRedisError);
+    });
+
+    client.on('close', () => {
+      this._redisConnected = false;
+      this._policiesSynced = false;
+    });
+
+    client.on('end', () => {
+      this._redisConnected = false;
+      this._policiesSynced = false;
+    });
+
+    client.on('ready', () => {
+      this._redisConnected = true;
+      this._lastRedisError = null;
+      void this.handleRedisReady();
+    });
+
     try {
-      await this.redis.connect();
-      this.luaSha = String(await this.redis.script('LOAD', this.luaSource));
-      await this.syncAllPoliciesToRedis();
-    } catch {
-      // Keep client instance; runtime calls will honor `opsSettings.failClosedOnRedisError`.
+      await client.connect();
+      await this.handleRedisReady();
+    } catch (err) {
+      this._redisConnected = false;
+      this._policiesSynced = false;
+      this._lastRedisError = err instanceof Error ? err.message : String(err);
+      console.error('[BudgetEngine] Initial Redis connect/sync failed:', this._lastRedisError);
+      // Keep client instance so ioredis can reconnect and `/healthz` + runtime calls honor failClosedOnRedisError.
+    }
+  }
+
+  private async handleRedisReady(): Promise<void> {
+    if (!this.redis) return;
+    if (this._resyncInFlight) {
+      return this._resyncInFlight;
+    }
+    this._resyncInFlight = (async () => {
+      if (!this.redis) return;
+      try {
+        this.luaSha = String(await this.redis.script('LOAD', this.luaSource));
+        await this.syncAllPoliciesToRedisInternal();
+        await this.warmRedisSpendFromSql();
+        this._redisConnected = true;
+        this._policiesSynced = true;
+        this._lastRedisError = null;
+      } catch (err) {
+        this._policiesSynced = false;
+        this._lastRedisError = err instanceof Error ? err.message : String(err);
+        console.error('[BudgetEngine] Redis ready sync failed:', this._lastRedisError);
+      } finally {
+        this._resyncInFlight = null;
+      }
+    })();
+    return this._resyncInFlight;
+  }
+
+  public async ping(timeoutMs = 2_000): Promise<boolean> {
+    if (!this.config.redisUrl) {
+      return true;
+    }
+    if (!this.redis) {
+      this._redisConnected = false;
+      return false;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('Redis ping timeout')), timeoutMs);
+      });
+      const pong = await Promise.race([this.redis.ping(), timeoutPromise]);
+      const ok = String(pong).toUpperCase() === 'PONG';
+      this._redisConnected = ok;
+      if (ok) {
+        this._lastRedisError = null;
+        if (!this._policiesSynced) {
+          await this.handleRedisReady();
+        }
+      }
+      return ok;
+    } catch (err) {
+      this._redisConnected = false;
+      this._lastRedisError = err instanceof Error ? err.message : String(err);
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
   public async close(): Promise<void> {
     if (this.redis) {
-      await this.redis.quit().catch(() => {
-        this.redis?.disconnect();
-      });
+      const client = this.redis;
       this.redis = null;
       this.luaSha = null;
+      this._redisConnected = false;
+      this._policiesSynced = false;
+      await client.quit().catch(() => {
+        client.disconnect();
+      });
     }
   }
 
@@ -257,51 +403,306 @@ export class BudgetEngine {
     }
   }
 
+  private async writePolicyToRedis(policy: BudgetPolicy): Promise<void> {
+    if (!this.redis) {
+      throw new Error('Redis client is not initialized');
+    }
+    const topupExpEpoch = policy.tempTopupExpiresAt
+      ? Math.floor(Date.parse(policy.tempTopupExpiresAt) / 1000)
+      : 0;
+    const baseKey = `agy:policy:${policy.scopeType}:${policy.scopeId}`;
+    const pipe = this.redis.pipeline();
+    pipe.hset(baseKey, {
+      limit_micro_usd: String(usdToMicroUsd(policy.monthlyUsdLimit)),
+      topup_micro_usd: String(usdToMicroUsd(policy.tempTopupUsd)),
+      topup_expires_epoch: String(Number.isFinite(topupExpEpoch) ? topupExpEpoch : 0),
+      alert1_pct: String(policy.alertPct1),
+      alert2_pct: String(policy.alertPct2),
+      downgrade_pct: String(policy.downgradePct),
+      hard_stop_pct: String(policy.hardStopPct),
+    });
+    if (policy.scopeType === 'user') {
+      const dailyKey = `agy:policy:user_daily:${policy.scopeId}`;
+      if (policy.dailyUsdLimit && policy.dailyUsdLimit > 0) {
+        pipe.hset(dailyKey, {
+          limit_micro_usd: String(usdToMicroUsd(policy.dailyUsdLimit)),
+          topup_micro_usd: '0',
+          topup_expires_epoch: '0',
+          alert1_pct: String(policy.alertPct1),
+          alert2_pct: String(policy.alertPct2),
+          downgrade_pct: String(policy.downgradePct),
+          hard_stop_pct: String(policy.hardStopPct),
+        });
+      } else {
+        pipe.del(dailyKey);
+      }
+    }
+    const results = await pipe.exec();
+    if (!results) {
+      throw new Error(
+        `Redis pipeline returned null while syncing policy ${policy.scopeType}:${policy.scopeId}`,
+      );
+    }
+    for (const [cmdErr] of results) {
+      if (cmdErr) {
+        throw cmdErr;
+      }
+    }
+  }
+
   public async syncPolicyToRedis(policy: BudgetPolicy): Promise<void> {
     if (!this.redis) return;
     try {
-      const topupExpEpoch = policy.tempTopupExpiresAt
-        ? Math.floor(Date.parse(policy.tempTopupExpiresAt) / 1000)
-        : 0;
-      const baseKey = `agy:policy:${policy.scopeType}:${policy.scopeId}`;
-      const pipe = this.redis.pipeline();
-      pipe.hset(baseKey, {
-        limit_micro_usd: String(usdToMicroUsd(policy.monthlyUsdLimit)),
-        topup_micro_usd: String(usdToMicroUsd(policy.tempTopupUsd)),
-        topup_expires_epoch: String(Number.isFinite(topupExpEpoch) ? topupExpEpoch : 0),
-        alert1_pct: String(policy.alertPct1),
-        alert2_pct: String(policy.alertPct2),
-        downgrade_pct: String(policy.downgradePct),
-        hard_stop_pct: String(policy.hardStopPct),
-      });
-      if (policy.scopeType === 'user') {
-        const dailyKey = `agy:policy:user_daily:${policy.scopeId}`;
-        if (policy.dailyUsdLimit && policy.dailyUsdLimit > 0) {
-          pipe.hset(dailyKey, {
-            limit_micro_usd: String(usdToMicroUsd(policy.dailyUsdLimit)),
-            topup_micro_usd: '0',
-            topup_expires_epoch: '0',
-            alert1_pct: String(policy.alertPct1),
-            alert2_pct: String(policy.alertPct2),
-            downgrade_pct: String(policy.downgradePct),
-            hard_stop_pct: String(policy.hardStopPct),
-          });
-        } else {
-          pipe.del(dailyKey);
-        }
+      await this.writePolicyToRedis(policy);
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this._policiesSynced = false;
+      this._lastRedisError = errMsg;
+      console.error(
+        `[BudgetEngine] Failed to sync policy ${policy.scopeType}:${policy.scopeId} to Redis:`,
+        errMsg,
+      );
+      let failClosed = true;
+      try {
+        const opsSettings = await this.repo.getOpsSettings();
+        failClosed = opsSettings.failClosedOnRedisError;
+      } catch {
+        failClosed = true;
       }
-      await pipe.exec();
-    } catch {
-      // Non-fatal during policy update if Redis is temporarily disconnected.
+      if (failClosed) {
+        throw new BudgetServiceUnavailableError(
+          `Failed to sync budget policy ${policy.scopeType}:${policy.scopeId} to Redis (fail-closed): ${errMsg}`,
+        );
+      }
+    }
+  }
+
+  private async syncAllPoliciesToRedisInternal(): Promise<void> {
+    if (!this.redis) return;
+    const policies = await this.repo.listBudgetPolicies();
+    for (const p of policies) {
+      await this.writePolicyToRedis(p);
     }
   }
 
   public async syncAllPoliciesToRedis(): Promise<void> {
     if (!this.redis) return;
-    const policies = await this.repo.listBudgetPolicies();
-    for (const p of policies) {
-      await this.syncPolicyToRedis(p);
+    try {
+      await this.syncAllPoliciesToRedisInternal();
+      this._policiesSynced = true;
+      this._lastRedisError = null;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this._policiesSynced = false;
+      this._lastRedisError = errMsg;
+      console.error('[BudgetEngine] syncAllPoliciesToRedis failed:', errMsg);
+      let failClosed = true;
+      try {
+        const opsSettings = await this.repo.getOpsSettings();
+        failClosed = opsSettings.failClosedOnRedisError;
+      } catch {
+        failClosed = true;
+      }
+      if (failClosed) {
+        throw new BudgetServiceUnavailableError(
+          `Failed to sync budget policies to Redis (fail-closed): ${errMsg}`,
+        );
+      }
     }
+  }
+
+  /**
+   * Hydrates empty Redis spend counters from durable current-month/day SQL totals using
+   * `SET ... EX <ttl> NX` so cold Memorystore starts/flushes reflect durable spend
+   * without ever overwriting live counters updated by LiteLLM `callbacks.py`.
+   */
+  public async warmRedisSpendFromSql(now: Date = new Date()): Promise<void> {
+    if (!this.redis) return;
+    const dayKey = getUtcDateKey(now);
+    const monthKey = getUtcBillingMonth(now);
+    const monthStartIso = getUtcMonthStartIso(now);
+    const dayStartIso = getUtcDayStartIso(now);
+    const rollup = await this.repo.getScopeSpendSummary({ monthStartIso, dayStartIso });
+
+    const pipe = this.redis.pipeline();
+    let ops = 0;
+
+    for (const [userId, micro] of rollup.dailyByUser.entries()) {
+      const rounded = Math.round(micro);
+      if (rounded > 0) {
+        pipe.set(`agy:spend:user_daily:${userId}:${dayKey}`, String(rounded), 'EX', 172_800, 'NX');
+        ops += 1;
+      }
+    }
+    for (const [userId, agg] of rollup.monthlyByUser.entries()) {
+      const rounded = Math.round(agg.spendMicroUsd);
+      if (rounded > 0) {
+        pipe.set(
+          `agy:spend:user_monthly:${userId}:${monthKey}`,
+          String(rounded),
+          'EX',
+          3_888_000,
+          'NX',
+        );
+        ops += 1;
+      }
+    }
+    for (const [teamId, agg] of rollup.monthlyByTeam.entries()) {
+      const rounded = Math.round(agg.spendMicroUsd);
+      if (rounded > 0) {
+        pipe.set(
+          `agy:spend:team_monthly:${teamId}:${monthKey}`,
+          String(rounded),
+          'EX',
+          3_888_000,
+          'NX',
+        );
+        ops += 1;
+      }
+    }
+    for (const [buId, agg] of rollup.monthlyByBu.entries()) {
+      const rounded = Math.round(agg.spendMicroUsd);
+      if (rounded > 0) {
+        pipe.set(
+          `agy:spend:bu_monthly:${buId}:${monthKey}`,
+          String(rounded),
+          'EX',
+          3_888_000,
+          'NX',
+        );
+        ops += 1;
+      }
+    }
+    for (const [orgId, agg] of rollup.monthlyByOrg.entries()) {
+      const rounded = Math.round(agg.spendMicroUsd);
+      if (rounded > 0) {
+        pipe.set(
+          `agy:spend:org_monthly:${orgId}:${monthKey}`,
+          String(rounded),
+          'EX',
+          3_888_000,
+          'NX',
+        );
+        ops += 1;
+      }
+    }
+
+    if (ops === 0) return;
+    const results = await pipe.exec();
+    if (!results) {
+      throw new Error('Redis pipeline returned null while warming spend counters from SQL');
+    }
+    for (const [cmdErr] of results) {
+      if (cmdErr) {
+        throw cmdErr;
+      }
+    }
+  }
+
+  /**
+   * Batched `MGET` snapshot of live Redis spend & inflight counters across Org/BU/Team/User
+   * scopes so Admin Console & `/api/v1/portal/me` accurately reflect real LiteLLM traffic.
+   */
+  public async getLiveRedisSpendSnapshot(
+    scopes: {
+      orgIds: string[];
+      buIds: string[];
+      teamIds: string[];
+      userIds: string[];
+    },
+    now: Date = new Date(),
+  ): Promise<LiveRedisSpendSnapshot> {
+    const snap = emptyLiveRedisSnapshot();
+    if (!this.redis) return snap;
+
+    const dayKey = getUtcDateKey(now);
+    const monthKey = getUtcBillingMonth(now);
+
+    type EntryTarget = {
+      key: string;
+      map: Map<string, number>;
+      id: string;
+    };
+    const entries: EntryTarget[] = [];
+
+    for (const id of scopes.userIds) {
+      entries.push(
+        { key: `agy:spend:user_monthly:${id}:${monthKey}`, map: snap.monthlyByUser, id },
+        { key: `agy:spend:user_daily:${id}:${dayKey}`, map: snap.dailyByUser, id },
+        { key: `agy:inflight:user_monthly:${id}:${monthKey}`, map: snap.inflightMonthlyByUser, id },
+        { key: `agy:inflight:user_daily:${id}:${dayKey}`, map: snap.inflightDailyByUser, id },
+      );
+    }
+    for (const id of scopes.teamIds) {
+      entries.push(
+        { key: `agy:spend:team_monthly:${id}:${monthKey}`, map: snap.monthlyByTeam, id },
+        { key: `agy:inflight:team_monthly:${id}:${monthKey}`, map: snap.inflightMonthlyByTeam, id },
+      );
+    }
+    for (const id of scopes.buIds) {
+      entries.push(
+        { key: `agy:spend:bu_monthly:${id}:${monthKey}`, map: snap.monthlyByBu, id },
+        { key: `agy:inflight:bu_monthly:${id}:${monthKey}`, map: snap.inflightMonthlyByBu, id },
+      );
+    }
+    for (const id of scopes.orgIds) {
+      entries.push(
+        { key: `agy:spend:org_monthly:${id}:${monthKey}`, map: snap.monthlyByOrg, id },
+        { key: `agy:inflight:org_monthly:${id}:${monthKey}`, map: snap.inflightMonthlyByOrg, id },
+      );
+    }
+
+    if (entries.length === 0) return snap;
+
+    try {
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
+        const chunk = entries.slice(i, i + CHUNK_SIZE);
+        const values = await this.redis.mget(...chunk.map((e) => e.key));
+        for (let j = 0; j < chunk.length; j += 1) {
+          const micro = parseRedisMicroUsd(values[j]);
+          if (micro > 0) {
+            chunk[j].map.set(chunk[j].id, micro);
+          }
+        }
+      }
+    } catch (err) {
+      console.error(
+        '[BudgetEngine] Failed to fetch live Redis spend snapshot (falling back to SQL):',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+
+    return snap;
+  }
+
+  private async getUserScopeRedisSpend(
+    user: User,
+    now: Date,
+  ): Promise<Map<EnforcementScope, number>> {
+    const map = new Map<EnforcementScope, number>();
+    if (!this.redis) return map;
+    const dayKey = getUtcDateKey(now);
+    const monthKey = getUtcBillingMonth(now);
+    const tuples: Array<[EnforcementScope, string]> = [
+      ['user_daily', `agy:spend:user_daily:${user.userId}:${dayKey}`],
+      ['user_monthly', `agy:spend:user_monthly:${user.userId}:${monthKey}`],
+      ['team_monthly', `agy:spend:team_monthly:${user.teamId}:${monthKey}`],
+      ['bu_monthly', `agy:spend:bu_monthly:${user.buId}:${monthKey}`],
+      ['org_monthly', `agy:spend:org_monthly:${user.orgId}:${monthKey}`],
+    ];
+    try {
+      const values = await this.redis.mget(...tuples.map(([, k]) => k));
+      for (let i = 0; i < tuples.length; i += 1) {
+        const micro = parseRedisMicroUsd(values[i]);
+        if (micro > 0) {
+          map.set(tuples[i][0], micro);
+        }
+      }
+    } catch {
+      // Fall back to SQL values when live read fails
+    }
+    return map;
   }
 
   private resolveDowngradeTarget(
@@ -528,7 +929,7 @@ export class BudgetEngine {
         this.repo.listModels(),
       ]);
 
-      // Fetch live DB spend for every scope (always needed for accurate UI snapshots & local mode)
+      // Fetch live DB spend for every scope
       const spendByScope = new Map<EnforcementScope, number>();
       for (const d of descriptors) {
         const spend = await this.repo.getSingleScopeSpendMicroUsd(d.scope, d.scopeId, d.sinceIso);
@@ -546,13 +947,16 @@ export class BudgetEngine {
       if (this.redis) {
         try {
           const { keys, labels, tags } = this.buildRedisScopeKeys(input.user, now);
-          const luaRes = await this.evalLua(keys, [
-            'CHECK_AND_RESERVE',
-            String(estMicro),
-            String(Math.floor(now.getTime() / 1000)),
-            'agy:alerted',
-            ...labels,
-            ...tags,
+          const [luaRes, redisSpendByScope] = await Promise.all([
+            this.evalLua(keys, [
+              'CHECK_AND_RESERVE',
+              String(estMicro),
+              String(Math.floor(now.getTime() / 1000)),
+              'agy:alerted',
+              ...labels,
+              ...tags,
+            ]),
+            this.getUserScopeRedisSpend(input.user, now),
           ]);
           usedRedis = true;
           action = String(luaRes[0]) as BudgetDecision;
@@ -562,9 +966,11 @@ export class BudgetEngine {
           const descMatch = descriptors.find((d) => d.scope === triggeredScope);
           triggeredPolicy = descMatch?.policy ?? null;
 
-          // Build scope snapshots & persist any newly triggered alerts into SQL alerts table
+          // Build scope snapshots merging live Redis counters with SQL ledger
           for (const d of descriptors) {
-            const spendMicro = spendByScope.get(d.scope) ?? 0;
+            const sqlSpendMicro = spendByScope.get(d.scope) ?? 0;
+            const redisSpendMicro = redisSpendByScope.get(d.scope) ?? 0;
+            const spendMicro = Math.max(sqlSpendMicro, redisSpendMicro);
             const spendUsd = microUsdToUsd(spendMicro);
             const pctBefore = computeUtilizationPct(spendUsd, d.limitUsd);
             const projectedUsd = microUsdToUsd(spendMicro + estMicro);
@@ -752,8 +1158,11 @@ export class BudgetEngine {
           '3888000',
           '3888000',
           '3888000',
-        ]).catch(() => {
-          // Best-effort settlement; durable SQL ledger already recorded truth.
+        ]).catch((err) => {
+          console.error(
+            '[BudgetEngine] Redis SETTLE failed:',
+            err instanceof Error ? err.message : String(err),
+          );
         });
       } else if (ctx.reservedMicroUsd > 0) {
         const scopes: Array<[EnforcementScope, string, string]> = [
@@ -774,8 +1183,13 @@ export class BudgetEngine {
         }
       }
 
-      // Recompute post-settlement snapshots from durable DB ledger
-      const descriptors = await this.loadScopeDescriptors(ctx.user, ctx.now);
+      // Recompute post-settlement snapshots merging durable DB ledger & live Redis counters
+      const [descriptors, redisSpendByScope] = await Promise.all([
+        this.loadScopeDescriptors(ctx.user, ctx.now),
+        ctx.usedRedis && this.redis
+          ? this.getUserScopeRedisSpend(ctx.user, ctx.now)
+          : Promise.resolve(new Map<EnforcementScope, number>()),
+      ]);
       const nowIso = new Date().toISOString();
       const scopesAfter: ScopeCheckSnapshot[] = [];
       const additionalAlerts: BudgetAlertEvent[] = [];
@@ -783,11 +1197,12 @@ export class BudgetEngine {
       for (let i = 0; i < descriptors.length; i += 1) {
         const d = descriptors[i];
         const before = ctx.scopesBefore[i];
-        const spendAfterMicro = await this.repo.getSingleScopeSpendMicroUsd(
+        const sqlAfterMicro = await this.repo.getSingleScopeSpendMicroUsd(
           d.scope,
           d.scopeId,
           d.sinceIso,
         );
+        const spendAfterMicro = Math.max(sqlAfterMicro, redisSpendByScope.get(d.scope) ?? 0);
         const spendAfterUsd = microUsdToUsd(spendAfterMicro);
         const pctAfter = computeUtilizationPct(spendAfterUsd, d.limitUsd);
 

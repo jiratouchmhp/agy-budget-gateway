@@ -1,3 +1,16 @@
+terraform {
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = ">= 6.0.0"
+    }
+    google-beta = {
+      source  = "hashicorp/google-beta"
+      version = ">= 6.0.0"
+    }
+  }
+}
+
 # ------------------------------------------------------------------------------
 # Dedicated Least-Privilege Service Accounts
 # ------------------------------------------------------------------------------
@@ -32,20 +45,21 @@ resource "google_service_account" "test_vm_sa" {
 
 locals {
   gateway_project_roles = [
-    "roles/aiplatform.user",     # Upstream Model Garden (1P Gemini + 3P Claude/OpenAI) inference
-    "roles/modelarmor.user",     # Inline Model Armor prompt/response sanitization & SDP redaction
-    "roles/cloudsql.client",     # Private Cloud SQL PostgreSQL connectivity
-    "roles/pubsub.publisher",    # Publish 70/85/90/100% budget alerts
-    "roles/cloudtrace.agent",    # Export OTLP traces to Cloud Trace via sidecar
-    "roles/logging.logWriter",   # Structured Cloud Logging
-    "roles/bigquery.dataEditor", # Stream FinOps metadata & redacted SOC audit rows
+    "roles/aiplatform.user",   # Upstream Model Garden (1P Gemini + 3P Claude/OpenAI) inference
+    "roles/modelarmor.user",   # Inline Model Armor prompt/response sanitization & SDP redaction
+    "roles/cloudsql.client",   # Private Cloud SQL PostgreSQL connectivity
+    "roles/cloudtrace.agent",  # Export OTLP traces to Cloud Trace via sidecar
+    "roles/logging.logWriter", # Structured Cloud Logging
+    # NOTE: BigQuery write access is scoped strictly to dataset-level WRITER grants on
+    # ag_finops and ag_audit_prompts in modules/observability (never project-wide dataEditor).
+    # Pub/Sub publish access is scoped strictly to the budget_alerts topic in modules/observability.
   ]
 
   control_plane_project_roles = [
     "roles/cloudsql.client",   # Private Cloud SQL PostgreSQL connectivity
-    "roles/pubsub.publisher",  # Emit top-up & policy audit notifications
     "roles/logging.logWriter", # Structured Cloud Logging
-    "roles/bigquery.jobUser",  # Execute FinOps reconciliation queries (dataset-level access granted in observability)
+    "roles/bigquery.jobUser",  # Execute FinOps reconciliation queries (dataset-level READER granted in observability)
+    # NOTE: Pub/Sub publish access is scoped strictly to the budget_alerts topic in modules/observability.
   ]
 
   idp_sync_project_roles = [
@@ -62,6 +76,9 @@ locals {
     "agy-litellm-salt-key",
     "agy-pg-password",
     "agy-oidc-client-secret",
+    "agy-session-secret",
+    "agy-bootstrap-admin-password",
+    "agy-self-serve-invite-code",
   ]
 
   gateway_secret_names = [
@@ -74,6 +91,9 @@ locals {
     "agy-litellm-master-key",
     "agy-pg-password",
     "agy-oidc-client-secret",
+    "agy-session-secret",
+    "agy-bootstrap-admin-password",
+    "agy-self-serve-invite-code",
   ]
 }
 
@@ -96,6 +116,27 @@ resource "google_project_iam_member" "idp_sync_iam" {
   project  = var.project_id
   role     = each.value
   member   = "serviceAccount:${google_service_account.idp_sync_sa.email}"
+}
+
+# Ensure Cloud Scheduler's service agent can mint OIDC tokens as `idp_sync_sa`
+# even on fresh GCP projects where default service-agent bindings do not yet exist.
+resource "google_project_service_identity" "cloudscheduler_sa" {
+  provider = google-beta
+  project  = var.project_id
+  service  = "cloudscheduler.googleapis.com"
+}
+
+resource "google_service_account_iam_member" "cloudscheduler_idp_sync_token_creator" {
+  service_account_id = google_service_account.idp_sync_sa.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = "serviceAccount:${google_project_service_identity.cloudscheduler_sa.email}"
+}
+
+resource "google_service_account_iam_member" "admin_idp_sync_token_creator" {
+  count              = var.admin_user_email != "" ? 1 : 0
+  service_account_id = google_service_account.idp_sync_sa.name
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = "user:${var.admin_user_email}"
 }
 
 resource "google_project_iam_member" "test_vm_iam" {
@@ -124,6 +165,13 @@ resource "google_kms_crypto_key_iam_member" "bq_cmek_encrypter" {
   crypto_key_id = google_kms_crypto_key.soc_audit_cmek.id
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
   member        = "serviceAccount:${data.google_bigquery_default_service_account.bq_sa.email}"
+}
+
+resource "google_kms_crypto_key_iam_member" "control_plane_soc_cmek_decrypter" {
+  count         = var.enable_console_soc_audit_viewer ? 1 : 0
+  crypto_key_id = google_kms_crypto_key.soc_audit_cmek.id
+  role          = "roles/cloudkms.cryptoKeyDecrypter"
+  member        = "serviceAccount:${google_service_account.control_plane_sa.email}"
 }
 
 # ------------------------------------------------------------------------------

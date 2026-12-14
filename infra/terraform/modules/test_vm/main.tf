@@ -40,32 +40,100 @@ resource "google_compute_instance" "agy_test_vm" {
       #!/usr/bin/env bash
       set -euo pipefail
 
+      # GCE systemd google-startup-scripts.service often omits HOME, which causes
+      # antigravity.google/cli/install.sh (`set -u`, `TARGET_DIR="$HOME/.local/bin"`) to fail.
+      export HOME=/root
       export DEBIAN_FRONTEND=noninteractive
+
       apt-get update -y
       apt-get install -y --no-install-recommends curl jq ca-certificates python3-venv python3-pip
 
-      install -d -m 0755 /etc/antigravity /opt/agy-helper /etc/agy-helper
+      if ! id -u agy-proxy >/dev/null 2>&1; then
+        useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin agy-proxy
+      fi
+
+      install -d -m 0755 /etc/antigravity /opt/agy-helper
+      install -d -m 0750 -o root -g agy-proxy /etc/agy-helper
 
       if [ -n "${base64encode(var.internal_ca_cert_pem)}" ]; then
         printf '%s' "${base64encode(var.internal_ca_cert_pem)}" | base64 -d > /etc/antigravity/corp-ca.pem
         chmod 0644 /etc/antigravity/corp-ca.pem
         install -m 0644 /etc/antigravity/corp-ca.pem /usr/local/share/ca-certificates/antigravity-corp-ca.crt
-        update-ca-certificates || true
+        update-ca-certificates
       fi
 
-      if ! command -v agy >/dev/null 2>&1; then
-        curl -fsSL https://antigravity.google/cli/install.sh | bash || true
+      # Stage a root-owned 0644 MDM admin_settings template using /etc/antigravity/corp-ca.pem
+      # and live verified Vertex AI models (omits gateway.apiKey so AGY_LLM_GATEWAY_API_KEY works).
+      cat <<'MDM_EOF' > /etc/antigravity/admin_settings.json.template
+      {
+        "caCertPath": "/etc/antigravity/corp-ca.pem",
+        "gateway": {
+          "enabled": true,
+          "url": "http://127.0.0.1:8787",
+          "wireProtocol": "genai",
+          "routeWebFetch": false,
+          "customHeaders": {
+            "X-Enterprise-Deployment": "argolis-mdm-loopback"
+          }
+        },
+        "models": {
+          "defaultModelId": "gemini-2.5-flash",
+          "list": [
+            {
+              "modelId": "gemini-2.5-flash",
+              "displayName": "Gemini 2.5 Flash",
+              "provider": "google",
+              "supportsThinking": true
+            },
+            {
+              "modelId": "gemini-2.5-pro",
+              "displayName": "Gemini 2.5 Pro",
+              "provider": "google",
+              "supportsThinking": true
+            },
+            {
+              "modelId": "gemini-3.8-flash",
+              "displayName": "Gemini 3.8 Flash",
+              "provider": "google",
+              "supportsThinking": true
+            },
+            {
+              "modelId": "gemini-3.1-pro-preview",
+              "displayName": "Gemini 3.1 Pro Preview",
+              "provider": "google",
+              "supportsThinking": true
+            },
+            {
+              "modelId": "gemini-3.1-flash-lite",
+              "displayName": "Gemini 3.1 Flash-Lite",
+              "provider": "google"
+            },
+            {
+              "modelId": "gemini-4-argon",
+              "displayName": "Gemini 4 Argon",
+              "provider": "google",
+              "supportsThinking": true
+            }
+          ],
+          "tiers": {
+            "flashLite": ["gemini-3.1-flash-lite"],
+            "flash": ["gemini-2.5-flash", "gemini-3.8-flash"],
+            "pro": ["gemini-2.5-pro", "gemini-3.1-pro-preview", "gemini-4-argon"]
+          }
+        },
+        "authControls": {
+          "disableConsumerLogin": true
+        }
+      }
+      MDM_EOF
+      chmod 0644 /etc/antigravity/admin_settings.json.template
+
+      # Install agy CLI directly into /usr/local/bin with explicit HOME=/root and fail loudly if absent.
+      if [ ! -x /usr/local/bin/agy ]; then
+        HOME=/root curl -fsSL https://antigravity.google/cli/install.sh | HOME=/root bash -s -- --dir /usr/local/bin
       fi
-      for candidate in \
-        /root/.local/bin/agy \
-        /root/.antigravity/bin/agy \
-        /root/.agy/bin/agy \
-        "$(command -v agy 2>/dev/null || true)"; do
-        if [ -n "$${candidate}" ] && [ -f "$${candidate}" ] && [ "$${candidate}" != "/usr/local/bin/agy" ]; then
-          install -m 0755 "$${candidate}" /usr/local/bin/agy
-          break
-        fi
-      done
+      chmod 0755 /usr/local/bin/agy
+      test -x /usr/local/bin/agy
 
       if [ ! -x /opt/agy-helper/.venv/bin/uvicorn ]; then
         python3 -m venv /opt/agy-helper/.venv
@@ -82,7 +150,8 @@ resource "google_compute_instance" "agy_test_vm" {
       AGY_CLOUD_RUN_INVOKER_AUDIENCE=${var.gateway_service_uri}
       AGY_CONTROL_PLANE_INVOKER_AUDIENCE=${var.control_plane_service_uri}
       ENV_EOF
-      chmod 0644 /etc/agy-helper/env
+      chown root:agy-proxy /etc/agy-helper/env
+      chmod 0640 /etc/agy-helper/env
 
       cat <<'UNIT_EOF' > /etc/systemd/system/agy-argolis-proxy.service
       [Unit]
@@ -92,11 +161,19 @@ resource "google_compute_instance" "agy_test_vm" {
 
       [Service]
       Type=simple
+      User=agy-proxy
+      Group=agy-proxy
       WorkingDirectory=/opt/agy-helper
+      Environment=PYTHONDONTWRITEBYTECODE=1
       EnvironmentFile=/etc/agy-helper/env
       ExecStart=/opt/agy-helper/.venv/bin/uvicorn agy_auth_helper:app --host 127.0.0.1 --port 8787
       Restart=on-failure
       RestartSec=3
+      NoNewPrivileges=true
+      PrivateTmp=true
+      ProtectSystem=strict
+      ProtectHome=true
+      ReadOnlyPaths=/etc/antigravity /etc/agy-helper /opt/agy-helper
 
       [Install]
       WantedBy=multi-user.target

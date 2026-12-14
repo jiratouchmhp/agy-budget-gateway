@@ -8,7 +8,25 @@
 // Core Enumerations & Primitives
 // ---------------------------------------------------------------------------
 
-export type IdpProvider = 'entra_id' | 'gcp_cloud_identity';
+export type IdpProvider =
+  | 'gcp_cloud_identity'
+  | 'entra_id'
+  | 'generic_oidc'
+  | 'standalone_local'
+  | 'self_serve';
+
+export type AuthMode =
+  | 'gcp_identity'
+  | 'oidc_sso'
+  | 'local_pilot'
+  | 'self_serve'
+  | 'dev_open';
+
+export type UnmappedUserPolicy = 'deny' | 'jit_default_team';
+
+export type IdpSyncMode = 'directory_api_live' | 'jit_claims_only' | 'standalone_local';
+
+export type SeedMode = 'bootstrap' | 'demo' | 'none';
 
 export type UserRole =
   | 'developer'
@@ -46,11 +64,14 @@ export type TopUpStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 
 export type AuthPhase = 'phase1_portal' | 'phase2_broker';
 
+export type PortalAuthSource = 'iap' | 'oidc' | 'session' | 'none';
+
 export type ReconciliationStatus =
   | 'RECONCILED'
   | 'PENDING_BILLING_EXPORT'
   | 'MISSING_BILLING_DATA'
-  | 'RATE_DRIFT_REVIEW';
+  | 'RATE_DRIFT_REVIEW'
+  | 'NOT_CONFIGURED';
 
 export type TraceSpanStatus = 'ok' | 'warning' | 'error';
 
@@ -368,6 +389,7 @@ export interface OpsSettings {
   controlPlaneHost: string;
   promptAuditRetentionDays: number;
   autoDowngradeEnabled: boolean;
+  bqBillingExportTable: string | null;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -384,6 +406,7 @@ export interface UpdateOpsSettingsInput {
   controlPlaneHost?: string;
   promptAuditRetentionDays?: number;
   autoDowngradeEnabled?: boolean;
+  bqBillingExportTable?: string | null;
   updatedBy?: string;
 }
 
@@ -438,6 +461,14 @@ export interface EmergencyTopUpInput {
 // (f) Identity & Access (Entra ID + GCP Cloud Identity)
 // ---------------------------------------------------------------------------
 
+export interface DiscoveredIdpGroup {
+  groupId: string;
+  displayName: string;
+  resourceName?: string;
+  memberCount?: number;
+  provider: IdpProvider;
+}
+
 export interface IdpConfig {
   activeProvider: IdpProvider;
   entraTenantId: string;
@@ -445,6 +476,14 @@ export interface IdpConfig {
   entraIssuerUrl: string;
   gcpClientId: string;
   gcpDomain: string;
+  gcpCustomerId: string;
+  oidcIssuerUrl: string;
+  oidcClientId: string;
+  oidcGroupsClaim: string;
+  unmappedUserPolicy: UnmappedUserPolicy;
+  defaultTeamId: string | null;
+  allowLocalSelfRegistration: boolean;
+  bootstrapAdminRetired: boolean;
   syncIntervalMinutes: number;
   lastSyncAt: string | null;
   autoOffboardEnabled: boolean;
@@ -458,6 +497,14 @@ export interface UpdateIdpConfigInput {
   entraIssuerUrl?: string;
   gcpClientId?: string;
   gcpDomain?: string;
+  gcpCustomerId?: string;
+  oidcIssuerUrl?: string;
+  oidcClientId?: string;
+  oidcGroupsClaim?: string;
+  unmappedUserPolicy?: UnmappedUserPolicy;
+  defaultTeamId?: string | null;
+  allowLocalSelfRegistration?: boolean;
+  bootstrapAdminRetired?: boolean;
   syncIntervalMinutes?: number;
   autoOffboardEnabled?: boolean;
 }
@@ -546,11 +593,37 @@ export interface TokenExchangeInput {
 export interface TokenExchangeResponse {
   keyId: string;
   ephemeralKey: string;
+  /** Snake-case compatibility alias consumed by `client/loopback_helper/agy_auth_helper.py`. */
+  ephemeral_key?: string;
   keyPrefix: string;
   expiresAt: string;
   ttlSeconds: number;
+  /** Snake-case compatibility alias consumed by `client/loopback_helper/agy_auth_helper.py`. */
+  ttl_seconds?: number;
   authPhase: 'phase2_broker';
   hierarchy: ResolvedUserHierarchy;
+}
+
+export interface PortalWhoAmIResponse {
+  authenticated: boolean;
+  authSource: PortalAuthSource;
+  email: string | null;
+  user: User | null;
+  defaultTeamId: string | null;
+  onboardingCompleted: boolean;
+  canSelfEnroll: boolean;
+}
+
+export interface SelfEnrollInput {
+  email?: string;
+  displayName?: string;
+  teamId?: string;
+}
+
+export interface SelfEnrollResponse {
+  user: User;
+  policy: BudgetPolicy | null;
+  created: boolean;
 }
 
 export interface RevokeUserInput {
@@ -569,11 +642,16 @@ export interface RevokeUserResponse {
 
 export interface IdpSyncResult {
   provider: IdpProvider;
+  syncMode: IdpSyncMode;
   syncedAt: string;
+  groupsDiscovered: number;
   usersChecked: number;
+  usersCreated: number;
   usersUpdated: number;
   usersOffboarded: number;
   keysRevoked: number;
+  warning: string | null;
+  actionRequired: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -778,4 +856,213 @@ export interface ApiErrorResponse {
   error: string;
   code?: string;
   details?: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// (h) Starter Bootstrap, Capabilities, Session Auth & First-Time Onboarding
+// ---------------------------------------------------------------------------
+
+export interface BootstrapTeamSpec {
+  teamId: string;
+  name: string;
+  managerEmail?: string;
+  monthlyUsdLimit: number;
+}
+
+export interface BootstrapBusinessUnitSpec {
+  buId: string;
+  name: string;
+  costCenter?: string | null;
+  buAdminEmail?: string | null;
+  monthlyUsdLimit: number;
+  teams: BootstrapTeamSpec[];
+}
+
+export interface BootstrapDefaultUserPolicy {
+  monthlyUsdLimit: number;
+  dailyUsdLimit: number | null;
+  alertPct1: number;
+  alertPct2: number;
+  downgradePct: number;
+  hardStopPct: number;
+}
+
+export interface BootstrapInitialAdmin {
+  email: string;
+  displayName?: string;
+  teamId?: string;
+  role?: UserRole;
+  monthlyUsdLimit?: number;
+  dailyUsdLimit?: number | null;
+}
+
+export interface BootstrapIdpConfig {
+  activeProvider?: IdpProvider;
+  gcpDomain?: string;
+  gcpCustomerId?: string;
+  gcpClientId?: string;
+  entraTenantId?: string;
+  entraClientId?: string;
+  entraIssuerUrl?: string;
+  oidcIssuerUrl?: string;
+  oidcClientId?: string;
+  oidcGroupsClaim?: string;
+  unmappedUserPolicy?: UnmappedUserPolicy;
+  defaultTeamId?: string | null;
+  allowLocalSelfRegistration?: boolean;
+  autoOffboardEnabled?: boolean;
+}
+
+export interface BootstrapRoleMapping {
+  idpProvider?: IdpProvider;
+  idpGroupId: string;
+  idpGroupName: string;
+  teamId: string;
+  assignedRole?: UserRole;
+  priority?: number;
+}
+
+export interface BootstrapConfig {
+  organization: {
+    orgId: string;
+    name: string;
+    costCenter?: string | null;
+    monthlyUsdLimit: number;
+  };
+  businessUnits: BootstrapBusinessUnitSpec[];
+  defaultUserPolicy: BootstrapDefaultUserPolicy;
+  idp?: BootstrapIdpConfig;
+  roleMappings?: BootstrapRoleMapping[];
+  initialAdmins: BootstrapInitialAdmin[];
+}
+
+export interface OpsCapabilities {
+  authMode: AuthMode;
+  seedMode: SeedMode;
+  enableGatewaySimulator: boolean;
+  telemetrySource: 'bigquery' | 'sql';
+  socViewerEnabled: boolean;
+  billingExportConfigured: boolean;
+  selfServeInviteRequired: boolean;
+  selfServeAllowedDomains: string[];
+  onboardingCompleted: boolean;
+  activeIdpProvider: IdpProvider;
+  oidcSsoReady: boolean;
+  oidcProviderLabel: string;
+  unmappedUserPolicy: UnmappedUserPolicy;
+  allowLocalSelfRegistration: boolean;
+  bootstrapAdminRetired: boolean;
+  controlPlaneServiceAccountEmail: string | null;
+}
+
+export interface OnboardingState {
+  completed: boolean;
+  currentStep: number;
+  stepsCompleted: Record<string, boolean>;
+  completedBy: string | null;
+  completedAt: string | null;
+  updatedAt: string;
+}
+
+export interface PublicTeamOption {
+  teamId: string;
+  name: string;
+  buId: string;
+  buName: string;
+}
+
+export interface AuthRegisterInput {
+  email: string;
+  displayName: string;
+  password: string;
+  teamId: string;
+  inviteCode?: string;
+}
+
+export interface AuthLoginInput {
+  email: string;
+  password: string;
+}
+
+export interface AuthSessionResponse {
+  authenticated: true;
+  user: User;
+  onboardingCompleted: boolean;
+}
+
+export interface RolePermissionEntry {
+  role: UserRole;
+  label: string;
+  description: string;
+  permissions: {
+    viewOverview: boolean;
+    manageHierarchy: boolean;
+    manageBudgets: boolean;
+    approveTopups: boolean;
+    manageModelsAndOps: boolean;
+    manageIdentityAndOnboarding: boolean;
+    viewFinopsLogs: boolean;
+    viewSocAuditLogs: boolean;
+    useDeveloperPortal: boolean;
+  };
+}
+
+export interface OnboardingHierarchySummary {
+  organization: {
+    orgId: string;
+    name: string;
+    costCenter: string | null;
+    monthlyUsdLimit: number;
+  } | null;
+  businessUnits: Array<{
+    buId: string;
+    name: string;
+    costCenter: string | null;
+    monthlyUsdLimit: number;
+  }>;
+  teams: Array<{
+    teamId: string;
+    buId: string;
+    buName: string;
+    name: string;
+    managerEmail: string;
+    monthlyUsdLimit: number;
+  }>;
+  userCount: number;
+  users: User[];
+}
+
+export interface OnboardingStatusResponse {
+  completed: boolean;
+  onboardingState?: OnboardingState;
+  idpConfig?: IdpConfig;
+  mappings?: IdpGroupMapping[];
+  hierarchySummary?: OnboardingHierarchySummary;
+  opsSettings?: OpsSettings;
+  capabilities?: OpsCapabilities;
+  rolePermissionsMatrix?: RolePermissionEntry[];
+}
+
+export interface OnboardingTestIdpResponse {
+  ok: boolean;
+  provider: IdpProvider;
+  issuer?: string;
+  jwksUri?: string;
+  message: string;
+  discoveredGroups?: DiscoveredIdpGroup[];
+  directorySyncMode?: IdpSyncMode;
+  directorySyncMessage?: string;
+  controlPlaneServiceAccountEmail?: string | null;
+}
+
+export interface OnboardingCompleteInput {
+  retireBootstrapAdmin?: boolean;
+  newAdminPassword?: string;
+}
+
+export interface OnboardingTestBillingResponse {
+  ok: boolean;
+  tableFqn: string;
+  rowCountSampled?: number;
+  message: string;
 }

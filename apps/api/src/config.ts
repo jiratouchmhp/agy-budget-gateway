@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { IdpProvider } from '@agy/shared';
+import type { AuthMode, IdpProvider, SeedMode } from '@agy/shared';
 
 export interface AppConfig {
   nodeEnv: string;
@@ -26,23 +26,67 @@ export interface AppConfig {
   litellmMasterKey: string;
   /** Cloud Run IAM OIDC audience URL for authenticating calls to a private LiteLLM service. */
   litellmIamAudience: string;
+  /** Active authentication mode ('gcp_identity' | 'oidc_sso' | 'local_pilot' | 'self_serve' | 'dev_open') */
+  authMode: AuthMode;
   /** OIDC / Identity Provider configuration */
   idpProvider: IdpProvider;
   oidcEnforce: boolean;
   oidcIssuerUrl: string;
   oidcClientId: string;
+  /** Optional OIDC / Microsoft Entra ID client secret (from Secret Manager `OIDC_CLIENT_SECRET`) */
+  oidcClientSecret: string;
   oidcJwksUri: string;
+  /** Optional Google Cloud Identity hosted domain (`hd` claim) override */
+  oidcGcpDomain: string;
+  /** Optional Google Cloud Identity directory customer ID (e.g. `C0xxxxxxx`) */
+  gcpDirectoryCustomerId: string;
+  /** Allowlisted GCP service account emails permitted to invoke admin/sync routes when OIDC_ENFORCE=true */
+  oidcAllowedServiceAccounts: string[];
+  /** Trust Cloud Run / Load Balancer IAP identity headers (`X-Goog-Authenticated-User-Email`) */
+  trustIapHeaders: boolean;
+  /** Sync `gatewayPublicHost` and `controlPlaneHost` from env vars into `ops_settings` on startup */
+  syncPublicHostsFromEnv: boolean;
   /** Public hostnames for MDM config & Developer Portal snippets */
   gatewayPublicHost: string;
   controlPlaneHost: string;
+  /** Default Model Armor template ID seeded into clean ops_settings */
+  modelArmorTemplateId: string;
+  /** Corporate Root CA PEM path emitted in MDM admin_settings.json (omitted when set to empty string) */
+  corpCaCertPath: string;
+  /** Explicit CORS origin allowlist (comma-separated via CORS_ALLOWED_ORIGINS) */
+  corsAllowedOrigins: string[];
+  /** Allows unauthenticated X-AGY-Simulate-User-Id header on /gateway/v1beta/* (default false in production) */
+  enableGatewaySimulator: boolean;
   /** Default pre-call micro-USD reservation ($0.25 = 250,000 micro-USD) */
   estReservationMicroUsd: number;
   /** Path to built React SPA (`apps/web/dist`) for single-service Cloud Run hosting */
   webDistDir: string;
   /** Optional path to gateway/redis_budget.lua */
   luaScriptPath: string;
-  /** Seed realistic enterprise demo data when database is empty */
+  /** Legacy boolean flag preserved for compatibility with local tests */
   seedIfEmpty: boolean;
+  /** Seed mode: 'bootstrap' (clean starter config, zero mock data), 'demo' (local sample data), or 'none' */
+  seedMode: SeedMode;
+  /** Path to declarative starter bootstrap JSON file */
+  bootstrapConfigPath: string;
+  /** Optional inline JSON override for starter bootstrap config (e.g. from Terraform env var) */
+  bootstrapConfigJson: string;
+  /** Optional initial platform admin email ensured during bootstrap */
+  bootstrapAdminEmail: string;
+  /** Optional initial platform admin password hashed with scrypt when missing */
+  bootstrapAdminPassword: string;
+  /** HMAC-SHA256 signing secret for HTTP-only `agy_session` cookies in self_serve mode */
+  sessionSecret: string;
+  /** Optional allowlist of email domains permitted to self-register in self_serve mode */
+  selfServeAllowedDomains: string[];
+  /** Optional invite code required to self-register in self_serve mode */
+  selfServeInviteCode: string;
+  /** Live BigQuery Plane A FinOps usage table FQN (`project.dataset.table`) */
+  bqFinopsTable: string;
+  /** Live BigQuery Plane B CMEK SOC prompt audit table FQN (`project.dataset.table`) */
+  bqSocAuditTable: string;
+  /** Optional GCP Cloud Billing export table FQN (`project.dataset.table`) for real reconciliation */
+  bqBillingExportTable: string;
   /** Log level for Fastify */
   logLevel: string;
 }
@@ -70,6 +114,61 @@ function parseNumber(val: string | undefined, fallback: number): number {
   if (val === undefined || val === '') return fallback;
   const parsed = Number(val);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseCsvList(val: string | undefined): string[] {
+  if (!val) return [];
+  return val
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+}
+
+function parseAuthMode(raw: string | undefined): AuthMode | undefined {
+  const normalized = raw?.trim().toLowerCase();
+  if (
+    normalized === 'gcp_identity' ||
+    normalized === 'oidc_sso' ||
+    normalized === 'local_pilot' ||
+    normalized === 'self_serve' ||
+    normalized === 'dev_open'
+  ) {
+    return normalized;
+  }
+  return undefined;
+}
+
+function parseSeedMode(raw: string | undefined): SeedMode | undefined {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === 'bootstrap' || normalized === 'demo' || normalized === 'none') {
+    return normalized;
+  }
+  return undefined;
+}
+
+function parseIdpProvider(raw: string | undefined): IdpProvider {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === 'gcp_cloud_identity') return 'gcp_cloud_identity';
+  if (normalized === 'generic_oidc') return 'generic_oidc';
+  if (normalized === 'standalone_local') return 'standalone_local';
+  if (normalized === 'self_serve') return 'self_serve';
+  return 'entra_id';
+}
+
+export function isLocalAuthMode(mode: AuthMode): boolean {
+  return mode === 'local_pilot' || mode === 'self_serve';
+}
+
+export function isStandaloneIdpProvider(provider: IdpProvider): boolean {
+  return provider === 'standalone_local' || provider === 'self_serve';
+}
+
+export function isExternalIdpProvider(provider: IdpProvider): boolean {
+  return (
+    provider === 'gcp_cloud_identity' ||
+    provider === 'entra_id' ||
+    provider === 'generic_oidc'
+  );
 }
 
 export function buildDatabaseUrlFromEnv(env: NodeJS.ProcessEnv): string {
@@ -121,16 +220,30 @@ function loadRedisCaCertFromEnv(env: NodeJS.ProcessEnv): string {
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const env = process.env;
   const repoRoot = findRepoRoot();
-  const nodeEnv = env.NODE_ENV ?? 'development';
+  const nodeEnv = overrides.nodeEnv ?? env.NODE_ENV ?? 'development';
   const defaultHost = nodeEnv === 'production' ? '0.0.0.0' : '127.0.0.1';
-  const idpRaw = (env.IDP_PROVIDER ?? 'entra_id').trim();
-  const idpProvider: IdpProvider =
-    idpRaw === 'gcp_cloud_identity' ? 'gcp_cloud_identity' : 'entra_id';
+  const idpProvider = overrides.idpProvider ?? parseIdpProvider(env.IDP_PROVIDER);
   const databaseUrl = buildDatabaseUrlFromEnv(env);
   const pgSslModeEnv = env.PGSSLMODE?.trim() ?? '';
   const pgSslMode =
     pgSslModeEnv ||
     (env.PGHOST?.trim() || databaseUrl.includes('sslmode=require') ? 'require' : '');
+  const hasExplicitPublicHostEnv = Boolean(
+    env.GATEWAY_PUBLIC_HOST?.trim() || env.CONTROL_PLANE_HOST?.trim(),
+  );
+
+  const trustIapHeaders = overrides.trustIapHeaders ?? parseBool(env.TRUST_IAP_HEADERS, false);
+  const oidcEnforce = overrides.oidcEnforce ?? parseBool(env.OIDC_ENFORCE, false);
+  const seedIfEmpty = overrides.seedIfEmpty ?? parseBool(env.SEED_IF_EMPTY, true);
+
+  const explicitAuthMode = overrides.authMode ?? parseAuthMode(env.AUTH_MODE);
+  const authMode: AuthMode =
+    explicitAuthMode ?? (trustIapHeaders || oidcEnforce ? 'gcp_identity' : 'dev_open');
+
+  const explicitSeedMode = overrides.seedMode ?? parseSeedMode(env.SEED_MODE);
+  const seedMode: SeedMode =
+    explicitSeedMode ??
+    (!seedIfEmpty ? 'none' : nodeEnv === 'production' ? 'bootstrap' : 'demo');
 
   const base: AppConfig = {
     nodeEnv,
@@ -148,21 +261,50 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     litellmInternalUrl: env.LITELLM_INTERNAL_URL?.trim().replace(/\/+$/, '') ?? '',
     litellmMasterKey: env.LITELLM_MASTER_KEY?.trim() ?? '',
     litellmIamAudience: env.LITELLM_IAM_AUDIENCE?.trim() ?? '',
+    authMode,
     idpProvider,
-    oidcEnforce: parseBool(env.OIDC_ENFORCE, false),
-    oidcIssuerUrl:
-      env.OIDC_ISSUER_URL?.trim() ||
-      'https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0',
+    oidcEnforce,
+    oidcIssuerUrl: env.OIDC_ISSUER_URL?.trim() || '',
     oidcClientId: env.OIDC_CLIENT_ID?.trim() || 'agy-enterprise-control-plane',
+    oidcClientSecret: env.OIDC_CLIENT_SECRET?.trim() ?? '',
     oidcJwksUri: env.OIDC_JWKS_URI?.trim() ?? '',
+    oidcGcpDomain: env.OIDC_GCP_DOMAIN?.trim() ?? '',
+    gcpDirectoryCustomerId: env.GCP_DIRECTORY_CUSTOMER_ID?.trim() ?? '',
+    oidcAllowedServiceAccounts: parseCsvList(env.OIDC_ALLOWED_SERVICE_ACCOUNTS).map((e) =>
+      e.toLowerCase(),
+    ),
+    trustIapHeaders,
+    syncPublicHostsFromEnv: parseBool(env.SYNC_PUBLIC_HOSTS_FROM_ENV, hasExplicitPublicHostEnv),
     gatewayPublicHost:
       env.GATEWAY_PUBLIC_HOST?.trim().replace(/\/+$/, '') || 'https://agy-gateway.corp.internal',
     controlPlaneHost:
       env.CONTROL_PLANE_HOST?.trim().replace(/\/+$/, '') || 'https://ai-portal.corp.internal',
+    modelArmorTemplateId: env.MODEL_ARMOR_TEMPLATE_ID?.trim() || 'agy-enterprise-sdp-template',
+    corpCaCertPath:
+      env.CORP_CA_CERT_PATH === undefined
+        ? '/etc/antigravity/corp-ca.pem'
+        : env.CORP_CA_CERT_PATH.trim(),
+    corsAllowedOrigins: parseCsvList(env.CORS_ALLOWED_ORIGINS),
+    enableGatewaySimulator: parseBool(env.ENABLE_GATEWAY_SIMULATOR, nodeEnv !== 'production'),
     estReservationMicroUsd: parseNumber(env.BUDGET_EST_RESERVATION_MICRO_USD, 250_000),
     webDistDir: env.WEB_DIST_DIR?.trim() || path.join(repoRoot, 'apps', 'web', 'dist'),
     luaScriptPath: env.REDIS_LUA_PATH?.trim() || path.join(repoRoot, 'gateway', 'redis_budget.lua'),
-    seedIfEmpty: parseBool(env.SEED_IF_EMPTY, true),
+    seedIfEmpty,
+    seedMode,
+    bootstrapConfigPath:
+      env.BOOTSTRAP_CONFIG_PATH?.trim() ||
+      path.join(repoRoot, 'config', 'starter-bootstrap.json'),
+    bootstrapConfigJson: env.BOOTSTRAP_CONFIG_JSON?.trim() ?? '',
+    bootstrapAdminEmail: env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase() ?? '',
+    bootstrapAdminPassword: env.BOOTSTRAP_ADMIN_PASSWORD?.trim() ?? '',
+    sessionSecret: env.SESSION_SECRET?.trim() ?? '',
+    selfServeAllowedDomains: parseCsvList(env.SELF_SERVE_ALLOWED_DOMAINS).map((d) =>
+      d.toLowerCase().replace(/^@/, ''),
+    ),
+    selfServeInviteCode: env.SELF_SERVE_INVITE_CODE?.trim() ?? '',
+    bqFinopsTable: env.BQ_FINOPS_TABLE?.trim() ?? '',
+    bqSocAuditTable: env.BQ_SOC_AUDIT_TABLE?.trim() ?? '',
+    bqBillingExportTable: env.BQ_BILLING_EXPORT_TABLE?.trim() ?? '',
     logLevel: env.LOG_LEVEL?.trim() || (nodeEnv === 'test' ? 'silent' : 'info'),
   };
 

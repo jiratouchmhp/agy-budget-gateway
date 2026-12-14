@@ -27,6 +27,7 @@ import {
   type ModelArmorVerdict,
   type ModelCatalogEntry,
   type ModelProvider,
+  type OnboardingState,
   type OpsSettings,
   type Organization,
   type ScopeType,
@@ -44,6 +45,7 @@ import {
   type UpdateOrgInput,
   type UpdateTeamInput,
   type UpdateUserInput,
+  type UnmappedUserPolicy,
   type UpsertBudgetPolicyInput,
   type User,
   type UserRole,
@@ -117,7 +119,11 @@ export interface ControlPlaneRepository {
   readonly driver: 'sqlite' | 'postgres';
   init(): Promise<void>;
   close(): Promise<void>;
+  ping(timeoutMs?: number): Promise<boolean>;
+  withBootstrapLock<T>(fn: () => Promise<T>): Promise<T>;
+  withTransaction<T>(fn: () => Promise<T>): Promise<T>;
   isEmpty(): Promise<boolean>;
+  resetAllControlPlaneTables(): Promise<void>;
 
   // Organizations
   listOrganizations(): Promise<Organization[]>;
@@ -154,6 +160,8 @@ export interface ControlPlaneRepository {
     userId: string,
     input: UpdateUserInput & { lastIdpSyncAt?: string },
   ): Promise<User | null>;
+  getUserPasswordHashByEmail(email: string): Promise<string | null>;
+  setUserPasswordHash(userId: string, passwordHash: string | null): Promise<void>;
 
   // Budget Policies
   listBudgetPolicies(): Promise<BudgetPolicy[]>;
@@ -181,8 +189,16 @@ export interface ControlPlaneRepository {
   ): Promise<ModelCatalogEntry | null>;
 
   // Ops Settings
+  hasOpsSettings(): Promise<boolean>;
   getOpsSettings(): Promise<OpsSettings>;
   upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings>;
+
+  // Onboarding Wizard State
+  hasOnboardingState(): Promise<boolean>;
+  getOnboardingState(): Promise<OnboardingState>;
+  upsertOnboardingState(
+    input: Partial<Omit<OnboardingState, 'updatedAt'>>,
+  ): Promise<OnboardingState>;
 
   // Top-Up Requests
   listTopUpRequests(filter?: {
@@ -204,6 +220,7 @@ export interface ControlPlaneRepository {
   ): Promise<TopUpRequest | null>;
 
   // Identity Config & Mappings
+  hasIdpConfig(): Promise<boolean>;
   getIdpConfig(): Promise<IdpConfig>;
   upsertIdpConfig(
     input: UpdateIdpConfigInput & { lastSyncAt?: string | null },
@@ -218,6 +235,7 @@ export interface ControlPlaneRepository {
     input: UpdateIdpGroupMappingInput,
   ): Promise<IdpGroupMapping | null>;
   deleteIdpGroupMapping(mappingId: string): Promise<boolean>;
+  deleteAllIdpGroupMappings(): Promise<void>;
 
   // Issued Virtual Keys
   listIssuedKeys(filter?: { userId?: string; activeOnly?: boolean }): Promise<IssuedKey[]>;
@@ -299,6 +317,14 @@ export function makeDefaultIdpConfig(nowIso: string): IdpConfig {
       'https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0',
     gcpClientId: '948102938471-acme-agy-portal.apps.googleusercontent.com',
     gcpDomain: 'acme-fin.internal',
+    gcpCustomerId: '',
+    oidcIssuerUrl: '',
+    oidcClientId: '',
+    oidcGroupsClaim: 'groups',
+    unmappedUserPolicy: 'deny',
+    defaultTeamId: null,
+    allowLocalSelfRegistration: false,
+    bootstrapAdminRetired: false,
     syncIntervalMinutes: 15,
     lastSyncAt: nowIso,
     autoOffboardEnabled: true,
@@ -455,12 +481,27 @@ function mapOpsRow(r: SqlRow): OpsSettings {
     controlPlaneHost: toStr(r.control_plane_host),
     promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
     autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
+    bqBillingExportTable: toNullStr(r.bq_billing_export_table),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
 }
 
+function mapOnboardingRow(r: SqlRow): OnboardingState {
+  return {
+    completed: toBool(r.completed),
+    currentStep: Math.min(4, Math.max(1, toNum(r.current_step, 1))),
+    stepsCompleted: parseJson<Record<string, boolean>>(r.steps_completed_json, {}),
+    completedBy: toNullStr(r.completed_by),
+    completedAt: toNullStr(r.completed_at),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
 function mapIdpConfigRow(r: SqlRow): IdpConfig {
+  const rawPolicy = toStr(r.unmapped_user_policy, 'deny');
+  const unmappedUserPolicy: UnmappedUserPolicy =
+    rawPolicy === 'jit_default_team' ? 'jit_default_team' : 'deny';
   return {
     activeProvider: toStr(r.active_provider) as IdpProvider,
     entraTenantId: toStr(r.entra_tenant_id),
@@ -468,6 +509,14 @@ function mapIdpConfigRow(r: SqlRow): IdpConfig {
     entraIssuerUrl: toStr(r.entra_issuer_url),
     gcpClientId: toStr(r.gcp_client_id),
     gcpDomain: toStr(r.gcp_domain),
+    gcpCustomerId: toStr(r.gcp_customer_id),
+    oidcIssuerUrl: toStr(r.oidc_issuer_url),
+    oidcClientId: toStr(r.oidc_client_id),
+    oidcGroupsClaim: toStr(r.oidc_groups_claim, 'groups') || 'groups',
+    unmappedUserPolicy,
+    defaultTeamId: toNullStr(r.default_team_id),
+    allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
+    bootstrapAdminRetired: toBool(r.bootstrap_admin_retired),
     syncIntervalMinutes: toNum(r.sync_interval_minutes, 15),
     lastSyncAt: toNullStr(r.last_sync_at),
     autoOffboardEnabled: toBool(r.auto_offboard_enabled),
@@ -595,6 +644,7 @@ function mapAlertRow(r: SqlRow): BudgetAlertEvent {
 export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public readonly driver = 'sqlite' as const;
   private db: DatabaseSync | null = null;
+  private inTx = false;
 
   constructor(private readonly dbPath: string) {}
 
@@ -651,10 +701,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
       CREATE TABLE IF NOT EXISTS users (
         user_id           TEXT PRIMARY KEY,
-        idp_provider      TEXT NOT NULL,
+        idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
         idp_subject       TEXT NOT NULL,
         email             TEXT NOT NULL UNIQUE,
         display_name      TEXT NOT NULL,
+        password_hash     TEXT,
         org_id            TEXT NOT NULL REFERENCES organizations(org_id),
         bu_id             TEXT NOT NULL REFERENCES business_units(bu_id),
         team_id           TEXT NOT NULL REFERENCES teams(team_id),
@@ -667,22 +718,30 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       );
 
       CREATE TABLE IF NOT EXISTS idp_config (
-        id                     TEXT PRIMARY KEY,
-        active_provider        TEXT NOT NULL,
-        entra_tenant_id        TEXT NOT NULL,
-        entra_client_id        TEXT NOT NULL,
-        entra_issuer_url       TEXT NOT NULL,
-        gcp_client_id          TEXT NOT NULL,
-        gcp_domain             TEXT NOT NULL,
-        sync_interval_minutes  INTEGER NOT NULL DEFAULT 15,
-        last_sync_at           TEXT,
-        auto_offboard_enabled  INTEGER NOT NULL DEFAULT 1,
-        updated_at             TEXT NOT NULL
+        id                             TEXT PRIMARY KEY,
+        active_provider                TEXT NOT NULL CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        entra_tenant_id                TEXT NOT NULL,
+        entra_client_id                TEXT NOT NULL,
+        entra_issuer_url               TEXT NOT NULL,
+        gcp_client_id                  TEXT NOT NULL,
+        gcp_domain                     TEXT NOT NULL,
+        gcp_customer_id                TEXT NOT NULL DEFAULT '',
+        oidc_issuer_url                TEXT NOT NULL DEFAULT '',
+        oidc_client_id                 TEXT NOT NULL DEFAULT '',
+        oidc_groups_claim              TEXT NOT NULL DEFAULT 'groups',
+        unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
+        default_team_id                TEXT,
+        allow_local_self_registration  INTEGER NOT NULL DEFAULT 0,
+        bootstrap_admin_retired        INTEGER NOT NULL DEFAULT 0,
+        sync_interval_minutes          INTEGER NOT NULL DEFAULT 15,
+        last_sync_at                   TEXT,
+        auto_offboard_enabled          INTEGER NOT NULL DEFAULT 1,
+        updated_at                     TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS idp_group_mappings (
         mapping_id      TEXT PRIMARY KEY,
-        idp_provider    TEXT NOT NULL,
+        idp_provider    TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
         idp_group_id    TEXT NOT NULL,
         idp_group_name  TEXT NOT NULL,
         org_id          TEXT NOT NULL REFERENCES organizations(org_id),
@@ -742,8 +801,19 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         control_plane_host           TEXT NOT NULL,
         prompt_audit_retention_days  INTEGER NOT NULL DEFAULT 90,
         auto_downgrade_enabled       INTEGER NOT NULL DEFAULT 1,
+        bq_billing_export_table      TEXT,
         updated_by                   TEXT,
         updated_at                   TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS onboarding_state (
+        id                    TEXT PRIMARY KEY DEFAULT 'default',
+        completed             INTEGER NOT NULL DEFAULT 0,
+        current_step          INTEGER NOT NULL DEFAULT 1,
+        steps_completed_json  TEXT NOT NULL DEFAULT '{}',
+        completed_by          TEXT,
+        completed_at          TEXT,
+        updated_at            TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS issued_keys (
@@ -859,18 +929,109 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_alerts_ts ON budget_alerts (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_keys_user ON issued_keys (user_id);
     `);
+
+    // Idempotent column migrations for existing local SQLite databases
+    const userCols = this.db.prepare('PRAGMA table_info(users)').all() as SqlRow[];
+    if (!userCols.some((c) => toStr(c.name) === 'password_hash')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN password_hash TEXT;');
+    }
+    const opsCols = this.db.prepare('PRAGMA table_info(ops_settings)').all() as SqlRow[];
+    if (!opsCols.some((c) => toStr(c.name) === 'bq_billing_export_table')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN bq_billing_export_table TEXT;');
+    }
+    const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
+    const idpColNames = new Set(idpCols.map((c) => toStr(c.name)));
+    const idpMigrations: Array<[string, string]> = [
+      ['gcp_customer_id', "ALTER TABLE idp_config ADD COLUMN gcp_customer_id TEXT NOT NULL DEFAULT '';"],
+      ['oidc_issuer_url', "ALTER TABLE idp_config ADD COLUMN oidc_issuer_url TEXT NOT NULL DEFAULT '';"],
+      ['oidc_client_id', "ALTER TABLE idp_config ADD COLUMN oidc_client_id TEXT NOT NULL DEFAULT '';"],
+      ['oidc_groups_claim', "ALTER TABLE idp_config ADD COLUMN oidc_groups_claim TEXT NOT NULL DEFAULT 'groups';"],
+      ['unmapped_user_policy', "ALTER TABLE idp_config ADD COLUMN unmapped_user_policy TEXT NOT NULL DEFAULT 'deny';"],
+      ['default_team_id', 'ALTER TABLE idp_config ADD COLUMN default_team_id TEXT;'],
+      ['allow_local_self_registration', 'ALTER TABLE idp_config ADD COLUMN allow_local_self_registration INTEGER NOT NULL DEFAULT 0;'],
+      ['bootstrap_admin_retired', 'ALTER TABLE idp_config ADD COLUMN bootstrap_admin_retired INTEGER NOT NULL DEFAULT 0;'],
+    ];
+    for (const [colName, alterSql] of idpMigrations) {
+      if (!idpColNames.has(colName)) {
+        this.db.exec(alterSql);
+      }
+    }
   }
 
   public async close(): Promise<void> {
     if (this.db) {
       this.db.close();
       this.db = null;
+      this.inTx = false;
+    }
+  }
+
+  public async ping(): Promise<boolean> {
+    try {
+      const row = this.conn().prepare('SELECT 1 AS ok').get() as SqlRow | undefined;
+      return toNum(row?.ok, 0) === 1;
+    } catch {
+      return false;
+    }
+  }
+
+  public async withBootstrapLock<T>(fn: () => Promise<T>): Promise<T> {
+    return fn();
+  }
+
+  public async withTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.inTx) {
+      return fn();
+    }
+    const db = this.conn();
+    db.exec('BEGIN IMMEDIATE');
+    this.inTx = true;
+    try {
+      const result = await fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure if connection already aborted transaction
+      }
+      throw err;
+    } finally {
+      this.inTx = false;
     }
   }
 
   public async isEmpty(): Promise<boolean> {
     const row = this.conn().prepare('SELECT COUNT(*) AS cnt FROM organizations').get() as SqlRow;
     return toNum(row?.cnt, 0) === 0;
+  }
+
+  public async resetAllControlPlaneTables(): Promise<void> {
+    await this.withTransaction(async () => {
+      const db = this.conn();
+      const tables = [
+        'budget_alerts',
+        'trace_spans',
+        'soc_audit_events',
+        'finops_events',
+        'topup_requests',
+        'issued_keys',
+        'budget_policies',
+        'idp_group_mappings',
+        'users',
+        'teams',
+        'business_units',
+        'organizations',
+        'onboarding_state',
+        'ops_settings',
+        'idp_config',
+        'model_catalog',
+      ];
+      for (const table of tables) {
+        db.exec(`DELETE FROM ${table};`);
+      }
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1180,6 +1341,20 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return this.getUser(userId);
   }
 
+  public async getUserPasswordHashByEmail(email: string): Promise<string | null> {
+    const row = this.conn()
+      .prepare('SELECT password_hash FROM users WHERE LOWER(email) = LOWER(?)')
+      .get(email.trim()) as SqlRow | undefined;
+    return row ? toNullStr(row.password_hash) : null;
+  }
+
+  public async setUserPasswordHash(userId: string, passwordHash: string | null): Promise<void> {
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE user_id = ?')
+      .run(passwordHash, now, userId);
+  }
+
   // -------------------------------------------------------------------------
   // Budget Policies
   // -------------------------------------------------------------------------
@@ -1390,6 +1565,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   // Ops Settings
   // -------------------------------------------------------------------------
 
+  public async hasOpsSettings(): Promise<boolean> {
+    const row = this.conn()
+      .prepare("SELECT 1 AS ok FROM ops_settings WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    return Boolean(row);
+  }
+
   public async getOpsSettings(): Promise<OpsSettings> {
     const row = this.conn()
       .prepare("SELECT * FROM ops_settings WHERE id = 'default'")
@@ -1420,6 +1602,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       promptAuditRetentionDays:
         input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
       autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
+      bqBillingExportTable:
+        input.bqBillingExportTable !== undefined
+          ? input.bqBillingExportTable
+          : current.bqBillingExportTable,
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -1430,8 +1616,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            id, model_armor_mode, model_armor_template_id, fail_closed_on_redis_error,
            slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
            default_reset_timezone, gateway_public_host, control_plane_host,
-           prompt_audit_retention_days, auto_downgrade_enabled, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           prompt_audit_retention_days, auto_downgrade_enabled, bq_billing_export_table,
+           updated_by, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -1444,6 +1631,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            control_plane_host = excluded.control_plane_host,
            prompt_audit_retention_days = excluded.prompt_audit_retention_days,
            auto_downgrade_enabled = excluded.auto_downgrade_enabled,
+           bq_billing_export_table = excluded.bq_billing_export_table,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -1459,7 +1647,89 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.controlPlaneHost,
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled ? 1 : 0,
+        next.bqBillingExportTable,
         next.updatedBy ?? null,
+        next.updatedAt,
+      );
+
+    return next;
+  }
+
+  // -------------------------------------------------------------------------
+  // Onboarding Wizard State
+  // -------------------------------------------------------------------------
+
+  public async hasOnboardingState(): Promise<boolean> {
+    const row = this.conn()
+      .prepare("SELECT 1 AS ok FROM onboarding_state WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    return Boolean(row);
+  }
+
+  public async getOnboardingState(): Promise<OnboardingState> {
+    const row = this.conn()
+      .prepare("SELECT * FROM onboarding_state WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    if (row) return mapOnboardingRow(row);
+    return {
+      completed: false,
+      currentStep: 1,
+      stepsCompleted: {},
+      completedBy: null,
+      completedAt: null,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  public async upsertOnboardingState(
+    input: Partial<Omit<OnboardingState, 'updatedAt'>>,
+  ): Promise<OnboardingState> {
+    const row = this.conn()
+      .prepare("SELECT * FROM onboarding_state WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    const now = new Date().toISOString();
+    const current: OnboardingState = row
+      ? mapOnboardingRow(row)
+      : {
+          completed: false,
+          currentStep: 1,
+          stepsCompleted: {},
+          completedBy: null,
+          completedAt: null,
+          updatedAt: now,
+        };
+
+    const next: OnboardingState = {
+      completed: input.completed ?? current.completed,
+      currentStep: Math.min(4, Math.max(1, input.currentStep ?? current.currentStep)),
+      stepsCompleted: input.stepsCompleted ?? current.stepsCompleted,
+      completedBy:
+        input.completedBy !== undefined ? input.completedBy : current.completedBy,
+      completedAt:
+        input.completedAt !== undefined ? input.completedAt : current.completedAt,
+      updatedAt: now,
+    };
+
+    this.conn()
+      .prepare(
+        `INSERT INTO onboarding_state (
+           id, completed, current_step, steps_completed_json,
+           completed_by, completed_at, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           completed = excluded.completed,
+           current_step = excluded.current_step,
+           steps_completed_json = excluded.steps_completed_json,
+           completed_by = excluded.completed_by,
+           completed_at = excluded.completed_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        next.completed ? 1 : 0,
+        next.currentStep,
+        JSON.stringify(next.stepsCompleted),
+        next.completedBy,
+        next.completedAt,
         next.updatedAt,
       );
 
@@ -1494,7 +1764,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return {
       requestId: toStr(r.request_id),
       requesterUserId: toStr(r.requester_user_id),
-      requesterEmail: toStr(r.requester_email, 'unknown@acme-fin.internal'),
+      requesterEmail: toStr(r.requester_email, 'unknown@enterprise.local'),
       requesterName: toStr(r.requester_name, 'Unknown User'),
       scopeType,
       scopeId,
@@ -1594,13 +1864,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       expiresAt: string | null;
     },
   ): Promise<TopUpRequest | null> {
-    const existing = await this.getTopUpRequest(requestId);
-    if (!existing) return null;
-    this.conn()
+    const result = this.conn()
       .prepare(
         `UPDATE topup_requests
          SET status = ?, approver_email = ?, decision_note = ?, decided_at = ?, expires_at = ?
-         WHERE request_id = ?`,
+         WHERE request_id = ? AND status = 'pending'`,
       )
       .run(
         input.status,
@@ -1610,12 +1878,20 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.expiresAt,
         requestId,
       );
+    if (Number(result.changes) === 0) return null;
     return this.getTopUpRequest(requestId);
   }
 
   // -------------------------------------------------------------------------
   // Identity Config & Mappings
   // -------------------------------------------------------------------------
+
+  public async hasIdpConfig(): Promise<boolean> {
+    const row = this.conn()
+      .prepare("SELECT 1 AS ok FROM idp_config WHERE id = 'default'")
+      .get() as SqlRow | undefined;
+    return Boolean(row);
+  }
 
   public async getIdpConfig(): Promise<IdpConfig> {
     const row = this.conn()
@@ -1641,6 +1917,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       entraIssuerUrl: input.entraIssuerUrl ?? current.entraIssuerUrl,
       gcpClientId: input.gcpClientId ?? current.gcpClientId,
       gcpDomain: input.gcpDomain ?? current.gcpDomain,
+      gcpCustomerId: input.gcpCustomerId ?? current.gcpCustomerId,
+      oidcIssuerUrl: input.oidcIssuerUrl ?? current.oidcIssuerUrl,
+      oidcClientId: input.oidcClientId ?? current.oidcClientId,
+      oidcGroupsClaim: input.oidcGroupsClaim ?? current.oidcGroupsClaim,
+      unmappedUserPolicy: input.unmappedUserPolicy ?? current.unmappedUserPolicy,
+      defaultTeamId:
+        input.defaultTeamId !== undefined ? input.defaultTeamId : current.defaultTeamId,
+      allowLocalSelfRegistration:
+        input.allowLocalSelfRegistration ?? current.allowLocalSelfRegistration,
+      bootstrapAdminRetired: input.bootstrapAdminRetired ?? current.bootstrapAdminRetired,
       syncIntervalMinutes: input.syncIntervalMinutes ?? current.syncIntervalMinutes,
       lastSyncAt: input.lastSyncAt !== undefined ? input.lastSyncAt : current.lastSyncAt,
       autoOffboardEnabled: input.autoOffboardEnabled ?? current.autoOffboardEnabled,
@@ -1651,9 +1937,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare(
         `INSERT INTO idp_config (
            id, active_provider, entra_tenant_id, entra_client_id, entra_issuer_url,
-           gcp_client_id, gcp_domain, sync_interval_minutes, last_sync_at,
-           auto_offboard_enabled, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           gcp_client_id, gcp_domain, gcp_customer_id, oidc_issuer_url, oidc_client_id,
+           oidc_groups_claim, unmapped_user_policy, default_team_id,
+           allow_local_self_registration, bootstrap_admin_retired,
+           sync_interval_minutes, last_sync_at, auto_offboard_enabled, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            active_provider = excluded.active_provider,
            entra_tenant_id = excluded.entra_tenant_id,
@@ -1661,6 +1949,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            entra_issuer_url = excluded.entra_issuer_url,
            gcp_client_id = excluded.gcp_client_id,
            gcp_domain = excluded.gcp_domain,
+           gcp_customer_id = excluded.gcp_customer_id,
+           oidc_issuer_url = excluded.oidc_issuer_url,
+           oidc_client_id = excluded.oidc_client_id,
+           oidc_groups_claim = excluded.oidc_groups_claim,
+           unmapped_user_policy = excluded.unmapped_user_policy,
+           default_team_id = excluded.default_team_id,
+           allow_local_self_registration = excluded.allow_local_self_registration,
+           bootstrap_admin_retired = excluded.bootstrap_admin_retired,
            sync_interval_minutes = excluded.sync_interval_minutes,
            last_sync_at = excluded.last_sync_at,
            auto_offboard_enabled = excluded.auto_offboard_enabled,
@@ -1673,6 +1969,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.entraIssuerUrl,
         next.gcpClientId,
         next.gcpDomain,
+        next.gcpCustomerId,
+        next.oidcIssuerUrl,
+        next.oidcClientId,
+        next.oidcGroupsClaim,
+        next.unmappedUserPolicy,
+        next.defaultTeamId,
+        next.allowLocalSelfRegistration ? 1 : 0,
+        next.bootstrapAdminRetired ? 1 : 0,
         next.syncIntervalMinutes,
         next.lastSyncAt,
         next.autoOffboardEnabled ? 1 : 0,
@@ -1762,6 +2066,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare('DELETE FROM idp_group_mappings WHERE mapping_id = ?')
       .run(mappingId);
     return Number(result.changes) > 0;
+  }
+
+  public async deleteAllIdpGroupMappings(): Promise<void> {
+    this.conn().prepare('DELETE FROM idp_group_mappings').run();
   }
 
   // -------------------------------------------------------------------------

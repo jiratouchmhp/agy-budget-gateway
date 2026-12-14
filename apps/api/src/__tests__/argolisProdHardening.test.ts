@@ -1,12 +1,34 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { User } from '@agy/shared';
+import {
+  BootstrapConfigSchema,
+  DEFAULT_DOWNGRADE_MAP,
+  IdpSyncResultSchema,
+  OpsCapabilitiesSchema,
+  computeCostBreakdown,
+  isSafeHttpsIssuerUrl,
+  resolveModelAlias,
+  type User,
+} from '@agy/shared';
 import { buildDatabaseUrlFromEnv, loadConfig } from '../config.js';
+import { runBootstrapResetJob } from '../bootstrapResetJob.js';
 import { buildPgPoolConfig, PgControlPlaneRepository } from '../db/pgRepository.js';
+import { SEED_USER_IDS } from '../db/seed.js';
+import { buildApp } from '../server.js';
+import { runIdpSyncJob } from '../idpSyncJob.js';
+import { BigQueryTelemetryService } from '../services/bigqueryTelemetry.js';
 import { buildRedisOptions } from '../services/budgetEngine.js';
-import { LiteLlmClient, type FetchImpl } from '../services/litellmClient.js';
+import { IdpDirectorySyncService } from '../services/idpDirectorySync.js';
+import {
+  LiteLlmClient,
+  LiteLlmUpstreamError,
+  type FetchImpl,
+} from '../services/litellmClient.js';
+import { hashPassword, verifyPassword } from '../services/sessionAuth.js';
 
 const MANAGED_ENV_KEYS = [
   'DATABASE_URL',
@@ -26,6 +48,29 @@ const MANAGED_ENV_KEYS = [
   'LITELLM_INTERNAL_URL',
   'LITELLM_MASTER_KEY',
   'LITELLM_IAM_AUDIENCE',
+  'TRUST_IAP_HEADERS',
+  'SYNC_PUBLIC_HOSTS_FROM_ENV',
+  'GATEWAY_PUBLIC_HOST',
+  'CONTROL_PLANE_HOST',
+  'CORP_CA_CERT_PATH',
+  'AUTH_MODE',
+  'IDP_PROVIDER',
+  'OIDC_ISSUER_URL',
+  'OIDC_CLIENT_ID',
+  'OIDC_CLIENT_SECRET',
+  'OIDC_GCP_DOMAIN',
+  'GCP_DIRECTORY_CUSTOMER_ID',
+  'SEED_MODE',
+  'BOOTSTRAP_CONFIG_PATH',
+  'BOOTSTRAP_CONFIG_JSON',
+  'BOOTSTRAP_ADMIN_EMAIL',
+  'BOOTSTRAP_ADMIN_PASSWORD',
+  'SESSION_SECRET',
+  'SELF_SERVE_ALLOWED_DOMAINS',
+  'SELF_SERVE_INVITE_CODE',
+  'BQ_FINOPS_TABLE',
+  'BQ_SOC_AUDIT_TABLE',
+  'BQ_BILLING_EXPORT_TABLE',
 ] as const;
 
 const TEST_USER: User = {
@@ -152,6 +197,25 @@ describe('Argolis Production Hardening', () => {
       const cfg = loadConfig();
       expect(cfg.redisCaCert).toBe(pem);
     });
+
+    it('preserves empty CORP_CA_CERT_PATH, parses TRUST_IAP_HEADERS, and derives SYNC_PUBLIC_HOSTS_FROM_ENV defaults', () => {
+      const defaults = loadConfig();
+      expect(defaults.corpCaCertPath).toBe('/etc/antigravity/corp-ca.pem');
+      expect(defaults.trustIapHeaders).toBe(false);
+      expect(defaults.syncPublicHostsFromEnv).toBe(false);
+
+      process.env.CORP_CA_CERT_PATH = '';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.GATEWAY_PUBLIC_HOST = 'https://agy-litellm-gateway-prod-123456789012.asia-southeast1.run.app';
+
+      const cloudRunCfg = loadConfig();
+      expect(cloudRunCfg.corpCaCertPath).toBe('');
+      expect(cloudRunCfg.trustIapHeaders).toBe(true);
+      expect(cloudRunCfg.syncPublicHostsFromEnv).toBe(true);
+
+      process.env.SYNC_PUBLIC_HOSTS_FROM_ENV = 'false';
+      expect(loadConfig().syncPublicHostsFromEnv).toBe(false);
+    });
   });
 
   describe('Cloud SQL SSL & Memorystore Redis TLS helpers', () => {
@@ -161,6 +225,8 @@ describe('Argolis Production Hardening', () => {
       );
 
       expect(poolConfig.ssl).toEqual({ rejectUnauthorized: false });
+      expect(poolConfig.statement_timeout).toBe(15_000);
+      expect(poolConfig.query_timeout).toBe(20_000);
       expect(poolConfig.connectionString).toBe(
         'postgresql://agy:p%40ss%2Fw%2Brd%3D1@10.42.0.10:5432/agy_control_plane',
       );
@@ -178,16 +244,18 @@ describe('Argolis Production Hardening', () => {
       expect(poolConfig.ssl).toEqual({ rejectUnauthorized: false });
     });
 
-    it('configures Memorystore Redis TLS with CA cert when redisCaCert is set', () => {
+    it('configures Memorystore Redis TLS with CA cert and commandTimeout when redisCaCert is set', () => {
       const ca = '-----BEGIN CERTIFICATE-----\nMEMSTORE\n-----END CERTIFICATE-----';
       const withCa = buildRedisOptions({ redisCaCert: ca, redisSsl: true });
       expect(withCa.tls).toEqual({ ca: [ca], rejectUnauthorized: true });
+      expect(withCa.commandTimeout).toBe(3_000);
 
       const sslOnly = buildRedisOptions({ redisCaCert: '', redisSsl: true });
       expect(sslOnly.tls).toEqual({});
 
       const plain = buildRedisOptions({ redisCaCert: '', redisSsl: false });
       expect(plain.tls).toBeUndefined();
+      expect(plain.commandTimeout).toBe(3_000);
     });
   });
 
@@ -341,6 +409,2403 @@ describe('Argolis Production Hardening', () => {
         expect(call.headers.Authorization).toBe(`Bearer ${masterKey}`);
         expect(call.headers['X-Serverless-Authorization']).toBeUndefined();
       }
+    });
+
+    it('omits top-level team_id, retries once on 401/403 with refreshed OIDC token, maps 502/504, and enforces deleteKey status', async () => {
+      const audience = 'https://agy-litellm-prod-xyz-uc.a.run.app';
+      let metadataCalls = 0;
+      let generateAttempts = 0;
+      const capturedGenerateBodies: Array<Record<string, unknown>> = [];
+
+      const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+        if (url.startsWith('http://metadata.google.internal/')) {
+          metadataCalls += 1;
+          return new Response(`fresh-token-${metadataCalls}`, { status: 200 });
+        }
+
+        if (url.endsWith('/key/generate')) {
+          generateAttempts += 1;
+          capturedGenerateBodies.push(
+            JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+          );
+          if (generateAttempts === 1) {
+            return new Response('Unauthorized', { status: 401 });
+          }
+          return new Response(
+            JSON.stringify({ key: 'sk-litellm-retried-key-123456', token: 'hash-retried' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url.endsWith('/key/delete')) {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { keys?: string[] };
+          if (parsed.keys?.[0] === 'hash-404') {
+            return new Response('Not Found', { status: 404 });
+          }
+          return new Response('Upstream DB Error', { status: 500 });
+        }
+
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as unknown as FetchImpl;
+
+      const config = loadConfig({
+        litellmInternalUrl: 'https://agy-litellm-prod-xyz-uc.a.run.app',
+        litellmMasterKey: 'sk-master',
+        litellmIamAudience: audience,
+      });
+      const client = new LiteLlmClient(config, { fetchImpl: mockFetch });
+
+      const gen = await client.generateKey({
+        user: TEST_USER,
+        alias: 'retry-alias',
+        authPhase: 'phase1_portal',
+        durationSeconds: 86_400,
+      });
+      expect(gen.keyHash).toBe('hash-retried');
+      expect(metadataCalls).toBe(2);
+      expect(generateAttempts).toBe(2);
+      const lastBody = capturedGenerateBodies.at(-1);
+      expect(lastBody).toBeDefined();
+      expect(lastBody?.team_id).toBeUndefined();
+      expect((lastBody?.metadata as Record<string, unknown> | undefined)?.team_id).toBe(
+        TEST_USER.teamId,
+      );
+
+      // 404 on /key/delete is idempotent success
+      await expect(client.deleteKey('hash-404')).resolves.toBeUndefined();
+
+      // 500 on /key/delete throws LiteLlmUpstreamError(502) instead of silently succeeding
+      await expect(client.deleteKey('hash-500')).rejects.toMatchObject({
+        name: 'LiteLlmUpstreamError',
+        statusCode: 502,
+      });
+
+      // Timeout maps to LiteLlmUpstreamError(504)
+      const timeoutFetch = vi.fn(async () => {
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }) as unknown as FetchImpl;
+      const timeoutClient = new LiteLlmClient(
+        loadConfig({ litellmInternalUrl: 'http://litellm:4000', litellmMasterKey: 'sk-master' }),
+        { fetchImpl: timeoutFetch },
+      );
+      await expect(
+        timeoutClient.generateKey({
+          user: TEST_USER,
+          alias: 'timeout-alias',
+          authPhase: 'phase1_portal',
+          durationSeconds: 3600,
+        }),
+      ).rejects.toBeInstanceOf(LiteLlmUpstreamError);
+      await expect(
+        timeoutClient.generateKey({
+          user: TEST_USER,
+          alias: 'timeout-alias',
+          authPhase: 'phase1_portal',
+          durationSeconds: 3600,
+        }),
+      ).rejects.toMatchObject({
+        statusCode: 504,
+        code: 'LITELLM_TIMEOUT',
+      });
+    });
+  });
+
+  describe('Production security, SSRF, pricing parity & GCP Cloud Identity seeding', () => {
+    it('validates HTTPS non-private/non-metadata issuer URLs cleanly', () => {
+      expect(
+        isSafeHttpsIssuerUrl(
+          'https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0',
+        ),
+      ).toBe(true);
+      expect(isSafeHttpsIssuerUrl('https://accounts.google.com')).toBe(true);
+      expect(isSafeHttpsIssuerUrl('http://login.microsoftonline.com/tenant/v2.0')).toBe(false);
+      expect(isSafeHttpsIssuerUrl('http://metadata.google.internal/computeMetadata/v1')).toBe(false);
+      expect(isSafeHttpsIssuerUrl('https://metadata.google.internal/computeMetadata/v1')).toBe(false);
+      expect(isSafeHttpsIssuerUrl('https://169.254.169.254/latest/meta-data')).toBe(false);
+      expect(isSafeHttpsIssuerUrl('https://127.0.0.1:8080')).toBe(false);
+      expect(isSafeHttpsIssuerUrl('https://10.42.0.5')).toBe(false);
+      expect(isSafeHttpsIssuerUrl('https://localhost/oidc')).toBe(false);
+    });
+
+    it('prices gemini-2.5-flash and gemini-2.5-pro accurately and resolves aliases', () => {
+      expect(DEFAULT_DOWNGRADE_MAP['gemini-2.5-pro']).toBe('gemini-2.5-flash');
+      expect(resolveModelAlias('vertex_ai/gemini-2.5-flash-high')).toBe('gemini-2.5-flash');
+      expect(resolveModelAlias('models/gemini-2.5-pro-low')).toBe('gemini-2.5-pro');
+      expect(resolveModelAlias('gemini-3.1-flash-lite-preview')).toBe('gemini-3.1-flash-lite');
+
+      const flashCost = computeCostBreakdown({
+        modelId: 'gemini-2.5-flash',
+        inputTokens: 1_000_000,
+        outputTokens: 1_000_000,
+        cachedTokens: 0,
+      });
+      expect(flashCost.costUsd).toBeCloseTo(2.8, 4);
+
+      const proLongCost = computeCostBreakdown({
+        modelId: 'gemini-2.5-pro',
+        inputTokens: 250_000,
+        outputTokens: 10_000,
+        cachedTokens: 0,
+      });
+      expect(proLongCost.longContextApplied).toBe(true);
+      expect(proLongCost.multiplier).toBe(2.0);
+    });
+
+    it('enforces CORS allowlist, disables simulator header in production, and seeds gcpClientId from oidcClientId', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-prod-hardening-'));
+      tempDirs.push(dir);
+
+      const { app } = await buildApp({
+        nodeEnv: 'production',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: path.join(dir, 'prod.db'),
+        redisUrl: '',
+        litellmInternalUrl: '',
+        idpProvider: 'gcp_cloud_identity',
+        oidcClientId: '1234567890-real-argolis.apps.googleusercontent.com',
+        controlPlaneHost: 'https://ai-portal.corp.internal',
+        gatewayPublicHost: 'https://agy-gateway.corp.internal',
+        enableGatewaySimulator: false,
+        webDistDir: path.join(dir, 'no-web'),
+      });
+
+      try {
+        // 1. Seeded gcpClientId matches configured oidcClientId when IDP_PROVIDER=gcp_cloud_identity
+        const idpRes = await app.inject({ method: 'GET', url: '/api/v1/identity/config' });
+        expect(idpRes.statusCode).toBe(200);
+        expect(idpRes.json().activeProvider).toBe('gcp_cloud_identity');
+        expect(idpRes.json().gcpClientId).toBe(
+          '1234567890-real-argolis.apps.googleusercontent.com',
+        );
+
+        // 2. CORS rejects arbitrary external origins while allowing configured controlPlaneHost
+        const evilCors = await app.inject({
+          method: 'GET',
+          url: '/healthz',
+          headers: { origin: 'https://evil.example.com' },
+        });
+        expect(evilCors.headers['access-control-allow-origin']).toBeUndefined();
+
+        const corpCors = await app.inject({
+          method: 'GET',
+          url: '/healthz',
+          headers: { origin: 'https://ai-portal.corp.internal' },
+        });
+        expect(corpCors.headers['access-control-allow-origin']).toBe(
+          'https://ai-portal.corp.internal',
+        );
+
+        // Same-origin requests (e.g. legacy *.a.run.app URL) are also allowed when origin matches request proto+host
+        const sameOriginCors = await app.inject({
+          method: 'GET',
+          url: '/healthz',
+          headers: {
+            origin: 'https://agy-control-plane-argolis-abc123.a.run.app',
+            host: 'agy-control-plane-argolis-abc123.a.run.app',
+            'x-forwarded-proto': 'https',
+          },
+        });
+        expect(sameOriginCors.headers['access-control-allow-origin']).toBe(
+          'https://agy-control-plane-argolis-abc123.a.run.app',
+        );
+
+        // 3. Unauthenticated X-AGY-Simulate-User-Id impersonation is blocked in production
+        const simBlocked = await app.inject({
+          method: 'POST',
+          url: '/gateway/v1beta/models/gemini-2.5-flash:generateContent',
+          headers: { 'x-agy-simulate-user-id': SEED_USER_IDS.elena },
+          payload: { prompt: 'Should fail when simulator disabled' },
+        });
+        expect(simBlocked.statusCode).toBe(403);
+        expect(simBlocked.json().code).toBe('SIMULATOR_DISABLED');
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  describe('Multi-device Cloud Run IAP, MDM CA omission & dynamic host sync', () => {
+    it('omits caCertPath from /api/v1/ops/mdm-config/phase1 when CORP_CA_CERT_PATH="" and includes gemini-3.1-flash-lite', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-mdm-noca-'));
+      tempDirs.push(dir);
+      process.env.CORP_CA_CERT_PATH = '';
+
+      const { app } = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: path.join(dir, 'mdm.db'),
+        redisUrl: '',
+        litellmInternalUrl: '',
+        gatewayPublicHost: 'https://agy-litellm-gateway-prod-123456789012.asia-southeast1.run.app',
+        controlPlaneHost: 'https://agy-control-plane-prod-123456789012.asia-southeast1.run.app',
+        webDistDir: path.join(dir, 'no-web'),
+      });
+
+      try {
+        const res = await app.inject({ method: 'GET', url: '/api/v1/ops/mdm-config/phase1' });
+        expect(res.statusCode).toBe(200);
+        const body = res.json() as Record<string, unknown>;
+        expect('caCertPath' in body).toBe(false);
+        expect((body.gateway as { url: string }).url).toBe(
+          'https://agy-litellm-gateway-prod-123456789012.asia-southeast1.run.app',
+        );
+        const models = body.models as {
+          defaultModelId: string;
+          list: Array<{ modelId: string }>;
+          tiers: { flashLite: string[] };
+        };
+        expect(models.list.map((m) => m.modelId)).toContain('gemini-3.1-flash-lite');
+        expect(models.tiers.flashLite).toContain('gemini-3.1-flash-lite');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('syncs existing ops_settings host URLs on startup when SYNC_PUBLIC_HOSTS_FROM_ENV=true', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-host-sync-'));
+      tempDirs.push(dir);
+      const dbFile = path.join(dir, 'existing.db');
+
+      // Initial boot seeds legacy internal *.corp.internal hosts into DB
+      const first = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: dbFile,
+        redisUrl: '',
+        litellmInternalUrl: '',
+        gatewayPublicHost: 'https://agy-gateway.corp.internal',
+        controlPlaneHost: 'https://ai-portal.corp.internal',
+        syncPublicHostsFromEnv: false,
+        webDistDir: path.join(dir, 'no-web'),
+      });
+      try {
+        const opsBefore = (await first.app.inject({ method: 'GET', url: '/api/v1/ops/settings' })).json();
+        expect(opsBefore.gatewayPublicHost).toBe('https://agy-gateway.corp.internal');
+        expect(opsBefore.controlPlaneHost).toBe('https://ai-portal.corp.internal');
+      } finally {
+        await first.app.close();
+      }
+
+      // Second boot on existing DB with SYNC_PUBLIC_HOSTS_FROM_ENV=true syncs new Cloud Run URLs
+      const newGwUrl = 'https://agy-litellm-gateway-prod-123456789012.asia-southeast1.run.app';
+      const newCpUrl = 'https://agy-control-plane-prod-123456789012.asia-southeast1.run.app';
+      const second = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: dbFile,
+        redisUrl: '',
+        litellmInternalUrl: '',
+        gatewayPublicHost: newGwUrl,
+        controlPlaneHost: newCpUrl,
+        syncPublicHostsFromEnv: true,
+        webDistDir: path.join(dir, 'no-web'),
+      });
+      try {
+        const opsAfter = (await second.app.inject({ method: 'GET', url: '/api/v1/ops/settings' })).json();
+        expect(opsAfter.gatewayPublicHost).toBe(newGwUrl);
+        expect(opsAfter.controlPlaneHost).toBe(newCpUrl);
+
+        const mdmRes = await second.app.inject({ method: 'GET', url: '/api/v1/ops/mdm-config/phase1' });
+        expect(mdmRes.json().gateway.url).toBe(newGwUrl);
+      } finally {
+        await second.app.close();
+      }
+    });
+
+    it('binds /api/v1/portal/whoami and /api/v1/portal/self-enroll to Google IAP email, prevents spoofing, and stays idempotent', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iap-portal-'));
+      tempDirs.push(dir);
+
+      const { app } = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: path.join(dir, 'iap.db'),
+        redisUrl: '',
+        litellmInternalUrl: '',
+        trustIapHeaders: true,
+        webDistDir: path.join(dir, 'no-web'),
+      });
+
+      try {
+        const iapHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:New.Tester@Google.com',
+          'x-goog-authenticated-user-id': 'accounts.google.com:109876543210',
+        };
+
+        // 1. Before enrollment: whoami detects IAP identity with user=null
+        const whoBeforeRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: iapHeaders,
+        });
+        expect(whoBeforeRes.statusCode).toBe(200);
+        const whoBefore = whoBeforeRes.json();
+        expect(whoBefore.authenticated).toBe(true);
+        expect(whoBefore.authSource).toBe('iap');
+        expect(whoBefore.email).toBe('new.tester@google.com');
+        expect(whoBefore.user).toBeNull();
+        expect(typeof whoBefore.defaultTeamId).toBe('string');
+
+        // 2. Self-enroll ignores spoofed email in body and binds strictly to IAP email
+        const enrollRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/portal/self-enroll',
+          headers: iapHeaders,
+          payload: {
+            email: 'spoofed.victim@acme-fin.internal',
+            displayName: 'New IAP Tester',
+          },
+        });
+        expect(enrollRes.statusCode).toBe(201);
+        const enrolled = enrollRes.json();
+        expect(enrolled.created).toBe(true);
+        expect(enrolled.user.email).toBe('new.tester@google.com');
+        expect(enrolled.user.displayName).toBe('New IAP Tester');
+        expect(enrolled.user.role).toBe('developer');
+        expect(enrolled.user.status).toBe('active');
+        expect(enrolled.user.teamId).toBe(whoBefore.defaultTeamId);
+        expect(enrolled.policy.monthlyUsdLimit).toBe(100);
+        expect(enrolled.policy.dailyUsdLimit).toBe(25);
+
+        // 3. Second self-enroll is idempotent (200 OK, created=false, same user)
+        const repeatRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/portal/self-enroll',
+          headers: iapHeaders,
+          payload: {
+            email: 'another.spoof@evil.example',
+          },
+        });
+        expect(repeatRes.statusCode).toBe(200);
+        const repeated = repeatRes.json();
+        expect(repeated.created).toBe(false);
+        expect(repeated.user.userId).toBe(enrolled.user.userId);
+        expect(repeated.user.email).toBe('new.tester@google.com');
+
+        // 4. After enrollment: whoami returns registered user record
+        const whoAfterRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: iapHeaders,
+        });
+        expect(whoAfterRes.statusCode).toBe(200);
+        const whoAfter = whoAfterRes.json();
+        expect(whoAfter.authenticated).toBe(true);
+        expect(whoAfter.authSource).toBe('iap');
+        expect(whoAfter.user.userId).toBe(enrolled.user.userId);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('does not trust IAP headers when TRUST_IAP_HEADERS=false and never bypasses OIDC_ENFORCE=true', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iap-guard-'));
+      tempDirs.push(dir);
+
+      const noTrust = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: path.join(dir, 'notrust.db'),
+        redisUrl: '',
+        litellmInternalUrl: '',
+        trustIapHeaders: false,
+        webDistDir: path.join(dir, 'no-web'),
+      });
+      try {
+        const res = await noTrust.app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: { 'x-goog-authenticated-user-email': 'accounts.google.com:spoof@google.com' },
+        });
+        expect(res.statusCode).toBe(200);
+        expect(res.json().authenticated).toBe(false);
+        expect(res.json().authSource).toBe('none');
+      } finally {
+        await noTrust.app.close();
+      }
+
+      const oidcStrict = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: path.join(dir, 'oidc.db'),
+        redisUrl: '',
+        litellmInternalUrl: '',
+        trustIapHeaders: true,
+        oidcEnforce: true,
+        webDistDir: path.join(dir, 'no-web'),
+      });
+      try {
+        const blocked = await oidcStrict.app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: { 'x-goog-authenticated-user-email': 'accounts.google.com:admin@google.com' },
+        });
+        expect(blocked.statusCode).toBe(401);
+        expect(blocked.json().code).toBe('MISSING_OIDC_TOKEN');
+      } finally {
+        await oidcStrict.app.close();
+      }
+    });
+
+    it('exposes /api/v1/health and /health alongside /healthz (GFE-safe on *.run.app) and runs standalone IdP sync job', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-health-job-'));
+      tempDirs.push(dir);
+      const dbFile = path.join(dir, 'health.db');
+
+      const { app } = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: dbFile,
+        redisUrl: '',
+        litellmInternalUrl: '',
+        webDistDir: path.join(dir, 'no-web'),
+      });
+
+      try {
+        for (const healthPath of ['/healthz', '/health', '/api/v1/health']) {
+          const res = await app.inject({ method: 'GET', url: healthPath });
+          expect(res.statusCode).toBe(200);
+          const body = res.json();
+          expect(body.status).toBe('ok');
+          expect(body.dbDriver).toBe('sqlite');
+          expect(body.dbConnected).toBe(true);
+          expect(body.redisMode).toBe('local');
+          expect(body.litellmMode).toBe('local');
+        }
+      } finally {
+        await app.close();
+      }
+
+      const syncResult = await runIdpSyncJob({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: dbFile,
+        redisUrl: '',
+        litellmInternalUrl: '',
+      });
+      expect(syncResult.usersChecked).toBeGreaterThan(0);
+      expect(syncResult.usersUpdated).toBe(syncResult.usersChecked);
+      expect(typeof syncResult.syncedAt).toBe('string');
+    });
+  });
+
+  describe('Zero-Mock Bootstrap, Live BigQuery Telemetry, Self-Serve Auth & 4-Step Onboarding', () => {
+    function extractSessionCookie(setCookieHeader: string | string[] | undefined): string {
+      const first = Array.isArray(setCookieHeader) ? setCookieHeader[0] : setCookieHeader;
+      if (!first) return '';
+      return first.split(';')[0] ?? '';
+    }
+
+    it('bootstraps clean starter hierarchy with zero fake Acme data and resets legacy demo data cleanly', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bootstrap-'));
+      tempDirs.push(dir);
+      const dbFile = path.join(dir, 'bootstrap.db');
+
+      // 1. Seed a legacy demo DB first to verify bootstrapResetJob purges it cleanly
+      const demo = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: dbFile,
+        redisUrl: '',
+        litellmInternalUrl: '',
+        seedMode: 'demo',
+        webDistDir: path.join(dir, 'no-web'),
+      });
+      try {
+        const demoTree = (await demo.app.inject({ method: 'GET', url: '/api/v1/hierarchy' })).json();
+        expect(demoTree.organizations[0].orgId).toBe('org-acme');
+        expect(demoTree.totals.totalUsers).toBe(12);
+      } finally {
+        await demo.app.close();
+      }
+
+      // 2. Run standalone bootstrapResetJob against the demo DB
+      const resetRes = await runBootstrapResetJob({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: dbFile,
+        redisUrl: '',
+        litellmInternalUrl: '',
+        authMode: 'self_serve',
+        bootstrapAdminEmail: 'platform.admin@enterprise.io',
+        bootstrapAdminPassword: 'SuperSecureAdminPassword2026!',
+        sessionSecret: 'unit-test-session-secret-32-chars-ok',
+      });
+      expect(resetRes.seededHierarchy).toBe(true);
+      expect(resetRes.adminEmailsEnsured).toEqual(['platform.admin@enterprise.io']);
+      expect(resetRes.onboardingCompleted).toBe(false);
+
+      // 3. Boot app in bootstrap mode on the reset DB — verify zero fake data & idempotency
+      const prod = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: dbFile,
+        redisUrl: '',
+        litellmInternalUrl: '',
+        seedMode: 'bootstrap',
+        authMode: 'dev_open',
+        bootstrapAdminEmail: 'platform.admin@enterprise.io',
+        gatewayPublicHost: 'https://gw.enterprise.io',
+        controlPlaneHost: 'https://cp.enterprise.io',
+        webDistDir: path.join(dir, 'no-web'),
+      });
+      try {
+        const tree = (await prod.app.inject({ method: 'GET', url: '/api/v1/hierarchy' })).json();
+        expect(tree.organizations).toHaveLength(1);
+        expect(tree.organizations[0].orgId).toBe('org-enterprise');
+        expect(tree.organizations[0].name).toBe('Enterprise AI Platform');
+        expect(tree.organizations[0].buCount).toBe(2);
+        expect(tree.organizations[0].teamCount).toBe(3);
+        expect(tree.organizations[0].userCount).toBe(1);
+        expect(tree.organizations[0].monthlySpendUsd).toBe(0);
+        expect(JSON.stringify(tree)).not.toContain('acme-fin.internal');
+        expect(JSON.stringify(tree)).not.toContain('passwordHash');
+        expect(JSON.stringify(tree)).not.toContain('password_hash');
+
+        const models = (await prod.app.inject({ method: 'GET', url: '/api/v1/models' })).json().models;
+        const enabledModels = models.filter((m: { enabled: boolean }) => m.enabled);
+        const disabledModels = models.filter((m: { enabled: boolean }) => !m.enabled);
+        expect(enabledModels).toHaveLength(6);
+        expect(enabledModels.every((m: { provider: string }) => m.provider === 'google')).toBe(true);
+        expect(disabledModels).toHaveLength(3);
+
+        const overview = (await prod.app.inject({ method: 'GET', url: '/api/v1/overview' })).json();
+        expect(overview.kpis.monthlySpendUsd).toBe(0);
+        expect(overview.kpis.totalRequestsMonth).toBe(0);
+        expect(overview.kpis.pendingTopupsCount).toBe(0);
+        expect(overview.kpis.reconciliationStatus).toBe('NOT_CONFIGURED');
+        expect(overview.recentAlerts).toHaveLength(0);
+        expect(overview.reconciliationRows.every((r: { gcpBilledNetUsd: number | null }) => r.gcpBilledNetUsd === null)).toBe(true);
+
+        const idpCfg = (await prod.app.inject({ method: 'GET', url: '/api/v1/identity/config' })).json();
+        expect(idpCfg.gcpDomain).not.toContain('acme-fin.internal');
+        expect(idpCfg.entraTenantId).toBe('');
+
+        const ops = (await prod.app.inject({ method: 'GET', url: '/api/v1/ops/settings' })).json();
+        expect(JSON.stringify(ops)).not.toContain('acme-enterprise.internal');
+      } finally {
+        await prod.app.close();
+      }
+    });
+
+    it('reads live FinOps, SOC, Hierarchy & Cloud Billing reconciliation from BigQuery Telemetry Service without hardcoded drift', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-bq-telemetry-'));
+      tempDirs.push(dir);
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const yesterdayStr = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+      let metadataCalls = 0;
+      const executedSqls: string[] = [];
+
+      const mockBqFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith('http://metadata.google.internal/')) {
+          metadataCalls += 1;
+          return new Response(JSON.stringify({ access_token: `bq-tok-${metadataCalls}` }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query: string; queryParameters?: unknown[] };
+        executedSqls.push(body.query);
+
+        if (body.query.includes('SELECT 1 AS ok FROM')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: { fields: [{ name: 'ok', type: 'INT64' }] },
+              rows: [{ f: [{ v: '1' }] }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (body.query.includes('gcp_billed_net_usd')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'usage_date', type: 'STRING' },
+                  { name: 'gcp_billed_net_usd', type: 'NUMERIC' },
+                ],
+              },
+              rows: [{ f: [{ v: yesterdayStr }, { v: '12.55' }] }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (body.query.includes('GROUP BY 1, 2')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'usage_date', type: 'STRING' },
+                  { name: 'served_model', type: 'STRING' },
+                  { name: 'total_usd', type: 'NUMERIC' },
+                  { name: 'input_tokens', type: 'INT64' },
+                  { name: 'cached_tokens', type: 'INT64' },
+                  { name: 'output_tokens', type: 'INT64' },
+                  { name: 'thinking_tokens', type: 'INT64' },
+                  { name: 'req_count', type: 'INT64' },
+                ],
+              },
+              rows: [
+                {
+                  f: [
+                    { v: yesterdayStr },
+                    { v: 'gemini-2.5-flash' },
+                    { v: '12.50' },
+                    { v: '1000000' },
+                    { v: '400000' },
+                    { v: '500000' },
+                    { v: '0' },
+                    { v: '42' },
+                  ],
+                },
+                {
+                  f: [
+                    { v: todayStr },
+                    { v: 'gemini-2.5-pro' },
+                    { v: '3.25' },
+                    { v: '200000' },
+                    { v: '50000' },
+                    { v: '100000' },
+                    { v: '10000' },
+                    { v: '5' },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (body.query.includes('served_model AS model_id')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'model_id', type: 'STRING' },
+                  { name: 'req_count', type: 'INT64' },
+                  { name: 'input_tokens', type: 'INT64' },
+                  { name: 'cached_tokens', type: 'INT64' },
+                  { name: 'output_tokens', type: 'INT64' },
+                  { name: 'thinking_tokens', type: 'INT64' },
+                  { name: 'total_usd', type: 'NUMERIC' },
+                ],
+              },
+              rows: [
+                {
+                  f: [
+                    { v: 'gemini-2.5-flash' },
+                    { v: '42' },
+                    { v: '1000000' },
+                    { v: '400000' },
+                    { v: '500000' },
+                    { v: '0' },
+                    { v: '12.50' },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (body.query.includes('GROUP BY org_id, bu_id, team_id, user_id')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'org_id', type: 'STRING' },
+                  { name: 'bu_id', type: 'STRING' },
+                  { name: 'team_id', type: 'STRING' },
+                  { name: 'user_id', type: 'STRING' },
+                  { name: 'spend_usd', type: 'NUMERIC' },
+                  { name: 'req_count', type: 'INT64' },
+                  { name: 'downgraded_count', type: 'INT64' },
+                  { name: 'blocked_count', type: 'INT64' },
+                ],
+              },
+              rows: [
+                {
+                  f: [
+                    { v: 'org-enterprise' },
+                    { v: 'bu-engineering' },
+                    { v: 'team-platform' },
+                    { v: 'u-live-1' },
+                    { v: '15.75' },
+                    { v: '47' },
+                    { v: '2' },
+                    { v: '1' },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (body.query.includes('GROUP BY user_id')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'user_id', type: 'STRING' },
+                  { name: 'spend_usd', type: 'NUMERIC' },
+                ],
+              },
+              rows: [{ f: [{ v: 'u-live-1' }, { v: '3.25' }] }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (body.query.includes('ag_audit_prompts.prompt_audit_events')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'event_ts', type: 'STRING' },
+                  { name: 'request_id', type: 'STRING' },
+                  { name: 'trace_id', type: 'STRING' },
+                  { name: 'user_email', type: 'STRING' },
+                  { name: 'bu_id', type: 'STRING' },
+                  { name: 'team_id', type: 'STRING' },
+                  { name: 'served_model', type: 'STRING' },
+                  { name: 'model_armor_verdict', type: 'STRING' },
+                  { name: 'redacted_prompt_json', type: 'STRING' },
+                  { name: 'redacted_response_text', type: 'STRING' },
+                  { name: 'client_ip_hash', type: 'STRING' },
+                  { name: '_total_count', type: 'INT64' },
+                ],
+              },
+              rows: [
+                {
+                  f: [
+                    { v: new Date().toISOString() },
+                    { v: 'req-bq-soc-1' },
+                    { v: 'tr-bq-soc-1' },
+                    { v: 'admin@enterprise.io' },
+                    { v: 'bu-engineering' },
+                    { v: 'team-platform' },
+                    { v: 'gemini-2.5-flash' },
+                    { v: 'MASKED' },
+                    { v: '[{"role":"user","text":"SSN [US_SOCIAL_SECURITY_NUMBER]"}]' },
+                    { v: 'Redacted cleanly.' },
+                    { v: null },
+                    { v: '1' },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        // FinOps events list query
+        return new Response(
+          JSON.stringify({
+            jobComplete: true,
+            schema: {
+              fields: [
+                { name: 'event_ts', type: 'STRING' },
+                { name: 'request_id', type: 'STRING' },
+                { name: 'trace_id', type: 'STRING' },
+                { name: 'org_id', type: 'STRING' },
+                { name: 'bu_id', type: 'STRING' },
+                { name: 'team_id', type: 'STRING' },
+                { name: 'user_id', type: 'STRING' },
+                { name: 'user_email', type: 'STRING' },
+                { name: 'client_surface', type: 'STRING' },
+                { name: 'requested_model', type: 'STRING' },
+                { name: 'served_model', type: 'STRING' },
+                { name: 'budget_action', type: 'STRING' },
+                { name: 'triggered_scope', type: 'STRING' },
+                { name: 'input_tokens', type: 'INT64' },
+                { name: 'cached_input_tokens', type: 'INT64' },
+                { name: 'output_tokens', type: 'INT64' },
+                { name: 'thinking_tokens', type: 'INT64' },
+                { name: 'estimated_usd', type: 'NUMERIC' },
+                { name: 'latency_ms', type: 'INT64' },
+                { name: 'http_status', type: 'INT64' },
+                { name: '_total_count', type: 'INT64' },
+              ],
+            },
+            rows: [
+              {
+                f: [
+                  { v: new Date().toISOString() },
+                  { v: 'req-bq-1' },
+                  { v: 'tr-bq-1' },
+                  { v: 'org-enterprise' },
+                  { v: 'bu-engineering' },
+                  { v: 'team-platform' },
+                  { v: 'u-live-1' },
+                  { v: 'admin@enterprise.io' },
+                  { v: 'antigravity' },
+                  { v: 'gemini-2.5-pro' },
+                  { v: 'gemini-2.5-flash' },
+                  { v: 'DOWNGRADE' },
+                  { v: 'user_monthly' },
+                  { v: '1200' },
+                  { v: '300' },
+                  { v: '450' },
+                  { v: '0' },
+                  { v: '0.0014' },
+                  { v: '620' },
+                  { v: '200' },
+                  { v: '1' },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as FetchImpl;
+
+      const bqService = new BigQueryTelemetryService(
+        {
+          bqFinopsTable: 'demo-ai-project.ag_finops.inference_usage_events',
+          bqSocAuditTable: 'demo-ai-project.ag_audit_prompts.prompt_audit_events',
+          bqBillingExportTable: 'demo-ai-project.billing_export.gcp_billing_export_v1',
+        },
+        { fetchImpl: mockBqFetch },
+      );
+
+      // Verify strict table FQN validation blocks SQL injection
+      const badAccess = await bqService.testTableAccess('proj.ds.tbl; DROP TABLE users;--');
+      expect(badAccess.ok).toBe(false);
+      const goodAccess = await bqService.testTableAccess('demo-ai-project.billing_export.gcp_billing_export_v1');
+      expect(goodAccess.ok).toBe(true);
+
+      const { app } = await buildApp(
+        {
+          nodeEnv: 'test',
+          logLevel: 'silent',
+          databaseUrl: '',
+          sqlitePath: path.join(dir, 'bq.db'),
+          redisUrl: '',
+          litellmInternalUrl: '',
+          seedMode: 'bootstrap',
+          authMode: 'dev_open',
+          bqFinopsTable: 'demo-ai-project.ag_finops.inference_usage_events',
+          bqSocAuditTable: 'demo-ai-project.ag_audit_prompts.prompt_audit_events',
+          bqBillingExportTable: 'demo-ai-project.billing_export.gcp_billing_export_v1',
+          webDistDir: path.join(dir, 'no-web'),
+        },
+        { bqTelemetry: bqService },
+      );
+
+      try {
+        const cap = (await app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' })).json();
+        expect(cap.telemetrySource).toBe('bigquery');
+        expect(cap.socViewerEnabled).toBe(true);
+        expect(cap.billingExportConfigured).toBe(true);
+
+        const overview = (await app.inject({ method: 'GET', url: '/api/v1/overview' })).json();
+        expect(overview.kpis.monthlySpendUsd).toBeCloseTo(15.75, 2);
+        expect(overview.kpis.totalRequestsMonth).toBe(42);
+        expect(overview.kpis.reconciliationStatus).toBe('RECONCILED');
+        const yesterdayRow = overview.reconciliationRows.find(
+          (r: { usageDate: string }) => r.usageDate === yesterdayStr,
+        );
+        expect(yesterdayRow.gcpBilledNetUsd).toBe(12.55);
+        expect(yesterdayRow.status).toBe('RECONCILED');
+
+        const tree = (await app.inject({ method: 'GET', url: '/api/v1/hierarchy' })).json();
+        expect(tree.organizations[0].requestCount).toBe(47);
+        expect(tree.organizations[0].downgradedCount).toBe(2);
+        expect(tree.organizations[0].blockedCount).toBe(1);
+
+        const finops = (await app.inject({ method: 'GET', url: '/api/v1/logs/finops' })).json();
+        expect(finops.total).toBe(1);
+        expect(finops.events[0].requestId).toBe('req-bq-1');
+        expect(finops.events[0].wasDowngraded).toBe(true);
+
+        const soc = (await app.inject({ method: 'GET', url: '/api/v1/logs/soc' })).json();
+        expect(soc.total).toBe(1);
+        expect(soc.events[0].requestId).toBe('req-bq-soc-1');
+        expect(soc.events[0].modelArmorVerdict).toBe('MASKED');
+        expect(soc.events[0].detectedFindings).toContain('US_SSN');
+
+        // Metadata OAuth2 token cached across all queries!
+        expect(metadataCalls).toBe(1);
+        expect(executedSqls.length).toBeGreaterThanOrEqual(5);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('enforces self_serve registration, signed session auth, RBAC, and full 4-step Onboarding Wizard API', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-self-serve-'));
+      tempDirs.push(dir);
+
+      // Verify scrypt password hashing helper
+      const hash = hashPassword('CorrectHorseBatteryStaple!');
+      expect(verifyPassword('CorrectHorseBatteryStaple!', hash)).toBe(true);
+      expect(verifyPassword('WrongPassword123!', hash)).toBe(false);
+
+      const { app } = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: path.join(dir, 'selfserve.db'),
+        redisUrl: '',
+        litellmInternalUrl: '',
+        seedMode: 'bootstrap',
+        authMode: 'self_serve',
+        bootstrapAdminEmail: 'admin@corp.example',
+        bootstrapAdminPassword: 'AdminInitialPassword2026!',
+        sessionSecret: 'test-hmac-secret-at-least-32-chars-long',
+        selfServeAllowedDomains: ['corp.example'],
+        selfServeInviteCode: 'PILOT-2026',
+        enableGatewaySimulator: false,
+        webDistDir: path.join(dir, 'no-web'),
+      });
+
+      try {
+        // 1. Public capabilities & teams endpoints work unauthenticated
+        const capsRes = await app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' });
+        expect(capsRes.statusCode).toBe(200);
+        const caps = OpsCapabilitiesSchema.parse(capsRes.json());
+        expect(caps.authMode).toBe('self_serve');
+        expect(caps.seedMode).toBe('bootstrap');
+        expect(caps.enableGatewaySimulator).toBe(false);
+        expect(caps.selfServeInviteRequired).toBe(true);
+        expect(caps.selfServeAllowedDomains).toEqual(['corp.example']);
+        expect(caps.onboardingCompleted).toBe(false);
+        expect(caps.activeIdpProvider).toBe('standalone_local');
+        expect(caps.bootstrapAdminRetired).toBe(false);
+
+        const teamsRes = await app.inject({ method: 'GET', url: '/api/v1/auth/teams' });
+        expect(teamsRes.statusCode).toBe(200);
+        expect(teamsRes.json().teams.length).toBe(3);
+
+        // Protected route rejected when unauthenticated
+        const unauthOverview = await app.inject({ method: 'GET', url: '/api/v1/overview' });
+        expect(unauthOverview.statusCode).toBe(401);
+
+        // 2. Self-registration is strictly blocked BEFORE admin finishes onboarding
+        const regPreOnboarding = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          payload: {
+            email: 'dev1@corp.example',
+            displayName: 'Dev One',
+            password: 'StrongPassword2026!',
+            teamId: 'team-platform',
+            inviteCode: 'PILOT-2026',
+          },
+        });
+        expect(regPreOnboarding.statusCode).toBe(403);
+        expect(regPreOnboarding.json().code).toBe('ONBOARDING_REQUIRED');
+
+        // 3. Day-0 Org Admin login -> full access to SOC + reordered 4-step Onboarding Wizard API
+        const adminLogin = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: {
+            email: 'admin@corp.example',
+            password: 'AdminInitialPassword2026!',
+          },
+        });
+        expect(adminLogin.statusCode).toBe(200);
+        expect(adminLogin.json().user.role).toBe('org_admin');
+        const adminCookie = extractSessionCookie(adminLogin.headers['set-cookie']);
+
+        const adminSoc = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/soc',
+          headers: { cookie: adminCookie },
+        });
+        expect(adminSoc.statusCode).toBe(200);
+
+        const statusAdmin = await app.inject({
+          method: 'GET',
+          url: '/api/v1/onboarding/status',
+          headers: { cookie: adminCookie },
+        });
+        expect(statusAdmin.statusCode).toBe(200);
+        const statusBody = statusAdmin.json();
+        expect(statusBody.completed).toBe(false);
+        expect(statusBody.rolePermissionsMatrix).toHaveLength(5);
+        expect(statusBody.hierarchySummary.organization.orgId).toBe('org-enterprise');
+
+        // Step 1: Test & save IdP (Standalone Local with allowLocalSelfRegistration enabled)
+        const testIdpSelf = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/test-idp',
+          headers: { cookie: adminCookie },
+          payload: { provider: 'standalone_local' },
+        });
+        expect(testIdpSelf.statusCode).toBe(200);
+        expect(testIdpSelf.json().ok).toBe(true);
+        expect(testIdpSelf.json().directorySyncMode).toBe('standalone_local');
+
+        const testIdpSsrf = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/test-idp',
+          headers: { cookie: adminCookie },
+          payload: {
+            provider: 'entra_id',
+            entraIssuerUrl: 'https://metadata.google.internal/v2.0',
+          },
+        });
+        expect(testIdpSsrf.statusCode).toBe(400);
+
+        const step1Save = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/idp',
+          headers: { cookie: adminCookie },
+          payload: {
+            activeProvider: 'standalone_local',
+            gcpDomain: 'corp.example',
+            allowLocalSelfRegistration: true,
+            autoOffboardEnabled: true,
+          },
+        });
+        expect(step1Save.statusCode).toBe(200);
+        expect(step1Save.json().onboardingState.stepsCompleted['1']).toBe(true);
+        expect(step1Save.json().onboardingState.currentStep).toBe(2);
+
+        // Step 2: Organization, Teams (+ newTeams) & Billing Guardrails
+        const step2Save = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/billing',
+          headers: { cookie: adminCookie },
+          payload: {
+            orgName: 'Corp AI Platform',
+            orgCostCenter: 'CC-CORP-AI',
+            orgMonthlyUsdLimit: 8000,
+            businessUnits: [{ buId: 'bu-engineering', monthlyUsdLimit: 5000 }],
+            teams: [{ teamId: 'team-platform', monthlyUsdLimit: 2500 }],
+            newTeams: [
+              {
+                buId: 'bu-engineering',
+                teamId: 'team-ml-ops',
+                name: 'MLOps Engineering',
+                monthlyUsdLimit: 1200,
+              },
+            ],
+            alertPct1: 70,
+            alertPct2: 85,
+            downgradePct: 90,
+            hardStopPct: 100,
+            bqBillingExportTable: '',
+          },
+        });
+        expect(step2Save.statusCode).toBe(200);
+        expect(step2Save.json().organization.name).toBe('Corp AI Platform');
+        expect(step2Save.json().createdTeams).toHaveLength(1);
+        expect(step2Save.json().createdTeams[0].teamId).toBe('team-ml-ops');
+        expect(step2Save.json().syncedPoliciesCount).toBe(4);
+        expect(step2Save.json().onboardingState.stepsCompleted['2']).toBe(true);
+        expect(step2Save.json().onboardingState.currentStep).toBe(3);
+
+        // Step 3: Role & Group Mappings (targeting newly created Step 2 team) + Unmapped User Policy
+        const step3Save = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/role-mappings',
+          headers: { cookie: adminCookie },
+          payload: {
+            replaceExisting: true,
+            unmappedUserPolicy: 'jit_default_team',
+            defaultTeamId: 'team-ml-ops',
+            mappings: [
+              {
+                idpProvider: 'gcp_cloud_identity',
+                idpGroupId: 'eng-platform@corp.example',
+                idpGroupName: 'Platform Engineers',
+                teamId: 'team-ml-ops',
+                assignedRole: 'developer',
+                priority: 10,
+              },
+              {
+                idpProvider: 'gcp_cloud_identity',
+                idpGroupId: 'ai-admins@corp.example',
+                idpGroupName: 'AI Platform Admins',
+                teamId: 'team-platform',
+                assignedRole: 'org_admin',
+                priority: 1,
+              },
+            ],
+          },
+        });
+        expect(step3Save.statusCode).toBe(200);
+        expect(step3Save.json().mappings).toHaveLength(2);
+        expect(step3Save.json().idpConfig.unmappedUserPolicy).toBe('jit_default_team');
+        expect(step3Save.json().idpConfig.defaultTeamId).toBe('team-ml-ops');
+        expect(step3Save.json().onboardingState.stepsCompleted['3']).toBe(true);
+        expect(step3Save.json().onboardingState.currentStep).toBe(4);
+
+        // Step 4: Bulk Users with temp password + Rotate Permanent Local Admin Password on Complete
+        const step4Save = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/users',
+          headers: { cookie: adminCookie },
+          payload: {
+            users: [
+              {
+                email: 'lead@corp.example',
+                displayName: 'Team Lead',
+                teamId: 'team-platform',
+                role: 'team_manager',
+                monthlyUsdLimit: 250,
+                dailyUsdLimit: 40,
+                tempPassword: 'TempLeadPassword2026!',
+              },
+            ],
+          },
+        });
+        expect(step4Save.statusCode).toBe(200);
+        expect(step4Save.json().createdCount).toBe(1);
+        expect(step4Save.json().onboardingState.stepsCompleted['4']).toBe(true);
+
+        // Verify onboarded user can log in immediately with tempPassword
+        const leadLogin = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: { email: 'lead@corp.example', password: 'TempLeadPassword2026!' },
+        });
+        expect(leadLogin.statusCode).toBe(200);
+        expect(leadLogin.json().user.role).toBe('team_manager');
+
+        // Complete Onboarding & rotate standalone admin password
+        const completeRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/complete',
+          headers: { cookie: adminCookie },
+          payload: { newAdminPassword: 'RotatedPermanentAdminPass2026!' },
+        });
+        expect(completeRes.statusCode).toBe(200);
+        expect(completeRes.json().onboardingState.completed).toBe(true);
+        expect(completeRes.json().onboardingState.completedBy).toBe('admin@corp.example');
+
+        // Old admin password rejected, rotated password succeeds
+        const oldAdminPass = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: { email: 'admin@corp.example', password: 'AdminInitialPassword2026!' },
+        });
+        expect(oldAdminPass.statusCode).toBe(401);
+        const newAdminPass = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: { email: 'admin@corp.example', password: 'RotatedPermanentAdminPass2026!' },
+        });
+        expect(newAdminPass.statusCode).toBe(200);
+
+        const capsAfter = (await app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' })).json();
+        expect(capsAfter.onboardingCompleted).toBe(true);
+        expect(capsAfter.allowLocalSelfRegistration).toBe(true);
+
+        // 4. Now that onboarding is complete + allowLocalSelfRegistration=true, registration enforces domain + invite code
+        const badDomain = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          payload: {
+            email: 'outsider@evil.example',
+            displayName: 'Outsider',
+            password: 'StrongPassword2026!',
+            teamId: 'team-platform',
+            inviteCode: 'PILOT-2026',
+          },
+        });
+        expect(badDomain.statusCode).toBe(403);
+        expect(badDomain.json().code).toBe('DOMAIN_NOT_ALLOWED');
+
+        const badInvite = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          payload: {
+            email: 'dev1@corp.example',
+            displayName: 'Dev One',
+            password: 'StrongPassword2026!',
+            teamId: 'team-platform',
+            inviteCode: 'WRONG-CODE',
+          },
+        });
+        expect(badInvite.statusCode).toBe(403);
+        expect(badInvite.json().code).toBe('INVALID_INVITE_CODE');
+
+        const regOk = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/register',
+          payload: {
+            email: 'dev1@corp.example',
+            displayName: 'Dev One',
+            password: 'StrongPassword2026!',
+            teamId: 'team-platform',
+            inviteCode: 'PILOT-2026',
+          },
+        });
+        expect(regOk.statusCode).toBe(201);
+        expect(regOk.json().user.role).toBe('developer');
+        expect(regOk.json().onboardingCompleted).toBe(true);
+        const devCookie = extractSessionCookie(regOk.headers['set-cookie']);
+        expect(devCookie).toMatch(/^agy_session=/);
+
+        // 5. Developer session cookie recognized by /portal/whoami & RBAC blocks admin/SOC/onboarding
+        const whoDev = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: { cookie: devCookie },
+        });
+        expect(whoDev.statusCode).toBe(200);
+        expect(whoDev.json().authenticated).toBe(true);
+        expect(whoDev.json().authSource).toBe('session');
+        expect(whoDev.json().user.email).toBe('dev1@corp.example');
+
+        const devSocDenied = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/soc',
+          headers: { cookie: devCookie },
+        });
+        expect(devSocDenied.statusCode).toBe(403);
+        expect(devSocDenied.json().code).toBe('FORBIDDEN_ROLE');
+
+        const devOnboardingStatus = await app.inject({
+          method: 'GET',
+          url: '/api/v1/onboarding/status',
+          headers: { cookie: devCookie },
+        });
+        expect(devOnboardingStatus.statusCode).toBe(200);
+        expect(devOnboardingStatus.json()).toEqual({ completed: true });
+
+        const devOnboardingMutate = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/idp',
+          headers: { cookie: devCookie },
+          payload: { activeProvider: 'standalone_local' },
+        });
+        expect(devOnboardingMutate.statusCode).toBe(403);
+
+        // Developer can access own portal profile
+        const devPortal = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/me',
+          headers: { cookie: devCookie },
+        });
+        expect(devPortal.statusCode).toBe(200);
+        expect(devPortal.json().user.email).toBe('dev1@corp.example');
+
+        // Logout clears session cookie
+        const logoutRes = await app.inject({ method: 'POST', url: '/api/v1/auth/logout' });
+        expect(logoutRes.statusCode).toBe(200);
+        expect(String(logoutRes.headers['set-cookie'])).toContain('Max-Age=0');
+
+        // Reset Onboarding
+        const resetWiz = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/reset',
+          headers: { cookie: adminCookie },
+          payload: {},
+        });
+        expect(resetWiz.statusCode).toBe(200);
+        expect(resetWiz.json().onboardingState.completed).toBe(false);
+        expect(resetWiz.json().onboardingState.currentStep).toBe(1);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('enforces gcp_identity IAP RBAC (developer vs org_admin) and /api/v1/onboarding/test-billing', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gcp-id-rbac-'));
+      tempDirs.push(dir);
+
+      const mockBqFetch = vi.fn(async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith('http://metadata.google.internal/')) {
+          return new Response(JSON.stringify({ access_token: 'tok-test' }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            jobComplete: true,
+            schema: { fields: [{ name: 'ok', type: 'INT64' }] },
+            rows: [{ f: [{ v: '1' }] }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as FetchImpl;
+
+      const bqService = new BigQueryTelemetryService(
+        { bqFinopsTable: '', bqSocAuditTable: '', bqBillingExportTable: '' },
+        { fetchImpl: mockBqFetch },
+      );
+
+      const { app } = await buildApp(
+        {
+          nodeEnv: 'test',
+          logLevel: 'silent',
+          databaseUrl: '',
+          sqlitePath: path.join(dir, 'gcp-rbac.db'),
+          redisUrl: '',
+          litellmInternalUrl: '',
+          seedMode: 'bootstrap',
+          authMode: 'gcp_identity',
+          trustIapHeaders: true,
+          idpProvider: 'gcp_cloud_identity',
+          bootstrapAdminEmail: 'admin@corp.example',
+          webDistDir: path.join(dir, 'no-web'),
+        },
+        { bqTelemetry: bqService },
+      );
+
+      try {
+        // Unauthenticated request denied in gcp_identity mode
+        const unauth = await app.inject({ method: 'GET', url: '/api/v1/overview' });
+        expect(unauth.statusCode).toBe(401);
+
+        // Under default unmappedUserPolicy='deny', unmapped IAP user is denied with UNMAPPED_IDP_GROUP
+        const devHeaders = { 'x-goog-authenticated-user-email': 'accounts.google.com:dev@corp.example' };
+        const adminHeaders = { 'x-goog-authenticated-user-email': 'accounts.google.com:admin@corp.example' };
+
+        const whoStrict = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: devHeaders,
+        });
+        expect(whoStrict.statusCode).toBe(200);
+        expect(whoStrict.json().canSelfEnroll).toBe(false);
+
+        const strictDenied = await app.inject({ method: 'GET', url: '/api/v1/overview', headers: devHeaders });
+        expect(strictDenied.statusCode).toBe(403);
+        expect(strictDenied.json().code).toBe('UNMAPPED_IDP_GROUP');
+
+        const selfEnrollDenied = await app.inject({
+          method: 'POST',
+          url: '/api/v1/portal/self-enroll',
+          headers: devHeaders,
+          payload: { displayName: 'GCP Dev' },
+        });
+        expect(selfEnrollDenied.statusCode).toBe(403);
+        expect(selfEnrollDenied.json().code).toBe('UNMAPPED_IDP_GROUP');
+
+        // Admin switches unmappedUserPolicy to 'jit_default_team' -> IAP user can now self-enroll
+        const switchPolicy = await app.inject({
+          method: 'PUT',
+          url: '/api/v1/identity/config',
+          headers: adminHeaders,
+          payload: { unmappedUserPolicy: 'jit_default_team' },
+        });
+        expect(switchPolicy.statusCode).toBe(200);
+
+        const whoJit = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: devHeaders,
+        });
+        expect(whoJit.statusCode).toBe(200);
+        expect(whoJit.json().canSelfEnroll).toBe(true);
+
+        const notEnrolled = await app.inject({ method: 'GET', url: '/api/v1/overview', headers: devHeaders });
+        expect(notEnrolled.statusCode).toBe(403);
+        expect(notEnrolled.json().code).toBe('USER_NOT_ENROLLED');
+
+        const enrolled = await app.inject({
+          method: 'POST',
+          url: '/api/v1/portal/self-enroll',
+          headers: devHeaders,
+          payload: { displayName: 'GCP Dev' },
+        });
+        expect(enrolled.statusCode).toBe(201);
+
+        // Enrolled developer denied SOC & onboarding mutations
+        const devSoc = await app.inject({ method: 'GET', url: '/api/v1/logs/soc', headers: devHeaders });
+        expect(devSoc.statusCode).toBe(403);
+        const devOnb = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/test-billing',
+          headers: devHeaders,
+          payload: { bqBillingExportTable: 'demo-ai-project.billing.export_v1' },
+        });
+        expect(devOnb.statusCode).toBe(403);
+
+        // Bootstrap org_admin via IAP can test billing export table & access SOC
+        const adminSoc = await app.inject({ method: 'GET', url: '/api/v1/logs/soc', headers: adminHeaders });
+        expect(adminSoc.statusCode).toBe(200);
+        const adminTestBilling = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/test-billing',
+          headers: adminHeaders,
+          payload: { bqBillingExportTable: 'demo-ai-project.billing.export_v1' },
+        });
+        expect(adminTestBilling.statusCode).toBe(200);
+        expect(adminTestBilling.json().ok).toBe(true);
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  describe('Customer IdP Starters, Real Directory Sync, OIDC PKCE SSO & Bootstrap Admin Retirement', () => {
+    const repoRoot = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../../../..',
+    );
+
+    it('validates all 5 customer starter-bootstrap*.json templates against BootstrapConfigSchema with zero personal IDs and seeds idp_config & roleMappings', async () => {
+      const configDir = path.join(repoRoot, 'config');
+      const templateFiles = [
+        'starter-bootstrap.json',
+        'starter-bootstrap.gcp-identity.example.json',
+        'starter-bootstrap.entra-id.example.json',
+        'starter-bootstrap.oidc.example.json',
+        'starter-bootstrap.standalone.example.json',
+      ];
+      const forbiddenTokens = ['acme-fin.internal', 'altostrat.com'];
+
+      for (const file of templateFiles) {
+        const fullPath = path.join(configDir, file);
+        expect(fs.existsSync(fullPath)).toBe(true);
+        const raw = fs.readFileSync(fullPath, 'utf8');
+        for (const forbidden of forbiddenTokens) {
+          expect(raw.toLowerCase()).not.toContain(forbidden);
+        }
+        const parsed = BootstrapConfigSchema.parse(JSON.parse(raw));
+        expect(parsed.organization.orgId).toBe('org-enterprise');
+        expect(parsed.businessUnits.length).toBeGreaterThanOrEqual(2);
+      }
+
+      // Bootstrap using the GCP Cloud Identity starter template + env override
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-starter-gcp-'));
+      tempDirs.push(dir);
+      const { app } = await buildApp({
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: path.join(dir, 'gcp-starter.db'),
+        redisUrl: '',
+        litellmInternalUrl: '',
+        seedMode: 'bootstrap',
+        authMode: 'dev_open',
+        bootstrapConfigPath: path.join(configDir, 'starter-bootstrap.gcp-identity.example.json'),
+        gcpDirectoryCustomerId: 'C09999999',
+        webDistDir: path.join(dir, 'no-web'),
+      });
+      try {
+        const idpCfg = (await app.inject({ method: 'GET', url: '/api/v1/identity/config' })).json();
+        expect(idpCfg.activeProvider).toBe('gcp_cloud_identity');
+        expect(idpCfg.gcpDomain).toBe('company.example');
+        expect(idpCfg.gcpCustomerId).toBe('C09999999');
+        expect(idpCfg.unmappedUserPolicy).toBe('deny');
+        expect(idpCfg.bootstrapAdminRetired).toBe(false);
+
+        const mappingsRes = (await app.inject({ method: 'GET', url: '/api/v1/identity/mappings' })).json();
+        expect(mappingsRes.mappings.length).toBe(6);
+        expect(mappingsRes.mappings[0].idpGroupId).toBe('ai-platform-admins@company.example');
+        expect(mappingsRes.mappings[0].assignedRole).toBe('org_admin');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('syncs Google Cloud Identity groups & members live (create, role/team update, reactivate, offboard + key revocation) and degrades honestly on 403', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gcp-dir-sync-'));
+      tempDirs.push(dir);
+      const saEmail = 'agy-control-plane-sa@customer-proj.iam.gserviceaccount.com';
+      let forceForbidden = false;
+      let includeDepartedUser = true;
+
+      const mockCloudIdentityFetch = vi.fn(async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+        if (forceForbidden) {
+          return new Response(JSON.stringify({ error: { code: 403, message: 'PERMISSION_DENIED' } }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url.includes('/v1/groups?parent=customers%2FC0CUSTOMER1')) {
+          return new Response(
+            JSON.stringify({
+              groups: [
+                {
+                  name: 'groups/01admin',
+                  groupKey: { id: 'ai-admins@company.example' },
+                  displayName: 'AI Platform Admins',
+                },
+                {
+                  name: 'groups/02eng',
+                  groupKey: { id: 'eng-platform@company.example' },
+                  displayName: 'Platform Engineers',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url.includes('/v1/groups:lookup?groupKey.id=ai-admins%40company.example')) {
+          return new Response(JSON.stringify({ name: 'groups/01admin' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url.includes('/v1/groups:lookup?groupKey.id=eng-platform%40company.example')) {
+          return new Response(JSON.stringify({ name: 'groups/02eng' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url.includes('/v1/groups/01admin/memberships')) {
+          return new Response(
+            JSON.stringify({
+              memberships: [
+                {
+                  name: 'groups/01admin/memberships/m1',
+                  preferredMemberKey: { id: 'alice.admin@company.example' },
+                  type: 'USER',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url.includes('/v1/groups/02eng/memberships')) {
+          const members = [
+            {
+              name: 'groups/02eng/memberships/m2',
+              preferredMemberKey: { id: 'alice.admin@company.example' },
+              type: 'USER',
+            },
+            {
+              name: 'groups/02eng/memberships/m3',
+              preferredMemberKey: { id: 'bob.dev@company.example' },
+              type: 'USER',
+            },
+          ];
+          if (includeDepartedUser) {
+            members.push({
+              name: 'groups/02eng/memberships/m4',
+              preferredMemberKey: { id: 'carol.leaving@company.example' },
+              type: 'USER',
+            });
+          }
+          return new Response(JSON.stringify({ memberships: members }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url.includes('/v1/groups/-/memberships:searchDirectGroups')) {
+          if (url.includes('iap.jit.user%40company.example')) {
+            return new Response(
+              JSON.stringify({
+                memberships: [
+                  {
+                    group: 'groups/02eng',
+                    groupKey: { id: 'eng-platform@company.example' },
+                    displayName: 'Platform Engineers',
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(JSON.stringify({ memberships: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        throw new Error(`Unexpected Cloud Identity URL: ${url}`);
+      }) as unknown as FetchImpl;
+
+      const mockDiscoveryFetch = vi.fn(async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://accounts.google.com/.well-known/openid-configuration') {
+          return new Response(
+            JSON.stringify({
+              issuer: 'https://accounts.google.com',
+              jwks_uri: 'https://www.googleapis.com/oauth2/v3/certs',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        throw new Error(`Unexpected OIDC URL: ${url}`);
+      }) as unknown as FetchImpl;
+
+      const dirSync = new IdpDirectorySyncService(
+        {
+          nodeEnv: 'test',
+          oidcClientId: '',
+          oidcClientSecret: '',
+          gcpDirectoryCustomerId: 'C0CUSTOMER1',
+        },
+        {
+          fetchImpl: mockCloudIdentityFetch,
+          metadataTokenFetcher: async () => 'fake-gcp-ci-token',
+          saEmailFetcher: async () => saEmail,
+        },
+      );
+
+      const { app, services } = await buildApp(
+        {
+          nodeEnv: 'test',
+          logLevel: 'silent',
+          databaseUrl: '',
+          sqlitePath: path.join(dir, 'gcp-sync.db'),
+          redisUrl: '',
+          litellmInternalUrl: '',
+          seedMode: 'bootstrap',
+          authMode: 'gcp_identity',
+          trustIapHeaders: true,
+          idpProvider: 'gcp_cloud_identity',
+          gcpDirectoryCustomerId: 'C0CUSTOMER1',
+          oidcGcpDomain: 'company.example',
+          bootstrapAdminEmail: 'bootstrap.admin@company.example',
+          webDistDir: path.join(dir, 'no-web'),
+        },
+        { idpDirectorySync: dirSync, oidcFetchImpl: mockDiscoveryFetch },
+      );
+
+      const adminHeaders = {
+        'x-goog-authenticated-user-email': 'accounts.google.com:bootstrap.admin@company.example',
+      };
+
+      try {
+        // Step 1: Test IdP returns BOTH OIDC discovery AND live discovered Google Groups
+        const testRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/test-idp',
+          headers: adminHeaders,
+          payload: {
+            provider: 'gcp_cloud_identity',
+            gcpDomain: 'company.example',
+            gcpCustomerId: 'C0CUSTOMER1',
+          },
+        });
+        expect(testRes.statusCode).toBe(200);
+        expect(testRes.json().ok).toBe(true);
+        expect(testRes.json().directorySyncMode).toBe('directory_api_live');
+        expect(testRes.json().discoveredGroups).toHaveLength(2);
+        expect(testRes.json().controlPlaneServiceAccountEmail).toBe(saEmail);
+
+        // Admin discover-groups endpoint also works
+        const discoverRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/identity/discover-groups',
+          headers: adminHeaders,
+        });
+        expect(discoverRes.statusCode).toBe(200);
+        expect(discoverRes.json().groups).toHaveLength(2);
+
+        // Map both discovered groups (admin priority 10 beats developer priority 50 for Alice)
+        const mapRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/role-mappings',
+          headers: adminHeaders,
+          payload: {
+            replaceExisting: true,
+            unmappedUserPolicy: 'deny',
+            mappings: [
+              {
+                idpProvider: 'gcp_cloud_identity',
+                idpGroupId: 'ai-admins@company.example',
+                idpGroupName: 'AI Platform Admins',
+                teamId: 'team-platform',
+                assignedRole: 'org_admin',
+                priority: 10,
+              },
+              {
+                idpProvider: 'gcp_cloud_identity',
+                idpGroupId: 'eng-platform@company.example',
+                idpGroupName: 'Platform Engineers',
+                teamId: 'team-product',
+                assignedRole: 'developer',
+                priority: 50,
+              },
+            ],
+          },
+        });
+        expect(mapRes.statusCode).toBe(200);
+
+        // Step 4: Live IdP sync creates Alice (org_admin in team-platform), Bob & Carol (developer in team-product)
+        const sync1Res = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/sync-idp-users',
+          headers: adminHeaders,
+          payload: {},
+        });
+        expect(sync1Res.statusCode).toBe(200);
+        const sync1 = IdpSyncResultSchema.parse(sync1Res.json().syncResult);
+        expect(sync1.syncMode).toBe('directory_api_live');
+        expect(sync1.groupsDiscovered).toBe(2);
+        expect(sync1.usersCreated).toBe(3);
+
+        const alice = await services.repo.getUserByEmail('alice.admin@company.example');
+        const bob = await services.repo.getUserByEmail('bob.dev@company.example');
+        const carol = await services.repo.getUserByEmail('carol.leaving@company.example');
+        const bootAdmin = await services.repo.getUserByEmail('bootstrap.admin@company.example');
+        expect(alice?.role).toBe('org_admin');
+        expect(alice?.teamId).toBe('team-platform');
+        expect(bob?.role).toBe('developer');
+        expect(bob?.teamId).toBe('team-product');
+        expect(carol?.status).toBe('active');
+        // Bootstrap admin preserved even though not in the 2 synced groups
+        expect(bootAdmin?.status).toBe('active');
+
+        // Issue a Phase 1 virtual key for Carol, suspend Bob to verify reactivation on next sync
+        const carolKeyRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/portal/keys/issue',
+          headers: adminHeaders,
+          payload: { userId: carol!.userId, alias: 'carol-laptop', durationDays: 30 },
+        });
+        expect(carolKeyRes.statusCode).toBe(201);
+        await services.repo.updateUser(bob!.userId, { status: 'suspended' });
+
+        // Remove Carol from the Google Group -> next sync auto-offboards Carol, revokes her key, and reactivates Bob!
+        includeDepartedUser = false;
+        const sync2Res = await app.inject({
+          method: 'POST',
+          url: '/api/v1/identity/sync',
+          headers: adminHeaders,
+        });
+        expect(sync2Res.statusCode).toBe(200);
+        const sync2 = IdpSyncResultSchema.parse(sync2Res.json());
+        expect(sync2.syncMode).toBe('directory_api_live');
+        expect(sync2.usersOffboarded).toBe(1);
+        expect(sync2.keysRevoked).toBe(1);
+
+        expect((await services.repo.getUser(carol!.userId))?.status).toBe('offboarded');
+        expect((await services.repo.getUser(bob!.userId))?.status).toBe('active');
+        expect((await services.repo.listIssuedKeys({ userId: carol!.userId, activeOnly: true }))).toHaveLength(0);
+
+        // Live IAP first-visit auto-provisioning via Cloud Identity searchDirectGroups
+        const jitIapHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:iap.jit.user@company.example',
+        };
+        const jitWho = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: jitIapHeaders,
+        });
+        expect(jitWho.statusCode).toBe(200);
+        expect(jitWho.json().user?.email).toBe('iap.jit.user@company.example');
+        expect(jitWho.json().user?.teamId).toBe('team-product');
+        expect(jitWho.json().user?.role).toBe('developer');
+
+        // Honest 403 fallback: never fakes success, reports jit_claims_only + exact SA email guidance
+        forceForbidden = true;
+        const sync403Res = await app.inject({
+          method: 'POST',
+          url: '/api/v1/identity/sync',
+          headers: adminHeaders,
+        });
+        expect(sync403Res.statusCode).toBe(200);
+        const sync403 = IdpSyncResultSchema.parse(sync403Res.json());
+        expect(sync403.syncMode).toBe('jit_claims_only');
+        expect(sync403.warning).toContain('403');
+        expect(sync403.actionRequired).toContain(saEmail);
+        expect(sync403.actionRequired).toContain('Groups Reader');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('syncs Microsoft Entra ID Graph API with @odata.nextLink pagination and auto-offboards accountEnabled=false users', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-entra-sync-'));
+      tempDirs.push(dir);
+      const tenantId = '11111111-2222-3333-4444-555555555555';
+      const groupId = 'aaaaaaaa-bbbb-4000-8000-000000000001';
+      let tokenCalls = 0;
+
+      const mockGraphFetch = vi.fn(async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+        if (url === `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`) {
+          tokenCalls += 1;
+          return new Response(JSON.stringify({ access_token: 'entra-graph-token', expires_in: 3600 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url.startsWith('https://graph.microsoft.com/v1.0/groups?$select=')) {
+          return new Response(
+            JSON.stringify({
+              value: [{ id: groupId, displayName: 'SG-Platform-Developers' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url.includes(`/groups/${groupId}/transitiveMembers/microsoft.graph.user`) && !url.includes('page=2')) {
+          return new Response(
+            JSON.stringify({
+              value: [
+                {
+                  id: 'entra-oid-1',
+                  displayName: 'Active Engineer',
+                  mail: 'active.eng@contoso.example',
+                  accountEnabled: true,
+                },
+              ],
+              '@odata.nextLink': `https://graph.microsoft.com/v1.0/groups/${groupId}/transitiveMembers/microsoft.graph.user?page=2`,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url.includes('page=2')) {
+          return new Response(
+            JSON.stringify({
+              value: [
+                {
+                  id: 'entra-oid-2',
+                  displayName: 'Disabled Former Contractor',
+                  userPrincipalName: 'disabled.user@contoso.example',
+                  accountEnabled: false,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        throw new Error(`Unexpected Graph URL: ${url}`);
+      }) as unknown as FetchImpl;
+
+      const dirSync = new IdpDirectorySyncService(
+        {
+          nodeEnv: 'test',
+          oidcClientId: 'entra-client-id-123',
+          oidcClientSecret: 'super-secret-entra-client-secret',
+          gcpDirectoryCustomerId: '',
+        },
+        { fetchImpl: mockGraphFetch },
+      );
+
+      const { app, services } = await buildApp(
+        {
+          nodeEnv: 'test',
+          logLevel: 'silent',
+          databaseUrl: '',
+          sqlitePath: path.join(dir, 'entra.db'),
+          redisUrl: '',
+          litellmInternalUrl: '',
+          seedMode: 'bootstrap',
+          authMode: 'dev_open',
+          idpProvider: 'entra_id',
+          oidcClientId: 'entra-client-id-123',
+          oidcClientSecret: 'super-secret-entra-client-secret',
+          webDistDir: path.join(dir, 'no-web'),
+        },
+        { idpDirectorySync: dirSync },
+      );
+
+      try {
+        await services.repo.upsertIdpConfig({
+          activeProvider: 'entra_id',
+          entraTenantId: tenantId,
+          entraClientId: 'entra-client-id-123',
+          entraIssuerUrl: `https://login.microsoftonline.com/${tenantId}/v2.0`,
+        });
+
+        await services.repo.createIdpGroupMapping({
+          idpProvider: 'entra_id',
+          idpGroupId: groupId,
+          idpGroupName: 'SG-Platform-Developers',
+          orgId: 'org-enterprise',
+          buId: 'bu-engineering',
+          teamId: 'team-platform',
+          assignedRole: 'developer',
+          priority: 10,
+        });
+
+        // Pre-seed the disabled user as active with an issued virtual key so sync must offboard & revoke
+        const disabledUser = await services.repo.createUser({
+          email: 'disabled.user@contoso.example',
+          displayName: 'Disabled Former Contractor',
+          orgId: 'org-enterprise',
+          buId: 'bu-engineering',
+          teamId: 'team-platform',
+          role: 'developer',
+          status: 'active',
+          idpProvider: 'entra_id',
+          idpSubject: 'entra-oid-2',
+        });
+        const keyRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/portal/keys/issue',
+          payload: { userId: disabledUser.userId, alias: 'disabled-key', durationDays: 30 },
+        });
+        expect(keyRes.statusCode).toBe(201);
+
+        // Discover groups + run live Entra Graph sync
+        const discoverRes = await app.inject({ method: 'GET', url: '/api/v1/identity/discover-groups' });
+        expect(discoverRes.statusCode).toBe(200);
+        expect(discoverRes.json().syncMode).toBe('directory_api_live');
+        expect(discoverRes.json().groups[0].groupId).toBe(groupId);
+
+        const syncRes = await app.inject({ method: 'POST', url: '/api/v1/identity/sync' });
+        expect(syncRes.statusCode).toBe(200);
+        const result = IdpSyncResultSchema.parse(syncRes.json());
+        expect(result.syncMode).toBe('directory_api_live');
+        expect(result.groupsDiscovered).toBe(1);
+        expect(result.usersCreated).toBe(1);
+        expect(result.usersOffboarded).toBe(1);
+        expect(result.keysRevoked).toBe(1);
+        expect(tokenCalls).toBe(1); // Token cached across discover + sync
+
+        const activeCreated = await services.repo.getUserByEmail('active.eng@contoso.example');
+        expect(activeCreated?.status).toBe('active');
+        expect(activeCreated?.teamId).toBe('team-platform');
+
+        const disabledAfter = await services.repo.getUser(disabledUser.userId);
+        expect(disabledAfter?.status).toBe('offboarded');
+        expect(await services.repo.listIssuedKeys({ userId: disabledUser.userId, activeOnly: true })).toHaveLength(0);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('completes real OIDC Authorization Code + PKCE SSO flow with RSA/JWKS verification and enforces deny vs jit_default_team plus bootstrap admin retirement', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-oidc-pkce-'));
+      tempDirs.push(dir);
+
+      const { privateKey, publicKey } = await generateKeyPair('RS256');
+      const publicJwk = { ...(await exportJWK(publicKey)), kid: 'test-oidc-kid-1', alg: 'RS256', use: 'sig' };
+      const issuer = 'https://sso.enterprise.example/oauth2/default';
+      const clientId = 'agy-oidc-client-id';
+
+      let nextIdTokenSpec = {
+        sub: 'oidc-sub-mapped-1',
+        email: 'mapped.lead@enterprise.example',
+        name: 'Mapped Lead',
+        groups: ['agy-platform-leads'],
+        nonce: '',
+      };
+
+      const mockOidcFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+        if (url === `${issuer}/.well-known/openid-configuration`) {
+          return new Response(
+            JSON.stringify({
+              issuer,
+              authorization_endpoint: `${issuer}/v1/authorize`,
+              token_endpoint: `${issuer}/v1/token`,
+              jwks_uri: `${issuer}/v1/keys`,
+              userinfo_endpoint: `${issuer}/v1/userinfo`,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === `${issuer}/v1/keys`) {
+          return new Response(JSON.stringify({ keys: [publicJwk] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (url === `${issuer}/v1/token`) {
+          const bodyStr = String(init?.body ?? '');
+          expect(bodyStr).toContain('grant_type=authorization_code');
+          expect(bodyStr).toContain('code_verifier=');
+          const idToken = await new SignJWT({
+            email: nextIdTokenSpec.email,
+            email_verified: true,
+            name: nextIdTokenSpec.name,
+            nonce: nextIdTokenSpec.nonce,
+            groups: nextIdTokenSpec.groups,
+          })
+            .setProtectedHeader({ alg: 'RS256', kid: 'test-oidc-kid-1' })
+            .setSubject(nextIdTokenSpec.sub)
+            .setIssuer(issuer)
+            .setAudience(clientId)
+            .setIssuedAt()
+            .setExpirationTime('10m')
+            .sign(privateKey);
+
+          return new Response(
+            JSON.stringify({ id_token: idToken, access_token: 'mock-access-token' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (url === `${issuer}/v1/userinfo`) {
+          return new Response(JSON.stringify({ groups: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        throw new Error(`Unexpected OIDC URL: ${url}`);
+      }) as unknown as FetchImpl;
+
+      const { app } = await buildApp(
+        {
+          nodeEnv: 'test',
+          logLevel: 'silent',
+          databaseUrl: '',
+          sqlitePath: path.join(dir, 'oidc-sso.db'),
+          redisUrl: '',
+          litellmInternalUrl: '',
+          seedMode: 'bootstrap',
+          authMode: 'oidc_sso',
+          bootstrapAdminEmail: 'setup.admin@enterprise.example',
+          bootstrapAdminPassword: 'OneTimeBootstrapPassword2026!',
+          sessionSecret: 'oidc-test-session-secret-at-least-32-chars',
+          controlPlaneHost: 'https://cp.enterprise.example',
+          webDistDir: path.join(dir, 'no-web'),
+        },
+        { oidcFetchImpl: mockOidcFetch },
+      );
+
+      function getSetCookieList(header: string | string[] | undefined): string[] {
+        if (!header) return [];
+        return Array.isArray(header) ? header : [header];
+      }
+
+      try {
+        // 1. Day-0 Bootstrap Admin logs in, configures Generic OIDC + group mapping, and retires bootstrap password
+        const bootLogin = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: {
+            email: 'setup.admin@enterprise.example',
+            password: 'OneTimeBootstrapPassword2026!',
+          },
+        });
+        expect(bootLogin.statusCode).toBe(200);
+        const adminCookie = getSetCookieList(bootLogin.headers['set-cookie'])[0].split(';')[0];
+
+        const saveIdp = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/idp',
+          headers: { cookie: adminCookie },
+          payload: {
+            activeProvider: 'generic_oidc',
+            oidcIssuerUrl: issuer,
+            oidcClientId: clientId,
+            oidcGroupsClaim: 'groups',
+          },
+        });
+        expect(saveIdp.statusCode).toBe(200);
+
+        const saveMappings = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/role-mappings',
+          headers: { cookie: adminCookie },
+          payload: {
+            replaceExisting: true,
+            unmappedUserPolicy: 'deny',
+            defaultTeamId: 'team-early-adopters',
+            mappings: [
+              {
+                idpProvider: 'generic_oidc',
+                idpGroupId: 'agy-platform-leads',
+                idpGroupName: 'Platform Leads',
+                teamId: 'team-platform',
+                assignedRole: 'team_manager',
+                priority: 10,
+              },
+            ],
+          },
+        });
+        expect(saveMappings.statusCode).toBe(200);
+
+        // Retire temporary bootstrap admin password on completion!
+        const completeRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/complete',
+          headers: { cookie: adminCookie },
+          payload: { retireBootstrapAdmin: true },
+        });
+        expect(completeRes.statusCode).toBe(200);
+        expect(completeRes.json().idpConfig.bootstrapAdminRetired).toBe(true);
+
+        const caps = OpsCapabilitiesSchema.parse(
+          (await app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' })).json(),
+        );
+        expect(caps.oidcSsoReady).toBe(true);
+        expect(caps.bootstrapAdminRetired).toBe(true);
+        expect(caps.activeIdpProvider).toBe('generic_oidc');
+
+        // Bootstrap admin password login is now permanently retired!
+        const retiredLogin = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/login',
+          payload: {
+            email: 'setup.admin@enterprise.example',
+            password: 'OneTimeBootstrapPassword2026!',
+          },
+        });
+        expect(retiredLogin.statusCode).toBe(403);
+        expect(retiredLogin.json().code).toBe('BOOTSTRAP_ADMIN_RETIRED');
+
+        // 2. OIDC PKCE Flow A: Mapped user logs in -> receives agy_session cookie with mapped role/team
+        const startA = await app.inject({ method: 'GET', url: '/api/v1/auth/oidc/start' });
+        expect(startA.statusCode).toBe(302);
+        const authUrlA = new URL(String(startA.headers.location));
+        expect(authUrlA.origin + authUrlA.pathname).toBe(`${issuer}/v1/authorize`);
+        expect(authUrlA.searchParams.get('code_challenge_method')).toBe('S256');
+        expect(authUrlA.searchParams.get('scope')).toContain('groups');
+        const stateCookieA = getSetCookieList(startA.headers['set-cookie'])[0].split(';')[0];
+
+        nextIdTokenSpec = {
+          sub: 'oidc-sub-mapped-1',
+          email: 'mapped.lead@enterprise.example',
+          name: 'Mapped Lead',
+          groups: ['agy-platform-leads'],
+          nonce: authUrlA.searchParams.get('nonce')!,
+        };
+
+        const cbA = await app.inject({
+          method: 'GET',
+          url: `/api/v1/auth/oidc/callback?code=auth-code-a&state=${encodeURIComponent(authUrlA.searchParams.get('state')!)}`,
+          headers: { cookie: stateCookieA },
+        });
+        expect(cbA.statusCode).toBe(302);
+        expect(cbA.headers.location).toBe('/');
+        const cbACookies = getSetCookieList(cbA.headers['set-cookie']);
+        const sessionCookieA = cbACookies.find((c) => c.startsWith('agy_session='))?.split(';')[0] ?? '';
+        expect(sessionCookieA).toMatch(/^agy_session=/);
+
+        const whoA = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: { cookie: sessionCookieA },
+        });
+        expect(whoA.statusCode).toBe(200);
+        expect(whoA.json().authenticated).toBe(true);
+        expect(whoA.json().user.email).toBe('mapped.lead@enterprise.example');
+        expect(whoA.json().user.role).toBe('team_manager');
+        expect(whoA.json().user.teamId).toBe('team-platform');
+
+        // 3. OIDC PKCE Flow B: Unmapped user under unmappedUserPolicy='deny' -> redirected to /?auth_error=unmapped_group
+        const startB = await app.inject({ method: 'GET', url: '/api/v1/auth/oidc/start' });
+        const authUrlB = new URL(String(startB.headers.location));
+        const stateCookieB = getSetCookieList(startB.headers['set-cookie'])[0].split(';')[0];
+        nextIdTokenSpec = {
+          sub: 'oidc-sub-unmapped-1',
+          email: 'unmapped.user@enterprise.example',
+          name: 'Unmapped User',
+          groups: ['random-non-ai-group'],
+          nonce: authUrlB.searchParams.get('nonce')!,
+        };
+
+        const cbB = await app.inject({
+          method: 'GET',
+          url: `/api/v1/auth/oidc/callback?code=auth-code-b&state=${encodeURIComponent(authUrlB.searchParams.get('state')!)}`,
+          headers: { cookie: stateCookieB },
+        });
+        expect(cbB.statusCode).toBe(302);
+        expect(String(cbB.headers.location)).toContain('auth_error=unmapped_group');
+        expect(String(cbB.headers.location)).toContain(encodeURIComponent('unmapped.user@enterprise.example'));
+
+        // 4. Switch unmappedUserPolicy='jit_default_team' -> unmapped user JIT-provisioned as developer in defaultTeamId!
+        const switchToJit = await app.inject({
+          method: 'PUT',
+          url: '/api/v1/identity/config',
+          headers: { cookie: adminCookie },
+          payload: { unmappedUserPolicy: 'jit_default_team', defaultTeamId: 'team-early-adopters' },
+        });
+        expect(switchToJit.statusCode).toBe(200);
+
+        const startC = await app.inject({ method: 'GET', url: '/api/v1/auth/oidc/start' });
+        const authUrlC = new URL(String(startC.headers.location));
+        const stateCookieC = getSetCookieList(startC.headers['set-cookie'])[0].split(';')[0];
+        nextIdTokenSpec = {
+          sub: 'oidc-sub-unmapped-1',
+          email: 'unmapped.user@enterprise.example',
+          name: 'Unmapped User',
+          groups: ['random-non-ai-group'],
+          nonce: authUrlC.searchParams.get('nonce')!,
+        };
+
+        const cbC = await app.inject({
+          method: 'GET',
+          url: `/api/v1/auth/oidc/callback?code=auth-code-c&state=${encodeURIComponent(authUrlC.searchParams.get('state')!)}`,
+          headers: { cookie: stateCookieC },
+        });
+        expect(cbC.statusCode).toBe(302);
+        expect(cbC.headers.location).toBe('/');
+        const sessionCookieC =
+          getSetCookieList(cbC.headers['set-cookie'])
+            .find((c) => c.startsWith('agy_session='))
+            ?.split(';')[0] ?? '';
+        const whoC = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: { cookie: sessionCookieC },
+        });
+        expect(whoC.statusCode).toBe(200);
+        expect(whoC.json().user.role).toBe('developer');
+        expect(whoC.json().user.teamId).toBe('team-early-adopters');
+
+        // 5. IdP ?error= callback redirects cleanly
+        const errCb = await app.inject({
+          method: 'GET',
+          url: '/api/v1/auth/oidc/callback?error=access_denied',
+        });
+        expect(errCb.statusCode).toBe(302);
+        expect(errCb.headers.location).toBe('/?auth_error=idp_error');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('authorizes allowlisted IAP service accounts as org_admin while strictly denying unmapped IAP users', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iap-sa-allowlist-'));
+      tempDirs.push(dir);
+      const syncSa = 'agy-idp-sync-sa-prod@demo-ai-project.iam.gserviceaccount.com';
+      const adminEmail = 'admin@company.example.com';
+
+      const { app } = await buildApp({
+        nodeEnv: 'production',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: path.join(dir, 'iap-sa.db'),
+        redisUrl: '',
+        litellmInternalUrl: '',
+        authMode: 'gcp_identity',
+        idpProvider: 'gcp_cloud_identity',
+        seedMode: 'bootstrap',
+        trustIapHeaders: true,
+        bootstrapAdminEmail: adminEmail,
+        oidcAllowedServiceAccounts: [syncSa],
+        sessionSecret: 'test-session-secret-0123456789abcdef',
+        webDistDir: path.join(dir, 'no-web'),
+      });
+
+      try {
+        // 1. Allowlisted SA via IAP headers (Authorization stripped by Cloud Run IAP)
+        const saHeaders = {
+          'x-goog-authenticated-user-email': `accounts.google.com:${syncSa}`,
+          'x-goog-authenticated-user-id': 'accounts.google.com:111222333444',
+        };
+        const saWhoami = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: saHeaders,
+        });
+        expect(saWhoami.statusCode).toBe(200);
+        expect(saWhoami.json()).toMatchObject({
+          authenticated: true,
+          authSource: 'iap',
+          email: syncSa,
+          onboardingCompleted: false,
+          user: { role: 'org_admin', status: 'active', email: syncSa },
+        });
+
+        const saHierarchy = await app.inject({
+          method: 'GET',
+          url: '/api/v1/hierarchy',
+          headers: saHeaders,
+        });
+        expect(saHierarchy.statusCode).toBe(200);
+
+        // 2. Bootstrapped org_admin via IAP headers
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': `accounts.google.com:${adminEmail}`,
+          'x-goog-authenticated-user-id': 'accounts.google.com:999888777666',
+        };
+        const adminWhoami = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/whoami',
+          headers: adminHeaders,
+        });
+        expect(adminWhoami.statusCode).toBe(200);
+        expect(adminWhoami.json()).toMatchObject({
+          authenticated: true,
+          authSource: 'iap',
+          email: adminEmail,
+          onboardingCompleted: false,
+          user: { role: 'org_admin', status: 'active', email: adminEmail },
+        });
+
+        // 3. Unmapped non-allowlisted IAP caller is strictly rejected (UNMAPPED_IDP_GROUP)
+        const unmappedHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:stranger@company.example.com',
+          'x-goog-authenticated-user-id': 'accounts.google.com:555666777888',
+        };
+        const unmappedHierarchy = await app.inject({
+          method: 'GET',
+          url: '/api/v1/hierarchy',
+          headers: unmappedHeaders,
+        });
+        expect(unmappedHierarchy.statusCode).toBe(403);
+        expect(unmappedHierarchy.json().code).toBe('UNMAPPED_IDP_GROUP');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('reports honest jit_claims_only with Groups Reader SA instructions when Cloud Identity returns 0 visible groups', async () => {
+      const saEmail = 'agy-control-plane-sa-prod@demo-ai-project.iam.gserviceaccount.com';
+      const emptyGroupsFetch = vi.fn(async () => {
+        return new Response(JSON.stringify({}), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as unknown as FetchImpl;
+
+      const syncService = new IdpDirectorySyncService(
+        {
+          nodeEnv: 'production',
+          oidcClientId: '',
+          oidcClientSecret: '',
+          gcpDirectoryCustomerId: 'C01234567',
+        },
+        {
+          fetchImpl: emptyGroupsFetch,
+          metadataTokenFetcher: async () => 'fake-cloud-identity-token',
+          saEmailFetcher: async () => saEmail,
+        },
+      );
+
+      const res = await syncService.discoverGroups({
+        activeProvider: 'gcp_cloud_identity',
+        entraTenantId: '',
+        entraClientId: '',
+        entraIssuerUrl: '',
+        gcpClientId: '',
+        gcpDomain: 'company.example.com',
+        gcpCustomerId: 'C01234567',
+        oidcIssuerUrl: '',
+        oidcClientId: '',
+        oidcGroupsClaim: 'groups',
+        unmappedUserPolicy: 'deny',
+        defaultTeamId: 'team-early-adopters',
+        allowLocalSelfRegistration: false,
+        bootstrapAdminRetired: false,
+        syncIntervalMinutes: 15,
+        lastSyncAt: null,
+        autoOffboardEnabled: true,
+        updatedAt: '2026-12-13T00:00:00.000Z',
+      });
+
+      expect(res.syncMode).toBe('jit_claims_only');
+      expect(res.groups).toEqual([]);
+      expect(res.serviceAccountEmail).toBe(saEmail);
+      expect(res.warning).toContain('0 visible groups');
+      expect(res.actionRequired).toContain('Groups Reader');
+      expect(res.actionRequired).toContain(saEmail);
     });
   });
 });

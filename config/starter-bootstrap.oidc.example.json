@@ -1,0 +1,105 @@
+{
+  "organization": {
+    "orgId": "org-enterprise",
+    "name": "Enterprise AI Platform",
+    "costCenter": "CC-AI-PLATFORM",
+    "monthlyUsdLimit": 5000
+  },
+  "businessUnits": [
+    {
+      "buId": "bu-engineering",
+      "name": "Engineering",
+      "costCenter": "CC-ENG",
+      "monthlyUsdLimit": 3500,
+      "teams": [
+        {
+          "teamId": "team-platform",
+          "name": "Platform Engineering",
+          "managerEmail": "platform-lead@company.example",
+          "monthlyUsdLimit": 1500
+        },
+        {
+          "teamId": "team-product",
+          "name": "Product Engineering",
+          "managerEmail": "product-lead@company.example",
+          "monthlyUsdLimit": 1500
+        }
+      ]
+    },
+    {
+      "buId": "bu-pilot",
+      "name": "AI Pilot",
+      "costCenter": "CC-PILOT",
+      "monthlyUsdLimit": 1500,
+      "teams": [
+        {
+          "teamId": "team-early-adopters",
+          "name": "Early Adopters",
+          "managerEmail": "ai-pilot-lead@company.example",
+          "monthlyUsdLimit": 1000
+        }
+      ]
+    }
+  ],
+  "defaultUserPolicy": {
+    "monthlyUsdLimit": 100,
+    "dailyUsdLimit": 25,
+    "alertPct1": 70,
+    "alertPct2": 85,
+    "downgradePct": 90,
+    "hardStopPct": 100
+  },
+  "idp": {
+    "activeProvider": "generic_oidc",
+    "oidcIssuerUrl": "https://sso.company.example/oauth2/default",
+    "oidcClientId": "agy-enterprise-gateway-oidc",
+    "oidcGroupsClaim": "groups",
+    "unmappedUserPolicy": "deny",
+    "defaultTeamId": "team-early-adopters",
+    "allowLocalSelfRegistration": false,
+    "autoOffboardEnabled": true
+  },
+  "roleMappings": [
+    {
+      "idpProvider": "generic_oidc",
+      "idpGroupId": "agy-org-admins",
+      "idpGroupName": "AI Gateway Org Admins",
+      "teamId": "team-platform",
+      "assignedRole": "org_admin",
+      "priority": 10
+    },
+    {
+      "idpProvider": "generic_oidc",
+      "idpGroupId": "agy-finops-viewers",
+      "idpGroupName": "AI FinOps Viewers",
+      "teamId": "team-platform",
+      "assignedRole": "finops_viewer",
+      "priority": 20
+    },
+    {
+      "idpProvider": "generic_oidc",
+      "idpGroupId": "agy-platform-leads",
+      "idpGroupName": "Platform Team Leads",
+      "teamId": "team-platform",
+      "assignedRole": "team_manager",
+      "priority": 30
+    },
+    {
+      "idpProvider": "generic_oidc",
+      "idpGroupId": "agy-platform-engineers",
+      "idpGroupName": "Platform Engineers",
+      "teamId": "team-platform",
+      "assignedRole": "developer",
+      "priority": 40
+    },
+    {
+      "idpProvider": "generic_oidc",
+      "idpGroupId": "agy-product-engineers",
+      "idpGroupName": "Product Engineers",
+      "teamId": "team-product",
+      "assignedRole": "developer",
+      "priority": 50
+    }
+  ],
+  "initialAdmins": []
+}

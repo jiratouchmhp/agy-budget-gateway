@@ -336,53 +336,67 @@ export async function seedIfEmpty(
   repo: ControlPlaneRepository,
   config: AppConfig,
 ): Promise<boolean> {
-  if (!(await repo.isEmpty())) {
-    return false;
-  }
+  return repo.withBootstrapLock(() =>
+    repo.withTransaction(async () => {
+      if (!(await repo.isEmpty())) {
+        return false;
+      }
 
-  const now = new Date();
-  const nowIso = now.toISOString();
-  const billingMonth = nowIso.slice(0, 7);
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const billingMonth = nowIso.slice(0, 7);
 
-  // 1. Seed Model Garden catalog (7 models)
-  const catalogById = new Map<string, ModelCatalogEntry>();
-  for (const model of DEFAULT_MODEL_CATALOG) {
-    const created = await repo.createModel({
-      modelId: model.modelId,
-      displayName: model.displayName,
-      provider: model.provider,
-      tier: model.tier,
-      enabled: model.enabled,
-      inputUsdPer1m: model.inputUsdPer1m,
-      outputUsdPer1m: model.outputUsdPer1m,
-      cachedInputUsdPer1m: model.cachedInputUsdPer1m,
-      thinkingOutputUsdPer1m: model.thinkingOutputUsdPer1m,
-      longContextThreshold: model.longContextThreshold,
-      longContextMultiplier: model.longContextMultiplier,
-      downgradeTargetModelId: model.downgradeTargetModelId,
-    });
-    catalogById.set(created.modelId, created);
-  }
+      // 1. Seed Model Garden catalog (idempotent even if a prior un-transacted seed failed mid-flight)
+      const catalogById = new Map<string, ModelCatalogEntry>();
+      for (const model of DEFAULT_MODEL_CATALOG) {
+        const existing = await repo.getModel(model.modelId);
+        const created =
+          existing ??
+          (await repo.createModel({
+            modelId: model.modelId,
+            displayName: model.displayName,
+            provider: model.provider,
+            tier: model.tier,
+            enabled: model.enabled,
+            inputUsdPer1m: model.inputUsdPer1m,
+            outputUsdPer1m: model.outputUsdPer1m,
+            cachedInputUsdPer1m: model.cachedInputUsdPer1m,
+            thinkingOutputUsdPer1m: model.thinkingOutputUsdPer1m,
+            longContextThreshold: model.longContextThreshold,
+            longContextMultiplier: model.longContextMultiplier,
+            downgradeTargetModelId: model.downgradeTargetModelId,
+          }));
+        catalogById.set(created.modelId, created);
+      }
 
-  // 2. Seed Ops Settings & IdP Config
-  await repo.upsertOpsSettings({
-    ...DEFAULT_OPS_SETTINGS,
-    gatewayPublicHost: config.gatewayPublicHost,
-    controlPlaneHost: config.controlPlaneHost,
-    updatedBy: 'system-seed',
-  });
+      // 2. Seed Ops Settings & IdP Config
+      await repo.upsertOpsSettings({
+        ...DEFAULT_OPS_SETTINGS,
+        gatewayPublicHost: config.gatewayPublicHost,
+        controlPlaneHost: config.controlPlaneHost,
+        updatedBy: 'system-seed',
+      });
 
-  await repo.upsertIdpConfig({
-    activeProvider: config.idpProvider,
-    entraTenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47',
-    entraClientId: config.oidcClientId,
-    entraIssuerUrl: config.oidcIssuerUrl,
-    gcpClientId: '948102938471-acme-agy-portal.apps.googleusercontent.com',
-    gcpDomain: 'acme-fin.internal',
-    syncIntervalMinutes: 15,
-    autoOffboardEnabled: true,
-    lastSyncAt: new Date(now.getTime() - 8 * 60_000).toISOString(),
-  });
+      await repo.upsertIdpConfig({
+        activeProvider: config.idpProvider,
+        entraTenantId: '72f988bf-86f1-41af-91ab-2d7cd011db47',
+        entraClientId:
+          config.idpProvider === 'entra_id'
+            ? config.oidcClientId
+            : '4c8e9b20-1a3f-48d2-9c71-8f2a903e1b44',
+        entraIssuerUrl:
+          config.oidcIssuerUrl ||
+          'https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0',
+        gcpClientId:
+          config.idpProvider === 'gcp_cloud_identity'
+            ? config.oidcClientId
+            : '948102938471-acme-agy-portal.apps.googleusercontent.com',
+        gcpDomain: config.oidcGcpDomain || 'acme-fin.internal',
+        unmappedUserPolicy: 'jit_default_team',
+        syncIntervalMinutes: 15,
+        autoOffboardEnabled: true,
+        lastSyncAt: new Date(now.getTime() - 8 * 60_000).toISOString(),
+      });
 
   // 3. Seed Organization
   await repo.createOrganization({
@@ -1168,5 +1182,16 @@ export async function seedIfEmpty(
     createdAt: new Date(now.getTime() - 3 * 86_400_000).toISOString(),
   });
 
+  // Mark onboarding complete in demo mode so local evaluation lands directly in the console
+  await repo.upsertOnboardingState({
+    completed: true,
+    currentStep: 4,
+    stepsCompleted: { '1': true, '2': true, '3': true, '4': true },
+    completedBy: 'system-seed',
+    completedAt: nowIso,
+  });
+
   return true;
+    }),
+  );
 }

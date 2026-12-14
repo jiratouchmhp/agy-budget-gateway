@@ -114,6 +114,14 @@ resource "google_bigquery_dataset" "ag_audit_prompts" {
   }
 
   dynamic "access" {
+    for_each = var.enable_console_soc_audit_viewer ? [1] : []
+    content {
+      role          = "READER"
+      user_by_email = var.control_plane_sa_email
+    }
+  }
+
+  dynamic "access" {
     for_each = var.soc_audit_group_email != "" ? [var.soc_audit_group_email] : []
     content {
       role           = "READER"
@@ -176,6 +184,20 @@ resource "google_project_service_identity" "pubsub_sa" {
 resource "google_pubsub_topic" "budget_alerts" {
   project = var.project_id
   name    = "agy-budget-alerts-${var.environment}"
+}
+
+resource "google_pubsub_topic_iam_member" "gateway_budget_alerts_publisher" {
+  project = var.project_id
+  topic   = google_pubsub_topic.budget_alerts.name
+  role    = "roles/pubsub.publisher"
+  member  = "serviceAccount:${var.gateway_sa_email}"
+}
+
+resource "google_pubsub_topic_iam_member" "control_plane_budget_alerts_publisher" {
+  project = var.project_id
+  topic   = google_pubsub_topic.budget_alerts.name
+  role    = "roles/pubsub.publisher"
+  member  = "serviceAccount:${var.control_plane_sa_email}"
 }
 
 resource "google_pubsub_topic" "budget_alerts_dlq" {

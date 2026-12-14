@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import crypto from 'node:crypto';
-import { Pool, type PoolConfig } from 'pg';
+import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
@@ -24,6 +25,7 @@ import {
   type ModelArmorVerdict,
   type ModelCatalogEntry,
   type ModelProvider,
+  type OnboardingState,
   type OpsSettings,
   type Organization,
   type ScopeType,
@@ -41,6 +43,7 @@ import {
   type UpdateOrgInput,
   type UpdateTeamInput,
   type UpdateUserInput,
+  type UnmappedUserPolicy,
   type UpsertBudgetPolicyInput,
   type User,
   type UserRole,
@@ -210,12 +213,27 @@ function mapOpsRow(r: PgRow): OpsSettings {
     controlPlaneHost: String(r.control_plane_host),
     promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
     autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
+    bqBillingExportTable: toNullStr(r.bq_billing_export_table),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
 }
 
+function mapOnboardingRow(r: PgRow): OnboardingState {
+  return {
+    completed: toBool(r.completed),
+    currentStep: Math.min(4, Math.max(1, toNum(r.current_step, 1))),
+    stepsCompleted: parseJson<Record<string, boolean>>(r.steps_completed_json, {}),
+    completedBy: toNullStr(r.completed_by),
+    completedAt: toNullIso(r.completed_at),
+    updatedAt: toIso(r.updated_at),
+  };
+}
+
 function mapIdpConfigRow(r: PgRow): IdpConfig {
+  const rawPolicy = String(r.unmapped_user_policy ?? 'deny');
+  const unmappedUserPolicy: UnmappedUserPolicy =
+    rawPolicy === 'jit_default_team' ? 'jit_default_team' : 'deny';
   return {
     activeProvider: String(r.active_provider) as IdpProvider,
     entraTenantId: String(r.entra_tenant_id),
@@ -223,6 +241,14 @@ function mapIdpConfigRow(r: PgRow): IdpConfig {
     entraIssuerUrl: String(r.entra_issuer_url),
     gcpClientId: String(r.gcp_client_id),
     gcpDomain: String(r.gcp_domain),
+    gcpCustomerId: String(r.gcp_customer_id ?? ''),
+    oidcIssuerUrl: String(r.oidc_issuer_url ?? ''),
+    oidcClientId: String(r.oidc_client_id ?? ''),
+    oidcGroupsClaim: String(r.oidc_groups_claim ?? 'groups') || 'groups',
+    unmappedUserPolicy,
+    defaultTeamId: toNullStr(r.default_team_id),
+    allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
+    bootstrapAdminRetired: toBool(r.bootstrap_admin_retired),
     syncIntervalMinutes: toNum(r.sync_interval_minutes, 15),
     lastSyncAt: toNullIso(r.last_sync_at),
     autoOffboardEnabled: toBool(r.auto_offboard_enabled),
@@ -391,6 +417,8 @@ export function buildPgPoolConfig(
     max: 20,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,
+    statement_timeout: 15_000,
+    query_timeout: 20_000,
   };
 }
 
@@ -402,13 +430,90 @@ export function buildPgPoolConfig(
 export class PgControlPlaneRepository implements ControlPlaneRepository {
   public readonly driver = 'postgres' as const;
   private readonly pool: Pool;
+  private readonly txClient = new AsyncLocalStorage<PoolClient>();
+  private readonly bootstrapLockClient = new AsyncLocalStorage<PoolClient>();
 
   constructor(databaseUrl: string, options?: boolean | PgPoolOptions) {
     this.pool = new Pool(buildPgPoolConfig(databaseUrl, options));
+    // Always handle idle client socket/restart errors so pg.Pool never crashes Node.js
+    this.pool.on('error', (err) => {
+      console.error(
+        '[PgControlPlaneRepository] Unexpected idle PostgreSQL client error:',
+        err instanceof Error ? err.message : String(err),
+      );
+    });
+  }
+
+  private async query(
+    text: string,
+    params?: unknown[],
+  ): Promise<{ rows: PgRow[]; rowCount: number | null }> {
+    const client = this.txClient.getStore();
+    if (client) {
+      return client.query<PgRow>(text, params);
+    }
+    return this.pool.query<PgRow>(text, params);
+  }
+
+  public async withBootstrapLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.bootstrapLockClient.getStore()) {
+      return fn();
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query("SELECT pg_advisory_lock(hashtext('agy_control_plane_init'))");
+      return await this.bootstrapLockClient.run(client, fn);
+    } finally {
+      await client
+        .query("SELECT pg_advisory_unlock(hashtext('agy_control_plane_init'))")
+        .catch(() => {});
+      client.release();
+    }
+  }
+
+  public async withTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.txClient.getStore()) {
+      return fn();
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await this.txClient.run(client, fn);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  public async ping(timeoutMs = 2_000): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('PostgreSQL ping timeout')), timeoutMs);
+      });
+      const res = await Promise.race([
+        this.pool.query('SELECT 1 AS ok'),
+        timeoutPromise,
+      ]);
+      return toNum(res.rows[0]?.ok, 0) === 1;
+    } catch (err) {
+      console.error(
+        '[PgControlPlaneRepository] Health ping failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   public async init(): Promise<void> {
-    await this.pool.query(`
+    await this.withBootstrapLock(async () => {
+      const ddl = `
       CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
       CREATE TABLE IF NOT EXISTS organizations (
@@ -445,10 +550,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
       CREATE TABLE IF NOT EXISTS users (
         user_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity')),
+        idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
         idp_subject       TEXT NOT NULL,
         email             TEXT NOT NULL UNIQUE,
         display_name      TEXT,
+        password_hash     TEXT,
         org_id            TEXT NOT NULL REFERENCES organizations(org_id),
         bu_id             TEXT NOT NULL REFERENCES business_units(bu_id),
         team_id           TEXT NOT NULL REFERENCES teams(team_id),
@@ -459,24 +565,74 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (idp_provider, idp_subject)
       );
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+      DO $$
+      DECLARE c_name TEXT;
+      BEGIN
+        FOR c_name IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'users'::regclass
+            AND contype = 'c'
+            AND pg_get_constraintdef(oid) LIKE '%idp_provider%'
+        LOOP
+          EXECUTE format('ALTER TABLE users DROP CONSTRAINT IF EXISTS %I', c_name);
+        END LOOP;
+      END $$;
+      ALTER TABLE users ADD CONSTRAINT users_idp_provider_check
+        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve'));
 
       CREATE TABLE IF NOT EXISTS idp_config (
-        id                     TEXT PRIMARY KEY,
-        active_provider        TEXT NOT NULL,
-        entra_tenant_id        TEXT NOT NULL,
-        entra_client_id        TEXT NOT NULL,
-        entra_issuer_url       TEXT NOT NULL,
-        gcp_client_id          TEXT NOT NULL,
-        gcp_domain             TEXT NOT NULL,
-        sync_interval_minutes  INT NOT NULL DEFAULT 15,
-        last_sync_at           TIMESTAMPTZ,
-        auto_offboard_enabled  BOOLEAN NOT NULL DEFAULT TRUE,
-        updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        id                             TEXT PRIMARY KEY,
+        active_provider                TEXT NOT NULL CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        entra_tenant_id                TEXT NOT NULL,
+        entra_client_id                TEXT NOT NULL,
+        entra_issuer_url               TEXT NOT NULL,
+        gcp_client_id                  TEXT NOT NULL,
+        gcp_domain                     TEXT NOT NULL,
+        gcp_customer_id                TEXT NOT NULL DEFAULT '',
+        oidc_issuer_url                TEXT NOT NULL DEFAULT '',
+        oidc_client_id                 TEXT NOT NULL DEFAULT '',
+        oidc_groups_claim              TEXT NOT NULL DEFAULT 'groups',
+        unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
+        default_team_id                TEXT,
+        allow_local_self_registration  BOOLEAN NOT NULL DEFAULT FALSE,
+        bootstrap_admin_retired        BOOLEAN NOT NULL DEFAULT FALSE,
+        sync_interval_minutes          INT NOT NULL DEFAULT 15,
+        last_sync_at                   TIMESTAMPTZ,
+        auto_offboard_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
+        updated_at                     TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS gcp_customer_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_issuer_url TEXT NOT NULL DEFAULT '';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_client_id TEXT NOT NULL DEFAULT '';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_groups_claim TEXT NOT NULL DEFAULT 'groups';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS unmapped_user_policy TEXT NOT NULL DEFAULT 'deny';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS default_team_id TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS allow_local_self_registration BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS bootstrap_admin_retired BOOLEAN NOT NULL DEFAULT FALSE;
+      DO $$
+      DECLARE c_name TEXT;
+      BEGIN
+        FOR c_name IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'idp_config'::regclass
+            AND contype = 'c'
+            AND (
+              pg_get_constraintdef(oid) LIKE '%active_provider%'
+              OR pg_get_constraintdef(oid) LIKE '%unmapped_user_policy%'
+            )
+        LOOP
+          EXECUTE format('ALTER TABLE idp_config DROP CONSTRAINT IF EXISTS %I', c_name);
+        END LOOP;
+      END $$;
+      ALTER TABLE idp_config ADD CONSTRAINT idp_config_active_provider_check
+        CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve'));
+      ALTER TABLE idp_config ADD CONSTRAINT idp_config_unmapped_user_policy_check
+        CHECK (unmapped_user_policy IN ('deny', 'jit_default_team'));
 
       CREATE TABLE IF NOT EXISTS idp_group_mappings (
         mapping_id      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        idp_provider    TEXT NOT NULL,
+        idp_provider    TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
         idp_group_id    TEXT NOT NULL,
         idp_group_name  TEXT,
         org_id          TEXT NOT NULL REFERENCES organizations(org_id),
@@ -488,6 +644,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         UNIQUE (idp_provider, idp_group_id)
       );
       ALTER TABLE idp_group_mappings ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+      DO $$
+      DECLARE c_name TEXT;
+      BEGIN
+        FOR c_name IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'idp_group_mappings'::regclass
+            AND contype = 'c'
+            AND pg_get_constraintdef(oid) LIKE '%idp_provider%'
+        LOOP
+          EXECUTE format('ALTER TABLE idp_group_mappings DROP CONSTRAINT IF EXISTS %I', c_name);
+        END LOOP;
+      END $$;
+      ALTER TABLE idp_group_mappings ADD CONSTRAINT idp_group_mappings_idp_provider_check
+        CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve'));
 
       CREATE TABLE IF NOT EXISTS budget_policies (
         policy_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -537,8 +707,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         control_plane_host           TEXT NOT NULL,
         prompt_audit_retention_days  INT NOT NULL DEFAULT 90,
         auto_downgrade_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+        bq_billing_export_table      TEXT,
         updated_by                   TEXT,
         updated_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_billing_export_table TEXT;
+
+      CREATE TABLE IF NOT EXISTS onboarding_state (
+        id                    TEXT PRIMARY KEY DEFAULT 'default',
+        completed             BOOLEAN NOT NULL DEFAULT FALSE,
+        current_step          INT NOT NULL DEFAULT 1,
+        steps_completed_json  JSONB NOT NULL DEFAULT '{}'::jsonb,
+        completed_by          TEXT,
+        completed_at          TIMESTAMPTZ,
+        updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
       CREATE TABLE IF NOT EXISTS issued_keys (
@@ -649,10 +831,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
       CREATE INDEX IF NOT EXISTS idx_pg_finops_ts ON finops_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_finops_user_ts ON finops_events (user_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_team_ts ON finops_events (team_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_bu_ts ON finops_events (bu_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_finops_org_ts ON finops_events (org_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_soc_ts ON soc_audit_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
       CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);
-    `);
+      CREATE INDEX IF NOT EXISTS idx_issued_keys_active ON issued_keys (user_id) WHERE revoked_at IS NULL;
+    `;
+      const lockClient = this.bootstrapLockClient.getStore();
+      if (lockClient) {
+        await lockClient.query(ddl);
+      } else {
+        await this.pool.query(ddl);
+      }
+    });
   }
 
   public async close(): Promise<void> {
@@ -660,24 +853,49 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async isEmpty(): Promise<boolean> {
-    const res = await this.pool.query('SELECT COUNT(*)::int AS cnt FROM organizations');
+    const res = await this.query('SELECT COUNT(*)::int AS cnt FROM organizations');
     return toNum(res.rows[0]?.cnt, 0) === 0;
+  }
+
+  public async resetAllControlPlaneTables(): Promise<void> {
+    await this.withTransaction(async () => {
+      await this.query(`
+        TRUNCATE TABLE
+          budget_alerts,
+          trace_spans,
+          soc_audit_events,
+          finops_events,
+          topup_requests,
+          issued_keys,
+          budget_policies,
+          idp_group_mappings,
+          users,
+          teams,
+          business_units,
+          organizations,
+          onboarding_state,
+          ops_settings,
+          idp_config,
+          model_catalog
+        CASCADE
+      `);
+    });
   }
 
   // Organizations
   public async listOrganizations(): Promise<Organization[]> {
-    const res = await this.pool.query('SELECT * FROM organizations ORDER BY created_at ASC');
+    const res = await this.query('SELECT * FROM organizations ORDER BY created_at ASC');
     return res.rows.map(mapOrgRow);
   }
 
   public async getOrganization(orgId: string): Promise<Organization | null> {
-    const res = await this.pool.query('SELECT * FROM organizations WHERE org_id = $1', [orgId]);
+    const res = await this.query('SELECT * FROM organizations WHERE org_id = $1', [orgId]);
     return res.rows[0] ? mapOrgRow(res.rows[0]) : null;
   }
 
   public async createOrganization(input: CreateOrgInput): Promise<Organization> {
     const orgId = input.orgId?.trim() || slugify('org', input.name);
-    const res = await this.pool.query(
+    const res = await this.query(
       `INSERT INTO organizations (org_id, name, cost_center, active)
        VALUES ($1, $2, $3, TRUE) RETURNING *`,
       [orgId, input.name, input.costCenter ?? null],
@@ -691,7 +909,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<Organization | null> {
     const existing = await this.getOrganization(orgId);
     if (!existing) return null;
-    const res = await this.pool.query(
+    const res = await this.query(
       `UPDATE organizations
        SET name = $1, cost_center = $2, active = $3, updated_at = NOW()
        WHERE org_id = $4 RETURNING *`,
@@ -708,22 +926,22 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   // Business Units
   public async listBusinessUnits(orgId?: string): Promise<BusinessUnit[]> {
     const res = orgId
-      ? await this.pool.query(
+      ? await this.query(
           'SELECT * FROM business_units WHERE org_id = $1 ORDER BY created_at ASC',
           [orgId],
         )
-      : await this.pool.query('SELECT * FROM business_units ORDER BY created_at ASC');
+      : await this.query('SELECT * FROM business_units ORDER BY created_at ASC');
     return res.rows.map(mapBuRow);
   }
 
   public async getBusinessUnit(buId: string): Promise<BusinessUnit | null> {
-    const res = await this.pool.query('SELECT * FROM business_units WHERE bu_id = $1', [buId]);
+    const res = await this.query('SELECT * FROM business_units WHERE bu_id = $1', [buId]);
     return res.rows[0] ? mapBuRow(res.rows[0]) : null;
   }
 
   public async createBusinessUnit(input: CreateBUInput): Promise<BusinessUnit> {
     const buId = input.buId?.trim() || slugify('bu', input.name);
-    const res = await this.pool.query(
+    const res = await this.query(
       `INSERT INTO business_units (bu_id, org_id, name, cost_center, bu_admin_email, active)
        VALUES ($1, $2, $3, $4, $5, TRUE) RETURNING *`,
       [buId, input.orgId, input.name, input.costCenter ?? null, input.buAdminEmail ?? null],
@@ -737,7 +955,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<BusinessUnit | null> {
     const existing = await this.getBusinessUnit(buId);
     if (!existing) return null;
-    const res = await this.pool.query(
+    const res = await this.query(
       `UPDATE business_units
        SET name = $1, cost_center = $2, bu_admin_email = $3, active = $4, updated_at = NOW()
        WHERE bu_id = $5 RETURNING *`,
@@ -755,21 +973,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   // Teams
   public async listTeams(buId?: string): Promise<Team[]> {
     const res = buId
-      ? await this.pool.query('SELECT * FROM teams WHERE bu_id = $1 ORDER BY created_at ASC', [
+      ? await this.query('SELECT * FROM teams WHERE bu_id = $1 ORDER BY created_at ASC', [
           buId,
         ])
-      : await this.pool.query('SELECT * FROM teams ORDER BY created_at ASC');
+      : await this.query('SELECT * FROM teams ORDER BY created_at ASC');
     return res.rows.map(mapTeamRow);
   }
 
   public async getTeam(teamId: string): Promise<Team | null> {
-    const res = await this.pool.query('SELECT * FROM teams WHERE team_id = $1', [teamId]);
+    const res = await this.query('SELECT * FROM teams WHERE team_id = $1', [teamId]);
     return res.rows[0] ? mapTeamRow(res.rows[0]) : null;
   }
 
   public async createTeam(input: CreateTeamInput): Promise<Team> {
     const teamId = input.teamId?.trim() || slugify('team', input.name);
-    const res = await this.pool.query(
+    const res = await this.query(
       `INSERT INTO teams (team_id, bu_id, org_id, name, manager_email, litellm_team_id, active)
        VALUES ($1, $2, $3, $4, $5, $6, TRUE) RETURNING *`,
       [
@@ -788,7 +1006,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const existing = await this.getTeam(teamId);
     if (!existing) return null;
     const nextBuId = input.buId ?? existing.buId;
-    const res = await this.pool.query(
+    const res = await this.query(
       `UPDATE teams
        SET bu_id = $1, name = $2, manager_email = $3, litellm_team_id = $4, active = $5, updated_at = NOW()
        WHERE team_id = $6 RETURNING *`,
@@ -802,7 +1020,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ],
     );
     if (nextBuId !== existing.buId) {
-      await this.pool.query('UPDATE users SET bu_id = $1, updated_at = NOW() WHERE team_id = $2', [
+      await this.query('UPDATE users SET bu_id = $1, updated_at = NOW() WHERE team_id = $2', [
         nextBuId,
         teamId,
       ]);
@@ -836,7 +1054,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`status = $${params.length}`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT * FROM users ${where} ORDER BY display_name ASC`,
       params,
     );
@@ -844,12 +1062,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getUser(userId: string): Promise<User | null> {
-    const res = await this.pool.query('SELECT * FROM users WHERE user_id::text = $1', [userId]);
+    const res = await this.query('SELECT * FROM users WHERE user_id::text = $1', [userId]);
     return res.rows[0] ? mapUserRow(res.rows[0]) : null;
   }
 
   public async getUserByEmail(email: string): Promise<User | null> {
-    const res = await this.pool.query('SELECT * FROM users WHERE LOWER(email) = LOWER($1)', [
+    const res = await this.query('SELECT * FROM users WHERE LOWER(email) = LOWER($1)', [
       email.trim(),
     ]);
     return res.rows[0] ? mapUserRow(res.rows[0]) : null;
@@ -859,7 +1077,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     provider: IdpProvider,
     subject: string,
   ): Promise<User | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       'SELECT * FROM users WHERE idp_provider = $1 AND idp_subject = $2',
       [provider, subject],
     );
@@ -872,7 +1090,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const userId = input.userId ?? crypto.randomUUID();
     const provider: IdpProvider = input.idpProvider ?? 'entra_id';
     const subject = input.idpSubject?.trim() || `${provider}:${crypto.randomUUID()}`;
-    const res = await this.pool.query(
+    const res = await this.query(
       `INSERT INTO users (
          user_id, idp_provider, idp_subject, email, display_name,
          org_id, bu_id, team_id, role, status, last_idp_sync_at
@@ -901,7 +1119,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<User | null> {
     const existing = await this.getUser(userId);
     if (!existing) return null;
-    const res = await this.pool.query(
+    const res = await this.query(
       `UPDATE users
        SET display_name = $1, bu_id = $2, team_id = $3, role = $4, status = $5,
            last_idp_sync_at = $6::timestamptz, updated_at = NOW()
@@ -919,9 +1137,24 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows[0] ? mapUserRow(res.rows[0]) : null;
   }
 
+  public async getUserPasswordHashByEmail(email: string): Promise<string | null> {
+    const res = await this.query(
+      'SELECT password_hash FROM users WHERE LOWER(email) = LOWER($1)',
+      [email.trim()],
+    );
+    return res.rows[0] ? toNullStr(res.rows[0].password_hash) : null;
+  }
+
+  public async setUserPasswordHash(userId: string, passwordHash: string | null): Promise<void> {
+    await this.query(
+      'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE user_id::text = $2',
+      [passwordHash, userId],
+    );
+  }
+
   // Budget Policies
   public async listBudgetPolicies(): Promise<BudgetPolicy[]> {
-    const res = await this.pool.query('SELECT * FROM budget_policies');
+    const res = await this.query('SELECT * FROM budget_policies');
     return res.rows.map(mapPolicyRow);
   }
 
@@ -929,7 +1162,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     scopeType: ScopeType,
     scopeId: string,
   ): Promise<BudgetPolicy | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       'SELECT * FROM budget_policies WHERE scope_type = $1 AND scope_id = $2',
       [scopeType, scopeId],
     );
@@ -943,7 +1176,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<BudgetPolicy> {
     const existing = await this.getBudgetPolicy(scopeType, scopeId);
     const policyId = existing?.policyId ?? input.policyId ?? crypto.randomUUID();
-    const res = await this.pool.query(
+    const res = await this.query(
       `INSERT INTO budget_policies (
          policy_id, scope_type, scope_id, monthly_usd_limit, daily_usd_limit,
          alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
@@ -1028,21 +1261,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   // Model Catalog
   public async listModels(): Promise<ModelCatalogEntry[]> {
-    const res = await this.pool.query(
+    const res = await this.query(
       'SELECT * FROM model_catalog ORDER BY provider ASC, input_usd_per_1m ASC',
     );
     return res.rows.map(mapModelRow);
   }
 
   public async getModel(modelId: string): Promise<ModelCatalogEntry | null> {
-    const res = await this.pool.query('SELECT * FROM model_catalog WHERE model_id = $1', [
+    const res = await this.query('SELECT * FROM model_catalog WHERE model_id = $1', [
       modelId,
     ]);
     return res.rows[0] ? mapModelRow(res.rows[0]) : null;
   }
 
   public async createModel(input: CreateModelCatalogInput): Promise<ModelCatalogEntry> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `INSERT INTO model_catalog (
          model_id, display_name, provider, tier, enabled,
          input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m,
@@ -1074,7 +1307,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<ModelCatalogEntry | null> {
     const existing = await this.getModel(modelId);
     if (!existing) return null;
-    const res = await this.pool.query(
+    const res = await this.query(
       `UPDATE model_catalog
        SET display_name = $1, provider = $2, tier = $3, enabled = $4,
            input_usd_per_1m = $5, output_usd_per_1m = $6, cached_input_usd_per_1m = $7,
@@ -1102,14 +1335,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   // Ops Settings
+  public async hasOpsSettings(): Promise<boolean> {
+    const res = await this.query("SELECT 1 AS ok FROM ops_settings WHERE id = 'default'");
+    return res.rows.length > 0;
+  }
+
   public async getOpsSettings(): Promise<OpsSettings> {
-    const res = await this.pool.query("SELECT * FROM ops_settings WHERE id = 'default'");
+    const res = await this.query("SELECT * FROM ops_settings WHERE id = 'default'");
     if (res.rows[0]) return mapOpsRow(res.rows[0]);
     return this.upsertOpsSettings({});
   }
 
   public async upsertOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings> {
-    const resCur = await this.pool.query("SELECT * FROM ops_settings WHERE id = 'default'");
+    const resCur = await this.query("SELECT * FROM ops_settings WHERE id = 'default'");
     const now = new Date().toISOString();
     const current = resCur.rows[0] ? mapOpsRow(resCur.rows[0]) : makeDefaultOpsSettings(now);
 
@@ -1128,17 +1366,22 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       promptAuditRetentionDays:
         input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
       autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
+      bqBillingExportTable:
+        input.bqBillingExportTable !== undefined
+          ? input.bqBillingExportTable
+          : current.bqBillingExportTable,
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
 
-    const res = await this.pool.query(
+    const res = await this.query(
       `INSERT INTO ops_settings (
          id, model_armor_mode, model_armor_template_id, fail_closed_on_redis_error,
          slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
          default_reset_timezone, gateway_public_host, control_plane_host,
-         prompt_audit_retention_days, auto_downgrade_enabled, updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, NOW())
+         prompt_audit_retention_days, auto_downgrade_enabled, bq_billing_export_table,
+         updated_by, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -1151,6 +1394,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          control_plane_host = EXCLUDED.control_plane_host,
          prompt_audit_retention_days = EXCLUDED.prompt_audit_retention_days,
          auto_downgrade_enabled = EXCLUDED.auto_downgrade_enabled,
+         bq_billing_export_table = EXCLUDED.bq_billing_export_table,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -1166,10 +1410,81 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.controlPlaneHost,
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled,
+        next.bqBillingExportTable,
         next.updatedBy ?? null,
       ],
     );
     return mapOpsRow(res.rows[0]);
+  }
+
+  // Onboarding Wizard State
+  public async hasOnboardingState(): Promise<boolean> {
+    const res = await this.query("SELECT 1 AS ok FROM onboarding_state WHERE id = 'default'");
+    return res.rows.length > 0;
+  }
+
+  public async getOnboardingState(): Promise<OnboardingState> {
+    const res = await this.query("SELECT * FROM onboarding_state WHERE id = 'default'");
+    if (res.rows[0]) return mapOnboardingRow(res.rows[0]);
+    return {
+      completed: false,
+      currentStep: 1,
+      stepsCompleted: {},
+      completedBy: null,
+      completedAt: null,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+  public async upsertOnboardingState(
+    input: Partial<Omit<OnboardingState, 'updatedAt'>>,
+  ): Promise<OnboardingState> {
+    const resCur = await this.query("SELECT * FROM onboarding_state WHERE id = 'default'");
+    const now = new Date().toISOString();
+    const current: OnboardingState = resCur.rows[0]
+      ? mapOnboardingRow(resCur.rows[0])
+      : {
+          completed: false,
+          currentStep: 1,
+          stepsCompleted: {},
+          completedBy: null,
+          completedAt: null,
+          updatedAt: now,
+        };
+
+    const next: OnboardingState = {
+      completed: input.completed ?? current.completed,
+      currentStep: Math.min(4, Math.max(1, input.currentStep ?? current.currentStep)),
+      stepsCompleted: input.stepsCompleted ?? current.stepsCompleted,
+      completedBy:
+        input.completedBy !== undefined ? input.completedBy : current.completedBy,
+      completedAt:
+        input.completedAt !== undefined ? input.completedAt : current.completedAt,
+      updatedAt: now,
+    };
+
+    const res = await this.query(
+      `INSERT INTO onboarding_state (
+         id, completed, current_step, steps_completed_json,
+         completed_by, completed_at, updated_at
+       ) VALUES ('default', $1, $2, $3::jsonb, $4, $5::timestamptz, NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         completed = EXCLUDED.completed,
+         current_step = EXCLUDED.current_step,
+         steps_completed_json = EXCLUDED.steps_completed_json,
+         completed_by = EXCLUDED.completed_by,
+         completed_at = EXCLUDED.completed_at,
+         updated_at = NOW()
+       RETURNING *`,
+      [
+        next.completed,
+        next.currentStep,
+        JSON.stringify(next.stepsCompleted),
+        next.completedBy,
+        next.completedAt,
+      ],
+    );
+    return mapOnboardingRow(res.rows[0]);
   }
 
   // Top-Up Requests
@@ -1197,7 +1512,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return {
       requestId: String(r.request_id),
       requesterUserId: String(r.requester_user_id),
-      requesterEmail: String(r.requester_email ?? 'unknown@acme-fin.internal'),
+      requesterEmail: String(r.requester_email ?? 'unknown@enterprise.local'),
       requesterName: String(r.requester_name ?? 'Unknown User'),
       scopeType,
       scopeId,
@@ -1234,7 +1549,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`t.requester_user_id::text = $${params.length}`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT t.*, u.email AS requester_email, u.display_name AS requester_name
        FROM topup_requests t
        LEFT JOIN users u ON u.user_id = t.requester_user_id
@@ -1246,7 +1561,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getTopUpRequest(requestId: string): Promise<TopUpRequest | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT t.*, u.email AS requester_email, u.display_name AS requester_name
        FROM topup_requests t
        LEFT JOIN users u ON u.user_id = t.requester_user_id
@@ -1258,7 +1573,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest> {
     const requestId = input.requestId ?? crypto.randomUUID();
-    await this.pool.query(
+    await this.query(
       `INSERT INTO topup_requests (
          request_id, requester_user_id, scope_type, scope_id, requested_usd,
          duration_days, justification, status, approver_email, decision_note,
@@ -1296,11 +1611,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       expiresAt: string | null;
     },
   ): Promise<TopUpRequest | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `UPDATE topup_requests
        SET status = $1, approver_email = $2, decision_note = $3,
            decided_at = $4::timestamptz, expires_at = $5::timestamptz
-       WHERE request_id::text = $6`,
+       WHERE request_id::text = $6 AND status = 'pending'
+       RETURNING request_id`,
       [
         input.status,
         input.approverEmail,
@@ -1315,8 +1631,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   // Identity Config & Mappings
+  public async hasIdpConfig(): Promise<boolean> {
+    const res = await this.query("SELECT 1 AS ok FROM idp_config WHERE id = 'default'");
+    return res.rows.length > 0;
+  }
+
   public async getIdpConfig(): Promise<IdpConfig> {
-    const res = await this.pool.query("SELECT * FROM idp_config WHERE id = 'default'");
+    const res = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
     if (res.rows[0]) return mapIdpConfigRow(res.rows[0]);
     return this.upsertIdpConfig(makeDefaultIdpConfig(new Date().toISOString()));
   }
@@ -1324,7 +1645,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async upsertIdpConfig(
     input: UpdateIdpConfigInput & { lastSyncAt?: string | null },
   ): Promise<IdpConfig> {
-    const resCur = await this.pool.query("SELECT * FROM idp_config WHERE id = 'default'");
+    const resCur = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
     const now = new Date().toISOString();
     const current = resCur.rows[0] ? mapIdpConfigRow(resCur.rows[0]) : makeDefaultIdpConfig(now);
     const next: IdpConfig = {
@@ -1334,17 +1655,29 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       entraIssuerUrl: input.entraIssuerUrl ?? current.entraIssuerUrl,
       gcpClientId: input.gcpClientId ?? current.gcpClientId,
       gcpDomain: input.gcpDomain ?? current.gcpDomain,
+      gcpCustomerId: input.gcpCustomerId ?? current.gcpCustomerId,
+      oidcIssuerUrl: input.oidcIssuerUrl ?? current.oidcIssuerUrl,
+      oidcClientId: input.oidcClientId ?? current.oidcClientId,
+      oidcGroupsClaim: input.oidcGroupsClaim ?? current.oidcGroupsClaim,
+      unmappedUserPolicy: input.unmappedUserPolicy ?? current.unmappedUserPolicy,
+      defaultTeamId:
+        input.defaultTeamId !== undefined ? input.defaultTeamId : current.defaultTeamId,
+      allowLocalSelfRegistration:
+        input.allowLocalSelfRegistration ?? current.allowLocalSelfRegistration,
+      bootstrapAdminRetired: input.bootstrapAdminRetired ?? current.bootstrapAdminRetired,
       syncIntervalMinutes: input.syncIntervalMinutes ?? current.syncIntervalMinutes,
       lastSyncAt: input.lastSyncAt !== undefined ? input.lastSyncAt : current.lastSyncAt,
       autoOffboardEnabled: input.autoOffboardEnabled ?? current.autoOffboardEnabled,
       updatedAt: now,
     };
-    const res = await this.pool.query(
+    const res = await this.query(
       `INSERT INTO idp_config (
          id, active_provider, entra_tenant_id, entra_client_id, entra_issuer_url,
-         gcp_client_id, gcp_domain, sync_interval_minutes, last_sync_at,
-         auto_offboard_enabled, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9, NOW())
+         gcp_client_id, gcp_domain, gcp_customer_id, oidc_issuer_url, oidc_client_id,
+         oidc_groups_claim, unmapped_user_policy, default_team_id,
+         allow_local_self_registration, bootstrap_admin_retired,
+         sync_interval_minutes, last_sync_at, auto_offboard_enabled, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::timestamptz, $17, NOW())
        ON CONFLICT (id) DO UPDATE SET
          active_provider = EXCLUDED.active_provider,
          entra_tenant_id = EXCLUDED.entra_tenant_id,
@@ -1352,6 +1685,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          entra_issuer_url = EXCLUDED.entra_issuer_url,
          gcp_client_id = EXCLUDED.gcp_client_id,
          gcp_domain = EXCLUDED.gcp_domain,
+         gcp_customer_id = EXCLUDED.gcp_customer_id,
+         oidc_issuer_url = EXCLUDED.oidc_issuer_url,
+         oidc_client_id = EXCLUDED.oidc_client_id,
+         oidc_groups_claim = EXCLUDED.oidc_groups_claim,
+         unmapped_user_policy = EXCLUDED.unmapped_user_policy,
+         default_team_id = EXCLUDED.default_team_id,
+         allow_local_self_registration = EXCLUDED.allow_local_self_registration,
+         bootstrap_admin_retired = EXCLUDED.bootstrap_admin_retired,
          sync_interval_minutes = EXCLUDED.sync_interval_minutes,
          last_sync_at = EXCLUDED.last_sync_at,
          auto_offboard_enabled = EXCLUDED.auto_offboard_enabled,
@@ -1364,6 +1705,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.entraIssuerUrl,
         next.gcpClientId,
         next.gcpDomain,
+        next.gcpCustomerId,
+        next.oidcIssuerUrl,
+        next.oidcClientId,
+        next.oidcGroupsClaim,
+        next.unmappedUserPolicy,
+        next.defaultTeamId,
+        next.allowLocalSelfRegistration,
+        next.bootstrapAdminRetired,
         next.syncIntervalMinutes,
         next.lastSyncAt,
         next.autoOffboardEnabled,
@@ -1373,7 +1722,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async listIdpGroupMappings(): Promise<IdpGroupMapping[]> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT m.*, b.name AS bu_name, t.name AS team_name
        FROM idp_group_mappings m
        LEFT JOIN business_units b ON b.bu_id = m.bu_id
@@ -1384,7 +1733,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getIdpGroupMapping(mappingId: string): Promise<IdpGroupMapping | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT m.*, b.name AS bu_name, t.name AS team_name
        FROM idp_group_mappings m
        LEFT JOIN business_units b ON b.bu_id = m.bu_id
@@ -1399,7 +1748,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     input: CreateIdpGroupMappingInput & { mappingId?: string },
   ): Promise<IdpGroupMapping> {
     const mappingId = input.mappingId ?? crypto.randomUUID();
-    await this.pool.query(
+    await this.query(
       `INSERT INTO idp_group_mappings (
          mapping_id, idp_provider, idp_group_id, idp_group_name,
          org_id, bu_id, team_id, assigned_role, priority
@@ -1425,7 +1774,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<IdpGroupMapping | null> {
     const existing = await this.getIdpGroupMapping(mappingId);
     if (!existing) return null;
-    await this.pool.query(
+    await this.query(
       `UPDATE idp_group_mappings
        SET idp_group_name = $1, bu_id = $2, team_id = $3, assigned_role = $4, priority = $5
        WHERE mapping_id::text = $6`,
@@ -1442,11 +1791,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async deleteIdpGroupMapping(mappingId: string): Promise<boolean> {
-    const res = await this.pool.query(
+    const res = await this.query(
       'DELETE FROM idp_group_mappings WHERE mapping_id::text = $1',
       [mappingId],
     );
     return (res.rowCount ?? 0) > 0;
+  }
+
+  public async deleteAllIdpGroupMappings(): Promise<void> {
+    await this.query('DELETE FROM idp_group_mappings');
   }
 
   // Issued Keys
@@ -1464,7 +1817,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('k.revoked_at IS NULL AND k.expires_at > NOW()');
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT k.*, u.email AS user_email
        FROM issued_keys k
        LEFT JOIN users u ON u.user_id = k.user_id
@@ -1476,7 +1829,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getIssuedKeyById(keyId: string): Promise<IssuedKey | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT k.*, u.email AS user_email
        FROM issued_keys k
        LEFT JOIN users u ON u.user_id = k.user_id
@@ -1487,7 +1840,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getIssuedKeyByHash(keyHash: string): Promise<IssuedKey | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT k.*, u.email AS user_email
        FROM issued_keys k
        LEFT JOIN users u ON u.user_id = k.user_id
@@ -1499,7 +1852,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async createIssuedKey(input: CreateIssuedKeyRecordInput): Promise<IssuedKey> {
     const keyId = input.keyId ?? crypto.randomUUID();
-    await this.pool.query(
+    await this.query(
       `INSERT INTO issued_keys (
          key_id, user_id, key_prefix, litellm_key_hash, key_alias,
          auth_phase, expires_at, revoked_at, revoked_reason, created_at
@@ -1528,7 +1881,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     reason: string,
     revokedAt = new Date().toISOString(),
   ): Promise<IssuedKey | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `UPDATE issued_keys SET revoked_at = $1::timestamptz, revoked_reason = $2 WHERE key_id::text = $3`,
       [revokedAt, reason, keyId],
     );
@@ -1541,7 +1894,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     reason: string,
     revokedAt = new Date().toISOString(),
   ): Promise<IssuedKey[]> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `UPDATE issued_keys
        SET revoked_at = $1::timestamptz, revoked_reason = $2
        WHERE user_id::text = $3 AND revoked_at IS NULL
@@ -1553,7 +1906,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   // Plane A FinOps Events
   public async insertFinOpsEvent(event: FinOpsEvent): Promise<void> {
-    await this.pool.query(
+    await this.query(
       `INSERT INTO finops_events (
          event_id, request_id, trace_id, event_ts, org_id, bu_id, team_id,
          user_id, user_email, client_surface, requested_model, served_model,
@@ -1641,12 +1994,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const countRes = await this.pool.query(
+    const countRes = await this.query(
       `SELECT COUNT(*)::int AS cnt FROM finops_events ${where}`,
       params,
     );
     const limit = filter?.limit ?? 100;
-    const rowsRes = await this.pool.query(
+    const rowsRes = await this.query(
       `SELECT * FROM finops_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1}`,
       [...params, limit],
     );
@@ -1680,7 +2033,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       map.set(key, prev);
     };
 
-    const monthlyRes = await this.pool.query(
+    const monthlyRes = await this.query(
       `SELECT org_id, bu_id, team_id, user_id,
               SUM(cost_micro_usd)::bigint AS spend_micro,
               COUNT(*)::int AS req_count,
@@ -1699,7 +2052,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       addAgg(monthlyByOrg, String(r.org_id), r);
     }
 
-    const dailyRes = await this.pool.query(
+    const dailyRes = await this.query(
       `SELECT user_id, SUM(cost_micro_usd)::bigint AS spend_micro
        FROM finops_events
        WHERE event_ts >= $1::timestamptz
@@ -1733,7 +2086,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       org_monthly: 'org_id',
     };
     const col = colMap[scope];
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT COALESCE(SUM(cost_micro_usd), 0)::bigint AS spend_micro
        FROM finops_events
        WHERE ${col} = $1 AND event_ts >= $2::timestamptz`,
@@ -1743,7 +2096,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getDailySpendSeries(sinceIso: string): Promise<DailySpendAggregateRow[]> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT TO_CHAR(event_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS usage_date,
               provider,
               SUM(cost_micro_usd)::bigint AS cost_micro,
@@ -1765,7 +2118,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async getModelSpendBreakdown(monthStartIso: string): Promise<ModelSpendAggregateRow[]> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `SELECT served_model AS model_id,
               provider,
               COUNT(*)::int AS req_count,
@@ -1794,7 +2147,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   // Plane B SOC Audit Events
   public async insertSocAuditEvent(event: SocAuditEvent): Promise<void> {
-    await this.pool.query(
+    await this.query(
       `INSERT INTO soc_audit_events (
          audit_id, request_id, trace_id, event_ts, user_email, bu_id, team_id,
          served_model, model_armor_verdict, detected_findings_json,
@@ -1846,12 +2199,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     }
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const countRes = await this.pool.query(
+    const countRes = await this.query(
       `SELECT COUNT(*)::int AS cnt FROM soc_audit_events ${where}`,
       params,
     );
     const limit = filter?.limit ?? 100;
-    const rowsRes = await this.pool.query(
+    const rowsRes = await this.query(
       `SELECT * FROM soc_audit_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1}`,
       [...params, limit],
     );
@@ -1864,7 +2217,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   // OTel Trace Spans
   public async insertTraceSpans(requestId: string, spans: TraceSpan[]): Promise<void> {
     for (const s of spans) {
-      await this.pool.query(
+      await this.query(
         `INSERT INTO trace_spans (
            span_id, trace_id, request_id, parent_span_id, name, service,
            start_offset_ms, duration_ms, status, attributes_json
@@ -1890,7 +2243,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     requestId: string;
     spans: TraceSpan[];
   } | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       'SELECT * FROM trace_spans WHERE trace_id = $1 ORDER BY start_offset_ms ASC',
       [traceId],
     );
@@ -1907,7 +2260,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     dedupKey: string,
     alert: BudgetAlertEvent,
   ): Promise<BudgetAlertEvent | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       `INSERT INTO budget_alerts (
          alert_id, dedup_key, event_ts, scope_type, scope_id, scope_name,
          threshold_pct, actual_pct, spend_usd, effective_limit_usd,
@@ -1946,12 +2299,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`acknowledged = $${params.length}`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    const countRes = await this.pool.query(
+    const countRes = await this.query(
       `SELECT COUNT(*)::int AS cnt FROM budget_alerts ${where}`,
       params,
     );
     const limit = filter?.limit ?? 50;
-    const rowsRes = await this.pool.query(
+    const rowsRes = await this.query(
       `SELECT * FROM budget_alerts ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1}`,
       [...params, limit],
     );
@@ -1962,7 +2315,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent | null> {
-    const res = await this.pool.query(
+    const res = await this.query(
       'UPDATE budget_alerts SET acknowledged = TRUE WHERE alert_id = $1 RETURNING *',
       [alertId],
     );

@@ -154,3 +154,49 @@ export function formatRoleLabel(role: string): string {
       return role;
   }
 }
+
+export function formatIdpProviderLabel(provider: string): string {
+  switch (provider) {
+    case 'gcp_cloud_identity':
+      return 'Google Cloud Identity';
+    case 'entra_id':
+      return 'Microsoft Entra ID';
+    case 'generic_oidc':
+      return 'Generic OIDC SSO';
+    case 'standalone_local':
+    case 'self_serve':
+      return 'Standalone Local (No IdP)';
+    default:
+      return provider;
+  }
+}
+
+export function formatAuthModeLabel(mode: string): string {
+  switch (mode) {
+    case 'gcp_identity':
+      return 'GCP IAP / Identity';
+    case 'oidc_sso':
+      return 'OIDC SSO';
+    case 'local_pilot':
+      return 'Local Pilot';
+    case 'self_serve':
+      return 'Standalone Local';
+    case 'dev_open':
+      return 'Dev Open';
+    default:
+      return mode;
+  }
+}
+
+export function formatSyncModeLabel(mode: string): string {
+  switch (mode) {
+    case 'directory_api_live':
+      return 'Live Directory API';
+    case 'jit_claims_only':
+      return 'JIT Claims Only';
+    case 'standalone_local':
+      return 'Standalone Local';
+    default:
+      return mode;
+  }
+}

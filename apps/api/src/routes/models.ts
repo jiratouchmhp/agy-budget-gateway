@@ -3,9 +3,65 @@ import {
   CreateModelCatalogInputSchema,
   UpdateModelCatalogInputSchema,
   UpdateOpsSettingsInputSchema,
+  isSafeHttpsIssuerUrl,
+  type IdpProvider,
   type ModelCatalogEntry,
+  type OpsCapabilities,
 } from '@agy/shared';
 import { parseOrReply, type AppServices } from './context.js';
+import { resolveOidcClientConfig } from './oidcSso.js';
+
+function getOidcProviderLabel(provider: IdpProvider): string {
+  switch (provider) {
+    case 'gcp_cloud_identity':
+      return 'Google Workspace';
+    case 'entra_id':
+      return 'Microsoft Entra ID';
+    case 'generic_oidc':
+      return 'Corporate SSO';
+    case 'standalone_local':
+    case 'self_serve':
+      return 'Standalone Local';
+  }
+}
+
+export async function buildOpsCapabilities(services: AppServices): Promise<OpsCapabilities> {
+  const [opsSettings, onboardingState, idpConfig, controlPlaneServiceAccountEmail] =
+    await Promise.all([
+      services.repo.getOpsSettings(),
+      services.repo.getOnboardingState(),
+      services.repo.getIdpConfig(),
+      services.idpDirectorySync.getControlPlaneServiceAccountEmail(),
+    ]);
+  const billingExportConfigured = Boolean(
+    (opsSettings.bqBillingExportTable || services.config.bqBillingExportTable || '').trim(),
+  );
+  const oidcCfg = resolveOidcClientConfig(idpConfig, services.config);
+  const oidcSsoReady = Boolean(
+    oidcCfg &&
+      oidcCfg.clientId.length > 0 &&
+      oidcCfg.issuer.length > 0 &&
+      isSafeHttpsIssuerUrl(oidcCfg.issuer),
+  );
+  return {
+    authMode: services.config.authMode,
+    seedMode: services.config.seedMode,
+    enableGatewaySimulator: services.config.enableGatewaySimulator,
+    telemetrySource: services.bqTelemetry.isFinOpsEnabled ? 'bigquery' : 'sql',
+    socViewerEnabled: services.bqTelemetry.isSocEnabled || !services.bqTelemetry.isFinOpsEnabled,
+    billingExportConfigured,
+    selfServeInviteRequired: services.config.selfServeInviteCode.length > 0,
+    selfServeAllowedDomains: services.config.selfServeAllowedDomains,
+    onboardingCompleted: onboardingState.completed,
+    activeIdpProvider: idpConfig.activeProvider,
+    oidcSsoReady,
+    oidcProviderLabel: getOidcProviderLabel(idpConfig.activeProvider),
+    unmappedUserPolicy: idpConfig.unmappedUserPolicy,
+    allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
+    bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
+    controlPlaneServiceAccountEmail,
+  };
+}
 
 function mapMdmProvider(provider: ModelCatalogEntry['provider']): string {
   // Antigravity MDM admin_settings schema uses lowercase provider strings
@@ -46,6 +102,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   });
 
   // -------------------------------------------------------------------------
+  // Runtime Capabilities (public endpoint driving production vs. demo UI)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/v1/ops/capabilities', async () => {
+    return buildOpsCapabilities(services);
+  });
+
+  // -------------------------------------------------------------------------
   // Operations & Guardrail Settings CRUD
   // -------------------------------------------------------------------------
 
@@ -79,6 +143,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
     const enabledModels = models.filter((m) => m.enabled);
     const defaultFlash =
+      enabledModels.find((m) => m.modelId === 'gemini-2.5-flash') ??
       enabledModels.find((m) => m.modelId === 'gemini-3.8-flash') ??
       enabledModels.find((m) => m.tier === 'flash') ??
       enabledModels[0];
@@ -86,6 +151,15 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const flashLiteTier = enabledModels
       .filter((m) => m.tier === 'flash_lite')
       .map((m) => m.modelId);
+    if (enabledModels.some((m) => m.modelId === 'gemini-3.1-flash-lite')) {
+      const idx = flashLiteTier.indexOf('gemini-3.1-flash-lite');
+      if (idx === -1) {
+        flashLiteTier.unshift('gemini-3.1-flash-lite');
+      } else if (idx > 0) {
+        flashLiteTier.splice(idx, 1);
+        flashLiteTier.unshift('gemini-3.1-flash-lite');
+      }
+    }
     const flashTier = enabledModels.filter((m) => m.tier === 'flash').map((m) => m.modelId);
     const proTier = enabledModels
       .filter((m) => m.tier === 'pro' || m.tier === 'frontier')
@@ -128,11 +202,12 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             },
           };
 
-    const mdmConfig = {
-      caCertPath: '/etc/ssl/certs/corp-root-ca.pem',
+    const caCertPath = services.config.corpCaCertPath.trim();
+    const mdmConfig: Record<string, unknown> = {
+      ...(caCertPath ? { caCertPath } : {}),
       gateway: gatewayConfig,
       models: {
-        defaultModelId: defaultFlash?.modelId ?? 'gemini-3.8-flash',
+        defaultModelId: defaultFlash?.modelId ?? 'gemini-2.5-flash',
         list: modelList,
         tiers: {
           flashLite: flashLiteTier,

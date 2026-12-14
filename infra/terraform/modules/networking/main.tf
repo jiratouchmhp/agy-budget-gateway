@@ -30,7 +30,13 @@ resource "google_compute_subnetwork" "agy_subnet" {
 }
 
 # Required by Regional Internal HTTPS Application Load Balancers (INTERNAL_MANAGED)
+moved {
+  from = google_compute_subnetwork.proxy_only_subnet
+  to   = google_compute_subnetwork.proxy_only_subnet[0]
+}
+
 resource "google_compute_subnetwork" "proxy_only_subnet" {
+  count         = var.enable_internal_alb ? 1 : 0
   project       = var.project_id
   name          = "agy-alb-proxy-only-${var.environment}"
   ip_cidr_range = var.proxy_only_subnet_cidr
@@ -99,7 +105,13 @@ resource "google_compute_firewall" "allow_iap_ssh" {
 # Routes Antigravity inference traffic (/v1beta/*, /v1beta1/*, /v1beta:*, /v1/*)
 # to LiteLLM OSS Gateway and Control Plane API / Admin UI (/api/*, /) to the
 # Control Plane service.
+moved {
+  from = google_compute_region_network_endpoint_group.gateway_neg
+  to   = google_compute_region_network_endpoint_group.gateway_neg[0]
+}
+
 resource "google_compute_region_network_endpoint_group" "gateway_neg" {
+  count                 = var.enable_internal_alb ? 1 : 0
   project               = var.project_id
   name                  = "agy-gateway-neg-${var.environment}"
   region                = var.region
@@ -110,7 +122,13 @@ resource "google_compute_region_network_endpoint_group" "gateway_neg" {
   }
 }
 
+moved {
+  from = google_compute_region_network_endpoint_group.control_plane_neg
+  to   = google_compute_region_network_endpoint_group.control_plane_neg[0]
+}
+
 resource "google_compute_region_network_endpoint_group" "control_plane_neg" {
+  count                 = var.enable_internal_alb ? 1 : 0
   project               = var.project_id
   name                  = "agy-control-plane-neg-${var.environment}"
   region                = var.region
@@ -121,7 +139,13 @@ resource "google_compute_region_network_endpoint_group" "control_plane_neg" {
   }
 }
 
+moved {
+  from = google_compute_region_backend_service.gateway_backend
+  to   = google_compute_region_backend_service.gateway_backend[0]
+}
+
 resource "google_compute_region_backend_service" "gateway_backend" {
+  count                 = var.enable_internal_alb ? 1 : 0
   project               = var.project_id
   name                  = "agy-gateway-backend-${var.environment}"
   region                = var.region
@@ -129,11 +153,17 @@ resource "google_compute_region_backend_service" "gateway_backend" {
   protocol              = "HTTP"
 
   backend {
-    group = google_compute_region_network_endpoint_group.gateway_neg.id
+    group = google_compute_region_network_endpoint_group.gateway_neg[0].id
   }
 }
 
+moved {
+  from = google_compute_region_backend_service.control_plane_backend
+  to   = google_compute_region_backend_service.control_plane_backend[0]
+}
+
 resource "google_compute_region_backend_service" "control_plane_backend" {
+  count                 = var.enable_internal_alb ? 1 : 0
   project               = var.project_id
   name                  = "agy-control-plane-backend-${var.environment}"
   region                = var.region
@@ -141,32 +171,124 @@ resource "google_compute_region_backend_service" "control_plane_backend" {
   protocol              = "HTTP"
 
   backend {
-    group = google_compute_region_network_endpoint_group.control_plane_neg.id
+    group = google_compute_region_network_endpoint_group.control_plane_neg[0].id
   }
 }
 
+locals {
+  gateway_hostname       = split(":", split("/", replace(replace(var.gateway_public_url, "https://", ""), "http://", ""))[0])[0]
+  control_plane_hostname = split(":", split("/", replace(replace(var.control_plane_public_url, "https://", ""), "http://", ""))[0])[0]
+  distinct_hostnames     = local.gateway_hostname != local.control_plane_hostname
+}
+
+moved {
+  from = google_compute_region_url_map.internal_alb
+  to   = google_compute_region_url_map.internal_alb[0]
+}
+
 resource "google_compute_region_url_map" "internal_alb" {
+  count           = var.enable_internal_alb ? 1 : 0
   project         = var.project_id
   name            = "agy-internal-alb-${var.environment}"
   region          = var.region
-  default_service = google_compute_region_backend_service.control_plane_backend.id
+  default_service = google_compute_region_backend_service.control_plane_backend[0].id
+
+  dynamic "host_rule" {
+    for_each = local.distinct_hostnames ? [1] : []
+    content {
+      hosts        = [local.gateway_hostname]
+      path_matcher = "gateway-routes"
+    }
+  }
+
+  dynamic "host_rule" {
+    for_each = local.distinct_hostnames ? [1] : []
+    content {
+      hosts        = [local.control_plane_hostname]
+      path_matcher = "control-plane-routes"
+    }
+  }
 
   host_rule {
     hosts        = ["*"]
     path_matcher = "agy-routes"
   }
 
+  dynamic "path_matcher" {
+    for_each = local.distinct_hostnames ? [1] : []
+    content {
+      name            = "gateway-routes"
+      default_service = google_compute_region_backend_service.gateway_backend[0].id
+
+      # Native Google GenAI, OpenAI-compatible, model discovery (/models), chat, key & health routes -> LiteLLM Gateway
+      route_rules {
+        priority = 10
+        service  = google_compute_region_backend_service.gateway_backend[0].id
+
+        match_rules {
+          prefix_match = "/v1beta/"
+        }
+        match_rules {
+          prefix_match = "/v1beta1/"
+        }
+        match_rules {
+          prefix_match = "/v1beta:"
+        }
+        match_rules {
+          prefix_match = "/v1/"
+        }
+        match_rules {
+          prefix_match = "/models"
+        }
+        match_rules {
+          prefix_match = "/chat/"
+        }
+        match_rules {
+          prefix_match = "/key/"
+        }
+        match_rules {
+          prefix_match = "/v1internal:"
+        }
+        match_rules {
+          prefix_match = "/health/"
+        }
+      }
+    }
+  }
+
+  dynamic "path_matcher" {
+    for_each = local.distinct_hostnames ? [1] : []
+    content {
+      name            = "control-plane-routes"
+      default_service = google_compute_region_backend_service.control_plane_backend[0].id
+
+      route_rules {
+        priority = 10
+        service  = google_compute_region_backend_service.control_plane_backend[0].id
+
+        match_rules {
+          prefix_match = "/api/"
+        }
+        match_rules {
+          prefix_match = "/healthz"
+        }
+        match_rules {
+          prefix_match = "/"
+        }
+      }
+    }
+  }
+
   path_matcher {
     name            = "agy-routes"
-    default_service = google_compute_region_backend_service.control_plane_backend.id
+    default_service = google_compute_region_backend_service.control_plane_backend[0].id
 
-    # Native Google GenAI (/v1beta/*, /v1beta1/*, /v1beta:*) & OpenAI-compatible (/v1/*)
-    # inference routes -> LiteLLM Gateway.
+    # Fallback host matcher covering all Gateway inference/key/model endpoints -> LiteLLM Gateway.
     # Uses route_rules (prefix_match) because GCP path_rule only permits `*` after `/`,
     # which would reject `/v1beta:*` custom-method paths on Regional Internal ALBs.
     route_rules {
       priority = 10
-      service  = google_compute_region_backend_service.gateway_backend.id
+      service  = google_compute_region_backend_service.gateway_backend[0].id
 
       match_rules {
         prefix_match = "/v1beta/"
@@ -180,15 +302,30 @@ resource "google_compute_region_url_map" "internal_alb" {
       match_rules {
         prefix_match = "/v1/"
       }
+      match_rules {
+        prefix_match = "/models"
+      }
+      match_rules {
+        prefix_match = "/chat/"
+      }
+      match_rules {
+        prefix_match = "/key/"
+      }
+      match_rules {
+        prefix_match = "/v1internal:"
+      }
     }
 
-    # Control Plane REST API (/api/*) & compiled React Admin UI (/) -> Control Plane
+    # Control Plane REST API (/api/*), /healthz & compiled React Admin UI (/) -> Control Plane
     route_rules {
       priority = 20
-      service  = google_compute_region_backend_service.control_plane_backend.id
+      service  = google_compute_region_backend_service.control_plane_backend[0].id
 
       match_rules {
         prefix_match = "/api/"
+      }
+      match_rules {
+        prefix_match = "/healthz"
       }
       match_rules {
         prefix_match = "/"
@@ -201,8 +338,8 @@ resource "google_compute_region_url_map" "internal_alb" {
 # Optional Self-Signed Internal Root CA & Regional SSL Certificate (Argolis/Demo)
 # ------------------------------------------------------------------------------
 locals {
-  create_self_signed_cert      = var.create_self_signed_internal_cert && var.internal_alb_ssl_certificate_id == ""
-  has_internal_alb_ssl_cert    = var.internal_alb_ssl_certificate_id != "" || local.create_self_signed_cert
+  create_self_signed_cert      = var.enable_internal_alb && var.create_self_signed_internal_cert && var.internal_alb_ssl_certificate_id == ""
+  has_internal_alb_ssl_cert    = var.enable_internal_alb && (var.internal_alb_ssl_certificate_id != "" || local.create_self_signed_cert)
   effective_ssl_certificate_id = var.internal_alb_ssl_certificate_id != "" ? var.internal_alb_ssl_certificate_id : try(google_compute_region_ssl_certificate.self_signed_internal[0].id, "")
 }
 
@@ -241,13 +378,10 @@ resource "tls_private_key" "internal_alb" {
 resource "tls_cert_request" "internal_alb" {
   count           = local.create_self_signed_cert ? 1 : 0
   private_key_pem = tls_private_key.internal_alb[0].private_key_pem
-  dns_names = [
-    "agy-gateway.corp.internal",
-    "ai-portal.corp.internal",
-  ]
+  dns_names       = distinct([local.gateway_hostname, local.control_plane_hostname])
 
   subject {
-    common_name  = "agy-gateway.corp.internal"
+    common_name  = local.gateway_hostname
     organization = "Antigravity Enterprise Governance"
   }
 }
@@ -302,13 +436,23 @@ resource "google_compute_address" "internal_alb_ip" {
   purpose      = "GCE_ENDPOINT"
 }
 
+resource "google_compute_region_ssl_policy" "internal_alb" {
+  count           = local.has_internal_alb_ssl_cert ? 1 : 0
+  project         = var.project_id
+  name            = "agy-internal-ssl-policy-${var.environment}"
+  region          = var.region
+  profile         = "MODERN"
+  min_tls_version = "TLS_1_2"
+}
+
 resource "google_compute_region_target_https_proxy" "internal_alb" {
   count            = local.has_internal_alb_ssl_cert ? 1 : 0
   project          = var.project_id
   name             = "agy-internal-https-proxy-${var.environment}"
   region           = var.region
-  url_map          = google_compute_region_url_map.internal_alb.id
+  url_map          = google_compute_region_url_map.internal_alb[0].id
   ssl_certificates = [local.effective_ssl_certificate_id]
+  ssl_policy       = google_compute_region_ssl_policy.internal_alb[0].id
 }
 
 resource "google_compute_forwarding_rule" "internal_alb" {

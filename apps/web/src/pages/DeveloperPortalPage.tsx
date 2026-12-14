@@ -4,8 +4,11 @@ import type {
   HierarchyTreeResponse,
   IssueKeyResponse,
   IssuedKey,
+  OpsCapabilities,
   OpsSettings,
   OrgNode,
+  PortalWhoAmIResponse,
+  PublicTeamOption,
   TeamNode,
   TokenExchangeResponse,
   UserNode,
@@ -13,28 +16,36 @@ import type {
 import {
   Check,
   Copy,
+  Download,
   KeyRound,
   PlusCircle,
   RefreshCw,
   ShieldCheck,
   Terminal,
+  UserPlus,
 } from 'lucide-react';
 import {
+  ApiError,
   exchangeOidcToken,
+  getAuthTeams,
   getHierarchy,
   getIssuedKeys,
+  getMdmConfig,
   getOpsSettings,
+  getPortalWhoAmI,
   issuePersonalKey,
   revokePersonalKey,
+  selfEnrollDeveloper,
 } from '../api/client';
 import { BudgetBar } from '../components/BudgetBar';
-import { ErrorBanner, LoadingLedger } from '../components/PageState';
+import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { BudgetStatusTag, StatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
 import { TopUpDrawer, type TopUpDrawerTarget } from '../components/TopUpDrawer';
 import {
   formatCurrency,
   formatDateTime,
+  formatIdpProviderLabel,
   formatPercent,
   formatRoleLabel,
 } from '../utils/format';
@@ -48,12 +59,28 @@ interface FlattenedUser {
   org: OrgNode;
 }
 
-export function DeveloperPortalPage() {
+interface DeveloperPortalPageProps {
+  capabilities?: OpsCapabilities | null;
+  initialWhoAmI?: PortalWhoAmIResponse | null;
+  onEnrolled?: () => Promise<void> | void;
+}
+
+export function DeveloperPortalPage({
+  capabilities,
+  initialWhoAmI,
+  onEnrolled,
+}: DeveloperPortalPageProps) {
   const { pushToast } = useToast();
   const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
   const [opsSettings, setOpsSettings] = useState<OpsSettings | null>(null);
+  const [whoami, setWhoami] = useState<PortalWhoAmIResponse | null>(initialWhoAmI ?? null);
+  const [publicTeams, setPublicTeams] = useState<PublicTeamOption[]>([]);
+  const [enrollTeamId, setEnrollTeamId] = useState(initialWhoAmI?.defaultTeamId ?? '');
+  const [enrolling, setEnrolling] = useState(false);
+  const [downloadingMdm, setDownloadingMdm] = useState(false);
+  const [downloadingPhase2Mdm, setDownloadingPhase2Mdm] = useState(false);
   const [userKeys, setUserKeys] = useState<IssuedKey[]>([]);
-  const [selectedUserId, setSelectedUserId] = useState('');
+  const [selectedUserId, setSelectedUserId] = useState(initialWhoAmI?.user?.userId ?? '');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -70,18 +97,52 @@ export function DeveloperPortalPage() {
   const [exchanging, setExchanging] = useState(false);
   const [brokerResult, setBrokerResult] = useState<TokenExchangeResponse | null>(null);
   const [copiedBroker, setCopiedBroker] = useState(false);
+  const [copiedHelperCmd, setCopiedHelperCmd] = useState(false);
 
   // Request Top-Up Drawer
   const [topUpTarget, setTopUpTarget] = useState<TopUpDrawerTarget | null>(null);
 
-  const loadHierarchy = useCallback(async (silent = false) => {
+  const isDemoSeed = capabilities?.seedMode === 'demo';
+
+  const loadHierarchy = useCallback(async (silent = false, forceSelectUserId?: string) => {
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const [h, ops] = await Promise.all([getHierarchy(), getOpsSettings().catch(() => null)]);
+      const [who, teamsList] = await Promise.all([
+        getPortalWhoAmI().catch(() => null),
+        getAuthTeams().catch(() => []),
+      ]);
+      if (who) {
+        setWhoami(who);
+        if (who.defaultTeamId) {
+          setEnrollTeamId((prev) => prev || who.defaultTeamId || '');
+        }
+      }
+      if (teamsList.length > 0) {
+        setPublicTeams(teamsList);
+        setEnrollTeamId((prev) => prev || teamsList[0].teamId);
+      }
+
+      const isUnenrolledIap = Boolean(who?.authenticated && who.authSource === 'iap' && !who.user);
+      if (isUnenrolledIap) {
+        setTree(null);
+        return;
+      }
+
+      const [h, ops] = await Promise.all([
+        getHierarchy(),
+        getOpsSettings().catch(() => null),
+      ]);
       setTree(h);
       if (ops) setOpsSettings(ops);
       setSelectedUserId((prev) => {
+        if (forceSelectUserId) return forceSelectUserId;
+        if (who?.authenticated && who.user) {
+          if (who.user.role === 'developer' || !isDemoSeed) {
+            return who.user.userId;
+          }
+          if (!prev) return who.user.userId;
+        }
         if (prev) return prev;
         const users: UserNode[] = [];
         for (const org of h.organizations) {
@@ -96,11 +157,15 @@ export function DeveloperPortalPage() {
         return preferred?.userId ?? '';
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load Developer Portal');
+      if (err instanceof ApiError && err.code === 'USER_NOT_ENROLLED') {
+        setTree(null);
+      } else {
+        setError(err instanceof Error ? err.message : 'Failed to load Developer Portal');
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isDemoSeed]);
 
   useEffect(() => {
     void loadHierarchy(false);
@@ -139,10 +204,87 @@ export function DeveloperPortalPage() {
     return list;
   }, [tree]);
 
+  const availableTeams = useMemo<Array<{ teamId: string; teamName: string; buName: string }>>(() => {
+    if (tree) {
+      const teams: Array<{ teamId: string; teamName: string; buName: string }> = [];
+      for (const org of tree.organizations) {
+        for (const bu of org.businessUnits) {
+          for (const team of bu.teams) {
+            if (team.active) {
+              teams.push({ teamId: team.teamId, teamName: team.name, buName: bu.name });
+            }
+          }
+        }
+      }
+      if (teams.length > 0) return teams;
+    }
+    return publicTeams.map((t) => ({ teamId: t.teamId, teamName: t.name, buName: t.buName }));
+  }, [tree, publicTeams]);
+
   const currentCtx = useMemo(
     () => flatUsers.find((f) => f.user.userId === selectedUserId) ?? flatUsers[0] ?? null,
     [flatUsers, selectedUserId],
   );
+
+  async function handleSelfEnroll() {
+    setEnrolling(true);
+    try {
+      const targetTeamId = enrollTeamId || whoami?.defaultTeamId || availableTeams[0]?.teamId;
+      const res = await selfEnrollDeveloper({
+        ...(targetTeamId ? { teamId: targetTeamId } : {}),
+      });
+      await onEnrolled?.();
+      await loadHierarchy(true, res.user.userId);
+      await loadUserKeys(res.user.userId);
+      pushToast({
+        variant: 'success',
+        title: res.created ? 'Developer account enrolled' : 'Account already registered',
+        description: res.created
+          ? `Signed in as ${res.user.email} ($100/mo, $25/day default quota). You can now mint personal keys.`
+          : `Selected existing account for ${res.user.email}.`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Self-enrollment failed',
+        description: err instanceof Error ? err.message : 'Unable to enroll developer account',
+      });
+    } finally {
+      setEnrolling(false);
+    }
+  }
+
+  async function handleDownloadMdmConfig(phase: 'phase1' | 'phase2' = 'phase1') {
+    if (phase === 'phase1') setDownloadingMdm(true);
+    else setDownloadingPhase2Mdm(true);
+    try {
+      const cfg = await getMdmConfig(phase);
+      const blob = new Blob([`${JSON.stringify(cfg, null, 2)}\n`], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = phase === 'phase1' ? 'admin_settings.json' : 'admin_settings.phase2.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      pushToast({
+        variant: 'success',
+        title: `Downloaded ${a.download}`,
+        description: `${phase === 'phase1' ? 'Phase 1' : 'Phase 2 Loopback'} MDM configuration fetched live from Control Plane.`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Download failed',
+        description:
+          err instanceof Error ? err.message : `Unable to fetch /api/v1/ops/mdm-config/${phase}`,
+      });
+    } finally {
+      if (phase === 'phase1') setDownloadingMdm(false);
+      else setDownloadingPhase2Mdm(false);
+    }
+  }
 
   async function handleGeneratePhase1Key(e: React.FormEvent) {
     e.preventDefault();
@@ -221,38 +363,134 @@ export function DeveloperPortalPage() {
     }
   }
 
-  if (loading && !tree) return <LoadingLedger rows={5} />;
-  if (error && !tree) return <ErrorBanner message={error} onRetry={() => void loadHierarchy(false)} />;
-  if (!tree || !currentCtx) return null;
+  const showIapEnrollBanner = Boolean(
+    whoami?.authenticated && whoami.authSource === 'iap' && !whoami.user && whoami.email,
+  );
 
+  if (loading && !tree && !showIapEnrollBanner) return <LoadingLedger rows={5} />;
+  if (error && !tree && !showIapEnrollBanner) {
+    return <ErrorBanner message={error} onRetry={() => void loadHierarchy(false)} />;
+  }
+
+  const iapEnrollBanner = showIapEnrollBanner ? (
+    <section
+      data-testid="iap-self-enroll-banner"
+      className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/60 p-4"
+    >
+      <div className="flex items-start gap-3">
+        <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-accent-border bg-surface text-accent">
+          <UserPlus className="h-4 w-4" />
+        </span>
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusTag label="Google IAP" tone="cobalt" />
+            <span className="text-xs font-semibold tracking-wide text-ink-secondary uppercase">
+              Self-Serve Developer Enrollment
+            </span>
+          </div>
+          <p className="mt-1 text-sm font-medium text-ink-primary">
+            Signed in via Google IAP as{' '}
+            <code className="font-mono-tabular font-semibold text-accent">{whoami?.email}</code> —
+            Enroll your developer account to track your own budget and mint personal keys
+          </p>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2.5">
+        {availableTeams.length > 0 ? (
+          <select
+            id="portal-enroll-team-select"
+            data-testid="portal-enroll-team-select"
+            aria-label="Select team for self-enrollment"
+            value={enrollTeamId || availableTeams[0].teamId}
+            onChange={(e) => setEnrollTeamId(e.target.value)}
+            className="ledger-input w-56 py-1.5 text-xs"
+          >
+            {availableTeams.map((t) => (
+              <option key={t.teamId} value={t.teamId}>
+                {t.teamName} ({t.buName})
+              </option>
+            ))}
+          </select>
+        ) : null}
+        <button
+          type="button"
+          id="btn-self-enroll"
+          data-testid="btn-self-enroll"
+          disabled={enrolling}
+          onClick={() => void handleSelfEnroll()}
+          className="ledger-btn-primary py-2 text-xs"
+        >
+          <UserPlus className="h-3.5 w-3.5" />
+          {enrolling ? 'Enrolling…' : 'Enroll My Account'}
+        </button>
+      </div>
+    </section>
+  ) : null;
+
+  if (!currentCtx) {
+    return showIapEnrollBanner ? (
+      <div className="space-y-6" data-testid="developer-portal-page">
+        {iapEnrollBanner}
+      </div>
+    ) : (
+      <div className="ledger-surface" data-testid="developer-portal-page">
+        <EmptyState
+          title="No developer profile provisioned yet"
+          description="Ask an Org Admin to complete the 4-Step Setup Wizard or provision your account before minting personal virtual keys."
+        />
+      </div>
+    );
+  }
+
+  const showDemoPersonaSelector = isDemoSeed && whoami?.user?.role !== 'developer';
   const gatewayUrl = opsSettings?.gatewayPublicHost ?? 'https://agy-gateway.corp.internal';
+  const controlPlaneUrl =
+    opsSettings?.controlPlaneHost ??
+    (typeof window !== 'undefined' ? window.location.origin : 'https://ai-portal.corp.internal');
   const activeKeyToken = issuedResult?.apiKey ?? 'sk-agy-xxxxxxxxxxxxxxxxxxxxxxxx';
+  const phase2LaunchCommand = [
+    `AGY_CONTROL_PLANE_URL="${controlPlaneUrl}" \\`,
+    `AGY_REMOTE_GATEWAY_URL="${gatewayUrl}" \\`,
+    `python3 client/loopback_helper/agy_auth_helper.py`,
+  ].join('\n');
 
   const setupCommands: Record<SetupOsTab, { label: string; note: string; code: string }> = {
     unix: {
       label: 'macOS / Linux',
       note: 'Works for Antigravity App, CLI, and VS Code extension (reads MDM admin_settings.json automatically).',
       code: `# Persist personal key in shell profile (~/.zshrc or ~/.bashrc)
-export AGY_LLM_GATEWAY_API_KEY="${activeKeyToken}"
 export AGY_LLM_GATEWAY_URL="${gatewayUrl}"
+export AGY_LLM_GATEWAY_API_KEY="${activeKeyToken}"
+export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
+export AGY_LLM_GATEWAY_MODELS="gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"
+export AGY_LLM_GATEWAY_TIER_FLASH_LITE="gemini-3.1-flash-lite"
 
 # Verify connectivity via Antigravity CLI
-agy -p "Explain binary search in Go"`,
+agy models && agy --model gemini-2.5-flash -p "Explain binary search in Go"`,
     },
     windows: {
       label: 'Windows PowerShell',
       note: 'Sets user-scoped environment variables without admin elevation.',
-      code: `[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_API_KEY", "${activeKeyToken}", "User")
-[Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_URL", "${gatewayUrl}", "User")
+      code: `$env:AGY_LLM_GATEWAY_URL = "${gatewayUrl}"
+$env:AGY_LLM_GATEWAY_API_KEY = "${activeKeyToken}"
+$env:AGY_LLM_GATEWAY_WIRE_PROTOCOL = "genai"
+$env:AGY_LLM_GATEWAY_MODELS = "gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash"
+$env:AGY_LLM_GATEWAY_TIER_FLASH_LITE = "gemini-3.1-flash-lite"
 
-# Restart terminal or IDE to pick up the new key`,
+# Verify connectivity via Antigravity CLI
+agy models
+agy --model gemini-2.5-flash -p "Explain binary search in Go"`,
     },
     jetbrains: {
       label: 'JetBrains ACP',
       note: 'JetBrains IDEs & Zed (ACP 1.3.0+) ignore ~/.antigravity/settings.json — pass env vars in the IDE Agent Server settings.',
       code: `# JetBrains Settings → Tools → AI / ACP Agents → Antigravity → Environment Variables:
-AGY_LLM_GATEWAY_API_KEY=${activeKeyToken}
 AGY_LLM_GATEWAY_URL=${gatewayUrl}
+AGY_LLM_GATEWAY_API_KEY=${activeKeyToken}
+AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai
+AGY_LLM_GATEWAY_MODELS=gemini-2.5-flash,gemini-2.5-pro,gemini-3.1-flash-lite,gemini-3.8-flash
+AGY_LLM_GATEWAY_TIER_FLASH_LITE=gemini-3.1-flash-lite
 
 # Note: ACP requires wireProtocol "genai" (pinned in MDM admin_settings.json).`,
     },
@@ -260,6 +498,7 @@ AGY_LLM_GATEWAY_URL=${gatewayUrl}
 
   return (
     <div className="space-y-6" data-testid="developer-portal-page">
+      {iapEnrollBanner}
       {/* SSO Identity & Persona Switch Strip */}
       <section className="ledger-surface flex flex-wrap items-center justify-between gap-4 p-4">
         <div className="flex flex-wrap items-center gap-3">
@@ -276,13 +515,26 @@ AGY_LLM_GATEWAY_URL=${gatewayUrl}
                 {currentCtx.user.displayName}
               </span>
               <StatusTag
-                label={
-                  currentCtx.user.idpProvider === 'entra_id'
-                    ? 'Entra ID SSO'
-                    : 'GCP Cloud Identity SSO'
+                label={formatIdpProviderLabel(currentCtx.user.idpProvider)}
+                tone={
+                  currentCtx.user.idpProvider === 'standalone_local' ||
+                  currentCtx.user.idpProvider === 'self_serve'
+                    ? 'neutral'
+                    : currentCtx.user.idpProvider === 'gcp_cloud_identity'
+                      ? 'healthy'
+                      : 'cobalt'
                 }
-                tone="cobalt"
               />
+              {whoami?.authenticated &&
+              whoami.authSource === 'iap' &&
+              whoami.user?.userId === currentCtx.user.userId ? (
+                <StatusTag label="Google IAP" tone="healthy" />
+              ) : null}
+              {whoami?.authenticated &&
+              whoami.authSource === 'session' &&
+              whoami.user?.userId === currentCtx.user.userId ? (
+                <StatusTag label="Session Auth" tone="healthy" />
+              ) : null}
               <BudgetStatusTag status={currentCtx.user.status} />
             </div>
             <p className="font-mono-tabular text-[11.5px] text-ink-muted">
@@ -293,22 +545,26 @@ AGY_LLM_GATEWAY_URL=${gatewayUrl}
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <label htmlFor="portal-persona-select" className="text-xs font-medium text-ink-muted">
-            Preview as:
-          </label>
-          <select
-            id="portal-persona-select"
-            data-testid="portal-persona-select"
-            value={selectedUserId}
-            onChange={(e) => setSelectedUserId(e.target.value)}
-            className="ledger-input w-56 py-1.5 text-xs"
-          >
-            {flatUsers.map((item) => (
-              <option key={item.user.userId} value={item.user.userId}>
-                {item.user.displayName} ({item.team.name})
-              </option>
-            ))}
-          </select>
+          {showDemoPersonaSelector ? (
+            <>
+              <label htmlFor="portal-persona-select" className="text-xs font-medium text-ink-muted">
+                Preview as:
+              </label>
+              <select
+                id="portal-persona-select"
+                data-testid="portal-persona-select"
+                value={selectedUserId}
+                onChange={(e) => setSelectedUserId(e.target.value)}
+                className="ledger-input w-56 py-1.5 text-xs"
+              >
+                {flatUsers.map((item) => (
+                  <option key={item.user.userId} value={item.user.userId}>
+                    {item.user.displayName} ({item.team.name})
+                  </option>
+                ))}
+              </select>
+            </>
+          ) : null}
           <button
             type="button"
             id="portal-request-topup-btn"
@@ -548,23 +804,36 @@ AGY_LLM_GATEWAY_URL=${gatewayUrl}
                   </button>
                 ))}
               </div>
-              <button
-                type="button"
-                id="btn-copy-setup-cmd"
-                onClick={() => {
-                  void navigator.clipboard.writeText(setupCommands[setupOs].code);
-                  setCopiedCmd(true);
-                  window.setTimeout(() => setCopiedCmd(false), 1800);
-                }}
-                className="ledger-btn-secondary px-2 py-1 text-[11px]"
-              >
-                {copiedCmd ? (
-                  <Check className="h-3 w-3 text-status-healthy" />
-                ) : (
-                  <Copy className="h-3 w-3" />
-                )}
-                {copiedCmd ? 'Copied' : 'Copy Command'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  id="btn-download-mdm-json"
+                  data-testid="btn-download-mdm-json"
+                  disabled={downloadingMdm}
+                  onClick={() => void handleDownloadMdmConfig('phase1')}
+                  className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                >
+                  <Download className="h-3 w-3" />
+                  {downloadingMdm ? 'Downloading…' : 'Download admin_settings.json'}
+                </button>
+                <button
+                  type="button"
+                  id="btn-copy-setup-cmd"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(setupCommands[setupOs].code);
+                    setCopiedCmd(true);
+                    window.setTimeout(() => setCopiedCmd(false), 1800);
+                  }}
+                  className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                >
+                  {copiedCmd ? (
+                    <Check className="h-3 w-3 text-status-healthy" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  {copiedCmd ? 'Copied' : 'Copy Command'}
+                </button>
+              </div>
             </div>
             <div className="bg-[#FCFBF9] p-3.5">
               <p className="mb-2 text-[11.5px] text-ink-secondary">{setupCommands[setupOs].note}</p>
@@ -656,93 +925,150 @@ AGY_LLM_GATEWAY_URL=${gatewayUrl}
             </p>
           </div>
 
-          <button
-            type="button"
-            id="btn-test-phase2-broker"
-            data-testid="btn-test-phase2-broker"
-            disabled={exchanging || currentCtx.user.userStatus !== 'active'}
-            onClick={() => void handleTestPhase2Exchange()}
-            className="ledger-btn-primary w-full py-2.5"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${exchanging ? 'animate-spin' : ''}`} />
-            {exchanging
-              ? 'Exchanging OIDC Token…'
-              : 'Test Local Loopback Token Broker (Mint 4h Key)'}
-          </button>
+          {isDemoSeed ? (
+            <>
+              <button
+                type="button"
+                id="btn-test-phase2-broker"
+                data-testid="btn-test-phase2-broker"
+                disabled={exchanging || currentCtx.user.userStatus !== 'active'}
+                onClick={() => void handleTestPhase2Exchange()}
+                className="ledger-btn-primary w-full py-2.5"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${exchanging ? 'animate-spin' : ''}`} />
+                {exchanging
+                  ? 'Exchanging OIDC Token…'
+                  : 'Test Local Loopback Token Broker (Mint 4h Key)'}
+              </button>
 
-          {brokerResult ? (
-            <div
-              data-testid="portal-broker-result"
-              className="space-y-3 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF]/60 p-4 text-xs"
-            >
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-[#1D4ED8]">
-                  Ephemeral 4-Hour Key Active (Memory-Only)
-                </span>
-                <span className="font-mono-tabular text-[11px] font-semibold text-[#1D4ED8]">
-                  TTL {brokerResult.ttlSeconds.toLocaleString()}s
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <code className="flex-1 truncate rounded border border-border bg-surface px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-ink-primary">
-                  {brokerResult.ephemeralKey}
-                </code>
-                <button
-                  type="button"
-                  id="btn-copy-broker-key"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(brokerResult.ephemeralKey);
-                    setCopiedBroker(true);
-                    window.setTimeout(() => setCopiedBroker(false), 1800);
-                  }}
-                  className="ledger-btn-secondary shrink-0 px-2.5 py-1.5 text-xs"
+              {brokerResult ? (
+                <div
+                  data-testid="portal-broker-result"
+                  className="space-y-3 rounded-lg border border-[#BFDBFE] bg-[#EFF6FF]/60 p-4 text-xs"
                 >
-                  {copiedBroker ? (
-                    <Check className="h-3.5 w-3.5 text-status-healthy" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  {copiedBroker ? 'Copied' : 'Copy'}
-                </button>
-              </div>
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[#1D4ED8]">
+                      Ephemeral 4-Hour Key Active (Memory-Only)
+                    </span>
+                    <span className="font-mono-tabular text-[11px] font-semibold text-[#1D4ED8]">
+                      TTL {brokerResult.ttlSeconds.toLocaleString()}s
+                    </span>
+                  </div>
 
-              <dl className="grid grid-cols-2 gap-2 border-t border-[#BFDBFE]/70 pt-2.5 font-mono-tabular text-[11px]">
-                <div>
-                  <dt className="text-ink-muted">Resolved Org / BU</dt>
-                  <dd className="font-medium text-ink-primary">
-                    {brokerResult.hierarchy.orgId} / {brokerResult.hierarchy.buId}
-                  </dd>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 truncate rounded border border-border bg-surface px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-ink-primary">
+                      {brokerResult.ephemeralKey}
+                    </code>
+                    <button
+                      type="button"
+                      id="btn-copy-broker-key"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(brokerResult.ephemeralKey);
+                        setCopiedBroker(true);
+                        window.setTimeout(() => setCopiedBroker(false), 1800);
+                      }}
+                      className="ledger-btn-secondary shrink-0 px-2.5 py-1.5 text-xs"
+                    >
+                      {copiedBroker ? (
+                        <Check className="h-3.5 w-3.5 text-status-healthy" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      {copiedBroker ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+
+                  <dl className="grid grid-cols-2 gap-2 border-t border-[#BFDBFE]/70 pt-2.5 font-mono-tabular text-[11px]">
+                    <div>
+                      <dt className="text-ink-muted">Resolved Org / BU</dt>
+                      <dd className="font-medium text-ink-primary">
+                        {brokerResult.hierarchy.orgId} / {brokerResult.hierarchy.buId}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-ink-muted">Resolved Team</dt>
+                      <dd className="font-medium text-ink-primary">
+                        {brokerResult.hierarchy.teamId}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-ink-muted">Key Prefix</dt>
+                      <dd className="font-medium text-ink-primary">{brokerResult.keyPrefix}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-ink-muted">Expires At</dt>
+                      <dd className="font-medium text-ink-primary">
+                        {formatDateTime(brokerResult.expiresAt)}
+                      </dd>
+                    </div>
+                  </dl>
                 </div>
-                <div>
-                  <dt className="text-ink-muted">Resolved Team</dt>
-                  <dd className="font-medium text-ink-primary">
-                    {brokerResult.hierarchy.teamId}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-ink-muted">Key Prefix</dt>
-                  <dd className="font-medium text-ink-primary">{brokerResult.keyPrefix}</dd>
-                </div>
-                <div>
-                  <dt className="text-ink-muted">Expires At</dt>
-                  <dd className="font-medium text-ink-primary">
-                    {formatDateTime(brokerResult.expiresAt)}
-                  </dd>
-                </div>
-              </dl>
+              ) : null}
+            </>
+          ) : (
+            <div
+              data-testid="portal-phase2-prod-instructions"
+              className="space-y-3 rounded-lg border border-border bg-surface p-3.5 text-xs"
+            >
+              <p className="font-semibold text-ink-primary">
+                Workstation Setup (OIDC Loopback Helper)
+              </p>
+              <ol className="list-decimal space-y-1.5 pl-4 leading-relaxed text-ink-secondary">
+                <li>
+                  Install the Phase 2 MDM profile pointing Antigravity to{' '}
+                  <code className="font-mono-tabular text-ink-primary">http://127.0.0.1:8787</code>.
+                </li>
+                <li>
+                  Run <code className="font-mono-tabular text-ink-primary">agy_auth_helper.py</code>{' '}
+                  locally so it presents your live OIDC identity token to{' '}
+                  <code className="font-mono-tabular text-ink-primary">/api/v1/auth/exchange</code>.
+                </li>
+                <li>
+                  The helper rotates 4-hour virtual keys automatically in memory with zero secrets
+                  stored on disk.
+                </li>
+              </ol>
+              <button
+                type="button"
+                id="btn-download-phase2-mdm"
+                disabled={downloadingPhase2Mdm}
+                onClick={() => void handleDownloadMdmConfig('phase2')}
+                className="ledger-btn-secondary w-full py-1.5 text-xs"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {downloadingPhase2Mdm
+                  ? 'Downloading…'
+                  : 'Download Phase 2 admin_settings.json (127.0.0.1:8787)'}
+              </button>
             </div>
-          ) : null}
+          )}
 
           {/* Local Helper Launch Snippet */}
           <div className="rounded-lg border border-border bg-[#FCFBF9] p-3.5">
-            <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-              Run Local Loopback Helper (127.0.0.1:8787)
-            </p>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <p className="text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                Run Local Loopback Helper (127.0.0.1:8787)
+              </p>
+              <button
+                type="button"
+                id="btn-copy-phase2-helper"
+                onClick={() => {
+                  void navigator.clipboard.writeText(phase2LaunchCommand);
+                  setCopiedHelperCmd(true);
+                  window.setTimeout(() => setCopiedHelperCmd(false), 1800);
+                }}
+                className="ledger-btn-secondary px-2 py-0.5 text-[11px]"
+              >
+                {copiedHelperCmd ? (
+                  <Check className="h-3 w-3 text-status-healthy" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                {copiedHelperCmd ? 'Copied' : 'Copy'}
+              </button>
+            </div>
             <pre className="overflow-x-auto font-mono-tabular text-[11px] leading-relaxed text-ink-primary">
-{`AGY_CONTROL_PLANE_URL="${opsSettings?.controlPlaneHost ?? 'https://ai-portal.corp.internal'}" \\
-AGY_REMOTE_GATEWAY_URL="${gatewayUrl}" \\
-python3 client/loopback_helper/agy_auth_helper.py`}
+              {phase2LaunchCommand}
             </pre>
           </div>
         </section>

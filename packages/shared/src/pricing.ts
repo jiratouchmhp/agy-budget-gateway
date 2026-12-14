@@ -31,11 +31,19 @@ export const DEFAULT_DOWNGRADE_MAP: Record<string, string> = {
   'claude-sonnet-5-5': 'gemini-3.8-flash',
   'gemini-4-argon': 'gemini-3.8-flash',
   'gemini-3.1-pro-preview': 'gemini-3.8-flash',
+  'gemini-2.5-pro': 'gemini-2.5-flash',
   'gpt-6-2-astra': 'gemini-3.8-flash',
 };
 
 /** Antigravity thinking-tier & shorthand aliases (matches `gateway/config.yaml`). */
 export const MODEL_ALIAS_MAP: Record<string, string> = {
+  'gemini-2.5-flash-low': 'gemini-2.5-flash',
+  'gemini-2.5-flash-medium': 'gemini-2.5-flash',
+  'gemini-2.5-flash-high': 'gemini-2.5-flash',
+  'gemini-2.5-pro-low': 'gemini-2.5-pro',
+  'gemini-2.5-pro-medium': 'gemini-2.5-pro',
+  'gemini-2.5-pro-high': 'gemini-2.5-pro',
+  'gemini-3.1-flash-lite-preview': 'gemini-3.1-flash-lite',
   'gemini-3.8-flash-low': 'gemini-3.8-flash',
   'gemini-3.8-flash-medium': 'gemini-3.8-flash',
   'gemini-3.8-flash-high': 'gemini-3.8-flash',
@@ -67,6 +75,20 @@ export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     downgradeTargetModelId: null,
   },
   {
+    modelId: 'gemini-2.5-flash',
+    displayName: 'Gemini 2.5 Flash',
+    provider: 'google',
+    tier: 'flash',
+    enabled: true,
+    inputUsdPer1m: 0.30,
+    outputUsdPer1m: 2.50,
+    cachedInputUsdPer1m: 0.03,
+    thinkingOutputUsdPer1m: 2.50,
+    longContextThreshold: 200_000,
+    longContextMultiplier: 1.0,
+    downgradeTargetModelId: null,
+  },
+  {
     modelId: 'gemini-3.8-flash',
     displayName: 'Gemini 3.8 Flash',
     provider: 'google',
@@ -79,6 +101,20 @@ export const DEFAULT_MODEL_CATALOG: readonly ModelCatalogEntry[] = [
     longContextThreshold: 200_000,
     longContextMultiplier: 1.0,
     downgradeTargetModelId: null,
+  },
+  {
+    modelId: 'gemini-2.5-pro',
+    displayName: 'Gemini 2.5 Pro',
+    provider: 'google',
+    tier: 'pro',
+    enabled: true,
+    inputUsdPer1m: 1.25,
+    outputUsdPer1m: 10.00,
+    cachedInputUsdPer1m: 0.125,
+    thinkingOutputUsdPer1m: 10.00,
+    longContextThreshold: 200_000,
+    longContextMultiplier: 2.0,
+    downgradeTargetModelId: 'gemini-2.5-flash',
   },
   {
     modelId: 'gemini-3.1-pro-preview',
@@ -185,6 +221,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   controlPlaneHost: 'https://ai-portal.corp.internal',
   promptAuditRetentionDays: 90,
   autoDowngradeEnabled: true,
+  bqBillingExportTable: null,
   updatedBy: 'system-seed',
 };
 
@@ -199,7 +236,7 @@ export function microUsdToUsd(microUsd: number): number {
 }
 
 export function resolveModelAlias(modelId: string): string {
-  const normalized = modelId.trim();
+  const normalized = modelId.trim().replace(/^(?:vertex_ai\/|models\/)/, '');
   return MODEL_ALIAS_MAP[normalized] ?? normalized;
 }
 
