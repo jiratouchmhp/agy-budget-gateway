@@ -38,6 +38,7 @@ import type {
   IssueKeyInput,
   IssueKeyResponse,
   IssuedKey,
+  MdmConfigProfile,
   ModelArmorVerdict,
   ModelCatalogEntry,
   ModelLiveTestInput,
@@ -55,6 +56,7 @@ import type {
   PaginatedUsersResponse,
   PortalWhoAmIResponse,
   PublicTeamOption,
+  RevokePhase1KeysResponse,
   RevokeUserInput,
   RevokeUserResponse,
   ScopeCheckSnapshot,
@@ -89,6 +91,7 @@ import type {
   User,
   UserNode,
   UserRole,
+  WorkstationOs,
 } from '@agy/shared';
 
 export class ApiError extends Error {
@@ -775,8 +778,19 @@ export interface PortalMeResponse {
   org: PortalScopeSummary & { orgId: string };
   gatewayPublicHost?: string;
   controlPlaneHost?: string;
+  allowPhase1StaticKeys?: boolean;
+  mtlsEnabled?: boolean;
   keys: IssuedKey[];
   recentTopups: TopUpRequest[];
+  setupSnippets?: {
+    mtlsMacosLinux?: string;
+    mtlsWindowsPowerShell?: string;
+    macosLinux?: string;
+    windowsPowerShell?: string;
+    userConfigJson?: string;
+    phase2Helper?: string;
+    curlTest?: string;
+  };
 }
 
 export async function getPortalMe(userId?: string): Promise<PortalMeResponse> {
@@ -858,6 +872,15 @@ export async function updateOpsSettings(input: UpdateOpsSettingsInput): Promise<
   });
 }
 
+export async function revokePhase1Keys(
+  input: { disablePhase1?: boolean; reason?: string } = { disablePhase1: true },
+): Promise<RevokePhase1KeysResponse> {
+  return requestJson<RevokePhase1KeysResponse>('/api/v1/ops/revoke-phase1-keys', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
 export async function testTelemetrySource(
   input: TestTelemetrySourceInput,
 ): Promise<TestTelemetrySourceResponse> {
@@ -868,21 +891,32 @@ export async function testTelemetrySource(
 }
 
 export async function getMdmConfig(
-  phase: 'phase1' | 'phase2' | 'direct_paygo',
+  phase: MdmConfigProfile,
   params?: {
+    os?: WorkstationOs;
+    certPath?: string;
+    keyPath?: string;
+    caCertPath?: string;
     gcpProjectId?: string;
     gcpLocation?: 'global' | 'us' | 'eu';
     wifProvider?: string;
   },
 ): Promise<Record<string, unknown>> {
-  const qs =
-    phase === 'direct_paygo' && params
-      ? toQueryString({
-          gcpProjectId: params.gcpProjectId?.trim() || undefined,
-          gcpLocation: params.gcpLocation || undefined,
-          wifProvider: params.wifProvider?.trim() || undefined,
-        })
-      : '';
+  let qs = '';
+  if (phase === 'direct_paygo' && params) {
+    qs = toQueryString({
+      gcpProjectId: params.gcpProjectId?.trim() || undefined,
+      gcpLocation: params.gcpLocation || undefined,
+      wifProvider: params.wifProvider?.trim() || undefined,
+    });
+  } else if (phase === 'mtls' && params) {
+    qs = toQueryString({
+      os: params.os,
+      certPath: params.certPath?.trim() || undefined,
+      keyPath: params.keyPath?.trim() || undefined,
+      caCertPath: params.caCertPath?.trim() || undefined,
+    });
+  }
   return requestJson<Record<string, unknown>>(`/api/v1/ops/mdm-config/${phase}${qs}`);
 }
 

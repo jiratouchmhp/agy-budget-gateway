@@ -333,6 +333,7 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   controlPlaneHost: 'https://ai-portal.corp.internal',
   promptAuditRetentionDays: 90,
   autoDowngradeEnabled: true,
+  allowPhase1StaticKeys: true,
   bqBillingExportTable: null,
   bqAgyVertexDirectTable: null,
   bqAgyVertexAuditTable: null,

@@ -14,15 +14,19 @@ import {
   Copy,
   Database,
   Download,
+  KeyRound,
+  Lock,
   RefreshCw,
   RotateCcw,
   Save,
   ShieldCheck,
   Sparkles,
+  Trash2,
 } from 'lucide-react';
 import {
   getMdmConfig,
   getOpsSettings,
+  revokePhase1Keys,
   testTelemetrySource,
   updateOpsSettings,
 } from '../api/client';
@@ -62,6 +66,7 @@ interface OpsSettingsPageProps {
   operatorEmail?: string | null;
   onOpenOnboarding?: () => void;
   onResetOnboarding?: () => Promise<void> | void;
+  onRefreshCapabilities?: () => void;
 }
 
 export function OpsSettingsPage({
@@ -71,6 +76,7 @@ export function OpsSettingsPage({
   operatorEmail,
   onOpenOnboarding,
   onResetOnboarding,
+  onRefreshCapabilities,
 }: OpsSettingsPageProps) {
   const { pushToast } = useToast();
   const [settings, setSettings] = useState<OpsSettings | null>(null);
@@ -84,6 +90,14 @@ export function OpsSettingsPage({
   const [modelArmorTemplateId, setModelArmorTemplateId] = useState('');
   const [failClosedOnRedisError, setFailClosedOnRedisError] = useState(true);
   const [autoDowngradeEnabled, setAutoDowngradeEnabled] = useState(true);
+  const [allowPhase1StaticKeys, setAllowPhase1StaticKeys] = useState(
+    capabilities?.allowPhase1StaticKeys ?? true,
+  );
+  const [confirmRevokePhase1, setConfirmRevokePhase1] = useState(false);
+  const [revokingPhase1, setRevokingPhase1] = useState(false);
+  const [activePhase1Count, setActivePhase1Count] = useState<number>(
+    capabilities?.activePhase1KeyCount ?? 0,
+  );
   const [slackWebhookUrl, setSlackWebhookUrl] = useState('');
   const [teamsWebhookUrl, setTeamsWebhookUrl] = useState('');
   const [alertEmailsRaw, setAlertEmailsRaw] = useState('');
@@ -100,8 +114,8 @@ export function OpsSettingsPage({
   >({});
   const [copiedSinkCmd, setCopiedSinkCmd] = useState(false);
 
-  // Live MDM Generator state
-  const [mdmPhase, setMdmPhase] = useState<MdmPhase>('phase1');
+  // Live MDM Generator state (default to Enterprise mTLS Certificate for production)
+  const [mdmPhase, setMdmPhase] = useState<MdmPhase>('mtls');
   const [directProjectId, setDirectProjectId] = useState<string>(capabilities?.gcpProjectId ?? '');
   const [directLocation, setDirectLocation] = useState<DirectPaygoLocation>('global');
   const [directWifProvider, setDirectWifProvider] = useState<string>('');
@@ -112,6 +126,12 @@ export function OpsSettingsPage({
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   useEffect(() => {
+    if (capabilities?.activePhase1KeyCount !== undefined) {
+      setActivePhase1Count(capabilities.activePhase1KeyCount);
+    }
+  }, [capabilities?.activePhase1KeyCount]);
+
+  useEffect(() => {
     if (capabilities?.gcpProjectId) {
       setDirectProjectId((prev) => prev || capabilities.gcpProjectId || '');
     }
@@ -120,10 +140,11 @@ export function OpsSettingsPage({
   const loadMdm = useCallback(
     async (
       phase: MdmPhase,
-      directOpts?: {
-        gcpProjectId: string;
-        gcpLocation: DirectPaygoLocation;
-        wifProvider: string;
+      opts?: {
+        os?: OsTab;
+        gcpProjectId?: string;
+        gcpLocation?: DirectPaygoLocation;
+        wifProvider?: string;
       },
     ) => {
       setLoadingMdm(true);
@@ -132,11 +153,13 @@ export function OpsSettingsPage({
           phase,
           phase === 'direct_paygo'
             ? {
-                gcpProjectId: directOpts?.gcpProjectId ?? directProjectId,
-                gcpLocation: directOpts?.gcpLocation ?? directLocation,
-                wifProvider: directOpts?.wifProvider ?? directWifProvider,
+                gcpProjectId: opts?.gcpProjectId ?? directProjectId,
+                gcpLocation: opts?.gcpLocation ?? directLocation,
+                wifProvider: opts?.wifProvider ?? directWifProvider,
               }
-            : undefined,
+            : phase === 'mtls'
+              ? { os: opts?.os ?? osTab }
+              : undefined,
         );
         setMdmJson(JSON.stringify(cfg, null, 2));
       } catch (err) {
@@ -145,7 +168,7 @@ export function OpsSettingsPage({
         setLoadingMdm(false);
       }
     },
-    [directProjectId, directLocation, directWifProvider],
+    [directProjectId, directLocation, directWifProvider, osTab],
   );
 
   const loadSettings = useCallback(async () => {
@@ -158,6 +181,7 @@ export function OpsSettingsPage({
       setModelArmorTemplateId(s.modelArmorTemplateId);
       setFailClosedOnRedisError(s.failClosedOnRedisError);
       setAutoDowngradeEnabled(s.autoDowngradeEnabled);
+      setAllowPhase1StaticKeys(s.allowPhase1StaticKeys ?? true);
       setSlackWebhookUrl(s.slackWebhookUrl ?? '');
       setTeamsWebhookUrl(s.teamsWebhookUrl ?? '');
       setAlertEmailsRaw(s.alertEmailRecipients.join(', '));
@@ -180,8 +204,8 @@ export function OpsSettingsPage({
   }, [loadSettings]);
 
   useEffect(() => {
-    void loadMdm(mdmPhase);
-  }, [mdmPhase, loadMdm]);
+    void loadMdm(mdmPhase, { os: osTab });
+  }, [mdmPhase, osTab, loadMdm]);
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
@@ -197,6 +221,7 @@ export function OpsSettingsPage({
         modelArmorTemplateId: modelArmorTemplateId.trim(),
         failClosedOnRedisError,
         autoDowngradeEnabled,
+        allowPhase1StaticKeys,
         slackWebhookUrl: slackWebhookUrl.trim() || null,
         teamsWebhookUrl: teamsWebhookUrl.trim() || null,
         alertEmailRecipients: recipients,
@@ -210,13 +235,15 @@ export function OpsSettingsPage({
         updatedBy: operatorEmail ?? 'ops-console',
       });
       setSettings(updated);
+      setAllowPhase1StaticKeys(updated.allowPhase1StaticKeys);
+      onRefreshCapabilities?.();
       pushToast({
         variant: 'success',
         title: 'Operations & Guardrail settings saved',
         description:
-          'Model Armor mode, auto-downgrade, Redis breaker, and alert webhooks synced live to Gateway Redis.',
+          'Workstation auth policy, Model Armor mode, auto-downgrade, and Redis settings synced live.',
       });
-      await loadMdm(mdmPhase);
+      await loadMdm(mdmPhase, { os: osTab });
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -245,8 +272,60 @@ export function OpsSettingsPage({
     URL.revokeObjectURL(url);
   }
 
+  async function handleRevokeAllPhase1Keys() {
+    setRevokingPhase1(true);
+    try {
+      const res = await revokePhase1Keys({ disablePhase1: true });
+      setAllowPhase1StaticKeys(res.allowPhase1StaticKeys);
+      setActivePhase1Count(0);
+      setConfirmRevokePhase1(false);
+      onRefreshCapabilities?.();
+      pushToast({
+        variant: 'success',
+        title: 'Phase 1 static keys closed',
+        description: `Revoked ${res.revokedCount} active Phase 1 key(s) and locked Gateway to enterprise workstation authentication.`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Revocation failed',
+        description: err instanceof Error ? err.message : 'Unable to revoke Phase 1 keys',
+      });
+    } finally {
+      setRevokingPhase1(false);
+    }
+  }
+
+  const effectiveGatewayHost = gatewayPublicHost.trim() || 'https://agy-gateway.company.com';
+  const mtlsInstallCommands: Record<OsTab, { path: string; command: string }> = {
+    macos: {
+      path: '/Library/Application Support/Antigravity/admin_settings.json + certs/',
+      command: `# 1-command production mTLS workstation setup (zero API key, zero login):
+sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
+  --gateway-url "${effectiveGatewayHost}" \\
+  --cert ./client.pem --key ./client.key`,
+    },
+    linux: {
+      path: '/etc/antigravity/admin_settings.json + certs/',
+      command: `# 1-command production mTLS workstation setup (zero API key, zero login):
+sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
+  --gateway-url "${effectiveGatewayHost}" \\
+  --cert ./client.pem --key ./client.key`,
+    },
+    windows: {
+      path: 'C:\\ProgramData\\Antigravity\\admin_settings.json + certs\\',
+      command: `# Run in Administrator PowerShell (zero API key, zero login):
+.\\client\\setup\\setup_laptop_windows.ps1 -Mode mtls \`
+  -GatewayUrl "${effectiveGatewayHost}" \`
+  -ClientCertPath .\\client.pem -ClientKeyPath .\\client.key`,
+    },
+  };
+
+  const activeOsInstall =
+    mdmPhase === 'mtls' ? mtlsInstallCommands[osTab] : OS_INSTALL_COMMANDS[osTab];
+
   function handleCopyOsCommand() {
-    void navigator.clipboard.writeText(OS_INSTALL_COMMANDS[osTab].command);
+    void navigator.clipboard.writeText(activeOsInstall.command);
     setCopiedCmd(true);
     window.setTimeout(() => setCopiedCmd(false), 1800);
   }
@@ -401,8 +480,118 @@ export function OpsSettingsPage({
       </div>
 
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-      {/* LEFT COLUMN: Guardrails, Circuit Breakers & Alert Routing */}
+      {/* LEFT COLUMN: Workstation Auth Policy, Guardrails, Circuit Breakers & Alert Routing */}
       <form onSubmit={handleSave} className="space-y-5 xl:col-span-6">
+        {/* Workstation Authentication Policy: Enterprise mTLS vs Phase 1 Testing Kill-Switch */}
+        <section
+          data-testid="ops-workstation-auth-policy"
+          className="ledger-surface space-y-4 p-5"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Lock className="h-4 w-4 text-accent" />
+                <h2 className="text-[14.5px] font-semibold text-ink-primary">
+                  Workstation Authentication Policy
+                </h2>
+              </div>
+              <p className="mt-0.5 text-xs text-ink-secondary">
+                Use corporate mTLS certificates for production rollouts. Keep Phase 1 static keys
+                open strictly for pilot testing, then close them before general availability.
+              </p>
+            </div>
+            <StatusTag
+              label={allowPhase1StaticKeys ? 'PHASE 1 · TESTING OPEN' : 'PRODUCTION HARDENED'}
+              tone={allowPhase1StaticKeys ? 'alert' : 'healthy'}
+              mono
+            />
+          </div>
+
+          <div className="space-y-3">
+            <label
+              htmlFor="ops-allow-phase1-toggle"
+              className="flex cursor-pointer items-start justify-between gap-4 rounded-lg border border-border bg-paper p-3.5"
+            >
+              <div className="space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-ink-primary">
+                    Allow Phase 1 Static Virtual Keys
+                  </span>
+                  <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
+                    Testing / POC Only
+                  </span>
+                </div>
+                <p className="text-[11.5px] leading-relaxed text-ink-secondary">
+                  When OFF, developers cannot mint static keys in the Portal and live Phase 1 keys
+                  are immediately blocked at the Gateway. Corporate mTLS certificates, Phase 2
+                  loopback SSO, and Admin model probes remain unaffected.
+                </p>
+              </div>
+              <input
+                id="ops-allow-phase1-toggle"
+                data-testid="ops-allow-phase1-toggle"
+                type="checkbox"
+                checked={allowPhase1StaticKeys}
+                onChange={(e) => setAllowPhase1StaticKeys(e.target.checked)}
+                className="mt-1 h-4 w-4 shrink-0 rounded border-border accent-blue-5"
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface p-3.5 text-xs">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <KeyRound className="h-3.5 w-3.5 text-mid" />
+                  <span className="font-medium text-ink-primary">
+                    Active Phase 1 Static Keys:{' '}
+                    <span className="font-mono-tabular font-semibold">{activePhase1Count}</span>
+                  </span>
+                </div>
+                <p className="text-[11px] text-ink-muted">
+                  mTLS Proxy Status:{' '}
+                  <span className="font-mono-tabular font-medium text-ink-secondary">
+                    {capabilities?.mtlsEnabled ? 'Enabled (ALB TrustConfig)' : 'Not Enabled Yet'}
+                  </span>
+                </p>
+              </div>
+
+              {!confirmRevokePhase1 ? (
+                <button
+                  type="button"
+                  id="btn-revoke-phase1-keys"
+                  data-testid="btn-revoke-phase1-keys"
+                  disabled={revokingPhase1 || (!allowPhase1StaticKeys && activePhase1Count === 0)}
+                  onClick={() => setConfirmRevokePhase1(true)}
+                  className="ledger-btn-secondary px-3 py-1.5 text-xs text-status-blocked hover:border-status-blocked-border hover:bg-status-blocked-bg disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Close Phase 1 &amp; Revoke Keys
+                </button>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={revokingPhase1}
+                    onClick={() => setConfirmRevokePhase1(false)}
+                    className="ledger-btn-secondary px-2.5 py-1.5 text-xs"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-confirm-revoke-phase1"
+                    data-testid="btn-confirm-revoke-phase1"
+                    disabled={revokingPhase1}
+                    onClick={() => void handleRevokeAllPhase1Keys()}
+                    className="rounded-lg bg-status-blocked px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                  >
+                    {revokingPhase1 ? 'Revoking…' : 'Confirm Revoke All'}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
         {/* Model Armor Guardrail */}
         <section className="ledger-surface space-y-4 p-5">
           <div className="flex items-start justify-between border-b border-border pb-3">
@@ -885,13 +1074,28 @@ export function OpsSettingsPage({
               </button>
             </div>
 
-            {/* Phase 1 vs Phase 2 vs Direct GCP PAYG Switch */}
+            {/* mTLS (Production) vs Phase 1 (Testing) vs Phase 2 vs Direct GCP PAYG Switch */}
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
               <div
                 role="tablist"
-                aria-label="MDM auth phase"
+                aria-label="MDM auth profile"
                 className="inline-flex flex-wrap rounded-lg border border-border bg-surface-subtle p-0.5"
               >
+                <button
+                  type="button"
+                  id="mdm-mtls-tab"
+                  data-testid="mdm-mtls-tab"
+                  role="tab"
+                  aria-selected={mdmPhase === 'mtls'}
+                  onClick={() => setMdmPhase('mtls')}
+                  className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                    mdmPhase === 'mtls'
+                      ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                      : 'text-ink-secondary hover:text-ink-primary'
+                  }`}
+                >
+                  mTLS Cert (Production)
+                </button>
                 <button
                   type="button"
                   id="mdm-phase1-tab"
@@ -905,7 +1109,7 @@ export function OpsSettingsPage({
                       : 'text-ink-secondary hover:text-ink-primary'
                   }`}
                 >
-                  Phase 1 (Gateway + Key)
+                  Phase 1 (Testing Only)
                 </button>
                 <button
                   type="button"
@@ -920,7 +1124,7 @@ export function OpsSettingsPage({
                       : 'text-ink-secondary hover:text-ink-primary'
                   }`}
                 >
-                  Phase 2 (Loopback SSO)
+                  Phase 2 (Loopback)
                 </button>
                 <button
                   type="button"
@@ -935,7 +1139,7 @@ export function OpsSettingsPage({
                       : 'text-ink-secondary hover:text-ink-primary'
                   }`}
                 >
-                  Direct GCP PAYG / WIF
+                  Direct PAYG / WIF
                 </button>
               </div>
 
@@ -962,6 +1166,31 @@ export function OpsSettingsPage({
                 </button>
               </div>
             </div>
+
+            {mdmPhase === 'mtls' ? (
+              <div
+                data-testid="mdm-mtls-info-banner"
+                className="mt-4 rounded-lg border border-blue-2 bg-blue-1/35 p-3.5 text-xs text-ink-secondary"
+              >
+                <strong className="font-semibold text-ink-primary">
+                  Recommended for Enterprise Production:
+                </strong>{' '}
+                Authenticates workstations using device-bound corporate X.509 client certificates
+                (<code className="font-mono-tabular">clientCertPath</code> +{' '}
+                <code className="font-mono-tabular">clientKeyPath</code>). Zero personal API keys,
+                zero Google sign-in, and full 5-scope budget + Model Armor enforcement mapped from
+                certificate SAN email.
+              </div>
+            ) : mdmPhase === 'phase1' && !allowPhase1StaticKeys ? (
+              <div className="mt-4 rounded-lg border border-status-alert-border bg-status-alert-bg/50 p-3 text-xs text-ink-secondary">
+                <strong className="font-semibold text-ink-primary">
+                  Phase 1 static keys are currently closed.
+                </strong>{' '}
+                Re-enable &ldquo;Allow Phase 1 Static Virtual Keys&rdquo; on the left only for
+                temporary pilot testing, or switch to the <strong>mTLS Cert (Production)</strong>{' '}
+                tab above.
+              </div>
+            ) : null}
 
             {mdmPhase === 'direct_paygo' ? (
               <div
@@ -1050,12 +1279,14 @@ export function OpsSettingsPage({
           </pre>
         </section>
 
-        {/* OS MDM Install Commands (0644) */}
+        {/* OS 1-Command Workstation Install */}
         <section className="ledger-surface overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3">
             <div className="flex items-center gap-2">
               <span className="text-xs font-semibold text-ink-primary">
-                MDM Endpoint Install (chmod 0644)
+                {mdmPhase === 'mtls'
+                  ? '1-Command mTLS Workstation Install'
+                  : 'MDM Endpoint Install (chmod 0644)'}
               </span>
               <div className="inline-flex rounded-md border border-border bg-surface-subtle p-0.5">
                 {(['macos', 'linux', 'windows'] as OsTab[]).map((os) => (
@@ -1087,11 +1318,20 @@ export function OpsSettingsPage({
           </div>
           <div className="bg-paper p-4">
             <p className="mb-2 font-mono-tabular text-[11px] text-ink-muted">
-              Target path: {OS_INSTALL_COMMANDS[osTab].path}
+              Target: {activeOsInstall.path}
             </p>
             <pre className="overflow-x-auto font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary">
-              {OS_INSTALL_COMMANDS[osTab].command}
+              {activeOsInstall.command}
             </pre>
+            {mdmPhase === 'mtls' ? (
+              <p className="mt-2.5 text-[11px] text-ink-muted">
+                Need a quick test certificate before connecting ADCS/Jamf/Intune? Run{' '}
+                <code className="font-mono-tabular text-ink-secondary">
+                  bash scripts/generate-dev-mtls-cert.sh --email &lt;user@corp.com&gt;
+                </code>
+                .
+              </p>
+            ) : null}
           </div>
         </section>
       </div>

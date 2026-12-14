@@ -514,6 +514,9 @@ export class IdpAdapter {
     }
 
     await repo.upsertIdpConfig({ lastSyncAt: syncedAt });
+    if (budgetEngine) {
+      await budgetEngine.syncAllUserIdentitiesToRedis();
+    }
 
     return {
       provider: activeProvider,

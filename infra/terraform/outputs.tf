@@ -152,3 +152,13 @@ output "test_vm_sa_email" {
   description = "Service account email attached to the optional private Antigravity CLI test VM (empty when enable_test_vm is false)."
   value       = module.security.test_vm_sa_email
 }
+
+output "gateway_mtls_enabled" {
+  description = "Whether corporate workstation mTLS client certificate authentication is enforced at the Gateway Load Balancer."
+  value       = var.enable_gateway_mtls
+}
+
+output "mtls_external_gateway_ip" {
+  description = "Global static IPv4 address of the External mTLS HTTPS ALB (point your DNS A-record for mtls_gateway_domain here when enable_gateway_mtls = true and mtls_alb_scheme = 'external')."
+  value       = module.networking.mtls_external_gateway_ip
+}

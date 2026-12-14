@@ -275,7 +275,11 @@ export interface ControlPlaneRepository {
   deleteAllIdpGroupMappings(): Promise<void>;
 
   // Issued Virtual Keys
-  listIssuedKeys(filter?: { userId?: string; activeOnly?: boolean }): Promise<IssuedKey[]>;
+  listIssuedKeys(filter?: {
+    userId?: string;
+    activeOnly?: boolean;
+    authPhase?: AuthPhase;
+  }): Promise<IssuedKey[]>;
   getIssuedKeyById(keyId: string): Promise<IssuedKey | null>;
   getIssuedKeyByHash(keyHash: string): Promise<IssuedKey | null>;
   createIssuedKey(input: CreateIssuedKeyRecordInput): Promise<IssuedKey>;
@@ -525,6 +529,10 @@ function mapOpsRow(r: SqlRow): OpsSettings {
     controlPlaneHost: toStr(r.control_plane_host),
     promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
     autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
+    allowPhase1StaticKeys:
+      r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
+        ? true
+        : toBool(r.allow_phase1_static_keys),
     bqBillingExportTable: toNullStr(r.bq_billing_export_table),
     bqAgyVertexDirectTable: toNullStr(r.bq_agy_vertex_direct_table),
     bqAgyVertexAuditTable: toNullStr(r.bq_agy_vertex_audit_table),
@@ -850,6 +858,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         control_plane_host           TEXT NOT NULL,
         prompt_audit_retention_days  INTEGER NOT NULL DEFAULT 90,
         auto_downgrade_enabled       INTEGER NOT NULL DEFAULT 1,
+        allow_phase1_static_keys     INTEGER NOT NULL DEFAULT 1,
         bq_billing_export_table      TEXT,
         bq_agy_vertex_direct_table   TEXT,
         bq_agy_vertex_audit_table    TEXT,
@@ -995,6 +1004,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (!opsCols.some((c) => toStr(c.name) === 'bq_agy_vertex_audit_table')) {
       this.db.exec('ALTER TABLE ops_settings ADD COLUMN bq_agy_vertex_audit_table TEXT;');
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'allow_phase1_static_keys')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN allow_phase1_static_keys INTEGER NOT NULL DEFAULT 1;',
+      );
     }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
     const idpColNames = new Set(idpCols.map((c) => toStr(c.name)));
@@ -1691,6 +1705,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       promptAuditRetentionDays:
         input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
       autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
+      allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
       bqBillingExportTable:
         input.bqBillingExportTable !== undefined
           ? input.bqBillingExportTable
@@ -1713,10 +1728,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            id, model_armor_mode, model_armor_template_id, fail_closed_on_redis_error,
            slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
            default_reset_timezone, gateway_public_host, control_plane_host,
-           prompt_audit_retention_days, auto_downgrade_enabled, bq_billing_export_table,
-           bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
+           prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
+           bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
            updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -1729,6 +1744,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            control_plane_host = excluded.control_plane_host,
            prompt_audit_retention_days = excluded.prompt_audit_retention_days,
            auto_downgrade_enabled = excluded.auto_downgrade_enabled,
+           allow_phase1_static_keys = excluded.allow_phase1_static_keys,
            bq_billing_export_table = excluded.bq_billing_export_table,
            bq_agy_vertex_direct_table = excluded.bq_agy_vertex_direct_table,
            bq_agy_vertex_audit_table = excluded.bq_agy_vertex_audit_table,
@@ -1747,6 +1763,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.controlPlaneHost,
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled ? 1 : 0,
+        next.allowPhase1StaticKeys ? 1 : 0,
         next.bqBillingExportTable,
         next.bqAgyVertexDirectTable ?? null,
         next.bqAgyVertexAuditTable ?? null,
@@ -2181,12 +2198,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async listIssuedKeys(filter?: {
     userId?: string;
     activeOnly?: boolean;
+    authPhase?: AuthPhase;
   }): Promise<IssuedKey[]> {
     const clauses: string[] = [];
     const params: string[] = [];
     if (filter?.userId) {
       clauses.push('k.user_id = ?');
       params.push(filter.userId);
+    }
+    if (filter?.authPhase) {
+      clauses.push('k.auth_phase = ?');
+      params.push(filter.authPhase);
     }
     if (filter?.activeOnly) {
       clauses.push('k.revoked_at IS NULL AND k.expires_at > ?');

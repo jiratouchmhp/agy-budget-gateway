@@ -47,3 +47,14 @@ output "internal_ca_cert_pem" {
   description = "PEM-encoded self-signed Internal Root CA certificate (populated when enable_internal_alb and create_self_signed_internal_cert are true and internal_alb_ssl_certificate_id is empty)."
   value       = try(tls_self_signed_cert.internal_ca[0].cert_pem, "")
 }
+
+output "mtls_edge_secret" {
+  description = "Shared secret injected by the mTLS Load Balancer in X-AGY-LB-Edge-Secret and verified by gateway/custom_auth.py."
+  value       = local.mtls_edge_secret
+  sensitive   = true
+}
+
+output "mtls_external_gateway_ip" {
+  description = "Global static IPv4 address of the External mTLS HTTPS ALB (empty unless enable_gateway_mtls = true and mtls_alb_scheme = 'external')."
+  value       = try(google_compute_global_address.mtls_external_gateway_ip[0].address, "")
+}

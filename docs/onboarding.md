@@ -123,13 +123,16 @@ Endpoint: `POST /api/v1/onboarding/role-mappings`
 \* `bu_admin` can run day-to-day identity sync, group discovery, mappings, and key revocation (`/api/v1/identity/*`), while the Setup Wizard (`/api/v1/onboarding/*`) is restricted to `org_admin`.
 † Both API routes and Admin UI strictly enforce role isolation: `team_manager` budget edits, analytics queries, and top-up decisions are scoped to their own team and team members (attempting cross-team access returns `HTTP 403`), `finops_viewer` receives read-only views plus chargeback/FinOps CSV exports and alert acknowledgement, and `developer` accounts are locked to **Dev Portal** (`/api/v1/portal/me` and their own `user` token breakdown).
 
-#### Step 4: Sync Users from IdP & Activate
+#### Step 4: Sync Users, Choose Workstation Auth Mode & Activate
 
 Endpoints: `POST /api/v1/onboarding/sync-idp-users`, `POST /api/v1/onboarding/users`, `POST /api/v1/onboarding/complete`
 
 1. Click **Sync Users from IdP Now** (`gcp_cloud_identity` or `entra_id`) to import members from mapped groups with their assigned team, role, and default personal budget caps. For `standalone_local` (or exception accounts), bulk-add up to 100 users inline with optional temporary passwords (`>= 10` characters).
-2. Complete the Bootstrap Admin handoff (keep **Retire temporary bootstrap password upon activation** checked in `oidc_sso` once an SSO `org_admin` exists, or set a permanent password in `local_pilot`) and click **Complete Setup & Activate Platform**.
-3. Open **Model Catalog & Pricing**, click **Test Live** on `gemini-4-hydrogen`, and confirm a real Vertex AI response (`executionMode: "live_gateway"`) before inviting developers.
+2. Choose your **Workstation Auth Mode** right in Step 4:
+   - **Corporate mTLS Certificate (Recommended Production):** Zero static API keys and zero login on laptops; automatically closes Phase 1 static key issuance (`allowPhase1StaticKeys: false`) on activation.
+   - **Phase 1 Static Keys (Testing / POC Only):** Keeps temporary personal keys open for quick 2–5 laptop pilot testing; close anytime in **Gateway → Guardrails & MDM**.
+3. Pick `macOS`, `Linux`, or `Windows` to download a pre-filled `admin_settings.json` or copy the 1-command workstation install script, complete the Bootstrap Admin handoff, and click **Complete Setup & Activate Platform**.
+4. Open **Gateway → Models**, click **Test Live** on `gemini-4-hydrogen`, and confirm a real Vertex AI response (`executionMode: "live_gateway"`) before rolling out to developers.
 
 ## Part 2: Developer Rollout
 
@@ -165,17 +168,53 @@ flowchart LR
 
 Antigravity Web does not support Enterprise Gateway mode. If a hybrid team requires Antigravity Web or direct WIF access without a proxy, export a **Direct GCP PAYG / WIF** MDM profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Ops & Guardrails** to lock `licenseType: "paygo"` and your `wifProvider` cleanly.
 
-### 1. Sign in and mint a virtual key
+### 1. Choose your rollout stage (Production mTLS vs. Pilot Phase 1 Testing)
+
+#### Stage A: Enterprise Production — Corporate mTLS Workstation Certificates (Recommended)
+
+In production, workstations never store static personal API keys and developers never sign in inside Antigravity. Instead, IT pushes a corporate X.509 client certificate (containing the user's corporate email in SAN `rfc822Name`) alongside `admin_settings.json`:
+
+1. **Enable mTLS in Terraform (`infra/terraform/terraform.tfvars`):**
+   ```hcl
+   enable_gateway_mtls        = true
+   mtls_alb_scheme            = "external"                 # or "internal" for VPN/Interconnect
+   mtls_trust_anchor_pem_file = "../../certs/corp-root-ca.pem"
+   mtls_gateway_domain        = "agy-gateway.company.com"
+   allow_phase1_static_keys   = false                      # Closes Phase 1 static keys automatically
+   ```
+   Terraform provisions a GCP Certificate Manager `TrustConfig` + `ServerTlsPolicy` (`REJECT_INVALID`), locks the Cloud Run Gateway to `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING` (preventing direct `*.run.app` header spoofing), and shares an auto-generated `X-AGY-LB-Edge-Secret` between the Load Balancer and `gateway/custom_auth.py`.
+2. **(Optional 2-minute pilot test before connecting ADCS/Jamf/Intune PKI):** Generate a local pilot Root CA + test workstation certificate with SAN email:
+   ```bash
+   bash scripts/generate-dev-mtls-cert.sh --email "alice@company.com" --out-dir "./certs/pilot-mtls"
+   ```
+3. **Install on a workstation in 1 command (also strips any old Phase 1 key automatically):**
+   - **macOS / Linux:**
+     ```bash
+     sudo bash client/setup/setup_laptop_unix.sh --mode mtls \
+       --gateway-url "https://agy-gateway.company.com" \
+       --cert ./client.pem --key ./client.key
+     ```
+   - **Windows (Administrator PowerShell):**
+     ```powershell
+     .\client\setup\setup_laptop_windows.ps1 -Mode mtls `
+       -GatewayUrl "https://agy-gateway.company.com" `
+       -ClientCertPath .\client.pem -ClientKeyPath .\client.key
+     ```
+4. **Close Phase 1 for production:** Open **Gateway → Guardrails & MDM** in the Admin Console and click **Close Phase 1 & Revoke Keys**. The Developer Portal automatically switches to **Managed by Corporate Workstation Certificate (mTLS)**.
+
+#### Stage B: Pilot / POC Testing Only — Phase 1 Expiring Personal Key
+
+For rapid 15-minute evaluation before PKI/MDM is wired up, leave **Allow Phase 1 Static Virtual Keys (Testing / POC Only)** turned ON in **Gateway → Guardrails & MDM**.
 
 Open the **Admin Console & Developer Portal** URL (`https://agy-control-plane-<ENV>-123456789012.<REGION>.run.app` or your corporate hostname):
 
-- **`gcp_identity`:** Sign in via Google IAP. Mapped group members open **Dev Portal** directly. Under `jit_default_team`, click **Enroll My Account** to bind your profile to your IAP email.
-- **`oidc_sso`:** Click **Sign in with Microsoft Entra ID**, **Sign in with Google Workspace**, or **Sign in with Corporate SSO** (depending on your configured provider). Your browser completes OIDC Auth Code with PKCE and returns with a 12-hour signed `agy_session` cookie.
+- **`gcp_identity`:** Sign in via Google IAP. Mapped group members open **Portal** directly. Under `jit_default_team`, click **Enroll My Account** to bind your profile to your IAP email.
+- **`oidc_sso`:** Click **Sign in with Microsoft Entra ID**, **Sign in with Google Workspace**, or **Sign in with Corporate SSO**. Your browser completes OIDC Auth Code with PKCE and returns with a 12-hour signed `agy_session` cookie.
 - **`local_pilot`:** Sign in with admin-provisioned credentials, or select **Create Developer Account** if self-registration is enabled (entering the invite code when required).
 
-Admins and managers can switch between **Ops Console** and **Dev Portal** in the sidebar (or append `?mode=portal`).
+Admins and managers can switch between **Console** and **Portal** at the bottom of the left sidebar (or append `?mode=portal`).
 
-To mint a personal key:
+To mint a temporary Phase 1 pilot key:
 
 1. In **Dev Portal**, enter a **Workstation / Key Alias** (for example, `macbook-work`).
 2. Select an **Expiry TTL** (`7`, `14`, `30`, `60`, or `90` days) and click **Generate Key** (`POST /api/v1/portal/keys/issue`).
@@ -245,8 +284,9 @@ Endpoint teams can generate live, schema-validated `admin_settings.json` profile
 
 | MDM Profile (`:phase`) | `gateway.enabled` / `url` | Auth & Billing Behavior | Recommended Use Case |
 | :--- | :--- | :--- | :--- |
-| **`phase1`** (Governed PAYG + Personal Key) | `true` / Direct HTTPS Gateway URL | `gateway.apiKey` is omitted from root-owned `admin_settings.json`; `authControls.disableConsumerLogin: true`. Developers store their personal expiring key in `~/.gemini/config/config.json` or `AGY_LLM_GATEWAY_API_KEY` (`0600`). | Fastest enterprise rollout with full USD caps, 90% auto-downgrade, and Model Armor SDP. |
-| **`phase2`** (Governed PAYG + Loopback SSO) | `true` / `http://127.0.0.1:8787` | MDM deploys `client/loopback_helper/agy_auth_helper.py` as a user daemon (LaunchAgent, systemd user service, or Windows Service). Runs OIDC PKCE directly against Google Workspace, Entra ID, or Okta (**no GCP WIF pool needed**) and rotates 4-hour RAM-only keys via `POST /api/v1/auth/exchange`. | Production regulated fleets requiring zero static API keys on disk + corporate MFA / Conditional Access. |
+| **`mtls`** (Enterprise Workstation Cert — Recommended) | `true` / mTLS Load Balancer HTTPS URL | Sets `clientCertPath`, `clientKeyPath`, `routeWebFetch: true`, and non-secret sentinel `apiKey: "mtls-workstation-managed"`. Zero personal API keys, zero login; GCP ALB validates corporate cert and `gateway/custom_auth.py` resolves hierarchy from Redis `agy:user_email:<email>`. | **Production enterprise rollouts** via Jamf, Intune, Kandji, or Ansible. |
+| **`phase1`** (Testing / POC Only + Personal Key) | `true` / Direct HTTPS Gateway URL | `gateway.apiKey` is omitted from root-owned `admin_settings.json`; `authControls.disableConsumerLogin: true`. Developers store temporary keys in `~/.gemini/config/config.json` (`0600`). Close via `allowPhase1StaticKeys: false` before GA. | Fast 15-minute pilot evaluation before corporate PKI is connected. |
+| **`phase2`** (Governed PAYG + Loopback SSO) | `true` / `http://127.0.0.1:8787` | MDM deploys `client/loopback_helper/agy_auth_helper.py` as a user daemon (LaunchAgent, systemd user service, or Windows Service). Runs OIDC PKCE directly against Google Workspace, Entra ID, or Okta (**no GCP WIF pool needed**) and rotates 4-hour RAM-only keys via `POST /api/v1/auth/exchange`. | Fleets without device PKI certs that require interactive corporate MFA / Conditional Access. |
 | **`direct_paygo`** (Direct GCP PAYG / BYOID WIF) | `false` (no Gateway proxy) | Sets `authControls: { disableConsumerLogin: true, gcpProjectId, gcpLocation, licenseType: "paygo", wifProvider? }`. Locks Standard Google Cloud (`wifProvider` omitted) or BYOID/WIF (`wifProvider` set) straight to Pay-As-You-Go so users cannot pick the wrong tenant or Subscription. **Bypasses Gateway budget caps and Model Armor SDP.** | Optional hybrid cohorts requiring Antigravity Web or direct WIF access without a proxy. |
 
 #### Required `admin_settings.json` file permissions

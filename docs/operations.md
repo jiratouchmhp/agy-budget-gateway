@@ -175,9 +175,24 @@ gcloud logging read \
   --limit=20
 ```
 
-### Instant offboarding and key revocation
+### Instant offboarding, mTLS revocation, and closing Phase 1 testing keys
 
-Do not wait for the 15-minute schedule during an immediate termination or lost-laptop incident. In **Identity & Access**, click **Offboard & Revoke All Keys**, or call:
+#### Closing Phase 1 static keys for production cutover
+
+Once corporate mTLS workstation certificates are deployed, close Phase 1 ("Testing / POC Only") in **Gateway → Guardrails & MDM** by toggling **Allow Phase 1 Static Virtual Keys** OFF and clicking **Close Phase 1 & Revoke Keys**, or call the API directly:
+
+```bash
+curl -X POST "${CONTROL_PLANE_URL}/api/v1/ops/revoke-phase1-keys" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"disablePhase1":true,"reason":"production_mtls_cutover"}'
+```
+
+This sets `allow_phase1_static_keys = false` in PostgreSQL and Redis `agy:ops:settings` (blocking new Portal key minting with HTTP 403 `PHASE1_STATIC_KEYS_DISABLED` and immediately blocking live `phase1_portal` traffic at the Gateway), and deletes all active `phase1_portal` keys in LiteLLM while leaving `mtls_cert`, `phase2_broker`, and Admin model probes untouched.
+
+#### Instant user offboarding (keys + mTLS workstations)
+
+Do not wait for the 15-minute schedule or PKI CRL propagation during an immediate termination or lost-laptop incident. When you click **Offboard & Revoke All Keys** in **Access** (or call `/api/v1/identity/users/:userId/revoke`), the Control Plane immediately marks the user `offboarded` in PostgreSQL, updates Redis `agy:user_email:<email>` (causing `gateway/custom_auth.py` to reject their mTLS workstation certificate within 5 seconds with HTTP 403), and deletes all LiteLLM virtual keys:
 
 ```bash
 curl -X POST "${CONTROL_PLANE_URL}/api/v1/identity/users/<USER_UUID>/revoke" \

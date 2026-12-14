@@ -197,5 +197,11 @@ general_settings:
   redis_port: os.environ/REDIS_PORT
   redis_password: os.environ/REDIS_PASSWORD
   store_model_in_db: false
+  # Hybrid auth: verifies corporate mTLS workstation certificates via GCP ALB headers
+  # (gated by MTLS_TRUST_PROXY_HEADERS=true + X-AGY-LB-Edge-Secret), and falls back cleanly
+  # to LiteLLM Virtual Keys (Phase 1 testing when open, Phase 2 loopback, ops probes).
+  custom_auth: custom_auth.user_api_key_auth
+  custom_auth_settings:
+    mode: "auto"
   # Return HTTP 429 on budget exhaustion so Antigravity surfaces standard quota messaging
   budget_exceeded_status_code: 429

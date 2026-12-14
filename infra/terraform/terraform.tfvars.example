@@ -96,3 +96,16 @@ model_armor_location        = "" # Empty = var.region; set explicitly for APAC r
 prompt_audit_retention_days = 90
 vpc_cidr                    = "10.42.0.0/20"
 proxy_only_subnet_cidr      = "10.42.240.0/23"
+
+# --- 9. Production Enterprise Workstation mTLS & Phase 1 Testing Policy ---
+# Stage 1 (Pilot): leave enable_gateway_mtls = false and allow_phase1_static_keys = true
+#   so test laptops connect in 2 minutes using temporary Phase 1 keys.
+# Stage 2 (Production): set enable_gateway_mtls = true with your corporate PKI Root CA PEM
+#   (automatically defaults allow_phase1_static_keys = false and locks Cloud Run ingress
+#   to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING).
+enable_gateway_mtls            = false
+mtls_alb_scheme                = "external" # "external" (hybrid laptops) or "internal" (VPN/Interconnect)
+mtls_trust_anchor_pem_file     = ""         # e.g. "../../certs/corp-root-ca.pem"
+mtls_gateway_domain            = ""         # e.g. "agy-gateway.company.com"
+mtls_server_ssl_certificate_id = ""         # Leave empty for Google-managed SSL cert on mtls_gateway_domain
+allow_phase1_static_keys       = true       # Set false for production once mTLS is rolled out

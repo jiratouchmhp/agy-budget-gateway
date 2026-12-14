@@ -73,7 +73,7 @@ export const ModelArmorVerdictSchema = z.enum(['PASS', 'MASKED', 'BLOCKED']);
 
 export const TopUpStatusSchema = z.enum(['pending', 'approved', 'rejected', 'expired']);
 
-export const AuthPhaseSchema = z.enum(['phase1_portal', 'phase2_broker']);
+export const AuthPhaseSchema = z.enum(['phase1_portal', 'phase2_broker', 'mtls_cert']);
 
 export const PortalAuthSourceSchema = z.enum(['iap', 'oidc', 'session', 'none']);
 
@@ -573,6 +573,7 @@ export const OpsSettingsSchema = z.object({
   controlPlaneHost: z.string().trim().min(1).max(256),
   promptAuditRetentionDays: z.number().int().min(1).max(3650),
   autoDowngradeEnabled: z.boolean(),
+  allowPhase1StaticKeys: z.boolean().default(true),
   bqBillingExportTable: z.string().nullable().default(null),
   bqAgyVertexDirectTable: z.string().nullable().optional().default(null),
   bqAgyVertexAuditTable: z.string().nullable().optional().default(null),
@@ -592,6 +593,7 @@ export const UpdateOpsSettingsInputSchema = z.object({
   controlPlaneHost: z.string().trim().min(1).max(256).optional(),
   promptAuditRetentionDays: z.number().int().min(1).max(3650).optional(),
   autoDowngradeEnabled: z.boolean().optional(),
+  allowPhase1StaticKeys: z.boolean().optional(),
   bqBillingExportTable: OptionalNullableBigQueryTableSchema.optional(),
   bqAgyVertexDirectTable: OptionalNullableBigQueryTableSchema.optional(),
   bqAgyVertexAuditTable: OptionalNullableBigQueryTableSchema.optional(),
@@ -601,6 +603,20 @@ export const UpdateOpsSettingsInputSchema = z.object({
 export const TestTelemetrySourceInputSchema = z.object({
   source: ConcreteTelemetrySourceIdSchema,
   tableFqn: OptionalNullableBigQueryTableSchema.optional(),
+});
+
+export const RevokePhase1KeysInputSchema = z.object({
+  disablePhase1: z.boolean().default(true),
+  reason: z.string().trim().min(2).max(200).default('phase1_static_keys_closed_for_production'),
+});
+
+export const WorkstationOsSchema = z.enum(['macos', 'linux', 'windows']);
+
+export const MtlsMdmQuerySchema = z.object({
+  os: WorkstationOsSchema.default('macos'),
+  certPath: z.string().trim().max(260).optional(),
+  keyPath: z.string().trim().max(260).optional(),
+  caCertPath: z.string().trim().max(260).optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -1188,9 +1204,12 @@ export const OpsCapabilitiesSchema = z.object({
   gcpProjectId: z.string().nullable().optional(),
   directVertexPaygConfigured: z.boolean().optional(),
   billingModel: z.literal('vertex_payg').optional(),
+  allowPhase1StaticKeys: z.boolean().optional(),
+  mtlsEnabled: z.boolean().optional(),
+  activePhase1KeyCount: z.number().int().min(0).optional(),
 });
 
-export const MdmConfigProfileSchema = z.enum(['phase1', 'phase2', 'direct_paygo']);
+export const MdmConfigProfileSchema = z.enum(['mtls', 'phase1', 'phase2', 'direct_paygo']);
 
 export const DirectPaygoLocationSchema = z.enum(['global', 'us', 'eu']);
 
@@ -1358,6 +1377,8 @@ export const OnboardingSaveBillingInputSchema = z
 
 export const OnboardingCompleteInputSchema = z.object({
   retireBootstrapAdmin: z.boolean().optional(),
+  allowPhase1StaticKeys: z.boolean().optional(),
+  gatewayPublicHost: z.string().trim().min(1).max(256).optional(),
   newAdminPassword: z
     .union([
       z.literal(''),

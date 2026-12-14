@@ -1689,6 +1689,13 @@ class HierarchicalBudgetCallback(CustomLogger):
         }
 
     @staticmethod
+    def _extract_auth_phase(user_api_key_dict: Any) -> str:
+        meta = getattr(user_api_key_dict, "metadata", None) or {}
+        if isinstance(user_api_key_dict, dict):
+            meta = user_api_key_dict.get("metadata") or {}
+        return str(meta.get("auth_phase", "") or "").strip().lower()
+
+    @staticmethod
     def _build_scope_keys(
         h: Dict[str, str],
         now_utc: dt.datetime,
@@ -1768,6 +1775,19 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         # Live Redis Ops guardrail settings (15s TTL cached)
         ops_cfg = await self._get_ops_settings()
+        # Real-time Phase 1 ("Testing / POC Only") kill-switch: blocks static Phase 1 keys
+        # immediately while leaving mTLS workstation certs, Phase 2 loopback keys, and ops probes untouched.
+        allow_phase1_static_keys = (
+            str(ops_cfg.get("allow_phase1_static_keys", "true")).strip().lower() != "false"
+        )
+        if self._extract_auth_phase(user_api_key_dict) == "phase1_portal" and not allow_phase1_static_keys:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Phase 1 static API keys (Testing / POC Only) are disabled by organization policy. "
+                    "Use corporate mTLS workstation certificates managed by IT."
+                ),
+            )
         if "fail_closed_on_redis_error" in ops_cfg:
             fail_closed = str(ops_cfg["fail_closed_on_redis_error"]).strip().lower() != "false"
         else:

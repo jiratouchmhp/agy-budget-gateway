@@ -2,6 +2,7 @@
 
 Antigravity Enterprise Budget Gateway sits between Google Antigravity clients and Vertex AI Model Garden on a **100% Pay-As-You-Go (PAYG)** billing model (no Gemini Enterprise seat licenses required). It enforces hierarchical USD spend caps and native LiteLLM rate limits across users, teams, business units, and organizations without patching IDE binaries, ties developer keys to corporate SSO (Google Cloud Identity, Microsoft Entra ID, or Okta — no GCP WIF pools needed in gateway mode), and scrubs sensitive data from prompts and responses inline with Google Cloud Model Armor.
 
+- **Zero-key enterprise workstation auth (mTLS) + Phase 1 testing toggle:** Supports two clear rollout stages — fast **Phase 1 static keys (Testing / POC Only)** for Day-0 pilot laptops, and **Enterprise mTLS Workstation Certificates** (Antigravity `clientCertPath` / `clientKeyPath` verified by GCP ALB `ServerTlsPolicy` + `gateway/custom_auth.py`) with a 1-click admin kill-switch (`allowPhase1StaticKeys`) to close Phase 1 and revoke all pilot keys before production GA.
 - **2-axis budget & velocity governance:** Enforces hierarchical micro-USD caps in Memorystore Redis (`org`, `bu`, `team`, `user`, plus `user_daily` loop guardrails) with 70% and 85% alerts, 90% auto-downgrade to `gemini-4-hydrogen`, and 100% fail-closed HTTP 429 hard stops, while syncing optional TPM, RPM, and concurrency limits natively into LiteLLM OSS Teams and Virtual Keys.
 - **Scope-filtered FinOps & token analytics:** Breaks down every scope (`Org -> BU -> Team -> Engineer`) into separated Uncached Input, Cached Input, Output, and Thinking tokens with exact per-component USD pricing, EOM burn-rate forecasts, 2x daily anomaly detection, prompt-cache and auto-downgrade ROI, and cost-center chargeback CSV exports.
 - **Corporate identity and offboarding:** Connects to Google Cloud Identity, Microsoft Entra ID, generic OIDC providers, or standalone local accounts. Revokes virtual keys automatically on offboarding.
@@ -83,15 +84,14 @@ make verify ENV=pilot
 
 See [Infrastructure and Security](docs/infrastructure.md#sizing-profiles-ingress-modes-and-org-policies) for custom domains, Cloud Armor, and GCP organization policy compatibility.
 
-## Day-1 Onboarding
+## Day-1 Onboarding (2-Stage Rollout)
 
-After `make deploy` finishes, bring your team online in three steps:
+After `make deploy` finishes, onboard your team in two straightforward stages:
 
-1. Open the printed **Admin Console URL** and finish the 4-step Setup Wizard (IdP discovery, org/team budgets, group role mappings, and user sync).
-2. Have developers sign in to **Dev Portal** to mint an expiring virtual key (`sk-...`), or deploy the Phase 2 OIDC loopback helper via MDM.
-3. Run the 1-command laptop setup script (`client/setup/setup_laptop_unix.sh` or `client/setup/setup_laptop_windows.ps1`), which configures `~/.gemini/config/config.json` and shell env so **Antigravity App, `agy` CLI, VS Code, and Visual Studio** skip Google Cloud / WIF / Billing Model prompts and connect straight to Governed Vertex AI PAYG. Verify with `agy models`.
+1. **Stage 1 — 15-Minute Pilot (Phase 1 Testing Keys):** Open the **Admin Console URL**, finish the 4-step Setup Wizard (IdP, budgets, role mappings, and workstation auth choice), and connect 2–5 test laptops with one command (`client/setup/setup_laptop_unix.sh` or `setup_laptop_windows.ps1`).
+2. **Stage 2 — Enterprise Production (mTLS Workstation Certs, Zero API Keys):** Enable `enable_gateway_mtls = true` in Terraform with your corporate Root CA PEM, push device certificates + `admin_settings.json` via MDM (or `setup_laptop_unix.sh --mode mtls` / `setup_laptop_windows.ps1 -Mode mtls`), then open **Gateway → Guardrails & MDM** and click **Close Phase 1 & Revoke Keys**.
 
-Full admin, PAYG vs. BYOID/WIF comparison, IDE surface, and MDM rollout instructions live in [Admin and Developer Onboarding](docs/onboarding.md).
+Both stages skip Antigravity's Google Cloud / WIF / Billing Model prompts completely and route Antigravity App, `agy` CLI, VS Code, and Visual Studio directly through Governed Vertex AI PAYG. Full admin, mTLS PKI, and MDM instructions live in [Admin and Developer Onboarding](docs/onboarding.md).
 
 ## Authentication Options
 

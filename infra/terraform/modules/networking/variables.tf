@@ -63,3 +63,34 @@ variable "control_plane_public_url" {
   type        = string
   default     = "https://ai-portal.corp.internal"
 }
+
+variable "enable_gateway_mtls" {
+  description = "Enable mTLS client certificate verification at the Gateway Load Balancer via Certificate Manager TrustConfig and ServerTlsPolicy (REJECT_INVALID)."
+  type        = bool
+  default     = false
+}
+
+variable "mtls_alb_scheme" {
+  description = "mTLS Load Balancer topology: 'external' (Global External HTTPS ALB) or 'internal' (Regional Internal HTTPS ALB)."
+  type        = string
+  default     = "external"
+}
+
+variable "mtls_trust_anchor_pem" {
+  description = "PEM-encoded corporate Root CA trust anchor used by Certificate Manager TrustConfig to verify workstation client certificates."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "mtls_gateway_domain" {
+  description = "Public HTTPS domain name for the External mTLS Gateway ALB (e.g., agy-gateway.company.com)."
+  type        = string
+  default     = ""
+}
+
+variable "mtls_server_ssl_certificate_id" {
+  description = "Optional existing global SSL certificate self-link for the External mTLS Gateway ALB."
+  type        = string
+  default     = ""
+}

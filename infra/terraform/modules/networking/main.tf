@@ -193,6 +193,20 @@ resource "google_compute_region_url_map" "internal_alb" {
   region          = var.region
   default_service = google_compute_region_backend_service.control_plane_backend[0].id
 
+  dynamic "header_action" {
+    for_each = local.enable_internal_mtls ? [1] : []
+    content {
+      dynamic "request_headers_to_add" {
+        for_each = local.mtls_header_entries
+        content {
+          header_name  = request_headers_to_add.key
+          header_value = request_headers_to_add.value
+          replace      = true
+        }
+      }
+    }
+  }
+
   dynamic "host_rule" {
     for_each = local.distinct_hostnames ? [1] : []
     content {
@@ -446,13 +460,14 @@ resource "google_compute_region_ssl_policy" "internal_alb" {
 }
 
 resource "google_compute_region_target_https_proxy" "internal_alb" {
-  count            = local.has_internal_alb_ssl_cert ? 1 : 0
-  project          = var.project_id
-  name             = "agy-internal-https-proxy-${var.environment}"
-  region           = var.region
-  url_map          = google_compute_region_url_map.internal_alb[0].id
-  ssl_certificates = [local.effective_ssl_certificate_id]
-  ssl_policy       = google_compute_region_ssl_policy.internal_alb[0].id
+  count             = local.has_internal_alb_ssl_cert ? 1 : 0
+  project           = var.project_id
+  name              = "agy-internal-https-proxy-${var.environment}"
+  region            = var.region
+  url_map           = google_compute_region_url_map.internal_alb[0].id
+  ssl_certificates  = [local.effective_ssl_certificate_id]
+  ssl_policy        = google_compute_region_ssl_policy.internal_alb[0].id
+  server_tls_policy = local.enable_internal_mtls ? google_network_security_server_tls_policy.mtls_internal[0].id : null
 }
 
 resource "google_compute_forwarding_rule" "internal_alb" {
@@ -506,4 +521,177 @@ resource "google_dns_record_set" "control_plane_a" {
   type         = "A"
   ttl          = 300
   rrdatas      = [google_compute_address.internal_alb_ip[0].address]
+}
+
+# ------------------------------------------------------------------------------
+# Enterprise Workstation mTLS Load Balancer (External or Internal ALB)
+# ------------------------------------------------------------------------------
+# Generates a high-entropy shared edge secret injected by the ALB and validated
+# in constant time by `gateway/custom_auth.py` so spoofed `X-Client-Cert-*`
+# headers are always rejected even inside the VPC.
+resource "tls_private_key" "mtls_edge_secret_seed" {
+  count     = var.enable_gateway_mtls ? 1 : 0
+  algorithm = "ECDSA"
+}
+
+locals {
+  enable_external_mtls = var.enable_gateway_mtls && var.mtls_alb_scheme == "external"
+  enable_internal_mtls = var.enable_gateway_mtls && var.mtls_alb_scheme == "internal" && var.enable_internal_alb
+
+  effective_mtls_trust_anchor_pem = var.mtls_trust_anchor_pem != "" ? var.mtls_trust_anchor_pem : try(tls_self_signed_cert.internal_ca[0].cert_pem, "")
+  mtls_edge_secret                = var.enable_gateway_mtls ? sha256(tls_private_key.mtls_edge_secret_seed[0].private_key_pem) : ""
+
+  mtls_header_entries = var.enable_gateway_mtls ? {
+    "X-Client-Cert-Present"            = "{client_cert_present}"
+    "X-Client-Cert-Chain-Verified"     = "{client_cert_chain_verified}"
+    "X-Client-Cert-Leaf"               = "{client_cert_leaf}"
+    "X-Client-Cert-Subject-DN"         = "{client_cert_subject_dn}"
+    "X-Client-Cert-URI-SANs"           = "{client_cert_uri_sans}"
+    "X-Client-Cert-SHA256-Fingerprint" = "{client_cert_sha256_fingerprint}"
+    "X-AGY-LB-Edge-Secret"             = local.mtls_edge_secret
+  } : {}
+
+  # GCP HTTPS Load Balancer automatically replaces any client-supplied header of the same name.
+  mtls_custom_request_headers = [
+    for k, v in local.mtls_header_entries : "${k}:${v}"
+  ]
+
+  create_managed_external_mtls_cert = local.enable_external_mtls && var.mtls_server_ssl_certificate_id == "" && var.mtls_gateway_domain != ""
+  effective_external_mtls_ssl_cert  = var.mtls_server_ssl_certificate_id != "" ? var.mtls_server_ssl_certificate_id : try(google_compute_managed_ssl_certificate.mtls_external_gateway[0].id, "")
+}
+
+# --- Option A: Global External HTTPS ALB with Strict mTLS (Hybrid / Remote Laptops) ---
+resource "google_certificate_manager_trust_config" "mtls_external" {
+  count       = local.enable_external_mtls ? 1 : 0
+  project     = var.project_id
+  name        = "agy-mtls-trust-${var.environment}"
+  location    = "global"
+  description = "Corporate PKI TrustConfig validating Antigravity workstation mTLS client certificates."
+
+  trust_stores {
+    trust_anchors {
+      pem_certificate = local.effective_mtls_trust_anchor_pem
+    }
+  }
+}
+
+resource "google_network_security_server_tls_policy" "mtls_external" {
+  count       = local.enable_external_mtls ? 1 : 0
+  project     = var.project_id
+  name        = "agy-mtls-server-tls-${var.environment}"
+  location    = "global"
+  description = "Enforces strict mTLS (REJECT_INVALID) for the Antigravity External Gateway ALB."
+  allow_open  = false
+
+  mtls_policy {
+    client_validation_mode         = "REJECT_INVALID"
+    client_validation_trust_config = "projects/${var.project_id}/locations/global/trustConfigs/${google_certificate_manager_trust_config.mtls_external[0].name}"
+  }
+}
+
+resource "google_compute_region_network_endpoint_group" "mtls_external_gateway_neg" {
+  count                 = local.enable_external_mtls ? 1 : 0
+  project               = var.project_id
+  name                  = "agy-mtls-gw-neg-${var.environment}"
+  region                = var.region
+  network_endpoint_type = "SERVERLESS"
+
+  cloud_run {
+    service = var.gateway_service_name
+  }
+}
+
+resource "google_compute_backend_service" "mtls_external_gateway_backend" {
+  count                  = local.enable_external_mtls ? 1 : 0
+  project                = var.project_id
+  name                   = "agy-mtls-gw-backend-${var.environment}"
+  load_balancing_scheme  = "EXTERNAL_MANAGED"
+  protocol               = "HTTP"
+  timeout_sec            = 3600
+  custom_request_headers = local.mtls_custom_request_headers
+
+  backend {
+    group = google_compute_region_network_endpoint_group.mtls_external_gateway_neg[0].id
+  }
+}
+
+resource "google_compute_url_map" "mtls_external_gateway" {
+  count           = local.enable_external_mtls ? 1 : 0
+  project         = var.project_id
+  name            = "agy-mtls-gw-urlmap-${var.environment}"
+  default_service = google_compute_backend_service.mtls_external_gateway_backend[0].id
+}
+
+resource "google_compute_managed_ssl_certificate" "mtls_external_gateway" {
+  count   = local.create_managed_external_mtls_cert ? 1 : 0
+  project = var.project_id
+  name    = "agy-mtls-gw-cert-${var.environment}"
+
+  managed {
+    domains = [var.mtls_gateway_domain]
+  }
+}
+
+resource "google_compute_ssl_policy" "mtls_external_gateway" {
+  count           = local.enable_external_mtls ? 1 : 0
+  project         = var.project_id
+  name            = "agy-mtls-gw-ssl-policy-${var.environment}"
+  profile         = "MODERN"
+  min_tls_version = "TLS_1_2"
+}
+
+resource "google_compute_target_https_proxy" "mtls_external_gateway" {
+  count             = local.enable_external_mtls && local.effective_external_mtls_ssl_cert != "" ? 1 : 0
+  project           = var.project_id
+  name              = "agy-mtls-gw-https-proxy-${var.environment}"
+  url_map           = google_compute_url_map.mtls_external_gateway[0].id
+  ssl_certificates  = [local.effective_external_mtls_ssl_cert]
+  ssl_policy        = google_compute_ssl_policy.mtls_external_gateway[0].id
+  server_tls_policy = google_network_security_server_tls_policy.mtls_external[0].id
+}
+
+resource "google_compute_global_address" "mtls_external_gateway_ip" {
+  count   = local.enable_external_mtls ? 1 : 0
+  project = var.project_id
+  name    = "agy-mtls-gw-ip-${var.environment}"
+}
+
+resource "google_compute_global_forwarding_rule" "mtls_external_gateway" {
+  count                 = local.enable_external_mtls && local.effective_external_mtls_ssl_cert != "" ? 1 : 0
+  project               = var.project_id
+  name                  = "agy-mtls-gw-https-fr-${var.environment}"
+  load_balancing_scheme = "EXTERNAL_MANAGED"
+  ip_protocol           = "TCP"
+  port_range            = "443"
+  ip_address            = google_compute_global_address.mtls_external_gateway_ip[0].id
+  target                = google_compute_target_https_proxy.mtls_external_gateway[0].id
+}
+
+# --- Option B: Regional Internal HTTPS ALB with Strict mTLS (VPN / Cloud Interconnect) ---
+resource "google_certificate_manager_trust_config" "mtls_internal" {
+  count       = local.enable_internal_mtls ? 1 : 0
+  project     = var.project_id
+  name        = "agy-mtls-internal-trust-${var.environment}"
+  location    = var.region
+  description = "Corporate PKI TrustConfig validating Antigravity workstation mTLS client certificates on Internal ALB."
+
+  trust_stores {
+    trust_anchors {
+      pem_certificate = local.effective_mtls_trust_anchor_pem
+    }
+  }
+}
+
+resource "google_network_security_server_tls_policy" "mtls_internal" {
+  count       = local.enable_internal_mtls ? 1 : 0
+  project     = var.project_id
+  name        = "agy-mtls-internal-tls-${var.environment}"
+  location    = var.region
+  description = "Enforces strict mTLS (REJECT_INVALID) for the Antigravity Regional Internal HTTPS ALB."
+  allow_open  = false
+
+  mtls_policy {
+    client_validation_mode         = "REJECT_INVALID"
+    client_validation_trust_config = "projects/${var.project_id}/locations/${var.region}/trustConfigs/${google_certificate_manager_trust_config.mtls_internal[0].name}"
+  }
 }

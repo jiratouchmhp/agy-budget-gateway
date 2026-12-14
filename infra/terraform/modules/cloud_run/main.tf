@@ -133,6 +133,31 @@ resource "google_secret_manager_secret_iam_member" "redis_auth_control_plane_acc
   member    = "serviceAccount:${var.control_plane_sa_email}"
 }
 
+# Shared ALB -> Gateway edge secret for anti-spoofing mTLS header verification
+resource "google_secret_manager_secret" "mtls_edge_secret" {
+  count     = var.enable_gateway_mtls ? 1 : 0
+  project   = var.project_id
+  secret_id = "agy-mtls-edge-secret-${var.environment}"
+
+  replication {
+    auto {}
+  }
+}
+
+resource "google_secret_manager_secret_version" "mtls_edge_secret" {
+  count       = var.enable_gateway_mtls ? 1 : 0
+  secret      = google_secret_manager_secret.mtls_edge_secret[0].id
+  secret_data = var.mtls_edge_secret
+}
+
+resource "google_secret_manager_secret_iam_member" "mtls_edge_secret_gateway_accessor" {
+  count     = var.enable_gateway_mtls ? 1 : 0
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.mtls_edge_secret[0].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${var.gateway_sa_email}"
+}
+
 # ------------------------------------------------------------------------------
 # 1. LiteLLM OSS Gateway (Data Plane — 3600s SSE Timeout, OTel Sidecar)
 # ------------------------------------------------------------------------------
@@ -146,8 +171,10 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
   # (invoker_iam_disabled = true, zero allUsers IAM bindings).
   # In 'internal_vpc' mode, INGRESS_TRAFFIC_INTERNAL_ONLY restricts traffic strictly
   # to the Regional Internal HTTPS ALB (INTERNAL_MANAGED) and private VPC egress.
-  ingress              = var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
-  invoker_iam_disabled = var.access_mode == "multi_device" ? true : !var.argolis_require_invoker_iam
+  # When enable_gateway_mtls is true, INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING blocks direct
+  # `*.run.app` calls so every external workstation must traverse the mTLS-verifying ALB.
+  ingress              = var.enable_gateway_mtls ? "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING" : (var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY")
+  invoker_iam_disabled = (var.access_mode == "multi_device" || var.enable_gateway_mtls) ? true : !var.argolis_require_invoker_iam
   custom_audiences     = compact([var.gateway_public_url])
 
   template {
@@ -312,6 +339,22 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         value = "false"
       }
       env {
+        name  = "MTLS_TRUST_PROXY_HEADERS"
+        value = var.enable_gateway_mtls ? "true" : "false"
+      }
+      dynamic "env" {
+        for_each = var.enable_gateway_mtls ? [1] : []
+        content {
+          name = "MTLS_EDGE_SECRET"
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.mtls_edge_secret[0].secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+      env {
         name = "LITELLM_MASTER_KEY"
         value_source {
           secret_key_ref {
@@ -393,6 +436,8 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
     google_secret_manager_secret_iam_member.otel_config_gateway_accessor,
     google_secret_manager_secret_version.redis_auth,
     google_secret_manager_secret_iam_member.redis_auth_gateway_accessor,
+    google_secret_manager_secret_version.mtls_edge_secret,
+    google_secret_manager_secret_iam_member.mtls_edge_secret_gateway_accessor,
   ]
 }
 
@@ -535,6 +580,14 @@ resource "google_cloud_run_v2_service" "control_plane" {
       env {
         name  = "ENABLE_GATEWAY_SIMULATOR"
         value = "false"
+      }
+      env {
+        name  = "MTLS_ENABLED"
+        value = var.enable_gateway_mtls ? "true" : "false"
+      }
+      env {
+        name  = "ALLOW_PHASE1_STATIC_KEYS"
+        value = var.allow_phase1_static_keys ? "true" : "false"
       }
       env {
         name  = "IDP_PROVIDER"

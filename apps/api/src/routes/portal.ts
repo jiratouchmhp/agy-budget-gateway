@@ -256,6 +256,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       updatedBy: iapIdentity ? `iap-self-enroll:${effectiveEmail}` : 'portal-self-enroll',
     });
     await services.budgetEngine.syncPolicyToRedis(policy);
+    await services.budgetEngine.syncUserIdentityToRedis(createdUser);
 
     const response: SelfEnrollResponse = {
       user: createdUser,
@@ -363,9 +364,21 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         },
         gatewayPublicHost: gwHost,
         controlPlaneHost: cpHost,
+        allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+        mtlsEnabled: services.config.mtlsEnabled,
         keys,
         recentTopups,
         setupSnippets: {
+          mtlsMacosLinux: [
+            `# Production Enterprise mTLS (zero API key, zero login — managed by IT / MDM):`,
+            `sudo bash client/setup/setup_laptop_unix.sh --mode mtls --gateway-url "${gwHost}" --cert ./client.pem --key ./client.key`,
+            `agy models`,
+          ].join('\n'),
+          mtlsWindowsPowerShell: [
+            `# Production Enterprise mTLS (run PowerShell as Administrator):`,
+            `.\\client\\setup\\setup_laptop_windows.ps1 -Mode mtls -GatewayUrl "${gwHost}" -ClientCertPath .\\client.pem -ClientKeyPath .\\client.key`,
+            `agy models`,
+          ].join('\n'),
           macosLinux: [
             `# 1-command unified setup (App + CLI + VS Code via ~/.gemini/config/config.json — zero sudo):`,
             `bash client/setup/setup_laptop_unix.sh --gateway-url "${gwHost}" --api-key "<PASTE_YOUR_PERSONAL_KEY>" --profile ~/.zshrc`,
@@ -433,10 +446,19 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     },
   );
 
-  // Phase 1 Self-Serve Personal Virtual Key Issuance (default 30d)
+  // Phase 1 Self-Serve Personal Virtual Key Issuance (Testing / POC Only — gated by allowPhase1StaticKeys)
   app.post('/api/v1/portal/keys/issue', async (req, reply) => {
     const input = parseOrReply(IssueKeyInputSchema, req.body, reply);
     if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    if (!opsSettings.allowPhase1StaticKeys) {
+      return reply.code(403).send({
+        error:
+          'Phase 1 static API keys (Testing / POC Only) are closed by organization policy. Use corporate mTLS workstation certificates managed by IT.',
+        code: 'PHASE1_STATIC_KEYS_DISABLED',
+      });
+    }
 
     const authUser = getAuthenticatedUser(req);
     if (authUser && !isAdminRole(authUser.role) && input.userId !== authUser.userId) {

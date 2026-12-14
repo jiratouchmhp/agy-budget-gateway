@@ -51,8 +51,14 @@ param(
     [string]$ApiKey = "",
 
     [Parameter(Mandatory = $false)]
-    [ValidateSet("env", "mdm")]
+    [ValidateSet("env", "mdm", "mtls")]
     [string]$Mode = "env",
+
+    [Parameter(Mandatory = $false)]
+    [string]$ClientCertPath = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$ClientKeyPath = "",
 
     [Parameter(Mandatory = $false)]
     [string]$CaCertPath = "",
@@ -209,7 +215,90 @@ function Test-IsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-if ($Mode -eq "env") {
+if ($Mode -eq "mtls") {
+    if (-not (Test-IsAdministrator)) {
+        throw "mTLS mode requires an elevated Administrator PowerShell prompt to install certs and %ProgramData%\Antigravity\admin_settings.json."
+    }
+    if ([string]::IsNullOrWhiteSpace($ClientCertPath) -or [string]::IsNullOrWhiteSpace($ClientKeyPath)) {
+        throw "mTLS mode requires -ClientCertPath <client.pem> and -ClientKeyPath <client.key>."
+    }
+    if (-not (Test-Path -LiteralPath $ClientCertPath)) {
+        throw "Client certificate file not found: $ClientCertPath"
+    }
+    if (-not (Test-Path -LiteralPath $ClientKeyPath)) {
+        throw "Client private key file not found: $ClientKeyPath"
+    }
+
+    $mdmDir = Join-Path $env:ProgramData "Antigravity"
+    $certDir = Join-Path $mdmDir "certs"
+    $installedCert = Join-Path $certDir "client.pem"
+    $installedKey = Join-Path $certDir "client.key"
+    $installedCa = ""
+    $settingsPath = Join-Path $mdmDir "admin_settings.json"
+
+    New-Item -ItemType Directory -Path $certDir -Force | Out-Null
+    Copy-Item -LiteralPath $ClientCertPath -Destination $installedCert -Force
+    Copy-Item -LiteralPath $ClientKeyPath -Destination $installedKey -Force
+    & icacls $installedCert /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(R)" | Out-Null
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    & icacls $installedKey /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "${currentUser}:(R)" | Out-Null
+
+    if (-not [string]::IsNullOrWhiteSpace($CaCertPath)) {
+        if (-not (Test-Path -LiteralPath $CaCertPath)) {
+            throw "CA certificate file not found: $CaCertPath"
+        }
+        $installedCa = Join-Path $certDir "corp-ca.pem"
+        Copy-Item -LiteralPath $CaCertPath -Destination $installedCa -Force
+        & icacls $installedCa /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(R)" | Out-Null
+    }
+
+    $settingsObj = [ordered]@{}
+    if (-not [string]::IsNullOrWhiteSpace($installedCa)) {
+        $settingsObj["caCertPath"] = $installedCa
+    }
+    $settingsObj["gateway"] = [ordered]@{
+        enabled        = $true
+        url            = $GatewayUrl
+        wireProtocol   = "genai"
+        apiKey         = "mtls-workstation-managed"
+        clientCertPath = $installedCert
+        clientKeyPath  = $installedKey
+        routeWebFetch  = $true
+        customHeaders  = [ordered]@{
+            "X-Enterprise-Deployment" = "mtls-workstation-cert"
+        }
+    }
+    $settingsObj["models"] = [ordered]@{
+        defaultModelId = "gemini-4-hydrogen"
+        list           = @(
+            [ordered]@{ modelId = "gemini-4-hydrogen"; displayName = "Gemini 4 Hydrogen (Workhorse)"; provider = "google"; supportsThinking = $true },
+            [ordered]@{ modelId = "gemini-4-neon"; displayName = "Gemini 4 Neon (Balanced Pro)"; provider = "google"; supportsThinking = $true },
+            [ordered]@{ modelId = "gemini-4-carbon"; displayName = "Gemini 4 Carbon (Frontier Reasoning)"; provider = "google"; supportsThinking = $true },
+            [ordered]@{ modelId = "gemini-4-argon"; displayName = "Gemini 4 Argon (Frontier Reasoning)"; provider = "google"; supportsThinking = $true }
+        )
+        tiers          = [ordered]@{
+            flashLite = @($TierFlashLite)
+            flash     = @($TierFlash)
+            pro       = @($TierPro, "gemini-4-carbon", "gemini-4-argon")
+        }
+    }
+    $settingsObj["authControls"] = [ordered]@{
+        disableConsumerLogin = $true
+    }
+
+    $jsonContent = ($settingsObj | ConvertTo-Json -Depth 10) + "`n"
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($settingsPath, $jsonContent, $utf8NoBom)
+    & icacls $settingsPath /inheritance:r /grant:r "SYSTEM:(F)" "Administrators:(F)" "Users:(R)" | Out-Null
+
+    # Remove legacy Phase 1 personal API key env var so workstation authenticates via mTLS exclusively
+    [Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_API_KEY", $null, "User")
+    Remove-Item -Path "Env:AGY_LLM_GATEWAY_API_KEY" -ErrorAction SilentlyContinue
+
+    Write-Host "[OK] Installed mTLS workstation certificate ($installedCert), private key ($installedKey), and locked $settingsPath." -ForegroundColor Green
+    Write-Host "     Launch Antigravity App, VS Code, or 'agy' directly — zero API key and zero login required."
+}
+elseif ($Mode -eq "env") {
     Write-Host "==> Configuring unified Antigravity user config & User-scoped AGY_LLM_GATEWAY_* environment variables..." -ForegroundColor Cyan
     Write-UnifiedUserConfig -Url $GatewayUrl -Key $ApiKey -KeyOnly $false
 
@@ -340,7 +429,13 @@ $agyVersion = (& agy --version 2>&1 | Select-Object -First 1)
 Write-Host "[OK] Detected agy CLI: $agyVersion" -ForegroundColor Green
 
 $savedEnv = @{}
-if ($Mode -eq "mdm") {
+if ($Mode -eq "mtls") {
+    foreach ($k in $AllGatewayEnvNames) {
+        $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k, "Process")
+        Remove-Item -Path ("Env:" + $k) -ErrorAction SilentlyContinue
+    }
+}
+elseif ($Mode -eq "mdm") {
     $effectiveKey = if (-not [string]::IsNullOrWhiteSpace($ApiKey)) { $ApiKey } else { $env:AGY_LLM_GATEWAY_API_KEY }
     if ([string]::IsNullOrWhiteSpace($effectiveKey)) {
         Write-Host "[INFO] Skipping live prompt test in mdm mode because no -ApiKey or AGY_LLM_GATEWAY_API_KEY is set." -ForegroundColor Yellow

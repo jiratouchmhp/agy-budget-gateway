@@ -272,6 +272,7 @@ export class BudgetEngine {
       this._policiesSynced = true;
       await this.syncAllModelsToRedis().catch(() => {});
       await this.syncOpsSettingsToRedis().catch(() => {});
+      await this.syncAllUserIdentitiesToRedis().catch(() => {});
       return;
     }
 
@@ -330,6 +331,7 @@ export class BudgetEngine {
         await this.syncAllPoliciesToRedisInternal();
         await this.syncAllModelsToRedisInternal();
         await this.syncOpsSettingsToRedisInternal();
+        await this.syncAllUserIdentitiesToRedisInternal();
         await this.warmRedisSpendFromSql();
         this._redisConnected = true;
         this._policiesSynced = true;
@@ -615,6 +617,7 @@ export class BudgetEngine {
     await this.redis.hset('agy:ops:settings', {
       model_armor_mode: settings.modelArmorMode,
       auto_downgrade_enabled: settings.autoDowngradeEnabled ? 'true' : 'false',
+      allow_phase1_static_keys: settings.allowPhase1StaticKeys ? 'true' : 'false',
       fail_closed_on_redis_error: settings.failClosedOnRedisError ? 'true' : 'false',
       slack_webhook_url: settings.slackWebhookUrl ?? '',
       teams_webhook_url: settings.teamsWebhookUrl ?? '',
@@ -628,6 +631,67 @@ export class BudgetEngine {
     } catch (err) {
       console.error(
         '[BudgetEngine] syncOpsSettingsToRedis failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  private static serializeUserIdentityForRedis(user: User): string {
+    return JSON.stringify({
+      user_id: user.userId,
+      org_id: user.orgId,
+      bu_id: user.buId,
+      team_id: user.teamId,
+      user_email: user.email.toLowerCase(),
+      display_name: user.displayName,
+      role: user.role,
+      status: user.status,
+    });
+  }
+
+  /**
+   * Mirrors a user's email -> hierarchy/status record into Redis (`agy:user_email:<email>`)
+   * so LiteLLM Gateway `custom_auth.py` resolves mTLS workstation certificates in <1 ms
+   * and immediately blocks suspended/offboarded accounts.
+   */
+  public async syncUserIdentityToRedis(user: User): Promise<void> {
+    if (!this.redis) return;
+    try {
+      const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
+      await this.redis.set(emailKey, BudgetEngine.serializeUserIdentityForRedis(user));
+    } catch (err) {
+      console.error(
+        `[BudgetEngine] Failed to sync user identity '${user.email}' to Redis:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  private async syncAllUserIdentitiesToRedisInternal(): Promise<void> {
+    if (!this.redis) return;
+    const users = await this.repo.listUsers();
+    if (users.length === 0) return;
+    const pipe = this.redis.pipeline();
+    for (const user of users) {
+      const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
+      pipe.set(emailKey, BudgetEngine.serializeUserIdentityForRedis(user));
+    }
+    const results = await pipe.exec();
+    if (!results) {
+      throw new Error('Redis pipeline returned null while syncing user identities');
+    }
+    for (const [cmdErr] of results) {
+      if (cmdErr) throw cmdErr;
+    }
+  }
+
+  public async syncAllUserIdentitiesToRedis(): Promise<void> {
+    if (!this.redis) return;
+    try {
+      await this.syncAllUserIdentitiesToRedisInternal();
+    } catch (err) {
+      console.error(
+        '[BudgetEngine] syncAllUserIdentitiesToRedis failed:',
         err instanceof Error ? err.message : String(err),
       );
     }

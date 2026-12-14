@@ -222,6 +222,10 @@ function mapOpsRow(r: PgRow): OpsSettings {
     controlPlaneHost: String(r.control_plane_host),
     promptAuditRetentionDays: toNum(r.prompt_audit_retention_days, 90),
     autoDowngradeEnabled: toBool(r.auto_downgrade_enabled),
+    allowPhase1StaticKeys:
+      r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
+        ? true
+        : toBool(r.allow_phase1_static_keys),
     bqBillingExportTable: toNullStr(r.bq_billing_export_table),
     bqAgyVertexDirectTable: toNullStr(r.bq_agy_vertex_direct_table),
     bqAgyVertexAuditTable: toNullStr(r.bq_agy_vertex_audit_table),
@@ -724,6 +728,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         control_plane_host           TEXT NOT NULL,
         prompt_audit_retention_days  INT NOT NULL DEFAULT 90,
         auto_downgrade_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
+        allow_phase1_static_keys     BOOLEAN NOT NULL DEFAULT TRUE,
         bq_billing_export_table      TEXT,
         bq_agy_vertex_direct_table   TEXT,
         bq_agy_vertex_audit_table    TEXT,
@@ -733,6 +738,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_billing_export_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_direct_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_audit_table TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_phase1_static_keys BOOLEAN NOT NULL DEFAULT TRUE;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -1402,6 +1408,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       promptAuditRetentionDays:
         input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
       autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
+      allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
       bqBillingExportTable:
         input.bqBillingExportTable !== undefined
           ? input.bqBillingExportTable
@@ -1423,10 +1430,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          id, model_armor_mode, model_armor_template_id, fail_closed_on_redis_error,
          slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
          default_reset_timezone, gateway_public_host, control_plane_host,
-         prompt_audit_retention_days, auto_downgrade_enabled, bq_billing_export_table,
-         bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
+         prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
+         bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
          updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, NOW())
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -1439,6 +1446,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          control_plane_host = EXCLUDED.control_plane_host,
          prompt_audit_retention_days = EXCLUDED.prompt_audit_retention_days,
          auto_downgrade_enabled = EXCLUDED.auto_downgrade_enabled,
+         allow_phase1_static_keys = EXCLUDED.allow_phase1_static_keys,
          bq_billing_export_table = EXCLUDED.bq_billing_export_table,
          bq_agy_vertex_direct_table = EXCLUDED.bq_agy_vertex_direct_table,
          bq_agy_vertex_audit_table = EXCLUDED.bq_agy_vertex_audit_table,
@@ -1457,6 +1465,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.controlPlaneHost,
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled,
+        next.allowPhase1StaticKeys,
         next.bqBillingExportTable,
         next.bqAgyVertexDirectTable ?? null,
         next.bqAgyVertexAuditTable ?? null,
@@ -1855,12 +1864,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async listIssuedKeys(filter?: {
     userId?: string;
     activeOnly?: boolean;
+    authPhase?: AuthPhase;
   }): Promise<IssuedKey[]> {
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (filter?.userId) {
       params.push(filter.userId);
       clauses.push(`k.user_id::text = $${params.length}`);
+    }
+    if (filter?.authPhase) {
+      params.push(filter.authPhase);
+      clauses.push(`k.auth_phase = $${params.length}`);
     }
     if (filter?.activeOnly) {
       clauses.push('k.revoked_at IS NULL AND k.expires_at > NOW()');

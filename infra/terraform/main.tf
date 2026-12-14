@@ -35,8 +35,14 @@ locals {
   gateway_service_name       = "agy-litellm-gateway-${var.environment}"
   control_plane_service_name = "agy-control-plane-${var.environment}"
 
-  effective_enable_internal_alb = var.enable_internal_alb != null ? var.enable_internal_alb : (var.access_mode == "internal_vpc")
+  effective_enable_internal_alb = var.enable_internal_alb != null ? var.enable_internal_alb : (var.access_mode == "internal_vpc" || (var.enable_gateway_mtls && var.mtls_alb_scheme == "internal"))
   effective_enable_cp_iap       = var.enable_control_plane_iap != null ? var.enable_control_plane_iap : (var.access_mode == "multi_device" && var.auth_mode == "gcp_identity")
+  effective_allow_phase1_keys   = var.allow_phase1_static_keys != null ? var.allow_phase1_static_keys : !var.enable_gateway_mtls
+
+  mtls_trust_anchor_resolved_path = var.mtls_trust_anchor_pem_file == "" ? "" : (
+    startswith(var.mtls_trust_anchor_pem_file, "/") ? var.mtls_trust_anchor_pem_file : "${path.module}/${var.mtls_trust_anchor_pem_file}"
+  )
+  mtls_trust_anchor_pem = local.mtls_trust_anchor_resolved_path != "" ? file(local.mtls_trust_anchor_resolved_path) : ""
 
   bootstrap_config_resolved_path = var.bootstrap_config_file == "" ? "" : (
     startswith(var.bootstrap_config_file, "/") ? var.bootstrap_config_file : "${path.module}/${var.bootstrap_config_file}"
@@ -49,7 +55,7 @@ locals {
     )
   )
 
-  default_gateway_url = var.access_mode == "multi_device" ? "https://${local.gateway_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://agy-gateway.corp.internal"
+  default_gateway_url = (var.enable_gateway_mtls && var.mtls_alb_scheme == "external" && var.mtls_gateway_domain != "") ? "https://${var.mtls_gateway_domain}" : (var.access_mode == "multi_device" ? "https://${local.gateway_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://agy-gateway.corp.internal")
   default_cp_url      = var.access_mode == "multi_device" ? "https://${local.control_plane_service_name}-${data.google_project.current.number}.${var.region}.run.app" : "https://ai-portal.corp.internal"
 
   effective_gateway_public_url       = var.gateway_public_url != "" ? var.gateway_public_url : local.default_gateway_url
@@ -72,6 +78,11 @@ module "networking" {
   control_plane_public_url         = local.effective_control_plane_public_url
   internal_alb_ssl_certificate_id  = var.internal_alb_ssl_certificate_id
   create_self_signed_internal_cert = var.create_self_signed_internal_cert
+  enable_gateway_mtls              = var.enable_gateway_mtls
+  mtls_alb_scheme                  = var.mtls_alb_scheme
+  mtls_trust_anchor_pem            = local.mtls_trust_anchor_pem
+  mtls_gateway_domain              = var.mtls_gateway_domain
+  mtls_server_ssl_certificate_id   = var.mtls_server_ssl_certificate_id
 }
 
 # 2. Least-Privilege Service Accounts, IAM, Cloud KMS CMEK & Secret Manager Shells
@@ -175,6 +186,9 @@ module "cloud_run" {
   enable_test_vm                  = var.enable_test_vm
   test_vm_sa_email                = module.security.test_vm_sa_email
   admin_user_email                = var.admin_user_email
+  enable_gateway_mtls             = var.enable_gateway_mtls
+  mtls_edge_secret                = module.networking.mtls_edge_secret
+  allow_phase1_static_keys        = local.effective_allow_phase1_keys
 }
 
 # 6. Optional Private IAP-Accessible Antigravity CLI Test VM (Zero Public IP)

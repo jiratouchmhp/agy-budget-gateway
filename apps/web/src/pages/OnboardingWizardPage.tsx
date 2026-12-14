@@ -22,6 +22,7 @@ import {
   ChevronDown,
   Copy,
   Database,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -42,6 +43,7 @@ import {
   completeOnboarding,
   discoverIdentityGroups,
   getHierarchy,
+  getMdmConfig,
   getOnboardingStatus,
   getPaginatedUsers,
   saveOnboardingBilling,
@@ -347,6 +349,9 @@ export function OnboardingWizardPage({
   const [completing, setCompleting] = useState(false);
   const [copiedPortalUrl, setCopiedPortalUrl] = useState(false);
   const [copiedCliCmd, setCopiedCliCmd] = useState(false);
+  const [workstationAuthMode, setWorkstationAuthMode] = useState<'mtls' | 'phase1'>('mtls');
+  const [installOs, setInstallOs] = useState<'macos' | 'linux' | 'windows'>('macos');
+  const [downloadingMdm, setDownloadingMdm] = useState(false);
 
   useEffect(() => {
     document.title = `Step ${step} of 4: ${STEP_META[step - 1].shortLabel} — Antigravity Setup`;
@@ -456,6 +461,11 @@ export function OnboardingWizardPage({
 
     if (res.opsSettings) {
       setBqBillingExportTable(res.opsSettings.bqBillingExportTable ?? '');
+      setWorkstationAuthMode(
+        res.opsSettings.allowPhase1StaticKeys === false || res.capabilities?.mtlsEnabled
+          ? 'mtls'
+          : 'phase1',
+      );
     }
   }, []);
 
@@ -1121,13 +1131,17 @@ export function OnboardingWizardPage({
         setPilotUsers([]);
       }
       await completeOnboarding({
+        allowPhase1StaticKeys: workstationAuthMode === 'phase1',
         ...(!isStandalone && isNonIapMode ? { retireBootstrapAdmin } : {}),
         ...(isStandalone && newAdminPassword ? { newAdminPassword } : {}),
       });
       pushToast({
         variant: 'success',
         title: 'Platform activated',
-        description: 'Onboarding complete — opening the Enterprise Operations Console.',
+        description:
+          workstationAuthMode === 'mtls'
+            ? 'Onboarding complete — hardened for corporate mTLS workstation certificates (Phase 1 keys closed).'
+            : 'Onboarding complete — Phase 1 Testing Keys open for pilot laptops (close anytime in Gateway → Guardrails & MDM).',
       });
       await onCompleted();
     } catch (err) {
@@ -3599,87 +3613,228 @@ export function OnboardingWizardPage({
                   </section>
                 )}
 
-                {/* Ready-to-Share SSO / Developer Portal URL & agy CLI Setup Snippet */}
-                <section className="ledger-surface grid grid-cols-1 gap-5 p-5 lg:grid-cols-12">
-                  <div className="space-y-2.5 lg:col-span-5">
-                    <div className="flex items-center gap-2">
-                      <KeyRound className="h-4 w-4 text-accent" />
-                      <h3 className="text-[14px] font-semibold text-ink-primary">
-                        {isStandalone ? 'Developer Portal URL' : 'SSO & Developer Portal URL'}
-                      </h3>
-                    </div>
-                    <p className="text-xs leading-relaxed text-ink-secondary">
-                      {isStandalone
-                        ? 'Share this link so engineers can sign in, inspect their quota, and mint personal virtual keys.'
-                        : `Share this URL so engineers can authenticate with ${formatIdpProviderLabel(activeProvider)} and mint personal virtual keys.`}
-                    </p>
-                    <div className="flex items-center gap-2">
-                      <code
-                        data-testid="onboarding-portal-url"
-                        className="flex-1 truncate rounded-md border border-border bg-surface-subtle px-3 py-2 font-mono-tabular text-xs text-ink-primary"
-                      >
-                        {isStandalone ? developerPortalUrl : ssoLandingUrl}
-                      </code>
-                      <button
-                        type="button"
-                        id="btn-copy-portal-url"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(
-                            isStandalone ? developerPortalUrl : ssoLandingUrl,
-                          );
-                          setCopiedPortalUrl(true);
-                          window.setTimeout(() => setCopiedPortalUrl(false), 1800);
-                        }}
-                        className="ledger-btn-secondary shrink-0 px-2.5 py-2 text-xs"
-                      >
-                        {copiedPortalUrl ? (
-                          <Check className="h-3.5 w-3.5 text-status-healthy" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" />
-                        )}
-                        {copiedPortalUrl ? 'Copied' : 'Copy'}
-                      </button>
-                    </div>
-                    {!isStandalone ? (
-                      <p className="font-mono-tabular text-[11px] text-ink-muted">
-                        Direct Developer Portal: {developerPortalUrl}
-                      </p>
-                    ) : null}
-                  </div>
-
-                  <div className="space-y-2.5 lg:col-span-7">
-                    <div className="flex items-center justify-between gap-2">
+                {/* Workstation Authentication Mode & Turnkey 1-Command Installer Kit */}
+                <section
+                  data-testid="onboarding-workstation-kit"
+                  className="ledger-surface space-y-5 p-5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3.5">
+                    <div>
                       <div className="flex items-center gap-2">
-                        <Terminal className="h-4 w-4 text-accent" />
-                        <h3 className="text-[14px] font-semibold text-ink-primary">
-                          Antigravity CLI Setup Snippet
+                        <ShieldCheck className="h-4 w-4 text-accent" />
+                        <h3 className="text-[14.5px] font-semibold text-ink-primary">
+                          Workstation Auth Mode &amp; 1-Command Install Kit
                         </h3>
                       </div>
-                      <button
-                        type="button"
-                        id="btn-copy-cli-setup"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(agyCliSetupSnippet);
-                          setCopiedCliCmd(true);
-                          window.setTimeout(() => setCopiedCliCmd(false), 1800);
-                        }}
-                        className="ledger-btn-secondary px-2.5 py-1 text-[11px]"
-                      >
-                        {copiedCliCmd ? (
-                          <Check className="h-3 w-3 text-status-healthy" />
-                        ) : (
-                          <Copy className="h-3 w-3" />
-                        )}
-                        {copiedCliCmd ? 'Copied' : 'Copy Snippet'}
-                      </button>
+                      <p className="mt-0.5 text-xs text-ink-secondary">
+                        Choose how developer laptops connect. You can pilot with Phase 1 keys today
+                        and close Phase 1 with one click in <strong>Gateway → Guardrails &amp; MDM</strong>{' '}
+                        once corporate mTLS certs are pushed.
+                      </p>
                     </div>
-                    <pre
-                      data-testid="onboarding-cli-snippet"
-                      className="overflow-x-auto rounded-lg border border-border bg-paper p-3.5 font-mono-tabular text-[11px] leading-relaxed text-ink-primary"
-                    >
-                      {agyCliSetupSnippet}
-                    </pre>
+                    <StatusTag
+                      label={
+                        workstationAuthMode === 'mtls'
+                          ? 'PRODUCTION · MTLS CERT'
+                          : 'PILOT · PHASE 1 TESTING'
+                      }
+                      tone={workstationAuthMode === 'mtls' ? 'healthy' : 'alert'}
+                      mono
+                    />
                   </div>
+
+                  {/* 2-Card Auth Mode Selector */}
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <button
+                      type="button"
+                      id="onboarding-auth-mtls"
+                      data-testid="onboarding-auth-mtls"
+                      onClick={() => setWorkstationAuthMode('mtls')}
+                      className={`rounded-xl border p-4 text-left transition-colors ${
+                        workstationAuthMode === 'mtls'
+                          ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
+                          : 'border-border bg-surface hover:bg-surface-hover'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[13.5px] font-semibold text-ink-primary">
+                          Corporate mTLS Certificate
+                        </span>
+                        <span className="rounded-md bg-positive-soft px-2 py-0.5 text-[10.5px] font-semibold text-positive">
+                          Recommended
+                        </span>
+                      </div>
+                      <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                        Zero static API keys and zero Google login on laptops. Authenticates
+                        automatically via MDM-pushed X.509 certificate and closes Phase 1 static
+                        key minting.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      id="onboarding-auth-phase1"
+                      data-testid="onboarding-auth-phase1"
+                      onClick={() => setWorkstationAuthMode('phase1')}
+                      className={`rounded-xl border p-4 text-left transition-colors ${
+                        workstationAuthMode === 'phase1'
+                          ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
+                          : 'border-border bg-surface hover:bg-surface-hover'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[13.5px] font-semibold text-ink-primary">
+                          Phase 1 Static Keys
+                        </span>
+                        <span className="rounded-md bg-status-alert-bg px-2 py-0.5 text-[10.5px] font-semibold text-status-alert">
+                          Testing / POC Only
+                        </span>
+                      </div>
+                      <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                        Fastest 2-minute pilot for 2–5 test laptops. Developers mint temporary
+                        personal keys in the Portal; close Phase 1 before company-wide rollout.
+                      </p>
+                    </button>
+                  </div>
+
+                  {/* 1-Command OS Install & Downloadable MDM Bundle */}
+                  {(() => {
+                    const gwUrl =
+                      status?.opsSettings?.gatewayPublicHost || 'https://agy-gateway.company.com';
+                    const isMtls = workstationAuthMode === 'mtls';
+                    const osCmd =
+                      installOs === 'windows'
+                        ? isMtls
+                          ? `# Run in Administrator PowerShell (zero API key, zero login):\n.\\client\\setup\\setup_laptop_windows.ps1 -Mode mtls -GatewayUrl "${gwUrl}" -ClientCertPath .\\client.pem -ClientKeyPath .\\client.key`
+                          : `# Testing / POC Only — run in PowerShell:\n.\\client\\setup\\setup_laptop_windows.ps1 -GatewayUrl "${gwUrl}" -ApiKey "<PASTE_PORTAL_KEY>"`
+                        : isMtls
+                          ? `# 1-command production mTLS install (macOS & Linux — zero API key, zero login):\nsudo bash client/setup/setup_laptop_unix.sh --mode mtls --gateway-url "${gwUrl}" --cert ./client.pem --key ./client.key`
+                          : agyCliSetupSnippet;
+
+                    return (
+                      <div className="overflow-hidden rounded-xl border border-border">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-4 py-2.5">
+                          <div className="flex items-center gap-2">
+                            <Terminal className="h-3.5 w-3.5 text-accent" />
+                            <span className="text-xs font-semibold text-ink-primary">
+                              {isMtls
+                                ? '1-Command mTLS Workstation Setup'
+                                : '1-Command Pilot Testing Setup'}
+                            </span>
+                            <div className="inline-flex rounded-md border border-border bg-surface p-0.5">
+                              {(['macos', 'linux', 'windows'] as const).map((os) => (
+                                <button
+                                  key={os}
+                                  type="button"
+                                  onClick={() => setInstallOs(os)}
+                                  className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                    installOs === os
+                                      ? 'bg-well text-ink'
+                                      : 'text-mid hover:text-ink'
+                                  }`}
+                                >
+                                  {os === 'macos' ? 'macOS' : os === 'linux' ? 'Linux' : 'Windows'}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              id="btn-onboarding-download-mdm"
+                              disabled={downloadingMdm}
+                              onClick={async () => {
+                                setDownloadingMdm(true);
+                                try {
+                                  const cfg = await getMdmConfig(
+                                    isMtls ? 'mtls' : 'phase1',
+                                    isMtls ? { os: installOs } : undefined,
+                                  );
+                                  const blob = new Blob([`${JSON.stringify(cfg, null, 2)}\n`], {
+                                    type: 'application/json',
+                                  });
+                                  const url = URL.createObjectURL(blob);
+                                  const a = document.createElement('a');
+                                  a.href = url;
+                                  a.download = `admin_settings.${isMtls ? 'mtls' : 'phase1'}.json`;
+                                  a.click();
+                                  URL.revokeObjectURL(url);
+                                } catch (err) {
+                                  pushToast({
+                                    variant: 'error',
+                                    title: 'Download failed',
+                                    description:
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Unable to download admin_settings.json',
+                                  });
+                                } finally {
+                                  setDownloadingMdm(false);
+                                }
+                              }}
+                              className="ledger-btn-secondary px-2.5 py-1 text-[11px]"
+                            >
+                              <Download className="h-3 w-3" />
+                              {downloadingMdm ? 'Preparing…' : 'Download admin_settings.json'}
+                            </button>
+                            <button
+                              type="button"
+                              id="btn-copy-cli-setup"
+                              onClick={() => {
+                                void navigator.clipboard.writeText(osCmd);
+                                setCopiedCliCmd(true);
+                                window.setTimeout(() => setCopiedCliCmd(false), 1800);
+                              }}
+                              className="ledger-btn-secondary px-2.5 py-1 text-[11px]"
+                            >
+                              {copiedCliCmd ? (
+                                <Check className="h-3 w-3 text-status-healthy" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              {copiedCliCmd ? 'Copied' : 'Copy Command'}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="space-y-2.5 bg-paper p-4">
+                          <pre
+                            data-testid="onboarding-cli-snippet"
+                            className="overflow-x-auto font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary"
+                          >
+                            {osCmd}
+                          </pre>
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5 text-[11px] text-ink-muted">
+                            <span className="flex items-center gap-1.5">
+                              <KeyRound className="h-3 w-3" />
+                              Admin Console / Portal:{' '}
+                              <code
+                                data-testid="onboarding-portal-url"
+                                className="font-mono-tabular text-ink-secondary"
+                              >
+                                {isStandalone ? developerPortalUrl : ssoLandingUrl}
+                              </code>
+                            </span>
+                            <button
+                              type="button"
+                              id="btn-copy-portal-url"
+                              onClick={() => {
+                                void navigator.clipboard.writeText(
+                                  isStandalone ? developerPortalUrl : ssoLandingUrl,
+                                );
+                                setCopiedPortalUrl(true);
+                                window.setTimeout(() => setCopiedPortalUrl(false), 1800);
+                              }}
+                              className="font-medium text-plot hover:underline"
+                            >
+                              {copiedPortalUrl ? 'URL Copied' : 'Copy Portal URL'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </section>
 
                 <div className="flex flex-wrap items-center justify-between gap-3">

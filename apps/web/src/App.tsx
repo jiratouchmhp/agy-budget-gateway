@@ -21,7 +21,7 @@ import { CommandSearchModal } from './components/CommandSearchModal';
 import { ErrorBanner, LoadingLedger } from './components/PageState';
 import { StatusTag } from './components/StatusTag';
 import { ToastProvider } from './components/ToastProvider';
-import { TopBar, type AppMode, type PrimarySection } from './components/TopBar';
+import { Sidebar, type AppMode, type PrimarySection } from './components/Sidebar';
 import { AccessWorkspace, type AccessTab } from './pages/AccessWorkspace';
 import { AuthGatePage } from './pages/AuthGatePage';
 import { BudgetsWorkspace, type BudgetsTab } from './pages/BudgetsWorkspace';
@@ -497,8 +497,8 @@ export function App() {
           onCompleted={handleOnboardingCompleted}
         />
       ) : (
-        <div className="flex min-h-screen flex-col bg-card text-ink">
-          <TopBar
+        <div className="flex min-h-screen flex-col bg-paper/45 text-ink md:flex-row">
+          <Sidebar
             mode={effectiveMode}
             activeSection={activeSection}
             pendingTopupsCount={pendingTopupsCount}
@@ -518,77 +518,80 @@ export function App() {
             onSignOut={() => void handleSignOut()}
           />
 
-          <main className="mx-auto w-full max-w-[1360px] flex-1 px-4 py-7 sm:px-8">
-            <WorkspaceErrorBoundary>
-              {effectiveMode === 'portal' ? (
-                <DeveloperPortalPage
-                  capabilities={capabilities}
-                  initialWhoAmI={whoAmI}
-                  onEnrolled={() => loadBootContext(false)}
-                />
-              ) : activeSection === 'overview' ? (
-                <OverviewPage
-                  capabilities={capabilities}
-                  approverEmail={whoAmI?.user?.email}
-                  userRole={userRole}
-                  userTeamId={userTeamId}
-                  isOrgAdmin={isOrgAdmin}
-                  onboardingCompleted={onboardingCompleted}
-                  onNavigate={handleOverviewNavigate}
-                  onOpenPortal={() => setMode('portal')}
-                  onOpenOnboarding={handleOpenOnboarding}
-                  onPendingTopupsChange={setPendingTopupsCount}
-                />
-              ) : activeSection === 'usage' ? (
-                <TokenAnalyticsPage
-                  capabilities={capabilities}
-                  userRole={userRole}
-                  userTeamId={userTeamId}
-                  initialScope={analyticsScope}
-                />
-              ) : activeSection === 'budgets' ? (
-                <BudgetsWorkspace
-                  initialTab={budgetsTab}
-                  initialStatusFilter={budgetsStatusFilter}
-                  userRole={userRole}
-                  userTeamId={userTeamId}
-                  operatorEmail={whoAmI?.user?.email}
-                  pendingTopupsCount={pendingTopupsCount}
-                  onPendingCountChange={setPendingTopupsCount}
-                  onInspectUsage={handleInspectScopeUsage}
-                />
-              ) : activeSection === 'gateway' ? (
-                <GatewayWorkspace
-                  initialTab={gatewayTab}
-                  capabilities={capabilities}
-                  userRole={userRole}
-                  isOrgAdmin={isOrgAdmin}
-                  onboardingCompleted={onboardingCompleted}
-                  operatorEmail={whoAmI?.user?.email}
-                  canViewOps={canViewOps}
-                  canUseConsole={showSimulator}
-                  onJumpToApprovals={() => {
-                    setBudgetsTab('approvals');
-                    setActiveSection('budgets');
-                  }}
-                  onOpenOnboarding={handleOpenOnboarding}
-                  onResetOnboarding={handleResetOnboarding}
-                />
-              ) : (
-                <AccessWorkspace
-                  initialTab={accessTab}
-                  initialAuditPlane={auditInitialPlane}
-                  capabilities={capabilities}
-                  userRole={userRole}
-                  canViewIdentity={canViewIdentity}
-                  onOpenPeople={() => {
-                    setBudgetsTab('people');
-                    setActiveSection('budgets');
-                  }}
-                />
-              )}
-            </WorkspaceErrorBoundary>
-          </main>
+          <div className="flex min-w-0 flex-1 flex-col">
+            <main className="mx-auto w-full max-w-[1400px] flex-1 px-4 py-6 sm:px-8">
+              <WorkspaceErrorBoundary>
+                {effectiveMode === 'portal' ? (
+                  <DeveloperPortalPage
+                    capabilities={capabilities}
+                    initialWhoAmI={whoAmI}
+                    onEnrolled={() => loadBootContext(false)}
+                  />
+                ) : activeSection === 'overview' ? (
+                  <OverviewPage
+                    capabilities={capabilities}
+                    approverEmail={whoAmI?.user?.email}
+                    userRole={userRole}
+                    userTeamId={userTeamId}
+                    isOrgAdmin={isOrgAdmin}
+                    onboardingCompleted={onboardingCompleted}
+                    onNavigate={handleOverviewNavigate}
+                    onOpenPortal={() => setMode('portal')}
+                    onOpenOnboarding={handleOpenOnboarding}
+                    onPendingTopupsChange={setPendingTopupsCount}
+                  />
+                ) : activeSection === 'usage' ? (
+                  <TokenAnalyticsPage
+                    capabilities={capabilities}
+                    userRole={userRole}
+                    userTeamId={userTeamId}
+                    initialScope={analyticsScope}
+                  />
+                ) : activeSection === 'budgets' ? (
+                  <BudgetsWorkspace
+                    initialTab={budgetsTab}
+                    initialStatusFilter={budgetsStatusFilter}
+                    userRole={userRole}
+                    userTeamId={userTeamId}
+                    operatorEmail={whoAmI?.user?.email}
+                    pendingTopupsCount={pendingTopupsCount}
+                    onPendingCountChange={setPendingTopupsCount}
+                    onInspectUsage={handleInspectScopeUsage}
+                  />
+                ) : activeSection === 'gateway' ? (
+                  <GatewayWorkspace
+                    initialTab={gatewayTab}
+                    capabilities={capabilities}
+                    userRole={userRole}
+                    isOrgAdmin={isOrgAdmin}
+                    onboardingCompleted={onboardingCompleted}
+                    operatorEmail={whoAmI?.user?.email}
+                    canViewOps={canViewOps}
+                    canUseConsole={showSimulator}
+                    onJumpToApprovals={() => {
+                      setBudgetsTab('approvals');
+                      setActiveSection('budgets');
+                    }}
+                    onOpenOnboarding={handleOpenOnboarding}
+                    onResetOnboarding={handleResetOnboarding}
+                    onRefreshCapabilities={() => void loadBootContext(false)}
+                  />
+                ) : (
+                  <AccessWorkspace
+                    initialTab={accessTab}
+                    initialAuditPlane={auditInitialPlane}
+                    capabilities={capabilities}
+                    userRole={userRole}
+                    canViewIdentity={canViewIdentity}
+                    onOpenPeople={() => {
+                      setBudgetsTab('people');
+                      setActiveSection('budgets');
+                    }}
+                  />
+                )}
+              </WorkspaceErrorBoundary>
+            </main>
+          </div>
 
           <CommandSearchModal
             open={searchOpen}

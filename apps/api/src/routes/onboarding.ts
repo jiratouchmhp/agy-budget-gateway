@@ -734,6 +734,9 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     for (const policy of policiesToSync) {
       await services.budgetEngine.syncPolicyToRedis(policy);
     }
+    for (const user of processedUsers) {
+      await services.budgetEngine.syncUserIdentityToRedis(user);
+    }
 
     const prev = await services.repo.getOnboardingState();
     const onboardingState = await services.repo.upsertOnboardingState({
@@ -778,6 +781,21 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       });
     }
 
+    let opsSettings = await services.repo.getOpsSettings();
+    if (
+      input.allowPhase1StaticKeys !== undefined ||
+      (input.gatewayPublicHost && input.gatewayPublicHost.trim().length > 0)
+    ) {
+      opsSettings = await services.repo.upsertOpsSettings({
+        ...(input.allowPhase1StaticKeys !== undefined
+          ? { allowPhase1StaticKeys: input.allowPhase1StaticKeys }
+          : {}),
+        ...(input.gatewayPublicHost ? { gatewayPublicHost: input.gatewayPublicHost.trim() } : {}),
+        updatedBy: authUser?.email ?? 'org-admin',
+      });
+      await services.budgetEngine.syncOpsSettingsToRedis(opsSettings);
+    }
+
     const prev = await services.repo.getOnboardingState();
     const onboardingState = await services.repo.upsertOnboardingState({
       completed: true,
@@ -786,7 +804,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       completedBy: authUser?.email ?? 'org-admin',
       completedAt: new Date().toISOString(),
     });
-    return { onboardingState, idpConfig };
+    return { onboardingState, idpConfig, opsSettings };
   });
 
   // Reset Onboarding so org_admin can re-open the wizard anytime from Ops & Guardrails

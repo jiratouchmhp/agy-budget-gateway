@@ -953,25 +953,27 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
         </div>
       </section>
 
-      {/* Two Onboarding Tracks: Phase 1 vs Phase 2 */}
+      {/* Two Onboarding Tracks: Enterprise mTLS / Phase 1 Testing vs Phase 2 */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-        {/* PHASE 1: Expiring Personal Key (30d) */}
+        {/* WORKSTATION ACCESS: Managed mTLS (Production) or Phase 1 Static Key (Testing Only) */}
         <section className="ledger-surface space-y-4 p-5 xl:col-span-7" data-testid="portal-phase1">
-          <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
-            <div>
-              <div className="flex items-center gap-2">
-                <KeyRound className="h-4 w-4 text-accent" />
-                <h2 className="text-[14.5px] font-semibold text-ink-primary">
-                  Phase 1: Generate Expiring Personal Key (30d)
-                </h2>
+          {(portalMe?.allowPhase1StaticKeys ?? capabilities?.allowPhase1StaticKeys ?? true) ? (
+            <>
+              <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-accent" />
+                    <h2 className="text-[14.5px] font-semibold text-ink-primary">
+                      Phase 1: Personal Virtual Key (Testing / POC Only)
+                    </h2>
+                  </div>
+                  <p className="mt-0.5 text-xs text-ink-secondary">
+                    Temporary expiring key for pilot evaluation. For full production rollout, IT
+                    provisions corporate mTLS workstation certificates and closes Phase 1.
+                  </p>
+                </div>
+                <StatusTag label="TESTING / POC ONLY" tone="alert" mono />
               </div>
-              <p className="mt-0.5 text-xs text-ink-secondary">
-                Self-serve virtual key bound to your identity, auto-expiring and revocable instantly
-                on offboarding.
-              </p>
-            </div>
-            <StatusTag label="PHASE 1" tone="healthy" mono />
-          </div>
 
           <form
             onSubmit={handleGeneratePhase1Key}
@@ -1177,6 +1179,94 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
               </div>
             )}
           </div>
+            </>
+          ) : (
+            <div data-testid="portal-mtls-managed-card" className="space-y-4">
+              <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="h-4 w-4 text-status-healthy" />
+                    <h2 className="text-[14.5px] font-semibold text-ink-primary">
+                      Managed by Corporate Workstation Certificate (mTLS)
+                    </h2>
+                  </div>
+                  <p className="mt-0.5 text-xs text-ink-secondary">
+                    Phase 1 static personal API keys are closed by organization security policy.
+                    Your workstation authenticates automatically using your IT-managed certificate.
+                  </p>
+                </div>
+                <StatusTag label="MTLS PRODUCTION" tone="healthy" mono />
+              </div>
+
+              <div className="rounded-lg border border-blue-2 bg-blue-1/35 p-4 text-xs leading-relaxed text-ink-secondary">
+                <p className="font-semibold text-ink-primary">
+                  Zero API keys · Zero sign-in required
+                </p>
+                <p className="mt-1">
+                  Open Antigravity App, VS Code, or run{' '}
+                  <code className="font-mono-tabular text-ink-primary">agy models</code> directly.
+                  Your device certificate proves your identity ({currentCtx.user.email}) to the
+                  Gateway and enforces your personal, team, BU, and org budgets automatically.
+                </p>
+              </div>
+
+              <div className="overflow-hidden rounded-lg border border-border">
+                <div className="flex items-center justify-between border-b border-border bg-surface-subtle px-3.5 py-2 text-xs">
+                  <span className="font-medium text-ink-primary">Verify Workstation Connection</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(
+                        'agy models && agy --model gemini-4-hydrogen -p "Reply OK"',
+                      );
+                      setCopiedCmd(true);
+                      window.setTimeout(() => setCopiedCmd(false), 1800);
+                    }}
+                    className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                  >
+                    {copiedCmd ? (
+                      <Check className="h-3 w-3 text-status-healthy" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    {copiedCmd ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+                <pre className="overflow-x-auto bg-paper p-3.5 font-mono-tabular text-[11.5px] text-ink-primary">
+{`agy models
+agy --model gemini-4-hydrogen -p "Reply OK"`}
+                </pre>
+              </div>
+
+              {userKeys.length > 0 ? (
+                <div>
+                  <p className="mb-2 text-xs font-semibold text-ink-secondary">
+                    Historical / Previous Keys ({userKeys.length})
+                  </p>
+                  <div className="divide-y divide-border rounded-lg border border-border text-xs">
+                    {userKeys.slice(0, 5).map((k) => (
+                      <div
+                        key={k.keyId}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2"
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono-tabular font-semibold text-ink-primary">
+                            {k.keyPrefix}…
+                          </span>
+                          <span className="text-ink-secondary">{k.keyAlias}</span>
+                        </div>
+                        <StatusTag
+                          label={k.revokedAt ? 'REVOKED' : 'BLOCKED BY POLICY'}
+                          tone="blocked"
+                          mono
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
         </section>
 
         {/* PHASE 2: Local Loopback SSO Token Broker */}

@@ -32,6 +32,8 @@ API_KEY=""
 MODE="env"
 PROFILE_PATH=""
 CA_CERT_PATH=""
+CLIENT_CERT_PATH=""
+CLIENT_KEY_PATH=""
 SKIP_TEST="false"
 RESET_CONFIG="false"
 
@@ -51,14 +53,19 @@ Required (unless --reset is specified):
 
 Options:
   --api-key <KEY>          Personal LiteLLM virtual API key minted from Developer Portal
-                           (required in `env` mode; optional in `mdm` mode for per-user key file & test).
-  --mode <env|mdm>         Setup mode (default: env).
-                           - env : Merges gateway+models into ~/.gemini/config/config.json (chmod 600)
-                                   for Antigravity App/CLI/VS Code AND writes ~/.config/antigravity/gateway.env.
+                           (Testing / POC Only — required in `env` mode; omitted in `mtls` mode).
+  --mode <env|mdm|mtls>    Setup mode (default: env).
+                           - mtls: Production enterprise workstation setup (recommended). Installs
+                                   device client cert/key (0600) + root-owned 0644 admin_settings.json
+                                   with clientCertPath/clientKeyPath and zero personal API key.
+                           - env : Testing / POC Only. Merges gateway+models into ~/.gemini/config/config.json
+                                   (chmod 600) AND writes ~/.config/antigravity/gateway.env.
                            - mdm : Installs root-owned 0644 admin_settings.json via `sudo install`.
+  --cert <path>            Workstation client certificate PEM file (required in `mtls` mode).
+  --key <path>             Workstation client private key PEM file (required in `mtls` mode).
   --profile <path>         Optional shell rc file to update idempotently (e.g. ~/.zshrc or ~/.bashrc).
-  --ca-cert <path>         Optional custom CA certificate path to embed in `mdm` admin_settings.json
-                           (omit for public Cloud Run *.run.app HTTPS endpoints).
+  --ca-cert <path>         Optional custom CA certificate PEM path to embed in `mdm`/`mtls` admin_settings.json
+                           (omit for public trusted HTTPS endpoints).
   --skip-test              Skip `agy models` and live prompt connectivity verification.
   --reset                  Remove gateway/models entries from ~/.gemini/config/config.json and
                            delete ~/.config/antigravity/gateway.env.
@@ -86,6 +93,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --ca-cert)
       CA_CERT_PATH="${2:?Missing value for --ca-cert}"
+      shift 2
+      ;;
+    --cert)
+      CLIENT_CERT_PATH="${2:?Missing value for --cert}"
+      shift 2
+      ;;
+    --key)
+      CLIENT_KEY_PATH="${2:?Missing value for --key}"
       shift 2
       ;;
     --skip-test)
@@ -167,8 +182,8 @@ if [[ ! "${GATEWAY_URL}" =~ ^https?:// ]]; then
   exit 1
 fi
 
-if [[ "${MODE}" != "env" && "${MODE}" != "mdm" ]]; then
-  echo "ERROR: --mode must be 'env' or 'mdm' (got '${MODE}')." >&2
+if [[ "${MODE}" != "env" && "${MODE}" != "mdm" && "${MODE}" != "mtls" ]]; then
+  echo "ERROR: --mode must be 'env', 'mdm', or 'mtls' (got '${MODE}')." >&2
   exit 1
 fi
 
@@ -176,6 +191,26 @@ if [[ "${MODE}" == "env" && -z "${API_KEY}" ]]; then
   echo "ERROR: --api-key is required in 'env' mode." >&2
   usage >&2
   exit 1
+fi
+
+if [[ "${MODE}" == "mtls" ]]; then
+  if [[ -z "${CLIENT_CERT_PATH}" || -z "${CLIENT_KEY_PATH}" ]]; then
+    echo "ERROR: --cert <client.pem> and --key <client.key> are required in 'mtls' mode." >&2
+    usage >&2
+    exit 1
+  fi
+  if [[ ! -f "${CLIENT_CERT_PATH}" ]]; then
+    echo "ERROR: Client certificate file not found: ${CLIENT_CERT_PATH}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${CLIENT_KEY_PATH}" ]]; then
+    echo "ERROR: Client private key file not found: ${CLIENT_KEY_PATH}" >&2
+    exit 1
+  fi
+  if [[ -n "${CA_CERT_PATH}" && ! -f "${CA_CERT_PATH}" ]]; then
+    echo "ERROR: CA certificate file not found: ${CA_CERT_PATH}" >&2
+    exit 1
+  fi
 fi
 
 # Expand leading ~ in --profile if provided unexpanded
@@ -387,7 +422,7 @@ EOF
     echo "To persist shell env vars across new terminals, re-run with --profile ${DEFAULT_RC} or add:"
     echo "  echo '[ -f \"\$HOME/.config/antigravity/gateway.env\" ] && source \"\$HOME/.config/antigravity/gateway.env\"' >> ${DEFAULT_RC}"
   fi
-else
+elif [[ "${MODE}" == "mdm" ]]; then
   # MDM Mode: root-owned 0644 admin_settings.json (NEVER embed personal API keys!)
   case "${OS_NAME}" in
     Darwin)
@@ -566,6 +601,103 @@ EOF
   else
     echo "[INFO] No --api-key provided; save your personal key in ~/.gemini/config/config.json or export AGY_LLM_GATEWAY_API_KEY='<YOUR_VIRTUAL_KEY>' before running agy."
   fi
+elif [[ "${MODE}" == "mtls" ]]; then
+  # Production Enterprise mTLS mode: install workstation cert/key + root-owned admin_settings.json
+  OS_NAME="$(uname -s)"
+  if [[ "${OS_NAME}" == "Darwin" ]]; then
+    MDM_DIR="/Library/Application Support/Antigravity"
+    MDM_GROUP="wheel"
+  else
+    MDM_DIR="/etc/antigravity"
+    MDM_GROUP="root"
+  fi
+  CERT_DIR="${MDM_DIR}/certs"
+  INSTALLED_CERT="${CERT_DIR}/client.pem"
+  INSTALLED_KEY="${CERT_DIR}/client.key"
+  INSTALLED_CA=""
+  MDM_PATH="${MDM_DIR}/admin_settings.json"
+  MDM_STAGING="${TMP_DIR}/admin_settings_mtls.json"
+
+  echo "==> Installing workstation mTLS certificate & private key into '${CERT_DIR}'..."
+  sudo install -d -m 0755 -o root -g "${MDM_GROUP}" "${MDM_DIR}"
+  sudo install -d -m 0755 -o root -g "${MDM_GROUP}" "${CERT_DIR}"
+  sudo install -m 0644 -o root -g "${MDM_GROUP}" "${CLIENT_CERT_PATH}" "${INSTALLED_CERT}"
+  # Lock private key to owner/user-readable (0640 for current user's primary group or 0600 if root-only)
+  TARGET_USER="${SUDO_USER:-$(id -un)}"
+  sudo install -m 0600 -o "${TARGET_USER}" -g "${MDM_GROUP}" "${CLIENT_KEY_PATH}" "${INSTALLED_KEY}"
+  if [[ -n "${CA_CERT_PATH}" ]]; then
+    INSTALLED_CA="${CERT_DIR}/corp-ca.pem"
+    sudo install -m 0644 -o root -g "${MDM_GROUP}" "${CA_CERT_PATH}" "${INSTALLED_CA}"
+  fi
+
+  python3 - "${GATEWAY_URL}" "${INSTALLED_CERT}" "${INSTALLED_KEY}" "${INSTALLED_CA}" "${MDM_STAGING}" <<'PYEOF'
+import json, sys
+
+gateway_url, cert_path, key_path, ca_path, out_path = sys.argv[1:6]
+cfg = {
+    "gateway": {
+        "enabled": True,
+        "url": gateway_url,
+        "wireProtocol": "genai",
+        "apiKey": "mtls-workstation-managed",
+        "clientCertPath": cert_path,
+        "clientKeyPath": key_path,
+        "routeWebFetch": True,
+        "customHeaders": {
+            "X-Enterprise-Deployment": "mtls-workstation-cert",
+        },
+    },
+    "models": {
+        "defaultModelId": "gemini-4-hydrogen",
+        "list": [
+            {"modelId": "gemini-4-hydrogen", "displayName": "Gemini 4 Hydrogen (Workhorse)", "provider": "google", "supportsThinking": True},
+            {"modelId": "gemini-4-neon", "displayName": "Gemini 4 Neon (Balanced Pro)", "provider": "google", "supportsThinking": True},
+            {"modelId": "gemini-4-carbon", "displayName": "Gemini 4 Carbon (Frontier Reasoning)", "provider": "google", "supportsThinking": True},
+            {"modelId": "gemini-4-argon", "displayName": "Gemini 4 Argon (Frontier Reasoning)", "provider": "google", "supportsThinking": True},
+        ],
+        "tiers": {
+            "flashLite": ["gemini-4-hydrogen"],
+            "flash": ["gemini-4-hydrogen"],
+            "pro": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"],
+        },
+    },
+    "authControls": {
+        "disableConsumerLogin": True,
+    },
+}
+if ca_path:
+    cfg = {"caCertPath": ca_path, **cfg}
+with open(out_path, "w", encoding="utf-8") as fh:
+    json.dump(cfg, fh, indent=2)
+    fh.write("\n")
+PYEOF
+
+  sudo install -m 0644 -o root -g "${MDM_GROUP}" "${MDM_STAGING}" "${MDM_PATH}"
+  echo "[OK] Installed mTLS admin_settings.json (${MDM_PATH}), clientCertPath (${INSTALLED_CERT}), clientKeyPath (${INSTALLED_KEY})."
+
+  # Cleanly remove any leftover Phase 1 personal API key so workstation uses mTLS exclusively
+  if [[ -f "${ENV_FILE}" ]]; then
+    rm -f "${ENV_FILE}"
+    echo "[OK] Removed legacy Phase 1 ${ENV_FILE} (workstation now authenticates via mTLS certificate)."
+  fi
+  if [[ -f "${USER_GEMINI_CONFIG}" ]] && command -v python3 >/dev/null 2>&1; then
+    python3 - "${USER_GEMINI_CONFIG}" <<'PYEOF'
+import json, os, sys
+p = sys.argv[1]
+try:
+    with open(p, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if isinstance(data, dict) and isinstance(data.get("gateway"), dict) and "apiKey" in data["gateway"]:
+        del data["gateway"]["apiKey"]
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.chmod(p, 0o600)
+        print(f"[OK] Removed legacy Phase 1 apiKey from {p}.")
+except Exception:
+    pass
+PYEOF
+  fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -583,7 +715,34 @@ echo "==> Running end-to-end connectivity test via agy CLI..."
 MODELS_OUT="${TMP_DIR}/agy_models.out"
 PROMPT_OUT="${TMP_DIR}/agy_prompt.out"
 
-if [[ "${MODE}" == "env" ]]; then
+if [[ "${MODE}" == "mtls" ]]; then
+  echo "==> Verifying mTLS TLS handshake against ${GATEWAY_URL}/v1/models..."
+  CURL_ARGS=(--silent --show-error --fail --max-time 20 --cert "${INSTALLED_CERT}" --key "${INSTALLED_KEY}")
+  if [[ -n "${INSTALLED_CA}" ]]; then
+    CURL_ARGS+=(--cacert "${INSTALLED_CA}")
+  fi
+  if curl "${CURL_ARGS[@]}" -H "Authorization: Bearer mtls-workstation-managed" "${GATEWAY_URL}/v1/models" >"${MODELS_OUT}" 2>&1; then
+    echo "[PASS] mTLS handshake + model discovery succeeded."
+  else
+    echo "[WARN] Direct mTLS probe did not return HTTP 200 yet (check Load Balancer DNS/TrustConfig and that this certificate's email is active in Control Plane):" >&2
+    head -c 400 "${MODELS_OUT}" >&2 || true
+    echo "" >&2
+  fi
+  env -u AGY_LLM_GATEWAY_URL \
+    -u AGY_LLM_GATEWAY_API_KEY \
+    -u AGY_LLM_GATEWAY_WIRE_PROTOCOL \
+    -u AGY_LLM_GATEWAY_MODELS \
+    run_with_timeout 45 agy models </dev/null >"${MODELS_OUT}" 2>&1 || {
+      echo "ERROR: mTLS 'agy models' failed:" >&2
+      cat "${MODELS_OUT}" >&2
+      exit 1
+    }
+  echo "[PASS] mTLS agy models succeeded:"
+  head -n 10 "${MODELS_OUT}" | sed 's/^/  /'
+  echo ""
+  echo "Setup complete! Your workstation authenticates via corporate mTLS certificate (zero API key, zero login)."
+  exit 0
+elif [[ "${MODE}" == "env" ]]; then
   # shellcheck disable=SC1090
   (
     source "${ENV_FILE}"

@@ -278,6 +278,7 @@ export async function bootstrapProductionData(
           controlPlaneHost: config.controlPlaneHost,
           promptAuditRetentionDays: 90,
           autoDowngradeEnabled: true,
+          allowPhase1StaticKeys: config.allowPhase1StaticKeysDefault,
           bqBillingExportTable: config.bqBillingExportTable || null,
           updatedBy: 'system-bootstrap',
         });

@@ -135,6 +135,9 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       const updatedUser = await services.repo.updateUser(user.userId, {
         status: nextStatus,
       });
+      if (updatedUser) {
+        await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
+      }
 
       let firstDeleteError: unknown = null;
       for (const key of revokedKeys) {

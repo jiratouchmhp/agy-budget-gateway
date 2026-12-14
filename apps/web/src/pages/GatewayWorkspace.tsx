@@ -19,6 +19,7 @@ interface GatewayWorkspaceProps {
   onJumpToApprovals: () => void;
   onOpenOnboarding?: () => void;
   onResetOnboarding?: () => Promise<void>;
+  onRefreshCapabilities?: () => void;
 }
 
 export function GatewayWorkspace({
@@ -33,6 +34,7 @@ export function GatewayWorkspace({
   onJumpToApprovals,
   onOpenOnboarding,
   onResetOnboarding,
+  onRefreshCapabilities,
 }: GatewayWorkspaceProps) {
   const resolveValidTab = (tab: GatewayTab): GatewayTab => {
     if (tab === 'ops' && !canViewOps) return 'models';
@@ -126,6 +128,7 @@ export function GatewayWorkspace({
           operatorEmail={operatorEmail}
           onOpenOnboarding={onOpenOnboarding}
           onResetOnboarding={onResetOnboarding}
+          onRefreshCapabilities={onRefreshCapabilities}
         />
       ) : (
         <ModelsPage userRole={userRole} />

@@ -325,3 +325,48 @@ variable "test_vm_machine_type" {
   type        = string
   default     = "e2-standard-2"
 }
+
+# ------------------------------------------------------------------------------
+# Enterprise Workstation mTLS Certificate Auth & Phase 1 Testing Policy
+# ------------------------------------------------------------------------------
+variable "enable_gateway_mtls" {
+  description = "When true, fronts the LiteLLM Gateway with a GCP HTTPS Load Balancer enforcing corporate workstation mTLS client certificates (Certificate Manager TrustConfig + ServerTlsPolicy REJECT_INVALID), locks Cloud Run Gateway ingress to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING, and enables MTLS_TRUST_PROXY_HEADERS with a shared Secret Manager edge secret."
+  type        = bool
+  default     = false
+}
+
+variable "mtls_alb_scheme" {
+  description = "Load Balancer topology when enable_gateway_mtls is true: 'external' (Global External HTTPS ALB so hybrid/remote laptops authenticate with corporate mTLS certs from anywhere) or 'internal' (attaches mTLS ServerTlsPolicy to the Regional Internal HTTPS ALB over corporate VPN/Interconnect)."
+  type        = string
+  default     = "external"
+
+  validation {
+    condition     = contains(["external", "internal"], var.mtls_alb_scheme)
+    error_message = "mtls_alb_scheme must be either 'external' or 'internal'."
+  }
+}
+
+variable "mtls_trust_anchor_pem_file" {
+  description = "Path to corporate Root CA PEM certificate bundle (relative to infra/terraform or absolute) used by GCP Certificate Manager TrustConfig to verify workstation client certificates when enable_gateway_mtls = true. When empty and create_self_signed_internal_cert = true, falls back to the generated internal Root CA."
+  type        = string
+  default     = ""
+}
+
+variable "mtls_gateway_domain" {
+  description = "Custom HTTPS hostname for the mTLS Gateway Load Balancer (e.g., agy-gateway.company.com). Required when enable_gateway_mtls = true and mtls_alb_scheme = 'external' unless mtls_server_ssl_certificate_id is provided."
+  type        = string
+  default     = ""
+}
+
+variable "mtls_server_ssl_certificate_id" {
+  description = "Optional existing global Compute Engine SSL certificate self-link for the External mTLS HTTPS ALB. Leave empty to auto-provision a Google-managed SSL certificate for mtls_gateway_domain."
+  type        = string
+  default     = ""
+}
+
+variable "allow_phase1_static_keys" {
+  description = "Initial default for Phase 1 self-serve static virtual keys (Testing / POC Only). Defaults to false when enable_gateway_mtls = true (production hardened) and true otherwise."
+  type        = bool
+  default     = null
+  nullable    = true
+}

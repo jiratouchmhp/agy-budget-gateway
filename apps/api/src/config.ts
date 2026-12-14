@@ -57,6 +57,10 @@ export interface AppConfig {
   corsAllowedOrigins: string[];
   /** Allows unauthenticated X-AGY-Simulate-User-Id header on /gateway/v1beta/* (default false in production) */
   enableGatewaySimulator: boolean;
+  /** Initial default for Phase 1 static virtual keys (Testing / POC Only). Defaults false when mtlsEnabled=true. */
+  allowPhase1StaticKeysDefault: boolean;
+  /** True when the companion LiteLLM Gateway is fronted by an mTLS-verifying Load Balancer. */
+  mtlsEnabled: boolean;
   /** Default pre-call micro-USD reservation ($0.25 = 250,000 micro-USD) */
   estReservationMicroUsd: number;
   /** Path to built React SPA (`apps/web/dist`) for single-service Cloud Run hosting */
@@ -290,6 +294,11 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
         : env.CORP_CA_CERT_PATH.trim(),
     corsAllowedOrigins: parseCsvList(env.CORS_ALLOWED_ORIGINS),
     enableGatewaySimulator: parseBool(env.ENABLE_GATEWAY_SIMULATOR, nodeEnv !== 'production'),
+    mtlsEnabled: parseBool(env.MTLS_ENABLED ?? env.MTLS_TRUST_PROXY_HEADERS, false),
+    allowPhase1StaticKeysDefault: parseBool(
+      env.ALLOW_PHASE1_STATIC_KEYS,
+      !parseBool(env.MTLS_ENABLED ?? env.MTLS_TRUST_PROXY_HEADERS, false),
+    ),
     estReservationMicroUsd: parseNumber(env.BUDGET_EST_RESERVATION_MICRO_USD, 250_000),
     webDistDir: env.WEB_DIST_DIR?.trim() || path.join(repoRoot, 'apps', 'web', 'dist'),
     luaScriptPath: env.REDIS_LUA_PATH?.trim() || path.join(repoRoot, 'gateway', 'redis_budget.lua'),

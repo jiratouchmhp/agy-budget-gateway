@@ -181,6 +181,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       updatedBy: 'ops-admin',
     });
     await services.budgetEngine.syncPolicyToRedis(policy);
+    await services.budgetEngine.syncUserIdentityToRedis(user);
     return reply.code(201).send({ user, policy });
   });
 
@@ -219,6 +220,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     if (!updated) {
       return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
     }
+    await services.budgetEngine.syncUserIdentityToRedis(updated);
 
     // Immediately revoke all active virtual keys in DB and LiteLLM on offboarding OR suspension
     if (patch.status === 'offboarded' || patch.status === 'suspended') {

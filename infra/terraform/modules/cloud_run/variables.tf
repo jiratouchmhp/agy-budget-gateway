@@ -297,3 +297,22 @@ variable "admin_user_email" {
   type        = string
   default     = ""
 }
+
+variable "enable_gateway_mtls" {
+  description = "When true, locks Cloud Run Gateway ingress to INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCING, mounts MTLS_EDGE_SECRET from Secret Manager, and sets MTLS_TRUST_PROXY_HEADERS=true."
+  type        = bool
+  default     = false
+}
+
+variable "mtls_edge_secret" {
+  description = "Shared ALB edge secret stored in Secret Manager and mounted into LiteLLM Gateway as MTLS_EDGE_SECRET when enable_gateway_mtls = true."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "allow_phase1_static_keys" {
+  description = "Initial default for ALLOW_PHASE1_STATIC_KEYS on the Control Plane (false when enable_gateway_mtls = true)."
+  type        = bool
+  default     = true
+}

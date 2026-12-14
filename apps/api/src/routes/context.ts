@@ -167,6 +167,7 @@ export async function tryAutoProvisionIapUser(
     updatedBy: `iap-group-jit:${matched.idpGroupId}`,
   });
   await services.budgetEngine.syncPolicyToRedis(policy);
+  await services.budgetEngine.syncUserIdentityToRedis(created);
   return created;
 }
 

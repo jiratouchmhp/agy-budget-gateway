@@ -62,7 +62,7 @@ export type ModelArmorVerdict = 'PASS' | 'MASKED' | 'BLOCKED';
 
 export type TopUpStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 
-export type AuthPhase = 'phase1_portal' | 'phase2_broker';
+export type AuthPhase = 'phase1_portal' | 'phase2_broker' | 'mtls_cert';
 
 export type PortalAuthSource = 'iap' | 'oidc' | 'session' | 'none';
 
@@ -418,6 +418,8 @@ export interface OpsSettings {
   controlPlaneHost: string;
   promptAuditRetentionDays: number;
   autoDowngradeEnabled: boolean;
+  /** Enables Phase 1 static virtual keys (Testing / POC Only). Set false for hardened mTLS production. */
+  allowPhase1StaticKeys: boolean;
   bqBillingExportTable: string | null;
   /** Primary Source 3 (Direct Vertex AI PAYG): Vertex AI Request-Response BigQuery logging table */
   bqAgyVertexDirectTable?: string | null;
@@ -439,6 +441,7 @@ export interface UpdateOpsSettingsInput {
   controlPlaneHost?: string;
   promptAuditRetentionDays?: number;
   autoDowngradeEnabled?: boolean;
+  allowPhase1StaticKeys?: boolean;
   bqBillingExportTable?: string | null;
   bqAgyVertexDirectTable?: string | null;
   bqAgyVertexAuditTable?: string | null;
@@ -1123,9 +1126,24 @@ export interface OpsCapabilities {
   directVertexPaygConfigured?: boolean;
   /** Billing model enforced across all telemetry sources (strictly Consumption Pay-As-You-Go). */
   billingModel?: 'vertex_payg';
+  /** True when Phase 1 self-serve static virtual keys (Testing / POC Only) are enabled. */
+  allowPhase1StaticKeys?: boolean;
+  /** True when Gateway mTLS workstation certificate proxy headers are trusted. */
+  mtlsEnabled?: boolean;
+  /** Number of currently active (non-revoked, non-expired) Phase 1 static keys across the org. */
+  activePhase1KeyCount?: number;
 }
 
-export type MdmConfigProfile = 'phase1' | 'phase2' | 'direct_paygo';
+export interface RevokePhase1KeysResponse {
+  revokedCount: number;
+  litellmRevokedCount: number;
+  revokedAt: string;
+  allowPhase1StaticKeys: boolean;
+}
+
+export type MdmConfigProfile = 'mtls' | 'phase1' | 'phase2' | 'direct_paygo';
+
+export type WorkstationOs = 'macos' | 'linux' | 'windows';
 
 export type DirectPaygoLocation = 'global' | 'us' | 'eu';
 
@@ -1231,6 +1249,8 @@ export interface OnboardingTestIdpResponse {
 
 export interface OnboardingCompleteInput {
   retireBootstrapAdmin?: boolean;
+  allowPhase1StaticKeys?: boolean;
+  gatewayPublicHost?: string;
   newAdminPassword?: string;
 }
 

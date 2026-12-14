@@ -5,6 +5,8 @@ import {
   DirectPaygoMdmQuerySchema,
   GCP_PROJECT_ID_REGEX,
   ModelLiveTestInputSchema,
+  MtlsMdmQuerySchema,
+  RevokePhase1KeysInputSchema,
   TestTelemetrySourceInputSchema,
   UpdateModelCatalogInputSchema,
   UpdateOpsSettingsInputSchema,
@@ -17,8 +19,10 @@ import {
   type ModelCatalogEntry,
   type ModelLiveTestResponse,
   type OpsCapabilities,
+  type RevokePhase1KeysResponse,
   type TestTelemetrySourceResponse,
   type User,
+  type WorkstationOs,
 } from '@agy/shared';
 import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
 import { resolveOidcClientConfig } from './oidcSso.js';
@@ -53,12 +57,13 @@ function resolveDeploymentGcpProjectId(services: AppServices): string | null {
 }
 
 export async function buildOpsCapabilities(services: AppServices): Promise<OpsCapabilities> {
-  const [opsSettings, onboardingState, idpConfig, controlPlaneServiceAccountEmail] =
+  const [opsSettings, onboardingState, idpConfig, controlPlaneServiceAccountEmail, activePhase1Keys] =
     await Promise.all([
       services.repo.getOpsSettings(),
       services.repo.getOnboardingState(),
       services.repo.getIdpConfig(),
       services.idpDirectorySync.getControlPlaneServiceAccountEmail(),
+      services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'phase1_portal' }),
     ]);
   const billingExportConfigured = Boolean(
     (opsSettings.bqBillingExportTable || services.config.bqBillingExportTable || '').trim(),
@@ -100,8 +105,32 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     gcpProjectId: resolveDeploymentGcpProjectId(services),
     directVertexPaygConfigured,
     billingModel: 'vertex_payg',
+    allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+    mtlsEnabled: services.config.mtlsEnabled,
+    activePhase1KeyCount: activePhase1Keys.length,
   };
 }
+
+const MTLS_DEFAULT_PATHS: Record<
+  WorkstationOs,
+  { certPath: string; keyPath: string; caCertPath: string }
+> = {
+  macos: {
+    certPath: '/Library/Application Support/Antigravity/certs/client.pem',
+    keyPath: '/Library/Application Support/Antigravity/certs/client.key',
+    caCertPath: '/Library/Application Support/Antigravity/certs/corp-ca.pem',
+  },
+  linux: {
+    certPath: '/etc/antigravity/certs/client.pem',
+    keyPath: '/etc/antigravity/certs/client.key',
+    caCertPath: '/etc/antigravity/certs/corp-ca.pem',
+  },
+  windows: {
+    certPath: 'C:\\ProgramData\\Antigravity\\certs\\client.pem',
+    keyPath: 'C:\\ProgramData\\Antigravity\\certs\\client.key',
+    caCertPath: 'C:\\ProgramData\\Antigravity\\certs\\corp-ca.pem',
+  },
+};
 
 function mapMdmProvider(provider: ModelCatalogEntry['provider']): string {
   // Antigravity MDM admin_settings.schema.json accepts 'google' | 'openai' | 'anthropic'
@@ -400,6 +429,57 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     return updated;
   });
 
+  // Bulk-revoke all active Phase 1 static virtual keys (Testing / POC Only -> Production mTLS cutover)
+  app.post('/api/v1/ops/revoke-phase1-keys', async (req, reply) => {
+    const input = parseOrReply(RevokePhase1KeysInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const authUser = getAuthenticatedUser(req);
+    const activePhase1 = await services.repo.listIssuedKeys({
+      activeOnly: true,
+      authPhase: 'phase1_portal',
+    });
+
+    const revokedAt = new Date().toISOString();
+    let revokedCount = 0;
+    let litellmRevokedCount = 0;
+    let firstDeleteError: unknown = null;
+
+    for (const key of activePhase1) {
+      const updated = await services.repo.revokeIssuedKey(key.keyId, input.reason, revokedAt);
+      if (updated) {
+        revokedCount += 1;
+      }
+      try {
+        await services.litellmClient.deleteKey(key.litellmKeyHash);
+        litellmRevokedCount += 1;
+      } catch (err) {
+        if (!firstDeleteError) firstDeleteError = err;
+      }
+    }
+
+    let opsSettings = await services.repo.getOpsSettings();
+    if (input.disablePhase1 && opsSettings.allowPhase1StaticKeys) {
+      opsSettings = await services.repo.upsertOpsSettings({
+        allowPhase1StaticKeys: false,
+        updatedBy: authUser?.email ?? 'ops-admin',
+      });
+      await services.budgetEngine.syncOpsSettingsToRedis(opsSettings);
+    }
+
+    if (firstDeleteError) {
+      throw firstDeleteError;
+    }
+
+    const response: RevokePhase1KeysResponse = {
+      revokedCount,
+      litellmRevokedCount,
+      revokedAt,
+      allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+    };
+    return response;
+  });
+
   /**
    * Validates live connectivity for any of the 3 Vertex AI Consumption PAYG telemetry sources:
    * - `custom_logs`: Plane A BigQuery FinOps table or local SQL repository
@@ -512,19 +592,33 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   // -------------------------------------------------------------------------
   // Dynamic Antigravity MDM `admin_settings.json` Generator
   // Profiles:
-  //   - `phase1`       : Governed PAYG via Enterprise Gateway + personal virtual key
+  //   - `mtls`         : Enterprise mTLS Workstation Certificate (Recommended Production — zero API key)
+  //   - `phase1`       : Testing / POC Only via Enterprise Gateway + personal virtual key
   //   - `phase2`       : Governed PAYG via Enterprise Gateway + Loopback Corporate SSO
   //   - `direct_paygo` : Direct GCP Project PAYG (Standard Google Cloud or BYOID/WIF)
   // -------------------------------------------------------------------------
 
   app.get<{
     Params: { phase: string };
-    Querystring: { gcpProjectId?: string; gcpLocation?: string; wifProvider?: string };
+    Querystring: {
+      gcpProjectId?: string;
+      gcpLocation?: string;
+      wifProvider?: string;
+      os?: string;
+      certPath?: string;
+      keyPath?: string;
+      caCertPath?: string;
+    };
   }>('/api/v1/ops/mdm-config/:phase', async (req, reply) => {
     const phase = req.params.phase.trim().toLowerCase();
-    if (phase !== 'phase1' && phase !== 'phase2' && phase !== 'direct_paygo') {
+    if (
+      phase !== 'mtls' &&
+      phase !== 'phase1' &&
+      phase !== 'phase2' &&
+      phase !== 'direct_paygo'
+    ) {
       return reply.code(400).send({
-        error: "Phase must be 'phase1', 'phase2', or 'direct_paygo'",
+        error: "Phase must be 'mtls', 'phase1', 'phase2', or 'direct_paygo'",
         code: 'INVALID_PHASE',
       });
     }
@@ -602,30 +696,59 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       return item;
     });
 
-    const gatewayConfig =
-      phase === 'phase1'
-        ? {
-            enabled: true,
-            url: opsSettings.gatewayPublicHost,
-            wireProtocol: 'genai',
-            routeWebFetch: false,
-            customHeaders: {
-              'X-Enterprise-Deployment': 'phase1-portal',
-            },
-          }
-        : {
-            enabled: true,
-            url: 'http://127.0.0.1:8787',
-            wireProtocol: 'genai',
-            apiKey: 'local-loopback-managed-by-agy-auth-helper',
-            routeWebFetch: false,
-            customHeaders: {
-              'X-Enterprise-Deployment': 'phase2-loopback-sso',
-            },
-          };
+    let gatewayConfig: Record<string, unknown>;
+    let resolvedCaCertPath = caCertPath;
+
+    if (phase === 'mtls') {
+      const mtlsQuery = parseOrReply(MtlsMdmQuerySchema, req.query ?? {}, reply);
+      if (!mtlsQuery) return;
+      const defaults = MTLS_DEFAULT_PATHS[mtlsQuery.os];
+      const certPath = mtlsQuery.certPath?.trim() || defaults.certPath;
+      const keyPath = mtlsQuery.keyPath?.trim() || defaults.keyPath;
+      resolvedCaCertPath =
+        mtlsQuery.caCertPath !== undefined
+          ? mtlsQuery.caCertPath.trim()
+          : caCertPath || '';
+
+      // Non-secret sentinel triggers LiteLLM custom_auth.py; Gateway strictly rejects
+      // unless ALB mTLS client cert verification + X-AGY-LB-Edge-Secret pass.
+      gatewayConfig = {
+        enabled: true,
+        url: opsSettings.gatewayPublicHost,
+        wireProtocol: 'genai',
+        apiKey: 'mtls-workstation-managed',
+        clientCertPath: certPath,
+        clientKeyPath: keyPath,
+        routeWebFetch: true,
+        customHeaders: {
+          'X-Enterprise-Deployment': 'mtls-workstation-cert',
+        },
+      };
+    } else if (phase === 'phase1') {
+      gatewayConfig = {
+        enabled: true,
+        url: opsSettings.gatewayPublicHost,
+        wireProtocol: 'genai',
+        routeWebFetch: false,
+        customHeaders: {
+          'X-Enterprise-Deployment': 'phase1-testing-portal',
+        },
+      };
+    } else {
+      gatewayConfig = {
+        enabled: true,
+        url: 'http://127.0.0.1:8787',
+        wireProtocol: 'genai',
+        apiKey: 'local-loopback-managed-by-agy-auth-helper',
+        routeWebFetch: false,
+        customHeaders: {
+          'X-Enterprise-Deployment': 'phase2-loopback-sso',
+        },
+      };
+    }
 
     const mdmConfig: Record<string, unknown> = {
-      ...(caCertPath ? { caCertPath } : {}),
+      ...(resolvedCaCertPath ? { caCertPath: resolvedCaCertPath } : {}),
       gateway: gatewayConfig,
       models: {
         defaultModelId: defaultFlash?.modelId ?? 'gemini-4-hydrogen',
