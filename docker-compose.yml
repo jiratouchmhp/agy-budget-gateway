@@ -55,16 +55,24 @@ services:
       REDIS_PORT: "6379"
       REDIS_PASSWORD: ${REDIS_PASSWORD:-agy_redis_local_dev}
       REDIS_SSL: "false"
-      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-demo-project}
-      GCP_REGION: ${GCP_REGION:-us-central1}
-      MODEL_ARMOR_TEMPLATE_ID: ${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}
-      CONTROL_PLANE_PORTAL_URL: ${CONTROL_PLANE_PORTAL_URL:-http://localhost:8080}
-      BUDGET_FAIL_OPEN: ${BUDGET_FAIL_OPEN:-false}
+      GCP_PROJECT_ID: "${GCP_PROJECT_ID:-local-dev-project}"
+      GCP_REGION: "${GCP_REGION:-us-central1}"
+      # Disabled by default for local Docker mode without GCP ADC; set MODEL_ARMOR_ENABLED=true with ADC mounted to test inline SDP.
+      MODEL_ARMOR_ENABLED: "${MODEL_ARMOR_ENABLED:-false}"
+      MODEL_ARMOR_TEMPLATE_ID: "${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}"
+      CONTROL_PLANE_PORTAL_URL: "${CONTROL_PLANE_PORTAL_URL:-http://localhost:8080}"
+      BUDGET_FAIL_OPEN: "${BUDGET_FAIL_OPEN:-false}"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health/liveliness', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
 
   control-plane:
     build:
@@ -86,11 +94,15 @@ services:
       REDIS_SSL: "false"
       LITELLM_INTERNAL_URL: http://gateway:8080
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-sk-agy-local-master-key}
-      IDP_PROVIDER: ${IDP_PROVIDER:-entra_id}
-      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0}
-      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-agy-local-dev-client}
-      GATEWAY_PUBLIC_HOST: ${GATEWAY_PUBLIC_HOST:-http://localhost:4000}
-      CONTROL_PLANE_HOST: ${CONTROL_PLANE_HOST:-http://localhost:8080}
+      AUTH_MODE: "${AUTH_MODE:-local_pilot}"
+      IDP_PROVIDER: "${IDP_PROVIDER:-standalone_local}"
+      SEED_MODE: "${SEED_MODE:-bootstrap}"
+      BOOTSTRAP_ADMIN_EMAIL: "${BOOTSTRAP_ADMIN_EMAIL:-admin@local.dev}"
+      BOOTSTRAP_ADMIN_PASSWORD: "${BOOTSTRAP_ADMIN_PASSWORD:-local-admin-password-change-me}"
+      SESSION_SECRET: "${SESSION_SECRET:-local-dev-session-secret-0123456789abcdef}"
+      GATEWAY_PUBLIC_HOST: "${GATEWAY_PUBLIC_HOST:-http://localhost:4000}"
+      CONTROL_PLANE_HOST: "${CONTROL_PLANE_HOST:-http://localhost:8080}"
+      CORP_CA_CERT_PATH: "${CORP_CA_CERT_PATH:-}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -99,7 +111,7 @@ services:
       gateway:
         condition: service_started
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/v1/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 10s
       timeout: 5s
       retries: 5

@@ -79,11 +79,11 @@ const MANAGED_ENV_KEYS = [
 ] as const;
 
 const TEST_USER: User = {
-  userId: 'user-argolis-1',
+  userId: 'user-prod-1',
   idpProvider: 'gcp_cloud_identity',
-  idpSubject: 'sub-argolis-1',
-  email: 'dev@argolis.example',
-  displayName: 'Argolis Developer',
+  idpSubject: 'sub-prod-1',
+  email: 'dev@company.example',
+  displayName: 'Production Developer',
   orgId: 'org-1',
   buId: 'bu-1',
   teamId: 'team-1',
@@ -94,7 +94,7 @@ const TEST_USER: User = {
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
 
-describe('Argolis Production Hardening', () => {
+describe('Production Hardening', () => {
   const envBackup = new Map<string, string | undefined>();
   const tempDirs: string[] = [];
 
@@ -590,7 +590,7 @@ describe('Argolis Production Hardening', () => {
         redisUrl: '',
         litellmInternalUrl: '',
         idpProvider: 'gcp_cloud_identity',
-        oidcClientId: '1234567890-real-argolis.apps.googleusercontent.com',
+        oidcClientId: '1234567890-real-prod.apps.googleusercontent.com',
         controlPlaneHost: 'https://ai-portal.corp.internal',
         gatewayPublicHost: 'https://agy-gateway.corp.internal',
         enableGatewaySimulator: false,
@@ -603,7 +603,7 @@ describe('Argolis Production Hardening', () => {
         expect(idpRes.statusCode).toBe(200);
         expect(idpRes.json().activeProvider).toBe('gcp_cloud_identity');
         expect(idpRes.json().gcpClientId).toBe(
-          '1234567890-real-argolis.apps.googleusercontent.com',
+          '1234567890-real-prod.apps.googleusercontent.com',
         );
 
         // 2. CORS rejects arbitrary external origins while allowing configured controlPlaneHost
@@ -628,13 +628,13 @@ describe('Argolis Production Hardening', () => {
           method: 'GET',
           url: '/healthz',
           headers: {
-            origin: 'https://agy-control-plane-argolis-abc123.a.run.app',
-            host: 'agy-control-plane-argolis-abc123.a.run.app',
+            origin: 'https://agy-control-plane-prod-abc123.a.run.app',
+            host: 'agy-control-plane-prod-abc123.a.run.app',
             'x-forwarded-proto': 'https',
           },
         });
         expect(sameOriginCors.headers['access-control-allow-origin']).toBe(
-          'https://agy-control-plane-argolis-abc123.a.run.app',
+          'https://agy-control-plane-prod-abc123.a.run.app',
         );
 
         // 3. Unauthenticated X-AGY-Simulate-User-Id impersonation is blocked in production
@@ -1897,16 +1897,16 @@ describe('Argolis Production Hardening', () => {
       '../../../..',
     );
 
-    it('validates all 5 customer starter-bootstrap*.json templates against BootstrapConfigSchema with zero personal IDs and seeds idp_config & roleMappings', async () => {
+    it('validates config/starter-bootstrap.json and all 4 config/templates/*.json files against BootstrapConfigSchema with zero personal IDs and seeds idp_config & roleMappings', async () => {
       const configDir = path.join(repoRoot, 'config');
       const templateFiles = [
         'starter-bootstrap.json',
-        'starter-bootstrap.gcp-identity.example.json',
-        'starter-bootstrap.entra-id.example.json',
-        'starter-bootstrap.oidc.example.json',
-        'starter-bootstrap.standalone.example.json',
+        'templates/gcp-identity.json',
+        'templates/entra-id.json',
+        'templates/oidc.json',
+        'templates/standalone.json',
       ];
-      const forbiddenTokens = ['acme-fin.internal', 'altostrat.com'];
+      const forbiddenTokens = ['acme-fin.internal', 'acme-enterprise.internal', '@google.com'];
 
       for (const file of templateFiles) {
         const fullPath = path.join(configDir, file);
@@ -1916,11 +1916,18 @@ describe('Argolis Production Hardening', () => {
           expect(raw.toLowerCase()).not.toContain(forbidden);
         }
         const parsed = BootstrapConfigSchema.parse(JSON.parse(raw));
+        if (parsed.idp?.gcpCustomerId) {
+          expect(['C0xxxxxxx', 'C01234567']).toContain(parsed.idp.gcpCustomerId);
+        }
         expect(parsed.organization.orgId).toBe('org-enterprise');
         expect(parsed.businessUnits.length).toBeGreaterThanOrEqual(2);
       }
 
       // Bootstrap using the GCP Cloud Identity starter template + env override
+      const gcpTemplatePath = path.join(configDir, 'templates/gcp-identity.json');
+      const gcpTemplate = BootstrapConfigSchema.parse(
+        JSON.parse(fs.readFileSync(gcpTemplatePath, 'utf8')),
+      );
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-starter-gcp-'));
       tempDirs.push(dir);
       const { app } = await buildApp({
@@ -1932,21 +1939,23 @@ describe('Argolis Production Hardening', () => {
         litellmInternalUrl: '',
         seedMode: 'bootstrap',
         authMode: 'dev_open',
-        bootstrapConfigPath: path.join(configDir, 'starter-bootstrap.gcp-identity.example.json'),
+        bootstrapConfigPath: gcpTemplatePath,
         gcpDirectoryCustomerId: 'C09999999',
         webDistDir: path.join(dir, 'no-web'),
       });
       try {
         const idpCfg = (await app.inject({ method: 'GET', url: '/api/v1/identity/config' })).json();
         expect(idpCfg.activeProvider).toBe('gcp_cloud_identity');
-        expect(idpCfg.gcpDomain).toBe('company.example');
+        expect(idpCfg.gcpDomain).toBe(gcpTemplate.idp?.gcpDomain);
+        expect(idpCfg.gcpDomain.length).toBeGreaterThan(0);
         expect(idpCfg.gcpCustomerId).toBe('C09999999');
         expect(idpCfg.unmappedUserPolicy).toBe('deny');
         expect(idpCfg.bootstrapAdminRetired).toBe(false);
 
         const mappingsRes = (await app.inject({ method: 'GET', url: '/api/v1/identity/mappings' })).json();
+        expect(mappingsRes.mappings.length).toBe(gcpTemplate.roleMappings?.length ?? 0);
         expect(mappingsRes.mappings.length).toBe(6);
-        expect(mappingsRes.mappings[0].idpGroupId).toBe('ai-platform-admins@company.example');
+        expect(mappingsRes.mappings[0].idpGroupId).toBe(gcpTemplate.roleMappings?.[0]?.idpGroupId);
         expect(mappingsRes.mappings[0].assignedRole).toBe('org_admin');
       } finally {
         await app.close();

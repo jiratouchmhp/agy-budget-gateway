@@ -1,26 +1,59 @@
-.PHONY: help setup dev build typecheck test test-py clean docker-up docker-down gcp-bootstrap tf-plan tf-apply
+.PHONY: help doctor init deploy verify destroy setup dev build typecheck test test-py docker-up docker-down clean
 
 SHELL := /usr/bin/env bash
-TF_DIR := infra/terraform
+ENV ?= pilot
+ENV_FILE := environments/$(ENV)/deploy.env
 
 help:
-	@echo "Antigravity Enterprise Budget & IdP Governance Platform"
+	@echo "Antigravity Enterprise Budget Gateway"
 	@echo ""
-	@echo "Local Development:"
-	@echo "  make setup          Install pnpm workspace dependencies and build @agy/shared"
-	@echo "  make dev            Run Control Plane API (:8080) + Admin Web UI (:5173) locally"
-	@echo "  make build          Typecheck and build all TypeScript workspaces"
-	@echo "  make test           Run TypeScript workspace tests and Python gateway/helper suites"
-	@echo "  make clean          Remove build outputs and local .data/ SQLite store"
+	@echo "GCP Setup & Lifecycle (override with ENV=staging|prod):"
+	@echo "  make doctor            Check local prerequisites (gcloud, terraform, python3, openssl)"
+	@echo "  make init              Run interactive setup wizard to create environments/<env>/"
+	@echo "  make deploy ENV=pilot  Deploy stack to GCP using environments/\$$(ENV)/deploy.env"
+	@echo "  make verify ENV=pilot  Run live 8-gate E2E verification against deployed stack"
+	@echo "  make destroy ENV=pilot Tear down Terraform-managed agy-* resources safely"
 	@echo ""
-	@echo "Local Container Stack:"
-	@echo "  make docker-up      Start PostgreSQL 16, Redis 7, LiteLLM OSS Gateway, and Control Plane"
-	@echo "  make docker-down    Stop and remove local Docker Compose containers and volumes"
-	@echo ""
-	@echo "Google Cloud Deployment:"
-	@echo "  make gcp-bootstrap  Enable GCP APIs, create Model Armor template & seed Secret Manager"
-	@echo "  make tf-plan        Initialize Terraform and preview infrastructure changes"
-	@echo "  make tf-apply       Initialize Terraform and apply GCP infrastructure"
+	@echo "Local Development & Testing:"
+	@echo "  make setup             Install pnpm workspace dependencies and build @agy/shared"
+	@echo "  make dev               Run Control Plane API (:8080) + Admin Web UI (:5173) locally"
+	@echo "  make build             Typecheck and build all TypeScript workspaces"
+	@echo "  make typecheck         Run TypeScript typecheck across all workspaces"
+	@echo "  make test              Run TypeScript and Python test suites"
+	@echo "  make test-py           Run Python gateway and loopback helper unit tests"
+	@echo "  make docker-up         Start local Postgres, Redis, LiteLLM Gateway, and Control Plane"
+	@echo "  make docker-down       Stop and remove local Docker Compose containers and volumes"
+	@echo "  make clean             Remove build outputs and local .data/ SQLite store"
+
+doctor:
+	@bash setup.sh --doctor
+
+init:
+	@bash setup.sh
+
+deploy:
+	@if [ ! -f "$(ENV_FILE)" ]; then \
+		echo "ERROR: Environment config '$(ENV_FILE)' not found." >&2; \
+		echo "Run 'make init' (or copy environments/example.env to $(ENV_FILE)) first." >&2; \
+		exit 1; \
+	fi
+	bash infra/scripts/deploy.sh --config "$(ENV_FILE)"
+
+verify:
+	@if [ ! -f "$(ENV_FILE)" ]; then \
+		echo "ERROR: Environment config '$(ENV_FILE)' not found." >&2; \
+		echo "Run 'make init' (or run bash scripts/verify.sh --project <ID> --env $(ENV)) first." >&2; \
+		exit 1; \
+	fi
+	bash scripts/verify.sh --config "$(ENV_FILE)"
+
+destroy:
+	@if [ ! -f "$(ENV_FILE)" ]; then \
+		echo "ERROR: Environment config '$(ENV_FILE)' not found." >&2; \
+		echo "Run 'bash infra/scripts/destroy.sh --project <ID> --env $(ENV)' or create $(ENV_FILE) first." >&2; \
+		exit 1; \
+	fi
+	bash infra/scripts/destroy.sh --config "$(ENV_FILE)"
 
 setup:
 	pnpm install
@@ -43,22 +76,11 @@ test:
 test-py:
 	pnpm test:py
 
-clean:
-	pnpm clean
-
 docker-up:
 	docker compose up --build
 
 docker-down:
 	docker compose down -v
 
-gcp-bootstrap:
-	bash infra/scripts/bootstrap_gcp.sh
-
-tf-plan:
-	terraform -chdir=$(TF_DIR) init
-	terraform -chdir=$(TF_DIR) plan
-
-tf-apply:
-	terraform -chdir=$(TF_DIR) init
-	terraform -chdir=$(TF_DIR) apply
+clean:
+	pnpm clean

@@ -1,0 +1,321 @@
+# Day-2 Operations and Runbook
+
+Operational procedures for Platform Ops, FinOps, and SecOps teams running Antigravity Enterprise Budget Gateway in production.
+
+## 1. Budget Tuning, Top-Ups, and Alerts
+
+All budget rules live in PostgreSQL (`agy_control_plane.budget_policies`) and synchronize immediately to Memorystore Redis (`agy:policy:*`).
+
+### Updating policies and hierarchy
+
+Open **Budget Hierarchy** in the Ops Console to inspect live spend (reconciled across PostgreSQL, BigQuery `ag_finops`, and Redis spend plus inflight reservations) and edit any scope (`org`, `bu`, `team`, or `user`).
+
+For scripted updates, call the Control Plane API (replace `-H "Authorization: Bearer <TOKEN>"` with `-b cookies.txt` when using `oidc_sso` or `local_pilot` session cookies):
+
+```bash
+curl -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/<USER_UUID>" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "monthlyUsdLimit": 250,
+    "dailyUsdLimit": 40,
+    "alertPct1": 70,
+    "alertPct2": 85,
+    "downgradePct": 90,
+    "hardStopPct": 100,
+    "updatedBy": "finops@company.com"
+  }'
+```
+
+Hierarchy CRUD routes (`org_admin` or `bu_admin`; budget updates require `team_manager` or higher):
+
+- `GET /api/v1/hierarchy`
+- `POST /api/v1/hierarchy/orgs`, `/bus`, `/teams`, `/users`
+- `PATCH /api/v1/hierarchy/orgs/:orgId`, `/bus/:buId`, `/teams/:teamId`, `/users/:userId`
+
+### Top-up approvals and emergency overrides
+
+When a scope reaches 100%, the Gateway returns HTTP 429 with a link to `<CONTROL_PLANE_URL>/topup`.
+
+- **Approve or reject requests:** Open **Top-Up Approvals** (or `GET /api/v1/topups?status=pending`) and decide via UI or API:
+  ```bash
+  curl -X POST "${CONTROL_PLANE_URL}/api/v1/topups/<REQUEST_UUID>/decide" \
+    -H "Authorization: Bearer <TOKEN>" \
+    -H "Content-Type: application/json" \
+    -d '{"decision":"approved","approverEmail":"manager@company.com","decisionNote":"Approved for release sprint"}'
+  ```
+  Approvals run inside a conditional PostgreSQL transaction (`status = 'pending'`) to prevent double crediting and sync to Redis immediately. The next Gateway request clears the HTTP 429, and the top-up expires automatically in Lua after `durationDays` (`1` to `31`).
+- **Emergency override (`org_admin` or `bu_admin`):** Bypass the approval queue during incidents across `org`, `bu`, `team`, or `user` scopes:
+  ```bash
+  curl -X POST "${CONTROL_PLANE_URL}/api/v1/topups/emergency" \
+    -H "Authorization: Bearer <TOKEN>" \
+    -H "Content-Type: application/json" \
+    -d '{"scopeType":"team","scopeId":"<TEAM_ID>","amountUsd":500,"durationDays":3,"reason":"SEV-1 mitigation","operatorEmail":"oncall@company.com"}'
+  ```
+
+### Alert webhooks and Pub/Sub DLQ
+
+Configure Slack webhooks, Microsoft Teams webhooks, and alert email recipients in **Ops & Guardrails** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts via `POST /api/v1/logs/alerts/:alertId/ack`.
+
+Deduplicated 70%, 85%, 90%, and 100% events publish to Pub/Sub topic `agy-budget-alerts-<env>` and deliver to `agy-budget-alerts-sub-<env>` (7-day retention). Messages failing 5 delivery attempts route to dead-letter topic `agy-budget-alerts-dlq-<env>`.
+
+```bash
+gcloud pubsub subscriptions pull "agy-budget-alerts-sub-<ENV>" \
+  --project="my-gcp-project" \
+  --limit=10
+```
+
+## 2. Model Catalog, Live Testing, and Billing Reconciliation
+
+### Canonical model catalog (December 2026 USD per 1M tokens)
+
+Four first-party Gemini 4 models ship enabled by default. Seven third-party Model Garden partner models ship pre-priced and disabled until enabled in Vertex AI Model Garden and uncommented in `gateway/config.yaml`. Both `packages/shared/src/pricing.ts` and `gateway/callbacks.py` use this table.
+
+| Model ID | Provider | Tier | Input / 1M | Output & Thinking / 1M | Cached / 1M | Long Context | 90% Downgrade Target |
+| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
+| `gemini-4-hydrogen` | `google` | `flash` | `$1.50` | `$7.50` | `$0.075` | 1M (`1.0x`) | None (economy floor) |
+| `gemini-4-neon` | `google` | `pro` | `$3.00` | `$15.00` | `$0.15` | 1M (`1.0x`) | `gemini-4-hydrogen` |
+| `gemini-4-carbon` | `google` | `frontier` | `$4.00` | `$20.00` | `$0.20` | 1M (`1.0x`) | `gemini-4-hydrogen` |
+| `gemini-4-argon` | `google` | `frontier` | `$4.00` | `$20.00` | `$0.20` | 1M (`1.0x`) | `gemini-4-hydrogen` |
+| `claude-haiku-5-5` | `anthropic` | `flash_lite` | `$0.10` | `$0.50` | `$0.01` | `>100K` (`5.0x`) | None (economy floor) |
+| `claude-sonnet-5-5` | `anthropic` | `pro` | `$2.00` | `$10.00` | `$0.10` | 1M (`1.0x`) | `gemini-4-hydrogen` |
+| `claude-opus-5-5` | `anthropic` | `frontier` | `$4.00` | `$20.00` | `$0.20` | 1M (`1.0x`) | `gemini-4-hydrogen` |
+| `claude-fable-5-2` | `anthropic` | `frontier` | `$8.00` | `$40.00` | `$0.20` | 1M (`1.0x`) | `gemini-4-hydrogen` |
+| `gpt-6.2-sol` | `openai` | `pro` | `$2.00` | `$10.00` | `$0.10` | `>272K` (`2.0x`) | `gemini-4-hydrogen` |
+| `gpt-6.3-astra` | `openai` | `frontier` | `$8.00` | `$40.00` | `$0.40` | `>272K` (`2.0x`) | `gemini-4-hydrogen` |
+| `grok-4.7` | `xai` | `pro` | `$2.00` | `$6.00` | `$0.50` | `>200K` (`2.0x`) | `gemini-4-hydrogen` |
+
+### Live Redis propagation and Live LLM Console
+
+Editing prices, long-context rules, enablement flags, or downgrade targets in **Model Catalog & Pricing** (`POST/PATCH/DELETE /api/v1/models`) writes directly to Redis `agy:model:<model_id>`. Running Gateway workers refresh model hashes and `agy:ops:settings` every 15 seconds, so price and guardrail changes apply without redeploying Cloud Run. Redeploy the Gateway only when adding a new upstream publisher route to `gateway/config.yaml`.
+
+To test any enabled model without installing `agy`, click **Test Live** in **Model Catalog & Pricing** to open the **Live LLM Console**, or call the API:
+
+```bash
+curl -X POST "${CONTROL_PLANE_URL}/api/v1/models/gemini-4-hydrogen/test" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt":"Reply with exactly MODEL_TEST_OK"}'
+```
+
+On Cloud Run, this mints a 5-minute key, sends the prompt through the live Gateway (`executionMode: "live_gateway"`), revokes the key immediately, and returns `servedModel`, `responseText`, `budgetAction`, `modelArmorVerdict`, `usage`, and `latencyMs`.
+
+### BigQuery Cloud Billing reconciliation and optional SQL views
+
+Set `BQ_BILLING_EXPORT_TABLE` in `environments/<env>/deploy.env` (or update it in **Ops & Guardrails** or Onboarding Step 2) to reconcile daily Vertex AI net Cloud Billing spend inside `GET /api/v1/overview`. Validate access with `POST /api/v1/onboarding/test-billing` (grant `roles/bigquery.dataViewer` on cross-project billing datasets to `agy-control-plane-sa-<env>`).
+
+To create Looker Studio or SQL views (`v_finops_hierarchy_monthly` and `v_reconciliation_daily`), apply `db/bigquery_views.sql`:
+
+```bash
+sed \
+  -e 's/<PROJECT_ID>/my-gcp-project/g' \
+  -e 's/<BILLING_EXPORT_TABLE>/billing-project.billing_dataset.gcp_billing_export_v1_XXXXXX/g' \
+  db/bigquery_views.sql | bq query --use_legacy_sql=false --project_id="my-gcp-project"
+```
+
+Reconciliation status values:
+
+- `NOT_CONFIGURED`: No billing export table set (`gcpBilledNetUsd` is `null`).
+- `RECONCILED`: Gateway estimate is within 2% of net Vertex AI Cloud Billing spend.
+- `PENDING_BILLING_EXPORT`: Normal lag for today (UTC) and yesterday while Cloud Billing settles.
+- `RATE_DRIFT_REVIEW`: Variance exceeds 2%. Compare Vertex AI SKU prices against `model_catalog` (especially cached-input and long-context rules) and update rates live.
+- `MISSING_BILLING_DATA`: No Vertex AI rows found for dates older than 1 day. Verify the table FQN and project filter.
+
+## 3. Directory Sync, Offboarding, Secrets, and Resets
+
+### Scheduled and manual directory sync
+
+Cloud Scheduler job `agy-idp-directory-sync-<env>` runs every 15 minutes (`*/15 * * * *` UTC). In `multi_device` or IAP deployments it triggers Cloud Run Job `agy-idp-directory-sync-job-<env>` via OAuth. In `internal_vpc` without IAP it sends an OIDC-signed `POST /api/v1/identity/sync` to the Control Plane.
+
+In `directory_api_live` mode (Google Cloud Identity or Entra ID), sync creates or updates mapped group members and offboards users removed from all mapped groups (or disabled in Entra) when `autoOffboardEnabled` is true. Virtual keys are deleted immediately (`BOOTSTRAP_ADMIN_EMAIL` is excluded to avoid lockout).
+
+Run a sync manually:
+
+```bash
+gcloud scheduler jobs run "agy-idp-directory-sync-<ENV>" \
+  --location="<REGION>" \
+  --project="my-gcp-project"
+
+# Or execute the Cloud Run Job directly in multi_device / IAP mode
+gcloud run jobs execute "agy-idp-directory-sync-job-<ENV>" \
+  --region="<REGION>" \
+  --project="my-gcp-project" \
+  --wait
+```
+
+Inspect structured sync logs (`idp_directory_sync_completed`):
+
+```bash
+gcloud logging read \
+  'resource.type="cloud_run_job" AND resource.labels.job_name="agy-idp-directory-sync-job-<ENV>"' \
+  --project="my-gcp-project" \
+  --limit=20
+```
+
+### Instant offboarding and key revocation
+
+Do not wait for the 15-minute schedule during an immediate termination or lost-laptop incident. In **Identity & Access**, click **Offboard & Revoke All Keys**, or call:
+
+```bash
+curl -X POST "${CONTROL_PLANE_URL}/api/v1/identity/users/<USER_UUID>/revoke" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"reason":"Immediate offboarding","offboard":true}'
+```
+
+Set `"offboard": false` to suspend the user instead. All active Phase 1 (30d) and Phase 2 (4h) keys are deleted in LiteLLM immediately, and active `agy_session` cookies fail with HTTP 403 (`USER_INACTIVE`).
+
+### Rotating secrets
+
+Add a new Secret Manager version, then roll a fresh Cloud Run revision (for example, re-run `deploy.sh --skip-build` or update a label with `gcloud run services update`) so Cloud Run mounts `latest`:
+
+```bash
+printf '%s' '<NEW_SECRET_VALUE>' | \
+  gcloud secrets versions add "agy-oidc-client-secret-<ENV>" \
+    --data-file=- \
+    --project="my-gcp-project" \
+    --quiet
+```
+
+- `agy-oidc-client-secret-<env>`: Rotate before Entra ID or OIDC client secret expiry.
+- `agy-session-secret-<env>`: Rotating invalidates all active browser sessions (`agy_session` and `agy_oidc_state`).
+- `agy-self-serve-invite-code-<env>`: Changes the required registration invite code in `local_pilot` mode.
+- `agy-bootstrap-admin-password-<env>`: Applies on bootstrap when the admin has no password hash yet.
+
+### Re-opening the wizard vs. clean staging DB reset
+
+- **Re-open the 4-Step Setup Wizard without losing data:** Call `POST /api/v1/onboarding/reset` as `org_admin`. This resets only `onboarding_state` back to Step 1 while keeping organizations, teams, users, mappings, policies, and keys intact.
+- **Cleanly reset a staging or pilot database:** Execute `agy-bootstrap-reset-job-<env>`:
+  ```bash
+  gcloud run jobs execute "agy-bootstrap-reset-job-<ENV>" \
+    --region="<REGION>" \
+    --project="my-gcp-project" \
+    --wait
+  ```
+  The job acquires the PostgreSQL bootstrap lock, truncates only `agy_control_plane` tables, scans and deletes only scoped `agy:*` Redis keys (`agy:policy:*`, `agy:spend:*`, `agy:inflight:*`, `agy:alerted:*`, `agy:model:*`, `agy:ops:*`, `agy:alerts:*` — never `FLUSHDB`), and re-runs `SEED_MODE=bootstrap` from `BOOTSTRAP_CONFIG_JSON`. It does not touch the `litellm` database or BigQuery.
+
+### Model Armor SDP tuning
+
+When using `gcloud model-armor` outside `global`, pass the regional endpoint override:
+
+```bash
+CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR="https://modelarmor.<REGION>.rep.googleapis.com/" \
+  gcloud model-armor templates describe "agy-enterprise-sdp-template" \
+    --location="<REGION>" \
+    --project="my-gcp-project"
+```
+
+The default inspect template `agy-sdp-inspect-<env>` checks 11 InfoTypes (`US_SOCIAL_SECURITY_NUMBER`, `CREDIT_CARD_NUMBER`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `GCP_CREDENTIALS`, `GCP_API_KEY`, `AUTH_TOKEN`, `ENCRYPTION_KEY`, `IBAN_CODE`, `PASSPORT`, `STREET_ADDRESS` at `POSSIBLE` likelihood). The de-identify template `agy-sdp-deidentify-<env>` replaces matches with their InfoType label.
+
+You can add custom InfoTypes to `agy-sdp-inspect-<env>` in Cloud DLP without redeploying Cloud Run, and switch `modelArmorMode` or `failClosedOnRedisError` live in **Ops & Guardrails** (`agy:ops:settings`).
+
+When testing SDP masking, use a synthetic non-placeholder pattern such as `123-45-6780` because Cloud DLP skips `123-45-6789`.
+
+## 4. Observability Queries, Cloud Logging, and Cloud Trace
+
+### BigQuery FinOps chargeback (`ag_finops`, metadata only)
+
+Monthly spend, downgrades, and blocks by business unit, team, and model:
+
+```sql
+SELECT
+  FORMAT_TIMESTAMP('%Y-%m', event_ts, 'UTC') AS billing_month,
+  bu_id,
+  team_id,
+  served_model,
+  COUNT(*) AS total_requests,
+  COUNTIF(budget_action = 'DOWNGRADE') AS downgraded_requests,
+  COUNTIF(budget_action = 'BLOCK') AS blocked_requests,
+  SUM(COALESCE(input_tokens, 0)) AS input_tokens,
+  SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
+  SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+  ROUND(SUM(COALESCE(estimated_usd, 0)), 4) AS estimated_usd
+FROM `my-gcp-project.ag_finops.inference_usage_events`
+WHERE DATE(event_ts, 'UTC') >= DATE_TRUNC(CURRENT_DATE('UTC'), MONTH)
+GROUP BY 1, 2, 3, 4
+ORDER BY estimated_usd DESC;
+```
+
+Top spenders over the last 7 days:
+
+```sql
+SELECT
+  user_email,
+  team_id,
+  COUNT(*) AS requests,
+  COUNTIF(budget_action = 'DOWNGRADE') AS downgraded,
+  COUNTIF(budget_action = 'BLOCK') AS blocked,
+  ROUND(SUM(estimated_usd), 4) AS spend_usd
+FROM `my-gcp-project.ag_finops.inference_usage_events`
+WHERE event_ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
+GROUP BY 1, 2
+ORDER BY spend_usd DESC
+LIMIT 25;
+```
+
+### BigQuery SOC audit (`ag_audit_prompts`, CMEK-encrypted)
+
+Inspect Model Armor redactions and blocks over the last 24 hours (join to `ag_finops` on `request_id` or `trace_id` when investigating an anomaly):
+
+```sql
+SELECT
+  event_ts,
+  request_id,
+  trace_id,
+  user_email,
+  bu_id,
+  served_model,
+  model_armor_verdict,
+  SUBSTR(redacted_prompt_json, 1, 400) AS redacted_prompt_preview
+FROM `my-gcp-project.ag_audit_prompts.prompt_audit_events`
+WHERE event_ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 24 HOUR)
+  AND model_armor_verdict IN ('MASKED', 'BLOCKED')
+ORDER BY event_ts DESC
+LIMIT 50;
+```
+
+### Cloud Logging attribution check
+
+Confirm Vertex AI Data Access audit logs carry `auth_method=gateway` for Gemini Enterprise billing attribution:
+
+```bash
+gcloud logging read \
+  'protoPayload.serviceName="aiplatform.googleapis.com" AND protoPayload.requestMetadata.callerSuppliedUserAgent:"auth_method=gateway"' \
+  --project="my-gcp-project" \
+  --limit=20 \
+  --format="table(timestamp,protoPayload.methodName,protoPayload.requestMetadata.callerSuppliedUserAgent)"
+```
+
+Check Cloud Run warnings and errors across both services and the sync job:
+
+```bash
+gcloud logging read \
+  'resource.type=("cloud_run_revision" OR "cloud_run_job") AND (resource.labels.service_name=("agy-litellm-gateway-<ENV>" OR "agy-control-plane-<ENV>") OR resource.labels.job_name="agy-idp-directory-sync-job-<ENV>") AND severity>=WARNING' \
+  --project="my-gcp-project" \
+  --limit=50
+```
+
+### Cloud Trace deep links
+
+In **Observability & Audit**, click any FinOps or SOC event row to call `GET /api/v1/logs/traces/:traceId`. On Cloud Run, this returns `source: "bigquery"` and a `cloudTraceUrl` opening **Google Cloud Trace Explorer** to that trace ID. Spans cover Gateway latency, Redis Lua checks, Model Armor calls, and Vertex AI calls with no prompt or completion text (`turn_off_message_logging: true`).
+
+## 5. Troubleshooting
+
+| Symptom | Likely cause | Fix |
+| :--- | :--- | :--- |
+| Gateway returns `HTTP 401` | Missing `Authorization: Bearer sk-...` header, expired key, or revoked user key | Check user status in **Identity & Access**; mint a new key in Dev Portal or re-authenticate the Phase 2 loopback helper |
+| Control Plane API returns `HTTP 401` | Expired `agy_session` cookie, missing Bearer JWT under `OIDC_ENFORCE=true`, or missing IAP headers | Sign in again via SSO or `/api/v1/auth/login`; confirm `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, or `TRUST_IAP_HEADERS=true` |
+| Admin Console returns `HTTP 302` or `HTTP 403` | Principal missing from `iap_access_members`, unmapped IdP group under `deny` (`UNMAPPED_IDP_GROUP`), retired bootstrap password (`BOOTSTRAP_ADMIN_RETIRED`), insufficient role (`FORBIDDEN_ROLE`), or inactive account (`USER_INACTIVE`) | Add principal to `iap_access_members` and redeploy with `--skip-build`; add user to a mapped IdP group; use Enterprise SSO once bootstrap admin is retired; check role and status |
+| Directory sync reports `jit_claims_only` or 0 groups | Missing Google Admin **Groups Reader** on `agy-control-plane-sa-<env>`, unset `gcpCustomerId`, missing Entra Graph consent (`GroupMember.Read.All` / `User.Read.All`), placeholder `agy-oidc-client-secret-<env>`, or `generic_oidc` active | Call `GET /api/v1/identity/discover-groups` and read `warning` and `actionRequired`; grant **Groups Reader** or Entra Graph consent and upload the real client secret |
+| OIDC callback fails with `?auth_error=...` | `invalid_state` (10m cookie expired or origin mismatch), `token_exchange_failed` (wrong Redirect URI or stale secret), `invalid_id_token` (issuer/client mismatch or NAT egress blocked), or `unmapped_group` | Verify `https://<HOST>/api/v1/auth/oidc/callback`, update `agy-oidc-client-secret-<env>`, confirm Cloud NAT reaches `jwks_uri`, and check group mappings |
+| Gateway returns `HTTP 400` | Model Armor blocked the prompt or response, or a 3P partner model is not enabled in Model Garden | Inspect `ag_audit_prompts.prompt_audit_events` for `BLOCKED` verdicts; confirm 3P publisher model enablement in Vertex AI Model Garden |
+| Gateway returns `HTTP 429` | One of the 5 budget scopes hit 100%, or Vertex AI upstream quota is exhausted | Read `triggered_scope` in the response; approve a top-up (`POST /api/v1/topups/:id/decide`) or issue an emergency override; check Vertex AI quotas if budgets have headroom |
+| Gateway or `/api/v1/health` returns `HTTP 503` | Fail-closed breaker tripped: Memorystore unreachable (`BUDGET_FAIL_OPEN=false`), policies unsynced, Cloud SQL unreachable, or Model Armor timeout (`MODEL_ARMOR_FAIL_ON_ERROR=true`) | Check `GET /api/v1/health` (`dbConnected`, `redisConnected`, `policiesSynced`); verify Memorystore health, PSA peering, `agy-redis-auth-<env>`, and Model Armor SA DLP roles |
+| Overview shows `NOT_CONFIGURED` or empty charts | `BQ_BILLING_EXPORT_TABLE` unset, BigQuery streaming buffer lag (5 to 30s), or missing `roles/bigquery.dataViewer` on cross-project billing dataset | Check `GET /api/v1/ops/capabilities`; set the billing table in Step 2 or `PUT /api/v1/ops/settings` and grant `roles/bigquery.dataViewer` to `agy-control-plane-sa-<env>` |
+| `admin_settings.json` ignored or `agy` opens Google login | File mode `0600` (from `sudo cp`) instead of `0644`, missing Windows `Users:(R)` ACL, nonexistent `caCertPath` on `*.run.app`, or missing JetBrains/Zed IDE env vars | Reinstall with `sudo install -m 0644` (Unix) or `icacls` (Windows); drop `caCertPath` for public Cloud Run URLs; set `AGY_LLM_GATEWAY_*` inside JetBrains/Zed Agent Server settings |
+| SSE streams disconnect mid-turn | Corporate egress proxy buffering or timeout shorter than `3600s` | Confirm `timeout = 3600s` on `agy-litellm-gateway-<env>` and disable response buffering on corporate egress proxies; stale inflight ZSET reservations expire after 3600s |
+
+## Related Guides
+
+- [Infrastructure and Security](infrastructure.md): Terraform modules, Redis Lua engine, and IAM architecture.
+- [Admin and Developer Onboarding](onboarding.md): Day-1 IdP setup, Setup Wizard, and client rollout.

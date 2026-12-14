@@ -56,6 +56,7 @@ COPY --from=builder --chown=node:node /workspace/apps/api/package.json ./apps/ap
 COPY --from=builder --chown=node:node /workspace/apps/api/dist ./apps/api/dist
 COPY --from=builder --chown=node:node /workspace/apps/api/node_modules ./apps/api/node_modules
 COPY --from=builder --chown=node:node /workspace/apps/web/dist ./apps/web/dist
+# Copies config/starter-bootstrap.json and config/templates/*.json into /app/config
 COPY --from=builder --chown=node:node /workspace/config ./config
 COPY --from=builder --chown=node:node /workspace/gateway/redis_budget.lua ./gateway/redis_budget.lua
 

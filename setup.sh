@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# Antigravity Enterprise Budget Gateway — Day-0 Preflight & Setup Wizard
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+for extra_bin in "${HOME}/.local/bin" "${HOME}/.antigravity/bin" "${HOME}/google-cloud-sdk/bin" "/usr/local/bin"; do
+  if [[ -d "${extra_bin}" && ":${PATH}:" != *":${extra_bin}:"* ]]; then export PATH="${extra_bin}:${PATH}"; fi
+done
+
+MODE_DOCTOR="false"; NON_INTERACTIVE="false"; AUTO_YES="false"
+ENV_NAME=""; PROJECT_ID=""; REGION=""; AUTH_MODE=""; IDP_PROVIDER=""
+ORG_NAME=""; MONTHLY_CAP=""; DOMAIN=""; GCP_CUSTOMER_ID=""
+OIDC_ISSUER=""; OIDC_CLIENT_ID=""; ENTRA_TENANT_ID=""
+SIZING=""; ACCESS_MODE=""; IAP_MEMBERS=""; ALLOWED_DOMAINS=""; ADMIN_EMAIL=""
+
+usage() {
+  cat <<'EOF'
+Usage: ./setup.sh [--doctor | --non-interactive OPTIONS]
+  --doctor                     Check deploy prerequisites (exit 0 if ready, 1 if missing required tools)
+  --non-interactive            Generate environments/<env>/{deploy.env,bootstrap.json} without prompts
+  --env <name>                 Environment name: pilot, staging, prod (default: pilot)
+  --project <id>               GCP Project ID (required in --non-interactive)
+  --region <region>            GCP Region (default: us-central1)
+  --auth-mode <mode>           gcp_identity | oidc_sso | local_pilot
+  --idp-provider <p>           gcp_cloud_identity | entra_id | generic_oidc | standalone_local
+  --org-name <name>            Organization display name (default: Enterprise AI Platform)
+  --monthly-cap <usd>          Monthly USD budget cap (default: 5000)
+  --domain <domain>            Corporate email domain (e.g. company.com)
+  --gcp-customer-id <id>       Cloud Identity Customer ID (e.g. C01234567)
+  --entra-tenant-id <uuid>     Microsoft Entra ID Tenant GUID
+  --oidc-issuer <url>          OIDC Issuer URL          --oidc-client-id <id>   OIDC Client ID
+  --sizing <pilot|ha_prod>     Sizing (default: pilot)  --access-mode <mode>    multi_device | internal_vpc
+  --iap-members <csv>          IAP principals           --allowed-domains <csv> Local self-reg domains
+  --admin-email <email>        Initial platform admin email
+  --yes, -y                    Skip confirmation prompts (for CI / --non-interactive)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --doctor)          MODE_DOCTOR="true"; shift ;;
+    --non-interactive) NON_INTERACTIVE="true"; shift ;;
+    --env)             ENV_NAME="${2:?Missing --env}"; shift 2 ;;
+    --project)         PROJECT_ID="${2:?Missing --project}"; shift 2 ;;
+    --region)          REGION="${2:?Missing --region}"; shift 2 ;;
+    --auth-mode)       AUTH_MODE="${2:?Missing --auth-mode}"; shift 2 ;;
+    --idp-provider)    IDP_PROVIDER="${2:?Missing --idp-provider}"; shift 2 ;;
+    --org-name)        ORG_NAME="${2:?Missing --org-name}"; shift 2 ;;
+    --monthly-cap)     MONTHLY_CAP="${2:?Missing --monthly-cap}"; shift 2 ;;
+    --domain)          DOMAIN="${2:?Missing --domain}"; shift 2 ;;
+    --gcp-customer-id) GCP_CUSTOMER_ID="${2:?Missing --gcp-customer-id}"; shift 2 ;;
+    --entra-tenant-id) ENTRA_TENANT_ID="${2:?Missing --entra-tenant-id}"; shift 2 ;;
+    --oidc-issuer)     OIDC_ISSUER="${2:?Missing --oidc-issuer}"; shift 2 ;;
+    --oidc-client-id)  OIDC_CLIENT_ID="${2:?Missing --oidc-client-id}"; shift 2 ;;
+    --sizing)          SIZING="${2:?Missing --sizing}"; shift 2 ;;
+    --access-mode)     ACCESS_MODE="${2:?Missing --access-mode}"; shift 2 ;;
+    --iap-members)     IAP_MEMBERS="${2:?Missing --iap-members}"; shift 2 ;;
+    --allowed-domains) ALLOWED_DOMAINS="${2:?Missing --allowed-domains}"; shift 2 ;;
+    --admin-email)     ADMIN_EMAIL="${2:?Missing --admin-email}"; shift 2 ;;
+    --yes|-y)          AUTO_YES="true"; shift ;;
+    -h|--help)         usage; exit 0 ;;
+    *)                 echo "ERROR: Unknown option '$1'" >&2; usage >&2; exit 1 ;;
+  esac
+done
+
+version_ge() {
+  local a1 b1 a2 b2
+  IFS='.' read -r a1 b1 _ <<<"${1#v}"
+  IFS='.' read -r a2 b2 _ <<<"${2#v}"
+  (( ${a1:-0} > ${a2:-0} || (${a1:-0} == ${a2:-0} && ${b1:-0} >= ${b2:-0}) ))
+}
+row() { printf "  [%-4s] %-18s %s\n" "$1" "$2" "$3"; }
+
+DETECTED_ACCOUNT=""; DETECTED_PROJECT=""; DETECTED_CUSTOMER_ID=""; DETECTED_DOMAIN=""
+
+run_doctor() {
+  local fails=0 ver="" cfg=""
+  echo "Antigravity Budget Gateway — Preflight Check"
+  echo "------------------------------------------------------------"
+  if command -v gcloud >/dev/null 2>&1; then
+    ver="$(gcloud --version 2>/dev/null | head -n1 || echo "installed")"
+    row PASS "gcloud" "${ver}"
+  else row FAIL "gcloud" "missing — install Google Cloud SDK"; fails=$((fails + 1)); fi
+
+  if command -v terraform >/dev/null 2>&1; then
+    ver="$(terraform version 2>/dev/null | head -n1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' || echo "0.0.0")"
+    if version_ge "${ver}" "1.7"; then row PASS "terraform" "v${ver} (>= 1.7)"
+    else row FAIL "terraform" "v${ver} — upgrade to >= 1.7"; fails=$((fails + 1)); fi
+  else row FAIL "terraform" "missing — install Terraform >= 1.7"; fails=$((fails + 1)); fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    ver="$(python3 -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}")' 2>/dev/null || echo "0.0.0")"
+    if version_ge "${ver}" "3.10"; then row PASS "python3" "${ver} (>= 3.10)"
+    else row FAIL "python3" "${ver} — upgrade to >= 3.10"; fails=$((fails + 1)); fi
+  else row FAIL "python3" "missing — install Python >= 3.10"; fails=$((fails + 1)); fi
+
+  if command -v openssl >/dev/null 2>&1; then
+    row PASS "openssl" "$(openssl version 2>/dev/null | awk '{print $1" "$2}' || echo "installed")"
+  else row FAIL "openssl" "missing — required for secret generation"; fails=$((fails + 1)); fi
+
+  if command -v gcloud >/dev/null 2>&1; then
+    cfg="$(gcloud config list --format='value(core.account,core.project)' --quiet 2>/dev/null || true)"
+    IFS=$'\t' read -r DETECTED_ACCOUNT DETECTED_PROJECT <<<"${cfg}"
+    if [[ -z "${DETECTED_ACCOUNT}" ]]; then
+      DETECTED_ACCOUNT="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' --quiet 2>/dev/null | head -n1 || true)"
+    fi
+    if [[ "${DETECTED_PROJECT}" == "(unset)" ]]; then DETECTED_PROJECT=""; fi
+  fi
+  if [[ -n "${DETECTED_ACCOUNT}" ]]; then row PASS "gcloud account" "${DETECTED_ACCOUNT}"
+  else row WARN "gcloud account" "not signed in — run: gcloud auth login && gcloud auth application-default login"; fi
+  if [[ -n "${DETECTED_PROJECT}" ]]; then row PASS "gcloud project" "${DETECTED_PROJECT}"
+  else row WARN "gcloud project" "unset — set in wizard or run: gcloud config set project <ID>"; fi
+
+  for opt in node pnpm agy; do
+    if command -v "${opt}" >/dev/null 2>&1; then
+      row PASS "${opt} (optional)" "$("${opt}" --version 2>/dev/null | head -n1 || echo "installed")"
+    else
+      row WARN "${opt} (optional)" "not installed (optional for local dev / CLI verify)"
+    fi
+  done
+  echo "------------------------------------------------------------"
+  if [[ "${fails}" -gt 0 ]]; then
+    echo "Preflight failed: ${fails} required tool(s) missing or outdated." >&2
+    return 1
+  fi
+  echo "All required deployment tools are ready."
+}
+
+run_doctor || exit 1
+if [[ "${MODE_DOCTOR}" == "true" ]]; then exit 0; fi
+echo ""
+
+# Best-effort Cloud Identity Customer ID discovery when needed (never fatal)
+if [[ -z "${GCP_CUSTOMER_ID}" && ( "${NON_INTERACTIVE}" != "true" || "${AUTH_MODE:-gcp_identity}" == "gcp_identity" ) ]] && command -v gcloud >/dev/null 2>&1; then
+  DETECTED_CUSTOMER_ID="$(gcloud organizations list --format='value(owner.directoryCustomerId)' --quiet 2>/dev/null | awk 'NF{print $1; exit}' || true)"
+fi
+if [[ "${DETECTED_ACCOUNT}" == *"@"* && "${DETECTED_ACCOUNT}" != *"gserviceaccount.com" ]]; then
+  DETECTED_DOMAIN="${DETECTED_ACCOUNT#*@}"
+fi
+
+ask() {
+  local prompt="$1" def="$2" ans=""
+  if [[ -n "${def}" ]]; then read -r -p "${prompt} [${def}]: " ans; printf '%s' "${ans:-${def}}"
+  else read -r -p "${prompt}: " ans; printf '%s' "${ans}"; fi
+}
+
+if [[ "${NON_INTERACTIVE}" != "true" && "${AUTO_YES}" != "true" ]]; then
+  echo "Antigravity Enterprise Budget Gateway — Environment Setup"
+  echo "============================================================"
+  ENV_NAME="$(ask "1. Environment name (pilot, staging, prod)" "${ENV_NAME:-pilot}")"
+  PROJECT_ID="$(ask "2. Target GCP Project ID" "${PROJECT_ID:-${DETECTED_PROJECT}}")"
+  REGION="$(ask "   Primary GCP Region" "${REGION:-us-central1}")"
+  echo "3. Control Plane Authentication Mode:"
+  echo "   1) gcp_identity — Google Cloud Identity / Workspace (Cloud Run IAP)"
+  echo "   2) oidc_sso     — Microsoft Entra ID / Okta / Generic OIDC"
+  echo "   3) local_pilot  — Standalone local accounts (no external IdP)"
+  case "$(ask "   Select auth mode [1-3]" "1")" in
+    1|gcp_identity) AUTH_MODE="gcp_identity"; IDP_PROVIDER="gcp_cloud_identity" ;;
+    2|oidc_sso)
+      AUTH_MODE="oidc_sso"
+      if [[ "$(ask "   OIDC provider: 1) Entra ID  2) Okta/Generic OIDC [1-2]" "1")" == "2" ]]; then
+        IDP_PROVIDER="generic_oidc"
+      else IDP_PROVIDER="entra_id"; fi ;;
+    3|local_pilot|self_serve) AUTH_MODE="local_pilot"; IDP_PROVIDER="standalone_local" ;;
+    *) echo "ERROR: Invalid auth mode selection." >&2; exit 1 ;;
+  esac
+  if [[ "${AUTH_MODE}" == "gcp_identity" ]]; then
+    DOMAIN="$(ask "   Primary Workspace domain" "${DOMAIN:-${DETECTED_DOMAIN:-company.example}}")"
+    GCP_CUSTOMER_ID="$(ask "   Cloud Identity Customer ID (C0xxxxxxx)" "${GCP_CUSTOMER_ID:-${DETECTED_CUSTOMER_ID}}")"
+    IAP_DEF="${IAP_MEMBERS:-${DETECTED_ACCOUNT:+user:${DETECTED_ACCOUNT}}}"
+    if [[ -z "${IAP_DEF}" && -n "${DOMAIN}" ]]; then IAP_DEF="domain:${DOMAIN}"; fi
+    IAP_MEMBERS="$(ask "   IAP allowed members (csv)" "${IAP_DEF}")"
+  elif [[ "${AUTH_MODE}" == "oidc_sso" ]]; then
+    DOMAIN="$(ask "   Corporate email domain" "${DOMAIN:-${DETECTED_DOMAIN:-company.example}}")"
+    if [[ "${IDP_PROVIDER}" == "entra_id" ]]; then
+      ENTRA_TENANT_ID="$(ask "   Entra ID Tenant GUID" "${ENTRA_TENANT_ID:-00000000-0000-0000-0000-000000000000}")"
+      OIDC_ISSUER="${OIDC_ISSUER:-https://login.microsoftonline.com/${ENTRA_TENANT_ID}/v2.0}"
+    else OIDC_ISSUER="$(ask "   OIDC Issuer URL" "${OIDC_ISSUER:-https://sso.${DOMAIN}/oauth2/default}")"; fi
+    OIDC_CLIENT_ID="$(ask "   OIDC Client ID" "${OIDC_CLIENT_ID:-agy-enterprise-gateway-oidc}")"
+  else
+    ALLOWED_DOMAINS="$(ask "   Allowed self-registration domains (optional csv)" "${ALLOWED_DOMAINS}")"
+  fi
+  SIZING="$(ask "4. Sizing profile (pilot | ha_prod)" "${SIZING:-pilot}")"
+  ACCESS_MODE="$(ask "   Ingress mode (multi_device | internal_vpc)" "${ACCESS_MODE:-multi_device}")"
+  ORG_NAME="$(ask "5. Organization display name" "${ORG_NAME:-Enterprise AI Platform}")"
+  MONTHLY_CAP="$(ask "   Organization monthly USD cap" "${MONTHLY_CAP:-5000}")"
+fi
+
+ENV_NAME="${ENV_NAME:-pilot}"; PROJECT_ID="${PROJECT_ID:-${DETECTED_PROJECT}}"; REGION="${REGION:-us-central1}"
+AUTH_MODE="${AUTH_MODE:-gcp_identity}"; SIZING="${SIZING:-pilot}"; ACCESS_MODE="${ACCESS_MODE:-multi_device}"
+ORG_NAME="${ORG_NAME:-Enterprise AI Platform}"; MONTHLY_CAP="${MONTHLY_CAP:-5000}"; ADMIN_EMAIL="${ADMIN_EMAIL:-${DETECTED_ACCOUNT}}"
+
+[[ -n "${PROJECT_ID}" ]] || { echo "ERROR: --project <GCP_PROJECT_ID> is required." >&2; exit 1; }
+[[ "${ENV_NAME}" =~ ^[a-z_][a-z0-9_-]{0,19}$ ]] || { echo "ERROR: Invalid --env '${ENV_NAME}' (use lowercase letters, digits, hyphens, or underscores)." >&2; exit 1; }
+[[ "${AUTH_MODE}" =~ ^(gcp_identity|oidc_sso|local_pilot|self_serve)$ ]] || { echo "ERROR: Invalid --auth-mode '${AUTH_MODE}'." >&2; exit 1; }
+[[ "${SIZING}" =~ ^(pilot|ha_prod)$ ]] || { echo "ERROR: Invalid --sizing '${SIZING}'." >&2; exit 1; }
+[[ "${ACCESS_MODE}" =~ ^(multi_device|internal_vpc)$ ]] || { echo "ERROR: Invalid --access-mode '${ACCESS_MODE}'." >&2; exit 1; }
+[[ "${MONTHLY_CAP}" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "ERROR: --monthly-cap must be numeric." >&2; exit 1; }
+
+if [[ -z "${IDP_PROVIDER}" ]]; then
+  case "${AUTH_MODE}" in
+    gcp_identity)           IDP_PROVIDER="gcp_cloud_identity" ;;
+    local_pilot|self_serve) IDP_PROVIDER="standalone_local" ;;
+    oidc_sso)
+      if [[ -n "${ENTRA_TENANT_ID}" || "${OIDC_ISSUER}" == *"microsoftonline.com"* ]]; then IDP_PROVIDER="entra_id"
+      else IDP_PROVIDER="generic_oidc"; fi ;;
+  esac
+fi
+if [[ "${AUTH_MODE}" == "gcp_identity" ]]; then
+  GCP_CUSTOMER_ID="${GCP_CUSTOMER_ID:-${DETECTED_CUSTOMER_ID}}"
+  if [[ -z "${IAP_MEMBERS}" ]]; then
+    if [[ -n "${ADMIN_EMAIL}" ]]; then IAP_MEMBERS="user:${ADMIN_EMAIL}"
+    elif [[ -n "${DOMAIN}" ]]; then IAP_MEMBERS="domain:${DOMAIN}"; fi
+  fi
+  OIDC_ISSUER="${OIDC_ISSUER:-https://accounts.google.com}"
+elif [[ "${AUTH_MODE}" == "oidc_sso" && "${IDP_PROVIDER}" == "entra_id" && -z "${OIDC_ISSUER}" && -n "${ENTRA_TENANT_ID}" ]]; then
+  OIDC_ISSUER="https://login.microsoftonline.com/${ENTRA_TENANT_ID}/v2.0"
+fi
+
+case "${IDP_PROVIDER}" in
+  gcp_cloud_identity) TEMPLATE_FILE="${REPO_ROOT}/config/templates/gcp-identity.json" ;;
+  entra_id)           TEMPLATE_FILE="${REPO_ROOT}/config/templates/entra-id.json" ;;
+  generic_oidc)       TEMPLATE_FILE="${REPO_ROOT}/config/templates/oidc.json" ;;
+  *)                  TEMPLATE_FILE="${REPO_ROOT}/config/templates/standalone.json" ;;
+esac
+[[ -f "${TEMPLATE_FILE}" ]] || { echo "ERROR: Missing template ${TEMPLATE_FILE}" >&2; exit 1; }
+
+ENV_DIR="${REPO_ROOT}/environments/${ENV_NAME}"
+BOOTSTRAP_OUT="${ENV_DIR}/bootstrap.json"
+DEPLOY_ENV_OUT="${ENV_DIR}/deploy.env"
+mkdir -p "${ENV_DIR}"
+
+python3 - "${TEMPLATE_FILE}" "${BOOTSTRAP_OUT}" "${ORG_NAME}" "${MONTHLY_CAP}" \
+  "${DOMAIN}" "${GCP_CUSTOMER_ID}" "${IDP_PROVIDER}" "${ENTRA_TENANT_ID}" "${OIDC_ISSUER}" "${OIDC_CLIENT_ID}" <<'PYEOF'
+import json, sys
+tpl, out, org, cap_s, domain, cust, prov, tenant, issuer, cid = sys.argv[1:11]
+with open(tpl, "r", encoding="utf-8") as fh: data = json.load(fh)
+cap = float(cap_s)
+data["organization"]["name"] = org
+data["organization"]["monthlyUsdLimit"] = int(cap) if cap.is_integer() else round(cap, 2)
+if domain:
+    for bu in data.get("businessUnits", []):
+        for t in bu.get("teams", []):
+            if isinstance(t.get("managerEmail"), str): t["managerEmail"] = t["managerEmail"].replace("company.example", domain)
+    for m in data.get("roleMappings", []):
+        if isinstance(m.get("idpGroupId"), str): m["idpGroupId"] = m["idpGroupId"].replace("company.example", domain)
+idp = data.setdefault("idp", {}); idp["activeProvider"] = prov
+if prov == "gcp_cloud_identity":
+    if domain: idp["gcpDomain"] = domain
+    if cust: idp["gcpCustomerId"] = cust
+elif prov == "entra_id":
+    if tenant: idp["entraTenantId"], idp["entraIssuerUrl"] = tenant, issuer or f"https://login.microsoftonline.com/{tenant}/v2.0"
+    elif issuer: idp["entraIssuerUrl"] = issuer
+    if cid: idp["entraClientId"] = cid
+elif prov == "generic_oidc":
+    if issuer: idp["oidcIssuerUrl"] = issuer
+    if cid: idp["oidcClientId"] = cid
+with open(out, "w", encoding="utf-8") as fh: json.dump(data, fh, indent=2); fh.write("\n")
+PYEOF
+
+sh_q() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+cat <<EOF >"${DEPLOY_ENV_OUT}"
+# Generated by ./setup.sh — gitignored (do not commit real project settings)
+PROJECT_ID=$(sh_q "${PROJECT_ID}")
+REGION=$(sh_q "${REGION}")
+ENV_NAME=$(sh_q "${ENV_NAME}")
+MODE=$(sh_q "${ACCESS_MODE}")
+AUTH_MODE=$(sh_q "${AUTH_MODE}")
+IDP_PROVIDER=$(sh_q "${IDP_PROVIDER}")
+SIZING=$(sh_q "${SIZING}")
+SEED_MODE='bootstrap'
+BOOTSTRAP_CONFIG=$(sh_q "environments/${ENV_NAME}/bootstrap.json")
+ADMIN_USER_EMAIL=$(sh_q "${ADMIN_EMAIL}")
+GCP_DIRECTORY_CUSTOMER_ID=$(sh_q "${GCP_CUSTOMER_ID}")
+IAP_MEMBERS=$(sh_q "${IAP_MEMBERS}")
+OIDC_ISSUER_URL=$(sh_q "${OIDC_ISSUER}")
+OIDC_CLIENT_ID=$(sh_q "${OIDC_CLIENT_ID}")
+ALLOWED_DOMAINS=$(sh_q "${ALLOWED_DOMAINS}")
+SELF_SERVE_REQUIRE_INVITE_CODE='false'
+ENABLE_CONSOLE_SOC_AUDIT_VIEWER='true'
+BQ_BILLING_EXPORT_TABLE=''
+EOF
+
+echo ""
+echo "Environment '${ENV_NAME}' created:"
+echo "  - environments/${ENV_NAME}/deploy.env"
+echo "  - environments/${ENV_NAME}/bootstrap.json"
+echo ""
+echo "Next steps:"
+echo "  make deploy ENV=${ENV_NAME}"
+echo "  make verify ENV=${ENV_NAME}"
+if [[ "${NON_INTERACTIVE}" != "true" && "${AUTO_YES}" != "true" ]]; then
+  echo ""
+  read -r -p "Run deployment now (make deploy ENV=${ENV_NAME})? [y/N]: " RUN_NOW
+  if [[ "${RUN_NOW}" =~ ^[Yy]$ ]]; then
+    exec bash "${REPO_ROOT}/infra/scripts/deploy.sh" --config "${DEPLOY_ENV_OUT}"
+  fi
+fi

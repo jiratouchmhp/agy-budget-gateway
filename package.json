@@ -1,5 +1,5 @@
 {
-  "name": "agy-budget-gateway-handover",
+  "name": "agy-budget-gateway",
   "version": "1.0.0",
   "private": true,
   "type": "module",
