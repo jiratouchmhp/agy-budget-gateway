@@ -10,6 +10,7 @@ import {
   microUsdToUsd,
   type BudgetPolicy,
   type BusinessUnitNode,
+  type EnforcementScope,
   type HierarchyTreeResponse,
   type HierarchyTreeTotals,
   type IdpProvider,
@@ -160,15 +161,116 @@ export async function tryAutoProvisionIapUser(
     return raced;
   }
 
+  const opsSettings = await services.repo.getOpsSettings();
   const policy = await services.repo.upsertBudgetPolicy('user', created.userId, {
-    monthlyUsdLimit: 100,
-    dailyUsdLimit: 25,
+    monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
+    dailyUsdLimit:
+      opsSettings.defaultUserDailyUsdLimit !== undefined
+        ? opsSettings.defaultUserDailyUsdLimit
+        : 25,
     downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
     updatedBy: `iap-group-jit:${matched.idpGroupId}`,
   });
   await services.budgetEngine.syncPolicyToRedis(policy);
   await services.budgetEngine.syncUserIdentityToRedis(created);
   return created;
+}
+
+/**
+ * Resolves the authoritative actor email for control-plane mutations.
+ * Never trusts client-supplied body fields for human callers; allows an explicit
+ * override only for allowlisted automation service accounts (`sa:*`) or unauthenticated
+ * `dev_open` mode.
+ */
+export function resolveActorEmail(
+  req: FastifyRequest,
+  fallback = 'ops-admin@enterprise.local',
+  bodyOverride?: string | null,
+): string {
+  const authUser = getAuthenticatedUser(req);
+  if (authUser) {
+    if (authUser.userId.startsWith('sa:') && bodyOverride?.trim()) {
+      return bodyOverride.trim();
+    }
+    return authUser.email;
+  }
+  const iap = getIapIdentity(req);
+  if (iap?.email) {
+    return iap.email;
+  }
+  return bodyOverride?.trim() || fallback;
+}
+
+/**
+ * Records an append-only administrative audit event (best-effort so logging errors
+ * never mask or abort committed control-plane changes).
+ */
+export async function recordAdminAudit(
+  services: AppServices,
+  req: FastifyRequest,
+  entry: {
+    action: string;
+    targetType: string;
+    targetId: string;
+    summary: string;
+    before?: unknown;
+    after?: unknown;
+  },
+): Promise<void> {
+  try {
+    const authUser = getAuthenticatedUser(req);
+    const actorEmail = resolveActorEmail(req, 'dev-admin@local');
+    const actorRole = authUser?.role ?? 'org_admin';
+    const serialize = (val: unknown): string | null => {
+      if (val === undefined || val === null) return null;
+      try {
+        const s = JSON.stringify(val);
+        return s.length > 8192 ? `${s.slice(0, 8192)}...` : s;
+      } catch {
+        return null;
+      }
+    };
+    await services.repo.recordAdminAuditEvent({
+      actorEmail,
+      actorRole,
+      action: entry.action,
+      targetType: entry.targetType,
+      targetId: entry.targetId,
+      summary: entry.summary,
+      beforeJson: serialize(entry.before),
+      afterJson: serialize(entry.after),
+    });
+  } catch (err) {
+    console.warn(
+      '[AdminAudit] Non-fatal audit write error:',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
+}
+
+/**
+ * Guards against demoting, suspending, or offboarding the final active `org_admin`.
+ */
+export async function wouldLeaveZeroActiveOrgAdmins(
+  services: AppServices,
+  targetUserId: string,
+  nextRole: UserRole,
+  nextStatus: UserStatus,
+): Promise<boolean> {
+  if (nextRole === 'org_admin' && nextStatus === 'active') {
+    return false;
+  }
+  const activeUsers = await services.repo.listUsers({ status: 'active' });
+  const targetIsActiveOrgAdmin = activeUsers.some(
+    (u) => u.userId === targetUserId && u.role === 'org_admin',
+  );
+  if (!targetIsActiveOrgAdmin) {
+    return false;
+  }
+  const otherOrgAdmins = activeUsers.filter(
+    (u) => u.role === 'org_admin' && u.userId !== targetUserId,
+  );
+  return otherOrgAdmins.length === 0;
 }
 
 const authenticatedUsers = new WeakMap<FastifyRequest, User>();
@@ -223,12 +325,13 @@ export function parseOrReply<TOut, TIn = TOut>(
   return result.data;
 }
 
-function makeFallbackPolicy(scopeType: ScopeType, scopeId: string): BudgetPolicy {
+export function makeFallbackPolicy(scopeType: ScopeType, scopeId: string): BudgetPolicy {
   return {
     policyId: `fallback-${scopeType}-${scopeId}`,
     scopeType,
     scopeId,
     monthlyUsdLimit: 0,
+    monthlyUncapped: true,
     dailyUsdLimit: null,
     alertPct1: DEFAULT_BUDGET_THRESHOLDS.alertPct1,
     alertPct2: DEFAULT_BUDGET_THRESHOLDS.alertPct2,
@@ -237,10 +340,68 @@ function makeFallbackPolicy(scopeType: ScopeType, scopeId: string): BudgetPolicy
     downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
     tempTopupUsd: 0,
     tempTopupExpiresAt: null,
+    activeTopupGrants: [],
     resetTimezone: 'UTC',
     updatedBy: null,
     updatedAt: new Date().toISOString(),
   };
+}
+
+const BUDGET_STATUS_RANK: Record<BudgetStatus, number> = {
+  healthy: 0,
+  alert: 1,
+  downgraded: 2,
+  blocked: 3,
+};
+
+function computeEffectiveUserStatus(params: {
+  userMetrics: ScopeBudgetMetrics;
+  teamMetrics?: ScopeBudgetMetrics;
+  buMetrics?: ScopeBudgetMetrics;
+  orgMetrics?: ScopeBudgetMetrics;
+}): { effectiveStatus: BudgetStatus; limitingScope: EnforcementScope | null } {
+  const candidates: Array<{ scope: EnforcementScope; status: BudgetStatus }> = [];
+
+  // User daily vs user monthly
+  const uPol = params.userMetrics.policy;
+  const userDailyStatus: BudgetStatus =
+    params.userMetrics.dailyUtilizationPct !== null
+      ? computeBudgetStatus(params.userMetrics.dailyUtilizationPct, {
+          alertPct1: uPol.alertPct1,
+          downgradePct: uPol.downgradePct,
+          hardStopPct: uPol.hardStopPct,
+          monthlyUncapped: false,
+        })
+      : 'healthy';
+  const userMonthlyStatus = computeBudgetStatus(
+    params.userMetrics.utilizationPct,
+    uPol,
+    null,
+  );
+  candidates.push({ scope: 'user_daily', status: userDailyStatus });
+  candidates.push({ scope: 'user_monthly', status: userMonthlyStatus });
+  if (params.teamMetrics) {
+    candidates.push({ scope: 'team_monthly', status: params.teamMetrics.status });
+  }
+  if (params.buMetrics) {
+    candidates.push({ scope: 'bu_monthly', status: params.buMetrics.status });
+  }
+  if (params.orgMetrics) {
+    candidates.push({ scope: 'org_monthly', status: params.orgMetrics.status });
+  }
+
+  let worstStatus: BudgetStatus = 'healthy';
+  let limitingScope: EnforcementScope | null = null;
+  for (const c of candidates) {
+    if (BUDGET_STATUS_RANK[c.status] > BUDGET_STATUS_RANK[worstStatus]) {
+      worstStatus = c.status;
+      limitingScope = c.scope;
+    }
+  }
+  if (worstStatus === 'healthy') {
+    limitingScope = null;
+  }
+  return { effectiveStatus: worstStatus, limitingScope };
 }
 
 function mergeScopeAggregate(
@@ -330,15 +491,16 @@ function buildMetrics(params: {
 
 export async function buildHierarchyTree(
   services: AppServices,
-  options: { includeUsers?: boolean } = {},
+  options: { includeUsers?: boolean; authUser?: User } = {},
 ): Promise<HierarchyTreeResponse> {
   const includeUsers = options.includeUsers !== false;
+  const authUser = options.authUser;
   const now = new Date();
   const billingMonth = getUtcBillingMonth(now);
   const monthStartIso = getUtcMonthStartIso(now);
   const dayStartIso = getUtcDayStartIso(now);
 
-  const [orgs, bus, teams, users, policies, rollup, bqRollup, activeKeys] = await Promise.all([
+  const [orgs, allBus, allTeams, allUsers, policies, rollup, bqRollup, activeKeys] = await Promise.all([
     services.repo.listOrganizations(),
     services.repo.listBusinessUnits(),
     services.repo.listTeams(),
@@ -358,6 +520,24 @@ export async function buildHierarchyTree(
       : Promise.resolve(emptyRollup()),
     includeUsers ? services.repo.listIssuedKeys({ activeOnly: true }) : Promise.resolve([]),
   ]);
+
+  // Scope isolation for bu_admin & team_manager callers
+  const bus =
+    authUser?.role === 'bu_admin' || authUser?.role === 'team_manager'
+      ? allBus.filter((b) => b.buId === authUser.buId)
+      : allBus;
+  const teams =
+    authUser?.role === 'team_manager'
+      ? allTeams.filter((t) => t.teamId === authUser.teamId)
+      : authUser?.role === 'bu_admin'
+        ? allTeams.filter((t) => t.buId === authUser.buId)
+        : allTeams;
+  const users =
+    authUser?.role === 'team_manager'
+      ? allUsers.filter((u) => u.teamId === authUser.teamId)
+      : authUser?.role === 'bu_admin'
+        ? allUsers.filter((u) => u.buId === authUser.buId)
+        : allUsers;
 
   // Merge live Memorystore Redis spend & inflight counters written by LiteLLM callbacks.py.
   // When includeUsers=false (1,000+ user overview/structure views), skip per-user Redis MGET fan-out.
@@ -568,9 +748,14 @@ export async function queryPaginatedUsers(
   const effectiveTeamId =
     authUser?.role === 'team_manager' ? authUser.teamId : query.teamId || undefined;
   const effectiveBuId =
-    authUser?.role === 'team_manager' ? undefined : query.buId || undefined;
+    authUser?.role === 'team_manager'
+      ? undefined
+      : authUser?.role === 'bu_admin'
+        ? authUser.buId
+        : query.buId || undefined;
 
-  const [bus, teams, users, policies, rollup, bqRollup] = await Promise.all([
+  const [orgs, bus, teams, users, policies, rollup, bqRollup] = await Promise.all([
+    services.repo.listOrganizations(),
     services.repo.listBusinessUnits(),
     services.repo.listTeams(),
     services.repo.listUsers({
@@ -588,9 +773,49 @@ export async function queryPaginatedUsers(
 
   const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
   const teamNameById = new Map(teams.map((t) => [t.teamId, t.name]));
-  const policyByUser = new Map(
-    policies.filter((p) => p.scopeType === 'user').map((p) => [p.scopeId, p]),
-  );
+  const policyByKey = new Map(policies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
+  const getPolicy = (scopeType: ScopeType, scopeId: string): BudgetPolicy =>
+    policyByKey.get(`${scopeType}:${scopeId}`) ?? makeFallbackPolicy(scopeType, scopeId);
+
+  const orgMetricsById = new Map<string, ScopeBudgetMetrics>();
+  for (const o of orgs) {
+    orgMetricsById.set(
+      o.orgId,
+      buildMetrics({
+        policy: getPolicy('org', o.orgId),
+        agg: mergeScopeAggregate(rollup.monthlyByOrg.get(o.orgId), bqRollup.monthlyByOrg.get(o.orgId), 0),
+        dailyMicroUsd: 0,
+        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('org_monthly', o.orgId, now),
+        now,
+      }),
+    );
+  }
+  const buMetricsById = new Map<string, ScopeBudgetMetrics>();
+  for (const b of bus) {
+    buMetricsById.set(
+      b.buId,
+      buildMetrics({
+        policy: getPolicy('bu', b.buId),
+        agg: mergeScopeAggregate(rollup.monthlyByBu.get(b.buId), bqRollup.monthlyByBu.get(b.buId), 0),
+        dailyMicroUsd: 0,
+        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('bu_monthly', b.buId, now),
+        now,
+      }),
+    );
+  }
+  const teamMetricsById = new Map<string, ScopeBudgetMetrics>();
+  for (const t of teams) {
+    teamMetricsById.set(
+      t.teamId,
+      buildMetrics({
+        policy: getPolicy('team', t.teamId),
+        agg: mergeScopeAggregate(rollup.monthlyByTeam.get(t.teamId), bqRollup.monthlyByTeam.get(t.teamId), 0),
+        dailyMicroUsd: 0,
+        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('team_monthly', t.teamId, now),
+        now,
+      }),
+    );
+  }
 
   const facets: PaginatedUsersFacets = {
     total: users.length,
@@ -609,6 +834,8 @@ export async function queryPaginatedUsers(
     buName: string;
     teamName: string;
     metrics: ScopeBudgetMetrics;
+    effectiveStatus: BudgetStatus;
+    limitingScope: EnforcementScope | null;
   }> = [];
 
   for (const u of users) {
@@ -617,7 +844,7 @@ export async function queryPaginatedUsers(
     else facets.offboarded += 1;
 
     const metrics = buildMetrics({
-      policy: policyByUser.get(u.userId) ?? makeFallbackPolicy('user', u.userId),
+      policy: getPolicy('user', u.userId),
       agg: mergeScopeAggregate(rollup.monthlyByUser.get(u.userId), bqRollup.monthlyByUser.get(u.userId), 0),
       dailyMicroUsd: Math.max(
         rollup.dailyByUser.get(u.userId) ?? 0,
@@ -626,15 +853,23 @@ export async function queryPaginatedUsers(
       inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
       now,
     });
+    const { effectiveStatus, limitingScope } = computeEffectiveUserStatus({
+      userMetrics: metrics,
+      teamMetrics: teamMetricsById.get(u.teamId),
+      buMetrics: buMetricsById.get(u.buId),
+      orgMetrics: orgMetricsById.get(u.orgId),
+    });
 
-    if (metrics.status === 'healthy') facets.healthy += 1;
-    else if (metrics.status === 'alert') facets.alert += 1;
-    else if (metrics.status === 'downgraded') facets.downgraded += 1;
+    if (effectiveStatus === 'healthy') facets.healthy += 1;
+    else if (effectiveStatus === 'alert') facets.alert += 1;
+    else if (effectiveStatus === 'downgraded') facets.downgraded += 1;
     else facets.blocked += 1;
 
     if (query.role && u.role !== query.role) continue;
     if (query.userStatus && u.status !== query.userStatus) continue;
-    if (query.budgetStatus && metrics.status !== query.budgetStatus) continue;
+    if (query.budgetStatus && effectiveStatus !== query.budgetStatus && metrics.status !== query.budgetStatus) {
+      continue;
+    }
 
     const buName = buNameById.get(u.buId) ?? u.buId;
     const teamName = teamNameById.get(u.teamId) ?? u.teamId;
@@ -643,7 +878,7 @@ export async function queryPaginatedUsers(
       if (!hay.includes(qLower)) continue;
     }
 
-    candidates.push({ user: u, buName, teamName, metrics });
+    candidates.push({ user: u, buName, teamName, metrics, effectiveStatus, limitingScope });
   }
 
   candidates.sort((a, b) => {
@@ -721,12 +956,20 @@ export async function queryPaginatedUsers(
       ),
       now,
     });
+    const hydratedEffective = computeEffectiveUserStatus({
+      userMetrics: hydratedMetrics,
+      teamMetrics: teamMetricsById.get(u.teamId),
+      buMetrics: buMetricsById.get(u.buId),
+      orgMetrics: orgMetricsById.get(u.orgId),
+    });
     const { status: userStatus, ...userRest } = u;
     return {
       ...userRest,
       ...hydratedMetrics,
       userStatus,
       activeKeyCount: sliceKeyArrays[idx]?.length ?? 0,
+      limitingScope: hydratedEffective.limitingScope,
+      effectiveStatus: hydratedEffective.effectiveStatus,
       buName: entry.buName,
       teamName: entry.teamName,
     };

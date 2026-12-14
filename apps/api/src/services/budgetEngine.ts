@@ -35,12 +35,76 @@ export class BudgetServiceUnavailableError extends Error {
   }
 }
 
+export function normalizeTimeZone(tz?: string | null): string {
+  const candidate = (tz ?? '').trim();
+  if (!candidate || candidate.toUpperCase() === 'UTC') return 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format(new Date(0));
+    return candidate;
+  } catch {
+    return 'UTC';
+  }
+}
+
 export function getUtcBillingMonth(now: Date = new Date()): string {
   return now.toISOString().slice(0, 7);
 }
 
 export function getUtcDateKey(now: Date = new Date()): string {
   return now.toISOString().slice(0, 10);
+}
+
+export function getDateKeyInTz(now: Date = new Date(), tz?: string | null): string {
+  const safeTz = normalizeTimeZone(tz);
+  if (safeTz === 'UTC') return getUtcDateKey(now);
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: safeTz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(now);
+  const y = parts.find((p) => p.type === 'year')?.value ?? String(now.getUTCFullYear());
+  const m = parts.find((p) => p.type === 'month')?.value ?? String(now.getUTCMonth() + 1).padStart(2, '0');
+  const d = parts.find((p) => p.type === 'day')?.value ?? String(now.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function getBillingMonthInTz(now: Date = new Date(), tz?: string | null): string {
+  return getDateKeyInTz(now, tz).slice(0, 7);
+}
+
+/**
+ * Returns the UTC ISO timestamp corresponding to `00:00:00` on `YYYY-MM-DD` in `tz`.
+ */
+export function getLocalMidnightIsoInTz(dateKey: string, tz?: string | null): string {
+  const safeTz = normalizeTimeZone(tz);
+  const [yStr, mStr, dStr] = dateKey.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  const approxUtcMs = Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+  if (safeTz === 'UTC') return new Date(approxUtcMs).toISOString();
+  // Determine offset at approxUtcMs by formatting it in safeTz
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: safeTz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(approxUtcMs));
+  const py = Number(parts.find((p) => p.type === 'year')?.value ?? y);
+  const pm = Number(parts.find((p) => p.type === 'month')?.value ?? m);
+  const pd = Number(parts.find((p) => p.type === 'day')?.value ?? d);
+  const rawHour = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
+  const ph = rawHour === 24 ? 0 : rawHour;
+  const pmin = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+  const psec = Number(parts.find((p) => p.type === 'second')?.value ?? 0);
+  const asUtcMs = Date.UTC(py, pm - 1, pd, ph, pmin, psec, 0);
+  const offsetMs = asUtcMs - approxUtcMs;
+  return new Date(approxUtcMs - offsetMs).toISOString();
 }
 
 export function getUtcMonthStartIso(now: Date = new Date()): string {
@@ -51,6 +115,19 @@ export function getUtcDayStartIso(now: Date = new Date()): string {
   return new Date(
     Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0),
   ).toISOString();
+}
+
+export function getMonthStartIsoInTz(now: Date = new Date(), tz?: string | null): string {
+  const safeTz = normalizeTimeZone(tz);
+  if (safeTz === 'UTC') return getUtcMonthStartIso(now);
+  const monthKey = getBillingMonthInTz(now, safeTz);
+  return getLocalMidnightIsoInTz(`${monthKey}-01`, safeTz);
+}
+
+export function getDayStartIsoInTz(now: Date = new Date(), tz?: string | null): string {
+  const safeTz = normalizeTimeZone(tz);
+  if (safeTz === 'UTC') return getUtcDayStartIso(now);
+  return getLocalMidnightIsoInTz(getDateKeyInTz(now, safeTz), safeTz);
 }
 
 export interface BudgetCheckInput {
@@ -432,15 +509,26 @@ export class BudgetEngine {
     if (!this.redis) {
       throw new Error('Redis client is not initialized');
     }
+    const nowMs = Date.now();
     const topupExpEpoch = policy.tempTopupExpiresAt
       ? Math.floor(Date.parse(policy.tempTopupExpiresAt) / 1000)
       : 0;
+    const activeGrants = (policy.activeTopupGrants ?? [])
+      .filter((g) => g.amountUsd > 0 && Date.parse(g.expiresAt) > nowMs)
+      .map((g) => ({
+        amount_micro_usd: usdToMicroUsd(g.amountUsd),
+        expires_epoch: Math.floor(Date.parse(g.expiresAt) / 1000),
+      }));
+    const activeTopupsJson = JSON.stringify(activeGrants);
+    const activeTopupSumUsd = computeActiveTopupUsd(policy, new Date(nowMs));
     const baseKey = `agy:policy:${policy.scopeType}:${policy.scopeId}`;
     const pipe = this.redis.pipeline();
     pipe.hset(baseKey, {
       limit_micro_usd: String(usdToMicroUsd(policy.monthlyUsdLimit)),
-      topup_micro_usd: String(usdToMicroUsd(policy.tempTopupUsd)),
+      monthly_uncapped: policy.monthlyUncapped ? '1' : '0',
+      topup_micro_usd: String(usdToMicroUsd(activeTopupSumUsd)),
       topup_expires_epoch: String(Number.isFinite(topupExpEpoch) ? topupExpEpoch : 0),
+      active_topups_json: activeTopupsJson,
       alert1_pct: String(policy.alertPct1),
       alert2_pct: String(policy.alertPct2),
       downgrade_pct: String(policy.downgradePct),
@@ -449,11 +537,13 @@ export class BudgetEngine {
     });
     if (policy.scopeType === 'user') {
       const dailyKey = `agy:policy:user_daily:${policy.scopeId}`;
-      if (policy.dailyUsdLimit && policy.dailyUsdLimit > 0) {
+      if (policy.dailyUsdLimit !== null && policy.dailyUsdLimit >= 0) {
         pipe.hset(dailyKey, {
           limit_micro_usd: String(usdToMicroUsd(policy.dailyUsdLimit)),
-          topup_micro_usd: String(usdToMicroUsd(policy.tempTopupUsd)),
+          monthly_uncapped: '0',
+          topup_micro_usd: String(usdToMicroUsd(activeTopupSumUsd)),
           topup_expires_epoch: String(Number.isFinite(topupExpEpoch) ? topupExpEpoch : 0),
+          active_topups_json: activeTopupsJson,
           alert1_pct: String(policy.alertPct1),
           alert2_pct: String(policy.alertPct2),
           downgrade_pct: String(policy.downgradePct),
@@ -616,6 +706,8 @@ export class BudgetEngine {
     const settings = ops ?? (await this.repo.getOpsSettings());
     await this.redis.hset('agy:ops:settings', {
       model_armor_mode: settings.modelArmorMode,
+      model_armor_template_id: settings.modelArmorTemplateId ?? '',
+      default_reset_timezone: normalizeTimeZone(settings.defaultResetTimezone),
       auto_downgrade_enabled: settings.autoDowngradeEnabled ? 'true' : 'false',
       allow_phase1_static_keys: settings.allowPhase1StaticKeys ? 'true' : 'false',
       fail_closed_on_redis_error: settings.failClosedOnRedisError ? 'true' : 'false',
@@ -636,7 +728,7 @@ export class BudgetEngine {
     }
   }
 
-  private static serializeUserIdentityForRedis(user: User): string {
+  private static serializeUserIdentityForRedis(user: User, policy?: BudgetPolicy | null): string {
     return JSON.stringify({
       user_id: user.userId,
       org_id: user.orgId,
@@ -646,19 +738,23 @@ export class BudgetEngine {
       display_name: user.displayName,
       role: user.role,
       status: user.status,
+      tpm_limit: policy?.tpmLimit ?? null,
+      rpm_limit: policy?.rpmLimit ?? null,
+      max_parallel_requests: policy?.maxParallelRequests ?? null,
     });
   }
 
   /**
-   * Mirrors a user's email -> hierarchy/status record into Redis (`agy:user_email:<email>`)
-   * so LiteLLM Gateway `custom_auth.py` resolves mTLS workstation certificates in <1 ms
-   * and immediately blocks suspended/offboarded accounts.
+   * Mirrors a user's email -> hierarchy/status/velocity-limits record into Redis (`agy:user_email:<email>`)
+   * so LiteLLM Gateway `custom_auth.py` resolves mTLS workstation certificates in <1 ms,
+   * enforces TPM/RPM/Concurrency caps identically to virtual keys, and immediately blocks suspended/offboarded accounts.
    */
   public async syncUserIdentityToRedis(user: User): Promise<void> {
     if (!this.redis) return;
     try {
+      const policy = await this.repo.getBudgetPolicy('user', user.userId);
       const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
-      await this.redis.set(emailKey, BudgetEngine.serializeUserIdentityForRedis(user));
+      await this.redis.set(emailKey, BudgetEngine.serializeUserIdentityForRedis(user, policy));
     } catch (err) {
       console.error(
         `[BudgetEngine] Failed to sync user identity '${user.email}' to Redis:`,
@@ -669,12 +765,21 @@ export class BudgetEngine {
 
   private async syncAllUserIdentitiesToRedisInternal(): Promise<void> {
     if (!this.redis) return;
-    const users = await this.repo.listUsers();
+    const [users, policies] = await Promise.all([
+      this.repo.listUsers(),
+      this.repo.listBudgetPolicies(),
+    ]);
     if (users.length === 0) return;
+    const userPolicyById = new Map(
+      policies.filter((p) => p.scopeType === 'user').map((p) => [p.scopeId, p]),
+    );
     const pipe = this.redis.pipeline();
     for (const user of users) {
       const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
-      pipe.set(emailKey, BudgetEngine.serializeUserIdentityForRedis(user));
+      pipe.set(
+        emailKey,
+        BudgetEngine.serializeUserIdentityForRedis(user, userPolicyById.get(user.userId)),
+      );
     }
     const results = await pipe.exec();
     if (!results) {
@@ -806,12 +911,22 @@ export class BudgetEngine {
    * `SET ... EX <ttl> NX` so cold Memorystore starts/flushes reflect durable spend
    * without ever overwriting live counters updated by LiteLLM `callbacks.py`.
    */
+  private async getOrgTimeZone(): Promise<string> {
+    try {
+      const ops = await this.repo.getOpsSettings();
+      return normalizeTimeZone(ops.defaultResetTimezone);
+    } catch {
+      return 'UTC';
+    }
+  }
+
   public async warmRedisSpendFromSql(now: Date = new Date()): Promise<void> {
     if (!this.redis) return;
-    const dayKey = getUtcDateKey(now);
-    const monthKey = getUtcBillingMonth(now);
-    const monthStartIso = getUtcMonthStartIso(now);
-    const dayStartIso = getUtcDayStartIso(now);
+    const tz = await this.getOrgTimeZone();
+    const dayKey = getDateKeyInTz(now, tz);
+    const monthKey = getBillingMonthInTz(now, tz);
+    const monthStartIso = getMonthStartIsoInTz(now, tz);
+    const dayStartIso = getDayStartIsoInTz(now, tz);
     const rollup = await this.repo.getScopeSpendSummary({ monthStartIso, dayStartIso });
 
     const pipe = this.redis.pipeline();
@@ -905,8 +1020,9 @@ export class BudgetEngine {
     const snap = emptyLiveRedisSnapshot();
     if (!this.redis) return snap;
 
-    const dayKey = getUtcDateKey(now);
-    const monthKey = getUtcBillingMonth(now);
+    const tz = await this.getOrgTimeZone();
+    const dayKey = getDateKeyInTz(now, tz);
+    const monthKey = getBillingMonthInTz(now, tz);
 
     type EntryTarget = {
       key: string;
@@ -972,8 +1088,9 @@ export class BudgetEngine {
   ): Promise<Map<EnforcementScope, number>> {
     const map = new Map<EnforcementScope, number>();
     if (!this.redis) return map;
-    const dayKey = getUtcDateKey(now);
-    const monthKey = getUtcBillingMonth(now);
+    const tz = await this.getOrgTimeZone();
+    const dayKey = getDateKeyInTz(now, tz);
+    const monthKey = getBillingMonthInTz(now, tz);
     const tuples: Array<[EnforcementScope, string]> = [
       ['user_daily', `agy:spend:user_daily:${user.userId}:${dayKey}`],
       ['user_monthly', `agy:spend:user_monthly:${user.userId}:${monthKey}`],
@@ -1028,11 +1145,12 @@ export class BudgetEngine {
     return fallback && fallback !== resolved ? fallback : null;
   }
 
-  private async loadScopeDescriptors(user: User, now: Date): Promise<ScopeDescriptor[]> {
-    const dayKey = getUtcDateKey(now);
-    const monthKey = getUtcBillingMonth(now);
-    const dayStartIso = getUtcDayStartIso(now);
-    const monthStartIso = getUtcMonthStartIso(now);
+  private async loadScopeDescriptors(user: User, now: Date, tzOverride?: string): Promise<ScopeDescriptor[]> {
+    const tz = tzOverride ? normalizeTimeZone(tzOverride) : await this.getOrgTimeZone();
+    const dayKey = getDateKeyInTz(now, tz);
+    const monthKey = getBillingMonthInTz(now, tz);
+    const dayStartIso = getDayStartIsoInTz(now, tz);
+    const monthStartIso = getMonthStartIsoInTz(now, tz);
 
     const [userPolicy, teamPolicy, buPolicy, orgPolicy, team, bu, org] = await Promise.all([
       this.repo.getBudgetPolicy('user', user.userId),
@@ -1046,7 +1164,7 @@ export class BudgetEngine {
 
     const activeUserTopup = userPolicy ? computeActiveTopupUsd(userPolicy, now) : 0;
     const userDailyLimit =
-      userPolicy?.dailyUsdLimit && userPolicy.dailyUsdLimit > 0
+      userPolicy?.dailyUsdLimit !== null && userPolicy?.dailyUsdLimit !== undefined && userPolicy.dailyUsdLimit >= 0
         ? Number((userPolicy.dailyUsdLimit + activeUserTopup).toFixed(6))
         : 0;
     const userMonthlyLimit = userPolicy ? computeEffectiveLimitUsd(userPolicy, now) : 0;
@@ -1170,9 +1288,10 @@ export class BudgetEngine {
   private buildRedisScopeKeys(
     user: User,
     now: Date,
+    tz = 'UTC',
   ): { keys: string[]; labels: EnforcementScope[]; tags: string[] } {
-    const day = getUtcDateKey(now);
-    const month = getUtcBillingMonth(now);
+    const day = getDateKeyInTz(now, tz);
+    const month = getBillingMonthInTz(now, tz);
     const tuples: Array<[EnforcementScope, string, string]> = [
       ['user_daily', `${user.userId}:${day}`, `user_daily:${user.userId}`],
       ['user_monthly', `${user.userId}:${month}`, `user:${user.userId}`],
@@ -1217,11 +1336,12 @@ export class BudgetEngine {
       const nowIso = now.toISOString();
       const resolvedModel = resolveModelAlias(input.requestedModel);
       const estMicro = Math.max(0, Math.round(input.estReserveMicroUsd));
-      const [descriptors, opsSettings, catalog] = await Promise.all([
-        this.loadScopeDescriptors(input.user, now),
+      const [opsSettings, catalog] = await Promise.all([
         this.repo.getOpsSettings(),
         this.repo.listModels(),
       ]);
+      const orgTz = normalizeTimeZone(opsSettings.defaultResetTimezone);
+      const descriptors = await this.loadScopeDescriptors(input.user, now, orgTz);
 
       // Fetch live DB spend for every scope
       const spendByScope = new Map<EnforcementScope, number>();
@@ -1240,7 +1360,7 @@ export class BudgetEngine {
 
       if (this.redis) {
         try {
-          const { keys, labels, tags } = this.buildRedisScopeKeys(input.user, now);
+          const { keys, labels, tags } = this.buildRedisScopeKeys(input.user, now, orgTz);
           const [luaRes, redisSpendByScope] = await Promise.all([
             this.evalLua(keys, [
               'CHECK_AND_RESERVE',
@@ -1323,12 +1443,25 @@ export class BudgetEngine {
             status: computeBudgetStatus(pctBefore, d.policy ?? DEFAULT_BUDGET_THRESHOLDS),
           });
 
-          if (d.limitMicroUsd <= 0) {
+          const isExplicitDailyZero =
+            d.scope === 'user_daily' &&
+            d.policy !== null &&
+            d.policy.dailyUsdLimit !== null &&
+            d.policy.dailyUsdLimit === 0 &&
+            d.limitMicroUsd <= 0;
+          const isExplicitMonthlyZero =
+            d.scope !== 'user_daily' &&
+            d.policy !== null &&
+            !d.policy.monthlyUncapped &&
+            d.limitMicroUsd <= 0;
+
+          if (!isExplicitDailyZero && !isExplicitMonthlyZero && d.limitMicroUsd <= 0) {
             continue;
           }
 
           const projectedMicro = spendMicro + inflightMicro + estMicro;
-          const pctProjected = (projectedMicro * 100) / d.limitMicroUsd;
+          const pctProjected =
+            d.limitMicroUsd > 0 ? (projectedMicro * 100) / d.limitMicroUsd : 100;
           if (pctProjected > highestPct) {
             highestPct = Number(pctProjected.toFixed(1));
           }
@@ -1416,8 +1549,9 @@ export class BudgetEngine {
   ): Promise<{ scopesAfter: ScopeCheckSnapshot[]; additionalAlerts: BudgetAlertEvent[] }> {
     return this.runSerialized(async () => {
       const actualMicro = Math.max(0, Math.round(actualCostMicroUsd));
-      const dayKey = getUtcDateKey(ctx.now);
-      const monthKey = getUtcBillingMonth(ctx.now);
+      const orgTz = await this.getOrgTimeZone();
+      const dayKey = getDateKeyInTz(ctx.now, orgTz);
+      const monthKey = getBillingMonthInTz(ctx.now, orgTz);
 
       if (ctx.usedRedis && this.redis) {
         const pairs: Array<[string, string]> = [

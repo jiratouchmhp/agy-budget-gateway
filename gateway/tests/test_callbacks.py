@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import datetime as dt
 import json
 import os
 import pathlib
@@ -769,7 +771,7 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         alert_payload = fake_pubsub.published[0]["payload"]
         self.assertEqual(alert_payload["scope"], "user_daily")
         self.assertEqual(alert_payload["threshold_pct"], 70)
-        self.assertEqual(alert_payload["topup_url"], "https://ai-portal.corp.internal/topup")
+        self.assertEqual(alert_payload["topup_url"], "https://ai-portal.corp.internal/?mode=portal&action=topup")
 
         # ALLOW emits allowed header (no downgrade) and pushes structured alert to Redis
         headers = await cb.async_post_call_response_headers_hook(out, _make_user_key_dict(), None)
@@ -814,7 +816,7 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cm.exception.status_code, 429)
         self.assertIn("team_monthly", str(cm.exception.detail))
         self.assertIn("101%", str(cm.exception.detail))
-        self.assertIn("https://ai-portal.corp.internal/topup", str(cm.exception.detail))
+        self.assertIn("https://ai-portal.corp.internal/?mode=portal&action=topup", str(cm.exception.detail))
 
         # FinOps plane records blocked request with HTTP 429
         self.assertEqual(len(fake_bq.inserts), 1)
@@ -1117,7 +1119,10 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fake_redis.calls[1]["argv"][2], "0")
         self.assertEqual(len(fake_bq.inserts), 2)
         self.assertEqual(fake_bq.inserts[0]["rows"][0]["estimated_usd"], 0.0)
-        self.assertEqual(fake_bq.inserts[1]["rows"][0]["redacted_response_text"], "")
+        self.assertEqual(
+            fake_bq.inserts[1]["rows"][0]["redacted_response_text"],
+            "[MODEL_ARMOR_DISABLED — raw response not logged]",
+        )
 
     async def test_normalize_model_id_strips_prefixes_effort_suffixes_and_aliases(self) -> None:
         cases = {
@@ -1389,7 +1394,12 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         )
         # 50k*1.50 + 12k*7.50 = 75,000 + 90,000 = 165,000 micro-USD
         self.assertEqual(fake_redis2.calls[1]["argv"][2], "165000")
-        self.assertEqual(fake_bq2.inserts[1]["rows"][0]["redacted_response_text"], "GenAI answer")
+        # Without Model Armor state or applied_guardrails, raw response text MUST NOT leak to SOC table
+        self.assertEqual(
+            fake_bq2.inserts[1]["rows"][0]["redacted_response_text"],
+            "[MODEL_ARMOR_DISABLED — raw response not logged]",
+        )
+        self.assertNotIn("GenAI answer", fake_bq2.inserts[1]["rows"][0]["redacted_response_text"])
 
     async def test_live_redis_model_disabled_403_live_pricing_ops_settings_and_webhooks(self) -> None:
         # 1. Disabled model in Redis `agy:model:<id>` returns HTTP 403 fail-closed before Lua reservation
@@ -2163,6 +2173,93 @@ class TestFinOpsTelemetryAndPricingAlignment(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["client_surface"], "agy-cli")
         self.assertEqual(row["cached_input_tokens"], 400)
         self.assertEqual(row["thinking_tokens"], 150)
+
+    async def test_org_timezone_rolls_over_daily_and_monthly_bucket_keys(self) -> None:
+        h = {
+            "org_id": "org-apac",
+            "bu_id": "bu-th",
+            "team_id": "team-bkk",
+            "user_id": "u-somchai",
+            "user_email": "somchai@corp.example",
+        }
+        # 2026-12-31 18:00 UTC is 2027-01-01 01:00 in Asia/Bangkok (UTC+7)
+        ts_utc = dt.datetime(2026, 12, 31, 18, 0, 0, tzinfo=dt.timezone.utc)
+        bkk_tz = callbacks._resolve_org_tz("Asia/Bangkok")
+        keys, _, tags = callbacks.HierarchicalBudgetCallback._build_scope_keys(h, ts_utc, bkk_tz)
+        self.assertEqual(tags[0], "u-somchai:2027-01-01")
+        self.assertEqual(tags[1], "u-somchai:2027-01")
+        self.assertIn("agy:spend:user_daily:u-somchai:2027-01-01", keys)
+        self.assertIn("agy:spend:org_monthly:org-apac:2027-01", keys)
+
+    async def test_sse_client_disconnect_releases_inflight_reservation_while_normal_completion_defers(self) -> None:
+        fake_redis = FakeAsyncRedis(check_result=["ALLOW", "", 10, ""])
+        cb = callbacks.HierarchicalBudgetCallback()
+        cb._redis = fake_redis
+        cb._lua_sha = "fake-sha"
+        out = await cb.async_pre_call_hook(
+            _make_user_key_dict(), None, {"model": "gemini-4-hydrogen", "metadata": {}}, "generate_content"
+        )
+        self.assertEqual(len(fake_redis.calls), 1)
+
+        # Case 1: client cancels mid-stream -> finally immediately settles with actual=0
+        async def aborted_stream():
+            yield b"data: {\"candidates\": []}\n\n"
+            raise asyncio.CancelledError("client disconnected")
+
+        stream_gen = cb.async_post_call_streaming_iterator_hook(
+            _make_user_key_dict(), aborted_stream(), out
+        )
+        first_chunk = await stream_gen.__anext__()
+        self.assertIn(b"candidates", first_chunk)
+        with self.assertRaises(asyncio.CancelledError):
+            await stream_gen.__anext__()
+        self.assertEqual(len(fake_redis.calls), 2)
+        self.assertEqual(fake_redis.calls[1]["argv"][0], "SETTLE")
+        self.assertEqual(fake_redis.calls[1]["argv"][2], "0")
+
+        # Case 2: normal completion does NOT prematurely settle to 0 (leaves settlement to async_log_success_event)
+        fake_redis2 = FakeAsyncRedis(check_result=["ALLOW", "", 10, ""])
+        cb2 = callbacks.HierarchicalBudgetCallback()
+        cb2._redis = fake_redis2
+        cb2._lua_sha = "fake-sha"
+        out2 = await cb2.async_pre_call_hook(
+            _make_user_key_dict(), None, {"model": "gemini-4-hydrogen", "metadata": {}}, "generate_content"
+        )
+
+        async def normal_stream():
+            yield b"data: {\"candidates\": []}\n\n"
+
+        chunks = [
+            c
+            async for c in cb2.async_post_call_streaming_iterator_hook(
+                _make_user_key_dict(), normal_stream(), out2
+            )
+        ]
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(len(fake_redis2.calls), 1)  # Only CHECK_AND_RESERVE ran; SETTLE waits for log_success
+
+    async def test_live_model_armor_template_override_from_redis_ops_settings(self) -> None:
+        ma = callbacks.NativeGenAIModelArmorCallback()
+        ma._project_id = "demo-proj"
+        ma._location = "asia-southeast1"
+        ma._template_id = "env-default-template"
+        ma._redis = FakeAsyncRedis(
+            hashes={"agy:ops:settings": {"model_armor_template_id": "redis-live-template-v2"}}
+        )
+        resolved = await ma._get_effective_template_id()
+        self.assertEqual(resolved, "redis-live-template-v2")
+        self.assertIn(
+            "/templates/redis-live-template-v2:sanitizeUserPrompt",
+            ma._endpoint_url("sanitizeUserPrompt", resolved),
+        )
+
+    def test_redis_lua_contains_zero_cap_hard_stop_and_per_grant_topups(self) -> None:
+        lua = (pathlib.Path(__file__).resolve().parent.parent / "redis_budget.lua").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("active_topups_json", lua)
+        self.assertIn("monthly_uncapped", lua)
+        self.assertIn("effective_limit <= 0", lua)
 
 
 if __name__ == "__main__":

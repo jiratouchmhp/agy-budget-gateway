@@ -381,6 +381,12 @@ export function SpendTrendHeroPanel({
                 <span>Requests</span>
                 <span>{activePoint.requestCount.toLocaleString('en-US')}</span>
               </div>
+              <div className="flex items-center justify-between gap-4">
+                <span>Cache saved</span>
+                <span className="text-positive">
+                  {formatCurrency(activePoint.cacheSavingsUsd, 2)}
+                </span>
+              </div>
               {activePrev ? (
                 <div className="flex items-center justify-between gap-4 border-t border-line pt-0.5 text-muted">
                   <span>Prior ({formatShortDate(activePrev.date)})</span>
@@ -456,7 +462,7 @@ export function AdoptionFunnelTile({
           />
         </p>
         <p className="mt-1.5 text-[13px] leading-5 text-mid tabular-nums">
-          of {provisioned.toLocaleString('en-US')} provisioned seats
+          of {provisioned.toLocaleString('en-US')} provisioned users
         </p>
       </div>
 
@@ -548,9 +554,11 @@ export function CostMixTile({
     }
 
     if (mode === 'units') {
-      const total = businessUnits.reduce((s, b) => s + b.spendUsd, 0);
+      const buSum = businessUnits.reduce((s, b) => s + b.spendUsd, 0);
+      const total = Math.max(totalSpendUsd, buSum);
       const top = businessUnits.slice(0, 5);
-      const restSpend = businessUnits.slice(5).reduce((s, b) => s + b.spendUsd, 0);
+      const topSum = top.reduce((s, b) => s + b.spendUsd, 0);
+      const restSpend = Math.max(0, total - topSum);
       const list = top.map((b, i) => ({
         id: b.scopeId,
         label: b.name,
@@ -559,10 +567,10 @@ export function CostMixTile({
         fill: MIX_FILLS[i],
         clickable: Boolean(onSelectBu),
       }));
-      if (restSpend > 0) {
+      if (restSpend > 0.01) {
         list.push({
           id: 'other',
-          label: 'Other units',
+          label: 'Other / archived',
           share: total > 0 ? Number(((restSpend / total) * 100).toFixed(1)) : 0,
           value: restSpend,
           fill: 'bg-well',
@@ -593,7 +601,7 @@ export function CostMixTile({
       });
     }
     return list;
-  }, [mode, models, businessUnits, tokenMix, onSelectBu]);
+  }, [mode, models, businessUnits, tokenMix, totalSpendUsd, onSelectBu]);
 
   const hasData = items.some((i) => i.share > 0);
 
@@ -781,7 +789,13 @@ export function SpendDistributionTile({
  * 5. 24-Hour Demand Histogram Tile (Pocket Studio AfterHoursTile geometry)
  * -------------------------------------------------------------------------*/
 
-export function HourlyDemandTile({ hourlySeries }: { hourlySeries: HourlyDemandPoint[] }) {
+export function HourlyDemandTile({
+  hourlySeries,
+  timezone = 'UTC',
+}: {
+  hourlySeries: HourlyDemandPoint[];
+  timezone?: string;
+}) {
   const safeHours: HourlyDemandPoint[] =
     hourlySeries.length === 24
       ? hourlySeries
@@ -807,7 +821,7 @@ export function HourlyDemandTile({ hourlySeries }: { hourlySeries: HourlyDemandP
     <article className="ledger-surface flex h-[372px] flex-col p-6">
       <CardTitle
         title="24-hour demand"
-        tip="Gateway request volume by UTC hour — separates core coding hours (9am–5pm) from after-hours & automated agent runs"
+        tip={`Gateway request volume by hour (${timezone}) — separates core coding hours (9am–5pm) from after-hours & automated agent runs`}
       />
 
       <div className="mt-5">
@@ -820,7 +834,7 @@ export function HourlyDemandTile({ hourlySeries }: { hourlySeries: HourlyDemandP
           </span>
         </p>
         <p className="mt-1.5 text-[13px] leading-5 text-mid tabular-nums">
-          {totalReqs.toLocaleString('en-US')} total requests (UTC)
+          {totalReqs.toLocaleString('en-US')} total requests ({timezone})
         </p>
       </div>
 
@@ -828,7 +842,7 @@ export function HourlyDemandTile({ hourlySeries }: { hourlySeries: HourlyDemandP
         <div className="flex h-[118px] items-end gap-[3px]">
           {safeHours.map((h) => {
             const pctH = h.requests > 0 ? Math.max(8, Math.round((h.requests / maxReqs) * 100)) : 5;
-            const hourLabel = `${h.hour.toString().padStart(2, '0')}:00 UTC`;
+            const hourLabel = `${h.hour.toString().padStart(2, '0')}:00 ${timezone}`;
             return (
               <i
                 key={h.hour}

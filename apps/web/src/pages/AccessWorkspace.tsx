@@ -8,7 +8,7 @@ export type AccessTab = 'identity' | 'audit';
 
 interface AccessWorkspaceProps {
   initialTab?: AccessTab;
-  initialAuditPlane?: 'finops' | 'soc' | 'alerts';
+  initialAuditPlane?: 'finops' | 'soc' | 'alerts' | 'admin';
   capabilities?: OpsCapabilities | null;
   userRole?: UserRole | null;
   canViewIdentity: boolean;

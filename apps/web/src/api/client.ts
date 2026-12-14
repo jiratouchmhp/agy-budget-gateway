@@ -5,6 +5,7 @@
  */
 
 import type {
+  AdminAuditEvent,
   AuthLoginInput,
   AuthMode,
   AuthRegisterInput,
@@ -13,6 +14,8 @@ import type {
   BudgetDecision,
   BudgetPolicy,
   BudgetStatus,
+  BulkApplyBudgetInput,
+  BulkApplyBudgetResponse,
   BusinessUnit,
   CreateBUInput,
   CreateIdpGroupMappingInput,
@@ -108,6 +111,15 @@ export class ApiError extends Error {
   }
 }
 
+const unauthorizedListeners = new Set<() => void>();
+
+export function onUnauthorizedSession(listener: () => void): () => void {
+  unauthorizedListeners.add(listener);
+  return () => {
+    unauthorizedListeners.delete(listener);
+  };
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -127,6 +139,20 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
 
   if (!res.ok) {
+    if (
+      res.status === 401 &&
+      !url.startsWith('/api/v1/auth/login') &&
+      !url.startsWith('/api/v1/auth/register') &&
+      !url.startsWith('/api/v1/portal/whoami')
+    ) {
+      for (const listener of unauthorizedListeners) {
+        try {
+          listener();
+        } catch {
+          // ignore listener errors
+        }
+      }
+    }
     const errObj = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
     const msg =
       (typeof errObj.error === 'string' && errObj.error) ||
@@ -194,25 +220,31 @@ export async function getCapabilities(): Promise<OpsCapabilities> {
 
 export interface OverviewQueryParams {
   range?: UsageTimeRange;
+  month?: string;
   scopeType?: 'org' | 'bu' | 'team';
   scopeId?: string;
   source?: TelemetrySourceId;
 }
 
-export async function getOverview(params?: OverviewQueryParams): Promise<OverviewStats> {
+export async function getOverview(
+  params?: OverviewQueryParams,
+  options?: { signal?: AbortSignal },
+): Promise<OverviewStats> {
   const qs = toQueryString({
     range: params?.range,
+    month: params?.month,
     scopeType: params?.scopeType,
     scopeId: params?.scopeId,
     source: params?.source,
   });
-  return requestJson<OverviewStats>(`/api/v1/overview${qs}`);
+  return requestJson<OverviewStats>(`/api/v1/overview${qs}`, { signal: options?.signal });
 }
 
 export interface UsageAnalyticsParams {
   scopeType?: ScopeType;
   scopeId?: string;
   range?: UsageTimeRange;
+  month?: string;
   source?: TelemetrySourceId;
   provider?: 'all' | 'google' | 'anthropic' | 'openai' | 'xai';
   modelId?: string;
@@ -225,11 +257,13 @@ export interface UsageAnalyticsParams {
 
 export async function getUsageAnalytics(
   params?: UsageAnalyticsParams,
+  options?: { signal?: AbortSignal },
 ): Promise<TokenUsageAnalyticsResponse> {
   const qs = toQueryString({
     scopeType: params?.scopeType,
     scopeId: params?.scopeId,
     range: params?.range,
+    month: params?.month,
     source: params?.source,
     provider: params?.provider,
     modelId: params?.modelId,
@@ -239,7 +273,23 @@ export async function getUsageAnalytics(
     childPage: params?.childPage,
     childPageSize: params?.childPageSize,
   });
-  return requestJson<TokenUsageAnalyticsResponse>(`/api/v1/analytics/usage${qs}`);
+  return requestJson<TokenUsageAnalyticsResponse>(`/api/v1/analytics/usage${qs}`, {
+    signal: options?.signal,
+  });
+}
+
+export function buildUsageExportCsvUrl(params?: UsageAnalyticsParams): string {
+  const qs = toQueryString({
+    scopeType: params?.scopeType,
+    scopeId: params?.scopeId,
+    range: params?.range,
+    month: params?.month,
+    source: params?.source,
+    provider: params?.provider,
+    modelId: params?.modelId,
+    clientSurface: params?.clientSurface,
+  });
+  return `/api/v1/analytics/usage/export.csv${qs}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +561,7 @@ export interface PaginatedUsersParams {
 
 export async function getPaginatedUsers(
   params?: PaginatedUsersParams,
+  options?: { signal?: AbortSignal },
 ): Promise<PaginatedUsersResponse> {
   const qs = toQueryString({
     q: params?.q,
@@ -523,7 +574,9 @@ export async function getPaginatedUsers(
     page: params?.page,
     pageSize: params?.pageSize,
   });
-  return requestJson<PaginatedUsersResponse>(`/api/v1/users${qs}`);
+  return requestJson<PaginatedUsersResponse>(`/api/v1/users${qs}`, {
+    signal: options?.signal,
+  });
 }
 
 export async function createOrganization(input: CreateOrgInput): Promise<Organization> {
@@ -602,6 +655,15 @@ export async function upsertBudgetPolicy(
   );
 }
 
+export async function bulkApplyBudget(
+  input: BulkApplyBudgetInput,
+): Promise<BulkApplyBudgetResponse> {
+  return requestJson<BulkApplyBudgetResponse>('/api/v1/budgets/bulk-apply', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Model Catalog & Pricing CRUD
 // ---------------------------------------------------------------------------
@@ -621,8 +683,10 @@ export async function createModel(input: CreateModelCatalogInput): Promise<Model
 export async function updateModel(
   modelId: string,
   input: UpdateModelCatalogInput,
+  options?: { force?: boolean },
 ): Promise<ModelCatalogEntry> {
-  return requestJson<ModelCatalogEntry>(`/api/v1/models/${encodeURIComponent(modelId)}`, {
+  const qs = options?.force ? '?force=true' : '';
+  return requestJson<ModelCatalogEntry>(`/api/v1/models/${encodeURIComponent(modelId)}${qs}`, {
     method: 'PATCH',
     body: JSON.stringify(input),
   });
@@ -659,10 +723,46 @@ export async function testModelLive(
 export async function getTopUps(params?: {
   status?: TopUpStatus;
   scopeType?: TopUpScopeType;
+  page?: number;
+  pageSize?: number;
 }): Promise<TopUpRequest[]> {
-  const qs = toQueryString({ status: params?.status, scopeType: params?.scopeType });
+  const qs = toQueryString({
+    status: params?.status,
+    scopeType: params?.scopeType,
+    page: params?.page,
+    pageSize: params?.pageSize,
+  });
   const data = await requestJson<unknown>(`/api/v1/topups${qs}`);
   return unwrapArray<TopUpRequest>(data, ['topups', 'requests', 'items', 'data']);
+}
+
+export async function getTopUpsPage(params?: {
+  status?: TopUpStatus;
+  scopeType?: TopUpScopeType;
+  page?: number;
+  pageSize?: number;
+}): Promise<{ topups: TopUpRequest[]; total: number; page: number; pageSize: number; totalPages: number }> {
+  const qs = toQueryString({
+    status: params?.status,
+    scopeType: params?.scopeType,
+    page: params?.page ?? 1,
+    pageSize: params?.pageSize ?? 25,
+  });
+  const data = await requestJson<{
+    topups?: TopUpRequest[];
+    total?: number;
+    page?: number;
+    pageSize?: number;
+    totalPages?: number;
+  }>(`/api/v1/topups${qs}`);
+  const topups = unwrapArray<TopUpRequest>(data, ['topups', 'requests', 'items', 'data']);
+  return {
+    topups,
+    total: typeof data.total === 'number' ? data.total : topups.length,
+    page: typeof data.page === 'number' ? data.page : (params?.page ?? 1),
+    pageSize: typeof data.pageSize === 'number' ? data.pageSize : (params?.pageSize ?? 25),
+    totalPages: typeof data.totalPages === 'number' ? data.totalPages : 1,
+  };
 }
 
 export async function createTopUp(input: CreateTopUpInput): Promise<TopUpRequest> {
@@ -725,8 +825,15 @@ export async function discoverIdentityGroups(): Promise<DiscoverIdentityGroupsRe
   return requestJson<DiscoverIdentityGroupsResponse>('/api/v1/identity/discover-groups');
 }
 
-export async function runIdpSync(): Promise<IdpSyncResult> {
-  return requestJson<IdpSyncResult>('/api/v1/identity/sync', {
+export async function runIdpSync(options?: {
+  dryRun?: boolean;
+  forceOffboard?: boolean;
+}): Promise<IdpSyncResult> {
+  const qs = toQueryString({
+    dryRun: options?.dryRun ? 'true' : undefined,
+    forceOffboard: options?.forceOffboard ? 'true' : undefined,
+  });
+  return requestJson<IdpSyncResult>(`/api/v1/identity/sync${qs}`, {
     method: 'POST',
     body: JSON.stringify({}),
   });
@@ -924,6 +1031,40 @@ export async function getMdmConfig(
 // Observability & Split-Plane Audit Logs
 // ---------------------------------------------------------------------------
 
+export async function getFinOpsLogsPage(params?: {
+  buId?: string;
+  teamId?: string;
+  userId?: string;
+  modelId?: string;
+  budgetAction?: BudgetDecision;
+  search?: string;
+  limit?: number;
+  page?: number;
+}): Promise<{ events: FinOpsEvent[]; total: number; page: number; limit: number }> {
+  const limit = params?.limit ?? 50;
+  const page = params?.page ?? 1;
+  const qs = toQueryString({
+    buId: params?.buId,
+    teamId: params?.teamId,
+    userId: params?.userId,
+    modelId: params?.modelId,
+    budgetAction: params?.budgetAction,
+    search: params?.search,
+    limit,
+    page,
+  });
+  const data = await requestJson<{ events?: FinOpsEvent[]; total?: number; page?: number; limit?: number }>(
+    `/api/v1/logs/finops${qs}`,
+  );
+  const events = unwrapArray<FinOpsEvent>(data, ['events', 'logs', 'items', 'data']);
+  return {
+    events,
+    total: typeof data.total === 'number' ? data.total : events.length,
+    page: typeof data.page === 'number' ? data.page : page,
+    limit: typeof data.limit === 'number' ? data.limit : limit,
+  };
+}
+
 export async function getFinOpsLogs(params?: {
   buId?: string;
   teamId?: string;
@@ -932,18 +1073,40 @@ export async function getFinOpsLogs(params?: {
   budgetAction?: BudgetDecision;
   search?: string;
   limit?: number;
+  page?: number;
 }): Promise<FinOpsEvent[]> {
+  const res = await getFinOpsLogsPage({ ...params, limit: params?.limit ?? 120 });
+  return res.events;
+}
+
+export async function getSocLogsPage(params?: {
+  buId?: string;
+  verdict?: ModelArmorVerdict;
+  search?: string;
+  limit?: number;
+  page?: number;
+  includeFullBody?: boolean;
+}): Promise<{ events: SocAuditEvent[]; total: number; page: number; limit: number }> {
+  const limit = params?.limit ?? 50;
+  const page = params?.page ?? 1;
   const qs = toQueryString({
     buId: params?.buId,
-    teamId: params?.teamId,
-    userId: params?.userId,
-    modelId: params?.modelId,
-    budgetAction: params?.budgetAction,
+    verdict: params?.verdict,
     search: params?.search,
-    limit: params?.limit ?? 120,
+    limit,
+    page,
+    includeFullBody: params?.includeFullBody ? 'true' : undefined,
   });
-  const data = await requestJson<unknown>(`/api/v1/logs/finops${qs}`);
-  return unwrapArray<FinOpsEvent>(data, ['events', 'logs', 'items', 'data']);
+  const data = await requestJson<{ events?: SocAuditEvent[]; total?: number; page?: number; limit?: number }>(
+    `/api/v1/logs/soc${qs}`,
+  );
+  const events = unwrapArray<SocAuditEvent>(data, ['events', 'logs', 'items', 'data']);
+  return {
+    events,
+    total: typeof data.total === 'number' ? data.total : events.length,
+    page: typeof data.page === 'number' ? data.page : page,
+    limit: typeof data.limit === 'number' ? data.limit : limit,
+  };
 }
 
 export async function getSocLogs(params?: {
@@ -952,14 +1115,43 @@ export async function getSocLogs(params?: {
   search?: string;
   limit?: number;
 }): Promise<SocAuditEvent[]> {
+  const res = await getSocLogsPage({ ...params, limit: params?.limit ?? 100 });
+  return res.events;
+}
+
+export async function getSocLogDetail(auditId: string): Promise<SocAuditEvent> {
+  return requestJson<SocAuditEvent>(`/api/v1/logs/soc/${encodeURIComponent(auditId)}`);
+}
+
+export async function getAdminAuditLogs(params?: {
+  action?: string;
+  actorEmail?: string;
+  search?: string;
+  limit?: number;
+  page?: number;
+}): Promise<{ events: AdminAuditEvent[]; total: number; page: number; limit: number }> {
+  const limit = params?.limit ?? 50;
+  const page = params?.page ?? 1;
   const qs = toQueryString({
-    buId: params?.buId,
-    verdict: params?.verdict,
+    action: params?.action,
+    actorEmail: params?.actorEmail,
     search: params?.search,
-    limit: params?.limit ?? 100,
+    limit,
+    page,
   });
-  const data = await requestJson<unknown>(`/api/v1/logs/soc${qs}`);
-  return unwrapArray<SocAuditEvent>(data, ['events', 'logs', 'items', 'data']);
+  const data = await requestJson<{
+    events?: AdminAuditEvent[];
+    total?: number;
+    page?: number;
+    limit?: number;
+  }>(`/api/v1/logs/admin${qs}`);
+  const events = unwrapArray<AdminAuditEvent>(data, ['events', 'items', 'data']);
+  return {
+    events,
+    total: typeof data.total === 'number' ? data.total : events.length,
+    page: typeof data.page === 'number' ? data.page : page,
+    limit: typeof data.limit === 'number' ? data.limit : limit,
+  };
 }
 
 export async function getTraceDetail(traceId: string): Promise<TraceDetailResponse> {

@@ -71,7 +71,8 @@ export type ReconciliationStatus =
   | 'PENDING_BILLING_EXPORT'
   | 'MISSING_BILLING_DATA'
   | 'RATE_DRIFT_REVIEW'
-  | 'NOT_CONFIGURED';
+  | 'NOT_CONFIGURED'
+  | 'QUERY_FAILED';
 
 export type TraceSpanStatus = 'ok' | 'warning' | 'error';
 
@@ -210,11 +211,19 @@ export interface UpdateUserInput {
 // (b) Hierarchical Budget Policy CRUD
 // ---------------------------------------------------------------------------
 
+export interface TopUpGrant {
+  requestId?: string;
+  amountUsd: number;
+  expiresAt: string;
+}
+
 export interface BudgetPolicy {
   policyId: string;
   scopeType: ScopeType;
   scopeId: string;
   monthlyUsdLimit: number;
+  /** True when this scope explicitly has no monthly cap (distinct from $0 hard-stop freeze). */
+  monthlyUncapped?: boolean;
   dailyUsdLimit: number | null;
   alertPct1: number;
   alertPct2: number;
@@ -223,6 +232,8 @@ export interface BudgetPolicy {
   downgradeMap: Record<string, string>;
   tempTopupUsd: number;
   tempTopupExpiresAt: string | null;
+  /** Per-grant unexpired top-up ledger so short emergency grants expire independently. */
+  activeTopupGrants?: TopUpGrant[];
   resetTimezone: string;
   /** Optional LiteLLM OSS native token-per-minute velocity cap (team & user scopes). */
   tpmLimit?: number | null;
@@ -236,6 +247,7 @@ export interface BudgetPolicy {
 
 export interface UpsertBudgetPolicyInput {
   monthlyUsdLimit: number;
+  monthlyUncapped?: boolean;
   dailyUsdLimit?: number | null;
   alertPct1?: number;
   alertPct2?: number;
@@ -244,11 +256,30 @@ export interface UpsertBudgetPolicyInput {
   downgradeMap?: Record<string, string>;
   tempTopupUsd?: number;
   tempTopupExpiresAt?: string | null;
+  activeTopupGrants?: TopUpGrant[];
   resetTimezone?: string;
   tpmLimit?: number | null;
   rpmLimit?: number | null;
   maxParallelRequests?: number | null;
   updatedBy?: string;
+}
+
+export interface BulkApplyBudgetInput {
+  teamId?: string;
+  buId?: string;
+  userIds?: string[];
+  monthlyUsdLimit: number;
+  monthlyUncapped?: boolean;
+  dailyUsdLimit?: number | null;
+  alertPct1?: number;
+  alertPct2?: number;
+  downgradePct?: number;
+  hardStopPct?: number;
+}
+
+export interface BulkApplyBudgetResponse {
+  updatedCount: number;
+  syncedRedisCount: number;
 }
 
 /** Live spend and enforcement state attached to every Org/BU/Team/User tree node. */
@@ -275,6 +306,10 @@ export interface UserNode extends Omit<User, 'status'>, ScopeBudgetMetrics {
   /** Account lifecycle state from IdP/Admin (`active` | `suspended` | `offboarded`). */
   userStatus: UserStatus;
   activeKeyCount: number;
+  /** Binding ancestor/user scope when a team, BU, or org cap is stricter than the user's own status. */
+  limitingScope?: EnforcementScope | null;
+  /** Effective status taking all ancestor ceilings (team/BU/org) into account. */
+  effectiveStatus?: BudgetStatus;
 }
 
 export interface TeamNode extends Team, ScopeBudgetMetrics {
@@ -330,6 +365,8 @@ export interface ModelCatalogEntry {
   longContextThreshold: number;
   longContextMultiplier: number;
   downgradeTargetModelId: string | null;
+  /** True when the live LiteLLM Gateway actively serves this model via `/v1/models` (undefined when offline). */
+  servedByGateway?: boolean;
   updatedAt?: string;
 }
 
@@ -420,6 +457,10 @@ export interface OpsSettings {
   autoDowngradeEnabled: boolean;
   /** Enables Phase 1 static virtual keys (Testing / POC Only). Set false for hardened mTLS production. */
   allowPhase1StaticKeys: boolean;
+  /** Default monthly USD cap applied to newly provisioned users (IAP JIT, IdP sync, self-enroll). */
+  defaultUserMonthlyUsdLimit?: number;
+  /** Default daily USD cap applied to newly provisioned users. */
+  defaultUserDailyUsdLimit?: number | null;
   bqBillingExportTable: string | null;
   /** Primary Source 3 (Direct Vertex AI PAYG): Vertex AI Request-Response BigQuery logging table */
   bqAgyVertexDirectTable?: string | null;
@@ -442,6 +483,8 @@ export interface UpdateOpsSettingsInput {
   promptAuditRetentionDays?: number;
   autoDowngradeEnabled?: boolean;
   allowPhase1StaticKeys?: boolean;
+  defaultUserMonthlyUsdLimit?: number;
+  defaultUserDailyUsdLimit?: number | null;
   bqBillingExportTable?: string | null;
   bqAgyVertexDirectTable?: string | null;
   bqAgyVertexAuditTable?: string | null;
@@ -468,6 +511,8 @@ export interface TopUpRequest {
   decisionNote: string | null;
   decidedAt: string | null;
   expiresAt: string | null;
+  /** Server-evaluated authorization flag indicating whether the signed-in actor can decide this request. */
+  canDecide?: boolean;
   createdAt: string;
 }
 
@@ -690,6 +735,26 @@ export interface IdpSyncResult {
   keysRevoked: number;
   warning: string | null;
   actionRequired: string | null;
+  dryRun?: boolean;
+  truncated?: boolean;
+  offboardSkippedReason?: string | null;
+  plannedCreates?: number;
+  plannedUpdates?: number;
+  plannedOffboards?: number;
+}
+
+/** Append-only audit trail of Control Plane administrative changes. */
+export interface AdminAuditEvent {
+  auditId: string;
+  eventTs: string;
+  actorEmail: string;
+  actorRole: string;
+  action: string;
+  targetType: string;
+  targetId: string;
+  summary: string;
+  beforeJson?: string | null;
+  afterJson?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -818,12 +883,18 @@ export interface OverviewKpis {
   orgUtilizationPct: number;
   activeDowngradesCount: number;
   activeBlocksCount: number;
+  nearCapCount?: number;
   pendingTopupsCount: number;
   cacheSavingsUsd: number;
   cacheHitRatePct: number;
   totalRequestsMonth: number;
   reconciliationStatus: ReconciliationStatus;
   reconciliationDriftPct: number;
+  reconciliationDriftPctSigned?: number | null;
+  reconciliationError?: string | null;
+  projectedMonthEndUsd?: number;
+  projectedDowngradeDate?: string | null;
+  projectedHardStopDate?: string | null;
 }
 
 export interface HourlyDemandPoint {
@@ -873,6 +944,8 @@ export interface RankedScopeSummary {
   name: string;
   subtitle: string | null;
   spendUsd: number;
+  mtdSpendUsd?: number;
+  windowSpendUsd?: number;
   effectiveLimitUsd: number;
   utilizationPct: number;
   status: BudgetStatus;
@@ -906,6 +979,14 @@ export interface OverviewStats {
   billingMonth: string;
   generatedAt: string;
   range?: UsageTimeRange;
+  timezone?: string;
+  effectiveScope?: {
+    scopeType: ScopeType;
+    scopeId: string;
+    scopeName: string;
+    clamped?: boolean;
+  };
+  archivedTeamsSpendUsd?: number;
   billingModel?: 'vertex_payg';
   activeSource?: TelemetrySourceId;
   sourceHealth?: TelemetrySourceHealth[];
@@ -1221,6 +1302,8 @@ export interface OnboardingHierarchySummary {
     monthlyUsdLimit: number;
   }>;
   userCount: number;
+  activeUserCount?: number;
+  offboardedUserCount?: number;
   users: User[];
 }
 
@@ -1265,7 +1348,7 @@ export interface OnboardingTestBillingResponse {
 // (i) Scope-Filtered FinOps Token & Cost Analytics
 // ---------------------------------------------------------------------------
 
-export type UsageTimeRange = '1d' | '7d' | '14d' | '30d' | 'mtd';
+export type UsageTimeRange = '1d' | '7d' | '14d' | '30d' | 'mtd' | 'last_month';
 
 export interface TokenCostBreakdown {
   uncachedInputTokens: number;

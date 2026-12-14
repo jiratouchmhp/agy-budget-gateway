@@ -106,6 +106,8 @@ export function ReconciliationStatusTag({ status }: { status: ReconciliationStat
       return <StatusTag label="Rate Drift Review" tone="alert" />;
     case 'MISSING_BILLING_DATA':
       return <StatusTag label="Missing Data" tone="blocked" />;
+    case 'QUERY_FAILED':
+      return <StatusTag label="Query Failed" tone="blocked" />;
     case 'NOT_CONFIGURED':
       return <StatusTag label="Export Not Configured" tone="neutral" />;
   }

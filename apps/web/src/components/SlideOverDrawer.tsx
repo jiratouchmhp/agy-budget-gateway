@@ -1,6 +1,9 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 interface SlideOverDrawerProps {
   open: boolean;
@@ -23,13 +26,45 @@ export function SlideOverDrawer({
   footer,
   children,
 }: SlideOverDrawerProps) {
+  const panelRef = useRef<HTMLElement>(null);
+
   useEffect(() => {
     if (!open) return;
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const focusTimer = window.setTimeout(() => {
+      const container = panelRef.current;
+      if (!container) return;
+      const focusables = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+      (focusables[0] ?? container).focus();
+    }, 30);
+
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+      if (e.key === 'Tab' && panelRef.current) {
+        const focusables = Array.from(
+          panelRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     };
     window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', handleKey);
+      previouslyFocused?.focus?.();
+    };
   }, [open, onClose]);
 
   return (
@@ -51,11 +86,13 @@ export function SlideOverDrawer({
             className="fixed inset-0 bg-ink/25 backdrop-blur-[1px]"
           />
           <motion.aside
+            ref={panelRef}
+            tabIndex={-1}
             initial={{ x: '100%' }}
             animate={{ x: 0 }}
             exit={{ x: '100%' }}
             transition={{ type: 'spring', stiffness: 420, damping: 38, mass: 0.9 }}
-            className={`relative z-10 flex h-full w-full ${widthClass} flex-col bg-surface shadow-[var(--shadow-drawer)]`}
+            className={`relative z-10 flex h-full w-full ${widthClass} flex-col bg-surface shadow-[var(--shadow-drawer)] focus:outline-none`}
           >
             <header className="flex items-start justify-between gap-4 border-b border-border px-6 py-4">
               <div className="min-w-0">

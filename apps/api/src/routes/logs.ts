@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
+  AdminAuditLogsQuerySchema,
   FinOpsLogsQuerySchema,
   SocLogsQuerySchema,
   type BudgetAlertEvent,
@@ -8,8 +9,9 @@ import {
   type SocAuditEvent,
   type TraceDetailResponse,
   type TraceSpan,
+  type User,
 } from '@agy/shared';
-import { parseOrReply, type AppServices } from './context.js';
+import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
 
 const AlertsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
@@ -132,13 +134,65 @@ function buildBigQueryTraceSpans(
   return spans;
 }
 
+async function filterAlertsForUser(
+  services: AppServices,
+  alerts: BudgetAlertEvent[],
+  authUser?: User,
+): Promise<BudgetAlertEvent[]> {
+  if (!authUser || (authUser.role !== 'team_manager' && authUser.role !== 'bu_admin')) {
+    return alerts;
+  }
+  const [users, teams] = await Promise.all([
+    services.repo.listUsers(),
+    services.repo.listTeams(),
+  ]);
+  if (authUser.role === 'team_manager') {
+    const teamUserIds = new Set(
+      users.filter((u) => u.teamId === authUser.teamId).map((u) => u.userId),
+    );
+    const teamEmails = new Set(
+      users.filter((u) => u.teamId === authUser.teamId).map((u) => u.email.toLowerCase()),
+    );
+    return alerts.filter((a) => {
+      if (a.scopeType === 'team_monthly') return a.scopeId === authUser.teamId;
+      if (a.scopeType === 'user_monthly' || a.scopeType === 'user_daily') {
+        return (
+          teamUserIds.has(a.scopeId) ||
+          (a.userEmail !== null && teamEmails.has(a.userEmail.toLowerCase()))
+        );
+      }
+      return false;
+    });
+  }
+  const buTeamIds = new Set(
+    teams.filter((t) => t.buId === authUser.buId).map((t) => t.teamId),
+  );
+  const buUserIds = new Set(
+    users.filter((u) => u.buId === authUser.buId).map((u) => u.userId),
+  );
+  const buEmails = new Set(
+    users.filter((u) => u.buId === authUser.buId).map((u) => u.email.toLowerCase()),
+  );
+  return alerts.filter((a) => {
+    if (a.scopeType === 'bu_monthly') return a.scopeId === authUser.buId;
+    if (a.scopeType === 'team_monthly') return buTeamIds.has(a.scopeId);
+    if (a.scopeType === 'user_monthly' || a.scopeType === 'user_daily') {
+      return (
+        buUserIds.has(a.scopeId) ||
+        (a.userEmail !== null && buEmails.has(a.userEmail.toLowerCase()))
+      );
+    }
+    return false;
+  });
+}
+
 /**
  * Merges SQL budget alerts with real live Gateway alerts stored in Redis `agy:alerts:recent`,
  * deduplicated by `alertId` and sorted newest-first.
  */
 export async function listMergedBudgetAlerts(
   services: AppServices,
-  filter?: { limit?: number; acknowledged?: boolean },
+  filter?: { limit?: number; acknowledged?: boolean; authUser?: User },
 ): Promise<{ alerts: BudgetAlertEvent[]; total: number }> {
   const limit = filter?.limit ?? 50;
   const fetchWindow = Math.max(limit, 200);
@@ -161,6 +215,9 @@ export async function listMergedBudgetAlerts(
   }
 
   let combined = Array.from(mergedById.values());
+  if (filter?.authUser) {
+    combined = await filterAlertsForUser(services, combined, filter.authUser);
+  }
   if (filter?.acknowledged !== undefined) {
     combined = combined.filter((a) => a.acknowledged === filter.acknowledged);
   }
@@ -173,30 +230,129 @@ export async function listMergedBudgetAlerts(
 }
 
 export function registerLogRoutes(app: FastifyInstance, services: AppServices): void {
-  // Plane A: FinOps Metadata Ledger (strictly zero prompt/response bodies)
+  // Plane A: FinOps Metadata Ledger (strictly zero prompt/response bodies, role-scoped & paginated)
   app.get('/api/v1/logs/finops', async (req, reply) => {
     const query = parseOrReply(FinOpsLogsQuerySchema, req.query, reply);
     if (!query) return;
-    if (services.bqTelemetry.isFinOpsEnabled) {
-      return services.bqTelemetry.listFinOpsEvents(query);
-    }
-    return services.repo.listFinOpsEvents(query);
+    const authUser = getAuthenticatedUser(req);
+    const offset =
+      query.offset !== undefined
+        ? query.offset
+        : query.page !== undefined
+          ? (query.page - 1) * query.limit
+          : 0;
+    const effectiveFilter = {
+      ...query,
+      offset,
+      teamId: authUser?.role === 'team_manager' ? authUser.teamId : query.teamId,
+      buId:
+        authUser?.role === 'bu_admin'
+          ? authUser.buId
+          : authUser?.role === 'team_manager'
+            ? undefined
+            : query.buId,
+    };
+    const res = services.bqTelemetry.isFinOpsEnabled
+      ? await services.bqTelemetry.listFinOpsEvents(effectiveFilter)
+      : await services.repo.listFinOpsEvents(effectiveFilter);
+    return {
+      ...res,
+      page: query.page ?? Math.floor(offset / query.limit) + 1,
+      limit: query.limit,
+    };
   });
 
-  // Plane B: SOC Redacted Prompt & Response Audit (Model Armor SDP)
+  // Plane B: SOC Redacted Prompt & Response Audit (Model Armor SDP, paginated, bounded previews by default)
   app.get('/api/v1/logs/soc', async (req, reply) => {
     const query = parseOrReply(SocLogsQuerySchema, req.query, reply);
     if (!query) return;
-    if (services.bqTelemetry.isSocEnabled) {
-      return services.bqTelemetry.listSocAuditEvents(query);
-    }
-    return services.repo.listSocAuditEvents(query);
+    const authUser = getAuthenticatedUser(req);
+    const offset =
+      query.offset !== undefined
+        ? query.offset
+        : query.page !== undefined
+          ? (query.page - 1) * query.limit
+          : 0;
+    const effectiveFilter = {
+      ...query,
+      offset,
+      includeFullBody: query.includeFullBody ?? false,
+      buId: authUser?.role === 'bu_admin' ? authUser.buId : query.buId,
+    };
+    const res = services.bqTelemetry.isSocEnabled
+      ? await services.bqTelemetry.listSocAuditEvents(effectiveFilter)
+      : await services.repo.listSocAuditEvents(effectiveFilter);
+    return {
+      ...res,
+      page: query.page ?? Math.floor(offset / query.limit) + 1,
+      limit: query.limit,
+    };
   });
 
-  // OpenTelemetry Waterfall Spans by Trace ID (SQL + live BigQuery FinOps/SOC fallback)
+  // Plane B detail: Load full redacted prompt/response for a single SOC record on expand
+  app.get<{ Params: { auditId: string } }>('/api/v1/logs/soc/:auditId', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    const record = services.bqTelemetry.isSocEnabled
+      ? await services.bqTelemetry.getSocAuditEventById(req.params.auditId)
+      : await services.repo.getSocAuditEventById(req.params.auditId);
+    if (!record) {
+      return reply.code(404).send({ error: 'SOC audit record not found', code: 'NOT_FOUND' });
+    }
+    if (authUser?.role === 'bu_admin' && record.buId !== authUser.buId) {
+      return reply.code(403).send({
+        error: 'BU admins can only inspect SOC records within their own business unit',
+        code: 'FORBIDDEN_BU_SCOPE',
+      });
+    }
+    return record;
+  });
+
+  // Append-Only Control Plane Admin Audit Trail (org_admin / bu_admin)
+  app.get('/api/v1/logs/admin', async (req, reply) => {
+    const query = parseOrReply(AdminAuditLogsQuerySchema, req.query, reply);
+    if (!query) return;
+    const offset =
+      query.offset !== undefined
+        ? query.offset
+        : query.page !== undefined
+          ? (query.page - 1) * query.limit
+          : 0;
+    const res = await services.repo.listAdminAuditEvents({
+      action: query.action,
+      actorEmail: query.actorEmail,
+      search: query.search,
+      limit: query.limit,
+      offset,
+    });
+    return {
+      ...res,
+      page: query.page ?? Math.floor(offset / query.limit) + 1,
+      limit: query.limit,
+    };
+  });
+
+  // OpenTelemetry Waterfall Spans by Trace ID (SQL + live BigQuery FinOps/SOC fallback, role-scoped)
   app.get<{ Params: { traceId: string } }>('/api/v1/logs/traces/:traceId', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
     const trace = await services.repo.getTraceById(req.params.traceId);
     if (trace) {
+      if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
+        const authSpan = trace.spans.find((s) => s.attributes?.['agy.team_id'] || s.attributes?.['agy.bu_id']);
+        const spanTeamId = authSpan ? String(authSpan.attributes?.['agy.team_id'] ?? '') : '';
+        const spanBuId = authSpan ? String(authSpan.attributes?.['agy.bu_id'] ?? '') : '';
+        if (authUser.role === 'team_manager' && spanTeamId && spanTeamId !== authUser.teamId) {
+          return reply.code(403).send({
+            error: 'Team managers can only inspect traces for their own team',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+        if (authUser.role === 'bu_admin' && spanBuId && spanBuId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only inspect traces for their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+      }
       const totalDurationMs = trace.spans.reduce(
         (max, sp) => Math.max(max, sp.startOffsetMs + sp.durationMs),
         0,
@@ -217,6 +373,18 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     if (services.bqTelemetry.isFinOpsEnabled) {
       const bqEvent = await services.bqTelemetry.getEventByTraceId(req.params.traceId);
       if (bqEvent) {
+        if (authUser?.role === 'team_manager' && bqEvent.teamId !== authUser.teamId) {
+          return reply.code(403).send({
+            error: 'Team managers can only inspect traces for their own team',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+        if (authUser?.role === 'bu_admin' && bqEvent.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only inspect traces for their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
         const socEvent = services.bqTelemetry.isSocEnabled
           ? await services.bqTelemetry
               .getSocAuditByTraceId(bqEvent.traceId || req.params.traceId)
@@ -243,17 +411,30 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     return reply.code(404).send({ error: 'Trace not found', code: 'TRACE_NOT_FOUND' });
   });
 
-  // Deduplicated Budget Threshold Alerts (SQL + live Redis Gateway alerts)
+  // Deduplicated Budget Threshold Alerts (SQL + live Redis Gateway alerts, role-scoped)
   app.get('/api/v1/logs/alerts', async (req, reply) => {
     const query = parseOrReply(AlertsQuerySchema, req.query, reply);
     if (!query) return;
-    return listMergedBudgetAlerts(services, query);
+    return listMergedBudgetAlerts(services, {
+      ...query,
+      authUser: getAuthenticatedUser(req),
+    });
   });
 
-  // Acknowledge a Budget Alert (persists in SQL and/or Redis `agy:alerts:acked`)
+  // Acknowledge a Budget Alert (persists in SQL and/or Redis `agy:alerts:acked`, role-scoped)
   app.post<{ Params: { alertId: string } }>(
     '/api/v1/logs/alerts/:alertId/ack',
     async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
+        const visible = await listMergedBudgetAlerts(services, { limit: 200, authUser });
+        if (!visible.alerts.some((a) => a.alertId === req.params.alertId)) {
+          return reply.code(403).send({
+            error: 'Cannot acknowledge budget alerts outside your assigned scope',
+            code: authUser.role === 'team_manager' ? 'FORBIDDEN_TEAM_SCOPE' : 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+      }
       const [sqlUpdated, redisUpdated] = await Promise.all([
         services.repo.acknowledgeBudgetAlert(req.params.alertId),
         services.budgetEngine.acknowledgeRedisAlert(req.params.alertId),

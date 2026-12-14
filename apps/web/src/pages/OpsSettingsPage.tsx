@@ -73,7 +73,6 @@ export function OpsSettingsPage({
   capabilities,
   isOrgAdmin = false,
   onboardingCompleted = true,
-  operatorEmail,
   onOpenOnboarding,
   onResetOnboarding,
   onRefreshCapabilities,
@@ -93,7 +92,10 @@ export function OpsSettingsPage({
   const [allowPhase1StaticKeys, setAllowPhase1StaticKeys] = useState(
     capabilities?.allowPhase1StaticKeys ?? true,
   );
+  const [defaultUserMonthlyUsd, setDefaultUserMonthlyUsd] = useState('200');
+  const [defaultUserDailyUsd, setDefaultUserDailyUsd] = useState('25');
   const [confirmRevokePhase1, setConfirmRevokePhase1] = useState(false);
+  const [closeConfirmText, setCloseConfirmText] = useState('');
   const [revokingPhase1, setRevokingPhase1] = useState(false);
   const [activePhase1Count, setActivePhase1Count] = useState<number>(
     capabilities?.activePhase1KeyCount ?? 0,
@@ -182,6 +184,12 @@ export function OpsSettingsPage({
       setFailClosedOnRedisError(s.failClosedOnRedisError);
       setAutoDowngradeEnabled(s.autoDowngradeEnabled);
       setAllowPhase1StaticKeys(s.allowPhase1StaticKeys ?? true);
+      setDefaultUserMonthlyUsd(String(s.defaultUserMonthlyUsdLimit ?? 200));
+      setDefaultUserDailyUsd(
+        s.defaultUserDailyUsdLimit !== null && s.defaultUserDailyUsdLimit !== undefined
+          ? String(s.defaultUserDailyUsdLimit)
+          : '',
+      );
       setSlackWebhookUrl(s.slackWebhookUrl ?? '');
       setTeamsWebhookUrl(s.teamsWebhookUrl ?? '');
       setAlertEmailsRaw(s.alertEmailRecipients.join(', '));
@@ -209,12 +217,29 @@ export function OpsSettingsPage({
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
+    const closingPhase1WithoutMtls =
+      (settings?.allowPhase1StaticKeys ?? true) &&
+      !allowPhase1StaticKeys &&
+      capabilities?.mtlsEnabled === false;
+    if (closingPhase1WithoutMtls && closeConfirmText.trim().toUpperCase() !== 'CLOSE') {
+      pushToast({
+        variant: 'warning',
+        title: 'Type CLOSE to confirm',
+        description:
+          'mTLS workstation certificate proxy is not enabled yet. Type CLOSE in the confirmation field under Workstation Authentication Policy before closing Phase 1.',
+      });
+      return;
+    }
+
     setSaving(true);
     try {
       const recipients = alertEmailsRaw
         .split(/[,\n]+/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const parsedDefaultMonthly = Number(defaultUserMonthlyUsd);
+      const parsedDefaultDaily =
+        defaultUserDailyUsd.trim() !== '' ? Number(defaultUserDailyUsd) : null;
 
       const updated = await updateOpsSettings({
         modelArmorMode,
@@ -222,6 +247,16 @@ export function OpsSettingsPage({
         failClosedOnRedisError,
         autoDowngradeEnabled,
         allowPhase1StaticKeys,
+        defaultUserMonthlyUsdLimit:
+          Number.isFinite(parsedDefaultMonthly) && parsedDefaultMonthly >= 0
+            ? parsedDefaultMonthly
+            : 200,
+        defaultUserDailyUsdLimit:
+          parsedDefaultDaily !== null &&
+          Number.isFinite(parsedDefaultDaily) &&
+          parsedDefaultDaily >= 0
+            ? parsedDefaultDaily
+            : null,
         slackWebhookUrl: slackWebhookUrl.trim() || null,
         teamsWebhookUrl: teamsWebhookUrl.trim() || null,
         alertEmailRecipients: recipients,
@@ -232,16 +267,16 @@ export function OpsSettingsPage({
         bqBillingExportTable: bqBillingExportTable.trim() || null,
         bqAgyVertexDirectTable: bqAgyVertexDirectTable.trim() || null,
         bqAgyVertexAuditTable: bqAgyVertexAuditTable.trim() || null,
-        updatedBy: operatorEmail ?? 'ops-console',
       });
       setSettings(updated);
       setAllowPhase1StaticKeys(updated.allowPhase1StaticKeys);
+      setCloseConfirmText('');
       onRefreshCapabilities?.();
       pushToast({
         variant: 'success',
         title: 'Operations & Guardrail settings saved',
         description:
-          'Workstation auth policy, Model Armor mode, auto-downgrade, and Redis settings synced live.',
+          'Workstation auth policy, Model Armor mode, auto-downgrade, and Redis settings synced live (takes effect within 15 seconds across gateway workers).',
       });
       await loadMdm(mdmPhase, { os: osTab });
     } catch (err) {
@@ -405,6 +440,32 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
     }
   }
 
+  const needsMtlsCloseGate = capabilities?.mtlsEnabled === false;
+  const isDirty = Boolean(
+    settings &&
+      (modelArmorMode !== settings.modelArmorMode ||
+        modelArmorTemplateId.trim() !== settings.modelArmorTemplateId ||
+        failClosedOnRedisError !== settings.failClosedOnRedisError ||
+        autoDowngradeEnabled !== settings.autoDowngradeEnabled ||
+        allowPhase1StaticKeys !== (settings.allowPhase1StaticKeys ?? true) ||
+        defaultUserMonthlyUsd !== String(settings.defaultUserMonthlyUsdLimit ?? 200) ||
+        defaultUserDailyUsd !==
+          (settings.defaultUserDailyUsdLimit !== null &&
+          settings.defaultUserDailyUsdLimit !== undefined
+            ? String(settings.defaultUserDailyUsdLimit)
+            : '') ||
+        slackWebhookUrl.trim() !== (settings.slackWebhookUrl ?? '') ||
+        teamsWebhookUrl.trim() !== (settings.teamsWebhookUrl ?? '') ||
+        alertEmailsRaw.trim() !== settings.alertEmailRecipients.join(', ') ||
+        promptAuditRetentionDays !== String(settings.promptAuditRetentionDays) ||
+        gatewayPublicHost.trim() !== settings.gatewayPublicHost ||
+        controlPlaneHost.trim() !== settings.controlPlaneHost ||
+        defaultResetTimezone !== settings.defaultResetTimezone ||
+        bqBillingExportTable.trim() !== (settings.bqBillingExportTable ?? '') ||
+        bqAgyVertexDirectTable.trim() !== (settings.bqAgyVertexDirectTable ?? '') ||
+        bqAgyVertexAuditTable.trim() !== (settings.bqAgyVertexAuditTable ?? '')),
+  );
+
   return (
     <div className="space-y-6" data-testid="ops-settings-page">
       {showWizardCard ? (
@@ -537,6 +598,39 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
               />
             </label>
 
+            {needsMtlsCloseGate &&
+            ((!allowPhase1StaticKeys && (settings.allowPhase1StaticKeys ?? true)) ||
+              confirmRevokePhase1) ? (
+              <div
+                role="alert"
+                data-testid="ops-phase1-mtls-gate"
+                className="space-y-2 rounded-lg border border-status-alert-border bg-status-alert-bg/60 p-3.5 text-xs text-status-alert"
+              >
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <div>
+                    <p className="font-semibold">
+                      mTLS workstation proxy is not enabled on this deployment yet
+                    </p>
+                    <p className="mt-0.5 text-ink-secondary">
+                      Closing Phase 1 static keys before enabling mTLS ALB client certificates may
+                      lock out existing CLI/IDE workstations. Type{' '}
+                      <code className="font-mono-tabular font-semibold text-ink-primary">CLOSE</code>{' '}
+                      below to confirm.
+                    </p>
+                  </div>
+                </div>
+                <input
+                  id="ops-phase1-close-confirm"
+                  type="text"
+                  placeholder="Type CLOSE to confirm"
+                  value={closeConfirmText}
+                  onChange={(e) => setCloseConfirmText(e.target.value)}
+                  className="ledger-input max-w-[220px] font-mono-tabular text-xs"
+                />
+              </div>
+            ) : null}
+
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface p-3.5 text-xs">
               <div className="space-y-0.5">
                 <div className="flex items-center gap-2">
@@ -571,7 +665,10 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
                   <button
                     type="button"
                     disabled={revokingPhase1}
-                    onClick={() => setConfirmRevokePhase1(false)}
+                    onClick={() => {
+                      setConfirmRevokePhase1(false);
+                      setCloseConfirmText('');
+                    }}
                     className="ledger-btn-secondary px-2.5 py-1.5 text-xs"
                   >
                     Cancel
@@ -580,7 +677,10 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
                     type="button"
                     id="btn-confirm-revoke-phase1"
                     data-testid="btn-confirm-revoke-phase1"
-                    disabled={revokingPhase1}
+                    disabled={
+                      revokingPhase1 ||
+                      (needsMtlsCloseGate && closeConfirmText.trim().toUpperCase() !== 'CLOSE')
+                    }
                     onClick={() => void handleRevokeAllPhase1Keys()}
                     className="rounded-lg bg-status-blocked px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
                   >
@@ -783,7 +883,7 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
 
           <div>
             <label htmlFor="ops-emails" className="ledger-label">
-              Alert Email Recipients
+              Alert Email Recipients (Pub/Sub Metadata)
             </label>
             <input
               id="ops-emails"
@@ -793,7 +893,47 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
               onChange={(e) => setAlertEmailsRaw(e.target.value)}
               className="ledger-input font-mono-tabular"
             />
-            <p className="ledger-hint">Comma-separated FinOps and SOC distribution addresses.</p>
+            <p className="ledger-hint">
+              Stored metadata for downstream Pub/Sub email subscribers (Slack &amp; Teams webhooks above deliver live from Gateway).
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
+            <div>
+              <label htmlFor="ops-default-user-monthly" className="ledger-label">
+                Default New-User Monthly Cap (USD)
+              </label>
+              <input
+                id="ops-default-user-monthly"
+                type="number"
+                min="0"
+                step="1"
+                value={defaultUserMonthlyUsd}
+                onChange={(e) => setDefaultUserMonthlyUsd(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                Applied automatically to new users created via IdP Sync, IAP JIT, or self-enrollment.
+              </p>
+            </div>
+            <div>
+              <label htmlFor="ops-default-user-daily" className="ledger-label">
+                Default New-User Daily Cap (USD)
+              </label>
+              <input
+                id="ops-default-user-daily"
+                type="number"
+                min="0"
+                step="1"
+                placeholder="Optional (e.g. 25)"
+                value={defaultUserDailyUsd}
+                onChange={(e) => setDefaultUserDailyUsd(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                Per-day runaway loop breaker assigned to newly provisioned developers.
+              </p>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
@@ -827,7 +967,7 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
             </div>
             <div>
               <label htmlFor="ops-retention" className="ledger-label">
-                CMEK Retention (Days)
+                SOC Retention Target (Days · Terraform BQ TTL)
               </label>
               <input
                 id="ops-retention"
@@ -839,11 +979,13 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
                 onChange={(e) => setPromptAuditRetentionDays(e.target.value)}
                 className="ledger-input font-mono-tabular"
               />
-              <p className="ledger-hint">Plane B BigQuery SOC audit table partition TTL.</p>
+              <p className="ledger-hint">
+                Target retention metadata; BigQuery partition expiration is enforced by Terraform.
+              </p>
             </div>
             <div>
               <label htmlFor="ops-reset-tz" className="ledger-label">
-                Budget Reset Timezone
+                Org-Wide Budget Reset Timezone
               </label>
               <input
                 id="ops-reset-tz"
@@ -853,7 +995,9 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
                 onChange={(e) => setDefaultResetTimezone(e.target.value)}
                 className="ledger-input font-mono-tabular"
               />
-              <p className="ledger-hint">IANA timezone for monthly and daily ceiling resets.</p>
+              <p className="ledger-hint">
+                IANA timezone (e.g. Asia/Bangkok, America/New_York) synced live to Redis &amp; BigQuery.
+              </p>
             </div>
           </div>
 
@@ -1029,9 +1173,14 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
-            <span className="font-mono-tabular text-[11px] text-ink-muted">
-              Last saved {formatDateTime(settings.updatedAt)}
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono-tabular text-[11px] text-ink-muted">
+                Last saved {formatDateTime(settings.updatedAt)}
+              </span>
+              {isDirty ? (
+                <StatusTag label="UNSAVED CHANGES" tone="alert" mono />
+              ) : null}
+            </div>
             <button
               type="submit"
               id="btn-save-ops-settings"

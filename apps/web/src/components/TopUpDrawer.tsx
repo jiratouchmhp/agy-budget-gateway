@@ -32,11 +32,7 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
     if (!target) return;
     setAmountUsd(target.scopeType === 'user' ? '100' : target.scopeType === 'team' ? '500' : '1500');
     setDurationDays('7');
-    setReason(
-      target.mode === 'emergency'
-        ? 'Emergency Ops ceiling extension for active production incident / release'
-        : 'Temporary quota increase required for release sprint refactoring',
-    );
+    setReason('');
     setError(null);
   }, [target]);
 
@@ -65,7 +61,6 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
           amountUsd: parsedAmt,
           durationDays: Math.round(parsedDays),
           reason: reason.trim() || 'Emergency Ops budget top-up',
-          operatorEmail: 'ops-oncall@acme-enterprise.internal',
         });
         pushToast({
           variant: 'success',
@@ -225,6 +220,11 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
               rows={3}
               required
               minLength={5}
+              placeholder={
+                target.mode === 'emergency'
+                  ? 'e.g. Incident #4821 — lifting team hard stop for hotfix sprint'
+                  : 'e.g. Additional quota required for Q3 migration refactoring'
+              }
               value={reason}
               onChange={(e) => setReason(e.target.value)}
               className="ledger-input resize-none"

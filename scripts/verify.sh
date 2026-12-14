@@ -143,16 +143,16 @@ cleanup_test_resources() {
   if [[ -n "${TEST_USER_ID}" ]]; then
     if [[ "${CREATED_TEST_USER}" == "true" ]]; then
       cp_curl -o /dev/null --max-time 15 -X PATCH "${CONTROL_PLANE_URL}/api/v1/hierarchy/users/${TEST_USER_ID}" \
-        -H "Content-Type: application/json" -d '{"status":"offboarded"}' >/dev/null 2>&1 || true
+        -H "Content-Type: application/json" -d '{"status":"suspended"}' >/dev/null 2>&1 || true
       cp_curl -o /dev/null --max-time 15 -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/${TEST_USER_ID}" \
         -H "Content-Type: application/json" \
-        -d '{"monthlyUsdLimit":50,"dailyUsdLimit":10,"alertPct1":70,"alertPct2":85,"downgradePct":90,"hardStopPct":100,"updatedBy":"verify-cleanup"}' >/dev/null 2>&1 || true
+        -d '{"monthlyUsdLimit":50,"dailyUsdLimit":10,"alertPct1":70,"alertPct2":85,"downgradePct":90,"hardStopPct":100}' >/dev/null 2>&1 || true
     elif [[ -n "${ORIG_MONTHLY_LIMIT}" ]]; then
       local daily_json="null"
       if [[ -n "${ORIG_DAILY_LIMIT}" && "${ORIG_DAILY_LIMIT}" != "null" ]]; then daily_json="${ORIG_DAILY_LIMIT}"; fi
       cp_curl -o /dev/null --max-time 15 -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/${TEST_USER_ID}" \
         -H "Content-Type: application/json" \
-        -d "{\"monthlyUsdLimit\":${ORIG_MONTHLY_LIMIT},\"dailyUsdLimit\":${daily_json},\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100,\"updatedBy\":\"verify-restore\"}" >/dev/null 2>&1 || true
+        -d "{\"monthlyUsdLimit\":${ORIG_MONTHLY_LIMIT},\"dailyUsdLimit\":${daily_json},\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100}" >/dev/null 2>&1 || true
     fi
   fi
 }
@@ -458,7 +458,8 @@ gate4_gateway_inference_and_agy_cli() {
   if [[ -n "${SELF_SERVE_FIRST_DOMAIN}" && "${SELF_SERVE_FIRST_DOMAIN}" != "-" ]]; then domain="${SELF_SERVE_FIRST_DOMAIN}"
   elif [[ "${ADMIN_EMAIL}" == *"@"* ]]; then domain="${ADMIN_EMAIL#*@}"
   else domain="example.org"; fi
-  email="e2e-verify-${ts}@${domain}"
+  # Reuse a single deterministic canary user across runs instead of leaving timestamped offboarded rows
+  email="e2e-verify-canary@${domain}"
 
   if [[ "${IS_LOCAL_MODE}" == "true" ]]; then
     local dev_pw invite_val="" reg_f="${TMP_DIR}/dev_reg.json" reg_code
@@ -466,15 +467,17 @@ gate4_gateway_inference_and_agy_cli() {
     if [[ "${SELF_SERVE_INVITE_REQUIRED}" == "true" ]]; then
       invite_val="$(gcloud secrets versions access latest --secret="${INVITE_CODE_SECRET}" --project="${PROJECT_ID}" --quiet)"
     fi
-    if [[ "${ALLOW_LOCAL_SELF_REG}" == "true" ]]; then
+    # Rotate/reactivate canary via onboarding/users so repeated local_pilot runs stay idempotent
+    cp_curl -o /dev/null --max-time 20 -X POST "${CONTROL_PLANE_URL}/api/v1/onboarding/users" -H "Content-Type: application/json" \
+      -d "{\"users\":[{\"email\":\"${email}\",\"displayName\":\"Verify Canary\",\"teamId\":\"${TEAM_ID}\",\"role\":\"developer\",\"monthlyUsdLimit\":50,\"dailyUsdLimit\":10,\"tempPassword\":\"${dev_pw}\"}]}" || true
+    reg_code="$(AGY_E="${email}" AGY_P="${dev_pw}" python3 -c 'import json,os; print(json.dumps({"email":os.environ["AGY_E"],"password":os.environ["AGY_P"]}))' \
+      | curl -sS -c "${DEV_COOKIE_JAR}" -o "${reg_f}" -w "%{http_code}" --max-time 20 -X POST "${CONTROL_PLANE_URL}/api/v1/auth/login" -H "Content-Type: application/json" --data-binary @-)"
+    if [[ "${reg_code}" != "200" && "${ALLOW_LOCAL_SELF_REG}" == "true" ]]; then
+      email="e2e-verify-${ts}@${domain}"
       reg_code="$(AGY_E="${email}" AGY_P="${dev_pw}" AGY_T="${TEAM_ID}" AGY_I="${invite_val}" python3 -c 'import json,os; d={"email":os.environ["AGY_E"],"displayName":"Verify Dev","password":os.environ["AGY_P"],"teamId":os.environ["AGY_T"]}; os.environ["AGY_I"] and d.update(inviteCode=os.environ["AGY_I"]); print(json.dumps(d))' \
         | curl -sS -c "${DEV_COOKIE_JAR}" -o "${reg_f}" -w "%{http_code}" --max-time 20 -X POST "${CONTROL_PLANE_URL}/api/v1/auth/register" -H "Content-Type: application/json" --data-binary @-)"
       [[ "${reg_code}" == "200" || "${reg_code}" == "201" ]] || fail "Gate 4: self-register returned HTTP ${reg_code}"
     else
-      cp_curl -o /dev/null --max-time 20 -X POST "${CONTROL_PLANE_URL}/api/v1/onboarding/users" -H "Content-Type: application/json" \
-        -d "{\"users\":[{\"email\":\"${email}\",\"displayName\":\"Verify Dev\",\"teamId\":\"${TEAM_ID}\",\"role\":\"developer\",\"monthlyUsdLimit\":50,\"dailyUsdLimit\":10,\"tempPassword\":\"${dev_pw}\"}]}"
-      reg_code="$(AGY_E="${email}" AGY_P="${dev_pw}" python3 -c 'import json,os; print(json.dumps({"email":os.environ["AGY_E"],"password":os.environ["AGY_P"]}))' \
-        | curl -sS -c "${DEV_COOKIE_JAR}" -o "${reg_f}" -w "%{http_code}" --max-time 20 -X POST "${CONTROL_PLANE_URL}/api/v1/auth/login" -H "Content-Type: application/json" --data-binary @-)"
       [[ "${reg_code}" == "200" ]] || fail "Gate 4: dev login returned HTTP ${reg_code}"
     fi
     unset dev_pw invite_val
@@ -482,15 +485,39 @@ gate4_gateway_inference_and_agy_cli() {
     CREATED_TEST_USER="true"; HAS_DEV_SESSION="true"
     [[ "$(dev_curl -o /dev/null -w "%{http_code}" --max-time 15 "${CONTROL_PLANE_URL}/api/v1/logs/soc")" == "403" ]] || fail "Gate 4: developer RBAC 403 failed"
   else
-    local u_f="${TMP_DIR}/create_user.json" u_code
-    u_code="$(cp_curl -o "${u_f}" -w "%{http_code}" --max-time 20 -X POST "${CONTROL_PLANE_URL}/api/v1/hierarchy/users" -H "Content-Type: application/json" \
-      -d "{\"email\":\"${email}\",\"displayName\":\"Verify User\",\"orgId\":\"${ORG_ID}\",\"buId\":\"${BU_ID}\",\"teamId\":\"${TEAM_ID}\",\"role\":\"developer\",\"status\":\"active\",\"idpProvider\":\"gcp_cloud_identity\",\"monthlyUsdLimit\":50,\"dailyUsdLimit\":10}")"
-    if [[ "${u_code}" == "200" || "${u_code}" == "201" ]]; then
-      TEST_USER_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("user") or d)["userId"])' "${u_f}")"
+    local lookup_f="${TMP_DIR}/lookup_canary.json" existing_id=""
+    if [[ "$(cp_curl -o "${lookup_f}" -w "%{http_code}" --max-time 20 "${CONTROL_PLANE_URL}/api/v1/users?q=${email}&page=1&pageSize=10")" == "200" ]]; then
+      existing_id="$(python3 - "${lookup_f}" "${email}" <<'PYEOF'
+import json, sys
+items = json.load(open(sys.argv[1], encoding="utf-8")).get("items") or []
+target = sys.argv[2].lower()
+for u in items:
+    if str(u.get("email") or "").lower() == target:
+        print(u.get("userId") or "")
+        break
+PYEOF
+)"
+    fi
+    if [[ -n "${existing_id}" ]]; then
+      TEST_USER_ID="${existing_id}"
       CREATED_TEST_USER="true"
+      cp_curl -o /dev/null --max-time 20 -X PATCH "${CONTROL_PLANE_URL}/api/v1/hierarchy/users/${TEST_USER_ID}" \
+        -H "Content-Type: application/json" -d '{"status":"active"}' >/dev/null 2>&1 || true
+      cp_curl -o /dev/null --max-time 20 -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/${TEST_USER_ID}" \
+        -H "Content-Type: application/json" \
+        -d '{"monthlyUsdLimit":50,"dailyUsdLimit":10,"alertPct1":70,"alertPct2":85,"downgradePct":90,"hardStopPct":100}' >/dev/null 2>&1 || true
+      info "Reusing canary account ${email} (${TEST_USER_ID})"
     else
-      [[ -n "${FALLBACK_USER_ID}" ]] || fail "Gate 4: user creation failed (HTTP ${u_code}) and no fallback user"
-      TEST_USER_ID="${FALLBACK_USER_ID}"
+      local u_f="${TMP_DIR}/create_user.json" u_code
+      u_code="$(cp_curl -o "${u_f}" -w "%{http_code}" --max-time 20 -X POST "${CONTROL_PLANE_URL}/api/v1/hierarchy/users" -H "Content-Type: application/json" \
+        -d "{\"email\":\"${email}\",\"displayName\":\"Verify Canary\",\"orgId\":\"${ORG_ID}\",\"buId\":\"${BU_ID}\",\"teamId\":\"${TEAM_ID}\",\"role\":\"developer\",\"status\":\"active\",\"idpProvider\":\"gcp_cloud_identity\",\"monthlyUsdLimit\":50,\"dailyUsdLimit\":10}")"
+      if [[ "${u_code}" == "200" || "${u_code}" == "201" ]]; then
+        TEST_USER_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("user") or d)["userId"])' "${u_f}")"
+        CREATED_TEST_USER="true"
+      else
+        [[ -n "${FALLBACK_USER_ID}" ]] || fail "Gate 4: user creation failed (HTTP ${u_code}) and no fallback user"
+        TEST_USER_ID="${FALLBACK_USER_ID}"
+      fi
     fi
   fi
 
@@ -571,7 +598,7 @@ PYEOF
   local blk_f="${TMP_DIR}/blk429.txt" blk_code
   blk_code="$(gw_curl -o "${blk_f}" -w "%{http_code}" --max-time 30 -X POST "${GATEWAY_URL}/v1beta/models/${FLASH_MODEL}:generateContent" \
     -H "Content-Type: application/json" -H "User-Agent: ${UA}" -d '{"contents":[{"role":"user","parts":[{"text":"Blocked at 100%"}]}]}')"
-  [[ "${blk_code}" == "429" ]] && grep -qi "/topup" "${blk_f}" || fail "Gate 5: expected HTTP 429 with /topup link, got ${blk_code}"
+  [[ "${blk_code}" == "429" ]] && grep -Eqi "(action=topup|/topup)" "${blk_f}" || fail "Gate 5: expected HTTP 429 with top-up portal link, got ${blk_code}"
 
   local tu_f="${TMP_DIR}/topup.json" tu_code tu_id approver="${ADMIN_EMAIL:-admin@example.org}"
   tu_code="$(dev_curl -o "${tu_f}" -w "%{http_code}" --max-time 20 -X POST "${CONTROL_PLANE_URL}/api/v1/topups" -H "Content-Type: application/json" \

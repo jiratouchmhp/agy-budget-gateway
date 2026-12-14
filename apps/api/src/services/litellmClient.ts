@@ -136,6 +136,7 @@ export class LiteLlmClient {
   private readonly now: () => number;
   private cachedIdToken: { token: string; audience: string; expiresAtMs: number } | null = null;
   private inflightIdToken: Promise<string> | null = null;
+  private cachedServedModels: { expiresAtMs: number; models: Set<string> } | null = null;
 
   constructor(
     private readonly config: AppConfig,
@@ -1001,5 +1002,38 @@ export class LiteLlmClient {
       errorMessage,
       rawBody: parsed,
     };
+  }
+
+  /**
+   * Queries live served model IDs from LiteLLM OSS `GET /v1/models` (cached 60 seconds).
+   * Returns `null` when running locally or if the gateway cannot be queried, so callers
+   * can distinguish unrouted catalog entries from offline states cleanly.
+   */
+  public async listServedModels(): Promise<Set<string> | null> {
+    if (!this.isRemote) return null;
+    const nowMs = this.now();
+    if (this.cachedServedModels && nowMs < this.cachedServedModels.expiresAtMs) {
+      return this.cachedServedModels.models;
+    }
+    try {
+      const res = await this.getLiteLlm('/v1/models', 5_000);
+      if (!res.ok) return null;
+      const body = (await res.json()) as { data?: Array<{ id?: string }> };
+      const models = new Set<string>();
+      for (const item of body.data ?? []) {
+        const id = item?.id?.trim();
+        if (id) {
+          models.add(id);
+          models.add(resolveModelAlias(id));
+        }
+      }
+      this.cachedServedModels = {
+        expiresAtMs: this.now() + 60_000,
+        models,
+      };
+      return models;
+    } catch {
+      return null;
+    }
   }
 }

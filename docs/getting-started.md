@@ -230,7 +230,7 @@ make verify ENV=pilot
 2. Control Plane reports healthy PostgreSQL, Redis, and remote LiteLLM, with `seedMode=bootstrap`, `telemetrySource=bigquery`, zero mock rows, and the 11-model catalog.
 3. Live Vertex AI probe via `POST /api/v1/models/gemini-4-hydrogen/test` returns HTTP 200 in `live_gateway` mode.
 4. Ephemeral virtual key minting, direct HTTPS Gateway inference, and `agy` CLI (when installed) return `GATEWAY_VERIFY_OK`.
-5. Setting a 90% cap triggers `X-AGY-Budget-Action: downgraded` (`gemini-4-neon` to `gemini-4-hydrogen`); setting a 100% cap returns HTTP 429 with a `/topup` link; approving a top-up clears the block.
+5. Setting a 90% cap triggers `X-AGY-Budget-Action: downgraded` (`gemini-4-neon` to `gemini-4-hydrogen`); setting a 100% cap returns HTTP 429 with a `/?mode=portal&action=topup` link; approving a top-up clears the block.
 6. Model Armor inline SDP masks a synthetic SSN (`123-45-6780`) in a streaming SSE turn with zero raw leak.
 7. Live BigQuery FinOps/SOC telemetry and `GET /api/v1/logs/traces/:traceId` return `source=bigquery` and a Cloud Trace Explorer URL.
 8. Cloud Run Job `agy-idp-directory-sync-job-<env>` exits `0` (or `POST /api/v1/onboarding/sync-idp-users` succeeds when no sync job exists), and temporary verification users and keys are cleaned up.

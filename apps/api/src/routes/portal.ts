@@ -249,9 +249,13 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       throw err;
     }
 
+    const opsSettings = await services.repo.getOpsSettings();
     const policy = await services.repo.upsertBudgetPolicy('user', createdUser.userId, {
-      monthlyUsdLimit: 100,
-      dailyUsdLimit: 25,
+      monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
+      dailyUsdLimit:
+        opsSettings.defaultUserDailyUsdLimit !== undefined
+          ? opsSettings.defaultUserDailyUsdLimit
+          : 25,
       downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
       updatedBy: iapIdentity ? `iap-self-enroll:${effectiveEmail}` : 'portal-self-enroll',
     });
@@ -288,79 +292,135 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         requestedEmail = undefined;
       }
 
-      const [tree, opsSettings] = await Promise.all([
-        buildHierarchyTree(services),
+      // O(1) targeted single-user + 4-scope resolution (avoids full-org 1,000+ user Redis MGET fan-out)
+      const [opsSettings, tree] = await Promise.all([
         services.repo.getOpsSettings(),
+        buildHierarchyTree(services, { includeUsers: false }),
       ]);
 
-      const allUsers = tree.organizations.flatMap((o) =>
-        o.businessUnits.flatMap((b) =>
-          b.teams.flatMap((t) =>
-            t.users.map((u) => ({ user: u, team: t, bu: b, org: o })),
-          ),
-        ),
-      );
-
-      let match = allUsers.find((entry) => {
-        if (requestedUserId) return entry.user.userId === requestedUserId;
-        if (requestedEmail) {
-          return entry.user.email.toLowerCase() === requestedEmail.toLowerCase();
-        }
-        return false;
-      });
-
-      if (!match && !requestedUserId && !requestedEmail) {
+      let targetUser: User | null = null;
+      if (requestedUserId) {
+        targetUser = await services.repo.getUser(requestedUserId);
+      } else if (requestedEmail) {
+        targetUser = await services.repo.getUserByEmail(requestedEmail);
+      } else {
         const iap = getIapIdentity(req);
-        // Prefer authenticated session/OIDC user, then IAP user, else first active user
-        match =
-          (authUser
-            ? allUsers.find((e) => e.user.userId === authUser.userId)
-            : undefined) ??
-          (iap
-            ? allUsers.find((e) => e.user.email.toLowerCase() === iap.email.toLowerCase())
-            : undefined) ??
-          allUsers.find((e) => e.user.userStatus === 'active') ??
-          allUsers[0];
+        if (authUser) {
+          targetUser = (await services.repo.getUser(authUser.userId)) ?? authUser;
+        } else if (iap) {
+          targetUser = await services.repo.getUserByEmail(iap.email);
+        }
+        if (!targetUser) {
+          const activeUsers = await services.repo.listUsers({ status: 'active' });
+          targetUser = activeUsers[0] ?? (await services.repo.listUsers())[0] ?? null;
+        }
       }
 
-      if (!match) {
+      if (!targetUser) {
         return reply.code(404).send({ error: 'Developer profile not found', code: 'USER_NOT_FOUND' });
       }
 
-      const [keys, recentTopups] = await Promise.all([
-        services.repo.listIssuedKeys({ userId: match.user.userId }),
-        services.repo.listTopUpRequests({ requesterUserId: match.user.userId }),
+      const orgNode =
+        tree.organizations.find((o) => o.orgId === targetUser!.orgId) ?? tree.organizations[0];
+      const buNode = orgNode?.businessUnits.find((b) => b.buId === targetUser!.buId);
+      const teamNode = buNode?.teams.find((t) => t.teamId === targetUser!.teamId);
+      if (!orgNode || !buNode || !teamNode) {
+        return reply.code(404).send({ error: 'Developer hierarchy scope not found', code: 'USER_NOT_FOUND' });
+      }
+
+      const [userScopeSnaps, userPolicy, keys, recentTopups] = await Promise.all([
+        services.budgetEngine.getUserScopeSnapshots(targetUser),
+        services.repo.getBudgetPolicy('user', targetUser.userId),
+        services.repo.listIssuedKeys({ userId: targetUser.userId }),
+        services.repo.listTopUpRequests({ requesterUserId: targetUser.userId }),
       ]);
+
+      const now = new Date();
+      const userMonthlySnap = userScopeSnaps.find((s) => s.scope === 'user_monthly');
+      const userDailySnap = userScopeSnaps.find((s) => s.scope === 'user_daily');
+      const fallbackPolicy = {
+        policyId: `fallback-user-${targetUser.userId}`,
+        scopeType: 'user' as const,
+        scopeId: targetUser.userId,
+        monthlyUsdLimit: 0,
+        monthlyUncapped: true,
+        dailyUsdLimit: null,
+        alertPct1: 70,
+        alertPct2: 85,
+        downgradePct: 90,
+        hardStopPct: 100,
+        downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+        tempTopupUsd: 0,
+        tempTopupExpiresAt: null,
+        resetTimezone: opsSettings.defaultResetTimezone || 'UTC',
+        updatedBy: null,
+        updatedAt: now.toISOString(),
+      };
+      const effectivePol = userPolicy ?? fallbackPolicy;
+      const monthlySpendUsd = userMonthlySnap?.spendAfterUsd ?? 0;
+      const dailySpendUsd = userDailySnap?.spendAfterUsd ?? 0;
+      const effectiveLimitUsd = userMonthlySnap?.effectiveLimitUsd ?? effectivePol.monthlyUsdLimit;
+      const activeTopupUsd = Math.max(0, Number((effectiveLimitUsd - effectivePol.monthlyUsdLimit).toFixed(4)));
+      const utilizationPct = userMonthlySnap?.pctAfter ?? 0;
+      const dailyLimitUsd = userDailySnap?.effectiveLimitUsd ?? effectivePol.dailyUsdLimit;
+      const dailyUtilizationPct =
+        dailyLimitUsd !== null && dailyLimitUsd > 0 ? (userDailySnap?.pctAfter ?? 0) : null;
+      const activeKeyCount = keys.filter(
+        (k) => !k.revokedAt && Date.parse(k.expiresAt) > now.getTime(),
+      ).length;
+      const { status: userStatus, ...userRest } = targetUser;
+
+      const userNode = {
+        ...userRest,
+        userStatus,
+        policy: effectivePol,
+        monthlySpendUsd,
+        monthlySpendMicroUsd: Math.round(monthlySpendUsd * 1_000_000),
+        inflightUsd: 0,
+        baseLimitUsd: effectivePol.monthlyUsdLimit,
+        activeTopupUsd,
+        effectiveLimitUsd,
+        topupExpiresAt: activeTopupUsd > 0 ? effectivePol.tempTopupExpiresAt : null,
+        dailySpendUsd,
+        dailyLimitUsd,
+        utilizationPct,
+        dailyUtilizationPct,
+        status: userMonthlySnap?.status ?? 'healthy',
+        requestCount: 0,
+        downgradedCount: 0,
+        blockedCount: 0,
+        activeKeyCount,
+      };
 
       const gwHost = opsSettings.gatewayPublicHost;
       const cpHost = opsSettings.controlPlaneHost;
 
       return {
-        user: match.user,
+        user: userNode,
         team: {
-          teamId: match.team.teamId,
-          name: match.team.name,
-          managerEmail: match.team.managerEmail,
-          monthlySpendUsd: match.team.monthlySpendUsd,
-          effectiveLimitUsd: match.team.effectiveLimitUsd,
-          utilizationPct: match.team.utilizationPct,
-          status: match.team.status,
+          teamId: teamNode.teamId,
+          name: teamNode.name,
+          managerEmail: teamNode.managerEmail,
+          monthlySpendUsd: teamNode.monthlySpendUsd,
+          effectiveLimitUsd: teamNode.effectiveLimitUsd,
+          utilizationPct: teamNode.utilizationPct,
+          status: teamNode.status,
         },
         bu: {
-          buId: match.bu.buId,
-          name: match.bu.name,
-          monthlySpendUsd: match.bu.monthlySpendUsd,
-          effectiveLimitUsd: match.bu.effectiveLimitUsd,
-          utilizationPct: match.bu.utilizationPct,
-          status: match.bu.status,
+          buId: buNode.buId,
+          name: buNode.name,
+          monthlySpendUsd: buNode.monthlySpendUsd,
+          effectiveLimitUsd: buNode.effectiveLimitUsd,
+          utilizationPct: buNode.utilizationPct,
+          status: buNode.status,
         },
         org: {
-          orgId: match.org.orgId,
-          name: match.org.name,
-          monthlySpendUsd: match.org.monthlySpendUsd,
-          effectiveLimitUsd: match.org.effectiveLimitUsd,
-          utilizationPct: match.org.utilizationPct,
-          status: match.org.status,
+          orgId: orgNode.orgId,
+          name: orgNode.name,
+          monthlySpendUsd: orgNode.monthlySpendUsd,
+          effectiveLimitUsd: orgNode.effectiveLimitUsd,
+          utilizationPct: orgNode.utilizationPct,
+          status: orgNode.status,
         },
         gatewayPublicHost: gwHost,
         controlPlaneHost: cpHost,
@@ -557,9 +617,15 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     const rawOidcToken = input.oidcToken ?? bearerToken;
 
     const idpConfig = await services.repo.getIdpConfig();
-    if (services.config.oidcEnforce && !rawOidcToken) {
+    const isDevOpen = services.config.authMode === 'dev_open';
+    const sessionUser = getAuthenticatedUser(req);
+    const iapIdentity = getIapIdentity(req);
+    const requireVerifiedIdentity = services.config.oidcEnforce || !isDevOpen;
+
+    if (requireVerifiedIdentity && !rawOidcToken && !sessionUser && !iapIdentity) {
       return reply.code(401).send({
-        error: 'OIDC Bearer token is required when OIDC_ENFORCE=true',
+        error:
+          'Authentication required for token exchange. Present a verified OIDC Bearer token, IAP session, or active signed session cookie.',
         code: 'MISSING_OIDC_TOKEN',
       });
     }
@@ -570,14 +636,14 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         const claims = await services.idpAdapter.verifyOidcToken(
           rawOidcToken,
           idpConfig,
-          services.config.oidcEnforce ? undefined : input.idpProvider,
+          requireVerifiedIdentity ? undefined : input.idpProvider,
         );
         // Always match immutable (idp_provider, idp_subject) before mutable email
         resolvedUser = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
         if (!resolvedUser && claims.email) {
           resolvedUser = await services.repo.getUserByEmail(claims.email);
         }
-        if (!resolvedUser && !services.config.oidcEnforce) {
+        if (!resolvedUser && !requireVerifiedIdentity) {
           resolvedUser = await services.repo.getUser(claims.subject);
         }
       } catch (err) {
@@ -586,9 +652,29 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           code: 'INVALID_OIDC_TOKEN',
         });
       }
-    } else if (input.userId) {
+    } else if (sessionUser) {
+      // Allow authenticated session user to exchange a short-lived 4h Phase 2 key for self (or target if org_admin)
+      if (
+        (input.userId && input.userId !== sessionUser.userId && sessionUser.role !== 'org_admin') ||
+        (input.email &&
+          input.email.toLowerCase() !== sessionUser.email.toLowerCase() &&
+          sessionUser.role !== 'org_admin')
+      ) {
+        return reply.code(403).send({
+          error: 'Cannot exchange an ephemeral token for another user without org_admin role',
+          code: 'FORBIDDEN_USER_SCOPE',
+        });
+      }
+      resolvedUser = input.userId
+        ? await services.repo.getUser(input.userId)
+        : input.email
+          ? await services.repo.getUserByEmail(input.email)
+          : (await services.repo.getUser(sessionUser.userId)) ?? sessionUser;
+    } else if (iapIdentity) {
+      resolvedUser = await services.repo.getUserByEmail(iapIdentity.email);
+    } else if (isDevOpen && input.userId) {
       resolvedUser = await services.repo.getUser(input.userId);
-    } else if (input.email) {
+    } else if (isDevOpen && input.email) {
       resolvedUser = await services.repo.getUserByEmail(input.email);
     } else {
       return reply.code(400).send({

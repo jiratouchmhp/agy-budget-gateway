@@ -210,6 +210,24 @@ export function DeveloperPortalPage({
   }, [portalMe]);
 
   const currentUserId = currentCtx?.user.userId ?? '';
+  // Deep-link support from HTTP 429 error messages: /?mode=portal&action=topup
+  useEffect(() => {
+    if (!currentCtx) return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('action')?.toLowerCase() === 'topup') {
+      setTopUpTarget({
+        mode: 'request',
+        scopeType: 'user',
+        scopeId: currentCtx.user.userId,
+        scopeName: currentCtx.user.displayName,
+        requesterUserId: currentCtx.user.userId,
+      });
+      params.delete('action');
+      const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  }, [currentCtx]);
+
   useEffect(() => {
     if (!currentUserId) {
       setMyUsage(null);

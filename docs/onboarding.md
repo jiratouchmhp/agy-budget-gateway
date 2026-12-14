@@ -112,16 +112,16 @@ Endpoint: `POST /api/v1/onboarding/role-mappings`
    - **`jit_default_team`:** Auto-provisions unmapped authenticated users as `developer` in `defaultTeamId` (or enables self-enrollment in IAP mode) with default personal caps (`$100/month`, `$25/day`). Useful for open pilots.
 3. Save Step 3.
 
-| Role | Overview | Token Analytics | Hierarchy CRUD | Budgets | Approve Top-Ups | Models & Ops | Onboarding Wizard | FinOps Logs | SOC Audit | Dev Portal |
+| Role | Overview | Token Analytics | Hierarchy CRUD | Budgets | Approve Top-Ups | Models & Ops | Onboarding Wizard | FinOps Logs | SOC Audit | My Workspace |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `org_admin` | Yes | All scopes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| `bu_admin` | Yes | All scopes | Yes | Yes | Yes | Yes | No* | Yes | Yes | Yes |
-| `team_manager` | Yes | Own team† | No | Own team† | Own team† | Read-only Models | No | Yes | No | Yes |
+| `bu_admin` | Own BU | Own BU | Own BU* | Own BU | Own BU | Models only* | No | Own BU | Own BU | Yes |
+| `team_manager` | Own team† | Own team† | No | Own team† | Own team† | Read-only Models | No | Own team† | No | Yes |
 | `finops_viewer` | Yes | All scopes (CSV) | No | Read-only | Read-only | Read-only Models | No | Yes (CSV) | No | Yes |
-| `developer` | No | Self (Dev Portal) | No | No | No | No | No | No | No | Yes |
+| `developer` | No | Self | No | No | No | No | No | No | No | Yes |
 
-\* `bu_admin` can run day-to-day identity sync, group discovery, mappings, and key revocation (`/api/v1/identity/*`), while the Setup Wizard (`/api/v1/onboarding/*`) is restricted to `org_admin`.
-† Both API routes and Admin UI strictly enforce role isolation: `team_manager` budget edits, analytics queries, and top-up decisions are scoped to their own team and team members (attempting cross-team access returns `HTTP 403`), `finops_viewer` receives read-only views plus chargeback/FinOps CSV exports and alert acknowledgement, and `developer` accounts are locked to **Dev Portal** (`/api/v1/portal/me` and their own `user` token breakdown).
+\* `bu_admin` manages teams, users, budgets, top-ups, and models inside their assigned Business Unit without `org_admin` privilege escalation; org-wide IdP configuration, group mappings, Guardrails & MDM settings, and the Setup Wizard (`/api/v1/onboarding/*`) are restricted to `org_admin`.
+† Both API routes and Admin UI strictly enforce role isolation: `team_manager` budget edits, analytics queries, FinOps logs, alerts, and top-up decisions are scoped to their own team and team members (attempting cross-team access returns `HTTP 403`), `finops_viewer` receives read-only views plus chargeback/FinOps CSV exports and alert acknowledgement, and `developer` accounts are locked to **My Workspace** (`/api/v1/portal/me` and their own `user` token breakdown).
 
 #### Step 4: Sync Users, Choose Workstation Auth Mode & Activate
 
@@ -166,7 +166,7 @@ flowchart LR
 - **IDE extensions:** VS Code, Visual Studio, or JetBrains / Zed (ACP `>= 1.3.0`).
 - **Portal and Gateway URLs:** Provided by your platform team.
 
-Antigravity Web does not support Enterprise Gateway mode. If a hybrid team requires Antigravity Web or direct WIF access without a proxy, export a **Direct GCP PAYG / WIF** MDM profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Ops & Guardrails** to lock `licenseType: "paygo"` and your `wifProvider` cleanly.
+Antigravity Web does not support Enterprise Gateway mode. If a hybrid team requires Antigravity Web or direct WIF access without a proxy, export a **Direct GCP PAYG / WIF** MDM profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Gateway → Guardrails & MDM** to lock `licenseType: "paygo"` and your `wifProvider` cleanly. A canonical mTLS reference template is also checked into `client/mdm/admin_settings.mtls.json`.
 
 ### 1. Choose your rollout stage (Production mTLS vs. Pilot Phase 1 Testing)
 

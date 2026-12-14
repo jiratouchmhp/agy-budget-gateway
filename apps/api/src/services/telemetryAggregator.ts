@@ -24,7 +24,7 @@ import {
 } from '@agy/shared';
 import type { UsageAnalyticsBucketRow, UsageAnalyticsFilter } from '../db/repository.js';
 import type { AppServices } from '../routes/context.js';
-import { getUtcDateKey } from './budgetEngine.js';
+import { getDateKeyInTz, normalizeTimeZone } from './budgetEngine.js';
 
 export interface UnifiedTelemetryParams {
   services: AppServices;
@@ -207,14 +207,19 @@ export async function fetchUnifiedTelemetry(
   } = params;
 
   const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
-  const todayKey = getUtcDateKey(now);
+  const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+  const todayKey = getDateKeyInTz(now, timeZone);
   const heatmapStartIso = new Date(
     Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 89),
   ).toISOString();
-  const effectiveSinceIso = [fetchSinceIso, heatmapStartIso].sort()[0];
+  const useBigQueryFinOps = services.bqTelemetry.isFinOpsEnabled;
+  const useDedicatedBqHeatmap =
+    useBigQueryFinOps && (!providerFilter || providerFilter === 'all');
+  const effectiveSinceIso = useDedicatedBqHeatmap
+    ? fetchSinceIso
+    : [fetchSinceIso, heatmapStartIso].sort()[0];
   const rangeStartDate = windowKeys[0] ?? todayKey;
 
-  const useBigQueryFinOps = services.bqTelemetry.isFinOpsEnabled;
   const vertexDirectTable = (
     opsSettings.bqAgyVertexDirectTable ||
     services.config.bqAgyVertexDirectTable ||
@@ -230,16 +235,29 @@ export async function fetchUnifiedTelemetry(
   let customError: string | null = null;
   let directError: string | null = null;
 
-  const [customBucketsRaw, customHourly, litellmRes, directRes] = await Promise.all([
+  const [customBucketsRaw, customHeatmapRows, customHourly, litellmRes, directRes] = await Promise.all([
     (useBigQueryFinOps
-      ? services.bqTelemetry.getUsageAnalyticsBuckets({ ...filter, sinceIso: effectiveSinceIso })
+      ? services.bqTelemetry.getUsageAnalyticsBuckets(
+          { ...filter, sinceIso: effectiveSinceIso },
+          timeZone,
+        )
       : services.repo.getUsageAnalyticsBuckets({ ...filter, sinceIso: effectiveSinceIso })
     ).catch((err) => {
       customError = err instanceof Error ? err.message : 'Custom gateway logs query failed';
       return [] as UsageAnalyticsBucketRow[];
     }),
+    useDedicatedBqHeatmap
+      ? services.bqTelemetry
+          .getDailyHeatmapSummary({ ...filter, sinceIso: heatmapStartIso }, timeZone)
+          .catch(() => [] as Array<{ date: string; tokens: number; costUsd: number; requests: number; activeTimeMs: number }>)
+      : Promise.resolve(
+          [] as Array<{ date: string; tokens: number; costUsd: number; requests: number; activeTimeMs: number }>,
+        ),
     (useBigQueryFinOps
-      ? services.bqTelemetry.getHourlyDemandSeries({ ...filter, sinceIso: hourlySinceIso })
+      ? services.bqTelemetry.getHourlyDemandSeries(
+          { ...filter, sinceIso: hourlySinceIso },
+          timeZone,
+        )
       : services.repo.getHourlyDemandSeries({ ...filter, sinceIso: hourlySinceIso })
     ).catch(() => emptyHourlySeries()),
     allowOrgWideLitellm && services.litellmClient.isRemote
@@ -266,6 +284,7 @@ export async function fetchUnifiedTelemetry(
     services.bqTelemetry
       .getDirectVertexPaygBuckets({
         sinceIso: effectiveSinceIso,
+        timeZone,
         vertexDirectTable,
         vertexAuditTable,
         users,
@@ -431,8 +450,25 @@ export async function fetchUnifiedTelemetry(
     string,
     { date: string; tokens: number; costUsd: number; requests: number; activeTimeMs: number }
   >();
+  // Pre-seed 90-day heatmap from dedicated SQL day-only aggregate when BigQuery is active
+  if (
+    customHeatmapRows.length > 0 &&
+    (source === 'all' || source === 'custom_logs')
+  ) {
+    for (const hr of customHeatmapRows) {
+      if (!hr.date) continue;
+      heatmapDailyMap.set(hr.date, {
+        date: hr.date,
+        tokens: hr.tokens,
+        costUsd: hr.costUsd,
+        requests: hr.requests,
+        activeTimeMs: hr.activeTimeMs,
+      });
+    }
+  }
   const favoriteModelTokens = new Map<string, number>();
   let unpricedTokens = 0;
+  let windowActiveTimeMs = 0;
 
   // 3. Daily Breakdown Ledger (within windowKeys)
   interface LedgerAcc {
@@ -480,21 +516,28 @@ export async function fetchUnifiedTelemetry(
     const bucketSource: ConcreteTelemetrySourceId = b.telemetrySource ?? 'custom_logs';
     const authMethod: DirectAuthMethod = b.authMethod ?? 'gateway_key';
 
-    // 90-day heatmap rollup
-    const hm = heatmapDailyMap.get(b.usageDate) ?? {
-      date: b.usageDate,
-      tokens: 0,
-      costUsd: 0,
-      requests: 0,
-      activeTimeMs: 0,
-    };
-    hm.tokens += toks;
-    hm.costUsd += usd;
-    hm.requests += b.requestCount;
-    hm.activeTimeMs += latMs;
-    heatmapDailyMap.set(b.usageDate, hm);
+    // 90-day heatmap rollup (skip custom_logs if already seeded by dedicated BQ day-only query to avoid double counting)
+    const alreadySeededByBqHeatmap =
+      customHeatmapRows.length > 0 &&
+      (source === 'all' || source === 'custom_logs') &&
+      bucketSource === 'custom_logs';
+    if (!alreadySeededByBqHeatmap) {
+      const hm = heatmapDailyMap.get(b.usageDate) ?? {
+        date: b.usageDate,
+        tokens: 0,
+        costUsd: 0,
+        requests: 0,
+        activeTimeMs: 0,
+      };
+      hm.tokens += toks;
+      hm.costUsd += usd;
+      hm.requests += b.requestCount;
+      hm.activeTimeMs += latMs;
+      heatmapDailyMap.set(b.usageDate, hm);
+    }
 
     if (!windowKeySet.has(b.usageDate)) continue;
+    windowActiveTimeMs += latMs;
 
     // Favorite model & unpriced token check within selected window
     favoriteModelTokens.set(resolvedModel, (favoriteModelTokens.get(resolvedModel) ?? 0) + toks);
@@ -623,7 +666,7 @@ export async function fetchUnifiedTelemetry(
         favoriteModelId)
     : null;
 
-  const { days: activityHeatmap, engagement } = computeActivityHeatmapAndStreaks(
+  const { days: activityHeatmap, engagement: rawEngagement } = computeActivityHeatmapAndStreaks(
     Array.from(heatmapDailyMap.values()),
     {
       todayKey,
@@ -633,6 +676,11 @@ export async function fetchUnifiedTelemetry(
       unpricedTokens,
     },
   );
+  // Scope activeTimeMs strictly to the selected date window (never leaked from 90d heatmap)
+  const engagement: ActivityEngagementSummary = {
+    ...rawEngagement,
+    activeTimeMs: Math.round(windowActiveTimeMs),
+  };
 
   // Build chronological Daily Breakdown Ledger with DoD % delta
   let prevDayTokens: number | null = null;

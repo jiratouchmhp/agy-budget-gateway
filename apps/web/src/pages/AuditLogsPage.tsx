@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import type {
+  AdminAuditEvent,
   BudgetAlertEvent,
   BudgetDecision,
   FinOpsEvent,
@@ -16,6 +17,7 @@ import {
   ChevronRight,
   Database,
   Download,
+  History,
   Lock,
   RefreshCw,
   Search,
@@ -25,11 +27,14 @@ import {
 import {
   ApiError,
   acknowledgeBudgetAlert,
+  getAdminAuditLogs,
   getBudgetAlerts,
-  getFinOpsLogs,
-  getSocLogs,
+  getFinOpsLogsPage,
+  getSocLogDetail,
+  getSocLogsPage,
 } from '../api/client';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { PaginationBar } from '../components/PaginationBar';
 import {
   BudgetDecisionTag,
   ModelArmorVerdictTag,
@@ -45,7 +50,7 @@ import {
   formatTokens,
 } from '../utils/format';
 
-type AuditPlane = 'finops' | 'soc' | 'alerts';
+type AuditPlane = 'finops' | 'soc' | 'alerts' | 'admin';
 type AlertAckFilter = 'all' | 'unacked' | 'acked';
 
 // Matches real Cloud DLP InfoType tags (e.g. [US_SOCIAL_SECURITY_NUMBER], [GCP_API_KEY], [PASSPORT]),
@@ -109,9 +114,17 @@ export function AuditLogsPage({
   const { pushToast } = useToast();
   const [plane, setPlane] = useState<AuditPlane>(initialPlane);
   const [finopsEvents, setFinopsEvents] = useState<FinOpsEvent[]>([]);
+  const [finopsTotal, setFinopsTotal] = useState(0);
   const [socEvents, setSocEvents] = useState<SocAuditEvent[]>([]);
+  const [socTotal, setSocTotal] = useState(0);
+  const [socDetailsById, setSocDetailsById] = useState<Record<string, SocAuditEvent>>({});
+  const [loadingSocDetailId, setLoadingSocDetailId] = useState<string | null>(null);
+  const [adminEvents, setAdminEvents] = useState<AdminAuditEvent[]>([]);
+  const [adminTotal, setAdminTotal] = useState(0);
   const [alerts, setAlerts] = useState<BudgetAlertEvent[]>([]);
   const [unackedCount, setUnackedCount] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [socForbidden, setSocForbidden] = useState(false);
@@ -127,6 +140,7 @@ export function AuditLogsPage({
 
   useEffect(() => {
     setPlane(initialPlane);
+    setPage(1);
   }, [initialPlane]);
 
   const isBigQueryLive = capabilities?.telemetrySource === 'bigquery';
@@ -135,6 +149,7 @@ export function AuditLogsPage({
   const consoleEnabled = isLiveGateway || capabilities?.enableGatewaySimulator !== false;
   const roleDeniedSoc =
     Boolean(userRole) && userRole !== 'org_admin' && userRole !== 'bu_admin';
+  const canViewAdminAudit = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
 
   // Fetch unacknowledged alert badge quietly on mount
   useEffect(() => {
@@ -173,24 +188,31 @@ export function AuditLogsPage({
 
       try {
         if (plane === 'finops') {
-          const rows = await getFinOpsLogs({
+          const res = await getFinOpsLogsPage({
             search: search.trim() || undefined,
             budgetAction: actionFilter || undefined,
-            limit: 120,
+            limit: pageSize,
+            page,
           });
-          setFinopsEvents(rows);
+          setFinopsEvents(res.events);
+          setFinopsTotal(res.total);
         } else if (plane === 'soc') {
-          const rows = await getSocLogs({
+          const res = await getSocLogsPage({
             search: search.trim() || undefined,
             verdict: verdictFilter || undefined,
-            limit: 100,
+            limit: pageSize,
+            page,
           });
-          setSocEvents(rows);
-          if (rows.length > 0) {
-            setExpandedSocIds((prev) =>
-              Object.keys(prev).length > 0 ? prev : { [rows[0].auditId]: true },
-            );
-          }
+          setSocEvents(res.events);
+          setSocTotal(res.total);
+        } else if (plane === 'admin') {
+          const res = await getAdminAuditLogs({
+            search: search.trim() || undefined,
+            limit: pageSize,
+            page,
+          });
+          setAdminEvents(res.events);
+          setAdminTotal(res.total);
         } else {
           const res = await getBudgetAlerts({
             limit: 150,
@@ -232,10 +254,28 @@ export function AuditLogsPage({
       actionFilter,
       verdictFilter,
       alertAckFilter,
+      page,
+      pageSize,
       socDisabledByConfig,
       roleDeniedSoc,
     ],
   );
+
+  async function handleToggleSocCard(item: SocAuditEvent) {
+    const nextOpen = !expandedSocIds[item.auditId];
+    setExpandedSocIds((prev) => ({ ...prev, [item.auditId]: nextOpen }));
+    if (nextOpen && !socDetailsById[item.auditId]) {
+      setLoadingSocDetailId(item.auditId);
+      try {
+        const full = await getSocLogDetail(item.auditId);
+        setSocDetailsById((prev) => ({ ...prev, [item.auditId]: full }));
+      } catch {
+        // fallback to preview payload already returned on list
+      } finally {
+        setLoadingSocDetailId((curr) => (curr === item.auditId ? null : curr));
+      }
+    }
+  }
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -351,7 +391,10 @@ export function AuditLogsPage({
             data-testid="audit-plane-finops"
             role="tab"
             aria-selected={plane === 'finops'}
-            onClick={() => setPlane('finops')}
+            onClick={() => {
+              setPlane('finops');
+              setPage(1);
+            }}
             className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
               plane === 'finops'
                 ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
@@ -366,7 +409,10 @@ export function AuditLogsPage({
             data-testid="audit-plane-soc"
             role="tab"
             aria-selected={plane === 'soc'}
-            onClick={() => setPlane('soc')}
+            onClick={() => {
+              setPlane('soc');
+              setPage(1);
+            }}
             className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
               plane === 'soc'
                 ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
@@ -382,7 +428,10 @@ export function AuditLogsPage({
             data-testid="audit-plane-alerts"
             role="tab"
             aria-selected={plane === 'alerts'}
-            onClick={() => setPlane('alerts')}
+            onClick={() => {
+              setPlane('alerts');
+              setPage(1);
+            }}
             className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
               plane === 'alerts'
                 ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
@@ -397,6 +446,27 @@ export function AuditLogsPage({
               </span>
             ) : null}
           </button>
+          {canViewAdminAudit ? (
+            <button
+              type="button"
+              id="audit-plane-admin"
+              data-testid="audit-plane-admin"
+              role="tab"
+              aria-selected={plane === 'admin'}
+              onClick={() => {
+                setPlane('admin');
+                setPage(1);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                plane === 'admin'
+                  ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                  : 'text-ink-secondary hover:text-ink-primary'
+              }`}
+            >
+              <History className="h-3 w-3 text-plot" />
+              Admin Changes
+            </button>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -411,10 +481,15 @@ export function AuditLogsPage({
                   ? 'Filter user, model, request ID…'
                   : plane === 'soc'
                     ? 'Filter user, finding, prompt…'
-                    : 'Filter scope, user, model…'
+                    : plane === 'admin'
+                      ? 'Filter actor, action, target…'
+                      : 'Filter scope, user, model…'
               }
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               className="ledger-input h-9 pl-8.5 text-xs"
             />
           </div>
@@ -424,7 +499,10 @@ export function AuditLogsPage({
               id="audit-action-filter"
               aria-label="Filter by budget action"
               value={actionFilter}
-              onChange={(e) => setActionFilter(e.target.value as '' | BudgetDecision)}
+              onChange={(e) => {
+                setActionFilter(e.target.value as '' | BudgetDecision);
+                setPage(1);
+              }}
               className="ledger-input h-9 w-40 py-1 text-xs"
             >
               <option value="">All Decisions</option>
@@ -437,7 +515,10 @@ export function AuditLogsPage({
               id="audit-verdict-filter"
               aria-label="Filter by Model Armor verdict"
               value={verdictFilter}
-              onChange={(e) => setVerdictFilter(e.target.value as '' | ModelArmorVerdict)}
+              onChange={(e) => {
+                setVerdictFilter(e.target.value as '' | ModelArmorVerdict);
+                setPage(1);
+              }}
               className="ledger-input h-9 w-40 py-1 text-xs"
             >
               <option value="">All Verdicts</option>
@@ -445,7 +526,7 @@ export function AuditLogsPage({
               <option value="BLOCKED">BLOCKED</option>
               <option value="PASS">PASS</option>
             </select>
-          ) : (
+          ) : plane === 'alerts' ? (
             <select
               id="audit-alerts-filter"
               aria-label="Filter by alert status"
@@ -457,7 +538,7 @@ export function AuditLogsPage({
               <option value="unacked">Unacknowledged Only</option>
               <option value="acked">Acknowledged</option>
             </select>
-          )}
+          ) : null}
 
           {plane === 'finops' ? (
             <button
@@ -525,6 +606,18 @@ export function AuditLogsPage({
           </div>
           {isBigQueryLive ? <StatusTag label="Live BigQuery" tone="healthy" mono /> : null}
         </div>
+      ) : plane === 'admin' ? (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary">
+          <div className="flex items-center gap-2.5">
+            <History className="h-4 w-4 shrink-0 text-plot" />
+            <span>
+              <strong className="font-semibold text-ink-primary">Immutable Admin Change Trail:</strong>{' '}
+              Records every budget cap update, bulk policy change, top-up approval, model catalog
+              edit, IdP configuration change, and user revocation with server-verified actor email.
+            </span>
+          </div>
+          <StatusTag label="CONTROL PLANE AUDIT" tone="cobalt" mono />
+        </div>
       ) : (
         <div
           data-testid="alerts-source-notice"
@@ -560,6 +653,7 @@ export function AuditLogsPage({
               }
             />
           ) : (
+            <>
             <div className="overflow-x-auto">
               <table className="w-full min-w-[960px] border-collapse text-left text-xs">
                 <thead>
@@ -652,6 +746,21 @@ export function AuditLogsPage({
                 </tbody>
               </table>
             </div>
+            {finopsTotal > pageSize || page > 1 ? (
+              <PaginationBar
+                page={page}
+                pageSize={pageSize}
+                total={finopsTotal}
+                totalPages={Math.max(1, Math.ceil(finopsTotal / pageSize))}
+                itemLabel="events"
+                onPageChange={setPage}
+                onPageSizeChange={(sz) => {
+                  setPageSize(sz);
+                  setPage(1);
+                }}
+              />
+            ) : null}
+            </>
           )}
         </section>
       ) : plane === 'soc' ? (
@@ -711,8 +820,11 @@ export function AuditLogsPage({
               />
             </div>
           ) : (
-            socEvents.map((item) => {
+            <>
+            {socEvents.map((item) => {
               const isOpen = !!expandedSocIds[item.auditId];
+              const fullItem = socDetailsById[item.auditId] ?? item;
+              const isLoadingBody = loadingSocDetailId === item.auditId;
               return (
                 <article
                   key={item.auditId}
@@ -722,12 +834,7 @@ export function AuditLogsPage({
                   <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-surface-hover">
                     <button
                       type="button"
-                      onClick={() =>
-                        setExpandedSocIds((prev) => ({
-                          ...prev,
-                          [item.auditId]: !prev[item.auditId],
-                        }))
-                      }
+                      onClick={() => void handleToggleSocCard(item)}
                       className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                     >
                       {isOpen ? (
@@ -769,9 +876,10 @@ export function AuditLogsPage({
                       <div>
                         <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
                           Redacted Prompt Payload (SDP Sanitized)
+                          {isLoadingBody ? ' · Loading full record…' : ''}
                         </p>
                         <div className="max-h-56 overflow-auto rounded-md border border-border bg-surface p-3 font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary whitespace-pre-wrap">
-                          <HighlightedRedactedText text={item.redactedPromptJson} />
+                          <HighlightedRedactedText text={fullItem.redactedPromptJson} />
                         </div>
                       </div>
                       <div>
@@ -779,14 +887,102 @@ export function AuditLogsPage({
                           Redacted Model Response
                         </p>
                         <div className="max-h-56 overflow-auto rounded-md border border-border bg-surface p-3 font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary whitespace-pre-wrap">
-                          <HighlightedRedactedText text={item.redactedResponseText} />
+                          <HighlightedRedactedText text={fullItem.redactedResponseText} />
                         </div>
                       </div>
                     </div>
                   ) : null}
                 </article>
               );
-            })
+            })}
+            {socTotal > pageSize || page > 1 ? (
+              <div className="ledger-surface overflow-hidden">
+                <PaginationBar
+                  page={page}
+                  pageSize={pageSize}
+                  total={socTotal}
+                  totalPages={Math.max(1, Math.ceil(socTotal / pageSize))}
+                  itemLabel="audit records"
+                  onPageChange={setPage}
+                  onPageSizeChange={(sz) => {
+                    setPageSize(sz);
+                    setPage(1);
+                  }}
+                />
+              </div>
+            ) : null}
+            </>
+          )}
+        </section>
+      ) : plane === 'admin' ? (
+        /* Admin Change Audit Trail */
+        <section className="ledger-surface overflow-hidden" data-testid="admin-audit-table">
+          {adminEvents.length === 0 ? (
+            <EmptyState
+              title="No admin changes recorded yet"
+              description="Administrative actions such as policy edits, bulk caps, top-up decisions, model updates, and user revocations appear here automatically."
+            />
+          ) : (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th className="ledger-th">Timestamp</th>
+                      <th className="ledger-th">Actor</th>
+                      <th className="ledger-th">Action</th>
+                      <th className="ledger-th">Target</th>
+                      <th className="ledger-th">Details</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {adminEvents.map((ev) => (
+                      <tr key={ev.auditId} className="hover:bg-surface-hover">
+                        <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
+                          {formatDateTime(ev.eventTs)}
+                        </td>
+                        <td className="px-3.5 py-2.5">
+                          <p className="font-mono-tabular text-[11.5px] font-medium text-ink-primary">
+                            {ev.actorEmail}
+                          </p>
+                          {ev.actorRole ? (
+                            <p className="font-mono-tabular text-[10px] text-ink-muted">
+                              {ev.actorRole}
+                            </p>
+                          ) : null}
+                        </td>
+                        <td className="px-3.5 py-2.5 whitespace-nowrap">
+                          <StatusTag label={ev.action} tone="cobalt" mono />
+                        </td>
+                        <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] whitespace-nowrap">
+                          <span className="text-ink-muted">{ev.targetType}:</span>{' '}
+                          <span className="text-ink-primary">{ev.targetId}</span>
+                        </td>
+                        <td className="max-w-[360px] px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-secondary">
+                          <span className="block truncate" title={ev.summary || ev.afterJson || ''}>
+                            {ev.summary || ev.afterJson || '—'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {adminTotal > pageSize || page > 1 ? (
+                <PaginationBar
+                  page={page}
+                  pageSize={pageSize}
+                  total={adminTotal}
+                  totalPages={Math.max(1, Math.ceil(adminTotal / pageSize))}
+                  itemLabel="admin events"
+                  onPageChange={setPage}
+                  onPageSizeChange={(sz) => {
+                    setPageSize(sz);
+                    setPage(1);
+                  }}
+                />
+              ) : null}
+            </>
           )}
         </section>
       ) : (

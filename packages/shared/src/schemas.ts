@@ -83,6 +83,7 @@ export const ReconciliationStatusSchema = z.enum([
   'MISSING_BILLING_DATA',
   'RATE_DRIFT_REVIEW',
   'NOT_CONFIGURED',
+  'QUERY_FAILED',
 ]);
 
 export const TraceSpanStatusSchema = z.enum(['ok', 'warning', 'error']);
@@ -360,11 +361,18 @@ export const UpdateUserInputSchema = z.object({
 // (b) Budget Policy CRUD Schemas
 // ---------------------------------------------------------------------------
 
+export const TopUpGrantSchema = z.object({
+  requestId: z.string().optional(),
+  amountUsd: z.number().min(0),
+  expiresAt: z.string(),
+});
+
 export const BudgetPolicySchema = z.object({
   policyId: z.string().min(1),
   scopeType: ScopeTypeSchema,
   scopeId: z.string().min(1),
   monthlyUsdLimit: z.number().min(0),
+  monthlyUncapped: z.boolean().optional(),
   dailyUsdLimit: z.number().min(0).nullable(),
   alertPct1: z.number().int().min(1).max(100),
   alertPct2: z.number().int().min(1).max(100),
@@ -373,6 +381,7 @@ export const BudgetPolicySchema = z.object({
   downgradeMap: z.record(z.string(), z.string()),
   tempTopupUsd: z.number().min(0),
   tempTopupExpiresAt: z.string().nullable(),
+  activeTopupGrants: z.array(TopUpGrantSchema).optional(),
   resetTimezone: z.string().min(1),
   tpmLimit: z.number().int().positive().nullable().optional(),
   rpmLimit: z.number().int().positive().nullable().optional(),
@@ -384,6 +393,7 @@ export const BudgetPolicySchema = z.object({
 export const UpsertBudgetPolicyInputSchema = z
   .object({
     monthlyUsdLimit: z.number().min(0).max(10_000_000),
+    monthlyUncapped: z.boolean().optional(),
     dailyUsdLimit: z.number().min(0).max(500_000).nullable().optional(),
     alertPct1: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.alertPct1),
     alertPct2: z.number().int().min(1).max(100).default(DEFAULT_BUDGET_THRESHOLDS.alertPct2),
@@ -392,6 +402,7 @@ export const UpsertBudgetPolicyInputSchema = z
     downgradeMap: z.record(z.string(), z.string()).optional(),
     tempTopupUsd: z.number().min(0).max(1_000_000).optional(),
     tempTopupExpiresAt: OptionalNullableIsoDatetimeSchema.optional(),
+    activeTopupGrants: z.array(TopUpGrantSchema).optional(),
     resetTimezone: z.string().trim().min(1).max(64).default('UTC'),
     tpmLimit: z.number().int().min(1_000).max(100_000_000).nullable().optional(),
     rpmLimit: z.number().int().min(1).max(100_000).nullable().optional(),
@@ -411,10 +422,34 @@ export const UpsertBudgetPolicyInputSchema = z
     path: ['hardStopPct'],
   });
 
-export const UsageTimeRangeSchema = z.enum(['1d', '7d', '14d', '30d', 'mtd']);
+export const BulkApplyBudgetInputSchema = z
+  .object({
+    teamId: z.string().trim().min(1).max(128).optional(),
+    buId: z.string().trim().min(1).max(128).optional(),
+    userIds: z.array(z.string().trim().min(1).max(128)).max(5000).optional(),
+    monthlyUsdLimit: z.number().min(0).max(10_000_000),
+    monthlyUncapped: z.boolean().optional(),
+    dailyUsdLimit: z.number().min(0).max(500_000).nullable().optional(),
+    alertPct1: z.number().int().min(1).max(100).optional(),
+    alertPct2: z.number().int().min(1).max(100).optional(),
+    downgradePct: z.number().int().min(1).max(100).optional(),
+    hardStopPct: z.number().int().min(1).max(100).optional(),
+  })
+  .refine((val) => Boolean(val.teamId || val.buId || (val.userIds && val.userIds.length > 0)), {
+    message: 'Specify teamId, buId, or userIds for bulk cap application',
+  });
+
+export const UsageTimeRangeSchema = z.enum(['1d', '7d', '14d', '30d', 'mtd', 'last_month']);
+
+const BillingMonthParamSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{4}-\d{2}$/, 'Must be YYYY-MM')
+  .optional();
 
 export const OverviewQuerySchema = z.object({
   range: UsageTimeRangeSchema.default('14d'),
+  month: BillingMonthParamSchema,
   scopeType: z.enum(['org', 'bu', 'team']).optional(),
   scopeId: z.string().trim().min(1).max(128).optional(),
   source: TelemetrySourceIdSchema.default('all'),
@@ -438,6 +473,7 @@ export const UsageAnalyticsQuerySchema = z.object({
   scopeType: ScopeTypeSchema.optional(),
   scopeId: z.string().trim().min(1).max(128).optional(),
   range: UsageTimeRangeSchema.default('mtd'),
+  month: BillingMonthParamSchema,
   source: TelemetrySourceIdSchema.default('all'),
   provider: z.enum(['all', 'google', 'anthropic', 'openai', 'xai']).default('all'),
   modelId: z.string().trim().max(128).optional(),
@@ -574,6 +610,8 @@ export const OpsSettingsSchema = z.object({
   promptAuditRetentionDays: z.number().int().min(1).max(3650),
   autoDowngradeEnabled: z.boolean(),
   allowPhase1StaticKeys: z.boolean().default(true),
+  defaultUserMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
+  defaultUserDailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
   bqBillingExportTable: z.string().nullable().default(null),
   bqAgyVertexDirectTable: z.string().nullable().optional().default(null),
   bqAgyVertexAuditTable: z.string().nullable().optional().default(null),
@@ -594,6 +632,8 @@ export const UpdateOpsSettingsInputSchema = z.object({
   promptAuditRetentionDays: z.number().int().min(1).max(3650).optional(),
   autoDowngradeEnabled: z.boolean().optional(),
   allowPhase1StaticKeys: z.boolean().optional(),
+  defaultUserMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
+  defaultUserDailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
   bqBillingExportTable: OptionalNullableBigQueryTableSchema.optional(),
   bqAgyVertexDirectTable: OptionalNullableBigQueryTableSchema.optional(),
   bqAgyVertexAuditTable: OptionalNullableBigQueryTableSchema.optional(),
@@ -1080,6 +1120,8 @@ export const FinOpsLogsQuerySchema = z.object({
   budgetAction: BudgetDecisionSchema.optional(),
   search: z.string().trim().optional(),
   limit: z.coerce.number().int().min(1).max(500).default(100),
+  page: z.coerce.number().int().min(1).default(1),
+  offset: z.coerce.number().int().min(0).optional(),
 });
 
 export const SocLogsQuerySchema = z.object({
@@ -1087,11 +1129,29 @@ export const SocLogsQuerySchema = z.object({
   verdict: ModelArmorVerdictSchema.optional(),
   search: z.string().trim().optional(),
   limit: z.coerce.number().int().min(1).max(500).default(100),
+  page: z.coerce.number().int().min(1).default(1),
+  offset: z.coerce.number().int().min(0).optional(),
+  includeFullBody: z
+    .enum(['true', 'false'])
+    .transform((v) => v === 'true')
+    .optional(),
+});
+
+export const AdminAuditLogsQuerySchema = z.object({
+  action: z.string().trim().max(64).optional(),
+  actorEmail: z.string().trim().max(120).optional(),
+  search: z.string().trim().max(120).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  page: z.coerce.number().int().min(1).default(1),
+  offset: z.coerce.number().int().min(0).optional(),
 });
 
 export const TopUpsQuerySchema = z.object({
   status: TopUpStatusSchema.optional(),
   scopeType: TopUpScopeTypeSchema.optional(),
+  requesterUserId: z.string().trim().max(128).optional(),
+  page: z.coerce.number().int().min(1).optional(),
+  pageSize: z.coerce.number().int().min(1).max(200).optional(),
 });
 
 // ---------------------------------------------------------------------------

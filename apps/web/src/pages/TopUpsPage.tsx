@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type {
   HierarchyTreeResponse,
   ScopeType,
   TopUpRequest,
   TopUpScopeType,
-  TopUpStatus,
   UserRole,
 } from '@agy/shared';
 import { Check, Plus, RefreshCw, X, Zap } from 'lucide-react';
@@ -13,11 +12,11 @@ import {
   createTopUp,
   decideTopUp,
   getHierarchy,
-  getPaginatedUsers,
-  getTopUps,
+  getTopUpsPage,
 } from '../api/client';
 import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { PaginationBar } from '../components/PaginationBar';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import { TopUpStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
@@ -27,30 +26,35 @@ import {
   formatScopeLabel,
 } from '../utils/format';
 
-type TabFilter = 'pending' | 'approved' | 'rejected' | 'all';
+type TabFilter = 'pending' | 'approved' | 'rejected' | 'expired' | 'all';
 
 interface TopUpsPageProps {
   operatorEmail?: string | null;
   userRole?: UserRole | null;
   userTeamId?: string | null;
   onPendingCountChange?: (count: number) => void;
+  onDecided?: () => void;
 }
 
 export function TopUpsPage({
-  operatorEmail,
   userRole = null,
   userTeamId = null,
   onPendingCountChange,
+  onDecided,
 }: TopUpsPageProps) {
   const isAdmin = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
   const isTeamManager = userRole === 'team_manager';
   const { pushToast } = useToast();
   const [requests, setRequests] = useState<TopUpRequest[]>([]);
   const [hierarchy, setHierarchy] = useState<HierarchyTreeResponse | null>(null);
-  const [teamMemberIds, setTeamMemberIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabFilter>('pending');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [pendingTotal, setPendingTotal] = useState(0);
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -67,32 +71,48 @@ export function TopUpsPage({
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    getHierarchy({ includeUsers: false })
+      .then((tree) => {
+        if (active) setHierarchy(tree);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const loadData = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       setError(null);
       try {
-        const [topups, tree, teamUsers] = await Promise.all([
-          getTopUps(),
-          getHierarchy({ includeUsers: false }).catch(() => null),
-          isTeamManager && userTeamId
-            ? getPaginatedUsers({ teamId: userTeamId, page: 1, pageSize: 100 }).catch(() => null)
-            : Promise.resolve(null),
+        const [pageRes, pendingRes] = await Promise.all([
+          getTopUpsPage({
+            status: activeTab === 'all' ? undefined : activeTab,
+            page,
+            pageSize,
+          }),
+          activeTab === 'pending'
+            ? Promise.resolve(null)
+            : getTopUpsPage({ status: 'pending', page: 1, pageSize: 1 }).catch(() => null),
         ]);
-        setRequests(topups);
-        if (tree) setHierarchy(tree);
-        if (teamUsers) {
-          setTeamMemberIds(new Set(teamUsers.items.map((u) => u.userId)));
-        }
-        const pendingCount = topups.filter((r) => r.status === 'pending').length;
-        onPendingCountChange?.(pendingCount);
+        setRequests(pageRes.topups);
+        setTotal(pageRes.total);
+        setTotalPages(pageRes.totalPages);
+        const resolvedPending =
+          activeTab === 'pending' ? pageRes.total : (pendingRes?.total ?? pendingTotal);
+        setPendingTotal(resolvedPending);
+        onPendingCountChange?.(resolvedPending);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load top-up requests');
       } finally {
         setLoading(false);
       }
     },
-    [onPendingCountChange, isTeamManager, userTeamId],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeTab, page, pageSize, onPendingCountChange],
   );
 
   useEffect(() => {
@@ -100,11 +120,10 @@ export function TopUpsPage({
   }, [loadData]);
 
   function canDecideRequest(req: TopUpRequest): boolean {
+    if (typeof req.canDecide === 'boolean') return req.canDecide;
     if (isAdmin) return true;
     if (!isTeamManager || !userTeamId) return false;
-    if (req.scopeType === 'team') return req.scopeId === userTeamId;
-    if (req.scopeType === 'user') return teamMemberIds.size === 0 || teamMemberIds.has(req.scopeId);
-    return false;
+    return req.scopeType === 'team' ? req.scopeId === userTeamId : req.scopeType === 'user';
   }
 
   function openDrawer(mode: 'request' | 'emergency') {
@@ -117,11 +136,7 @@ export function TopUpsPage({
     );
     setAmountUsd(mode === 'emergency' ? '200' : '125');
     setDurationDays('7');
-    setJustification(
-      mode === 'emergency'
-        ? 'Emergency Ops override to unblock production incident triage'
-        : 'Temporary headroom needed for release sprint agentic refactoring',
-    );
+    setJustification('');
     setFormError(null);
   }
 
@@ -130,7 +145,6 @@ export function TopUpsPage({
     try {
       await decideTopUp(req.requestId, {
         decision,
-        approverEmail: operatorEmail || 'finops-approver@company.example.com',
         decisionNote:
           decisionNotes[req.requestId]?.trim() ||
           (decision === 'approved'
@@ -148,6 +162,7 @@ export function TopUpsPage({
             ? `Temporary cap extended for ${req.durationDays}d and synced to gateway immediately.`
             : 'Request closed without modifying budget ceiling.',
       });
+      onDecided?.();
       await loadData(true);
     } catch (err) {
       pushToast({
@@ -179,13 +194,13 @@ export function TopUpsPage({
           amountUsd: parsedUsd,
           durationDays: parsedDays,
           reason: justification.trim(),
-          operatorEmail: operatorEmail || 'ops-oncall@company.example.com',
         });
         pushToast({
           variant: 'success',
           title: 'Emergency Ops Top-Up activated',
           description: `Added +${formatCurrency(parsedUsd, 2)} for ${parsedDays}d immediately.`,
         });
+        onDecided?.();
       } else {
         const reqScopeType: TopUpScopeType =
           scopeSelection.scopeType === 'org'
@@ -213,32 +228,17 @@ export function TopUpsPage({
     }
   }
 
-  const counts = useMemo(() => {
-    const map: Record<TopUpStatus, number> = {
-      pending: 0,
-      approved: 0,
-      rejected: 0,
-      expired: 0,
-    };
-    for (const r of requests) map[r.status] = (map[r.status] ?? 0) + 1;
-    return map;
-  }, [requests]);
-
-  const filtered = useMemo(() => {
-    if (activeTab === 'all') return requests;
-    return requests.filter((r) => r.status === activeTab);
-  }, [requests, activeTab]);
-
   if (loading && requests.length === 0) return <LoadingLedger rows={5} />;
   if (error && requests.length === 0) {
     return <ErrorBanner message={error} onRetry={() => void loadData(false)} />;
   }
 
-  const tabs: Array<{ id: TabFilter; label: string; count: number }> = [
-    { id: 'pending', label: 'Pending', count: counts.pending },
-    { id: 'approved', label: 'Approved', count: counts.approved },
-    { id: 'rejected', label: 'Rejected', count: counts.rejected },
-    { id: 'all', label: 'All History', count: requests.length },
+  const tabs: Array<{ id: TabFilter; label: string; badge?: number }> = [
+    { id: 'pending', label: 'Pending', badge: pendingTotal },
+    { id: 'approved', label: 'Approved' },
+    { id: 'rejected', label: 'Rejected' },
+    { id: 'expired', label: 'Expired' },
+    { id: 'all', label: 'All History' },
   ];
 
   return (
@@ -258,7 +258,10 @@ export function TopUpsPage({
               data-testid={`topups-tab-${tab.id}`}
               role="tab"
               aria-selected={activeTab === tab.id}
-              onClick={() => setActiveTab(tab.id)}
+              onClick={() => {
+                setActiveTab(tab.id);
+                setPage(1);
+              }}
               className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
                 activeTab === tab.id
                   ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
@@ -266,9 +269,11 @@ export function TopUpsPage({
               }`}
             >
               {tab.label}
-              <span className="ml-1.5 font-mono-tabular text-[11px] text-ink-muted">
-                {tab.count}
-              </span>
+              {tab.badge !== undefined ? (
+                <span className="ml-1.5 font-mono-tabular text-[11px] text-ink-muted">
+                  {tab.badge}
+                </span>
+              ) : null}
             </button>
           ))}
         </div>
@@ -310,14 +315,15 @@ export function TopUpsPage({
 
       {/* Queue Ledger */}
       <section className="ledger-surface overflow-hidden">
-        {filtered.length === 0 ? (
+        {requests.length === 0 ? (
           <EmptyState
             title={`No ${activeTab === 'all' ? '' : activeTab} top-up requests`}
             description="Submit a new quota request or apply an immediate Ops emergency override when a developer or team hits 100%."
           />
         ) : (
+          <>
           <div className="divide-y divide-border">
-            {filtered.map((req) => (
+            {requests.map((req) => (
               <article
                 key={req.requestId}
                 data-testid={`topup-row-${req.requestId}`}
@@ -403,6 +409,21 @@ export function TopUpsPage({
               </article>
             ))}
           </div>
+          {total > pageSize || page > 1 ? (
+            <PaginationBar
+              page={page}
+              pageSize={pageSize}
+              total={total}
+              totalPages={totalPages}
+              itemLabel="requests"
+              onPageChange={setPage}
+              onPageSizeChange={(sz) => {
+                setPageSize(sz);
+                setPage(1);
+              }}
+            />
+          ) : null}
+          </>
         )}
       </section>
 
@@ -521,6 +542,11 @@ export function TopUpsPage({
               rows={3}
               required
               minLength={5}
+              placeholder={
+                drawerMode === 'emergency'
+                  ? 'e.g. Incident triage override — explain why immediate headroom is needed'
+                  : 'e.g. Release sprint refactoring quota increase'
+              }
               value={justification}
               onChange={(e) => setJustification(e.target.value)}
               className="ledger-input resize-none"

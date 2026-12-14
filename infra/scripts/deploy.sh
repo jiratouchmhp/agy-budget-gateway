@@ -141,7 +141,7 @@ Deployment Options:
   --portal-url <URL>              Optional custom HTTPS Admin Console URL (default: empty in multi_device
                                   so Terraform derives deterministic *.run.app URL).
   --oidc-enforce <true|false>     Enforce cryptographic OIDC verification on Control Plane
-                                  (default: false in pilot, true in ha_prod).
+                                  (default: true for gcp_identity & oidc_sso; false for local_pilot).
   --enable-test-vm                Opt-in to provision a private no-public-IP IAP test VM (default: false).
   --skip-build                    Skip Cloud Build and reuse existing immutable @sha256 image digests in Artifact Registry.
   --yes, -y                       Skip interactive pause and run `terraform apply -auto-approve`.
@@ -365,11 +365,13 @@ if [[ "${SIZING}" != "pilot" && "${SIZING}" != "ha_prod" ]]; then
 fi
 
 if [[ -z "${OIDC_ENFORCE}" ]]; then
-  if [[ "${SIZING}" == "ha_prod" ]]; then
+  if [[ "${AUTH_MODE}" == "gcp_identity" || "${AUTH_MODE}" == "oidc_sso" || "${SIZING}" == "ha_prod" ]]; then
     OIDC_ENFORCE="true"
   else
     OIDC_ENFORCE="false"
   fi
+elif [[ "${OIDC_ENFORCE}" == "false" && ( "${AUTH_MODE}" == "gcp_identity" || "${AUTH_MODE}" == "oidc_sso" ) ]]; then
+  echo "  [WARN] --oidc-enforce false overrides default cryptographic JWT verification for ${AUTH_MODE}. Use only for temporary debugging." >&2
 fi
 
 if [[ "${OIDC_ENFORCE}" != "true" && "${OIDC_ENFORCE}" != "false" ]]; then

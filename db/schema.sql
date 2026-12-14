@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS budget_policies (
     scope_type              TEXT NOT NULL CHECK (scope_type IN ('org', 'bu', 'team', 'user')),
     scope_id                TEXT NOT NULL, -- org_id, bu_id, team_id, or user_id::text
     monthly_usd_limit       NUMERIC(12, 4) NOT NULL CHECK (monthly_usd_limit >= 0),
+    monthly_uncapped        BOOLEAN NOT NULL DEFAULT FALSE,
     daily_usd_limit         NUMERIC(12, 4), -- Primarily used as per-user runaway agent loop guardrail
     alert_pct_1             INT NOT NULL DEFAULT 70 CHECK (alert_pct_1 BETWEEN 1 AND 100),
     alert_pct_2             INT NOT NULL DEFAULT 85 CHECK (alert_pct_2 BETWEEN 1 AND 100),
@@ -116,14 +117,15 @@ CREATE TABLE IF NOT EXISTS budget_policies (
         "gpt-6.2-sol": "gemini-4-hydrogen",
         "grok-4.7": "gemini-4-hydrogen"
     }'::jsonb,
-    temp_topup_usd          NUMERIC(12, 4) NOT NULL DEFAULT 0,
-    temp_topup_expires_at   TIMESTAMPTZ,
-    reset_timezone          TEXT NOT NULL DEFAULT 'UTC',
-    tpm_limit               INT,          -- Optional LiteLLM OSS native tokens-per-minute limit (team/user)
-    rpm_limit               INT,          -- Optional LiteLLM OSS native requests-per-minute limit (team/user)
-    max_parallel_requests   INT,          -- Optional LiteLLM OSS native max concurrent requests (team/user)
-    updated_by              TEXT,
-    updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    temp_topup_usd            NUMERIC(12, 4) NOT NULL DEFAULT 0,
+    temp_topup_expires_at     TIMESTAMPTZ,
+    active_topup_grants_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    reset_timezone            TEXT NOT NULL DEFAULT 'UTC',
+    tpm_limit                 INT,          -- Optional LiteLLM OSS native tokens-per-minute limit (team/user)
+    rpm_limit                 INT,          -- Optional LiteLLM OSS native requests-per-minute limit (team/user)
+    max_parallel_requests     INT,          -- Optional LiteLLM OSS native max concurrent requests (team/user)
+    updated_by                TEXT,
+    updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (scope_type, scope_id)
 );
 
@@ -156,9 +158,12 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     default_reset_timezone       TEXT NOT NULL DEFAULT 'UTC',
     gateway_public_host          TEXT NOT NULL,
     control_plane_host           TEXT NOT NULL,
-    prompt_audit_retention_days  INT NOT NULL DEFAULT 90,
-    auto_downgrade_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
-    bq_billing_export_table      TEXT,
+    prompt_audit_retention_days     INT NOT NULL DEFAULT 90,
+    auto_downgrade_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
+    allow_phase1_static_keys        BOOLEAN NOT NULL DEFAULT TRUE,
+    default_user_monthly_usd_limit  NUMERIC(12, 4) NOT NULL DEFAULT 100,
+    default_user_daily_usd_limit    NUMERIC(12, 4) DEFAULT 25,
+    bq_billing_export_table         TEXT,
     bq_agy_vertex_direct_table   TEXT,
     bq_agy_vertex_audit_table    TEXT,
     updated_by                   TEXT,
@@ -286,6 +291,20 @@ CREATE TABLE IF NOT EXISTS budget_alerts (
     acknowledged         BOOLEAN NOT NULL DEFAULT FALSE
 );
 
+-- 12. Append-Only Administrative Audit Trail
+CREATE TABLE IF NOT EXISTS admin_audit_events (
+    audit_id      TEXT PRIMARY KEY,
+    event_ts      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    actor_email   TEXT NOT NULL,
+    actor_role    TEXT NOT NULL,
+    action        TEXT NOT NULL,
+    target_type   TEXT NOT NULL,
+    target_id     TEXT NOT NULL,
+    summary       TEXT NOT NULL,
+    before_json   TEXT,
+    after_json    TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_pg_finops_ts ON finops_events (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_user_ts ON finops_events (user_id, event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_team_ts ON finops_events (team_id, event_ts DESC);
@@ -294,4 +313,5 @@ CREATE INDEX IF NOT EXISTS idx_pg_finops_org_ts ON finops_events (org_id, event_
 CREATE INDEX IF NOT EXISTS idx_pg_soc_ts ON soc_audit_events (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
 CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_ts ON admin_audit_events (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_issued_keys_active ON issued_keys (user_id) WHERE revoked_at IS NULL;

@@ -215,7 +215,7 @@ if [[ -z "${MODEL_ARMOR_LOCATION}" ]]; then
 fi
 
 [[ -n "${PROJECT_ID}" ]] || { echo "ERROR: --project <GCP_PROJECT_ID> is required." >&2; exit 1; }
-[[ "${ENV_NAME}" =~ ^[a-z_][a-z0-9_-]{0,19}$ ]] || { echo "ERROR: Invalid --env '${ENV_NAME}' (use lowercase letters, digits, hyphens, or underscores)." >&2; exit 1; }
+[[ "${ENV_NAME}" =~ ^[a-z][a-z0-9-]{0,14}$ ]] || { echo "ERROR: Invalid --env '${ENV_NAME}' (must start with a lowercase letter, contain only lowercase letters, digits, or hyphens, max 15 chars)." >&2; exit 1; }
 [[ "${AUTH_MODE}" =~ ^(gcp_identity|oidc_sso|local_pilot|self_serve)$ ]] || { echo "ERROR: Invalid --auth-mode '${AUTH_MODE}'." >&2; exit 1; }
 [[ "${SIZING}" =~ ^(pilot|ha_prod)$ ]] || { echo "ERROR: Invalid --sizing '${SIZING}'." >&2; exit 1; }
 [[ "${ACCESS_MODE}" =~ ^(multi_device|internal_vpc)$ ]] || { echo "ERROR: Invalid --access-mode '${ACCESS_MODE}'." >&2; exit 1; }

@@ -95,7 +95,7 @@ To expose `multi_device` endpoints on corporate hostnames (such as `https://agy-
 
 1. Place a Global External Application Load Balancer with Serverless NEGs in front of both Cloud Run services using Google-managed TLS certificates.
 2. Attach a Google Cloud Armor security policy to the Gateway backend service (for example, rate limiting or corporate egress IP allowlisting).
-3. Set `GATEWAY_URL` and `PORTAL_URL` in `environments/<env>/deploy.env` and re-run `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env --skip-build` so CORS allowlists, OIDC redirect URIs, MDM configs, and HTTP 429 `/topup` links use your custom hostnames.
+3. Set `GATEWAY_URL` and `PORTAL_URL` in `environments/<env>/deploy.env` and re-run `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env --skip-build` so CORS allowlists, OIDC redirect URIs, MDM configs, and HTTP 429 `/?mode=portal&action=topup` links use your custom hostnames.
 
 ### GCP organization policies
 
@@ -114,11 +114,11 @@ The Terraform modules deploy under strict enterprise org policies without except
 
 Pre-call `CHECK_AND_RESERVE` evaluates five scopes from narrowest to broadest:
 
-1. `user_daily` (`YYYY-MM-DD` UTC) — stops runaway agent loops before monthly quota drains
-2. `user_monthly` (`YYYY-MM` UTC)
-3. `team_monthly` (`YYYY-MM` UTC)
-4. `bu_monthly` (`YYYY-MM` UTC)
-5. `org_monthly` (`YYYY-MM` UTC)
+1. `user_daily` (`YYYY-MM-DD` in org reset timezone) — stops runaway agent loops before monthly quota drains
+2. `user_monthly` (`YYYY-MM` in org reset timezone)
+3. `team_monthly` (`YYYY-MM` in org reset timezone)
+4. `bu_monthly` (`YYYY-MM` in org reset timezone)
+5. `org_monthly` (`YYYY-MM` in org reset timezone)
 
 Instead of `INCRBY`/`DECRBY` counters that leak budget when a worker crashes mid-stream, inflight reservations live in per-scope Redis Sorted Sets (`agy:inflight:<scope>:<entity_id>:<period>:z`). Each member is `<request_id>:<est_micro>` scored by expiration epoch (`now + 3600s` and `$0.25` default reservation).
 
@@ -126,7 +126,7 @@ Each pre-call purges expired members, sums `projected = spend + inflight + est_m
 
 - **70% (`alert_pct_1`) and 85% (`alert_pct_2`):** Request proceeds. `SET NX EX` dedup keys (`agy:alerted:*`) ensure each threshold emits one alert to Pub/Sub and Redis `agy:alerts:recent`.
 - **90% (`downgrade_pct`):** When `autoDowngradeEnabled` is true, Pro and Frontier models downgrade to `gemini-4-hydrogen` (or the model's configured downgrade target) and return `X-AGY-Budget-Action: downgraded`, `X-AGY-Served-Model`, and `X-AGY-Triggered-Scope`. Economy floor models (`gemini-4-hydrogen`, `claude-haiku-5-5`) are never downgraded.
-- **100% (`hard_stop_pct`):** Short-circuits before calling Vertex AI and returns HTTP 429 citing the triggered scope, utilization percentage, and `<CONTROL_PLANE_PORTAL_URL>/topup`.
+- **100% (`hard_stop_pct`):** Short-circuits before calling Vertex AI and returns HTTP 429 citing the triggered scope, utilization percentage, and `<CONTROL_PLANE_PORTAL_URL>/?mode=portal&action=topup`. Setting a monthly cap to `$0` (without checking **Uncapped**) acts as an immediate hard-stop freeze.
 
 Post-call `SETTLE` removes the exact `<request_id>` member from all five ZSETs and increments `agy:spend:*` by actual token cost (or `0` on failure/cancellation). `HierarchicalBudgetCallback` reloads the Lua script automatically on `NOSCRIPT` errors and fails closed with HTTP 503 if Memorystore is unreachable (`BUDGET_FAIL_OPEN=false`).
 
@@ -136,7 +136,7 @@ When an admin updates budgets, model pricing, or guardrail settings in PostgreSQ
 
 - `agy:policy:<scope>:<entity_id>` (and `agy:policy:user_daily:<user_id>`): Limits, active temporary top-ups, and threshold percentages.
 - `agy:model:<model_id>`: Per-1M token rates, long-context thresholds and multipliers, enablement flag, and `downgrade_target_model_id`.
-- `agy:ops:settings`: `model_armor_mode`, `auto_downgrade_enabled`, `fail_closed_on_redis_error`, `slack_webhook_url`, and `teams_webhook_url`.
+- `agy:ops:settings`: `model_armor_mode`, `model_armor_template_id`, `auto_downgrade_enabled`, `fail_closed_on_redis_error`, `allow_phase1_static_keys`, `default_reset_timezone`, `slack_webhook_url`, and `teams_webhook_url`.
 - `agy:alerts:recent` and `agy:alerts:acked`: Recent threshold alerts written by the Gateway (`LTRIM 0 199`) and operator acknowledgement state (90-day TTL).
 
 Running Gateway workers cache `agy:model:*` and `agy:ops:settings` for 15 seconds in memory, so pricing and guardrail updates apply without restarting Cloud Run.

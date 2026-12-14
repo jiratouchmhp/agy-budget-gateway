@@ -15,36 +15,28 @@ export interface PolicyTarget {
   policy: BudgetPolicy;
   monthlySpendUsd: number;
   activeTopupUsd: number;
+  parentLimitUsd?: number | null;
 }
 
 interface PolicyDrawerProps {
   target: PolicyTarget | null;
   models: ModelCatalogEntry[];
+  orgTimezone?: string;
   operatorEmail?: string | null;
   onClose: () => void;
   onSaved: () => void;
 }
 
-const TIMEZONES = [
-  'UTC',
-  'America/New_York',
-  'America/Los_Angeles',
-  'Europe/London',
-  'Europe/Berlin',
-  'Asia/Singapore',
-  'Asia/Tokyo',
-  'Asia/Bangkok',
-];
-
 export function PolicyDrawer({
   target,
   models,
-  operatorEmail = null,
+  orgTimezone = 'UTC',
   onClose,
   onSaved,
 }: PolicyDrawerProps) {
   const { pushToast } = useToast();
   const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('0');
+  const [monthlyUncapped, setMonthlyUncapped] = useState(false);
   const [dailyUsdLimit, setDailyUsdLimit] = useState('');
   const [alertPct1, setAlertPct1] = useState('70');
   const [alertPct2, setAlertPct2] = useState('85');
@@ -53,7 +45,6 @@ export function PolicyDrawer({
   const [tpmLimit, setTpmLimit] = useState('');
   const [rpmLimit, setRpmLimit] = useState('');
   const [maxParallelRequests, setMaxParallelRequests] = useState('');
-  const [resetTimezone, setResetTimezone] = useState('UTC');
   const [downgradeMap, setDowngradeMap] = useState<Record<string, string>>({});
   const [showAdvancedMap, setShowAdvancedMap] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -62,6 +53,7 @@ export function PolicyDrawer({
   useEffect(() => {
     if (!target) return;
     setMonthlyUsdLimit(String(target.policy.monthlyUsdLimit));
+    setMonthlyUncapped(Boolean(target.policy.monthlyUncapped));
     setDailyUsdLimit(
       target.scopeType === 'user' &&
         target.policy.dailyUsdLimit !== null &&
@@ -89,7 +81,6 @@ export function PolicyDrawer({
         ? String(target.policy.maxParallelRequests)
         : '',
     );
-    setResetTimezone(target.policy.resetTimezone || 'UTC');
     setDowngradeMap({
       ...DEFAULT_DOWNGRADE_MAP,
       ...(target.policy.downgradeMap ?? {}),
@@ -114,13 +105,22 @@ export function PolicyDrawer({
   }, [models]);
 
   const parsedMonthly = Number(monthlyUsdLimit);
-  const previewEffectiveLimit =
-    (Number.isFinite(parsedMonthly) && parsedMonthly > 0 ? parsedMonthly : 0) +
-    (target?.activeTopupUsd ?? 0);
-  const previewPct =
-    previewEffectiveLimit > 0
+  const previewEffectiveLimit = monthlyUncapped
+    ? 0
+    : (Number.isFinite(parsedMonthly) && parsedMonthly > 0 ? parsedMonthly : 0) +
+      (target?.activeTopupUsd ?? 0);
+  const previewPct = monthlyUncapped
+    ? 0
+    : previewEffectiveLimit > 0
       ? Number((((target?.monthlySpendUsd ?? 0) / previewEffectiveLimit) * 100).toFixed(1))
-      : 0;
+      : 100;
+  const exceedsParent =
+    !monthlyUncapped &&
+    target?.parentLimitUsd !== null &&
+    target?.parentLimitUsd !== undefined &&
+    target.parentLimitUsd > 0 &&
+    Number.isFinite(parsedMonthly) &&
+    parsedMonthly > target.parentLimitUsd;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -170,25 +170,31 @@ export function PolicyDrawer({
     setSaving(true);
     try {
       await upsertBudgetPolicy(target.scopeType, target.scopeId, {
-        monthlyUsdLimit: mLimit,
+        monthlyUsdLimit: monthlyUncapped ? 0 : mLimit,
+        monthlyUncapped,
         dailyUsdLimit: dLimit,
         alertPct1: Math.round(a1),
         alertPct2: Math.round(a2),
         downgradePct: Math.round(dg),
         hardStopPct: Math.round(hs),
         downgradeMap,
-        resetTimezone,
+        resetTimezone: orgTimezone,
         tpmLimit: parsedTpm,
         rpmLimit: parsedRpm,
         maxParallelRequests: parsedParallel,
-        updatedBy: operatorEmail || 'ops-console',
       });
       pushToast({
         variant: 'success',
         title: `Budget policy saved for ${target.scopeName}`,
-        description: `Monthly ceiling ${formatCurrency(mLimit, 2)}${
-          dLimit !== null ? ` · Daily cap ${formatCurrency(dLimit, 2)}` : ''
-        }${parsedTpm || parsedRpm ? ' · LiteLLM TPM/RPM synced' : ''}.`,
+        description: `${
+          monthlyUncapped
+            ? 'Uncapped at this scope'
+            : mLimit === 0
+              ? 'Frozen ($0 hard stop)'
+              : `Monthly ceiling ${formatCurrency(mLimit, 2)}`
+        }${dLimit !== null ? ` · Daily cap ${formatCurrency(dLimit, 2)}` : ''}${
+          parsedTpm || parsedRpm ? ' · LiteLLM TPM/RPM synced' : ''
+        }.`,
       });
       onSaved();
       onClose();
@@ -244,8 +250,11 @@ export function PolicyDrawer({
                 Projected Monthly Utilization
               </span>
               <span className="font-mono-tabular text-xs font-semibold text-ink-primary">
-                {formatCurrency(target.monthlySpendUsd, 2)} / {formatCurrency(previewEffectiveLimit, 2)}{' '}
-                ({previewPct.toFixed(1)}%)
+                {monthlyUncapped
+                  ? `${formatCurrency(target.monthlySpendUsd, 2)} · Uncapped at this scope`
+                  : previewEffectiveLimit === 0
+                    ? `${formatCurrency(target.monthlySpendUsd, 2)} / $0.00 (Hard-stop freeze)`
+                    : `${formatCurrency(target.monthlySpendUsd, 2)} / ${formatCurrency(previewEffectiveLimit, 2)} (${previewPct.toFixed(1)}%)`}
               </span>
             </div>
             <div className="mt-2.5">
@@ -323,23 +332,44 @@ export function PolicyDrawer({
 
             <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
               <div>
-                <label htmlFor="policy-monthly-limit" className="ledger-label">
-                  Monthly Ceiling (USD)
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="policy-monthly-limit" className="ledger-label">
+                    Monthly Ceiling (USD)
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-mid">
+                    <input
+                      id="policy-monthly-uncapped"
+                      type="checkbox"
+                      checked={monthlyUncapped}
+                      onChange={(e) => setMonthlyUncapped(e.target.checked)}
+                      className="rounded border-line accent-plot"
+                    />
+                    Uncapped
+                  </label>
+                </div>
                 <input
                   id="policy-monthly-limit"
                   data-testid="policy-monthly-limit"
                   type="number"
                   step="0.01"
                   min="0"
-                  required
-                  value={monthlyUsdLimit}
+                  required={!monthlyUncapped}
+                  disabled={monthlyUncapped}
+                  value={monthlyUncapped ? '' : monthlyUsdLimit}
+                  placeholder={monthlyUncapped ? 'No cap at this scope' : '0.00'}
                   onChange={(e) => setMonthlyUsdLimit(e.target.value)}
-                  className="ledger-input font-mono-tabular"
+                  className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
                 />
                 <p className="ledger-hint">
-                  Enforced in USD (not raw tokens) because Output/Thinking tokens cost up to 500× more than Cached Input.
+                  {monthlyUncapped
+                    ? 'No monthly ceiling at this level — parent & child ceilings remain active.'
+                    : 'Set $0 to freeze this scope immediately (100% hard stop). Check Uncapped to inherit parent caps only.'}
                 </p>
+                {exceedsParent ? (
+                  <p className="mt-1.5 rounded-md border border-status-alert-border bg-status-alert-bg/60 px-2.5 py-1.5 text-[11px] text-status-alert">
+                    Child cap exceeds parent ceiling ({formatCurrency(target.parentLimitUsd ?? 0, 0)}) — requests will still stop at the parent cap.
+                  </p>
+                ) : null}
               </div>
 
               {target.scopeType === 'user' ? (
@@ -613,26 +643,19 @@ export function PolicyDrawer({
             ) : null}
           </section>
 
-          {/* Billing Period Timezone */}
-          <section className="border-t border-border pt-5">
-            <label
-              htmlFor="policy-timezone"
-              className="mb-1.5 block text-xs font-medium text-ink-secondary"
-            >
-              Billing Reset Timezone
-            </label>
-            <select
-              id="policy-timezone"
-              value={resetTimezone}
-              onChange={(e) => setResetTimezone(e.target.value)}
-              className="ledger-input font-mono-tabular"
-            >
-              {TIMEZONES.map((tz) => (
-                <option key={tz} value={tz}>
-                  {tz}
-                </option>
-              ))}
-            </select>
+          {/* Org-Wide Billing Reset Timezone (Read-Only Alignment) */}
+          <section className="rounded-lg border border-border bg-surface-subtle/50 px-3.5 py-2.5 text-xs text-ink-secondary">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium text-ink-primary">Billing Cycle Reset</span>
+              <code className="font-mono-tabular text-[11.5px] text-ink-primary">
+                00:00 {orgTimezone}
+              </code>
+            </div>
+            <p className="mt-1 text-[11px] text-ink-muted">
+              Daily and monthly budget counters reset consistently across the organization in{' '}
+              <code className="font-mono-tabular">{orgTimezone}</code>. Change org-wide under{' '}
+              <strong>Gateway → Guardrails &amp; MDM</strong>.
+            </p>
           </section>
         </form>
       ) : null}

@@ -44,7 +44,23 @@ import re
 import tempfile
 import time
 import uuid
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment]
 from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple
+
+
+def _resolve_org_tz(tz_name: Optional[str]) -> dt.tzinfo:
+    """Resolve an IANA timezone name (from agy:ops:settings) safely, falling back to UTC."""
+    cleaned = (tz_name or "").strip()
+    if not cleaned or cleaned.upper() == "UTC" or ZoneInfo is None:
+        return dt.timezone.utc
+    try:
+        return ZoneInfo(cleaned)
+    except Exception:
+        logger.warning("Invalid default_reset_timezone '%s'; falling back to UTC", cleaned)
+        return dt.timezone.utc
 from urllib.parse import urlparse
 
 from fastapi import HTTPException
@@ -569,8 +585,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         self._ops_cache: Optional[Tuple[float, Dict[str, str]]] = None
         self._config_cache_ttl_sec: float = DEFAULT_CONFIG_CACHE_TTL_SEC
 
-    async def _get_model_armor_mode(self) -> str:
-        """Read live `model_armor_mode` from Redis `agy:ops:settings` (15s TTL cache)."""
+    async def _get_live_ops_settings(self) -> Dict[str, str]:
+        """Read live `agy:ops:settings` hash from Redis (15s TTL cache)."""
         ops: Dict[str, str] = {}
         if self._redis is not None:
             now_mono = time.monotonic()
@@ -593,24 +609,38 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 or bool(os.getenv("REDIS_HOST", "").strip())
             ):
                 ops = await budget_cb._get_ops_settings()
+        return ops
 
+    async def _get_model_armor_mode(self) -> str:
+        """Read live `model_armor_mode` from Redis `agy:ops:settings` (15s TTL cache)."""
+        ops = await self._get_live_ops_settings()
         mode = str(ops.get("model_armor_mode", "enforce_mask")).strip().lower()
         if mode in ("disabled", "observe_only", "enforce_mask"):
             return mode
         return "enforce_mask"
 
-    def _is_configured(self) -> bool:
-        return bool(self._enabled and self._project_id and self._template_id)
+    async def _get_effective_template_id(self) -> str:
+        """Read live `model_armor_template_id` from Redis `agy:ops:settings`, falling back to env var."""
+        ops = await self._get_live_ops_settings()
+        live_tpl = str(ops.get("model_armor_template_id", "") or "").strip()
+        return live_tpl or self._template_id
 
-    def _endpoint_url(self, method: str) -> str:
+    def _is_configured(self, template_override: Optional[str] = None) -> bool:
+        tpl = (template_override if template_override is not None else self._template_id).strip()
+        return bool(self._enabled and self._project_id and tpl)
+
+    def _endpoint_url(self, method: str, template_override: Optional[str] = None) -> str:
         loc = self._location or "asia-southeast1"
+        tpl = (template_override if template_override is not None else self._template_id).strip()
         if loc == "global":
             host = "https://modelarmor.googleapis.com"
         else:
             host = f"https://modelarmor.{loc}.rep.googleapis.com"
+        if tpl.startswith("projects/"):
+            return f"{host}/v1/{tpl}:{method}"
         return (
             f"{host}/v1/projects/{self._project_id}/locations/{loc}"
-            f"/templates/{self._template_id}:{method}"
+            f"/templates/{tpl}:{method}"
         )
 
     @staticmethod
@@ -672,8 +702,9 @@ class NativeGenAIModelArmorCallback(CustomLogger):
     async def _call_model_armor(self, method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         token = await self._get_access_token()
         client = await self._get_http_client()
+        template_id = await self._get_effective_template_id()
         resp = await client.post(
-            self._endpoint_url(method),
+            self._endpoint_url(method, template_id),
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
@@ -903,7 +934,10 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         call_type: str,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        if not self._is_configured() or not self._is_native_genai_request(data, call_type):
+        if not self._is_native_genai_request(data, call_type):
+            return data
+        effective_tpl = await self._get_effective_template_id()
+        if not self._is_configured(effective_tpl):
             return data
 
         mode = await self._get_model_armor_mode()
@@ -1037,7 +1071,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         response: Any,
         **kwargs: Any,
     ) -> Any:
-        if not self._is_configured():
+        effective_tpl = await self._get_effective_template_id()
+        if not self._is_configured(effective_tpl):
             return response
         if _safe_field(response, "candidates") is None:
             return response
@@ -1143,7 +1178,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         request_data: Dict[str, Any],
         **kwargs: Any,
     ) -> AsyncGenerator[Any, None]:
-        if not self._is_configured() or not self._is_native_genai_request(request_data):
+        effective_tpl = await self._get_effective_template_id()
+        if not self._is_configured(effective_tpl) or not self._is_native_genai_request(request_data):
             async for chunk in response:
                 yield chunk
             return
@@ -1699,9 +1735,11 @@ class HierarchicalBudgetCallback(CustomLogger):
     def _build_scope_keys(
         h: Dict[str, str],
         now_utc: dt.datetime,
+        org_tz: Optional[dt.tzinfo] = None,
     ) -> Tuple[List[str], List[str], List[str]]:
-        day = now_utc.strftime("%Y-%m-%d")
-        month = now_utc.strftime("%Y-%m")
+        local_dt = now_utc.astimezone(org_tz) if org_tz is not None else now_utc
+        day = local_dt.strftime("%Y-%m-%d")
+        month = local_dt.strftime("%Y-%m")
         scopes = [
             ("user_daily", f"{h['user_id']}:{day}", f"user_daily:{h['user_id']}"),
             ("user_monthly", f"{h['user_id']}:{month}", f"user:{h['user_id']}"),
@@ -1721,6 +1759,9 @@ class HierarchicalBudgetCallback(CustomLogger):
             labels.append(label)
             tags.append(tag)
         return keys, labels, tags
+
+    def _portal_topup_url(self) -> str:
+        return f"{self._portal_url.rstrip('/')}/?mode=portal&action=topup"
 
     def _publish_alerts_async(
         self,
@@ -1743,7 +1784,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "threshold_pct": int(pct_str),
                 "hierarchy": hierarchy,
                 "requested_model": model,
-                "topup_url": f"{self._portal_url}/topup",
+                "topup_url": self._portal_topup_url(),
             }
             try:
                 self._pubsub_client.publish(
@@ -1796,7 +1837,9 @@ class HierarchicalBudgetCallback(CustomLogger):
             str(ops_cfg.get("auto_downgrade_enabled", "true")).strip().lower() != "false"
         )
 
-        keys, labels, tags = self._build_scope_keys(hierarchy, now_utc)
+        org_tz_name = str(ops_cfg.get("default_reset_timezone", "UTC") or "UTC").strip()
+        org_tz = _resolve_org_tz(org_tz_name)
+        keys, labels, tags = self._build_scope_keys(hierarchy, now_utc, org_tz)
         request_id = str(uuid.uuid4())
 
         try:
@@ -1872,7 +1915,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 detail=(
                     f"Enterprise AI budget exhausted at scope '{triggered_scope}' "
                     f"({highest_pct}% used). Request a temporary top-up at "
-                    f"{self._portal_url}/topup"
+                    f"{self._portal_topup_url()}"
                 ),
             )
 
@@ -1921,10 +1964,33 @@ class HierarchicalBudgetCallback(CustomLogger):
             "reserved_micro_usd": self._est_reservation_micro_usd,
             "started_at_ms": int(time.time() * 1000),
             "now_iso": now_utc.isoformat(),
+            "org_tz": org_tz_name,
             "_settled": False,
         }
         _sync_metadata_key(data, "_agy_ctx", ctx)
         return data
+
+    async def async_post_call_streaming_iterator_hook(
+        self,
+        user_api_key_dict: Any,
+        response: Any,
+        request_data: Dict[str, Any],
+        **kwargs: Any,
+    ) -> AsyncGenerator[Any, None]:
+        """Release Redis inflight budget reservation immediately if a client cancels/disconnects mid-SSE stream."""
+        completed_normally = False
+        try:
+            async for chunk in response:
+                yield chunk
+            completed_normally = True
+        finally:
+            if not completed_normally:
+                ctx = _lookup_metadata_key(request_data, "_agy_ctx")
+                if isinstance(ctx, dict) and ctx and not ctx.get("_settled"):
+                    try:
+                        await asyncio.shield(self._settle_once(ctx, actual_micro_usd=0))
+                    except Exception:
+                        pass
 
     async def async_post_call_response_headers_hook(
         self,
@@ -2022,8 +2088,10 @@ class HierarchicalBudgetCallback(CustomLogger):
     async def _settle_redis(self, ctx: Dict[str, Any], actual_micro_usd: int) -> None:
         h = ctx["hierarchy"]
         now_utc = dt.datetime.fromisoformat(ctx["now_iso"])
-        day = now_utc.strftime("%Y-%m-%d")
-        month = now_utc.strftime("%Y-%m")
+        org_tz = _resolve_org_tz(ctx.get("org_tz"))
+        local_dt = now_utc.astimezone(org_tz)
+        day = local_dt.strftime("%Y-%m-%d")
+        month = local_dt.strftime("%Y-%m")
         pairs = [
             (
                 f"agy:spend:user_daily:{h['user_id']}:{day}",
@@ -2288,7 +2356,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         except Exception as exc:
             logger.exception("BigQuery FinOps audit insert failed: %s", exc)
 
-        # Sink 3: Plane B — SDP-sanitized SOC Prompt Audit record
+        # Sink 3: Plane B — SDP-sanitized SOC Prompt Audit record (NEVER store unredacted raw prompts)
         ma_state = _lookup_metadata_key(kwargs, "_agy_model_armor")
         if isinstance(ma_state, dict):
             verdict = str(ma_state.get("verdict") or "PASS")
@@ -2298,10 +2366,15 @@ class HierarchicalBudgetCallback(CustomLogger):
                 sanitized_text = self._extract_response_text(response_obj)
         else:
             guardrail_info = _lookup_metadata_key(kwargs, "applied_guardrails") or []
-            verdict = "MASKED" if guardrail_info else "PASS"
-            raw_prompt = kwargs.get("messages") or kwargs.get("contents") or []
-            sanitized_messages = [] if raw_prompt == "redacted-by-litellm" else raw_prompt
-            sanitized_text = self._extract_response_text(response_obj)
+            if guardrail_info:
+                verdict = "MASKED"
+                raw_prompt = kwargs.get("messages") or kwargs.get("contents") or []
+                sanitized_messages = [] if raw_prompt == "redacted-by-litellm" else raw_prompt
+                sanitized_text = self._extract_response_text(response_obj)
+            else:
+                verdict = "PASS"
+                sanitized_messages = ["[MODEL_ARMOR_DISABLED — raw prompt not logged]"]
+                sanitized_text = "[MODEL_ARMOR_DISABLED — raw response not logged]"
 
         try:
             await loop.run_in_executor(

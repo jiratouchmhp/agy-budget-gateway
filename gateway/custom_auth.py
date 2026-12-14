@@ -417,10 +417,26 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
             code=403,
         )
 
+    def _opt_positive_int(val: Any) -> Optional[int]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            n = int(val)
+            return n if n > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    tpm_limit = _opt_positive_int(record.get("tpm_limit"))
+    rpm_limit = _opt_positive_int(record.get("rpm_limit"))
+    max_parallel_requests = _opt_positive_int(record.get("max_parallel_requests"))
+
     return UserAPIKeyAuth(
         api_key=f"mtls:{fingerprint[:16]}",
         user_id=user_id,
         team_id=team_id,
+        tpm_limit=tpm_limit,
+        rpm_limit=rpm_limit,
+        max_parallel_requests=max_parallel_requests,
         metadata={
             "org_id": org_id,
             "bu_id": bu_id,

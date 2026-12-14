@@ -160,11 +160,16 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' && pathname.startsWith('/api/v1/logs/soc')) {
     return ['org_admin', 'bu_admin'];
   }
-  // Identity config, group mappings & ops guardrail settings (contains alert webhook URLs) require elevated admin roles
+  // Ops guardrail settings (contains webhook URLs) & Identity config/mappings:
+  // Read allowed for org_admin/bu_admin; write restricted strictly to org_admin (matches ROLE_PERMISSIONS_MATRIX).
   if (
     m === 'GET' &&
     (pathname.startsWith('/api/v1/identity') || pathname === '/api/v1/ops/settings')
   ) {
+    return ['org_admin', 'bu_admin'];
+  }
+  // Admin audit trail requires elevated admin roles
+  if (m === 'GET' && pathname.startsWith('/api/v1/logs/admin')) {
     return ['org_admin', 'bu_admin'];
   }
   // Executive Overview, full Org Hierarchy, FinOps Ledger, Traces & Org Alerts require Ops/Manager/FinOps roles
@@ -181,6 +186,17 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   }
   if (m === 'GET' || m === 'HEAD') {
     return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
+  }
+  // Platform-wide Identity provider config/mappings, Ops guardrail settings, and Phase 1 kill-switch are strictly org_admin
+  if (
+    pathname === '/api/v1/identity/config' ||
+    pathname.startsWith('/api/v1/identity/mappings') ||
+    pathname === '/api/v1/ops/settings' ||
+    pathname === '/api/v1/ops/revoke-phase1-keys' ||
+    pathname.startsWith('/api/v1/hierarchy/orgs') ||
+    pathname.startsWith('/api/v1/hierarchy/bus')
+  ) {
+    return ['org_admin'];
   }
   if (
     pathname.startsWith('/api/v1/hierarchy') ||
@@ -493,6 +509,40 @@ export async function buildApp(
             error: `Access denied: enterprise account is '${authUser.status}'`,
             code: 'USER_INACTIVE',
           });
+        }
+
+        // CSRF origin defense for cookie-authenticated state-changing requests
+        const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+        const cookies = parseCookieHeader(req.headers.cookie);
+        if (isMutating && Boolean(cookies[SESSION_COOKIE_NAME]) && !extractBearerToken(req)) {
+          const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+          if (fetchSite === 'cross-site') {
+            return reply.code(403).send({
+              error: 'Cross-site request blocked by CSRF policy.',
+              code: 'CSRF_ORIGIN_MISMATCH',
+            });
+          }
+          const rawOrigin = req.headers.origin;
+          const rawReferer = req.headers.referer;
+          const originHeader = (Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin)?.trim();
+          const refererHeader = (Array.isArray(rawReferer) ? rawReferer[0] : rawReferer)?.trim();
+          const candidateOrigin = originHeader
+            ? normalizeOrigin(originHeader)
+            : refererHeader
+              ? normalizeOrigin(refererHeader)
+              : null;
+          if (candidateOrigin) {
+            const derived = deriveRequestOrigin(req);
+            const okOrigin =
+              (derived !== null && candidateOrigin === derived) ||
+              (corsAllowlist !== null && corsAllowlist.has(candidateOrigin));
+            if (!okOrigin) {
+              return reply.code(403).send({
+                error: 'Cross-site request blocked by CSRF origin policy.',
+                code: 'CSRF_ORIGIN_MISMATCH',
+              });
+            }
+          }
         }
 
         const requiredRoles = getRequiredRolesForRoute(req.method, pathname);

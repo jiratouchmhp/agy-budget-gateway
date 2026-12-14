@@ -57,6 +57,7 @@ import {
   type OnboardingUserItemInput,
 } from '../api/client';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
+import { PaginationBar } from '../components/PaginationBar';
 import { StatusTag, UserStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
 import {
@@ -349,19 +350,54 @@ export function OnboardingWizardPage({
   const [completing, setCompleting] = useState(false);
   const [copiedPortalUrl, setCopiedPortalUrl] = useState(false);
   const [copiedCliCmd, setCopiedCliCmd] = useState(false);
-  const [workstationAuthMode, setWorkstationAuthMode] = useState<'mtls' | 'phase1'>('mtls');
+  const [workstationAuthMode, setWorkstationAuthMode] = useState<'mtls' | 'phase1'>('phase1');
   const [installOs, setInstallOs] = useState<'macos' | 'linux' | 'windows'>('macos');
   const [downloadingMdm, setDownloadingMdm] = useState(false);
+  // Step 4 scalable paginated users list (handles 1,000+ synced users smoothly)
+  const [step4UsersRes, setStep4UsersRes] = useState<Awaited<
+    ReturnType<typeof getPaginatedUsers>
+  > | null>(null);
+  const [step4UserSearch, setStep4UserSearch] = useState('');
+  const [step4UserPage, setStep4UserPage] = useState(1);
 
   useEffect(() => {
     document.title = `Step ${step} of 4: ${STEP_META[step - 1].shortLabel} — Antigravity Setup`;
   }, [step]);
 
+  const loadStep4Users = useCallback(async () => {
+    try {
+      const pageRes = await getPaginatedUsers({
+        q: step4UserSearch.trim() || undefined,
+        page: step4UserPage,
+        pageSize: 15,
+        sortBy: 'name_asc',
+      });
+      setStep4UsersRes(pageRes);
+      const map: Record<string, UserBudgetLookup> = {};
+      for (const user of pageRes.items) {
+        map[user.userId] = {
+          monthlyUsdLimit: user.effectiveLimitUsd,
+          dailyUsdLimit: user.dailyLimitUsd,
+        };
+      }
+      setUserBudgetsById((prev) => ({ ...prev, ...map }));
+    } catch {
+      // Non-fatal fallback
+    }
+  }, [step4UserSearch, step4UserPage]);
+
+  useEffect(() => {
+    if (step !== 4) return;
+    const t = window.setTimeout(() => {
+      void loadStep4Users();
+    }, 150);
+    return () => window.clearTimeout(t);
+  }, [step, loadStep4Users]);
   const loadUserBudgets = useCallback(async () => {
     try {
       const [tree, usersPage] = await Promise.all([
         getHierarchy({ includeUsers: false }),
-        getPaginatedUsers({ page: 1, pageSize: 100 }).catch(() => null),
+        getPaginatedUsers({ page: 1, pageSize: 25 }).catch(() => null),
       ]);
       const map: Record<string, UserBudgetLookup> = {};
       for (const org of tree.organizations) {
@@ -462,9 +498,11 @@ export function OnboardingWizardPage({
     if (res.opsSettings) {
       setBqBillingExportTable(res.opsSettings.bqBillingExportTable ?? '');
       setWorkstationAuthMode(
-        res.opsSettings.allowPhase1StaticKeys === false || res.capabilities?.mtlsEnabled
+        res.capabilities?.mtlsEnabled && res.opsSettings.allowPhase1StaticKeys === false
           ? 'mtls'
-          : 'phase1',
+          : res.capabilities?.mtlsEnabled
+            ? 'mtls'
+            : 'phase1',
       );
     }
   }, []);
@@ -813,7 +851,7 @@ export function OnboardingWizardPage({
         res.createdTeams.length > 0 ? ` · Created ${res.createdTeams.length} new team(s)` : '';
       pushToast({
         variant: 'success',
-        title: 'Step 2 saved & synced to Redis',
+        title: 'Step 2 saved & synced to gateway',
         description: `Updated ${res.syncedPoliciesCount} budget policies${createdSummary}.`,
       });
 
@@ -1001,6 +1039,7 @@ export function OnboardingWizardPage({
           : prev,
       );
       await loadUserBudgets();
+      await loadStep4Users();
       pushToast({
         variant: res.syncResult.actionRequired || res.syncResult.warning ? 'warning' : 'success',
         title:
@@ -1107,6 +1146,7 @@ export function OnboardingWizardPage({
       const refreshed = await getOnboardingStatus().catch(() => null);
       if (refreshed) hydrateFromStatus(refreshed, false);
       await loadUserBudgets();
+      await loadStep4Users();
     } catch (err) {
       setStepError(err instanceof Error ? err.message : 'Failed to provision users');
     } finally {
@@ -2645,6 +2685,14 @@ export function OnboardingWizardPage({
                         </div>
                       ) : null}
 
+                      {mappingRows.length > 0 && status?.completed ? (
+                        <div className="border-b border-border bg-status-alert-bg/45 px-5 py-2 text-[11.5px] text-ink-secondary">
+                          <strong className="font-semibold text-status-alert">Note:</strong> Saving
+                          this step replaces the existing group mapping list atomically — keep any
+                          rules you want to retain in the list below.
+                        </div>
+                      ) : null}
+
                       {mappingRows.length === 0 ? (
                         <div className="px-5 py-8 text-center text-xs text-ink-muted">
                           No IdP group mapping rules configured yet. Pick a discovered group above or
@@ -2836,10 +2884,10 @@ export function OnboardingWizardPage({
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-xs font-semibold text-ink-primary">
-                              JIT Auto-Enroll into Default Pilot Team as Developer
+                              Auto-Enroll on First Sign-In into Default Pilot Team (Developer)
                             </span>
                             <StatusTag
-                              label="JIT AUTO-ENROLL"
+                              label="AUTO-ENROLL"
                               tone={
                                 unmappedUserPolicy === 'jit_default_team' ? 'cobalt' : 'neutral'
                               }
@@ -2859,7 +2907,7 @@ export function OnboardingWizardPage({
                             htmlFor="onboarding-default-team"
                             className="mb-1.5 block text-xs font-medium text-ink-secondary"
                           >
-                            Default Pilot Team for JIT Auto-Enrollment
+                            Default Pilot Team for First-Time Auto-Enrollment
                           </label>
                           <select
                             id="onboarding-default-team"
@@ -2898,7 +2946,7 @@ export function OnboardingWizardPage({
 
                     <p className="text-xs leading-relaxed text-ink-secondary">
                       Platform administrators assign RBAC roles directly when creating accounts in
-                      Step 4 or inside <strong className="text-ink-primary">Budget Hierarchy</strong>.
+                      Step 4 or inside <strong className="text-ink-primary">Budgets → Structure</strong>.
                       {allowLocalSelfRegistration
                         ? ' Self-registered developers are always assigned the Developer role.'
                         : ' Developer self-registration is disabled; only administrator-provisioned accounts can sign in.'}
@@ -2980,7 +3028,7 @@ export function OnboardingWizardPage({
                           </div>
                           <p className="mt-0.5 text-xs text-ink-secondary">
                             Pulls real members from your mapped IdP groups, creates or updates
-                            their Team/Role assignments, and syncs default personal caps to Redis.
+                            their Team/Role assignments, and syncs default personal caps to the live gateway.
                           </p>
                         </div>
                       </div>
@@ -3141,22 +3189,35 @@ export function OnboardingWizardPage({
                   </section>
                 )}
 
-                {/* Live Table of Synced / Active Users with Mapped Team, Role & Budget Cap */}
+                {/* Live Paginated Table of Synced / Active Users (1,000+ User Ready) */}
                 <section className="ledger-surface overflow-hidden">
-                  <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
                     <div className="flex items-center gap-2">
                       <Users className="h-4 w-4 text-accent" />
                       <div>
                         <h3 className="text-[14px] font-semibold text-ink-primary">
                           {isStandalone
-                            ? `Active Accounts (${existingUsers.length})`
-                            : `Synced & Active Users (${existingUsers.length})`}
+                            ? `Active Accounts (${(status?.hierarchySummary?.activeUserCount ?? step4UsersRes?.facets.active ?? existingUsers.length).toLocaleString('en-US')})`
+                            : `Synced & Active Users (${(status?.hierarchySummary?.activeUserCount ?? step4UsersRes?.facets.active ?? existingUsers.length).toLocaleString('en-US')})`}
                         </h3>
                         <p className="text-xs text-ink-muted">
-                          Mapped Teams, RBAC roles, and active Redis personal budget caps.
+                          Mapped Teams, RBAC roles, and live personal budget caps
+                          {(status?.hierarchySummary?.offboardedUserCount ?? 0) > 0
+                            ? ` · ${status?.hierarchySummary?.offboardedUserCount} offboarded`
+                            : ''}.
                         </p>
                       </div>
                     </div>
+                    <input
+                      type="text"
+                      value={step4UserSearch}
+                      onChange={(e) => {
+                        setStep4UserSearch(e.target.value);
+                        setStep4UserPage(1);
+                      }}
+                      placeholder="Search users by name or email…"
+                      className="ledger-input h-8 w-56 text-xs"
+                    />
                   </div>
                   <div className="overflow-x-auto">
                     <table
@@ -3174,49 +3235,80 @@ export function OnboardingWizardPage({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border">
-                        {existingUsers.map((u) => {
-                          const cap = userBudgetsById[u.userId];
-                          return (
-                            <tr key={u.userId} className="hover:bg-surface-hover">
-                              <td className="px-3.5 py-2.5">
-                                <p className="font-semibold text-ink-primary">{u.displayName}</p>
-                                <p className="font-mono-tabular text-[11px] text-ink-muted">
-                                  {u.email}
-                                </p>
-                              </td>
-                              <td className="px-3.5 py-2.5 text-ink-secondary">
-                                {teamNameById.get(u.teamId) ?? u.teamId}
-                              </td>
-                              <td className="px-3.5 py-2.5">
-                                <StatusTag
-                                  label={formatRoleLabel(u.role)}
-                                  tone={u.role === 'org_admin' ? 'cobalt' : 'neutral'}
-                                />
-                              </td>
-                              <td className="px-3.5 py-2.5 font-mono-tabular text-[11.5px] text-ink-primary">
-                                {cap ? (
-                                  <>
-                                    {formatCurrency(cap.monthlyUsdLimit, 0)}/mo
-                                    {cap.dailyUsdLimit !== null
-                                      ? ` · ${formatCurrency(cap.dailyUsdLimit, 0)}/day`
-                                      : ''}
-                                  </>
-                                ) : (
-                                  <span className="text-ink-muted">Default</span>
-                                )}
-                              </td>
-                              <td className="px-3.5 py-2.5 text-ink-secondary">
-                                {formatIdpProviderLabel(u.idpProvider)}
-                              </td>
-                              <td className="px-3.5 py-2.5">
-                                <UserStatusTag status={u.status} />
-                              </td>
-                            </tr>
-                          );
-                        })}
+                        {(step4UsersRes
+                          ? step4UsersRes.items.map((item) => ({
+                              userId: item.userId,
+                              displayName: item.displayName,
+                              email: item.email,
+                              teamLabel: `${item.teamName} (${item.buName})`,
+                              role: item.role,
+                              monthlyUsdLimit: item.effectiveLimitUsd,
+                              dailyUsdLimit: item.dailyLimitUsd,
+                              idpProvider: item.idpProvider,
+                              status: item.userStatus,
+                            }))
+                          : existingUsers.map((u) => {
+                              const cap = userBudgetsById[u.userId];
+                              return {
+                                userId: u.userId,
+                                displayName: u.displayName,
+                                email: u.email,
+                                teamLabel: teamNameById.get(u.teamId) ?? u.teamId,
+                                role: u.role,
+                                monthlyUsdLimit: cap?.monthlyUsdLimit ?? null,
+                                dailyUsdLimit: cap?.dailyUsdLimit ?? null,
+                                idpProvider: u.idpProvider,
+                                status: u.status,
+                              };
+                            })
+                        ).map((u) => (
+                          <tr key={u.userId} className="hover:bg-surface-hover">
+                            <td className="px-3.5 py-2.5">
+                              <p className="font-semibold text-ink-primary">{u.displayName}</p>
+                              <p className="font-mono-tabular text-[11px] text-ink-muted">
+                                {u.email}
+                              </p>
+                            </td>
+                            <td className="px-3.5 py-2.5 text-ink-secondary">{u.teamLabel}</td>
+                            <td className="px-3.5 py-2.5">
+                              <StatusTag
+                                label={formatRoleLabel(u.role)}
+                                tone={u.role === 'org_admin' ? 'cobalt' : 'neutral'}
+                              />
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono-tabular text-[11.5px] text-ink-primary">
+                              {u.monthlyUsdLimit !== null ? (
+                                <>
+                                  {formatCurrency(u.monthlyUsdLimit, 0)}/mo
+                                  {u.dailyUsdLimit !== null
+                                    ? ` · ${formatCurrency(u.dailyUsdLimit, 0)}/day`
+                                    : ''}
+                                </>
+                              ) : (
+                                <span className="text-ink-muted">Default</span>
+                              )}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-ink-secondary">
+                              {formatIdpProviderLabel(u.idpProvider)}
+                            </td>
+                            <td className="px-3.5 py-2.5">
+                              <UserStatusTag status={u.status} />
+                            </td>
+                          </tr>
+                        ))}
                       </tbody>
                     </table>
                   </div>
+                  {step4UsersRes && (step4UsersRes.total > step4UsersRes.pageSize || step4UserPage > 1) ? (
+                    <PaginationBar
+                      page={step4UsersRes.page}
+                      pageSize={step4UsersRes.pageSize}
+                      total={step4UsersRes.total}
+                      totalPages={step4UsersRes.totalPages}
+                      itemLabel="users"
+                      onPageChange={setStep4UserPage}
+                    />
+                  ) : null}
                 </section>
 
                 {/* One-Time Bootstrap Admin Handoff (Non-IAP External IdP Modes) */}
@@ -3661,7 +3753,9 @@ export function OnboardingWizardPage({
                           Corporate mTLS Certificate
                         </span>
                         <span className="rounded-md bg-positive-soft px-2 py-0.5 text-[10.5px] font-semibold text-positive">
-                          Recommended
+                          {status?.capabilities?.mtlsEnabled
+                            ? 'Recommended'
+                            : 'Recommended once mTLS ALB is enabled'}
                         </span>
                       </div>
                       <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
@@ -3697,6 +3791,24 @@ export function OnboardingWizardPage({
                     </button>
                   </div>
 
+                  {workstationAuthMode === 'mtls' && status?.capabilities?.mtlsEnabled === false ? (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/60 p-3 text-xs text-status-alert"
+                    >
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <p className="leading-relaxed text-ink-secondary">
+                        <strong className="font-semibold text-status-alert">
+                          mTLS ALB not enabled yet:
+                        </strong>{' '}
+                        Activating with mTLS-only will disable Phase 1 key minting before the
+                        external mTLS Load Balancer is configured. For initial workstation testing,
+                        select <strong>Phase 1 Static Keys</strong> above and switch to mTLS later
+                        in <strong>Gateway → Guardrails &amp; MDM</strong>.
+                      </p>
+                    </div>
+                  ) : null}
+
                   {/* 1-Command OS Install & Downloadable MDM Bundle */}
                   {(() => {
                     const gwUrl =
@@ -3709,7 +3821,7 @@ export function OnboardingWizardPage({
                           : `# Testing / POC Only — run in PowerShell:\n.\\client\\setup\\setup_laptop_windows.ps1 -GatewayUrl "${gwUrl}" -ApiKey "<PASTE_PORTAL_KEY>"`
                         : isMtls
                           ? `# 1-command production mTLS install (macOS & Linux — zero API key, zero login):\nsudo bash client/setup/setup_laptop_unix.sh --mode mtls --gateway-url "${gwUrl}" --cert ./client.pem --key ./client.key`
-                          : agyCliSetupSnippet;
+                          : `# 1-command pilot testing install (macOS & Linux — zero sudo required):\nbash client/setup/setup_laptop_unix.sh --gateway-url "${gwUrl}" --api-key "<PASTE_PORTAL_KEY>"\n\n# Or configure CLI env vars manually:\n${agyCliSetupSnippet}`;
 
                     return (
                       <div className="overflow-hidden rounded-xl border border-border">

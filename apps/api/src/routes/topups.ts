@@ -5,21 +5,92 @@ import {
   EmergencyTopUpInputSchema,
   TopUpsQuerySchema,
   type BudgetPolicy,
+  type TopUpRequest,
+  type User,
 } from '@agy/shared';
-import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
+import {
+  getAuthenticatedUser,
+  parseOrReply,
+  recordAdminAudit,
+  resolveActorEmail,
+  type AppServices,
+} from './context.js';
 
 export function registerTopUpRoutes(app: FastifyInstance, services: AppServices): void {
-  // List Top-Up requests (developers only see their own requests)
+  // List Top-Up requests with role-scoped visibility, server-computed `canDecide`, and pagination
   app.get('/api/v1/topups', async (req, reply) => {
     const query = parseOrReply(TopUpsQuerySchema, req.query, reply);
     if (!query) return;
     const authUser = getAuthenticatedUser(req);
     const effectiveQuery =
       authUser && authUser.role === 'developer'
-        ? { ...query, requesterUserId: authUser.userId }
-        : query;
-    const topups = await services.repo.listTopUpRequests(effectiveQuery);
-    return { topups };
+        ? { status: query.status, scopeType: query.scopeType, requesterUserId: authUser.userId }
+        : { status: query.status, scopeType: query.scopeType, requesterUserId: query.requesterUserId };
+
+    const allRaw = await services.repo.listTopUpRequests(effectiveQuery);
+
+    let scoped: TopUpRequest[] = allRaw;
+    let userById: Map<string, User> | null = null;
+    let teamBuById: Map<string, string> | null = null;
+
+    if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
+      const [allUsers, allTeams] = await Promise.all([
+        services.repo.listUsers(),
+        services.repo.listTeams(),
+      ]);
+      userById = new Map(allUsers.map((u) => [u.userId, u]));
+      teamBuById = new Map(allTeams.map((t) => [t.teamId, t.buId]));
+
+      if (authUser.role === 'team_manager') {
+        scoped = allRaw.filter((t) => {
+          if (t.scopeType === 'bu') return false;
+          if (t.scopeType === 'team') return t.scopeId === authUser.teamId;
+          const targetUser = userById!.get(t.scopeId);
+          return targetUser?.teamId === authUser.teamId;
+        });
+      } else if (authUser.role === 'bu_admin') {
+        scoped = allRaw.filter((t) => {
+          if (t.scopeType === 'bu') return t.scopeId === authUser.buId;
+          if (t.scopeType === 'team') return teamBuById!.get(t.scopeId) === authUser.buId;
+          const targetUser = userById!.get(t.scopeId);
+          return targetUser?.buId === authUser.buId;
+        });
+      }
+    }
+
+    const computeCanDecide = (t: TopUpRequest): boolean => {
+      if (t.status !== 'pending') return false;
+      if (!authUser) return true; // dev_open
+      if (authUser.role === 'org_admin') return true;
+      if (authUser.role === 'bu_admin') {
+        if (t.scopeType === 'bu') return t.scopeId === authUser.buId;
+        if (t.scopeType === 'team') return teamBuById?.get(t.scopeId) === authUser.buId;
+        return userById?.get(t.scopeId)?.buId === authUser.buId;
+      }
+      if (authUser.role === 'team_manager') {
+        if (t.scopeType === 'bu') return false;
+        if (t.scopeType === 'team') return t.scopeId === authUser.teamId;
+        return userById?.get(t.scopeId)?.teamId === authUser.teamId;
+      }
+      return false;
+    };
+
+    const total = scoped.length;
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 200;
+    const offset = (page - 1) * pageSize;
+    const pageSlice = scoped.slice(offset, offset + pageSize).map((t) => ({
+      ...t,
+      canDecide: computeCanDecide(t),
+    }));
+
+    return {
+      topups: pageSlice,
+      total,
+      page,
+      pageSize,
+      totalPages: Math.max(1, Math.ceil(total / pageSize)),
+    };
   });
 
   // Submit a new Top-Up request
@@ -100,37 +171,64 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
-    if (authUser && authUser.role === 'team_manager') {
+    if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
       const targetReq = await services.repo.getTopUpRequest(req.params.id);
       if (!targetReq) {
         return reply.code(404).send({ error: 'Top-up request not found', code: 'NOT_FOUND' });
       }
-      if (targetReq.scopeType === 'bu') {
-        return reply.code(403).send({
-          error: 'Team managers cannot decide business unit top-up requests',
-          code: 'FORBIDDEN_TEAM_SCOPE',
-        });
-      }
-      if (targetReq.scopeType === 'team' && targetReq.scopeId !== authUser.teamId) {
-        return reply.code(403).send({
-          error: 'Team managers can only decide top-up requests for their own team',
-          code: 'FORBIDDEN_TEAM_SCOPE',
-        });
-      }
-      if (targetReq.scopeType === 'user') {
-        const targetUser = await services.repo.getUser(targetReq.scopeId);
-        if (!targetUser || targetUser.teamId !== authUser.teamId) {
+      if (authUser.role === 'team_manager') {
+        if (targetReq.scopeType === 'bu') {
           return reply.code(403).send({
-            error: 'Team managers can only decide personal top-up requests for their own team members',
+            error: 'Team managers cannot decide business unit top-up requests',
             code: 'FORBIDDEN_TEAM_SCOPE',
           });
+        }
+        if (targetReq.scopeType === 'team' && targetReq.scopeId !== authUser.teamId) {
+          return reply.code(403).send({
+            error: 'Team managers can only decide top-up requests for their own team',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+        if (targetReq.scopeType === 'user') {
+          const targetUser = await services.repo.getUser(targetReq.scopeId);
+          if (!targetUser || targetUser.teamId !== authUser.teamId) {
+            return reply.code(403).send({
+              error: 'Team managers can only decide personal top-up requests for their own team members',
+              code: 'FORBIDDEN_TEAM_SCOPE',
+            });
+          }
+        }
+      } else if (authUser.role === 'bu_admin') {
+        if (targetReq.scopeType === 'bu' && targetReq.scopeId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only decide top-up requests for their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (targetReq.scopeType === 'team') {
+          const targetTeam = await services.repo.getTeam(targetReq.scopeId);
+          if (!targetTeam || targetTeam.buId !== authUser.buId) {
+            return reply.code(403).send({
+              error: 'BU admins can only decide top-up requests for teams in their own business unit',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
+        }
+        if (targetReq.scopeType === 'user') {
+          const targetUser = await services.repo.getUser(targetReq.scopeId);
+          if (!targetUser || targetUser.buId !== authUser.buId) {
+            return reply.code(403).send({
+              error: 'BU admins can only decide top-up requests for users in their own business unit',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
         }
       }
     }
 
     const now = new Date();
     const nowIso = now.toISOString();
-    const approverEmail = input.approverEmail ?? authUser?.email ?? 'org-admin@enterprise.local';
+    const approverEmail = resolveActorEmail(req, 'org-admin@enterprise.local', input.approverEmail);
 
     const txResult = await services.repo.withTransaction(async () => {
       const existing = await services.repo.getTopUpRequest(req.params.id);
@@ -166,6 +264,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
           existing.requestedUsd,
           expiresAt,
           approverEmail,
+          existing.requestId,
         );
       }
 
@@ -186,6 +285,20 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       await services.budgetEngine.syncPolicyToRedis(txResult.policy);
     }
 
+    await recordAdminAudit(services, req, {
+      action: `topup.${input.decision}`,
+      targetType: txResult.topup.scopeType,
+      targetId: txResult.topup.scopeId,
+      summary: `${input.decision === 'approved' ? 'Approved' : 'Rejected'} $${txResult.topup.requestedUsd} top-up (${txResult.topup.requestId}) for ${txResult.topup.scopeType}:${txResult.topup.scopeId}`,
+      after: {
+        requestId: txResult.topup.requestId,
+        decision: input.decision,
+        requestedUsd: txResult.topup.requestedUsd,
+        expiresAt: txResult.topup.expiresAt,
+        decisionNote: txResult.topup.decisionNote,
+      },
+    });
+
     return {
       topup: txResult.topup,
       policy: txResult.policy,
@@ -198,10 +311,43 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role === 'bu_admin') {
+      if (input.scopeType === 'org') {
+        return reply.code(403).send({
+          error: 'BU admins cannot apply emergency top-ups at the organization level',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (input.scopeType === 'bu' && input.scopeId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only apply emergency top-ups to their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (input.scopeType === 'team') {
+        const targetTeam = await services.repo.getTeam(input.scopeId);
+        if (!targetTeam || targetTeam.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only apply emergency top-ups to teams in their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+      }
+      if (input.scopeType === 'user') {
+        const targetUser = await services.repo.getUser(input.scopeId);
+        if (!targetUser || targetUser.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only apply emergency top-ups to users in their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+      }
+    }
+
     const now = new Date();
     const nowIso = now.toISOString();
     const expiresAt = new Date(now.getTime() + input.durationDays * 86_400_000).toISOString();
-    const operatorEmail = input.operatorEmail ?? authUser?.email ?? 'ops-oncall@enterprise.local';
+    const operatorEmail = resolveActorEmail(req, 'ops-oncall@enterprise.local', input.operatorEmail);
 
     const updatedPolicy = await services.repo.applyTopUpToPolicy(
       input.scopeType,
@@ -209,6 +355,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       input.amountUsd,
       expiresAt,
       operatorEmail,
+      `emg-${now.getTime().toString(36)}`,
     );
     if (!updatedPolicy) {
       return reply.code(404).send({
@@ -246,6 +393,19 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         });
       }
     }
+
+    await recordAdminAudit(services, req, {
+      action: 'topup.emergency',
+      targetType: input.scopeType,
+      targetId: input.scopeId,
+      summary: `Applied $${input.amountUsd} emergency top-up (${input.durationDays}d) to ${input.scopeType}:${input.scopeId}`,
+      after: {
+        amountUsd: input.amountUsd,
+        durationDays: input.durationDays,
+        expiresAt,
+        reason: input.reason,
+      },
+    });
 
     return reply.code(201).send({
       policy: updatedPolicy,

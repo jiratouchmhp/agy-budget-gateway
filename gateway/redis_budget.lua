@@ -45,6 +45,32 @@ local function sync_inflight_mirror(inflight_key, total_micro, key_ttl)
   end
 end
 
+local function sum_active_topups(policy_key, now_sec)
+  local grants_json = redis.call("HGET", policy_key, "active_topups_json")
+  if grants_json and grants_json ~= "" and grants_json ~= "[]" then
+    local ok, grants = pcall(cjson.decode, grants_json)
+    if ok and type(grants) == "table" then
+      local total = 0
+      for _, g in ipairs(grants) do
+        if type(g) == "table" then
+          local amt = tonumber(g["amount_micro_usd"]) or 0
+          local exp = tonumber(g["expires_epoch"]) or 0
+          if amt > 0 and (exp == 0 or now_sec == 0 or now_sec < exp) then
+            total = total + amt
+          end
+        end
+      end
+      return total
+    end
+  end
+  local topup_val = tonumber(redis.call("HGET", policy_key, "topup_micro_usd")) or 0
+  local topup_exp = tonumber(redis.call("HGET", policy_key, "topup_expires_epoch")) or 0
+  if topup_exp > 0 and now_sec > topup_exp then
+    return 0
+  end
+  return topup_val
+end
+
 local mode = ARGV[1]
 
 if mode == "CHECK_AND_RESERVE" then
@@ -72,13 +98,13 @@ if mode == "CHECK_AND_RESERVE" then
     local scope_label = ARGV[5 + i]
     local scope_tag = ARGV[10 + i]
 
-    local limit_val = tonumber(redis.call("HGET", policy_key, "limit_micro_usd"))
-    if limit_val and limit_val > 0 then
-      local topup_val = tonumber(redis.call("HGET", policy_key, "topup_micro_usd")) or 0
-      local topup_exp = tonumber(redis.call("HGET", policy_key, "topup_expires_epoch")) or 0
-      if topup_exp > 0 and now_sec > topup_exp then
-        topup_val = 0
-      end
+    local raw_limit = redis.call("HGET", policy_key, "limit_micro_usd")
+    local monthly_uncapped = redis.call("HGET", policy_key, "monthly_uncapped")
+    local limit_val = tonumber(raw_limit)
+    -- Skip scope when no policy row exists (raw_limit == false) or explicitly marked uncapped ("1").
+    -- Explicit limit_micro_usd == 0 (when monthly_uncapped ~= "1") enforces a $0 Hard-Stop freeze.
+    if limit_val and limit_val >= 0 and monthly_uncapped ~= "1" then
+      local topup_val = sum_active_topups(policy_key, now_sec)
       local effective_limit = limit_val + topup_val
 
       local alert1_pct = tonumber(redis.call("HGET", policy_key, "alert1_pct")) or 70
@@ -90,7 +116,10 @@ if mode == "CHECK_AND_RESERVE" then
       local inflight = sum_active_zset(zset_key, now_sec)
       sync_inflight_mirror(inflight_key, inflight, key_ttl)
       local projected = spend + inflight + est_micro
-      local pct = math.floor((projected * 100) / effective_limit)
+      local pct = 100
+      if effective_limit > 0 then
+        pct = math.floor((projected * 100) / effective_limit)
+      end
 
       if pct > highest_pct then
         highest_pct = pct
@@ -107,7 +136,7 @@ if mode == "CHECK_AND_RESERVE" then
         end
       end
 
-      if pct >= hard_stop_pct then
+      if effective_limit <= 0 or pct >= hard_stop_pct then
         action = "BLOCK"
         triggered_scope = scope_label
         break

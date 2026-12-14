@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  BudgetStatus,
+  HierarchyTreeResponse,
   OpsCapabilities,
   OverviewStats,
   ScopeType,
@@ -7,8 +9,10 @@ import type {
   UsageTimeRange,
   UserRole,
 } from '@agy/shared';
-import { Calendar, Check, X } from 'lucide-react';
-import { acknowledgeBudgetAlert, decideTopUp, getOverview } from '../api/client';
+import { AlertTriangle, Calendar, Check, Clock, ShieldAlert, X } from 'lucide-react';
+import { acknowledgeBudgetAlert, decideTopUp, getHierarchy, getOverview } from '../api/client';
+import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
+import { BudgetBar } from '../components/BudgetBar';
 import {
   AdoptionFunnelTile,
   CostMixTile,
@@ -45,6 +49,7 @@ const RANGE_CHOICES: Array<{ id: UsageTimeRange; label: string }> = [
   { id: '14d', label: 'Last 14 days' },
   { id: '30d', label: 'Last 30 days' },
   { id: 'mtd', label: 'Month to date' },
+  { id: 'last_month', label: 'Last month' },
 ];
 
 interface OverviewPageProps {
@@ -54,13 +59,18 @@ interface OverviewPageProps {
   userTeamId?: string | null;
   isOrgAdmin?: boolean;
   onboardingCompleted?: boolean;
+  range?: UsageTimeRange;
+  onRangeChange?: (next: UsageTimeRange) => void;
+  telemetrySource?: TelemetrySourceId;
+  onTelemetrySourceChange?: (next: TelemetrySourceId) => void;
   onNavigate: (
     section: 'usage' | 'budgets' | 'gateway' | 'access',
     opts?: {
       budgetsTab?: 'structure' | 'people' | 'approvals';
+      statusFilter?: 'all' | BudgetStatus;
       gatewayTab?: 'models' | 'console' | 'ops';
       accessTab?: 'identity' | 'audit';
-      auditPlane?: 'finops' | 'soc' | 'alerts';
+      auditPlane?: 'finops' | 'soc' | 'alerts' | 'admin';
       scopeType?: ScopeType;
       scopeId?: string;
     },
@@ -76,6 +86,10 @@ export function OverviewPage({
   userTeamId = null,
   isOrgAdmin = false,
   onboardingCompleted = true,
+  range: controlledRange,
+  onRangeChange,
+  telemetrySource: controlledSource,
+  onTelemetrySourceChange,
   onNavigate,
   onOpenOnboarding,
   onPendingTopupsChange,
@@ -84,6 +98,7 @@ export function OverviewPage({
   const canManageOps = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
   const canQuickDecide =
     !userRole || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'team_manager';
+  const isTeamManager = userRole === 'team_manager';
 
   const defaultLens: OverviewLens =
     userRole === 'team_manager'
@@ -93,36 +108,101 @@ export function OverviewPage({
         : 'executive';
 
   const [lens, setLens] = useState<OverviewLens>(defaultLens);
-  const [range, setRange] = useState<UsageTimeRange>('14d');
-  const [source, setSource] = useState<TelemetrySourceId>('all');
+  const [localRange, setLocalRange] = useState<UsageTimeRange>('14d');
+  const [localSource, setLocalSource] = useState<TelemetrySourceId>('all');
+  const range = controlledRange ?? localRange;
+  const source = controlledSource ?? localSource;
+  const setRange = (next: UsageTimeRange) => {
+    setLocalRange(next);
+    onRangeChange?.(next);
+  };
+  const setSource = (next: TelemetrySourceId) => {
+    setLocalSource(next);
+    onTelemetrySourceChange?.(next);
+  };
+
+  const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
+  const [scopeSelection, setScopeSelection] = useState<ScopeSelection>({
+    scopeType: isTeamManager ? 'team' : 'org',
+    scopeId: isTeamManager && userTeamId ? userTeamId : '',
+    label: isTeamManager ? 'My Team' : 'Organization',
+  });
   const [data, setData] = useState<OverviewStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [ackingAlertId, setAckingAlertId] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (isTeamManager) return;
+    let active = true;
+    getHierarchy({ includeUsers: false })
+      .then((h) => {
+        if (!active) return;
+        setTree(h);
+        if (h.organizations[0] && !scopeSelection.scopeId && scopeSelection.scopeType === 'org') {
+          setScopeSelection({
+            scopeType: 'org',
+            scopeId: h.organizations[0].orgId,
+            label: h.organizations[0].name,
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTeamManager]);
 
   const loadOverview = useCallback(
     async (silent = false) => {
-      if (silent) setRefreshing(true);
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      if (silent || data !== null) setRefreshing(true);
       else setLoading(true);
       setError(null);
       try {
-        const res = await getOverview({ range, source });
+        const res = await getOverview(
+          {
+            range,
+            source,
+            scopeType:
+              scopeSelection.scopeType === 'org' ||
+              scopeSelection.scopeType === 'bu' ||
+              scopeSelection.scopeType === 'team'
+                ? scopeSelection.scopeType
+                : 'org',
+            scopeId: scopeSelection.scopeId || undefined,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
         setData(res);
         onPendingTopupsChange?.(res.kpis.pendingTopupsCount);
       } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : 'Failed to load overview metrics');
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [range, source, onPendingTopupsChange],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [range, source, scopeSelection.scopeType, scopeSelection.scopeId, onPendingTopupsChange],
   );
 
   useEffect(() => {
     void loadOverview(false);
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadOverview]);
 
   async function handleQuickDecision(requestId: string, decision: 'approved' | 'rejected') {
@@ -198,12 +278,23 @@ export function OverviewPage({
   const tokenMix = data.tokenMixSummary;
   const activeUsersCount = adoptionFunnel[1]?.count ?? 0;
   const billingNotConfigured = kpis.reconciliationStatus === 'NOT_CONFIGURED';
+  const billingQueryFailed = kpis.reconciliationStatus === 'QUERY_FAILED';
+  const effectiveTimezone = data.timezone ?? 'UTC';
+  const degradedSources = (data.sourceHealth ?? []).filter((s) => s.status === 'degraded');
+  const isOrgWideScope =
+    !data.effectiveScope || data.effectiveScope.scopeType === 'org';
+  const driftSigned =
+    kpis.reconciliationDriftPctSigned ??
+    (billingNotConfigured || billingQueryFailed ? null : kpis.reconciliationDriftPct);
 
   return (
-    <div className="space-y-5" data-testid="overview-page">
+    <div
+      className={cn('space-y-5 transition-opacity duration-150', refreshing && 'opacity-75')}
+      data-testid="overview-page"
+    >
       {/* Pocket Studio Minimalist Page Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.02em] text-ink">
             Overview
           </h1>
@@ -239,9 +330,32 @@ export function OverviewPage({
               </button>
             ))}
           </div>
+
+          {!isTeamManager ? (
+            <AsyncScopePicker
+              tree={tree}
+              value={scopeSelection}
+              allowedScopeTypes={['org', 'bu', 'team']}
+              onChange={(next) => setScopeSelection(next)}
+            />
+          ) : null}
+
+          {data.effectiveScope?.clamped ? (
+            <span className="inline-flex items-center gap-1 rounded-md border border-line bg-well px-2 py-1 text-[11.5px] font-medium text-mid">
+              Scoped to {data.effectiveScope.scopeName}
+            </span>
+          ) : null}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className="hidden items-center gap-1 text-[11.5px] text-muted xl:inline-flex tabular-nums"
+            title={`Generated at ${data.generatedAt} · Org reset timezone ${effectiveTimezone}`}
+          >
+            <Clock className="size-3" strokeWidth={1.75} />
+            {effectiveTimezone} · {formatDateTime(data.generatedAt)}
+          </span>
+
           {isOrgAdmin && !onboardingCompleted && onOpenOnboarding ? (
             <button
               type="button"
@@ -283,6 +397,35 @@ export function OverviewPage({
         </div>
       </div>
 
+      {error ? (
+        <ErrorBanner
+          message={`Showing last loaded snapshot — refresh failed: ${error}`}
+          onRetry={() => void loadOverview(true)}
+        />
+      ) : null}
+
+      {degradedSources.length > 0 ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-alert-border bg-status-alert-bg/50 px-4 py-2.5 text-[12.5px] text-status-alert"
+        >
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0" strokeWidth={1.75} />
+            <span>
+              <strong>Telemetry notice:</strong>{' '}
+              {degradedSources.map((s) => `${s.label}: ${s.note}`).join(' · ')}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+            className="font-medium underline hover:opacity-80"
+          >
+            Check sources
+          </button>
+        </div>
+      ) : null}
+
       {/* 3-Source Vertex AI PAYG Telemetry Switcher */}
       <SourceHealthStrip
         activeSource={source}
@@ -291,23 +434,159 @@ export function OverviewPage({
         customVsLitellmDriftPct={data.customVsLitellmDriftPct}
       />
 
-      {/* Band 1: Token Monitor Hero (2/3 Token Anatomy + 1/3 Live Velocity) */}
+      {/* Band 1: Executive FinOps & Guardrail KPI Row */}
       <section
-        aria-label="Antigravity token consumption and velocity"
-        className="grid grid-cols-1 gap-4 lg:grid-cols-3"
+        aria-label="Executive FinOps KPIs"
+        className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
       >
-        <div className="lg:col-span-2">
-          <TokenAnatomyHeroCard
-            tokenMix={tokenMix}
-            totalRequests={data.dailySeries.reduce((s, d) => s + d.requestCount, 0)}
-            activeUsersCount={activeUsersCount}
-            activeSource={source}
-            sourceHealth={data.sourceHealth}
-            engagement={data.engagement}
-            rangeLabel={RANGE_CHOICES.find((c) => c.id === range)?.label ?? range}
-          />
-        </div>
-        <LiveVelocityCard velocity={data.velocity} />
+        <article className="ledger-surface flex flex-col justify-between p-5" data-testid="kpi-mtd-spend">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-medium text-mid">MTD spend vs budget</span>
+            <span className="font-mono-tabular text-[12px] font-semibold text-ink">
+              {formatPercent(kpis.orgUtilizationPct)}
+            </span>
+          </div>
+          <div className="mt-2.5 flex items-baseline gap-2">
+            <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
+              {formatCurrency(kpis.monthlySpendUsd, kpis.monthlySpendUsd < 10 ? 2 : 0)}
+            </span>
+            <span className="font-mono-tabular text-[12.5px] text-muted">
+              / {formatCurrency(kpis.orgMonthlyLimitUsd, 0)}
+            </span>
+          </div>
+          <div className="mt-3 space-y-1.5">
+            <BudgetBar utilizationPct={kpis.orgUtilizationPct} compact />
+            {data.archivedTeamsSpendUsd && data.archivedTeamsSpendUsd > 0 ? (
+              <p className="text-[11px] text-muted tabular-nums">
+                Includes {formatCurrency(data.archivedTeamsSpendUsd, 2)} from archived teams
+              </p>
+            ) : (
+              <p className="text-[11px] text-muted tabular-nums">
+                Cycle {data.billingMonth} · {kpis.totalRequestsMonth.toLocaleString('en-US')} reqs
+              </p>
+            )}
+          </div>
+        </article>
+
+        <article className="ledger-surface flex flex-col justify-between p-5" data-testid="kpi-eom-forecast">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-medium text-mid">Projected month-end</span>
+            {kpis.orgMonthlyLimitUsd > 0 && kpis.projectedMonthEndUsd !== undefined ? (
+              <span
+                className={cn(
+                  'rounded-md px-1.5 py-0.5 font-mono-tabular text-[11.5px] font-semibold',
+                  kpis.projectedMonthEndUsd >= kpis.orgMonthlyLimitUsd
+                    ? 'bg-status-blocked-bg text-status-blocked'
+                    : kpis.projectedMonthEndUsd >= kpis.orgMonthlyLimitUsd * 0.9
+                      ? 'bg-status-downgraded-bg text-status-downgraded'
+                      : 'bg-positive-soft text-positive',
+                )}
+              >
+                {Math.round((kpis.projectedMonthEndUsd / kpis.orgMonthlyLimitUsd) * 100)}% of cap
+              </span>
+            ) : null}
+          </div>
+          <div className="mt-2.5 flex items-baseline gap-2">
+            <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
+              {formatCurrency(kpis.projectedMonthEndUsd ?? kpis.monthlySpendUsd, 0)}
+            </span>
+            <span className="text-[12px] text-muted">est. EOM</span>
+          </div>
+          <div className="mt-3 text-[11.5px] text-mid tabular-nums">
+            {kpis.projectedHardStopDate ? (
+              <span className="font-medium text-status-blocked">
+                Hard stop projected {kpis.projectedHardStopDate}
+              </span>
+            ) : kpis.projectedDowngradeDate ? (
+              <span className="font-medium text-status-downgraded">
+                90% downgrade projected {kpis.projectedDowngradeDate}
+              </span>
+            ) : (
+              <span>Pacing within monthly ceiling</span>
+            )}
+          </div>
+        </article>
+
+        <article className="ledger-surface flex flex-col justify-between p-5" data-testid="kpi-guardrails">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-medium text-mid">Guardrail status</span>
+            <ShieldAlert className="size-3.5 text-muted" strokeWidth={1.75} />
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onNavigate('budgets', { budgetsTab: 'people', statusFilter: 'blocked' })
+              }
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-semibold transition-colors tabular-nums',
+                kpis.activeBlocksCount > 0
+                  ? 'border-status-blocked-border bg-status-blocked-bg text-status-blocked hover:opacity-90'
+                  : 'border-line bg-paper text-mid hover:bg-well',
+              )}
+            >
+              <span>{kpis.activeBlocksCount}</span>
+              <span className="font-medium">Blocked</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onNavigate('budgets', { budgetsTab: 'people', statusFilter: 'downgraded' })
+              }
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-semibold transition-colors tabular-nums',
+                kpis.activeDowngradesCount > 0
+                  ? 'border-status-downgraded-border bg-status-downgraded-bg text-status-downgraded hover:opacity-90'
+                  : 'border-line bg-paper text-mid hover:bg-well',
+              )}
+            >
+              <span>{kpis.activeDowngradesCount}</span>
+              <span className="font-medium">Downgraded</span>
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onNavigate('budgets', { budgetsTab: 'people', statusFilter: 'alert' })
+              }
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-semibold transition-colors tabular-nums',
+                (kpis.nearCapCount ?? 0) > 0
+                  ? 'border-status-alert-border bg-status-alert-bg text-status-alert hover:opacity-90'
+                  : 'border-line bg-paper text-mid hover:bg-well',
+              )}
+            >
+              <span>{kpis.nearCapCount ?? 0}</span>
+              <span className="font-medium">Near-cap</span>
+            </button>
+          </div>
+          <p className="mt-3 text-[11.5px] text-muted">
+            Click any badge to filter impacted engineers
+          </p>
+        </article>
+
+        <article className="ledger-surface flex flex-col justify-between p-5" data-testid="kpi-pending-approvals">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12.5px] font-medium text-mid">Pending approvals</span>
+            <button
+              type="button"
+              onClick={() => onNavigate('budgets', { budgetsTab: 'approvals' })}
+              className="text-[12px] font-medium text-plot hover:underline"
+            >
+              Review →
+            </button>
+          </div>
+          <div className="mt-2.5 flex items-baseline gap-2">
+            <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
+              {kpis.pendingTopupsCount}
+            </span>
+            <span className="text-[12px] text-muted">
+              top-up request{kpis.pendingTopupsCount === 1 ? '' : 's'}
+            </span>
+          </div>
+          <p className="mt-3 text-[11.5px] text-mid tabular-nums">
+            Cache saved {formatCurrency(kpis.cacheSavingsUsd, 2)} ({formatPercent(kpis.cacheHitRatePct)} hit)
+          </p>
+        </article>
       </section>
 
       {/* Band 2: Full-Width Smooth SVG Trend Hero */}
@@ -347,17 +626,40 @@ export function OverviewPage({
           onSelectBucket={() => onNavigate('budgets', { budgetsTab: 'people' })}
         />
 
-        <HourlyDemandTile hourlySeries={hourlySeries} />
+        <HourlyDemandTile hourlySeries={hourlySeries} timezone={effectiveTimezone} />
       </section>
 
-      {/* Band 4: Rolling 90-Day Activity Heatmap + 6-Stat Engagement + Auth Path Split */}
-      <ActivityHeatmapPanel
-        days={data.activityHeatmap}
-        engagement={data.engagement}
-        velocity={data.velocity}
-        cacheHitRatePct={tokenMix?.cacheHitRatePct ?? kpis.cacheHitRatePct}
-        authMethodBreakdown={data.authMethodBreakdown}
-      />
+      {/* Deep Token Telemetry & 90-Day Heatmap: Featured prominently in AI CoE lens */}
+      {lens === 'ai_coe' ? (
+        <>
+          <section
+            aria-label="Antigravity token consumption and generation speed"
+            className="grid grid-cols-1 gap-4 lg:grid-cols-3"
+          >
+            <div className="lg:col-span-2">
+              <TokenAnatomyHeroCard
+                tokenMix={tokenMix}
+                totalRequests={data.dailySeries.reduce((s, d) => s + d.requestCount, 0)}
+                activeUsersCount={activeUsersCount}
+                activeSource={source}
+                sourceHealth={data.sourceHealth}
+                engagement={data.engagement}
+                rangeLabel={RANGE_CHOICES.find((c) => c.id === range)?.label ?? range}
+              />
+            </div>
+            <LiveVelocityCard velocity={data.velocity} />
+          </section>
+
+          <ActivityHeatmapPanel
+            days={data.activityHeatmap}
+            engagement={data.engagement}
+            velocity={data.velocity}
+            cacheHitRatePct={tokenMix?.cacheHitRatePct ?? kpis.cacheHitRatePct}
+            authMethodBreakdown={data.authMethodBreakdown}
+            timezone={effectiveTimezone}
+          />
+        </>
+      ) : null}
 
       {/* Row 3: Role-Tailored Summary Cards (Executive / Team Lead / AI CoE) */}
       {lens === 'executive' ? (
@@ -415,63 +717,108 @@ export function OverviewPage({
             </div>
           </div>
 
-          {/* Cloud Billing Reconciliation & Cache Health */}
-          <div className="ledger-surface flex flex-col justify-between p-6" data-testid="kpi-billing-recon">
-            <div>
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-[15.5px] font-semibold text-ink">Billing &amp; cache health</h2>
-                {billingNotConfigured ? (
-                  <button
-                    type="button"
-                    id="kpi-billing-not-configured-pill"
-                    data-testid="kpi-billing-not-configured-pill"
-                    onClick={() => onNavigate('gateway', { gatewayTab: 'ops' })}
-                    className="rounded-md bg-well px-2 py-0.5 text-[11.5px] font-medium text-mid hover:text-plot"
-                  >
-                    Link export →
-                  </button>
-                ) : (
-                  <ReconciliationStatusTag status={kpis.reconciliationStatus} />
-                )}
+          {/* Cloud Billing Reconciliation & Cache Health (Org-wide only) */}
+          {isOrgWideScope ? (
+            <div className="ledger-surface flex flex-col justify-between p-6" data-testid="kpi-billing-recon">
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-[15.5px] font-semibold text-ink">Billing &amp; cache health</h2>
+                  {billingNotConfigured ? (
+                    <button
+                      type="button"
+                      id="kpi-billing-not-configured-pill"
+                      data-testid="kpi-billing-not-configured-pill"
+                      onClick={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+                      className="rounded-md bg-well px-2 py-0.5 text-[11.5px] font-medium text-mid hover:text-plot"
+                    >
+                      Link export →
+                    </button>
+                  ) : (
+                    <ReconciliationStatusTag status={kpis.reconciliationStatus} />
+                  )}
+                </div>
+
+                {billingQueryFailed && kpis.reconciliationError ? (
+                  <p className="mt-3 rounded-lg border border-status-blocked-border bg-status-blocked-bg/50 px-3 py-2 text-[11.5px] text-status-blocked">
+                    BigQuery reconciliation query failed: {kpis.reconciliationError}
+                  </p>
+                ) : null}
+
+                <div className="mt-5 grid grid-cols-2 gap-4">
+                  <div className="rounded-xl border border-line bg-paper p-3.5">
+                    <span className="text-[11.5px] font-medium text-muted">Cache saved MTD</span>
+                    <p className="mt-1 font-mono-tabular text-[22px] leading-7 font-bold text-ink">
+                      {formatCurrency(kpis.cacheSavingsUsd, 2)}
+                    </p>
+                    <span className="mt-1 inline-block rounded bg-positive-soft px-1.5 py-0.5 text-[11px] font-semibold text-positive tabular-nums">
+                      {formatPercent(kpis.cacheHitRatePct)} hit rate
+                    </span>
+                  </div>
+                  <div className="rounded-xl border border-line bg-paper p-3.5">
+                    <span className="text-[11.5px] font-medium text-muted">GCP variance</span>
+                    <p className="mt-1 font-mono-tabular text-[22px] leading-7 font-bold text-ink">
+                      {driftSigned === null
+                        ? '—'
+                        : `${driftSigned >= 0 ? '+' : ''}${driftSigned.toFixed(2)}%`}
+                    </p>
+                    <span className="mt-1 block text-[11px] text-muted">
+                      {billingNotConfigured
+                        ? 'BigQuery export unlinked'
+                        : billingQueryFailed
+                          ? 'Check BQ IAM / table'
+                          : 'Daily check (±2.0%)'}
+                    </span>
+                  </div>
+                </div>
               </div>
 
-              <div className="mt-5 grid grid-cols-2 gap-4">
-                <div className="rounded-xl border border-line bg-paper p-3.5">
+              <div className="mt-5 flex items-center justify-between border-t border-line pt-3.5 text-[12.5px] text-mid">
+                <span>
+                  {kpis.activeDowngradesCount} downgraded · {kpis.activeBlocksCount} blocked
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('usage')}
+                  className="font-medium text-plot hover:underline"
+                >
+                  Open FinOps →
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="ledger-surface flex flex-col justify-between p-6">
+              <div>
+                <h2 className="text-[15.5px] font-semibold text-ink">Scoped efficiency</h2>
+                <p className="mt-1 text-[12px] text-muted">
+                  GCP Cloud Billing export reconciliation applies org-wide; showing scoped prompt cache economics.
+                </p>
+                <div className="mt-5 rounded-xl border border-line bg-paper p-4">
                   <span className="text-[11.5px] font-medium text-muted">Cache saved MTD</span>
-                  <p className="mt-1 font-mono-tabular text-[22px] leading-7 font-bold text-ink">
+                  <p className="mt-1 font-mono-tabular text-[24px] leading-8 font-bold text-ink">
                     {formatCurrency(kpis.cacheSavingsUsd, 2)}
                   </p>
                   <span className="mt-1 inline-block rounded bg-positive-soft px-1.5 py-0.5 text-[11px] font-semibold text-positive tabular-nums">
                     {formatPercent(kpis.cacheHitRatePct)} hit rate
                   </span>
                 </div>
-                <div className="rounded-xl border border-line bg-paper p-3.5">
-                  <span className="text-[11.5px] font-medium text-muted">GCP variance</span>
-                  <p className="mt-1 font-mono-tabular text-[22px] leading-7 font-bold text-ink">
-                    {billingNotConfigured
-                      ? '—'
-                      : `${kpis.reconciliationDriftPct >= 0 ? '+' : ''}${kpis.reconciliationDriftPct.toFixed(2)}%`}
-                  </p>
-                  <span className="mt-1 block text-[11px] text-muted">
-                    {billingNotConfigured ? 'BigQuery export unlinked' : 'Daily check (±2.0%)'}
-                  </span>
-                </div>
+              </div>
+              <div className="mt-5 flex items-center justify-between border-t border-line pt-3.5 text-[12.5px] text-mid">
+                <span>{data.effectiveScope?.scopeName}</span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onNavigate('usage', {
+                      scopeType: data.effectiveScope?.scopeType,
+                      scopeId: data.effectiveScope?.scopeId,
+                    })
+                  }
+                  className="font-medium text-plot hover:underline"
+                >
+                  Inspect usage →
+                </button>
               </div>
             </div>
-
-            <div className="mt-5 flex items-center justify-between border-t border-line pt-3.5 text-[12.5px] text-mid">
-              <span>
-                {kpis.activeDowngradesCount} downgraded · {kpis.activeBlocksCount} blocked
-              </span>
-              <button
-                type="button"
-                onClick={() => onNavigate('usage')}
-                className="font-medium text-plot hover:underline"
-              >
-                Open FinOps →
-              </button>
-            </div>
-          </div>
+          )}
 
           {/* Actionable Approvals Queue */}
           <div className="ledger-surface flex flex-col p-6" data-testid="overview-pending-topups">
@@ -518,9 +865,12 @@ export function OverviewPage({
                         +{formatCurrency(req.requestedUsd, 0)} · {req.durationDays}d
                       </span>
                     </div>
-                    {canQuickDecide &&
-                    (canManageOps ||
-                      (req.scopeType === 'team' && Boolean(userTeamId) && req.scopeId === userTeamId)) ? (
+                    {(req.canDecide ??
+                      (canQuickDecide &&
+                        (canManageOps ||
+                          (req.scopeType === 'team' &&
+                            Boolean(userTeamId) &&
+                            req.scopeId === userTeamId)))) ? (
                       <div className="mt-2.5 flex items-center gap-2">
                         <button
                           type="button"

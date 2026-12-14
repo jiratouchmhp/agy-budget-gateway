@@ -19,8 +19,8 @@ const GCE_METADATA_EMAIL_URL =
 const METADATA_TIMEOUT_MS = 2_500;
 const API_TIMEOUT_MS = 10_000;
 const TOKEN_CACHE_TTL_MS = 45 * 60 * 1000;
-const MAX_DISCOVER_PAGES = 5;
-const MAX_MEMBERSHIP_PAGES = 10;
+const MAX_DISCOVER_PAGES = 10;
+const MAX_MEMBERSHIP_PAGES = 100;
 
 export interface IdpDirectorySyncOptions {
   fetchImpl?: FetchImpl;
@@ -49,6 +49,8 @@ export interface IdpMappedMembershipsResult {
   syncMode: IdpSyncMode;
   groupsDiscovered: number;
   members: IdpDirectoryMember[];
+  allMappedGroupsSucceeded: boolean;
+  truncated: boolean;
   warning: string | null;
   actionRequired: string | null;
   serviceAccountEmail: string | null;
@@ -68,9 +70,22 @@ interface CloudIdentityGroupDoc {
 
 interface CloudIdentityMembershipDoc {
   name?: string;
-  preferredMemberKey?: { id?: string };
+  member?: string;
+  preferredMemberKey?: { id?: string } | Array<{ id?: string }>;
   type?: string;
   displayName?: string;
+}
+
+function extractCloudIdentityMemberEmail(doc: CloudIdentityMembershipDoc): string {
+  const key = doc.preferredMemberKey;
+  if (Array.isArray(key)) {
+    for (const item of key) {
+      const id = item?.id?.trim().toLowerCase() ?? '';
+      if (id.includes('@')) return id;
+    }
+    return '';
+  }
+  return key?.id?.trim().toLowerCase() || '';
 }
 
 interface CloudIdentitySearchGroupDoc {
@@ -554,6 +569,8 @@ export class IdpDirectorySyncService {
         syncMode: 'standalone_local',
         groupsDiscovered: 0,
         members: [],
+        allMappedGroupsSucceeded: true,
+        truncated: false,
         warning: null,
         actionRequired: null,
         serviceAccountEmail: null,
@@ -566,6 +583,8 @@ export class IdpDirectorySyncService {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
         warning: `Generic OIDC relies on live JIT group claims ('${claim}') during SSO login; local offboarding enforcement still runs.`,
         actionRequired: null,
         serviceAccountEmail: null,
@@ -579,6 +598,8 @@ export class IdpDirectorySyncService {
         syncMode: 'jit_claims_only',
         groupsDiscovered: probe.groups.length,
         members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
         warning:
           probe.warning ??
           `Connected to ${provider} directory (${probe.groups.length} groups discovered), but no group-to-team mappings are configured yet.`,
@@ -605,6 +626,8 @@ export class IdpDirectorySyncService {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
         warning:
           'Google Cloud Identity Customer ID (e.g. C0xxxxxxx) is not configured. Falling back to local enforcement.',
         actionRequired: buildCloudIdentityActionRequired(saEmail),
@@ -620,6 +643,8 @@ export class IdpDirectorySyncService {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
         warning: `Cloud Identity OAuth2 token unavailable (${err instanceof Error ? err.message : 'metadata unreachable'}).`,
         actionRequired: buildCloudIdentityActionRequired(saEmail),
         serviceAccountEmail: saEmail,
@@ -629,6 +654,8 @@ export class IdpDirectorySyncService {
     const memberByEmail = new Map<string, IdpDirectoryMember>();
     const groupWarnings: string[] = [];
     let groupsDiscovered = 0;
+    let failedGroups = 0;
+    let truncated = false;
 
     try {
       for (const mapping of providerMappings) {
@@ -645,12 +672,15 @@ export class IdpDirectorySyncService {
               syncMode: 'jit_claims_only',
               groupsDiscovered: 0,
               members: [],
+              allMappedGroupsSucceeded: false,
+              truncated: false,
               warning: `Cloud Identity groups:lookup returned HTTP ${lookupRes.status} (missing Groups Reader role).`,
               actionRequired: buildCloudIdentityActionRequired(saEmail),
               serviceAccountEmail: saEmail,
             };
           }
           if (!lookupRes.ok) {
+            failedGroups += 1;
             groupWarnings.push(
               `Group '${mapping.idpGroupId}' could not be resolved (HTTP ${lookupRes.status}).`,
             );
@@ -658,6 +688,7 @@ export class IdpDirectorySyncService {
           }
           const lookupDoc = (await lookupRes.json()) as { name?: string };
           if (!lookupDoc.name) {
+            failedGroups += 1;
             groupWarnings.push(`Group '${mapping.idpGroupId}' lookup returned no resource name.`);
             continue;
           }
@@ -666,9 +697,17 @@ export class IdpDirectorySyncService {
 
         let pageToken = '';
         let groupListed = false;
+        let useDirectFallback = false;
+        let groupFailed = false;
+
         for (let page = 0; page < MAX_MEMBERSHIP_PAGES; page += 1) {
-          const listUrl = new URL(`${CLOUD_IDENTITY_BASE_URL}/${groupResourceName}/memberships`);
-          listUrl.searchParams.set('view', 'FULL');
+          // Prefer transitive memberships to support nested Google Groups; gracefully fall back to direct list.
+          const listUrl = useDirectFallback
+            ? new URL(`${CLOUD_IDENTITY_BASE_URL}/${groupResourceName}/memberships`)
+            : new URL(`${CLOUD_IDENTITY_BASE_URL}/${groupResourceName}/memberships:searchTransitiveMemberships`);
+          if (useDirectFallback) {
+            listUrl.searchParams.set('view', 'FULL');
+          }
           listUrl.searchParams.set('pageSize', '100');
           if (pageToken) {
             listUrl.searchParams.set('pageToken', pageToken);
@@ -684,12 +723,20 @@ export class IdpDirectorySyncService {
               syncMode: 'jit_claims_only',
               groupsDiscovered: 0,
               members: [],
+              allMappedGroupsSucceeded: false,
+              truncated: false,
               warning: `Cloud Identity memberships list returned HTTP ${listRes.status} (missing Groups Reader role).`,
               actionRequired: buildCloudIdentityActionRequired(saEmail),
               serviceAccountEmail: saEmail,
             };
           }
+          if (!listRes.ok && !useDirectFallback && page === 0 && (listRes.status === 400 || listRes.status === 404 || listRes.status === 501)) {
+            useDirectFallback = true;
+            page -= 1;
+            continue;
+          }
           if (!listRes.ok) {
+            groupFailed = true;
             groupWarnings.push(
               `Memberships list for '${mapping.idpGroupId}' returned HTTP ${listRes.status}.`,
             );
@@ -703,7 +750,7 @@ export class IdpDirectorySyncService {
           };
           for (const m of body.memberships ?? []) {
             if (m.type && m.type.toUpperCase() === 'GROUP') continue;
-            const email = m.preferredMemberKey?.id?.trim().toLowerCase() || '';
+            const email = extractCloudIdentityMemberEmail(m);
             if (!email || !email.includes('@')) continue;
 
             const existing = memberByEmail.get(email);
@@ -718,7 +765,7 @@ export class IdpDirectorySyncService {
               memberByEmail.set(email, {
                 email,
                 displayName: m.displayName?.trim() || deriveDisplayNameFromEmail(email),
-                idpSubject: m.name?.trim() || `gcp:${email}`,
+                idpSubject: m.name?.trim() || m.member?.trim() || `gcp:${email}`,
                 accountEnabled: true,
                 groupIds: Array.from(new Set(groupTags)),
               });
@@ -728,7 +775,15 @@ export class IdpDirectorySyncService {
           pageToken = body.nextPageToken?.trim() || '';
           if (!pageToken) break;
         }
-        if (groupListed) {
+        if (pageToken) {
+          truncated = true;
+          groupWarnings.push(
+            `Group '${mapping.idpGroupId}' exceeded the ${MAX_MEMBERSHIP_PAGES * 100}-member pagination cap; auto-offboarding paused for safety.`,
+          );
+        }
+        if (groupFailed) {
+          failedGroups += 1;
+        } else if (groupListed) {
           groupsDiscovered += 1;
         }
       }
@@ -737,6 +792,8 @@ export class IdpDirectorySyncService {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
         warning: `Cloud Identity directory sync request failed: ${err instanceof Error ? err.message : 'network error'}.`,
         actionRequired: buildCloudIdentityActionRequired(saEmail),
         serviceAccountEmail: saEmail,
@@ -748,6 +805,8 @@ export class IdpDirectorySyncService {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
+        allMappedGroupsSucceeded: false,
+        truncated,
         warning:
           groupWarnings.join(' ') ||
           'None of the configured Google Cloud Identity groups could be queried.',
@@ -760,6 +819,8 @@ export class IdpDirectorySyncService {
       syncMode: 'directory_api_live',
       groupsDiscovered,
       members: Array.from(memberByEmail.values()),
+      allMappedGroupsSucceeded: failedGroups === 0 && groupsDiscovered === providerMappings.length,
+      truncated,
       warning: groupWarnings.length > 0 ? groupWarnings.join(' ') : null,
       actionRequired: null,
       serviceAccountEmail: saEmail,
@@ -776,6 +837,8 @@ export class IdpDirectorySyncService {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
         warning: tokenResult.warning,
         actionRequired: tokenResult.actionRequired,
         serviceAccountEmail: null,
@@ -785,6 +848,8 @@ export class IdpDirectorySyncService {
     const memberByEmail = new Map<string, IdpDirectoryMember>();
     const groupWarnings: string[] = [];
     let groupsDiscovered = 0;
+    let failedGroups = 0;
+    let truncated = false;
 
     try {
       for (const mapping of providerMappings) {
@@ -792,6 +857,7 @@ export class IdpDirectorySyncService {
           `${GRAPH_BASE_URL}/groups/${encodeURIComponent(mapping.idpGroupId)}` +
           `/transitiveMembers/microsoft.graph.user?$select=id,displayName,mail,userPrincipalName,accountEnabled&$top=100`;
         let groupListed = false;
+        let groupFailed = false;
 
         for (let page = 0; page < MAX_MEMBERSHIP_PAGES && nextUrl; page += 1) {
           if (!nextUrl.startsWith(`${GRAPH_BASE_URL}/`)) {
@@ -807,12 +873,15 @@ export class IdpDirectorySyncService {
               syncMode: 'jit_claims_only',
               groupsDiscovered: 0,
               members: [],
+              allMappedGroupsSucceeded: false,
+              truncated: false,
               warning: `Microsoft Graph transitiveMembers returned HTTP ${res.status} (missing GroupMember.Read.All / User.Read.All).`,
               actionRequired: buildEntraActionRequired(),
               serviceAccountEmail: null,
             };
           }
           if (!res.ok) {
+            groupFailed = true;
             groupWarnings.push(
               `Entra group '${mapping.idpGroupId}' returned HTTP ${res.status}.`,
             );
@@ -848,7 +917,15 @@ export class IdpDirectorySyncService {
           nextUrl = body['@odata.nextLink']?.trim() || '';
         }
 
-        if (groupListed) {
+        if (nextUrl) {
+          truncated = true;
+          groupWarnings.push(
+            `Entra group '${mapping.idpGroupId}' exceeded the ${MAX_MEMBERSHIP_PAGES * 100}-member pagination cap; auto-offboarding paused for safety.`,
+          );
+        }
+        if (groupFailed) {
+          failedGroups += 1;
+        } else if (groupListed) {
           groupsDiscovered += 1;
         }
       }
@@ -857,6 +934,8 @@ export class IdpDirectorySyncService {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
         warning: `Microsoft Graph directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`,
         actionRequired: buildEntraActionRequired(),
         serviceAccountEmail: null,
@@ -868,6 +947,8 @@ export class IdpDirectorySyncService {
         syncMode: 'jit_claims_only',
         groupsDiscovered: 0,
         members: [],
+        allMappedGroupsSucceeded: false,
+        truncated,
         warning:
           groupWarnings.join(' ') ||
           'None of the configured Microsoft Entra ID groups could be queried.',
@@ -880,6 +961,8 @@ export class IdpDirectorySyncService {
       syncMode: 'directory_api_live',
       groupsDiscovered,
       members: Array.from(memberByEmail.values()),
+      allMappedGroupsSucceeded: failedGroups === 0 && groupsDiscovered === providerMappings.length,
+      truncated,
       warning: groupWarnings.length > 0 ? groupWarnings.join(' ') : null,
       actionRequired: null,
       serviceAccountEmail: null,

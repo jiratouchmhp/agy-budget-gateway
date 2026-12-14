@@ -349,6 +349,46 @@ class Phase1KillSwitchCallbackTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(res2["model"], "gemini-4-hydrogen")
 
+    async def test_mtls_user_propagates_velocity_limits_from_redis_record(self) -> None:
+        redis = FakeAsyncRedis(
+            {
+                "agy:user_email:bob@example.com": json.dumps(
+                    {
+                        "user_id": "user-bob-1",
+                        "org_id": "org-acme",
+                        "bu_id": "bu-eng",
+                        "team_id": "team-platform",
+                        "user_email": "bob@example.com",
+                        "status": "active",
+                        "tpm_limit": 250000,
+                        "rpm_limit": 60,
+                        "max_parallel_requests": 4,
+                    }
+                )
+            }
+        )
+        custom_auth._reset_caches_for_tests(redis_override=redis)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MTLS_TRUST_PROXY_HEADERS": "true",
+                "MTLS_EDGE_SECRET": "edge-secret-velocity-test",
+            },
+        ):
+            req = SimpleNamespace(
+                headers={
+                    "X-AGY-LB-Edge-Secret": "edge-secret-velocity-test",
+                    "X-Client-Cert-Present": "true",
+                    "X-Client-Cert-Chain-Verified": "true",
+                    "X-Client-Cert-Subject-DN": "CN=bob@example.com,O=Acme",
+                }
+            )
+            auth = await custom_auth.user_api_key_auth(req, custom_auth.MTLS_SENTINEL_API_KEY)
+        self.assertEqual(auth.user_id, "user-bob-1")
+        self.assertEqual(getattr(auth, "tpm_limit", None), 250000)
+        self.assertEqual(getattr(auth, "rpm_limit", None), 60)
+        self.assertEqual(getattr(auth, "max_parallel_requests", None), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

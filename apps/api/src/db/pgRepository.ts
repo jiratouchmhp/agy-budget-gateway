@@ -5,6 +5,7 @@ import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   computeActiveTopupUsd,
+  type AdminAuditEvent,
   type AuthPhase,
   type BudgetAlertEvent,
   type BudgetDecision,
@@ -32,6 +33,7 @@ import {
   type ScopeType,
   type SocAuditEvent,
   type Team,
+  type TopUpGrant,
   type TopUpRequest,
   type TopUpScopeType,
   type TopUpStatus,
@@ -177,8 +179,13 @@ function mapPolicyRow(r: PgRow): BudgetPolicy {
     downgradeMap: parseJson<Record<string, string>>(r.downgrade_map_json, {
       ...DEFAULT_DOWNGRADE_MAP,
     }),
+    monthlyUncapped: toBool(r.monthly_uncapped),
     tempTopupUsd: toNum(r.temp_topup_usd, 0),
     tempTopupExpiresAt: toNullIso(r.temp_topup_expires_at),
+    ...(() => {
+      const grants = parseJson<TopUpGrant[]>(r.active_topup_grants_json, []);
+      return grants.length > 0 ? { activeTopupGrants: grants } : {};
+    })(),
     resetTimezone: String(r.reset_timezone ?? 'UTC'),
     tpmLimit: r.tpm_limit === null || r.tpm_limit === undefined ? null : toNum(r.tpm_limit),
     rpmLimit: r.rpm_limit === null || r.rpm_limit === undefined ? null : toNum(r.rpm_limit),
@@ -226,6 +233,16 @@ function mapOpsRow(r: PgRow): OpsSettings {
       r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
         ? true
         : toBool(r.allow_phase1_static_keys),
+    defaultUserMonthlyUsdLimit:
+      r.default_user_monthly_usd_limit === undefined || r.default_user_monthly_usd_limit === null
+        ? 100
+        : toNum(r.default_user_monthly_usd_limit, 100),
+    defaultUserDailyUsdLimit:
+      r.default_user_daily_usd_limit === undefined
+        ? 25
+        : r.default_user_daily_usd_limit === null
+          ? null
+          : toNum(r.default_user_daily_usd_limit, 25),
     bqBillingExportTable: toNullStr(r.bq_billing_export_table),
     bqAgyVertexDirectTable: toNullStr(r.bq_agy_vertex_direct_table),
     bqAgyVertexAuditTable: toNullStr(r.bq_agy_vertex_audit_table),
@@ -698,6 +715,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS tpm_limit INT;
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS rpm_limit INT;
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS max_parallel_requests INT;
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS monthly_uncapped BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS active_topup_grants_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
       CREATE TABLE IF NOT EXISTS model_catalog (
         model_id                   TEXT PRIMARY KEY,
@@ -739,6 +758,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_direct_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_audit_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_phase1_static_keys BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_user_monthly_usd_limit NUMERIC(12, 4) NOT NULL DEFAULT 100;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_user_daily_usd_limit NUMERIC(12, 4) DEFAULT 25;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -856,6 +877,19 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         acknowledged         BOOLEAN NOT NULL DEFAULT FALSE
       );
 
+      CREATE TABLE IF NOT EXISTS admin_audit_events (
+        audit_id     TEXT PRIMARY KEY,
+        event_ts     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        actor_email  TEXT NOT NULL,
+        actor_role   TEXT NOT NULL,
+        action       TEXT NOT NULL,
+        target_type  TEXT NOT NULL,
+        target_id    TEXT NOT NULL,
+        summary      TEXT NOT NULL,
+        before_json  TEXT,
+        after_json   TEXT
+      );
+
       CREATE INDEX IF NOT EXISTS idx_pg_finops_ts ON finops_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_finops_user_ts ON finops_events (user_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_finops_team_ts ON finops_events (team_id, event_ts DESC);
@@ -864,6 +898,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_soc_ts ON soc_audit_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
       CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_ts ON admin_audit_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_issued_keys_active ON issued_keys (user_id) WHERE revoked_at IS NULL;
     `;
       const lockClient = this.bootstrapLockClient.getStore();
@@ -888,6 +923,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     await this.withTransaction(async () => {
       await this.query(`
         TRUNCATE TABLE
+          admin_audit_events,
           budget_alerts,
           trace_spans,
           soc_audit_events,
@@ -1203,18 +1239,27 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<BudgetPolicy> {
     const existing = await this.getBudgetPolicy(scopeType, scopeId);
     const policyId = existing?.policyId ?? input.policyId ?? crypto.randomUUID();
+    const monthlyUncapped =
+      input.monthlyUncapped !== undefined
+        ? input.monthlyUncapped
+        : Boolean(existing?.monthlyUncapped);
+    const activeGrants =
+      input.activeTopupGrants !== undefined
+        ? input.activeTopupGrants
+        : (existing?.activeTopupGrants ?? []);
     const res = await this.query(
       `INSERT INTO budget_policies (
-         policy_id, scope_type, scope_id, monthly_usd_limit, daily_usd_limit,
+         policy_id, scope_type, scope_id, monthly_usd_limit, monthly_uncapped, daily_usd_limit,
          alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
-         temp_topup_usd, temp_topup_expires_at, reset_timezone,
+         temp_topup_usd, temp_topup_expires_at, active_topup_grants_json, reset_timezone,
          tpm_limit, rpm_limit, max_parallel_requests, updated_by, updated_at
        ) VALUES (
-         $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, $11, $12::timestamptz, $13,
-         $14, $15, $16, $17, NOW()
+         $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::timestamptz, $14::jsonb, $15,
+         $16, $17, $18, $19, NOW()
        )
        ON CONFLICT (scope_type, scope_id) DO UPDATE SET
          monthly_usd_limit = EXCLUDED.monthly_usd_limit,
+         monthly_uncapped = EXCLUDED.monthly_uncapped,
          daily_usd_limit = EXCLUDED.daily_usd_limit,
          alert_pct_1 = EXCLUDED.alert_pct_1,
          alert_pct_2 = EXCLUDED.alert_pct_2,
@@ -1223,6 +1268,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          downgrade_map_json = EXCLUDED.downgrade_map_json,
          temp_topup_usd = EXCLUDED.temp_topup_usd,
          temp_topup_expires_at = EXCLUDED.temp_topup_expires_at,
+         active_topup_grants_json = EXCLUDED.active_topup_grants_json,
          reset_timezone = EXCLUDED.reset_timezone,
          tpm_limit = EXCLUDED.tpm_limit,
          rpm_limit = EXCLUDED.rpm_limit,
@@ -1235,6 +1281,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         scopeType,
         scopeId,
         input.monthlyUsdLimit,
+        monthlyUncapped,
         input.dailyUsdLimit !== undefined
           ? input.dailyUsdLimit
           : (existing?.dailyUsdLimit ?? null),
@@ -1249,6 +1296,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.tempTopupExpiresAt !== undefined
           ? input.tempTopupExpiresAt
           : (existing?.tempTopupExpiresAt ?? null),
+        JSON.stringify(activeGrants),
         input.resetTimezone ?? existing?.resetTimezone ?? 'UTC',
         input.tpmLimit !== undefined ? input.tpmLimit : (existing?.tpmLimit ?? null),
         input.rpmLimit !== undefined ? input.rpmLimit : (existing?.rpmLimit ?? null),
@@ -1267,22 +1315,38 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     amountUsd: number,
     expiresAt: string,
     updatedBy: string,
+    requestId?: string,
   ): Promise<BudgetPolicy | null> {
     const existing = await this.getBudgetPolicy(scopeType, scopeId);
     if (!existing) return null;
-    const activeExisting = computeActiveTopupUsd(existing);
-    const nextTopup = Number((activeExisting + amountUsd).toFixed(4));
-    const existingExpMs = existing.tempTopupExpiresAt
-      ? Date.parse(existing.tempTopupExpiresAt)
-      : 0;
-    const newExpMs = Date.parse(expiresAt);
-    const nextExpiry =
-      activeExisting > 0 && existingExpMs > newExpMs
-        ? existing.tempTopupExpiresAt!
-        : expiresAt;
+    const nowMs = Date.now();
+
+    const priorGrants: TopUpGrant[] =
+      Array.isArray(existing.activeTopupGrants) && existing.activeTopupGrants.length > 0
+        ? existing.activeTopupGrants.filter((g) => {
+            if (!g || g.amountUsd <= 0) return false;
+            const expMs = Date.parse(g.expiresAt);
+            return Number.isNaN(expMs) || expMs > nowMs;
+          })
+        : computeActiveTopupUsd(existing) > 0 && existing.tempTopupExpiresAt
+          ? [{ amountUsd: computeActiveTopupUsd(existing), expiresAt: existing.tempTopupExpiresAt }]
+          : [];
+
+    const nextGrants: TopUpGrant[] = [
+      ...priorGrants,
+      { ...(requestId ? { requestId } : {}), amountUsd: Number(amountUsd.toFixed(4)), expiresAt },
+    ];
+    const nextTopup = Number(
+      nextGrants.reduce((sum, g) => sum + g.amountUsd, 0).toFixed(4),
+    );
+    const nextExpiry = nextGrants.reduce(
+      (maxIso, g) => (Date.parse(g.expiresAt) > Date.parse(maxIso) ? g.expiresAt : maxIso),
+      expiresAt,
+    );
 
     return this.upsertBudgetPolicy(scopeType, scopeId, {
       monthlyUsdLimit: existing.monthlyUsdLimit,
+      monthlyUncapped: existing.monthlyUncapped,
       dailyUsdLimit: existing.dailyUsdLimit,
       alertPct1: existing.alertPct1,
       alertPct2: existing.alertPct2,
@@ -1291,6 +1355,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       downgradeMap: existing.downgradeMap,
       tempTopupUsd: nextTopup,
       tempTopupExpiresAt: nextExpiry,
+      activeTopupGrants: nextGrants,
       resetTimezone: existing.resetTimezone,
       updatedBy,
     });
@@ -1409,6 +1474,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
       autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
       allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
+      defaultUserMonthlyUsdLimit:
+        input.defaultUserMonthlyUsdLimit !== undefined
+          ? input.defaultUserMonthlyUsdLimit
+          : (current.defaultUserMonthlyUsdLimit ?? 100),
+      defaultUserDailyUsdLimit:
+        input.defaultUserDailyUsdLimit !== undefined
+          ? input.defaultUserDailyUsdLimit
+          : (current.defaultUserDailyUsdLimit !== undefined ? current.defaultUserDailyUsdLimit : 25),
       bqBillingExportTable:
         input.bqBillingExportTable !== undefined
           ? input.bqBillingExportTable
@@ -1431,9 +1504,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
          default_reset_timezone, gateway_public_host, control_plane_host,
          prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
+         default_user_monthly_usd_limit, default_user_daily_usd_limit,
          bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
          updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW())
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -1447,6 +1521,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          prompt_audit_retention_days = EXCLUDED.prompt_audit_retention_days,
          auto_downgrade_enabled = EXCLUDED.auto_downgrade_enabled,
          allow_phase1_static_keys = EXCLUDED.allow_phase1_static_keys,
+         default_user_monthly_usd_limit = EXCLUDED.default_user_monthly_usd_limit,
+         default_user_daily_usd_limit = EXCLUDED.default_user_daily_usd_limit,
          bq_billing_export_table = EXCLUDED.bq_billing_export_table,
          bq_agy_vertex_direct_table = EXCLUDED.bq_agy_vertex_direct_table,
          bq_agy_vertex_audit_table = EXCLUDED.bq_agy_vertex_audit_table,
@@ -1466,6 +1542,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled,
         next.allowPhase1StaticKeys,
+        next.defaultUserMonthlyUsdLimit ?? 100,
+        next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
         next.bqBillingExportTable,
         next.bqAgyVertexDirectTable ?? null,
         next.bqAgyVertexAuditTable ?? null,
@@ -1591,10 +1669,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     status?: TopUpStatus;
     scopeType?: TopUpScopeType;
     requesterUserId?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<TopUpRequest[]> {
     const clauses: string[] = [];
     const params: unknown[] = [];
-    if (filter?.status) {
+    if (filter?.status === 'expired') {
+      clauses.push("(t.status = 'expired' OR (t.status = 'approved' AND t.expires_at IS NOT NULL AND t.expires_at <= NOW()))");
+    } else if (filter?.status === 'approved') {
+      clauses.push("(t.status = 'approved' AND (t.expires_at IS NULL OR t.expires_at > NOW()))");
+    } else if (filter?.status) {
       params.push(filter.status);
       clauses.push(`t.status = $${params.length}`);
     }
@@ -1607,15 +1691,33 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       clauses.push(`t.requester_user_id::text = $${params.length}`);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    let limitClause = '';
+    if (filter?.limit !== undefined) {
+      params.push(filter.limit);
+      const lIdx = params.length;
+      params.push(filter.offset ?? 0);
+      const oIdx = params.length;
+      limitClause = ` LIMIT $${lIdx} OFFSET $${oIdx}`;
+    }
     const res = await this.query(
       `SELECT t.*, u.email AS requester_email, u.display_name AS requester_name
        FROM topup_requests t
        LEFT JOIN users u ON u.user_id = t.requester_user_id
        ${where}
-       ORDER BY CASE t.status WHEN 'pending' THEN 0 ELSE 1 END, t.created_at DESC`,
+       ORDER BY CASE t.status WHEN 'pending' THEN 0 ELSE 1 END, t.created_at DESC${limitClause}`,
       params,
     );
-    return Promise.all(res.rows.map((r) => this.hydrateTopUpRow(r)));
+    const rows = await Promise.all(res.rows.map((r) => this.hydrateTopUpRow(r)));
+    const nowMs = Date.now();
+    return rows.map((row) => {
+      if (row.status === 'approved' && row.expiresAt) {
+        const expMs = Date.parse(row.expiresAt);
+        if (!Number.isNaN(expMs) && expMs <= nowMs) {
+          return { ...row, status: 'expired' as TopUpStatus };
+        }
+      }
+      return row;
+    });
   }
 
   public async getTopUpRequest(requestId: string): Promise<TopUpRequest | null> {
@@ -2018,6 +2120,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     budgetAction?: BudgetDecision;
     search?: string;
     limit?: number;
+    offset?: number;
     sinceIso?: string;
   }): Promise<{ events: FinOpsEvent[]; total: number }> {
     const clauses: string[] = [];
@@ -2062,9 +2165,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params,
     );
     const limit = filter?.limit ?? 100;
+    const offset = Math.max(0, filter?.offset ?? 0);
     const rowsRes = await this.query(
-      `SELECT * FROM finops_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1}`,
-      [...params, limit],
+      `SELECT * FROM finops_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
     );
     return {
       events: rowsRes.rows.map(mapFinOpsRow),
@@ -2358,6 +2462,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     verdict?: ModelArmorVerdict;
     search?: string;
     limit?: number;
+    offset?: number;
+    includeFullBody?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -2384,12 +2490,127 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params,
     );
     const limit = filter?.limit ?? 100;
+    const offset = Math.max(0, filter?.offset ?? 0);
     const rowsRes = await this.query(
-      `SELECT * FROM soc_audit_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1}`,
-      [...params, limit],
+      `SELECT * FROM soc_audit_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    const mapped = rowsRes.rows.map(mapSocRow);
+    const events =
+      filter?.includeFullBody === false
+        ? mapped.map((e) => ({
+            ...e,
+            redactedPromptJson:
+              e.redactedPromptJson.length > 600
+                ? `${e.redactedPromptJson.slice(0, 600)}…`
+                : e.redactedPromptJson,
+            redactedResponseText:
+              e.redactedResponseText.length > 600
+                ? `${e.redactedResponseText.slice(0, 600)}…`
+                : e.redactedResponseText,
+          }))
+        : mapped;
+    return {
+      events,
+      total: toNum(countRes.rows[0]?.cnt, 0),
+    };
+  }
+
+  public async getSocAuditEventById(auditId: string): Promise<SocAuditEvent | null> {
+    const res = await this.query('SELECT * FROM soc_audit_events WHERE audit_id = $1', [
+      auditId,
+    ]);
+    return res.rows[0] ? mapSocRow(res.rows[0]) : null;
+  }
+
+  public async recordAdminAuditEvent(
+    event: Omit<AdminAuditEvent, 'auditId' | 'eventTs'> & {
+      auditId?: string;
+      eventTs?: string;
+    },
+  ): Promise<AdminAuditEvent> {
+    const auditId = event.auditId ?? `adm-${crypto.randomUUID()}`;
+    const eventTs = event.eventTs ?? new Date().toISOString();
+    await this.query(
+      `INSERT INTO admin_audit_events (
+         audit_id, event_ts, actor_email, actor_role, action,
+         target_type, target_id, summary, before_json, after_json
+       ) VALUES ($1, $2::timestamptz, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        auditId,
+        eventTs,
+        event.actorEmail,
+        event.actorRole,
+        event.action,
+        event.targetType,
+        event.targetId,
+        event.summary,
+        event.beforeJson ?? null,
+        event.afterJson ?? null,
+      ],
     );
     return {
-      events: rowsRes.rows.map(mapSocRow),
+      auditId,
+      eventTs,
+      actorEmail: event.actorEmail,
+      actorRole: event.actorRole,
+      action: event.action,
+      targetType: event.targetType,
+      targetId: event.targetId,
+      summary: event.summary,
+      beforeJson: event.beforeJson ?? null,
+      afterJson: event.afterJson ?? null,
+    };
+  }
+
+  public async listAdminAuditEvents(filter?: {
+    action?: string;
+    actorEmail?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ events: AdminAuditEvent[]; total: number }> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.action) {
+      params.push(filter.action);
+      clauses.push(`action = $${params.length}`);
+    }
+    if (filter?.actorEmail) {
+      params.push(filter.actorEmail.toLowerCase());
+      clauses.push(`LOWER(actor_email) = $${params.length}`);
+    }
+    if (filter?.search) {
+      params.push(`%${filter.search.toLowerCase()}%`);
+      const p = params.length;
+      clauses.push(
+        `(LOWER(actor_email) LIKE $${p} OR LOWER(action) LIKE $${p} OR LOWER(target_id) LIKE $${p} OR LOWER(summary) LIKE $${p})`,
+      );
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRes = await this.query(
+      `SELECT COUNT(*)::int AS cnt FROM admin_audit_events ${where}`,
+      params,
+    );
+    const limit = filter?.limit ?? 50;
+    const offset = Math.max(0, filter?.offset ?? 0);
+    const rowsRes = await this.query(
+      `SELECT * FROM admin_audit_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    return {
+      events: rowsRes.rows.map((r) => ({
+        auditId: String(r.audit_id),
+        eventTs: toIso(r.event_ts),
+        actorEmail: String(r.actor_email),
+        actorRole: String(r.actor_role),
+        action: String(r.action),
+        targetType: String(r.target_type),
+        targetId: String(r.target_id),
+        summary: String(r.summary),
+        beforeJson: toNullStr(r.before_json),
+        afterJson: toNullStr(r.after_json),
+      })),
       total: toNum(countRes.rows[0]?.cnt, 0),
     };
   }

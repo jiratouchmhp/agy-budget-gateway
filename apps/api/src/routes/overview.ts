@@ -1,8 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import {
   OverviewQuerySchema,
+  computeActiveTopupUsd,
+  computeBudgetStatus,
   computeCostBreakdown,
   computeDowngradeSavingsMicroUsd,
+  computeEffectiveLimitUsd,
   computeUtilizationPct,
   getDefaultModelPricing,
   isFirstPartyModel,
@@ -24,10 +27,13 @@ import {
   type UsageTimeRange,
 } from '@agy/shared';
 import {
-  getUtcBillingMonth,
+  getBillingMonthInTz,
+  getDateKeyInTz,
+  getDayStartIsoInTz,
+  getLocalMidnightIsoInTz,
+  getMonthStartIsoInTz,
   getUtcDateKey,
-  getUtcDayStartIso,
-  getUtcMonthStartIso,
+  normalizeTimeZone,
 } from '../services/budgetEngine.js';
 import { fetchUnifiedTelemetry } from '../services/telemetryAggregator.js';
 import {
@@ -52,33 +58,47 @@ function inferModelProvider(
   return 'google';
 }
 
-function buildRangeWindows(range: UsageTimeRange, now: Date): {
+function buildRangeWindows(
+  range: UsageTimeRange,
+  now: Date,
+  timeZone: string,
+  explicitMonth?: string,
+): {
   currentKeys: string[];
   previousKeys: string[];
   currentStartIso: string;
   previousStartIso: string;
 } {
-  const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const todayKey = getDateKeyInTz(now, timeZone);
+  const [ty, tm, td] = todayKey.split('-').map(Number);
+  const todayDate = new Date(Date.UTC(ty, tm - 1, td));
+
   let currentStart: Date;
-  if (range === '1d') {
-    currentStart = todayUtc;
+  let currentEnd: Date = todayDate;
+
+  if (explicitMonth && /^\d{4}-\d{2}$/.test(explicitMonth)) {
+    const [ey, em] = explicitMonth.split('-').map(Number);
+    currentStart = new Date(Date.UTC(ey, em - 1, 1));
+    const lastOfMonth = new Date(Date.UTC(ey, em, 0));
+    currentEnd = lastOfMonth.getTime() < todayDate.getTime() ? lastOfMonth : todayDate;
+  } else if (range === 'last_month') {
+    currentStart = new Date(Date.UTC(ty, tm - 2, 1));
+    currentEnd = new Date(Date.UTC(ty, tm - 1, 0));
+  } else if (range === '1d') {
+    currentStart = todayDate;
   } else if (range === '7d') {
-    currentStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 6));
+    currentStart = new Date(Date.UTC(ty, tm - 1, td - 6));
   } else if (range === '14d') {
-    currentStart = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 13),
-    );
+    currentStart = new Date(Date.UTC(ty, tm - 1, td - 13));
   } else if (range === '30d') {
-    currentStart = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 29),
-    );
+    currentStart = new Date(Date.UTC(ty, tm - 1, td - 29));
   } else {
-    currentStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    currentStart = new Date(Date.UTC(ty, tm - 1, 1));
   }
 
   const currentKeys: string[] = [];
   const cursor = new Date(currentStart.getTime());
-  while (cursor.getTime() <= todayUtc.getTime()) {
+  while (cursor.getTime() <= currentEnd.getTime()) {
     currentKeys.push(getUtcDateKey(cursor));
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
@@ -97,14 +117,14 @@ function buildRangeWindows(range: UsageTimeRange, now: Date): {
   return {
     currentKeys,
     previousKeys,
-    currentStartIso: currentStart.toISOString(),
-    previousStartIso: previousStart.toISOString(),
+    currentStartIso: getLocalMidnightIsoInTz(currentKeys[0] ?? todayKey, timeZone),
+    previousStartIso: getLocalMidnightIsoInTz(previousKeys[0] ?? todayKey, timeZone),
   };
 }
 
 const SPEND_BUCKET_DEFS: Array<{ id: string; label: string; minUsd: number; maxUsd: number | null }> = [
   { id: 'zero', label: '$0', minUsd: 0, maxUsd: 0 },
-  { id: '1_10', label: '$1–10', minUsd: 0.000001, maxUsd: 10 },
+  { id: '1_10', label: 'Under $10', minUsd: 0.000001, maxUsd: 10 },
   { id: '10_25', label: '$10–25', minUsd: 10, maxUsd: 25 },
   { id: '25_50', label: '$25–50', minUsd: 25, maxUsd: 50 },
   { id: '50_100', label: '$50–100', minUsd: 50, maxUsd: 100 },
@@ -119,23 +139,50 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
 
     const authUser = getAuthenticatedUser(req);
     const now = new Date();
-    const billingMonth = getUtcBillingMonth(now);
-    const monthStartIso = getUtcMonthStartIso(now);
-    const dayStartIso = getUtcDayStartIso(now);
+    const opsSettings = await services.repo.getOpsSettings();
+    const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const billingMonth = getBillingMonthInTz(now, timeZone);
+    const monthStartIso = getMonthStartIsoInTz(now, timeZone);
+    const dayStartIso = getDayStartIsoInTz(now, timeZone);
     const { currentKeys, previousKeys, currentStartIso, previousStartIso } = buildRangeWindows(
       query.range,
       now,
+      timeZone,
+      query.month,
     );
-    const sevenDaysAgoDate = getUtcDateKey(
-      new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 6)),
-    );
+    const todayKey = getDateKeyInTz(now, timeZone);
+    const [ty, tm, td] = todayKey.split('-').map(Number);
+    const sevenDaysAgoDate = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - 6)));
+    const yesterdayKey = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - 1)));
 
-    const effectiveScopeType =
-      authUser?.role === 'team_manager' ? 'team' : query.scopeType ?? 'org';
-    const effectiveScopeId =
-      authUser?.role === 'team_manager' ? authUser.teamId : query.scopeId;
+    let effectiveScopeType = query.scopeType ?? 'org';
+    let effectiveScopeId = query.scopeId;
+    let clampedByRole = false;
 
-    const opsSettings = await services.repo.getOpsSettings();
+    if (authUser?.role === 'team_manager') {
+      if (effectiveScopeType !== 'team' || effectiveScopeId !== authUser.teamId) {
+        clampedByRole = true;
+      }
+      effectiveScopeType = 'team';
+      effectiveScopeId = authUser.teamId;
+    } else if (authUser?.role === 'bu_admin') {
+      if (effectiveScopeType === 'org') {
+        clampedByRole = true;
+        effectiveScopeType = 'bu';
+        effectiveScopeId = authUser.buId;
+      } else if (effectiveScopeType === 'bu' && effectiveScopeId !== authUser.buId) {
+        clampedByRole = true;
+        effectiveScopeId = authUser.buId;
+      } else if (effectiveScopeType === 'team' && effectiveScopeId) {
+        const tm = await services.repo.getTeam(effectiveScopeId);
+        if (!tm || tm.buId !== authUser.buId) {
+          clampedByRole = true;
+          effectiveScopeType = 'bu';
+          effectiveScopeId = authUser.buId;
+        }
+      }
+    }
+
     const billingExportTable = (
       opsSettings.bqBillingExportTable ||
       services.config.bqBillingExportTable ||
@@ -150,6 +197,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       teamId: effectiveScopeType === 'team' && effectiveScopeId ? effectiveScopeId : undefined,
     };
 
+    let billingQueryError: string | null = null;
     const [
       tree,
       scopedUsers,
@@ -160,7 +208,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       pendingTopups,
       billingMap,
     ] = await Promise.all([
-      buildHierarchyTree(services, { includeUsers: false }),
+      buildHierarchyTree(services, { includeUsers: false, authUser }),
       services.repo.listUsers({
         buId: scopeFilter.buId,
         teamId: scopeFilter.teamId,
@@ -184,15 +232,17 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
             monthlyByOrg: new Map(),
           }),
       services.repo.listModels(),
-      listMergedBudgetAlerts(services, { limit: 20 }),
+      listMergedBudgetAlerts(services, { limit: 20, authUser }),
       services.repo.listTopUpRequests({ status: 'pending' }),
-      billingExportTable
+      billingExportTable && effectiveScopeType === 'org'
         ? services.bqTelemetry
             .getBillingReconciliation(sevenDaysAgoDate, billingExportTable)
             .catch((err) => {
+              billingQueryError =
+                err instanceof Error ? err.message : 'BigQuery Cloud Billing reconciliation failed';
               console.error(
                 '[overview] BigQuery Cloud Billing reconciliation query failed:',
-                err instanceof Error ? err.message : String(err),
+                billingQueryError,
               );
               return null;
             })
@@ -220,11 +270,15 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const hourlySeries = unified.hourlySeries;
     let scopeMonthlySpendUsd = primaryOrg?.monthlySpendUsd ?? 0;
     let scopeMonthlyLimitUsd = primaryOrg?.effectiveLimitUsd ?? 5_000;
+    let scopeDowngradePct = primaryOrg?.policy.downgradePct ?? 90;
+    let scopeHardStopPct = primaryOrg?.policy.hardStopPct ?? 100;
     if (effectiveScopeType === 'bu' && effectiveScopeId) {
       const bu = primaryOrg?.businessUnits.find((b) => b.buId === effectiveScopeId);
       if (bu) {
         scopeMonthlySpendUsd = bu.monthlySpendUsd;
         scopeMonthlyLimitUsd = bu.effectiveLimitUsd;
+        scopeDowngradePct = bu.policy.downgradePct;
+        scopeHardStopPct = bu.policy.hardStopPct;
       }
     } else if (effectiveScopeType === 'team' && effectiveScopeId) {
       for (const bu of primaryOrg?.businessUnits ?? []) {
@@ -232,6 +286,8 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         if (tm) {
           scopeMonthlySpendUsd = tm.monthlySpendUsd;
           scopeMonthlyLimitUsd = tm.effectiveLimitUsd;
+          scopeDowngradePct = tm.policy.downgradePct;
+          scopeHardStopPct = tm.policy.hardStopPct;
           break;
         }
       }
@@ -301,10 +357,17 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const currentCacheUsers = new Set<string>();
     const currentGuardrailedUsers = new Set<string>();
     const prevActiveUsers = new Set<string>();
-    const scopedUserIdSet = new Set(scopedUsers.map((u) => u.userId));
+    const activeScopedUsers = scopedUsers.filter((u) => u.status !== 'offboarded');
+    const scopedUserIdSet = new Set(activeScopedUsers.map((u) => u.userId));
     let prevSpendUsd = 0;
     let prevRequestCount = 0;
     let prevCacheSavingsUsd = 0;
+    const buWindowSpend = new Map<string, number>();
+    const teamWindowSpend = new Map<string, number>();
+    const activeTeamIds = new Set(
+      (primaryOrg?.businessUnits ?? []).flatMap((b) => b.teams.map((t) => t.teamId)),
+    );
+    let archivedTeamsSpendUsd = 0;
 
     for (const b of usageBuckets) {
       const resolvedModel = resolveModelAlias(b.servedModel);
@@ -358,9 +421,14 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         if (b.telemetrySource === 'antigravity_direct') {
           directSourceSpendMtd += totalUsd;
         }
+        if (b.teamId && !activeTeamIds.has(b.teamId)) {
+          archivedTeamsSpendUsd += totalUsd;
+        }
       }
 
       if (currentKeySet.has(b.usageDate)) {
+        if (b.buId) buWindowSpend.set(b.buId, (buWindowSpend.get(b.buId) ?? 0) + totalUsd);
+        if (b.teamId) teamWindowSpend.set(b.teamId, (teamWindowSpend.get(b.teamId) ?? 0) + totalUsd);
         const pt = currentDailyMap.get(b.usageDate)!;
         if (isFirstPartyModel(provider)) {
           pt.firstPartyUsd = Number((pt.firstPartyUsd + totalUsd).toFixed(4));
@@ -482,20 +550,18 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       }))
       .sort((a, b) => b.totalUsd - a.totalUsd || b.requestCount - a.requestCount);
 
-    // 7-bucket User Spend Distribution across ALL provisioned users in scope (O(1) output size even at 50,000 users)
+    // 7-bucket User Spend Distribution strictly across active (non-offboarded) provisioned users using MTD spend
     const activeSpendValues: number[] = [];
     const bucketCounts = new Map<string, number>(SPEND_BUCKET_DEFS.map((d) => [d.id, 0]));
-    const activeUsersCountFromRollup = new Set<string>(currentActiveUsers);
 
-    for (const u of scopedUsers) {
+    for (const u of activeScopedUsers) {
       const mtdMicro = Math.max(
         sqlRollup.monthlyByUser.get(u.userId)?.spendMicroUsd ?? 0,
         bqRollup.monthlyByUser.get(u.userId)?.spendMicroUsd ?? 0,
       );
-      const uSpend = Math.max(microUsdToUsd(mtdMicro), userWindowSpend.get(u.userId)?.spendUsd ?? 0);
+      const uSpend = microUsdToUsd(mtdMicro);
       if (uSpend > 0) {
         activeSpendValues.push(uSpend);
-        activeUsersCountFromRollup.add(u.userId);
       }
       if (uSpend <= 0) {
         bucketCounts.set('zero', (bucketCounts.get('zero') ?? 0) + 1);
@@ -514,7 +580,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       }
     }
 
-    const totalUsersForDist = Math.max(scopedUsers.length, 1);
+    const totalUsersForDist = Math.max(activeScopedUsers.length, 1);
     let peakBucketId = '1_10';
     let peakCount = -1;
     for (const d of SPEND_BUCKET_DEFS) {
@@ -542,9 +608,9 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         ? Number(activeSpendValues[Math.floor(activeSpendValues.length / 2)].toFixed(2))
         : 0;
 
-    // 4-stage Adoption & Governance Funnel
-    const provisionedCount = scopedUsers.length;
-    const activeCount = activeUsersCountFromRollup.size;
+    // 4-stage Adoption & Governance Funnel (excludes offboarded users; active strictly from window buckets)
+    const provisionedCount = activeScopedUsers.length;
+    const activeCount = currentActiveUsers.size;
     const cacheAcceleratedCount = currentCacheUsers.size;
     const guardrailedCount = Math.max(
       currentGuardrailedUsers.size,
@@ -573,20 +639,34 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       },
     ];
 
-    // Ranked Executive Summaries (O(1) bounded top lists)
+    const activeUserCountByTeam = new Map<string, number>();
+    const activeUserCountByBu = new Map<string, number>();
+    for (const u of activeScopedUsers) {
+      activeUserCountByTeam.set(u.teamId, (activeUserCountByTeam.get(u.teamId) ?? 0) + 1);
+      activeUserCountByBu.set(u.buId, (activeUserCountByBu.get(u.buId) ?? 0) + 1);
+    }
+
+    // Ranked Executive Summaries (O(1) bounded top lists; MTD spend vs Window spend kept distinct)
     const topBusinessUnits: RankedScopeSummary[] = (primaryOrg?.businessUnits ?? [])
-      .map((bu) => ({
-        scopeType: 'bu' as const,
-        scopeId: bu.buId,
-        name: bu.name,
-        subtitle: bu.costCenter ? `${bu.costCenter} · ${bu.userCount} users` : `${bu.userCount} users`,
-        spendUsd: Number(bu.monthlySpendUsd.toFixed(2)),
-        effectiveLimitUsd: Number(bu.effectiveLimitUsd.toFixed(2)),
-        utilizationPct: bu.utilizationPct,
-        status: bu.status,
-        userCount: bu.userCount,
-        requestCount: bu.requestCount,
-      }))
+      .map((bu) => {
+        const activeMem = activeUserCountByBu.get(bu.buId) ?? bu.userCount;
+        const winUsd = Number((buWindowSpend.get(bu.buId) ?? 0).toFixed(2));
+        const mtdUsd = Number(bu.monthlySpendUsd.toFixed(2));
+        return {
+          scopeType: 'bu' as const,
+          scopeId: bu.buId,
+          name: bu.name,
+          subtitle: bu.costCenter ? `${bu.costCenter} · ${activeMem} active` : `${activeMem} active`,
+          spendUsd: mtdUsd,
+          mtdSpendUsd: mtdUsd,
+          windowSpendUsd: winUsd,
+          effectiveLimitUsd: Number(bu.effectiveLimitUsd.toFixed(2)),
+          utilizationPct: bu.utilizationPct,
+          status: bu.status,
+          userCount: activeMem,
+          requestCount: bu.requestCount,
+        };
+      })
       .sort((a, b) => b.spendUsd - a.spendUsd || b.utilizationPct - a.utilizationPct)
       .slice(0, 8);
 
@@ -595,21 +675,45 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         bu.teams
           .filter((t) => !scopeFilter.buId || t.buId === scopeFilter.buId)
           .filter((t) => !scopeFilter.teamId || t.teamId === scopeFilter.teamId)
-          .map((t) => ({
-            scopeType: 'team' as const,
-            scopeId: t.teamId,
-            name: t.name,
-            subtitle: `${bu.name} · ${t.userCount} members`,
-            spendUsd: Number(t.monthlySpendUsd.toFixed(2)),
-            effectiveLimitUsd: Number(t.effectiveLimitUsd.toFixed(2)),
-            utilizationPct: t.utilizationPct,
-            status: t.status,
-            userCount: t.userCount,
-            requestCount: t.requestCount,
-          })),
+          .map((t) => {
+            const activeMem = activeUserCountByTeam.get(t.teamId) ?? t.userCount;
+            const winUsd = Number((teamWindowSpend.get(t.teamId) ?? 0).toFixed(2));
+            const mtdUsd = Number(t.monthlySpendUsd.toFixed(2));
+            return {
+              scopeType: 'team' as const,
+              scopeId: t.teamId,
+              name: t.name,
+              subtitle: `${bu.name} · ${activeMem} active`,
+              spendUsd: mtdUsd,
+              mtdSpendUsd: mtdUsd,
+              windowSpendUsd: winUsd,
+              effectiveLimitUsd: Number(t.effectiveLimitUsd.toFixed(2)),
+              utilizationPct: t.utilizationPct,
+              status: t.status,
+              userCount: activeMem,
+              requestCount: t.requestCount,
+            };
+          }),
       )
       .sort((a, b) => b.spendUsd - a.spendUsd || b.utilizationPct - a.utilizationPct)
       .slice(0, 8);
+
+    if (archivedTeamsSpendUsd > 0.01 && effectiveScopeType === 'org') {
+      topTeams.push({
+        scopeType: 'team',
+        scopeId: '__archived__',
+        name: 'Archived / Removed Teams',
+        subtitle: 'Historical FinOps spend from deleted teams',
+        spendUsd: Number(archivedTeamsSpendUsd.toFixed(2)),
+        mtdSpendUsd: Number(archivedTeamsSpendUsd.toFixed(2)),
+        windowSpendUsd: Number(archivedTeamsSpendUsd.toFixed(2)),
+        effectiveLimitUsd: 0,
+        utilizationPct: 0,
+        status: 'healthy',
+        userCount: 0,
+        requestCount: 0,
+      });
+    }
 
     const allPolicies = await services.repo.listBudgetPolicies();
     const policyByUserId = new Map(
@@ -620,43 +724,44 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       for (const tm of bu.teams) teamNameMap.set(tm.teamId, tm.name);
     }
 
-    const topUsers: RankedScopeSummary[] = scopedUsers
+    let activeUsersAlertCount = 0;
+    let activeUsersDowngradedCount = 0;
+    let activeUsersBlockedCount = 0;
+
+    const topUsers: RankedScopeSummary[] = activeScopedUsers
       .map((u) => {
         const mtdMicro = Math.max(
           sqlRollup.monthlyByUser.get(u.userId)?.spendMicroUsd ?? 0,
           bqRollup.monthlyByUser.get(u.userId)?.spendMicroUsd ?? 0,
         );
-        const spendUsd = Math.max(
-          microUsdToUsd(mtdMicro),
-          userWindowSpend.get(u.userId)?.spendUsd ?? 0,
-        );
+        const mtdUsd = microUsdToUsd(mtdMicro);
+        const winUsd = userWindowSpend.get(u.userId)?.spendUsd ?? 0;
         const pol = policyByUserId.get(u.userId);
-        const limit = pol ? pol.monthlyUsdLimit + pol.tempTopupUsd : 0;
-        const util = computeUtilizationPct(spendUsd, limit);
-        const status =
-          limit > 0 && util >= (pol?.hardStopPct ?? 100)
-            ? 'blocked'
-            : limit > 0 && util >= (pol?.downgradePct ?? 90)
-              ? 'downgraded'
-              : limit > 0 && util >= (pol?.alertPct1 ?? 70)
-                ? 'alert'
-                : 'healthy';
+        const limit = pol ? computeEffectiveLimitUsd(pol, now) : 0;
+        const util = computeUtilizationPct(mtdUsd, limit);
+        const status = pol
+          ? computeBudgetStatus(util, pol, null)
+          : 'healthy';
+        if (status === 'alert') activeUsersAlertCount += 1;
+        else if (status === 'downgraded') activeUsersDowngradedCount += 1;
+        else if (status === 'blocked') activeUsersBlockedCount += 1;
         return {
           scopeType: 'user' as const,
           scopeId: u.userId,
           name: u.displayName,
           subtitle: `${u.email} · ${teamNameMap.get(u.teamId) ?? u.teamId}`,
-          spendUsd: Number(spendUsd.toFixed(2)),
+          spendUsd: Number(mtdUsd.toFixed(2)),
+          mtdSpendUsd: Number(mtdUsd.toFixed(2)),
+          windowSpendUsd: Number(winUsd.toFixed(2)),
           effectiveLimitUsd: Number(limit.toFixed(2)),
           utilizationPct: util,
           status: status as RankedScopeSummary['status'],
           userCount: 1,
-          requestCount:
-            Math.max(
-              sqlRollup.monthlyByUser.get(u.userId)?.requestCount ?? 0,
-              bqRollup.monthlyByUser.get(u.userId)?.requestCount ?? 0,
-              userWindowSpend.get(u.userId)?.requestCount ?? 0,
-            ),
+          requestCount: Math.max(
+            sqlRollup.monthlyByUser.get(u.userId)?.requestCount ?? 0,
+            bqRollup.monthlyByUser.get(u.userId)?.requestCount ?? 0,
+            userWindowSpend.get(u.userId)?.requestCount ?? 0,
+          ),
         };
       })
       .sort((a, b) => b.spendUsd - a.spendUsd || b.utilizationPct - a.utilizationPct)
@@ -686,18 +791,28 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         ? Number(((totalCachedTokensMtd / totalInputTokensMtd) * 100).toFixed(1))
         : 0;
 
-    // Honest 7-day Cloud Billing Reconciliation
-    const todayKey = getUtcDateKey(now);
-    const yesterdayKey = getUtcDateKey(
-      new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1)),
-    );
+    // Honest 7-day Cloud Billing Reconciliation (org-wide only; surfaces QUERY_FAILED distinctly from NOT_CONFIGURED)
     const last7 = dailySeries.slice(-7).reverse();
 
     let reconciliationStatus: ReconciliationStatus;
     let avgAbsDriftPct = 0;
+    let avgSignedDriftPct: number | null = null;
     let reconciliationRows: BillingReconciliationRow[];
 
-    if (!billingExportTable || !billingMap) {
+    if (effectiveScopeType !== 'org') {
+      reconciliationStatus = 'NOT_CONFIGURED';
+      reconciliationRows = [];
+    } else if (billingQueryError) {
+      reconciliationStatus = 'QUERY_FAILED';
+      reconciliationRows = last7.map((pt) => ({
+        usageDate: pt.date,
+        gatewayEstimatedUsd: Number(pt.totalUsd.toFixed(2)),
+        gcpBilledNetUsd: null,
+        varianceUsd: null,
+        variancePct: null,
+        status: 'QUERY_FAILED',
+      }));
+    } else if (!billingExportTable || !billingMap) {
       reconciliationStatus = 'NOT_CONFIGURED';
       reconciliationRows = last7.map((pt) => ({
         usageDate: pt.date,
@@ -756,6 +871,15 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
               ).toFixed(2),
             )
           : 0;
+      avgSignedDriftPct =
+        reconciledRows.length > 0
+          ? Number(
+              (
+                reconciledRows.reduce((sum, r) => sum + (r.variancePct ?? 0), 0) /
+                reconciledRows.length
+              ).toFixed(2),
+            )
+          : null;
 
       if (reconciledRows.length === 0) {
         reconciliationStatus = 'PENDING_BILLING_EXPORT';
@@ -778,9 +902,46 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       scopeMonthlyLimitUsd,
     );
 
+    // Executive EOM Forecast using fractional elapsed days
+    const daysInMonth = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+    const elapsedDaysFrac = Math.max(
+      0.5,
+      (now.getTime() - Date.parse(monthStartIso)) / 86_400_000,
+    );
+    const avgDailyBurnUsd = effectiveMonthlySpendUsd / elapsedDaysFrac;
+    const projectedMonthEndUsd = Number((avgDailyBurnUsd * daysInMonth).toFixed(2));
+    const projectScopeCrossingDate = (thresholdPct: number): string | null => {
+      if (scopeMonthlyLimitUsd <= 0 || avgDailyBurnUsd <= 0) return null;
+      const targetUsd = (scopeMonthlyLimitUsd * thresholdPct) / 100;
+      if (effectiveMonthlySpendUsd >= targetUsd) return todayKey;
+      const daysUntil = Math.ceil((targetUsd - effectiveMonthlySpendUsd) / avgDailyBurnUsd);
+      const crossDay = td + daysUntil;
+      if (crossDay > daysInMonth) return null;
+      return getUtcDateKey(new Date(Date.UTC(ty, tm - 1, crossDay)));
+    };
+
+    const resolvedScopeId = effectiveScopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
+    const resolvedScopeName =
+      effectiveScopeType === 'team'
+        ? (primaryOrg?.businessUnits
+            .flatMap((b) => b.teams)
+            .find((t) => t.teamId === resolvedScopeId)?.name ?? resolvedScopeId)
+        : effectiveScopeType === 'bu'
+          ? (primaryOrg?.businessUnits.find((b) => b.buId === resolvedScopeId)?.name ??
+              resolvedScopeId)
+          : (primaryOrg?.name ?? 'Organization');
+
     const response: OverviewStats = {
       billingMonth,
       generatedAt: now.toISOString(),
+      timezone: timeZone,
+      effectiveScope: {
+        scopeType: effectiveScopeType,
+        scopeId: resolvedScopeId,
+        scopeName: resolvedScopeName,
+        clamped: clampedByRole,
+      },
+      archivedTeamsSpendUsd: Number(archivedTeamsSpendUsd.toFixed(2)),
       range: query.range,
       billingModel: unified.billingModel,
       activeSource: unified.activeSource,
@@ -790,14 +951,20 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         monthlySpendUsd: Number(effectiveMonthlySpendUsd.toFixed(2)),
         orgMonthlyLimitUsd: Number(scopeMonthlyLimitUsd.toFixed(2)),
         orgUtilizationPct: effectiveOrgUtilizationPct,
-        activeDowngradesCount: tree.totals.downgradedCount,
-        activeBlocksCount: tree.totals.blockedCount,
+        activeDowngradesCount: activeUsersDowngradedCount,
+        activeBlocksCount: activeUsersBlockedCount,
+        nearCapCount: activeUsersAlertCount,
         pendingTopupsCount: pendingTopups.length,
         cacheSavingsUsd: Number(totalCacheSavingsMtd.toFixed(2)),
         cacheHitRatePct,
         totalRequestsMonth,
         reconciliationStatus,
         reconciliationDriftPct: avgAbsDriftPct,
+        reconciliationDriftPctSigned: avgSignedDriftPct,
+        reconciliationError: billingQueryError,
+        projectedMonthEndUsd,
+        projectedDowngradeDate: projectScopeCrossingDate(scopeDowngradePct),
+        projectedHardStopDate: projectScopeCrossingDate(scopeHardStopPct),
       },
       dailySeries,
       modelBreakdown,

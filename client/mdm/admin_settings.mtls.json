@@ -1,0 +1,52 @@
+{
+  "caCertPath": "/etc/antigravity/certs/corp-ca.pem",
+  "gateway": {
+    "enabled": true,
+    "url": "https://agy-gateway.corp.internal",
+    "wireProtocol": "genai",
+    "routeWebFetch": false,
+    "authMethod": "mtls",
+    "clientCertPath": "/etc/antigravity/certs/client.pem",
+    "clientKeyPath": "/etc/antigravity/certs/client.key",
+    "customHeaders": {
+      "X-Enterprise-Deployment": "mtls-workstation-cert"
+    }
+  },
+  "models": {
+    "defaultModelId": "gemini-4-hydrogen",
+    "list": [
+      {
+        "modelId": "gemini-4-hydrogen",
+        "displayName": "Gemini 4 Hydrogen (Workhorse)",
+        "provider": "google",
+        "supportsThinking": true
+      },
+      {
+        "modelId": "gemini-4-neon",
+        "displayName": "Gemini 4 Neon (Balanced Pro)",
+        "provider": "google",
+        "supportsThinking": true
+      },
+      {
+        "modelId": "gemini-4-carbon",
+        "displayName": "Gemini 4 Carbon (Frontier Reasoning)",
+        "provider": "google",
+        "supportsThinking": true
+      },
+      {
+        "modelId": "gemini-4-argon",
+        "displayName": "Gemini 4 Argon (Frontier Reasoning)",
+        "provider": "google",
+        "supportsThinking": true
+      }
+    ],
+    "tiers": {
+      "flashLite": ["gemini-4-hydrogen"],
+      "flash": ["gemini-4-hydrogen"],
+      "pro": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]
+    }
+  },
+  "authControls": {
+    "disableConsumerLogin": true
+  }
+}

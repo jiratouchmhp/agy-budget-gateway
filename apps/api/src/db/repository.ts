@@ -7,6 +7,7 @@ import {
   DEFAULT_DOWNGRADE_MAP,
   DEFAULT_OPS_SETTINGS,
   computeActiveTopupUsd,
+  type AdminAuditEvent,
   type AuthPhase,
   type BudgetAlertEvent,
   type BudgetDecision,
@@ -34,6 +35,7 @@ import {
   type ScopeType,
   type SocAuditEvent,
   type Team,
+  type TopUpGrant,
   type TopUpRequest,
   type TopUpScopeType,
   type TopUpStatus,
@@ -213,6 +215,7 @@ export interface ControlPlaneRepository {
     amountUsd: number,
     expiresAt: string,
     updatedBy: string,
+    requestId?: string,
   ): Promise<BudgetPolicy | null>;
 
   // Model Catalog
@@ -242,6 +245,8 @@ export interface ControlPlaneRepository {
     status?: TopUpStatus;
     scopeType?: TopUpScopeType;
     requesterUserId?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<TopUpRequest[]>;
   getTopUpRequest(requestId: string): Promise<TopUpRequest | null>;
   createTopUpRequest(input: CreateTopUpRecordInput): Promise<TopUpRequest>;
@@ -296,6 +301,7 @@ export interface ControlPlaneRepository {
     budgetAction?: BudgetDecision;
     search?: string;
     limit?: number;
+    offset?: number;
     sinceIso?: string;
   }): Promise<{ events: FinOpsEvent[]; total: number }>;
   getScopeSpendSummary(params: {
@@ -319,7 +325,25 @@ export interface ControlPlaneRepository {
     verdict?: ModelArmorVerdict;
     search?: string;
     limit?: number;
+    offset?: number;
+    includeFullBody?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }>;
+  getSocAuditEventById(auditId: string): Promise<SocAuditEvent | null>;
+
+  // Append-Only Administrative Audit Events
+  recordAdminAuditEvent(
+    event: Omit<AdminAuditEvent, 'auditId' | 'eventTs'> & {
+      auditId?: string;
+      eventTs?: string;
+    },
+  ): Promise<AdminAuditEvent>;
+  listAdminAuditEvents(filter?: {
+    action?: string;
+    actorEmail?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ events: AdminAuditEvent[]; total: number }>;
 
   // OTel Trace Spans
   insertTraceSpans(requestId: string, spans: TraceSpan[]): Promise<void>;
@@ -471,11 +495,13 @@ function mapUserRow(r: SqlRow): User {
 }
 
 function mapPolicyRow(r: SqlRow): BudgetPolicy {
+  const grants = parseJson<TopUpGrant[]>(r.active_topup_grants_json, []);
   return {
     policyId: toStr(r.policy_id),
     scopeType: toStr(r.scope_type) as ScopeType,
     scopeId: toStr(r.scope_id),
     monthlyUsdLimit: toNum(r.monthly_usd_limit),
+    monthlyUncapped: toBool(r.monthly_uncapped),
     dailyUsdLimit: r.daily_usd_limit === null || r.daily_usd_limit === undefined ? null : toNum(r.daily_usd_limit),
     alertPct1: toNum(r.alert_pct_1, DEFAULT_BUDGET_THRESHOLDS.alertPct1),
     alertPct2: toNum(r.alert_pct_2, DEFAULT_BUDGET_THRESHOLDS.alertPct2),
@@ -486,6 +512,7 @@ function mapPolicyRow(r: SqlRow): BudgetPolicy {
     }),
     tempTopupUsd: toNum(r.temp_topup_usd, 0),
     tempTopupExpiresAt: toNullStr(r.temp_topup_expires_at),
+    ...(grants.length > 0 ? { activeTopupGrants: grants } : {}),
     resetTimezone: toStr(r.reset_timezone, 'UTC'),
     tpmLimit: r.tpm_limit === null || r.tpm_limit === undefined ? null : toNum(r.tpm_limit),
     rpmLimit: r.rpm_limit === null || r.rpm_limit === undefined ? null : toNum(r.rpm_limit),
@@ -533,6 +560,16 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
         ? true
         : toBool(r.allow_phase1_static_keys),
+    defaultUserMonthlyUsdLimit:
+      r.default_user_monthly_usd_limit === undefined || r.default_user_monthly_usd_limit === null
+        ? 100
+        : toNum(r.default_user_monthly_usd_limit, 100),
+    defaultUserDailyUsdLimit:
+      r.default_user_daily_usd_limit === undefined
+        ? 25
+        : r.default_user_daily_usd_limit === null
+          ? null
+          : toNum(r.default_user_daily_usd_limit, 25),
     bqBillingExportTable: toNullStr(r.bq_billing_export_table),
     bqAgyVertexDirectTable: toNullStr(r.bq_agy_vertex_direct_table),
     bqAgyVertexAuditTable: toNullStr(r.bq_agy_vertex_audit_table),
@@ -979,6 +1016,19 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         acknowledged         INTEGER NOT NULL DEFAULT 0
       );
 
+      CREATE TABLE IF NOT EXISTS admin_audit_events (
+        audit_id     TEXT PRIMARY KEY,
+        event_ts     TEXT NOT NULL,
+        actor_email  TEXT NOT NULL,
+        actor_role   TEXT NOT NULL,
+        action       TEXT NOT NULL,
+        target_type  TEXT NOT NULL,
+        target_id    TEXT NOT NULL,
+        summary      TEXT NOT NULL,
+        before_json  TEXT,
+        after_json   TEXT
+      );
+
       CREATE INDEX IF NOT EXISTS idx_finops_ts ON finops_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_finops_user_ts ON finops_events (user_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_finops_team_ts ON finops_events (team_id, event_ts DESC);
@@ -987,6 +1037,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_soc_ts ON soc_audit_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
       CREATE INDEX IF NOT EXISTS idx_alerts_ts ON budget_alerts (event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_admin_audit_ts ON admin_audit_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_keys_user ON issued_keys (user_id);
     `);
 
@@ -1008,6 +1059,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!opsCols.some((c) => toStr(c.name) === 'allow_phase1_static_keys')) {
       this.db.exec(
         'ALTER TABLE ops_settings ADD COLUMN allow_phase1_static_keys INTEGER NOT NULL DEFAULT 1;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'default_user_monthly_usd_limit')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN default_user_monthly_usd_limit REAL NOT NULL DEFAULT 100;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'default_user_daily_usd_limit')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN default_user_daily_usd_limit REAL DEFAULT 25;',
       );
     }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
@@ -1033,6 +1094,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ['tpm_limit', 'ALTER TABLE budget_policies ADD COLUMN tpm_limit INTEGER;'],
       ['rpm_limit', 'ALTER TABLE budget_policies ADD COLUMN rpm_limit INTEGER;'],
       ['max_parallel_requests', 'ALTER TABLE budget_policies ADD COLUMN max_parallel_requests INTEGER;'],
+      ['monthly_uncapped', 'ALTER TABLE budget_policies ADD COLUMN monthly_uncapped INTEGER NOT NULL DEFAULT 0;'],
+      ['active_topup_grants_json', "ALTER TABLE budget_policies ADD COLUMN active_topup_grants_json TEXT NOT NULL DEFAULT '[]';"],
     ];
     for (const [colName, alterSql] of policyMigrations) {
       if (!policyColNames.has(colName)) {
@@ -1094,6 +1157,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     await this.withTransaction(async () => {
       const db = this.conn();
       const tables = [
+        'admin_audit_events',
         'budget_alerts',
         'trace_spans',
         'soc_audit_events',
@@ -1476,6 +1540,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const hardStop =
       input.hardStopPct ?? existing?.hardStopPct ?? DEFAULT_BUDGET_THRESHOLDS.hardStopPct;
     const downgradeMap = input.downgradeMap ?? existing?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP };
+    const monthlyUncapped =
+      input.monthlyUncapped !== undefined
+        ? input.monthlyUncapped
+        : Boolean(existing?.monthlyUncapped);
+    const activeGrants =
+      input.activeTopupGrants !== undefined
+        ? input.activeTopupGrants
+        : (existing?.activeTopupGrants ?? []);
     const tempTopup = input.tempTopupUsd !== undefined ? input.tempTopupUsd : (existing?.tempTopupUsd ?? 0);
     const tempTopupExp =
       input.tempTopupExpiresAt !== undefined
@@ -1493,13 +1565,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     this.conn()
       .prepare(
         `INSERT INTO budget_policies (
-           policy_id, scope_type, scope_id, monthly_usd_limit, daily_usd_limit,
+           policy_id, scope_type, scope_id, monthly_usd_limit, monthly_uncapped, daily_usd_limit,
            alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
-           temp_topup_usd, temp_topup_expires_at, reset_timezone,
+           temp_topup_usd, temp_topup_expires_at, active_topup_grants_json, reset_timezone,
            tpm_limit, rpm_limit, max_parallel_requests, updated_by, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(scope_type, scope_id) DO UPDATE SET
            monthly_usd_limit = excluded.monthly_usd_limit,
+           monthly_uncapped = excluded.monthly_uncapped,
            daily_usd_limit = excluded.daily_usd_limit,
            alert_pct_1 = excluded.alert_pct_1,
            alert_pct_2 = excluded.alert_pct_2,
@@ -1508,6 +1581,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            downgrade_map_json = excluded.downgrade_map_json,
            temp_topup_usd = excluded.temp_topup_usd,
            temp_topup_expires_at = excluded.temp_topup_expires_at,
+           active_topup_grants_json = excluded.active_topup_grants_json,
            reset_timezone = excluded.reset_timezone,
            tpm_limit = excluded.tpm_limit,
            rpm_limit = excluded.rpm_limit,
@@ -1520,6 +1594,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         scopeType,
         scopeId,
         input.monthlyUsdLimit,
+        monthlyUncapped ? 1 : 0,
         dailyLimit,
         alert1,
         alert2,
@@ -1528,6 +1603,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         JSON.stringify(downgradeMap),
         tempTopup,
         tempTopupExp,
+        JSON.stringify(activeGrants),
         resetTz,
         tpmLimit,
         rpmLimit,
@@ -1545,22 +1621,39 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     amountUsd: number,
     expiresAt: string,
     updatedBy: string,
+    requestId?: string,
   ): Promise<BudgetPolicy | null> {
     const existing = await this.getBudgetPolicy(scopeType, scopeId);
     if (!existing) return null;
-    const activeExisting = computeActiveTopupUsd(existing);
-    const nextTopup = Number((activeExisting + amountUsd).toFixed(4));
-    const existingExpMs = existing.tempTopupExpiresAt
-      ? Date.parse(existing.tempTopupExpiresAt)
-      : 0;
-    const newExpMs = Date.parse(expiresAt);
-    const nextExpiry =
-      activeExisting > 0 && existingExpMs > newExpMs
-        ? existing.tempTopupExpiresAt!
-        : expiresAt;
+    const nowMs = Date.now();
+
+    // Build independent per-grant ledger: preserve existing unexpired grants (or seed from legacy pair)
+    const priorGrants: TopUpGrant[] =
+      Array.isArray(existing.activeTopupGrants) && existing.activeTopupGrants.length > 0
+        ? existing.activeTopupGrants.filter((g) => {
+            if (!g || g.amountUsd <= 0) return false;
+            const expMs = Date.parse(g.expiresAt);
+            return Number.isNaN(expMs) || expMs > nowMs;
+          })
+        : computeActiveTopupUsd(existing) > 0 && existing.tempTopupExpiresAt
+          ? [{ amountUsd: computeActiveTopupUsd(existing), expiresAt: existing.tempTopupExpiresAt }]
+          : [];
+
+    const nextGrants: TopUpGrant[] = [
+      ...priorGrants,
+      { ...(requestId ? { requestId } : {}), amountUsd: Number(amountUsd.toFixed(4)), expiresAt },
+    ];
+    const nextTopup = Number(
+      nextGrants.reduce((sum, g) => sum + g.amountUsd, 0).toFixed(4),
+    );
+    const nextExpiry = nextGrants.reduce(
+      (maxIso, g) => (Date.parse(g.expiresAt) > Date.parse(maxIso) ? g.expiresAt : maxIso),
+      expiresAt,
+    );
 
     return this.upsertBudgetPolicy(scopeType, scopeId, {
       monthlyUsdLimit: existing.monthlyUsdLimit,
+      monthlyUncapped: existing.monthlyUncapped,
       dailyUsdLimit: existing.dailyUsdLimit,
       alertPct1: existing.alertPct1,
       alertPct2: existing.alertPct2,
@@ -1569,6 +1662,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       downgradeMap: existing.downgradeMap,
       tempTopupUsd: nextTopup,
       tempTopupExpiresAt: nextExpiry,
+      activeTopupGrants: nextGrants,
       resetTimezone: existing.resetTimezone,
       updatedBy,
     });
@@ -1706,6 +1800,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
       autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
       allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
+      defaultUserMonthlyUsdLimit:
+        input.defaultUserMonthlyUsdLimit !== undefined
+          ? input.defaultUserMonthlyUsdLimit
+          : (current.defaultUserMonthlyUsdLimit ?? 100),
+      defaultUserDailyUsdLimit:
+        input.defaultUserDailyUsdLimit !== undefined
+          ? input.defaultUserDailyUsdLimit
+          : (current.defaultUserDailyUsdLimit !== undefined ? current.defaultUserDailyUsdLimit : 25),
       bqBillingExportTable:
         input.bqBillingExportTable !== undefined
           ? input.bqBillingExportTable
@@ -1729,9 +1831,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
            default_reset_timezone, gateway_public_host, control_plane_host,
            prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
+           default_user_monthly_usd_limit, default_user_daily_usd_limit,
            bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
            updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -1745,6 +1848,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            prompt_audit_retention_days = excluded.prompt_audit_retention_days,
            auto_downgrade_enabled = excluded.auto_downgrade_enabled,
            allow_phase1_static_keys = excluded.allow_phase1_static_keys,
+           default_user_monthly_usd_limit = excluded.default_user_monthly_usd_limit,
+           default_user_daily_usd_limit = excluded.default_user_daily_usd_limit,
            bq_billing_export_table = excluded.bq_billing_export_table,
            bq_agy_vertex_direct_table = excluded.bq_agy_vertex_direct_table,
            bq_agy_vertex_audit_table = excluded.bq_agy_vertex_audit_table,
@@ -1764,6 +1869,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled ? 1 : 0,
         next.allowPhase1StaticKeys ? 1 : 0,
+        next.defaultUserMonthlyUsdLimit ?? 100,
+        next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
         next.bqBillingExportTable,
         next.bqAgyVertexDirectTable ?? null,
         next.bqAgyVertexAuditTable ?? null,
@@ -1891,7 +1998,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       requestedUsd: toNum(r.requested_usd),
       durationDays: toNum(r.duration_days, 7),
       justification: toStr(r.justification),
-      status: toStr(r.status) as TopUpStatus,
+      status: (() => {
+        const rawStatus = toStr(r.status) as TopUpStatus;
+        const exp = toNullStr(r.expires_at);
+        if (rawStatus === 'approved' && exp) {
+          const expMs = Date.parse(exp);
+          if (!Number.isNaN(expMs) && expMs <= Date.now()) {
+            return 'expired' as TopUpStatus;
+          }
+        }
+        return rawStatus;
+      })(),
       approverEmail: toNullStr(r.approver_email),
       decisionNote: toNullStr(r.decision_note),
       decidedAt: toNullStr(r.decided_at),
@@ -1904,10 +2021,19 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     status?: TopUpStatus;
     scopeType?: TopUpScopeType;
     requesterUserId?: string;
+    limit?: number;
+    offset?: number;
   }): Promise<TopUpRequest[]> {
     const clauses: string[] = [];
-    const params: string[] = [];
-    if (filter?.status) {
+    const params: Array<string | number> = [];
+    const nowIso = new Date().toISOString();
+    if (filter?.status === 'expired') {
+      clauses.push("(t.status = 'expired' OR (t.status = 'approved' AND t.expires_at IS NOT NULL AND t.expires_at <= ?))");
+      params.push(nowIso);
+    } else if (filter?.status === 'approved') {
+      clauses.push("(t.status = 'approved' AND (t.expires_at IS NULL OR t.expires_at > ?))");
+      params.push(nowIso);
+    } else if (filter?.status) {
       clauses.push('t.status = ?');
       params.push(filter.status);
     }
@@ -1920,13 +2046,18 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.requesterUserId);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limitClause =
+      filter?.limit !== undefined ? ' LIMIT ? OFFSET ?' : '';
+    if (filter?.limit !== undefined) {
+      params.push(filter.limit, filter.offset ?? 0);
+    }
     const rows = this.conn()
       .prepare(
         `SELECT t.*, u.email AS requester_email, u.display_name AS requester_name
          FROM topup_requests t
          LEFT JOIN users u ON u.user_id = t.requester_user_id
          ${where}
-         ORDER BY CASE t.status WHEN 'pending' THEN 0 ELSE 1 END, t.created_at DESC`,
+         ORDER BY CASE t.status WHEN 'pending' THEN 0 ELSE 1 END, t.created_at DESC${limitClause}`,
       )
       .all(...params) as SqlRow[];
     return Promise.all(rows.map((r) => this.hydrateTopUpRow(r)));
@@ -2357,6 +2488,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     budgetAction?: BudgetDecision;
     search?: string;
     limit?: number;
+    offset?: number;
     sinceIso?: string;
   }): Promise<{ events: FinOpsEvent[]; total: number }> {
     const clauses: string[] = [];
@@ -2399,9 +2531,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare(`SELECT COUNT(*) AS cnt FROM finops_events ${where}`)
       .get(...params) as SqlRow;
     const limit = filter?.limit ?? 100;
+    const offset = Math.max(0, filter?.offset ?? 0);
     const rows = this.conn()
-      .prepare(`SELECT * FROM finops_events ${where} ORDER BY event_ts DESC LIMIT ?`)
-      .all(...params, limit) as SqlRow[];
+      .prepare(`SELECT * FROM finops_events ${where} ORDER BY event_ts DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as SqlRow[];
 
     return {
       events: rows.map(mapFinOpsRow),
@@ -2720,6 +2853,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     verdict?: ModelArmorVerdict;
     search?: string;
     limit?: number;
+    offset?: number;
+    includeFullBody?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
@@ -2745,12 +2880,127 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare(`SELECT COUNT(*) AS cnt FROM soc_audit_events ${where}`)
       .get(...params) as SqlRow;
     const limit = filter?.limit ?? 100;
+    const offset = Math.max(0, filter?.offset ?? 0);
     const rows = this.conn()
-      .prepare(`SELECT * FROM soc_audit_events ${where} ORDER BY event_ts DESC LIMIT ?`)
-      .all(...params, limit) as SqlRow[];
+      .prepare(`SELECT * FROM soc_audit_events ${where} ORDER BY event_ts DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as SqlRow[];
+
+    const mapped = rows.map(mapSocRow);
+    const events =
+      filter?.includeFullBody === false
+        ? mapped.map((e) => ({
+            ...e,
+            redactedPromptJson:
+              e.redactedPromptJson.length > 600
+                ? `${e.redactedPromptJson.slice(0, 600)}…`
+                : e.redactedPromptJson,
+            redactedResponseText:
+              e.redactedResponseText.length > 600
+                ? `${e.redactedResponseText.slice(0, 600)}…`
+                : e.redactedResponseText,
+          }))
+        : mapped;
 
     return {
-      events: rows.map(mapSocRow),
+      events,
+      total: toNum(countRow?.cnt, 0),
+    };
+  }
+
+  public async getSocAuditEventById(auditId: string): Promise<SocAuditEvent | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM soc_audit_events WHERE audit_id = ?')
+      .get(auditId) as SqlRow | undefined;
+    return row ? mapSocRow(row) : null;
+  }
+
+  public async recordAdminAuditEvent(
+    event: Omit<AdminAuditEvent, 'auditId' | 'eventTs'> & {
+      auditId?: string;
+      eventTs?: string;
+    },
+  ): Promise<AdminAuditEvent> {
+    const auditId = event.auditId ?? `adm-${crypto.randomUUID()}`;
+    const eventTs = event.eventTs ?? new Date().toISOString();
+    this.conn()
+      .prepare(
+        `INSERT INTO admin_audit_events (
+           audit_id, event_ts, actor_email, actor_role, action,
+           target_type, target_id, summary, before_json, after_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        auditId,
+        eventTs,
+        event.actorEmail,
+        event.actorRole,
+        event.action,
+        event.targetType,
+        event.targetId,
+        event.summary,
+        event.beforeJson ?? null,
+        event.afterJson ?? null,
+      );
+    return {
+      auditId,
+      eventTs,
+      actorEmail: event.actorEmail,
+      actorRole: event.actorRole,
+      action: event.action,
+      targetType: event.targetType,
+      targetId: event.targetId,
+      summary: event.summary,
+      beforeJson: event.beforeJson ?? null,
+      afterJson: event.afterJson ?? null,
+    };
+  }
+
+  public async listAdminAuditEvents(filter?: {
+    action?: string;
+    actorEmail?: string;
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }): Promise<{ events: AdminAuditEvent[]; total: number }> {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.action) {
+      clauses.push('action = ?');
+      params.push(filter.action);
+    }
+    if (filter?.actorEmail) {
+      clauses.push('LOWER(actor_email) = ?');
+      params.push(filter.actorEmail.toLowerCase());
+    }
+    if (filter?.search) {
+      const q = `%${filter.search.toLowerCase()}%`;
+      clauses.push(
+        '(LOWER(actor_email) LIKE ? OR LOWER(action) LIKE ? OR LOWER(target_id) LIKE ? OR LOWER(summary) LIKE ?)',
+      );
+      params.push(q, q, q, q);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRow = this.conn()
+      .prepare(`SELECT COUNT(*) AS cnt FROM admin_audit_events ${where}`)
+      .get(...params) as SqlRow;
+    const limit = filter?.limit ?? 50;
+    const offset = Math.max(0, filter?.offset ?? 0);
+    const rows = this.conn()
+      .prepare(`SELECT * FROM admin_audit_events ${where} ORDER BY event_ts DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as SqlRow[];
+    return {
+      events: rows.map((r) => ({
+        auditId: toStr(r.audit_id),
+        eventTs: toStr(r.event_ts),
+        actorEmail: toStr(r.actor_email),
+        actorRole: toStr(r.actor_role),
+        action: toStr(r.action),
+        targetType: toStr(r.target_type),
+        targetId: toStr(r.target_id),
+        summary: toStr(r.summary),
+        beforeJson: toNullStr(r.before_json),
+        afterJson: toNullStr(r.after_json),
+      })),
       total: toNum(countRow?.cnt, 0),
     };
   }

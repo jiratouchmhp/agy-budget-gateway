@@ -165,12 +165,13 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     await services.repo.setUserPasswordHash(createdUser.userId, passwordHash);
 
     const policy = await services.repo.upsertBudgetPolicy('user', createdUser.userId, {
-      monthlyUsdLimit: 100,
-      dailyUsdLimit: 25,
+      monthlyUsdLimit: (await services.repo.getOpsSettings()).defaultUserMonthlyUsdLimit ?? 100,
+      dailyUsdLimit: (await services.repo.getOpsSettings()).defaultUserDailyUsdLimit ?? 25,
       downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
       updatedBy: 'self-serve-register',
     });
     await services.budgetEngine.syncPolicyToRedis(policy);
+    await services.budgetEngine.syncUserIdentityToRedis(createdUser);
 
     const token = await createSessionToken(createdUser, services.sessionSecret);
     reply.header(

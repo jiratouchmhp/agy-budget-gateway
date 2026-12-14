@@ -274,24 +274,29 @@ export function IdentityPage({ onOpenPeople }: { onOpenPeople?: () => void }) {
     }
   }
 
-  async function handleRunSync() {
+  async function handleRunSync(dryRun = false) {
     setSyncing(true);
     try {
-      const res = await runIdpSync();
+      const res = await runIdpSync({ dryRun });
       setLastSyncResult(res);
       pushToast({
-        variant: res.actionRequired || res.warning ? 'warning' : 'success',
-        title:
-          res.syncMode === 'directory_api_live'
+        variant: res.actionRequired || res.warning || res.offboardSkippedReason ? 'warning' : 'success',
+        title: dryRun
+          ? 'Dry-run sync preview ready (no changes written)'
+          : res.syncMode === 'directory_api_live'
             ? 'Live directory sync completed'
             : `Directory sync finished (${formatSyncModeLabel(res.syncMode)})`,
-        description: `${res.groupsDiscovered} groups · ${res.usersCreated} created · ${res.usersUpdated} updated · ${res.usersOffboarded} offboarded · ${res.keysRevoked} key(s) revoked.`,
+        description: dryRun
+          ? `Planned: ${res.plannedCreates ?? 0} create · ${res.plannedUpdates ?? 0} update · ${res.plannedOffboards ?? 0} offboard.`
+          : `${res.groupsDiscovered} groups · ${res.usersCreated} created · ${res.usersUpdated} updated · ${res.usersOffboarded} offboarded · ${res.keysRevoked} key(s) revoked.`,
       });
-      await Promise.all([loadData(true), loadUsersPage()]);
+      if (!dryRun) {
+        await Promise.all([loadData(true), loadUsersPage()]);
+      }
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Directory sync failed',
+        title: dryRun ? 'Dry-run preview failed' : 'Directory sync failed',
         description: err instanceof Error ? err.message : 'Unable to execute IdP directory sync',
       });
     } finally {
@@ -420,10 +425,20 @@ export function IdentityPage({ onOpenPeople }: { onOpenPeople?: () => void }) {
             </button>
             <button
               type="button"
+              id="btn-dryrun-idp-sync"
+              data-testid="btn-dryrun-idp-sync"
+              disabled={syncing}
+              onClick={() => void handleRunSync(true)}
+              className="ledger-btn-secondary"
+            >
+              Preview Sync (Dry Run)
+            </button>
+            <button
+              type="button"
               id="btn-run-idp-sync"
               data-testid="btn-run-idp-sync"
               disabled={syncing}
-              onClick={() => void handleRunSync()}
+              onClick={() => void handleRunSync(false)}
               className="ledger-btn-secondary"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
@@ -454,9 +469,13 @@ export function IdentityPage({ onOpenPeople }: { onOpenPeople?: () => void }) {
                   <AlertTriangle className="h-4 w-4 shrink-0 text-status-alert" />
                 )}
                 <span className="font-semibold text-ink-primary">
-                  Directory sync ({formatIdpProviderLabel(lastSyncResult.provider)}) at{' '}
+                  {lastSyncResult.dryRun ? 'Dry-run preview' : 'Directory sync'} (
+                  {formatIdpProviderLabel(lastSyncResult.provider)}) at{' '}
                   {formatDateTime(lastSyncResult.syncedAt)}
                 </span>
+                {lastSyncResult.dryRun ? (
+                  <StatusTag label="DRY RUN · NO WRITES" tone="cobalt" mono />
+                ) : null}
                 <StatusTag
                   label={formatSyncModeLabel(lastSyncResult.syncMode)}
                   tone={
@@ -470,13 +489,24 @@ export function IdentityPage({ onOpenPeople }: { onOpenPeople?: () => void }) {
                 />
               </div>
               <span className="font-mono-tabular text-ink-primary">
-                {lastSyncResult.groupsDiscovered} groups · {lastSyncResult.usersChecked} checked ·{' '}
-                {lastSyncResult.usersCreated} created · {lastSyncResult.usersUpdated} updated ·{' '}
-                {lastSyncResult.usersOffboarded} offboarded · {lastSyncResult.keysRevoked} keys
-                revoked
+                {lastSyncResult.dryRun
+                  ? `${lastSyncResult.groupsDiscovered} groups · ${lastSyncResult.plannedCreates ?? 0} to create · ${lastSyncResult.plannedUpdates ?? 0} to update · ${lastSyncResult.plannedOffboards ?? 0} to offboard`
+                  : `${lastSyncResult.groupsDiscovered} groups · ${lastSyncResult.usersChecked} checked · ${lastSyncResult.usersCreated} created · ${lastSyncResult.usersUpdated} updated · ${lastSyncResult.usersOffboarded} offboarded · ${lastSyncResult.keysRevoked} keys revoked`}
               </span>
             </div>
 
+            {lastSyncResult.truncated ? (
+              <p className="font-medium text-status-alert">
+                Membership list hit pagination ceiling — automatic offboarding was paused to prevent
+                false revocations.
+              </p>
+            ) : null}
+            {lastSyncResult.offboardSkippedReason ? (
+              <p className="text-status-alert">
+                <strong className="font-semibold">Offboarding safety guard:</strong>{' '}
+                {lastSyncResult.offboardSkippedReason}
+              </p>
+            ) : null}
             {lastSyncResult.warning ? (
               <p className="text-ink-primary">{lastSyncResult.warning}</p>
             ) : null}

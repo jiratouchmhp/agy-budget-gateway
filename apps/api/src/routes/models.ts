@@ -24,7 +24,13 @@ import {
   type User,
   type WorkstationOs,
 } from '@agy/shared';
-import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
+import {
+  getAuthenticatedUser,
+  parseOrReply,
+  recordAdminAudit,
+  resolveActorEmail,
+  type AppServices,
+} from './context.js';
 import { resolveOidcClientConfig } from './oidcSso.js';
 
 function getOidcProviderLabel(provider: IdpProvider): string {
@@ -144,8 +150,20 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   // -------------------------------------------------------------------------
 
   app.get('/api/v1/models', async () => {
-    const models = await services.repo.listModels();
-    return { models };
+    const [models, servedSet] = await Promise.all([
+      services.repo.listModels(),
+      services.litellmClient.isRemote
+        ? services.litellmClient.listServedModels().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    return {
+      models: models.map((m) => ({
+        ...m,
+        servedByGateway: servedSet
+          ? servedSet.has(m.modelId) || servedSet.has(resolveModelAlias(m.modelId))
+          : undefined,
+      })),
+    };
   });
 
   app.post('/api/v1/models', async (req, reply) => {
@@ -159,26 +177,98 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     }
     const created = await services.repo.createModel(input);
     await services.budgetEngine.syncModelToRedis(created);
+    await recordAdminAudit(services, req, {
+      action: 'model.create',
+      targetType: 'model',
+      targetId: created.modelId,
+      summary: `Added model '${created.modelId}' (${created.provider}, $${created.inputUsdPer1m}/$${created.outputUsdPer1m} per 1M)`,
+      after: created,
+    });
     return reply.code(201).send(created);
   });
 
   app.patch<{ Params: { modelId: string } }>('/api/v1/models/:modelId', async (req, reply) => {
     const input = parseOrReply(UpdateModelCatalogInputSchema, req.body, reply);
     if (!input) return;
+    const before = await services.repo.getModel(req.params.modelId);
+    if (!before) {
+      return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
+    }
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const force = String(q.force ?? 'false').toLowerCase() === 'true';
+
+    // Guard against disabling a model that is actively configured as a 90% downgrade target
+    if (input.enabled === false && before.enabled && !force) {
+      const [allModels, allPolicies] = await Promise.all([
+        services.repo.listModels(),
+        services.repo.listBudgetPolicies(),
+      ]);
+      const referencingModels = allModels
+        .filter(
+          (m) =>
+            m.enabled &&
+            m.modelId !== req.params.modelId &&
+            m.downgradeTargetModelId === req.params.modelId,
+        )
+        .map((m) => m.modelId);
+      const referencingPolicies = allPolicies.filter((p) =>
+        Object.values(p.downgradeMap ?? {}).includes(req.params.modelId),
+      );
+      if (referencingModels.length > 0 || referencingPolicies.length > 0) {
+        return reply.code(409).send({
+          error:
+            `Cannot disable '${req.params.modelId}' because it is an active 90% auto-downgrade target` +
+            (referencingModels.length > 0
+              ? ` for model(s): ${referencingModels.join(', ')}`
+              : ` in ${referencingPolicies.length} budget policy downgrade map(s)`) +
+            '. Reassign downgrade targets first or pass ?force=true.',
+          code: 'DOWNGRADE_TARGET_IN_USE',
+          referencingModels,
+          referencingPoliciesCount: referencingPolicies.length,
+        });
+      }
+    }
+
     const updated = await services.repo.updateModel(req.params.modelId, input);
     if (!updated) {
       return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
     }
     await services.budgetEngine.syncModelToRedis(updated);
+    await recordAdminAudit(services, req, {
+      action: 'model.update',
+      targetType: 'model',
+      targetId: updated.modelId,
+      summary: `Updated model '${updated.modelId}' (enabled=${updated.enabled}, $${updated.inputUsdPer1m}/$${updated.outputUsdPer1m})`,
+      before: {
+        enabled: before.enabled,
+        inputUsdPer1m: before.inputUsdPer1m,
+        outputUsdPer1m: before.outputUsdPer1m,
+        downgradeTargetModelId: before.downgradeTargetModelId,
+      },
+      after: {
+        enabled: updated.enabled,
+        inputUsdPer1m: updated.inputUsdPer1m,
+        outputUsdPer1m: updated.outputUsdPer1m,
+        downgradeTargetModelId: updated.downgradeTargetModelId,
+      },
+    });
     return updated;
   });
 
   app.delete<{ Params: { modelId: string } }>('/api/v1/models/:modelId', async (req, reply) => {
+    const before = await services.repo.getModel(req.params.modelId);
     const deleted = await services.repo.deleteModel(req.params.modelId);
     if (!deleted) {
       return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
     }
     await services.budgetEngine.deleteModelFromRedis(req.params.modelId);
+    await recordAdminAudit(services, req, {
+      action: 'model.delete',
+      targetType: 'model',
+      targetId: req.params.modelId,
+      summary: `Deleted model '${req.params.modelId}' from catalog`,
+      before,
+    });
     return { deleted: true, modelId: req.params.modelId };
   });
 
@@ -424,8 +514,37 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   app.put('/api/v1/ops/settings', async (req, reply) => {
     const input = parseOrReply(UpdateOpsSettingsInputSchema, req.body, reply);
     if (!input) return;
-    const updated = await services.repo.upsertOpsSettings(input);
+    const before = await services.repo.getOpsSettings();
+    const actorEmail = resolveActorEmail(req, 'ops-admin', input.updatedBy);
+    const updated = await services.repo.upsertOpsSettings({
+      ...input,
+      updatedBy: actorEmail,
+    });
     await services.budgetEngine.syncOpsSettingsToRedis(updated);
+    await recordAdminAudit(services, req, {
+      action: 'ops.settings_update',
+      targetType: 'ops_settings',
+      targetId: 'global',
+      summary: `Updated Ops guardrails (modelArmor=${updated.modelArmorMode}, phase1=${updated.allowPhase1StaticKeys}, tz=${updated.defaultResetTimezone})`,
+      before: {
+        modelArmorMode: before.modelArmorMode,
+        modelArmorTemplateId: before.modelArmorTemplateId,
+        allowPhase1StaticKeys: before.allowPhase1StaticKeys,
+        autoDowngradeEnabled: before.autoDowngradeEnabled,
+        failClosedOnRedisError: before.failClosedOnRedisError,
+        defaultResetTimezone: before.defaultResetTimezone,
+        defaultUserMonthlyUsdLimit: before.defaultUserMonthlyUsdLimit,
+      },
+      after: {
+        modelArmorMode: updated.modelArmorMode,
+        modelArmorTemplateId: updated.modelArmorTemplateId,
+        allowPhase1StaticKeys: updated.allowPhase1StaticKeys,
+        autoDowngradeEnabled: updated.autoDowngradeEnabled,
+        failClosedOnRedisError: updated.failClosedOnRedisError,
+        defaultResetTimezone: updated.defaultResetTimezone,
+        defaultUserMonthlyUsdLimit: updated.defaultUserMonthlyUsdLimit,
+      },
+    });
     return updated;
   });
 
@@ -434,7 +553,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const input = parseOrReply(RevokePhase1KeysInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
-    const authUser = getAuthenticatedUser(req);
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
     const activePhase1 = await services.repo.listIssuedKeys({
       activeOnly: true,
       authPhase: 'phase1_portal',
@@ -462,7 +581,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     if (input.disablePhase1 && opsSettings.allowPhase1StaticKeys) {
       opsSettings = await services.repo.upsertOpsSettings({
         allowPhase1StaticKeys: false,
-        updatedBy: authUser?.email ?? 'ops-admin',
+        updatedBy: actorEmail,
       });
       await services.budgetEngine.syncOpsSettingsToRedis(opsSettings);
     }
@@ -470,6 +589,18 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     if (firstDeleteError) {
       throw firstDeleteError;
     }
+
+    await recordAdminAudit(services, req, {
+      action: 'ops.revoke_phase1_keys',
+      targetType: 'phase1_keys',
+      targetId: 'all',
+      summary: `Revoked ${revokedCount} Phase 1 static key(s) (disablePhase1=${input.disablePhase1}, reason=${input.reason})`,
+      after: {
+        revokedCount,
+        litellmRevokedCount,
+        allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+      },
+    });
 
     const response: RevokePhase1KeysResponse = {
       revokedCount,
@@ -705,10 +836,16 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       const defaults = MTLS_DEFAULT_PATHS[mtlsQuery.os];
       const certPath = mtlsQuery.certPath?.trim() || defaults.certPath;
       const keyPath = mtlsQuery.keyPath?.trim() || defaults.keyPath;
+      // Avoid leaking Linux default `/etc/antigravity/corp-ca.pem` into macOS/Windows MDM configs
+      const isDefaultLinuxCa = caCertPath === '/etc/antigravity/corp-ca.pem';
       resolvedCaCertPath =
         mtlsQuery.caCertPath !== undefined
           ? mtlsQuery.caCertPath.trim()
-          : caCertPath || '';
+          : !caCertPath
+            ? ''
+            : isDefaultLinuxCa && mtlsQuery.os !== 'linux'
+              ? defaults.caCertPath
+              : caCertPath;
 
       // Non-secret sentinel triggers LiteLLM custom_auth.py; Gateway strictly rejects
       // unless ALB mTLS client cert verification + X-AGY-LB-Edge-Secret pass.

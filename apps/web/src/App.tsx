@@ -5,6 +5,8 @@ import type {
   OpsCapabilities,
   PortalWhoAmIResponse,
   ScopeType,
+  TelemetrySourceId,
+  UsageTimeRange,
 } from '@agy/shared';
 import { Lock, RefreshCw, ShieldAlert } from 'lucide-react';
 import {
@@ -14,6 +16,7 @@ import {
   getPortalWhoAmI,
   getTopUps,
   logoutUser,
+  onUnauthorizedSession,
   resetOnboarding,
   type HealthResponse,
 } from './api/client';
@@ -49,6 +52,11 @@ function readInitialRoute(): {
   budgetsTab: BudgetsTab;
   gatewayTab: GatewayTab;
   accessTab: AccessTab;
+  range: UsageTimeRange;
+  source: TelemetrySourceId;
+  scopeType: ScopeType | null;
+  scopeId: string | null;
+  budgetsStatus: 'all' | BudgetStatus;
 } {
   const params = new URLSearchParams(window.location.search);
   const modeParam = params.get('mode')?.toLowerCase();
@@ -57,38 +65,77 @@ function readInitialRoute(): {
     params.get('view') ||
     window.location.hash.replace(/^#\/?/, '')
   ).toLowerCase();
+  const rawSub = (params.get('sub') || '').toLowerCase();
+  const rawRange = (params.get('range') || '14d').toLowerCase();
+  const range: UsageTimeRange =
+    rawRange === '1d' ||
+    rawRange === '7d' ||
+    rawRange === '14d' ||
+    rawRange === '30d' ||
+    rawRange === 'mtd' ||
+    rawRange === 'last_month'
+      ? rawRange
+      : '14d';
+  const rawSource = (params.get('source') || 'all').toLowerCase();
+  const source: TelemetrySourceId =
+    rawSource === 'all' ||
+    rawSource === 'custom_logs' ||
+    rawSource === 'litellm' ||
+    rawSource === 'antigravity_direct'
+      ? rawSource
+      : 'all';
+  const rawScopeType = (params.get('scopeType') || '').toLowerCase();
+  const scopeType: ScopeType | null =
+    rawScopeType === 'org' ||
+    rawScopeType === 'bu' ||
+    rawScopeType === 'team' ||
+    rawScopeType === 'user'
+      ? rawScopeType
+      : null;
+  const scopeId = params.get('scopeId') || null;
+  const rawStatus = (params.get('status') || 'all').toLowerCase();
+  const budgetsStatus: 'all' | BudgetStatus =
+    rawStatus === 'healthy' ||
+    rawStatus === 'alert' ||
+    rawStatus === 'downgraded' ||
+    rawStatus === 'blocked'
+      ? rawStatus
+      : 'all';
 
   const mode: AppMode = modeParam === 'portal' || rawTab === 'portal' ? 'portal' : 'admin';
 
   // Support both new 5-tab URLs and legacy 9-tab bookmarks seamlessly
   if (rawTab === 'usage' || rawTab === 'analytics') {
-    return { mode, section: 'usage', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity' };
+    return { mode, section: 'usage', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'budgets' || rawTab === 'hierarchy') {
-    return { mode, section: 'budgets', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity' };
+    const bt: BudgetsTab = rawSub === 'people' || rawSub === 'approvals' ? rawSub : 'structure';
+    return { mode, section: 'budgets', budgetsTab: bt, gatewayTab: 'models', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'people') {
-    return { mode, section: 'budgets', budgetsTab: 'people', gatewayTab: 'models', accessTab: 'identity' };
+    return { mode, section: 'budgets', budgetsTab: 'people', gatewayTab: 'models', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'topups' || rawTab === 'approvals') {
-    return { mode, section: 'budgets', budgetsTab: 'approvals', gatewayTab: 'models', accessTab: 'identity' };
+    return { mode, section: 'budgets', budgetsTab: 'approvals', gatewayTab: 'models', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'gateway' || rawTab === 'models') {
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity' };
+    const gt: GatewayTab = rawSub === 'console' || rawSub === 'ops' ? rawSub : 'models';
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: gt, accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'simulator' || rawTab === 'console') {
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'console', accessTab: 'identity' };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'console', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'ops') {
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'ops', accessTab: 'identity' };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'ops', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'access' || rawTab === 'identity') {
-    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity' };
+    const at: AccessTab = rawSub === 'audit' ? 'audit' : 'identity';
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: at, range, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'audit') {
-    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'audit' };
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'audit', range, source, scopeType, scopeId, budgetsStatus };
   }
-  return { mode, section: 'overview', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity' };
+  return { mode, section: 'overview', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
 }
 
 class WorkspaceErrorBoundary extends React.Component<
@@ -129,11 +176,21 @@ export function App() {
   const [mode, setMode] = useState<AppMode>(initial.mode);
   const [activeSection, setActiveSection] = useState<PrimarySection>(initial.section);
   const [budgetsTab, setBudgetsTab] = useState<BudgetsTab>(initial.budgetsTab);
-  const [budgetsStatusFilter, setBudgetsStatusFilter] = useState<'all' | BudgetStatus>('all');
+  const [budgetsStatusFilter, setBudgetsStatusFilter] = useState<'all' | BudgetStatus>(
+    initial.budgetsStatus,
+  );
   const [gatewayTab, setGatewayTab] = useState<GatewayTab>(initial.gatewayTab);
   const [accessTab, setAccessTab] = useState<AccessTab>(initial.accessTab);
-  const [auditInitialPlane, setAuditInitialPlane] = useState<'finops' | 'soc' | 'alerts'>('finops');
-  const [analyticsScope, setAnalyticsScope] = useState<AnalyticsInitialScope | null>(null);
+  const [auditInitialPlane, setAuditInitialPlane] = useState<'finops' | 'soc' | 'alerts' | 'admin'>(
+    'finops',
+  );
+  const [sharedRange, setSharedRange] = useState<UsageTimeRange>(initial.range);
+  const [sharedSource, setSharedSource] = useState<TelemetrySourceId>(initial.source);
+  const [analyticsScope, setAnalyticsScope] = useState<AnalyticsInitialScope | null>(
+    initial.scopeType && initial.scopeId
+      ? { scopeType: initial.scopeType, scopeId: initial.scopeId }
+      : null,
+  );
 
   const [pendingTopupsCount, setPendingTopupsCount] = useState(0);
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -189,6 +246,13 @@ export function App() {
 
   useEffect(() => {
     void loadBootContext(true);
+  }, [loadBootContext]);
+
+  // Automatically recover to sign-in gate when a session cookie expires (HTTP 401)
+  useEffect(() => {
+    return onUnauthorizedSession(() => {
+      void loadBootContext(false);
+    });
   }, [loadBootContext]);
 
   // Global ⌘K / Ctrl+K quick search shortcut
@@ -288,6 +352,41 @@ export function App() {
     url.searchParams.set('mode', effectiveMode);
     url.searchParams.set('tab', effectiveMode === 'admin' ? activeSection : 'portal');
     url.searchParams.delete('view');
+    if (effectiveMode === 'admin') {
+      if (activeSection === 'overview' || activeSection === 'usage') {
+        url.searchParams.set('range', sharedRange);
+        url.searchParams.set('source', sharedSource);
+        if (analyticsScope?.scopeType && analyticsScope?.scopeId) {
+          url.searchParams.set('scopeType', analyticsScope.scopeType);
+          url.searchParams.set('scopeId', analyticsScope.scopeId);
+        } else {
+          url.searchParams.delete('scopeType');
+          url.searchParams.delete('scopeId');
+        }
+      } else {
+        url.searchParams.delete('range');
+        url.searchParams.delete('source');
+        url.searchParams.delete('scopeType');
+        url.searchParams.delete('scopeId');
+      }
+      if (activeSection === 'budgets') {
+        url.searchParams.set('sub', budgetsTab);
+        if (budgetsStatusFilter !== 'all') {
+          url.searchParams.set('status', budgetsStatusFilter);
+        } else {
+          url.searchParams.delete('status');
+        }
+      } else if (activeSection === 'gateway') {
+        url.searchParams.set('sub', gatewayTab);
+        url.searchParams.delete('status');
+      } else if (activeSection === 'access') {
+        url.searchParams.set('sub', accessTab);
+        url.searchParams.delete('status');
+      } else {
+        url.searchParams.delete('sub');
+        url.searchParams.delete('status');
+      }
+    }
     window.history.replaceState({}, '', url.toString());
   }, [
     booting,
@@ -297,6 +396,13 @@ export function App() {
     showOnboardingWizard,
     effectiveMode,
     activeSection,
+    sharedRange,
+    sharedSource,
+    analyticsScope,
+    budgetsTab,
+    budgetsStatusFilter,
+    gatewayTab,
+    accessTab,
   ]);
 
   async function handleAuthenticated(session: AuthSessionResponse) {
@@ -372,14 +478,16 @@ export function App() {
     section: 'usage' | 'budgets' | 'gateway' | 'access',
     opts?: {
       budgetsTab?: BudgetsTab;
+      statusFilter?: 'all' | BudgetStatus;
       gatewayTab?: GatewayTab;
       accessTab?: AccessTab;
-      auditPlane?: 'finops' | 'soc' | 'alerts';
+      auditPlane?: 'finops' | 'soc' | 'alerts' | 'admin';
       scopeType?: ScopeType;
       scopeId?: string;
     },
   ) {
     if (opts?.budgetsTab) setBudgetsTab(opts.budgetsTab);
+    if (opts?.statusFilter !== undefined) setBudgetsStatusFilter(opts.statusFilter);
     if (opts?.gatewayTab) setGatewayTab(opts.gatewayTab);
     if (opts?.accessTab) setAccessTab(opts.accessTab);
     if (opts?.auditPlane) setAuditInitialPlane(opts.auditPlane);
@@ -535,6 +643,10 @@ export function App() {
                     userTeamId={userTeamId}
                     isOrgAdmin={isOrgAdmin}
                     onboardingCompleted={onboardingCompleted}
+                    range={sharedRange}
+                    onRangeChange={setSharedRange}
+                    telemetrySource={sharedSource}
+                    onTelemetrySourceChange={setSharedSource}
                     onNavigate={handleOverviewNavigate}
                     onOpenPortal={() => setMode('portal')}
                     onOpenOnboarding={handleOpenOnboarding}
@@ -546,6 +658,10 @@ export function App() {
                     userRole={userRole}
                     userTeamId={userTeamId}
                     initialScope={analyticsScope}
+                    range={sharedRange}
+                    onRangeChange={setSharedRange}
+                    telemetrySource={sharedSource}
+                    onTelemetrySourceChange={setSharedSource}
                   />
                 ) : activeSection === 'budgets' ? (
                   <BudgetsWorkspace

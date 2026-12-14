@@ -21,7 +21,7 @@ import {
   sanitizeResponseWithModelArmor,
   scanPromptWithModelArmor,
 } from '../services/modelArmorSim.js';
-import { parseOrReply, type AppServices } from './context.js';
+import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
 
 interface GenaiBody {
   contents?: Array<{
@@ -198,6 +198,19 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
       return reply.code(404).send({
         error: `Target user '${input.userId}' not found.`,
         code: 'USER_NOT_FOUND',
+      });
+    }
+    const authUser = getAuthenticatedUser(req);
+    if (authUser?.role === 'team_manager' && user.teamId !== authUser.teamId) {
+      return reply.code(403).send({
+        error: 'Team managers can only run gateway tests for users in their own team.',
+        code: 'FORBIDDEN_TEAM_SCOPE',
+      });
+    }
+    if (authUser?.role === 'bu_admin' && user.buId !== authUser.buId) {
+      return reply.code(403).send({
+        error: 'BU admins can only run gateway tests for users in their own business unit.',
+        code: 'FORBIDDEN_BU_SCOPE',
       });
     }
     if (user.status !== 'active') {
@@ -741,7 +754,7 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
         reply.header(k, v);
       }
 
-      const errorMessage = `Enterprise AI budget exhausted at scope '${reservation.triggeredScope}' (${reservation.highestPct}% used). Request a temporary top-up at ${opsSettings.controlPlaneHost}/topups`;
+      const errorMessage = `Enterprise AI budget exhausted at scope '${reservation.triggeredScope}' (${reservation.highestPct}% used). Request a temporary top-up at ${opsSettings.controlPlaneHost}/?mode=portal&action=topup`;
       const resultPayload: GatewaySimulateResult = {
         executionMode: 'local_dev',
         requestId,

@@ -22,6 +22,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  ApiError,
   createModel,
   deleteModel,
   getModels,
@@ -91,6 +92,12 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
   // Safe Delete Confirmation state
   const [deleteTarget, setDeleteTarget] = useState<ModelCatalogEntry | null>(null);
   const [deleting, setDeleting] = useState(false);
+
+  // Force-disable downgrade target conflict banner
+  const [forceDisableConflict, setForceDisableConflict] = useState<{
+    model: ModelCatalogEntry;
+    message: string;
+  } | null>(null);
 
   const loadModels = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -188,10 +195,11 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
     void executeLiveProbe(m, DEFAULT_TEST_PROMPT, 1024);
   }
 
-  async function handleToggleEnabled(m: ModelCatalogEntry) {
+  async function handleToggleEnabled(m: ModelCatalogEntry, force = false) {
     setBusyModelId(m.modelId);
+    setForceDisableConflict(null);
     try {
-      await updateModel(m.modelId, { enabled: !m.enabled });
+      await updateModel(m.modelId, { enabled: !m.enabled }, force ? { force: true } : undefined);
       pushToast({
         variant: 'success',
         title: `${m.displayName} ${!m.enabled ? 'enabled' : 'disabled'}`,
@@ -200,11 +208,20 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
       });
       await loadModels(true);
     } catch (err) {
-      pushToast({
-        variant: 'error',
-        title: 'Toggle failed',
-        description: err instanceof Error ? err.message : 'Unable to update model',
-      });
+      if (
+        !force &&
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.code === 'DOWNGRADE_TARGET_IN_USE'
+      ) {
+        setForceDisableConflict({ model: m, message: err.message });
+      } else {
+        pushToast({
+          variant: 'error',
+          title: 'Toggle failed',
+          description: err instanceof Error ? err.message : 'Unable to update model',
+        });
+      }
     } finally {
       setBusyModelId(null);
     }
@@ -428,6 +445,43 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         </div>
       </div>
 
+      {/* Downgrade Target Conflict Guard Banner */}
+      {forceDisableConflict ? (
+        <section
+          role="alertdialog"
+          aria-label="Downgrade target in use"
+          data-testid="downgrade-target-conflict-banner"
+          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-status-alert-border bg-status-alert-bg/60 p-4"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" />
+            <div className="text-xs">
+              <p className="font-semibold text-status-alert">
+                {forceDisableConflict.model.displayName} is an active 90% auto-downgrade target
+              </p>
+              <p className="mt-0.5 text-ink-secondary">{forceDisableConflict.message}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setForceDisableConflict(null)}
+              className="ledger-btn-secondary text-xs"
+            >
+              Keep Enabled
+            </button>
+            <button
+              type="button"
+              disabled={busyModelId === forceDisableConflict.model.modelId}
+              onClick={() => void handleToggleEnabled(forceDisableConflict.model, true)}
+              className="ledger-btn-danger text-xs"
+            >
+              Force Disable Anyway
+            </button>
+          </div>
+        </section>
+      ) : null}
+
       {/* Inline Safe Delete Confirmation Banner */}
       {deleteTarget ? (
         <section
@@ -512,7 +566,18 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                       <div className="flex items-center gap-2.5">
                         <ModelVendorIcon modelId={m.modelId} provider={m.provider} size={15} withChip />
                         <div>
-                          <p className="font-semibold text-ink-primary">{m.displayName}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-semibold text-ink-primary">{m.displayName}</p>
+                            {m.servedByGateway === true ? (
+                              <StatusTag label="ROUTED" tone="healthy" mono />
+                            ) : m.servedByGateway === false ? (
+                              <span
+                                title="Not currently exposed by LiteLLM /v1/models — uncomment its entry in gateway/config.yaml and redeploy the gateway before enabling."
+                              >
+                                <StatusTag label="NEEDS GATEWAY ROUTE" tone="alert" mono />
+                              </span>
+                            ) : null}
+                          </div>
                           <p className="font-mono-tabular text-[11px] text-ink-muted">{m.modelId}</p>
                         </div>
                       </div>

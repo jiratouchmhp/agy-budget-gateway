@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   HierarchyTreeResponse,
   OpsCapabilities,
@@ -17,7 +17,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import { getHierarchy, getUsageAnalytics } from '../api/client';
+import { buildUsageExportCsvUrl, getHierarchy, getUsageAnalytics } from '../api/client';
 import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
 import { BudgetBar } from '../components/BudgetBar';
 import {
@@ -54,12 +54,10 @@ interface TokenAnalyticsPageProps {
   userRole?: UserRole | null;
   userTeamId?: string | null;
   initialScope?: AnalyticsInitialScope | null;
-}
-
-function escapeCsvCell(value: unknown): string {
-  const raw = value === null || value === undefined ? '' : String(value);
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  return `"${safe.replace(/"/g, '""')}"`;
+  range?: UsageTimeRange;
+  onRangeChange?: (next: UsageTimeRange) => void;
+  telemetrySource?: TelemetrySourceId;
+  onTelemetrySourceChange?: (next: TelemetrySourceId) => void;
 }
 
 const RANGE_OPTIONS: Array<{ id: UsageTimeRange; label: string }> = [
@@ -68,12 +66,17 @@ const RANGE_OPTIONS: Array<{ id: UsageTimeRange; label: string }> = [
   { id: '14d', label: '14D' },
   { id: '30d', label: '30D' },
   { id: 'mtd', label: 'MTD' },
+  { id: 'last_month', label: 'Last mo' },
 ];
 
 export function TokenAnalyticsPage({
   userRole = null,
   userTeamId = null,
   initialScope = null,
+  range: controlledRange,
+  onRangeChange,
+  telemetrySource: controlledSource,
+  onTelemetrySourceChange,
 }: TokenAnalyticsPageProps) {
   const { pushToast } = useToast();
   const isTeamManager = userRole === 'team_manager';
@@ -86,8 +89,18 @@ export function TokenAnalyticsPage({
     initialScope?.scopeId ?? (isTeamManager && userTeamId ? userTeamId : ''),
   );
   const [scopeLabel, setScopeLabel] = useState<string>('Organization');
-  const [range, setRange] = useState<UsageTimeRange>('mtd');
-  const [source, setSource] = useState<TelemetrySourceId>('all');
+  const [localRange, setLocalRange] = useState<UsageTimeRange>('mtd');
+  const [localSource, setLocalSource] = useState<TelemetrySourceId>('all');
+  const range = controlledRange ?? localRange;
+  const source = controlledSource ?? localSource;
+  const setRange = (next: UsageTimeRange) => {
+    setLocalRange(next);
+    onRangeChange?.(next);
+  };
+  const setSource = (next: TelemetrySourceId) => {
+    setLocalSource(next);
+    onTelemetrySourceChange?.(next);
+  };
   const [provider, setProvider] = useState<ProviderFilter>('all');
 
   // Server-side leaderboard pagination & search (handles 1,000+ children smoothly)
@@ -102,6 +115,7 @@ export function TokenAnalyticsPage({
   const [refreshing, setRefreshing] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -139,30 +153,42 @@ export function TokenAnalyticsPage({
 
   const loadAnalytics = useCallback(
     async (silent = false) => {
-      if (silent) setRefreshing(true);
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      if (silent || analytics !== null) setRefreshing(true);
       else setLoading(true);
       setError(null);
       try {
-        const res = await getUsageAnalytics({
-          scopeType,
-          scopeId: scopeId || undefined,
-          range,
-          source,
-          provider,
-          childSearch: debouncedSearch || undefined,
-          childSort,
-          childPage,
-          childPageSize,
-        });
+        const res = await getUsageAnalytics(
+          {
+            scopeType,
+            scopeId: scopeId || undefined,
+            range,
+            source,
+            provider,
+            childSearch: debouncedSearch || undefined,
+            childSort,
+            childPage,
+            childPageSize,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
         setAnalytics(res);
         setScopeLabel(res.scope.scopeName);
       } catch (err) {
+        if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) return;
         setError(err instanceof Error ? err.message : 'Failed to load usage analytics');
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       scopeType,
       scopeId,
@@ -178,6 +204,9 @@ export function TokenAnalyticsPage({
 
   useEffect(() => {
     void loadAnalytics(false);
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadAnalytics]);
 
   function handleScopeChange(next: ScopeSelection) {
@@ -202,93 +231,31 @@ export function TokenAnalyticsPage({
     if (!analytics) return;
     setExportingCsv(true);
     try {
-      const fullRes = await getUsageAnalytics({
+      const exportUrl = buildUsageExportCsvUrl({
         scopeType,
         scopeId: scopeId || undefined,
         range,
         source,
         provider,
-        childSearch: debouncedSearch || undefined,
-        childSort,
-        childPage: 1,
-        childPageSize: 1000,
       });
-      const headers = [
-        'billing_month',
-        'time_range',
-        'parent_scope_type',
-        'parent_scope_name',
-        'child_scope_type',
-        'child_scope_id',
-        'child_scope_name',
-        'cost_center',
-        'requests',
-        'downgraded_requests',
-        'blocked_requests',
-        'uncached_input_tokens',
-        'cached_input_tokens',
-        'cache_hit_rate_pct',
-        'output_tokens',
-        'thinking_tokens',
-        'total_tokens',
-        'input_cost_usd',
-        'cached_input_cost_usd',
-        'output_cost_usd',
-        'thinking_cost_usd',
-        'total_cost_usd',
-        'cache_savings_usd',
-        'downgrade_savings_usd',
-        'effective_budget_usd',
-        'budget_utilization_pct',
-        'tpm_limit',
-        'rpm_limit',
-      ];
-      const rows = fullRes.byChildScope.map((row) => [
-        fullRes.forecast.billingMonth,
-        fullRes.range,
-        fullRes.scope.scopeType,
-        fullRes.scope.scopeName,
-        row.scopeType,
-        row.scopeId,
-        row.scopeName,
-        row.costCenter ?? '',
-        row.requestCount,
-        row.downgradedCount,
-        row.blockedCount,
-        row.uncachedInputTokens,
-        row.cachedInputTokens,
-        row.cacheHitRatePct.toFixed(1),
-        row.outputTokens,
-        row.thinkingTokens,
-        row.totalTokens,
-        row.inputCostUsd.toFixed(6),
-        row.cachedInputCostUsd.toFixed(6),
-        row.outputCostUsd.toFixed(6),
-        row.thinkingCostUsd.toFixed(6),
-        row.totalUsd.toFixed(6),
-        row.cacheSavingsUsd.toFixed(6),
-        row.downgradeSavingsUsd.toFixed(6),
-        row.effectiveLimitUsd !== null ? row.effectiveLimitUsd.toFixed(2) : '',
-        row.utilizationPct !== null ? row.utilizationPct.toFixed(1) : '',
-        row.tpmLimit ?? '',
-        row.rpmLimit ?? '',
-      ]);
-      const csv = [
-        headers.join(','),
-        ...rows.map((r) => r.map(escapeCsvCell).join(',')),
-      ].join('\r\n');
-      const blob = new Blob([`${csv}\r\n`], { type: 'text/csv;charset=utf-8;' });
+      const res = await fetch(exportUrl, { credentials: 'include' });
+      if (!res.ok) {
+        throw new Error(`Export failed (${res.status})`);
+      }
+      const csvText = await res.text();
+      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `agy-finops-chargeback-${fullRes.scope.scopeType}-${fullRes.range}-${new Date().toISOString().slice(0, 10)}.csv`;
+      link.download = `agy-finops-chargeback-${analytics.scope.scopeType}-${analytics.range}-${new Date().toISOString().slice(0, 10)}.csv`;
       document.body.appendChild(link);
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
       pushToast({
         variant: 'success',
-        title: `Exported ${rows.length.toLocaleString('en-US')} chargeback rows`,
+        title: 'Chargeback CSV downloaded',
+        description: `Full unpaginated breakdown for ${analytics.scope.scopeName}.`,
       });
     } catch (err) {
       pushToast({
@@ -342,7 +309,10 @@ export function TokenAnalyticsPage({
   ];
 
   return (
-    <div className="space-y-5" data-testid="token-analytics-page">
+    <div
+      className={cn('space-y-5 transition-opacity duration-150', refreshing && 'opacity-75')}
+      data-testid="token-analytics-page"
+    >
       {/* Pocket Studio Page Header & Scalable Async Scope Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
@@ -440,6 +410,13 @@ export function TokenAnalyticsPage({
         sourceHealth={analytics.sourceHealth}
         customVsLitellmDriftPct={analytics.customVsLitellmDriftPct}
       />
+
+      {error ? (
+        <ErrorBanner
+          message={`Showing last loaded snapshot — refresh failed: ${error}`}
+          onRetry={() => void loadAnalytics(true)}
+        />
+      ) : null}
 
       {forecast.anomalyDetected ? (
         <div

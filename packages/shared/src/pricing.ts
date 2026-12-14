@@ -520,9 +520,21 @@ export function computeCostMicroUsd(input: CostCalculationInput): number {
 
 /** Returns currently active (non-expired) temporary top-up amount in USD. */
 export function computeActiveTopupUsd(
-  policy: Pick<BudgetPolicy, 'tempTopupUsd' | 'tempTopupExpiresAt'>,
+  policy: Pick<BudgetPolicy, 'tempTopupUsd' | 'tempTopupExpiresAt' | 'activeTopupGrants'>,
   now: Date = new Date(),
 ): number {
+  if (Array.isArray(policy.activeTopupGrants) && policy.activeTopupGrants.length > 0) {
+    const nowMs = now.getTime();
+    let total = 0;
+    for (const g of policy.activeTopupGrants) {
+      if (!g || g.amountUsd <= 0) continue;
+      const expMs = Date.parse(g.expiresAt);
+      if (Number.isNaN(expMs) || nowMs <= expMs) {
+        total += g.amountUsd;
+      }
+    }
+    return Number(total.toFixed(4));
+  }
   if (!policy.tempTopupUsd || policy.tempTopupUsd <= 0) return 0;
   if (policy.tempTopupExpiresAt) {
     const expiresMs = Date.parse(policy.tempTopupExpiresAt);
@@ -535,16 +547,28 @@ export function computeActiveTopupUsd(
 
 /** Returns effective monthly limit = base monthlyUsdLimit + active non-expired tempTopupUsd. */
 export function computeEffectiveLimitUsd(
-  policy: Pick<BudgetPolicy, 'monthlyUsdLimit' | 'tempTopupUsd' | 'tempTopupExpiresAt'>,
+  policy: Pick<
+    BudgetPolicy,
+    'monthlyUsdLimit' | 'monthlyUncapped' | 'tempTopupUsd' | 'tempTopupExpiresAt' | 'activeTopupGrants'
+  >,
   now: Date = new Date(),
 ): number {
+  if (policy.monthlyUncapped) return 0;
   return Number((policy.monthlyUsdLimit + computeActiveTopupUsd(policy, now)).toFixed(4));
 }
 
-/** Computes rounded percentage utilization (1 decimal place). */
-export function computeUtilizationPct(spendUsd: number, limitUsd: number): number {
+/** Computes rounded percentage utilization (1 decimal place).
+ *  When `uncapped` is true, returns 0. When a real policy has `limitUsd === 0` (hard-stop freeze),
+ *  returns 100 so UI and Gateway agree that spend is frozen.
+ */
+export function computeUtilizationPct(
+  spendUsd: number,
+  limitUsd: number,
+  uncapped = false,
+): number {
+  if (uncapped) return 0;
   if (!Number.isFinite(limitUsd) || limitUsd <= 0) {
-    return spendUsd > 0 ? 100 : 0;
+    return limitUsd === 0 ? 100 : spendUsd > 0 ? 100 : 0;
   }
   return Number(((Math.max(0, spendUsd) / limitUsd) * 100).toFixed(1));
 }
@@ -552,13 +576,14 @@ export function computeUtilizationPct(spendUsd: number, limitUsd: number): numbe
 /** Derives semantic budget status from monthly (and optional daily) utilization percentages. */
 export function computeBudgetStatus(
   utilizationPct: number,
-  policy: Pick<BudgetPolicy, 'alertPct1' | 'downgradePct' | 'hardStopPct'> = DEFAULT_BUDGET_THRESHOLDS,
+  policy: Pick<BudgetPolicy, 'alertPct1' | 'downgradePct' | 'hardStopPct' | 'monthlyUncapped'> = DEFAULT_BUDGET_THRESHOLDS,
   dailyUtilizationPct?: number | null,
 ): BudgetStatus {
+  const effectiveMonthlyPct = policy.monthlyUncapped ? 0 : utilizationPct;
   const effectivePct =
     dailyUtilizationPct !== null && dailyUtilizationPct !== undefined
-      ? Math.max(utilizationPct, dailyUtilizationPct)
-      : utilizationPct;
+      ? Math.max(effectiveMonthlyPct, dailyUtilizationPct)
+      : effectiveMonthlyPct;
 
   if (effectivePct >= policy.hardStopPct) return 'blocked';
   if (effectivePct >= policy.downgradePct) return 'downgraded';

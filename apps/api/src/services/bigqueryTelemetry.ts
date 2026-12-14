@@ -29,7 +29,21 @@ const GCP_METADATA_TOKEN_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
 const TOKEN_CACHE_TTL_MS = 45 * 60 * 1000; // 45 minutes
 const METADATA_TIMEOUT_MS = 5_000;
-const BQ_QUERY_TIMEOUT_MS = 20_000;
+const BQ_QUERY_TIMEOUT_MS = 25_000;
+const BQ_MAX_POLL_ATTEMPTS = 12;
+const BQ_MAX_RESULT_PAGES = 200;
+const BQ_SUMMARY_CACHE_TTL_MS = 45_000;
+
+export function normalizeIanaTimeZone(raw?: string | null): string {
+  const candidate = (raw ?? '').trim();
+  if (!candidate || candidate.toUpperCase() === 'UTC') return 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format(new Date(0));
+    return candidate;
+  } catch {
+    return 'UTC';
+  }
+}
 
 export type FetchImpl = typeof fetch;
 
@@ -47,6 +61,8 @@ interface BqQueryParameter {
 
 interface BqQueryResponse {
   jobComplete?: boolean;
+  jobReference?: { projectId?: string; jobId?: string; location?: string };
+  pageToken?: string;
   schema?: { fields?: Array<{ name?: string; type?: string }> };
   rows?: Array<{ f?: Array<{ v?: unknown }> }>;
   totalRows?: string;
@@ -114,8 +130,14 @@ function inferSocFindings(
   return Array.from(findings);
 }
 
-function parseBqRows(response: BqQueryResponse): Array<Record<string, unknown>> {
-  const fields = response.schema?.fields ?? [];
+function parseBqRows(
+  response: BqQueryResponse,
+  fallbackFields?: Array<{ name?: string; type?: string }>,
+): Array<Record<string, unknown>> {
+  const fields =
+    response.schema?.fields && response.schema.fields.length > 0
+      ? response.schema.fields
+      : (fallbackFields ?? []);
   const rawRows = response.rows ?? [];
   if (fields.length === 0 || rawRows.length === 0) {
     return [];
@@ -150,6 +172,16 @@ export class BigQueryTelemetryService {
   private readonly defaultVertexAuditTable: string;
   private cachedToken: { token: string; expiresAtMs: number } | null = null;
   private inflightToken: Promise<string> | null = null;
+  private readonly scopeSummaryCache = new Map<
+    string,
+    { expiresAtMs: number; value: ScopeSpendRollup }
+  >();
+  private readonly scopeSummaryInflight = new Map<string, Promise<ScopeSpendRollup>>();
+  private readonly dailySeriesCache = new Map<
+    string,
+    { expiresAtMs: number; value: DailySpendAggregateRow[] }
+  >();
+  private readonly dailySeriesInflight = new Map<string, Promise<DailySpendAggregateRow[]>>();
 
   constructor(
     private readonly config: Pick<
@@ -235,6 +267,11 @@ export class BigQueryTelemetryService {
     this.cachedToken = null;
   }
 
+  public invalidateQueryCaches(): void {
+    this.scopeSummaryCache.clear();
+    this.dailySeriesCache.clear();
+  }
+
   private async getAccessToken(): Promise<string> {
     const nowMs = this.now();
     if (this.cachedToken && nowMs < this.cachedToken.expiresAtMs) {
@@ -281,29 +318,19 @@ export class BigQueryTelemetryService {
     return token;
   }
 
-  private async runQuery(
-    projectId: string,
-    sql: string,
-    queryParameters: BqQueryParameter[] = [],
-  ): Promise<Array<Record<string, unknown>>> {
-    const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(projectId)}/queries`;
-    const body = JSON.stringify({
-      query: sql,
-      useLegacySql: false,
-      parameterMode: 'NAMED',
-      queryParameters,
-      timeoutMs: 15_000,
-    });
-
+  private async fetchBqJson(
+    url: string,
+    init: { method: 'GET' | 'POST'; body?: string },
+  ): Promise<BqQueryResponse> {
     const execute = async (): Promise<Response> => {
       const token = await this.getAccessToken();
       return this.fetchImpl(url, {
-        method: 'POST',
+        method: init.method,
         headers: {
           Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
+          ...(init.body ? { 'Content-Type': 'application/json' } : {}),
         },
-        body,
+        ...(init.body ? { body: init.body } : {}),
         signal: AbortSignal.timeout(BQ_QUERY_TIMEOUT_MS),
       });
     };
@@ -329,71 +356,175 @@ export class BigQueryTelemetryService {
         `BigQuery query error: ${payload.errors.map((e) => e.message || e.reason).join('; ')}`,
       );
     }
-    return parseBqRows(payload);
+    return payload;
   }
 
-  public async getDailySpendSeries(sinceIso: string): Promise<DailySpendAggregateRow[]> {
-    if (!this.finopsTable) return [];
-    const projectId = this.finopsTable.split('.')[0];
-    const sql = `
-      SELECT
-        FORMAT_DATE('%Y-%m-%d', DATE(event_ts, 'UTC')) AS usage_date,
-        served_model,
-        SUM(COALESCE(estimated_usd, 0)) AS total_usd,
-        SUM(COALESCE(input_tokens, 0)) AS input_tokens,
-        SUM(COALESCE(cached_input_tokens, 0)) AS cached_tokens,
-        SUM(COALESCE(output_tokens, 0)) AS output_tokens,
-        SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
-        COUNT(*) AS req_count
-      FROM \`${this.finopsTable}\`
-      WHERE event_ts >= @sinceTs
-      GROUP BY 1, 2
-      ORDER BY 1 ASC
-    `;
+  private async runQuery(
+    projectId: string,
+    sql: string,
+    queryParameters: BqQueryParameter[] = [],
+  ): Promise<Array<Record<string, unknown>>> {
+    const url = `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(projectId)}/queries`;
+    const body = JSON.stringify({
+      query: sql,
+      useLegacySql: false,
+      parameterMode: 'NAMED',
+      queryParameters,
+      timeoutMs: 15_000,
+    });
 
-    const rows = await this.runQuery(projectId, sql, [
-      {
-        name: 'sinceTs',
-        parameterType: { type: 'TIMESTAMP' },
-        parameterValue: { value: sinceIso },
-      },
-    ]);
+    let payload = await this.fetchBqJson(url, { method: 'POST', body });
+    const jobProjectId = payload.jobReference?.projectId || projectId;
+    const jobId = payload.jobReference?.jobId;
+    const jobLocation = payload.jobReference?.location;
 
-    // Roll up per (date, provider) to match repository interface
-    const byDateProvider = new Map<string, DailySpendAggregateRow>();
-    for (const r of rows) {
-      const date = toStr(r.usage_date);
-      const modelId = toStr(r.served_model);
-      if (!date) continue;
-      const provider = inferModelProvider(modelId);
-      const costMicroUsd = usdToMicroUsd(toNum(r.total_usd));
-      const cacheSavingsUsd = computeCostBreakdown({
-        modelId,
-        inputTokens: toNum(r.input_tokens),
-        cachedTokens: toNum(r.cached_tokens),
-        outputTokens: toNum(r.output_tokens),
-        thinkingTokens: toNum(r.thinking_tokens),
-      }).cacheSavingsUsd;
-      const requestCount = toNum(r.req_count);
-
-      const key = `${date}:${provider}`;
-      const existing = byDateProvider.get(key);
-      if (existing) {
-        existing.costMicroUsd += costMicroUsd;
-        existing.cacheSavingsUsd = Number((existing.cacheSavingsUsd + cacheSavingsUsd).toFixed(6));
-        existing.requestCount += requestCount;
-      } else {
-        byDateProvider.set(key, {
-          date,
-          provider,
-          costMicroUsd,
-          cacheSavingsUsd,
-          requestCount,
-        });
+    // 1. Poll `jobs.getQueryResults` whenever BigQuery returns `jobComplete === false`
+    let pollCount = 0;
+    while (payload.jobComplete === false) {
+      if (!jobId) {
+        throw new Error('BigQuery query did not complete and returned no jobId for polling');
       }
+      if (pollCount >= BQ_MAX_POLL_ATTEMPTS) {
+        throw new Error(`BigQuery query job '${jobId}' did not complete within polling window`);
+      }
+      pollCount += 1;
+      const pollUrl = new URL(
+        `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(jobProjectId)}/queries/${encodeURIComponent(jobId)}`,
+      );
+      pollUrl.searchParams.set('timeoutMs', '5000');
+      if (jobLocation) {
+        pollUrl.searchParams.set('location', jobLocation);
+      }
+      payload = await this.fetchBqJson(pollUrl.toString(), { method: 'GET' });
     }
 
-    return Array.from(byDateProvider.values()).sort((a, b) => a.date.localeCompare(b.date));
+    const schemaFields = payload.schema?.fields;
+    const allRows = parseBqRows(payload, schemaFields);
+
+    // 2. Follow `pageToken` across all result pages so large 1,000+ user queries never truncate silently
+    let pageToken = payload.pageToken?.trim() || '';
+    let pagesFetched = 1;
+    while (pageToken) {
+      if (!jobId) {
+        throw new Error('BigQuery returned a pageToken without a jobId');
+      }
+      if (pagesFetched >= BQ_MAX_RESULT_PAGES) {
+        throw new Error(
+          `BigQuery query exceeded safety limit of ${BQ_MAX_RESULT_PAGES} result pages`,
+        );
+      }
+      const pageUrl = new URL(
+        `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(jobProjectId)}/queries/${encodeURIComponent(jobId)}`,
+      );
+      pageUrl.searchParams.set('pageToken', pageToken);
+      if (jobLocation) {
+        pageUrl.searchParams.set('location', jobLocation);
+      }
+      const nextPayload = await this.fetchBqJson(pageUrl.toString(), { method: 'GET' });
+      allRows.push(...parseBqRows(nextPayload, schemaFields));
+      pageToken = nextPayload.pageToken?.trim() || '';
+      pagesFetched += 1;
+    }
+
+    return allRows;
+  }
+
+  public async getDailySpendSeries(
+    sinceIso: string,
+    timeZone?: string,
+  ): Promise<DailySpendAggregateRow[]> {
+    if (!this.finopsTable) return [];
+    const tz = normalizeIanaTimeZone(timeZone);
+    const cacheKey = `${sinceIso}|${tz}`;
+    const nowMs = this.now();
+    const cached = this.dailySeriesCache.get(cacheKey);
+    if (cached && nowMs < cached.expiresAtMs) {
+      return cached.value;
+    }
+    const existingInflight = this.dailySeriesInflight.get(cacheKey);
+    if (existingInflight) {
+      return existingInflight;
+    }
+
+    const job = (async () => {
+      const projectId = this.finopsTable.split('.')[0];
+      const sql = `
+        SELECT
+          FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS usage_date,
+          served_model,
+          SUM(COALESCE(estimated_usd, 0)) AS total_usd,
+          SUM(COALESCE(input_tokens, 0)) AS input_tokens,
+          SUM(COALESCE(cached_input_tokens, 0)) AS cached_tokens,
+          SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+          SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
+          COUNT(*) AS req_count
+        FROM \`${this.finopsTable}\`
+        WHERE event_ts >= @sinceTs
+        GROUP BY 1, 2
+        ORDER BY 1 ASC
+      `;
+
+      const rows = await this.runQuery(projectId, sql, [
+        {
+          name: 'sinceTs',
+          parameterType: { type: 'TIMESTAMP' },
+          parameterValue: { value: sinceIso },
+        },
+        {
+          name: 'tz',
+          parameterType: { type: 'STRING' },
+          parameterValue: { value: tz },
+        },
+      ]);
+
+      // Roll up per (date, provider) to match repository interface
+      const byDateProvider = new Map<string, DailySpendAggregateRow>();
+      for (const r of rows) {
+        const date = toStr(r.usage_date);
+        const modelId = toStr(r.served_model);
+        if (!date) continue;
+        const provider = inferModelProvider(modelId);
+        const costMicroUsd = usdToMicroUsd(toNum(r.total_usd));
+        const cacheSavingsUsd = computeCostBreakdown({
+          modelId,
+          inputTokens: toNum(r.input_tokens),
+          cachedTokens: toNum(r.cached_tokens),
+          outputTokens: toNum(r.output_tokens),
+          thinkingTokens: toNum(r.thinking_tokens),
+        }).cacheSavingsUsd;
+        const requestCount = toNum(r.req_count);
+
+        const key = `${date}:${provider}`;
+        const existing = byDateProvider.get(key);
+        if (existing) {
+          existing.costMicroUsd += costMicroUsd;
+          existing.cacheSavingsUsd = Number((existing.cacheSavingsUsd + cacheSavingsUsd).toFixed(6));
+          existing.requestCount += requestCount;
+        } else {
+          byDateProvider.set(key, {
+            date,
+            provider,
+            costMicroUsd,
+            cacheSavingsUsd,
+            requestCount,
+          });
+        }
+      }
+
+      const result = Array.from(byDateProvider.values()).sort((a, b) =>
+        a.date.localeCompare(b.date),
+      );
+      this.dailySeriesCache.set(cacheKey, {
+        expiresAtMs: this.now() + BQ_SUMMARY_CACHE_TTL_MS,
+        value: result,
+      });
+      return result;
+    })().finally(() => {
+      this.dailySeriesInflight.delete(cacheKey);
+    });
+
+    this.dailySeriesInflight.set(cacheKey, job);
+    return job;
   }
 
   public async getModelSpendBreakdown(monthStartIso: string): Promise<ModelSpendAggregateRow[]> {
@@ -452,100 +583,217 @@ export class BigQueryTelemetryService {
     monthStartIso: string;
     dayStartIso: string;
   }): Promise<ScopeSpendRollup> {
-    const monthlyByUser = new Map<string, ScopeAggregate>();
-    const dailyByUser = new Map<string, number>();
-    const monthlyByTeam = new Map<string, ScopeAggregate>();
-    const monthlyByBu = new Map<string, ScopeAggregate>();
-    const monthlyByOrg = new Map<string, ScopeAggregate>();
-
     if (!this.finopsTable) {
-      return { monthlyByUser, dailyByUser, monthlyByTeam, monthlyByBu, monthlyByOrg };
-    }
-
-    const projectId = this.finopsTable.split('.')[0];
-    const monthlySql = `
-      SELECT
-        org_id,
-        bu_id,
-        team_id,
-        user_id,
-        SUM(COALESCE(estimated_usd, 0)) AS spend_usd,
-        COUNT(*) AS req_count,
-        COUNTIF(budget_action = 'DOWNGRADE') AS downgraded_count,
-        COUNTIF(budget_action = 'BLOCK') AS blocked_count
-      FROM \`${this.finopsTable}\`
-      WHERE event_ts >= @monthStartTs
-      GROUP BY org_id, bu_id, team_id, user_id
-    `;
-    const dailySql = `
-      SELECT
-        user_id,
-        SUM(COALESCE(estimated_usd, 0)) AS spend_usd
-      FROM \`${this.finopsTable}\`
-      WHERE event_ts >= @dayStartTs
-      GROUP BY user_id
-    `;
-
-    const [monthlyRows, dailyRows] = await Promise.all([
-      this.runQuery(projectId, monthlySql, [
-        {
-          name: 'monthStartTs',
-          parameterType: { type: 'TIMESTAMP' },
-          parameterValue: { value: params.monthStartIso },
-        },
-      ]),
-      this.runQuery(projectId, dailySql, [
-        {
-          name: 'dayStartTs',
-          parameterType: { type: 'TIMESTAMP' },
-          parameterValue: { value: params.dayStartIso },
-        },
-      ]),
-    ]);
-
-    const addAgg = (map: Map<string, ScopeAggregate>, key: string, r: Record<string, unknown>) => {
-      if (!key) return;
-      const prev = map.get(key) ?? {
-        spendMicroUsd: 0,
-        requestCount: 0,
-        downgradedCount: 0,
-        blockedCount: 0,
+      return {
+        monthlyByUser: new Map(),
+        dailyByUser: new Map(),
+        monthlyByTeam: new Map(),
+        monthlyByBu: new Map(),
+        monthlyByOrg: new Map(),
       };
-      prev.spendMicroUsd += usdToMicroUsd(toNum(r.spend_usd));
-      prev.requestCount += toNum(r.req_count);
-      prev.downgradedCount += toNum(r.downgraded_count);
-      prev.blockedCount += toNum(r.blocked_count);
-      map.set(key, prev);
-    };
-
-    for (const r of monthlyRows) {
-      addAgg(monthlyByUser, toStr(r.user_id), r);
-      addAgg(monthlyByTeam, toStr(r.team_id), r);
-      addAgg(monthlyByBu, toStr(r.bu_id), r);
-      addAgg(monthlyByOrg, toStr(r.org_id), r);
     }
 
-    for (const r of dailyRows) {
-      const uid = toStr(r.user_id);
-      if (uid) {
-        dailyByUser.set(uid, usdToMicroUsd(toNum(r.spend_usd)));
+    const cacheKey = `${params.monthStartIso}|${params.dayStartIso}`;
+    const nowMs = this.now();
+    const cached = this.scopeSummaryCache.get(cacheKey);
+    if (cached && nowMs < cached.expiresAtMs) {
+      return cached.value;
+    }
+    const existingInflight = this.scopeSummaryInflight.get(cacheKey);
+    if (existingInflight) {
+      return existingInflight;
+    }
+
+    const job = (async (): Promise<ScopeSpendRollup> => {
+      const monthlyByUser = new Map<string, ScopeAggregate>();
+      const dailyByUser = new Map<string, number>();
+      const monthlyByTeam = new Map<string, ScopeAggregate>();
+      const monthlyByBu = new Map<string, ScopeAggregate>();
+      const monthlyByOrg = new Map<string, ScopeAggregate>();
+
+      const projectId = this.finopsTable.split('.')[0];
+      const monthlySql = `
+        SELECT
+          org_id,
+          bu_id,
+          team_id,
+          user_id,
+          SUM(COALESCE(estimated_usd, 0)) AS spend_usd,
+          COUNT(*) AS req_count,
+          COUNTIF(budget_action = 'DOWNGRADE') AS downgraded_count,
+          COUNTIF(budget_action = 'BLOCK') AS blocked_count
+        FROM \`${this.finopsTable}\`
+        WHERE event_ts >= @monthStartTs
+        GROUP BY org_id, bu_id, team_id, user_id
+      `;
+      const dailySql = `
+        SELECT
+          user_id,
+          SUM(COALESCE(estimated_usd, 0)) AS spend_usd
+        FROM \`${this.finopsTable}\`
+        WHERE event_ts >= @dayStartTs
+        GROUP BY user_id
+      `;
+
+      const [monthlyRows, dailyRows] = await Promise.all([
+        this.runQuery(projectId, monthlySql, [
+          {
+            name: 'monthStartTs',
+            parameterType: { type: 'TIMESTAMP' },
+            parameterValue: { value: params.monthStartIso },
+          },
+        ]),
+        this.runQuery(projectId, dailySql, [
+          {
+            name: 'dayStartTs',
+            parameterType: { type: 'TIMESTAMP' },
+            parameterValue: { value: params.dayStartIso },
+          },
+        ]),
+      ]);
+
+      const addAgg = (map: Map<string, ScopeAggregate>, key: string, r: Record<string, unknown>) => {
+        if (!key) return;
+        const prev = map.get(key) ?? {
+          spendMicroUsd: 0,
+          requestCount: 0,
+          downgradedCount: 0,
+          blockedCount: 0,
+        };
+        prev.spendMicroUsd += usdToMicroUsd(toNum(r.spend_usd));
+        prev.requestCount += toNum(r.req_count);
+        prev.downgradedCount += toNum(r.downgraded_count);
+        prev.blockedCount += toNum(r.blocked_count);
+        map.set(key, prev);
+      };
+
+      for (const r of monthlyRows) {
+        addAgg(monthlyByUser, toStr(r.user_id), r);
+        addAgg(monthlyByTeam, toStr(r.team_id), r);
+        addAgg(monthlyByBu, toStr(r.bu_id), r);
+        addAgg(monthlyByOrg, toStr(r.org_id), r);
       }
-    }
 
-    return { monthlyByUser, dailyByUser, monthlyByTeam, monthlyByBu, monthlyByOrg };
+      for (const r of dailyRows) {
+        const uid = toStr(r.user_id);
+        if (uid) {
+          dailyByUser.set(uid, usdToMicroUsd(toNum(r.spend_usd)));
+        }
+      }
+
+      const result: ScopeSpendRollup = {
+        monthlyByUser,
+        dailyByUser,
+        monthlyByTeam,
+        monthlyByBu,
+        monthlyByOrg,
+      };
+      this.scopeSummaryCache.set(cacheKey, {
+        expiresAtMs: this.now() + BQ_SUMMARY_CACHE_TTL_MS,
+        value: result,
+      });
+      return result;
+    })().finally(() => {
+      this.scopeSummaryInflight.delete(cacheKey);
+    });
+
+    this.scopeSummaryInflight.set(cacheKey, job);
+    return job;
   }
 
-  public async getUsageAnalyticsBuckets(
+  /**
+   * Lightweight 90-day day-only heatmap rollup (`GROUP BY usage_date`, <= 90 rows)
+   * so Overview/Usage never widen per-user×model×surface buckets across 90 days at 1,000+ users.
+   */
+  public async getDailyHeatmapSummary(
     filter: UsageAnalyticsFilter,
-  ): Promise<UsageAnalyticsBucketRow[]> {
+    timeZone?: string,
+  ): Promise<Array<{ date: string; tokens: number; costUsd: number; requests: number; activeTimeMs: number }>> {
     if (!this.finopsTable) return [];
     const projectId = this.finopsTable.split('.')[0];
+    const tz = normalizeIanaTimeZone(timeZone);
     const clauses: string[] = ['event_ts >= @sinceTs'];
     const params: BqQueryParameter[] = [
       {
         name: 'sinceTs',
         parameterType: { type: 'TIMESTAMP' },
         parameterValue: { value: filter.sinceIso },
+      },
+      {
+        name: 'tz',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: tz },
+      },
+    ];
+    if (filter.orgId) {
+      clauses.push('org_id = @orgId');
+      params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = @buId');
+      params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = @teamId');
+      params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
+    }
+    if (filter.userId) {
+      clauses.push('user_id = @userId');
+      params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
+    }
+    if (filter.modelId) {
+      clauses.push('(served_model = @modelId OR requested_model = @modelId)');
+      params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
+    }
+    if (filter.clientSurface) {
+      clauses.push('client_surface = @clientSurface');
+      params.push({
+        name: 'clientSurface',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: filter.clientSurface },
+      });
+    }
+
+    const sql = `
+      SELECT
+        FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS usage_date,
+        SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(thinking_tokens, 0)) AS total_tokens,
+        SUM(COALESCE(estimated_usd, 0)) AS cost_usd,
+        COUNT(*) AS req_count,
+        SUM(IF(COALESCE(latency_ms, 0) > 0, latency_ms, 0)) AS active_time_ms
+      FROM \`${this.finopsTable}\`
+      WHERE ${clauses.join(' AND ')}
+      GROUP BY 1
+      ORDER BY 1 ASC
+    `;
+    const rows = await this.runQuery(projectId, sql, params);
+    return rows.map((r) => ({
+      date: toStr(r.usage_date),
+      tokens: Math.round(toNum(r.total_tokens)),
+      costUsd: toNum(r.cost_usd),
+      requests: Math.round(toNum(r.req_count)),
+      activeTimeMs: Math.round(toNum(r.active_time_ms)),
+    }));
+  }
+
+  public async getUsageAnalyticsBuckets(
+    filter: UsageAnalyticsFilter,
+    timeZone?: string,
+  ): Promise<UsageAnalyticsBucketRow[]> {
+    if (!this.finopsTable) return [];
+    const projectId = this.finopsTable.split('.')[0];
+    const tz = normalizeIanaTimeZone(timeZone);
+    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const params: BqQueryParameter[] = [
+      {
+        name: 'sinceTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.sinceIso },
+      },
+      {
+        name: 'tz',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: tz },
       },
     ];
 
@@ -580,7 +828,7 @@ export class BigQueryTelemetryService {
 
     const sql = `
       SELECT
-        FORMAT_DATE('%Y-%m-%d', DATE(event_ts, 'UTC')) AS usage_date,
+        FORMAT_DATE('%Y-%m-%d', DATE(event_ts, @tz)) AS usage_date,
         org_id,
         bu_id,
         team_id,
@@ -639,6 +887,7 @@ export class BigQueryTelemetryService {
    */
   public async getDirectVertexPaygBuckets(params: {
     sinceIso: string;
+    timeZone?: string;
     vertexDirectTable?: string | null;
     vertexAuditTable?: string | null;
     users: readonly User[];
@@ -706,13 +955,14 @@ export class BigQueryTelemetryService {
 
     const targetTable = useDirectReqResp ? directTable : auditTable;
     const projectId = this.finopsProjectId || targetTable.split('.')[0];
+    const tz = normalizeIanaTimeZone(params.timeZone);
 
     let rows: Array<Record<string, unknown>> = [];
     if (useDirectReqResp) {
       const sql = `
         SELECT
-          FORMAT_DATE('%Y-%m-%d', DATE(logging_time, 'UTC')) AS usage_date,
-          EXTRACT(HOUR FROM logging_time AT TIME ZONE 'UTC') AS hr,
+          FORMAT_DATE('%Y-%m-%d', DATE(logging_time, @tz)) AS usage_date,
+          EXTRACT(HOUR FROM logging_time AT TIME ZONE @tz) AS hr,
           FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', MAX(logging_time), 'UTC') AS last_event_ts,
           COALESCE(
             JSON_VALUE(full_request, '$.labels.principal_subject'),
@@ -763,12 +1013,17 @@ export class BigQueryTelemetryService {
           parameterType: { type: 'TIMESTAMP' },
           parameterValue: { value: params.sinceIso },
         },
+        {
+          name: 'tz',
+          parameterType: { type: 'STRING' },
+          parameterValue: { value: tz },
+        },
       ]);
     } else {
       const sql = `
         SELECT
-          FORMAT_DATE('%Y-%m-%d', DATE(timestamp, 'UTC')) AS usage_date,
-          EXTRACT(HOUR FROM timestamp AT TIME ZONE 'UTC') AS hr,
+          FORMAT_DATE('%Y-%m-%d', DATE(timestamp, @tz)) AS usage_date,
+          EXTRACT(HOUR FROM timestamp AT TIME ZONE @tz) AS hr,
           FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', MAX(timestamp), 'UTC') AS last_event_ts,
           COALESCE(
             NULLIF(protopayload_auditlog.authenticationInfo.principalSubject, ''),
@@ -806,6 +1061,11 @@ export class BigQueryTelemetryService {
           name: 'sinceTs',
           parameterType: { type: 'TIMESTAMP' },
           parameterValue: { value: params.sinceIso },
+        },
+        {
+          name: 'tz',
+          parameterType: { type: 'STRING' },
+          parameterValue: { value: tz },
         },
       ]);
     }
@@ -933,7 +1193,10 @@ export class BigQueryTelemetryService {
     };
   }
 
-  public async getHourlyDemandSeries(filter: UsageAnalyticsFilter): Promise<HourlyDemandPoint[]> {
+  public async getHourlyDemandSeries(
+    filter: UsageAnalyticsFilter,
+    timeZone?: string,
+  ): Promise<HourlyDemandPoint[]> {
     const empty = () =>
       Array.from({ length: 24 }, (_, hour) => ({
         hour,
@@ -944,12 +1207,18 @@ export class BigQueryTelemetryService {
       }));
     if (!this.finopsTable) return empty();
     const projectId = this.finopsTable.split('.')[0];
+    const tz = normalizeIanaTimeZone(timeZone);
     const clauses: string[] = ['event_ts >= @sinceTs'];
     const params: BqQueryParameter[] = [
       {
         name: 'sinceTs',
         parameterType: { type: 'TIMESTAMP' },
         parameterValue: { value: filter.sinceIso },
+      },
+      {
+        name: 'tz',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: tz },
       },
     ];
     if (filter.orgId) {
@@ -983,7 +1252,7 @@ export class BigQueryTelemetryService {
 
     const sql = `
       SELECT
-        EXTRACT(HOUR FROM event_ts AT TIME ZONE 'UTC') AS hr,
+        EXTRACT(HOUR FROM event_ts AT TIME ZONE @tz) AS hr,
         COUNT(*) AS req_count,
         SUM(COALESCE(estimated_usd, 0)) AS total_usd,
         SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(thinking_tokens, 0)) AS total_tokens
@@ -1021,6 +1290,7 @@ export class BigQueryTelemetryService {
     budgetAction?: BudgetDecision;
     search?: string;
     limit?: number;
+    offset?: number;
     sinceIso?: string;
   }): Promise<{ events: FinOpsEvent[]; total: number }> {
     if (!this.finopsTable) return { events: [], total: 0 };
@@ -1072,10 +1342,16 @@ export class BigQueryTelemetryService {
     }
 
     const limit = Math.min(500, Math.max(1, filter?.limit ?? 100));
+    const offset = Math.max(0, filter?.offset ?? 0);
     params.push({
       name: 'limit',
       parameterType: { type: 'INT64' },
       parameterValue: { value: String(limit) },
+    });
+    params.push({
+      name: 'offset',
+      parameterType: { type: 'INT64' },
+      parameterValue: { value: String(offset) },
     });
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -1105,7 +1381,7 @@ export class BigQueryTelemetryService {
       FROM \`${this.finopsTable}\`
       ${where}
       ORDER BY event_ts DESC
-      LIMIT @limit
+      LIMIT @limit OFFSET @offset
     `;
 
     const rows = await this.runQuery(projectId, sql, params);
@@ -1302,11 +1578,66 @@ export class BigQueryTelemetryService {
     };
   }
 
+  public async getSocAuditEventById(auditId: string): Promise<SocAuditEvent | null> {
+    if (!this.socTable || !auditId.trim()) return null;
+    const rawId = auditId.trim();
+    const requestId = rawId.startsWith('aud-') ? rawId.slice(4) : rawId;
+    const projectId = this.socTable.split('.')[0];
+    const sql = `
+      SELECT
+        FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
+        request_id,
+        COALESCE(trace_id, '') AS trace_id,
+        user_email,
+        bu_id,
+        team_id,
+        served_model,
+        COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
+        COALESCE(redacted_prompt_json, '[]') AS redacted_prompt_json,
+        COALESCE(redacted_response_text, '') AS redacted_response_text,
+        client_ip_hash
+      FROM \`${this.socTable}\`
+      WHERE request_id = @requestId
+      ORDER BY event_ts DESC
+      LIMIT 1
+    `;
+    const rows = await this.runQuery(projectId, sql, [
+      {
+        name: 'requestId',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: requestId },
+      },
+    ]);
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    const reqId = toStr(r.request_id);
+    const verdict = toStr(r.model_armor_verdict, 'PASS') as ModelArmorVerdict;
+    const redactedPromptJson = toStr(r.redacted_prompt_json, '[]');
+    const redactedResponseText = toStr(r.redacted_response_text, '');
+    return {
+      auditId: `aud-${reqId}`,
+      requestId: reqId,
+      traceId: toStr(r.trace_id),
+      eventTs: parseBqTimestamp(r.event_ts),
+      userEmail: toStr(r.user_email),
+      buId: toStr(r.bu_id),
+      teamId: toStr(r.team_id),
+      servedModel: toStr(r.served_model),
+      modelArmorVerdict: verdict,
+      detectedFindings: inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
+      redactedPromptJson,
+      redactedResponseText,
+      clientIpHash: toNullStr(r.client_ip_hash),
+    };
+  }
+
   public async listSocAuditEvents(filter?: {
     buId?: string;
     verdict?: ModelArmorVerdict;
     search?: string;
     limit?: number;
+    offset?: number;
+    includeFullBody?: boolean;
   }): Promise<{ events: SocAuditEvent[]; total: number }> {
     if (!this.socTable) return { events: [], total: 0 };
     const projectId = this.socTable.split('.')[0];
@@ -1337,11 +1668,25 @@ export class BigQueryTelemetryService {
     }
 
     const limit = Math.min(500, Math.max(1, filter?.limit ?? 100));
+    const offset = Math.max(0, filter?.offset ?? 0);
+    const includeFullBody = filter?.includeFullBody === true;
     params.push({
       name: 'limit',
       parameterType: { type: 'INT64' },
       parameterValue: { value: String(limit) },
     });
+    params.push({
+      name: 'offset',
+      parameterType: { type: 'INT64' },
+      parameterValue: { value: String(offset) },
+    });
+
+    const promptExpr = includeFullBody
+      ? `COALESCE(redacted_prompt_json, '[]')`
+      : `SUBSTR(COALESCE(redacted_prompt_json, '[]'), 1, 512)`;
+    const responseExpr = includeFullBody
+      ? `COALESCE(redacted_response_text, '')`
+      : `SUBSTR(COALESCE(redacted_response_text, ''), 1, 512)`;
 
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const sql = `
@@ -1354,14 +1699,14 @@ export class BigQueryTelemetryService {
         team_id,
         served_model,
         COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
-        COALESCE(redacted_prompt_json, '[]') AS redacted_prompt_json,
-        COALESCE(redacted_response_text, '') AS redacted_response_text,
+        ${promptExpr} AS redacted_prompt_json,
+        ${responseExpr} AS redacted_response_text,
         client_ip_hash,
         COUNT(*) OVER() AS _total_count
       FROM \`${this.socTable}\`
       ${where}
       ORDER BY event_ts DESC
-      LIMIT @limit
+      LIMIT @limit OFFSET @offset
     `;
 
     const rows = await this.runQuery(projectId, sql, params);

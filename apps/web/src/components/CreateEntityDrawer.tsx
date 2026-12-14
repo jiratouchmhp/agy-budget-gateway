@@ -1,13 +1,30 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { IdpProvider, OrgNode, UserNode, UserRole, UserStatus } from '@agy/shared';
-import { Building2, UserPlus, Users } from 'lucide-react';
-import { createBusinessUnit, createTeam, createUser, updateUser } from '../api/client';
+import type {
+  BusinessUnitNode,
+  IdpProvider,
+  OrgNode,
+  TeamNode,
+  UserNode,
+  UserRole,
+  UserStatus,
+} from '@agy/shared';
+import { Building2, Save, UserPlus, Users } from 'lucide-react';
+import {
+  createBusinessUnit,
+  createTeam,
+  createUser,
+  updateBusinessUnit,
+  updateTeam,
+  updateUser,
+} from '../api/client';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { useToast } from './ToastProvider';
 
 export type EntityDrawerState =
   | { kind: 'bu'; defaultOrgId: string }
+  | { kind: 'edit-bu'; bu: BusinessUnitNode }
   | { kind: 'team'; defaultOrgId: string; defaultBuId?: string }
+  | { kind: 'edit-team'; team: TeamNode }
   | { kind: 'user'; defaultOrgId: string; defaultBuId?: string; defaultTeamId?: string }
   | { kind: 'edit-user'; user: UserNode }
   | null;
@@ -15,6 +32,7 @@ export type EntityDrawerState =
 interface CreateEntityDrawerProps {
   state: EntityDrawerState;
   organizations: OrgNode[];
+  actorRole?: UserRole | null;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -22,10 +40,12 @@ interface CreateEntityDrawerProps {
 export function CreateEntityDrawer({
   state,
   organizations,
+  actorRole = null,
   onClose,
   onSaved,
 }: CreateEntityDrawerProps) {
   const { pushToast } = useToast();
+  const isBuAdminOnly = actorRole === 'bu_admin';
 
   // Shared fields
   const [orgId, setOrgId] = useState('');
@@ -37,6 +57,7 @@ export function CreateEntityDrawer({
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<UserRole>('developer');
   const [status, setStatus] = useState<UserStatus>('active');
+  const [entityStatus, setEntityStatus] = useState<'active' | 'inactive'>('active');
   const [idpProvider, setIdpProvider] = useState<IdpProvider>('gcp_cloud_identity');
   const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('');
   const [dailyUsdLimit, setDailyUsdLimit] = useState('');
@@ -65,7 +86,15 @@ export function CreateEntityDrawer({
       setOrgId(state.defaultOrgId || organizations[0]?.orgId || '');
       setName('');
       setEmail('');
+      setEntityStatus('active');
       setMonthlyUsdLimit('5000');
+    } else if (state.kind === 'edit-bu') {
+      setOrgId(state.bu.orgId);
+      setBuId(state.bu.buId);
+      setName(state.bu.name);
+      setCostCenter(state.bu.costCenter ?? '');
+      setEmail(state.bu.buAdminEmail ?? '');
+      setEntityStatus('active');
     } else if (state.kind === 'team') {
       const targetOrgId = state.defaultOrgId || organizations[0]?.orgId || '';
       const org = organizations.find((o) => o.orgId === targetOrgId) ?? organizations[0];
@@ -73,7 +102,15 @@ export function CreateEntityDrawer({
       setBuId(state.defaultBuId || org?.businessUnits[0]?.buId || '');
       setName('');
       setEmail('');
+      setEntityStatus('active');
       setMonthlyUsdLimit('1500');
+    } else if (state.kind === 'edit-team') {
+      setOrgId(state.team.orgId);
+      setBuId(state.team.buId);
+      setTeamId(state.team.teamId);
+      setName(state.team.name);
+      setEmail(state.team.managerEmail ?? '');
+      setEntityStatus('active');
     } else if (state.kind === 'user') {
       const targetOrgId = state.defaultOrgId || organizations[0]?.orgId || '';
       const org = organizations.find((o) => o.orgId === targetOrgId) ?? organizations[0];
@@ -130,6 +167,17 @@ export function CreateEntityDrawer({
           title: `Business Unit "${name.trim()}" created`,
           description: 'Initial budget policy provisioned and added to hierarchy.',
         });
+      } else if (state.kind === 'edit-bu') {
+        await updateBusinessUnit(state.bu.buId, {
+          name: name.trim(),
+          costCenter: costCenter.trim() || null,
+          buAdminEmail: email.trim() || null,
+          active: entityStatus === 'active',
+        });
+        pushToast({
+          variant: 'success',
+          title: `Business Unit "${name.trim()}" updated`,
+        });
       } else if (state.kind === 'team') {
         await createTeam({
           orgId,
@@ -143,6 +191,17 @@ export function CreateEntityDrawer({
           variant: 'success',
           title: `Team "${name.trim()}" created`,
           description: 'Assigned to Business Unit with active monthly budget guardrail.',
+        });
+      } else if (state.kind === 'edit-team') {
+        await updateTeam(state.team.teamId, {
+          name: name.trim(),
+          buId,
+          managerEmail: email.trim(),
+          active: entityStatus === 'active',
+        });
+        pushToast({
+          variant: 'success',
+          title: `Team "${name.trim()}" updated`,
         });
       } else if (state.kind === 'user') {
         await createUser({
@@ -187,17 +246,24 @@ export function CreateEntityDrawer({
 
   const titleMap = {
     bu: 'New Business Unit',
+    'edit-bu': 'Edit Business Unit',
     team: 'New Engineering Team',
+    'edit-team': 'Edit Engineering Team',
     user: 'Provision User',
     'edit-user': 'Edit & Reassign User',
   };
 
   const subtitleMap = {
     bu: 'Create a top-level cost center under your Organization with its own monthly ceiling.',
+    'edit-bu': 'Update Business Unit name, finance cost center, owner email, or lifecycle status.',
     team: 'Create a team under a Business Unit with manager approval routing.',
+    'edit-team': 'Rename team, move to another Business Unit, update manager email, or deactivate.',
     user: 'Bind a developer identity to a BU/Team with personal monthly & daily loop guardrails.',
     'edit-user': 'Reassign BU/Team membership, change RBAC role, or suspend/reactivate account.',
   };
+
+  const isEditMode =
+    state?.kind === 'edit-bu' || state?.kind === 'edit-team' || state?.kind === 'edit-user';
 
   return (
     <SlideOverDrawer
@@ -225,14 +291,13 @@ export function CreateEntityDrawer({
             className="ledger-btn-primary"
             disabled={saving}
           >
-            {state?.kind === 'bu' ? <Building2 className="h-3.5 w-3.5" /> : null}
-            {state?.kind === 'team' ? <Users className="h-3.5 w-3.5" /> : null}
-            {state?.kind === 'user' || state?.kind === 'edit-user' ? (
-              <UserPlus className="h-3.5 w-3.5" />
-            ) : null}
+            {isEditMode ? <Save className="h-3.5 w-3.5" /> : null}
+            {!isEditMode && state?.kind === 'bu' ? <Building2 className="h-3.5 w-3.5" /> : null}
+            {!isEditMode && state?.kind === 'team' ? <Users className="h-3.5 w-3.5" /> : null}
+            {!isEditMode && state?.kind === 'user' ? <UserPlus className="h-3.5 w-3.5" /> : null}
             {saving
               ? 'Saving…'
-              : state?.kind === 'edit-user'
+              : isEditMode
                 ? 'Save Changes'
                 : state
                   ? titleMap[state.kind]
@@ -252,7 +317,7 @@ export function CreateEntityDrawer({
             </div>
           ) : null}
 
-          {state.kind !== 'edit-user' && organizations.length > 1 ? (
+          {!isEditMode && organizations.length > 1 ? (
             <div>
               <label
                 htmlFor="entity-org"
@@ -275,7 +340,7 @@ export function CreateEntityDrawer({
             </div>
           ) : null}
 
-          {state.kind !== 'bu' ? (
+          {state.kind !== 'bu' && state.kind !== 'edit-bu' ? (
             <div>
               <label
                 htmlFor="entity-bu"
@@ -332,7 +397,7 @@ export function CreateEntityDrawer({
             >
               {state.kind === 'user' || state.kind === 'edit-user'
                 ? 'Full Display Name'
-                : state.kind === 'bu'
+                : state.kind === 'bu' || state.kind === 'edit-bu'
                   ? 'Business Unit Name'
                   : 'Team Name'}
             </label>
@@ -343,9 +408,9 @@ export function CreateEntityDrawer({
               required
               minLength={2}
               placeholder={
-                state.kind === 'bu'
+                state.kind === 'bu' || state.kind === 'edit-bu'
                   ? 'e.g. Cloud Infrastructure'
-                  : state.kind === 'team'
+                  : state.kind === 'team' || state.kind === 'edit-team'
                     ? 'e.g. Payments Core'
                     : 'e.g. Jordan Kim'
               }
@@ -372,7 +437,7 @@ export function CreateEntityDrawer({
             </div>
           ) : null}
 
-          {state.kind === 'bu' ? (
+          {state.kind === 'bu' || state.kind === 'edit-bu' ? (
             <div>
               <label htmlFor="entity-cost-center" className="ledger-label">
                 Finance Cost Center Code
@@ -390,9 +455,9 @@ export function CreateEntityDrawer({
 
           <div>
             <label htmlFor="entity-email" className="ledger-label">
-              {state.kind === 'bu'
+              {state.kind === 'bu' || state.kind === 'edit-bu'
                 ? 'BU Admin Email'
-                : state.kind === 'team'
+                : state.kind === 'team' || state.kind === 'edit-team'
                   ? 'Team Manager Email'
                   : 'Corporate Email'}
             </label>
@@ -400,17 +465,47 @@ export function CreateEntityDrawer({
               id="entity-email"
               data-testid="entity-email-input"
               type="email"
-              required={state.kind === 'team' || state.kind === 'user'}
+              required={
+                state.kind === 'team' ||
+                state.kind === 'edit-team' ||
+                state.kind === 'user'
+              }
               disabled={state.kind === 'edit-user'}
               placeholder="name@company.example.com"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               className="ledger-input font-mono-tabular"
             />
-            {state.kind === 'bu' ? (
+            {state.kind === 'bu' || state.kind === 'edit-bu' ? (
               <p className="ledger-hint">Optional primary finance owner for this Business Unit.</p>
             ) : null}
           </div>
+
+          {state.kind === 'edit-bu' || state.kind === 'edit-team' ? (
+            <div>
+              <label htmlFor="entity-lifecycle-status" className="ledger-label">
+                Status
+              </label>
+              <select
+                id="entity-lifecycle-status"
+                value={entityStatus}
+                onChange={(e) => setEntityStatus(e.target.value as 'active' | 'inactive')}
+                className="ledger-input"
+              >
+                <option value="active">Active</option>
+                <option value="inactive">Inactive (Archive from active hierarchy)</option>
+              </select>
+              {entityStatus === 'inactive' ? (
+                <p className="mt-1.5 rounded-md border border-status-alert-border bg-status-alert-bg/60 px-2.5 py-1.5 text-[11.5px] text-status-alert">
+                  {state.kind === 'edit-bu' && state.bu.userCount > 0
+                    ? `Warning: ${state.bu.userCount.toLocaleString('en-US')} user(s) still belong to this Business Unit. Reassign active members before archiving.`
+                    : state.kind === 'edit-team' && state.team.userCount > 0
+                      ? `Warning: ${state.team.userCount.toLocaleString('en-US')} user(s) still belong to this Team. Historical MTD spend stays visible under archived teams.`
+                      : 'Deactivating hides this scope from new assignments while preserving historical FinOps logs.'}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
 
           {state.kind === 'user' || state.kind === 'edit-user' ? (
             <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
@@ -427,7 +522,7 @@ export function CreateEntityDrawer({
                   <option value="developer">Developer</option>
                   <option value="team_manager">Team Manager</option>
                   <option value="bu_admin">BU Admin</option>
-                  <option value="org_admin">Org Admin</option>
+                  {!isBuAdminOnly ? <option value="org_admin">Org Admin</option> : null}
                   <option value="finops_viewer">FinOps Viewer</option>
                 </select>
               </div>
@@ -469,7 +564,7 @@ export function CreateEntityDrawer({
             </div>
           ) : null}
 
-          {state.kind !== 'edit-user' ? (
+          {!isEditMode ? (
             <div className="grid grid-cols-1 items-start gap-4 border-t border-border pt-4 sm:grid-cols-2">
               <div>
                 <label htmlFor="entity-monthly-limit" className="ledger-label">

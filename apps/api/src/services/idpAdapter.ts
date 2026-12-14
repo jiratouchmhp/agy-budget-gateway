@@ -104,8 +104,12 @@ export class IdpAdapter {
     idpConfig: IdpConfig,
     overrideProvider?: IdpProvider,
   ): Promise<VerifiedOidcClaims> {
+    // Enforce full cryptographic JWKS verification whenever OIDC_ENFORCE=true OR running in any
+    // non-dev_open authentication mode (blocks unsigned/dev-oidc bearer tokens on pilot deploys).
+    const requireCryptoVerify = this.config.oidcEnforce || this.config.authMode !== 'dev_open';
+
     // In enforced mode, never trust client-supplied provider overrides
-    const provider = this.config.oidcEnforce
+    const provider = requireCryptoVerify
       ? idpConfig.activeProvider
       : (overrideProvider ?? idpConfig.activeProvider);
     const trimmed = token.trim();
@@ -115,7 +119,7 @@ export class IdpAdapter {
 
     const groupsClaim = idpConfig.oidcGroupsClaim || 'groups';
 
-    if (this.config.oidcEnforce) {
+    if (requireCryptoVerify) {
       let issuer = '';
       let audience = '';
       if (provider === 'gcp_cloud_identity') {
@@ -315,17 +319,31 @@ export class IdpAdapter {
     budgetEngine?: BudgetEngine,
     configOverride?: AppConfig,
     directorySyncService?: IdpDirectorySyncService,
+    options?: { dryRun?: boolean; forceOffboard?: boolean },
   ): Promise<IdpSyncResult> {
+    const dryRun = options?.dryRun === true;
+    const forceOffboard = options?.forceOffboard === true;
     const effectiveConfig = configOverride ?? this.config;
     const dirSync = directorySyncService ?? new IdpDirectorySyncService(effectiveConfig);
     const syncedAt = new Date().toISOString();
-    const idpConfig = await repo.getIdpConfig();
+    const [idpConfig, opsSettings, users, mappings] = await Promise.all([
+      repo.getIdpConfig(),
+      repo.getOpsSettings(),
+      repo.listUsers(),
+      repo.listIdpGroupMappings(),
+    ]);
     const activeProvider = idpConfig.activeProvider;
-    const users = await repo.listUsers();
-    const mappings = await repo.listIdpGroupMappings();
     const providerMappings = mappings.filter((m) => m.idpProvider === activeProvider);
     const bootstrapAdminEmail = effectiveConfig.bootstrapAdminEmail.trim().toLowerCase();
-    const defaultPolicy = this.getDefaultUserPolicySpec(effectiveConfig);
+    const fallbackPolicy = this.getDefaultUserPolicySpec(effectiveConfig);
+    const defaultPolicy = {
+      ...fallbackPolicy,
+      monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? fallbackPolicy.monthlyUsdLimit,
+      dailyUsdLimit:
+        opsSettings.defaultUserDailyUsdLimit !== undefined
+          ? opsSettings.defaultUserDailyUsdLimit
+          : fallbackPolicy.dailyUsdLimit,
+    };
 
     const liveResult = await dirSync.fetchMappedMemberships(idpConfig, mappings);
 
@@ -333,7 +351,20 @@ export class IdpAdapter {
     let usersUpdated = 0;
     let usersOffboarded = 0;
     let keysRevoked = 0;
+    let plannedCreates = 0;
+    let plannedUpdates = 0;
+    let plannedOffboards = 0;
+    let offboardSkippedReason: string | null = null;
     const processedUserIds = new Set<string>();
+
+    // Track remaining active org_admins so sync never offboards the final org_admin
+    const activeOrgAdminIds = new Set(
+      users.filter((u) => u.status === 'active' && u.role === 'org_admin').map((u) => u.userId),
+    );
+    const canSafelyOffboardUser = (userId: string): boolean => {
+      if (!activeOrgAdminIds.has(userId)) return true;
+      return activeOrgAdminIds.size > 1;
+    };
 
     if (liveResult.syncMode === 'directory_api_live') {
       const discoveredByEmail = new Map<string, (typeof liveResult.members)[number]>();
@@ -352,24 +383,33 @@ export class IdpAdapter {
         if (!member.accountEnabled) {
           if (existing) {
             processedUserIds.add(existing.userId);
-            if (emailLower !== bootstrapAdminEmail && idpConfig.autoOffboardEnabled) {
-              await repo.updateUser(existing.userId, {
-                status: 'offboarded',
-                lastIdpSyncAt: syncedAt,
-              });
-              keysRevoked += await this.revokeUserVirtualKeys(
-                repo,
-                litellmClient,
-                existing.userId,
-                existing.email,
-                'idp_sync_account_disabled',
-                syncedAt,
-              );
-              usersOffboarded += 1;
-            } else {
+            if (
+              emailLower !== bootstrapAdminEmail &&
+              idpConfig.autoOffboardEnabled &&
+              canSafelyOffboardUser(existing.userId)
+            ) {
+              plannedOffboards += 1;
+              if (!dryRun) {
+                await repo.updateUser(existing.userId, {
+                  status: 'offboarded',
+                  lastIdpSyncAt: syncedAt,
+                });
+                activeOrgAdminIds.delete(existing.userId);
+                keysRevoked += await this.revokeUserVirtualKeys(
+                  repo,
+                  litellmClient,
+                  existing.userId,
+                  existing.email,
+                  'idp_sync_account_disabled',
+                  syncedAt,
+                );
+                usersOffboarded += 1;
+              }
+            } else if (!dryRun) {
               await repo.updateUser(existing.userId, { lastIdpSyncAt: syncedAt });
             }
-            usersUpdated += 1;
+            plannedUpdates += 1;
+            if (!dryRun) usersUpdated += 1;
           }
           continue;
         }
@@ -389,45 +429,24 @@ export class IdpAdapter {
         }
 
         if (!existing) {
-          const created = await repo.createUser({
-            email: emailLower,
-            displayName: member.displayName,
-            orgId: targetTeam.orgId,
-            buId: targetTeam.buId,
-            teamId: targetTeam.teamId,
-            role: bestMapping.assignedRole,
-            status: 'active',
-            idpProvider: activeProvider,
-            idpSubject: member.idpSubject,
-            lastIdpSyncAt: syncedAt,
-          });
-          const policy = await repo.upsertBudgetPolicy('user', created.userId, {
-            monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
-            dailyUsdLimit: defaultPolicy.dailyUsdLimit,
-            alertPct1: defaultPolicy.alertPct1,
-            alertPct2: defaultPolicy.alertPct2,
-            downgradePct: defaultPolicy.downgradePct,
-            hardStopPct: defaultPolicy.hardStopPct,
-            downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-            updatedBy: 'idp-directory-sync',
-          });
-          if (budgetEngine) {
-            await budgetEngine.syncPolicyToRedis(policy);
-          }
-          usersCreated += 1;
-          processedUserIds.add(created.userId);
-        } else {
-          const nextStatus = existing.status === 'suspended' ? 'active' : existing.status;
-          await repo.updateUser(existing.userId, {
-            displayName: member.displayName || existing.displayName,
-            buId: targetTeam.buId,
-            teamId: targetTeam.teamId,
-            role: bestMapping.assignedRole,
-            status: nextStatus,
-            lastIdpSyncAt: syncedAt,
-          });
-          if (!(await repo.getBudgetPolicy('user', existing.userId))) {
-            const policy = await repo.upsertBudgetPolicy('user', existing.userId, {
+          plannedCreates += 1;
+          if (!dryRun) {
+            const created = await repo.createUser({
+              email: emailLower,
+              displayName: member.displayName,
+              orgId: targetTeam.orgId,
+              buId: targetTeam.buId,
+              teamId: targetTeam.teamId,
+              role: bestMapping.assignedRole,
+              status: 'active',
+              idpProvider: activeProvider,
+              idpSubject: member.idpSubject,
+              lastIdpSyncAt: syncedAt,
+            });
+            if (created.role === 'org_admin') {
+              activeOrgAdminIds.add(created.userId);
+            }
+            const policy = await repo.upsertBudgetPolicy('user', created.userId, {
               monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
               dailyUsdLimit: defaultPolicy.dailyUsdLimit,
               alertPct1: defaultPolicy.alertPct1,
@@ -440,37 +459,104 @@ export class IdpAdapter {
             if (budgetEngine) {
               await budgetEngine.syncPolicyToRedis(policy);
             }
+            usersCreated += 1;
+            processedUserIds.add(created.userId);
           }
-          usersUpdated += 1;
+        } else {
+          const nextStatus = existing.status === 'suspended' ? 'active' : existing.status;
+          const nextRole =
+            existing.role === 'org_admin' &&
+            bestMapping.assignedRole !== 'org_admin' &&
+            activeOrgAdminIds.size <= 1
+              ? 'org_admin'
+              : bestMapping.assignedRole;
+          plannedUpdates += 1;
+          if (!dryRun) {
+            await repo.updateUser(existing.userId, {
+              displayName: member.displayName || existing.displayName,
+              buId: targetTeam.buId,
+              teamId: targetTeam.teamId,
+              role: nextRole,
+              status: nextStatus,
+              lastIdpSyncAt: syncedAt,
+            });
+            if (nextRole === 'org_admin' && nextStatus === 'active') {
+              activeOrgAdminIds.add(existing.userId);
+            }
+            if (!(await repo.getBudgetPolicy('user', existing.userId))) {
+              const policy = await repo.upsertBudgetPolicy('user', existing.userId, {
+                monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
+                dailyUsdLimit: defaultPolicy.dailyUsdLimit,
+                alertPct1: defaultPolicy.alertPct1,
+                alertPct2: defaultPolicy.alertPct2,
+                downgradePct: defaultPolicy.downgradePct,
+                hardStopPct: defaultPolicy.hardStopPct,
+                downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+                updatedBy: 'idp-directory-sync',
+              });
+              if (budgetEngine) {
+                await budgetEngine.syncPolicyToRedis(policy);
+              }
+            }
+            usersUpdated += 1;
+          }
           processedUserIds.add(existing.userId);
         }
       }
 
       // 2. Auto-offboard active IdP-managed users absent from ALL mapped groups
+      // Safety gate: NEVER auto-offboard when any mapped group failed, pagination truncated,
+      // or >25% of active IdP-managed users would be offboarded at once (circuit breaker).
       if (idpConfig.autoOffboardEnabled && liveResult.groupsDiscovered > 0) {
-        for (const user of users) {
-          if (processedUserIds.has(user.userId)) continue;
-          const emailLower = user.email.toLowerCase();
-          if (user.idpProvider !== activeProvider) continue;
-          if (emailLower === bootstrapAdminEmail) continue;
-          if (discoveredByEmail.has(emailLower)) continue;
+        if (!liveResult.allMappedGroupsSucceeded) {
+          offboardSkippedReason =
+            'Auto-offboarding skipped because one or more mapped IdP groups returned an API error during sync.';
+        } else if (liveResult.truncated) {
+          offboardSkippedReason =
+            'Auto-offboarding skipped because IdP group membership pagination hit the safety cap (truncated result).';
+        } else {
+          const activeIdpUsers = users.filter(
+            (u) => u.status === 'active' && u.idpProvider === activeProvider,
+          );
+          const candidatesToOffboard = activeIdpUsers.filter((user) => {
+            if (processedUserIds.has(user.userId)) return false;
+            const emailLower = user.email.toLowerCase();
+            if (emailLower === bootstrapAdminEmail) return false;
+            if (discoveredByEmail.has(emailLower)) return false;
+            return canSafelyOffboardUser(user.userId);
+          });
 
-          if (user.status === 'active') {
-            await repo.updateUser(user.userId, {
-              status: 'offboarded',
-              lastIdpSyncAt: syncedAt,
-            });
-            keysRevoked += await this.revokeUserVirtualKeys(
-              repo,
-              litellmClient,
-              user.userId,
-              user.email,
-              'idp_sync_removed_from_mapped_groups',
-              syncedAt,
-            );
-            usersOffboarded += 1;
-            usersUpdated += 1;
-            processedUserIds.add(user.userId);
+          const offboardRatio =
+            activeIdpUsers.length > 0 ? candidatesToOffboard.length / activeIdpUsers.length : 0;
+          if (!forceOffboard && activeIdpUsers.length >= 5 && offboardRatio > 0.25) {
+            offboardSkippedReason =
+              `Safety circuit breaker paused auto-offboarding: ${candidatesToOffboard.length} of ` +
+              `${activeIdpUsers.length} active IdP users (${Math.round(offboardRatio * 100)}%) were absent ` +
+              `from mapped groups (>25% threshold). Inspect group mappings or pass forceOffboard=true.`;
+          } else {
+            for (const user of candidatesToOffboard) {
+              if (!canSafelyOffboardUser(user.userId)) continue;
+              plannedOffboards += 1;
+              plannedUpdates += 1;
+              if (!dryRun) {
+                await repo.updateUser(user.userId, {
+                  status: 'offboarded',
+                  lastIdpSyncAt: syncedAt,
+                });
+                activeOrgAdminIds.delete(user.userId);
+                keysRevoked += await this.revokeUserVirtualKeys(
+                  repo,
+                  litellmClient,
+                  user.userId,
+                  user.email,
+                  'idp_sync_removed_from_mapped_groups',
+                  syncedAt,
+                );
+                usersOffboarded += 1;
+                usersUpdated += 1;
+              }
+              processedUserIds.add(user.userId);
+            }
           }
         }
       }
@@ -482,9 +568,9 @@ export class IdpAdapter {
 
       if (user.status === 'offboarded' || user.status === 'suspended') {
         if (user.status === 'offboarded') {
-          usersOffboarded += 1;
+          if (!dryRun) usersOffboarded += 1;
         }
-        if (idpConfig.autoOffboardEnabled) {
+        if (!dryRun && idpConfig.autoOffboardEnabled) {
           keysRevoked += await this.revokeUserVirtualKeys(
             repo,
             litellmClient,
@@ -494,42 +580,58 @@ export class IdpAdapter {
             syncedAt,
           );
         }
-        await repo.updateUser(user.userId, { lastIdpSyncAt: syncedAt });
-        usersUpdated += 1;
+        if (!dryRun) {
+          await repo.updateUser(user.userId, { lastIdpSyncAt: syncedAt });
+          usersUpdated += 1;
+        }
         continue;
       }
 
       const teamMapping = mappings.find(
         (m) => m.idpProvider === activeProvider && m.teamId === user.teamId,
       );
-      if (teamMapping && teamMapping.buId !== user.buId) {
-        await repo.updateUser(user.userId, {
-          buId: teamMapping.buId,
-          lastIdpSyncAt: syncedAt,
-        });
-      } else {
-        await repo.updateUser(user.userId, { lastIdpSyncAt: syncedAt });
+      if (!dryRun) {
+        if (teamMapping && teamMapping.buId !== user.buId) {
+          await repo.updateUser(user.userId, {
+            buId: teamMapping.buId,
+            lastIdpSyncAt: syncedAt,
+          });
+        } else {
+          await repo.updateUser(user.userId, { lastIdpSyncAt: syncedAt });
+        }
+        usersUpdated += 1;
       }
-      usersUpdated += 1;
     }
 
-    await repo.upsertIdpConfig({ lastSyncAt: syncedAt });
-    if (budgetEngine) {
-      await budgetEngine.syncAllUserIdentitiesToRedis();
+    if (!dryRun) {
+      await repo.upsertIdpConfig({ lastSyncAt: syncedAt });
+      if (budgetEngine) {
+        await budgetEngine.syncAllUserIdentitiesToRedis();
+      }
     }
+
+    const warningParts = [liveResult.warning, offboardSkippedReason].filter(
+      (w): w is string => Boolean(w && w.trim().length > 0),
+    );
 
     return {
       provider: activeProvider,
       syncMode: liveResult.syncMode,
       syncedAt,
       groupsDiscovered: liveResult.groupsDiscovered,
-      usersChecked: users.length + usersCreated,
-      usersCreated,
-      usersUpdated,
-      usersOffboarded,
-      keysRevoked,
-      warning: liveResult.warning,
+      usersChecked: users.length + (dryRun ? plannedCreates : usersCreated),
+      usersCreated: dryRun ? 0 : usersCreated,
+      usersUpdated: dryRun ? 0 : usersUpdated,
+      usersOffboarded: dryRun ? 0 : usersOffboarded,
+      keysRevoked: dryRun ? 0 : keysRevoked,
+      warning: warningParts.length > 0 ? warningParts.join(' ') : null,
       actionRequired: liveResult.actionRequired,
+      dryRun,
+      truncated: liveResult.truncated,
+      offboardSkippedReason,
+      plannedCreates,
+      plannedUpdates,
+      plannedOffboards,
     };
   }
 }

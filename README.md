@@ -80,7 +80,7 @@ make verify ENV=pilot
 | Option | Default (`multi_device` / `pilot`) | Private or HA (`internal_vpc` / `ha_prod`) |
 | :--- | :--- | :--- |
 | Ingress (`MODE`) | `multi_device`: Public `*.run.app` Cloud Run HTTPS with virtual keys and optional Cloud Run IAP; no VPN or custom CA needed | `internal_vpc`: `INGRESS_TRAFFIC_INTERNAL_ONLY` behind a Regional Internal HTTPS ALB (`*.corp.internal`) for VPN or Interconnect access |
-| Sizing (`SIZING`) | `pilot`: Zonal Cloud SQL (`db-custom-2-7680`), 1 GiB Basic Redis, 30-day SOC retention | `ha_prod`: Regional HA Cloud SQL (`db-custom-4-15360`) with deletion protection, 4 GiB Standard HA Redis, 90-day SOC retention, `OIDC_ENFORCE=true` |
+| Sizing (`SIZING`) | `pilot`: Zonal Cloud SQL (`db-custom-2-7680`), 1 GiB Basic Redis, 30-day SOC retention (`OIDC_ENFORCE=true` by default for `gcp_identity` and `oidc_sso`) | `ha_prod`: Regional HA Cloud SQL (`db-custom-4-15360`) with deletion protection, 4 GiB Standard HA Redis, 90-day SOC retention, `OIDC_ENFORCE=true` |
 
 See [Infrastructure and Security](docs/infrastructure.md#sizing-profiles-ingress-modes-and-org-policies) for custom domains, Cloud Armor, and GCP organization policy compatibility.
 

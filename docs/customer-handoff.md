@@ -118,13 +118,13 @@ If using Google Cloud Identity, assign **Groups Reader** to the printed `Control
 
 ### Step 3 — Live 5-minute customer walkthrough
 
-1. **Identity & RBAC:** Show live synced IdP groups and role mappings in **Identity & Access**; confirm `finops_viewer` sees FinOps + CSV export with zero SOC prompt visibility and zero mutation buttons, while `developer` is locked to **Dev Portal**.
-2. **Workstation onboarding:** Mint a 7-day virtual key in **Dev Portal**, run `client/setup/setup_laptop_unix.sh` (or `.ps1`), and execute `agy models` plus a live prompt through `gemini-4-hydrogen`.
-3. **Progressive budget governance:** Lower a test user's monthly cap in **Budget Hierarchy** to trigger 90% auto-downgrade (`gemini-4-neon` -> `gemini-4-hydrogen`, `X-AGY-Budget-Action: downgraded`), then 100% hard stop (`HTTP 429` with `/topup` link), then approve a top-up in **Top-Up Approvals** and confirm immediate unlock.
+1. **Identity & RBAC:** Show live synced IdP groups and role mappings in **Access → Identity & SSO**; confirm `finops_viewer` sees FinOps + CSV export with zero SOC prompt visibility and zero mutation buttons, while `developer` is locked to **My Workspace**.
+2. **Workstation onboarding:** Mint a 7-day virtual key in **My Workspace**, run `client/setup/setup_laptop_unix.sh` (or `.ps1`), and execute `agy models` plus a live prompt through `gemini-4-hydrogen`.
+3. **Progressive budget governance:** Lower a test user's monthly cap in **Budgets → People** (or **Budgets → Structure**) to trigger 90% auto-downgrade (`gemini-4-neon` -> `gemini-4-hydrogen`, `X-AGY-Budget-Action: downgraded`), then 100% hard stop (`HTTP 429` with `/?mode=portal&action=topup` link), then approve a top-up in **Budgets → Approvals** and confirm immediate unlock.
 4. **Model Armor SDP & Split-Plane BigQuery:**
-   - Send a prompt containing synthetic SSN `123-45-6780` -> show `[US_SOCIAL_SECURITY_NUMBER]` highlighted in **Observability & Audit > SOC Prompt Audit**.
+   - Send a prompt containing synthetic SSN `123-45-6780` -> show `[US_SOCIAL_SECURITY_NUMBER]` highlighted in **Access → Audit & Traces → SOC Prompt Audit**.
    - Send a prompt-injection attempt -> show fail-closed `HTTP 400` and `[BLOCKED_BY_MODEL_ARMOR:...]` badge in SOC Audit.
-   - Switch to **FinOps Ledger** -> verify zero prompt text exists in Plane A and click **Export CSV** for Finance chargeback.
+   - Switch to **FinOps Ledger** -> verify zero prompt text exists in Plane A and click **Export CSV** for Finance chargeback (or inspect **Admin Changes** for every policy mutation).
 
 ### Step 4 — Clean teardown after POV
 

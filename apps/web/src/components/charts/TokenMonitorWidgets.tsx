@@ -294,8 +294,11 @@ export function TokenAnatomyHeroCard({
               </p>
             </div>
             <div>
-              <p className="text-[11px] font-medium tracking-wide text-muted uppercase">
-                Active time
+              <p
+                className="text-[11px] font-medium tracking-wide text-muted uppercase"
+                title="Sum of settled model inference latency across requests in this window"
+              >
+                Model response time
               </p>
               <p className="mt-0.5 text-[19px] font-semibold text-ink tabular-nums">
                 {formatActiveDuration(engagement?.activeTimeMs ?? 0)}
@@ -393,13 +396,13 @@ export function LiveVelocityCard({ velocity }: { velocity?: TokenVelocitySummary
     <article className="flex flex-col justify-between rounded-xl border border-line bg-card p-6 shadow-[0_2px_8px_rgb(2_6_23/0.05)]">
       <div>
         <div className="flex items-center justify-between gap-2">
-          <h3 className="text-[14px] font-semibold text-ink">Token velocity</h3>
+          <h3 className="text-[14px] font-semibold text-ink">Generation speed</h3>
           <button
             type="button"
             onClick={() => setUnit((u) => (u === 'tps' ? 'tpm' : 'tps'))}
             className="rounded-md border border-line bg-paper px-2 py-0.5 text-[11px] font-medium text-mid transition-colors hover:border-blue-3 hover:text-ink"
           >
-            {unit === 'tps' ? 'Switch to TPM' : 'Switch to tok/s'}
+            {unit === 'tps' ? 'Switch to tok/gen-min' : 'Switch to tok/s'}
           </button>
         </div>
 
@@ -408,19 +411,19 @@ export function LiveVelocityCard({ velocity }: { velocity?: TokenVelocitySummary
             type="button"
             onClick={() => setUnit((u) => (u === 'tps' ? 'tpm' : 'tps'))}
             className="group text-left"
-            title="Click to toggle between output tok/s and total tokens/min (computed from exact additive latency sums)"
+            title="Model generation throughput computed over active inference time (distinct from wall-clock TPM rate limits)"
           >
             <div className="flex items-baseline gap-1.5">
               <span className="text-[32px] leading-none font-bold tracking-[-0.03em] text-ink tabular-nums group-hover:text-blue-5">
                 {unit === 'tps' ? tps.toFixed(1) : formatCompactNumber(tpm)}
               </span>
               <span className="text-[13px] font-medium text-mid">
-                {unit === 'tps' ? 'tok/s' : 'tok/min'}
+                {unit === 'tps' ? 'tok/s' : 'tok/gen-min'}
               </span>
             </div>
             <p className="mt-1.5 text-[12px] text-mid tabular-nums">
               {unit === 'tps'
-                ? `${formatCompactNumber(tpm)} total tok/min`
+                ? `${formatCompactNumber(tpm)} tok/gen-min`
                 : `${tps.toFixed(1)} output tok/s`}
               {velocity && velocity.timedRequests > 0
                 ? ` · ${formatCompactNumber(velocity.timedRequests)} timed req`
@@ -477,7 +480,7 @@ export function LiveVelocityCard({ velocity }: { velocity?: TokenVelocitySummary
                 <span className="shrink-0 font-mono text-[12px] font-medium text-mid tabular-nums">
                   {unit === 'tps'
                     ? `${m.outputTokPerSec.toFixed(1)} tok/s`
-                    : `${formatCompactNumber(m.totalTokPerMin)} TPM`}
+                    : `${formatCompactNumber(m.totalTokPerMin)} tok/gen-min`}
                 </span>
               </li>
             ))}
@@ -506,12 +509,14 @@ export function ActivityHeatmapPanel({
   velocity,
   cacheHitRatePct = 0,
   authMethodBreakdown = [],
+  timezone = 'UTC',
 }: {
   days?: ActivityHeatmapDay[];
   engagement?: ActivityEngagementSummary;
   velocity?: TokenVelocitySummary;
   cacheHitRatePct?: number;
   authMethodBreakdown?: AuthMethodBreakdownRow[];
+  timezone?: string;
 }) {
   const [metric, setMetric] = useState<'tokens' | 'cost'>('tokens');
   const [hovered, setHovered] = useState<ActivityHeatmapDay | null>(null);
@@ -562,7 +567,7 @@ export function ActivityHeatmapPanel({
           <p className="mt-0.5 text-[12.5px] text-mid">
             {hovered
               ? `${hovered.date} · ${formatFullInt(hovered.tokens)} tokens · ${formatUsd(hovered.costUsd, 2)} · ${formatFullInt(hovered.requests)} req`
-              : 'Rolling UTC daily intensity across active Vertex AI PAYG telemetry sources'}
+              : `Rolling daily intensity (${timezone}) across active Vertex AI PAYG telemetry sources`}
           </p>
         </div>
 
@@ -747,9 +752,11 @@ export function ActivityHeatmapPanel({
 export function TrendsBarOrKlinePanel({
   dailySeries = [],
   dailyLedger = [],
+  timezone = 'UTC',
 }: {
   dailySeries?: DailyUsagePoint[];
   dailyLedger?: DailyLedgerRow[];
+  timezone?: string;
 }) {
   const [chartMode, setChartMode] = useState<'bars' | 'kline'>('bars');
   const [metric, setMetric] = useState<'tokens' | 'cost'>('tokens');
@@ -817,6 +824,10 @@ export function TrendsBarOrKlinePanel({
   );
   const maxCandle = Math.max(1, ...candles.map((c) => c.high));
 
+  const canShowKline = seriesData.length >= 3;
+  const effectiveChartMode: 'bars' | 'kline' =
+    chartMode === 'kline' && canShowKline ? 'kline' : 'bars';
+
   const recentLedger = useMemo(() => [...dailyLedger].reverse().slice(0, 14), [dailyLedger]);
 
   return (
@@ -825,10 +836,12 @@ export function TrendsBarOrKlinePanel({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-[16px] font-semibold text-ink">
-              {chartMode === 'bars' ? 'Daily consumption trend' : 'Burn-rate volatility (K-Line OHLC)'}
+              {effectiveChartMode === 'bars'
+                ? 'Daily consumption trend'
+                : 'Burn-rate volatility (K-Line OHLC)'}
             </h3>
             <p className="mt-0.5 text-[12.5px] text-mid">
-              {chartMode === 'bars'
+              {effectiveChartMode === 'bars'
                 ? stackBy === 'token_type'
                   ? 'Stacked by input, cached read, output, and thinking tokens'
                   : 'Stacked by Gateway PAYG vs Direct Vertex AI PAYG (WIF / Cloud Identity)'
@@ -843,17 +856,19 @@ export function TrendsBarOrKlinePanel({
                 onClick={() => setChartMode('bars')}
                 className={cn(
                   'rounded-md px-2.5 py-1 transition-colors',
-                  chartMode === 'bars' ? 'bg-card text-ink shadow-xs' : 'text-mid hover:text-ink',
+                  effectiveChartMode === 'bars' ? 'bg-card text-ink shadow-xs' : 'text-mid hover:text-ink',
                 )}
               >
                 Bars
               </button>
               <button
                 type="button"
+                disabled={!canShowKline}
+                title={canShowKline ? 'View OHLC volatility candles' : 'Requires at least 3 days of data'}
                 onClick={() => setChartMode('kline')}
                 className={cn(
-                  'rounded-md px-2.5 py-1 transition-colors',
-                  chartMode === 'kline' ? 'bg-card text-ink shadow-xs' : 'text-mid hover:text-ink',
+                  'rounded-md px-2.5 py-1 transition-colors disabled:cursor-not-allowed disabled:opacity-45',
+                  effectiveChartMode === 'kline' ? 'bg-card text-ink shadow-xs' : 'text-mid hover:text-ink',
                 )}
               >
                 K-Line
@@ -883,7 +898,7 @@ export function TrendsBarOrKlinePanel({
               </button>
             </div>
 
-            {chartMode === 'bars' ? (
+            {effectiveChartMode === 'bars' ? (
               <div className="flex items-center gap-0.5 rounded-lg bg-well p-0.5">
                 <button
                   type="button"
@@ -915,7 +930,7 @@ export function TrendsBarOrKlinePanel({
           <div className="mt-6 flex h-[180px] items-center justify-center rounded-lg border border-dashed border-line bg-paper text-[13px] text-muted">
             No consumption recorded for this scope and source yet.
           </div>
-        ) : chartMode === 'bars' ? (
+        ) : effectiveChartMode === 'bars' ? (
           <div className="mt-5">
             <div className="flex h-[188px] items-end gap-1.5 border-b border-line pb-1">
               {seriesData.map((d) => {
@@ -953,7 +968,7 @@ export function TrendsBarOrKlinePanel({
                     className="group flex h-full flex-1 flex-col justify-end"
                   >
                     <div
-                      className="flex w-full flex-col-reverse overflow-hidden rounded-t-[6px] transition-opacity group-hover:opacity-85"
+                      className="mx-auto flex w-full max-w-[56px] flex-col-reverse overflow-hidden rounded-t-[6px] transition-opacity group-hover:opacity-85"
                       style={{ height: `${totalPct}%` }}
                     >
                       {parts.map((p) =>
@@ -1035,7 +1050,7 @@ export function TrendsBarOrKlinePanel({
 
         {/* Compact Legend */}
         <div className="mt-3 flex flex-wrap items-center gap-4 text-[11.5px] text-mid">
-          {chartMode === 'kline' ? (
+          {effectiveChartMode === 'kline' ? (
             <>
               <span className="inline-flex items-center gap-1.5">
                 <span className="size-2.5 rounded-[3px] bg-blue-4" />
@@ -1098,7 +1113,7 @@ export function TrendsBarOrKlinePanel({
             <table className="w-full text-left text-[13px]">
               <thead className="border-b border-line bg-paper text-[11.5px] font-medium text-muted">
                 <tr>
-                  <th className="px-6 py-2.5">Date (UTC)</th>
+                  <th className="px-6 py-2.5">Date ({timezone})</th>
                   <th className="px-4 py-2.5">Top model</th>
                   <th className="px-4 py-2.5">Primary source</th>
                   <th className="px-4 py-2.5 text-right">Requests</th>

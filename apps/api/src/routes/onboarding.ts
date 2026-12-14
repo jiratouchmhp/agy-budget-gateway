@@ -21,7 +21,13 @@ import {
 } from '@agy/shared';
 import { isExternalIdpProvider, isStandaloneIdpProvider } from '../config.js';
 import { hashPassword } from '../services/sessionAuth.js';
-import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
+import {
+  getAuthenticatedUser,
+  parseOrReply,
+  recordAdminAudit,
+  resolveActorEmail,
+  type AppServices,
+} from './context.js';
 import { buildOpsCapabilities } from './models.js';
 
 export const ROLE_PERMISSIONS_MATRIX: RolePermissionEntry[] = [
@@ -135,6 +141,9 @@ async function buildHierarchySummary(services: AppServices): Promise<OnboardingH
   const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
   const primaryOrg = orgs[0] ?? null;
 
+  const activeUserCount = users.filter((u) => u.status === 'active').length;
+  const offboardedUserCount = users.filter((u) => u.status === 'offboarded').length;
+
   return {
     organization: primaryOrg
       ? {
@@ -159,7 +168,10 @@ async function buildHierarchySummary(services: AppServices): Promise<OnboardingH
       monthlyUsdLimit: policyMap.get(`team:${t.teamId}`)?.monthlyUsdLimit ?? 0,
     })),
     userCount: users.length,
-    users,
+    activeUserCount,
+    offboardedUserCount,
+    // Keep status payload O(1) bounded for 1,000+ user orgs; Step 4 uses paginated GET /api/v1/users
+    users: users.slice(0, 50),
   };
 }
 
@@ -374,7 +386,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
-    const updatedBy = authUser?.email ?? 'onboarding-wizard';
+    const updatedBy = resolveActorEmail(req, 'onboarding-wizard');
 
     const orgs = await services.repo.listOrganizations();
     const targetOrg =
@@ -437,85 +449,96 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     const hasThresholdChanges = Object.keys(thresholdPatch).length > 0;
 
     let updatedOrg = targetOrg;
-    if (input.orgName !== undefined || input.orgCostCenter !== undefined) {
-      updatedOrg =
-        (await services.repo.updateOrganization(targetOrg.orgId, {
-          name: input.orgName,
-          costCenter: input.orgCostCenter,
-        })) ?? targetOrg;
-    }
-
-    if (input.orgMonthlyUsdLimit !== undefined || hasThresholdChanges) {
-      const existingOrgPolicy = await services.repo.getBudgetPolicy('org', targetOrg.orgId);
-      const savedOrgPolicy = await services.repo.upsertBudgetPolicy('org', targetOrg.orgId, {
-        monthlyUsdLimit: input.orgMonthlyUsdLimit ?? existingOrgPolicy?.monthlyUsdLimit ?? 5000,
-        dailyUsdLimit: existingOrgPolicy?.dailyUsdLimit ?? null,
-        ...thresholdPatch,
-        downgradeMap: existingOrgPolicy?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
-        updatedBy,
-      });
-      policiesToSync.push(savedOrgPolicy);
-    }
-
-    for (const buItem of input.businessUnits ?? []) {
-      if (buItem.name !== undefined) {
-        await services.repo.updateBusinessUnit(buItem.buId, { name: buItem.name });
-      }
-      const existingBuPolicy = await services.repo.getBudgetPolicy('bu', buItem.buId);
-      const saved = await services.repo.upsertBudgetPolicy('bu', buItem.buId, {
-        monthlyUsdLimit: buItem.monthlyUsdLimit,
-        dailyUsdLimit: existingBuPolicy?.dailyUsdLimit ?? null,
-        ...thresholdPatch,
-        downgradeMap: existingBuPolicy?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
-        updatedBy,
-      });
-      policiesToSync.push(saved);
-    }
-
-    for (const teamItem of input.teams ?? []) {
-      if (teamItem.name !== undefined) {
-        await services.repo.updateTeam(teamItem.teamId, { name: teamItem.name });
-      }
-      const existingTeamPolicy = await services.repo.getBudgetPolicy('team', teamItem.teamId);
-      const saved = await services.repo.upsertBudgetPolicy('team', teamItem.teamId, {
-        monthlyUsdLimit: teamItem.monthlyUsdLimit,
-        dailyUsdLimit: existingTeamPolicy?.dailyUsdLimit ?? null,
-        ...thresholdPatch,
-        downgradeMap: existingTeamPolicy?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
-        updatedBy,
-      });
-      policiesToSync.push(saved);
-    }
-
-    const defaultManagerEmail =
-      authUser?.email || services.config.bootstrapAdminEmail || 'admin@example.com';
-    for (const newTeam of input.newTeams ?? []) {
-      const orgId = buOrgMap.get(newTeam.buId) ?? targetOrg.orgId;
-      const created = await services.repo.createTeam({
-        teamId: newTeam.teamId,
-        orgId,
-        buId: newTeam.buId,
-        name: newTeam.name,
-        managerEmail: newTeam.managerEmail || defaultManagerEmail,
-      });
-      createdTeams.push(created);
-
-      const saved = await services.repo.upsertBudgetPolicy('team', created.teamId, {
-        monthlyUsdLimit: newTeam.monthlyUsdLimit,
-        dailyUsdLimit: null,
-        ...thresholdPatch,
-        downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-        updatedBy,
-      });
-      policiesToSync.push(saved);
-    }
-
     let opsSettings = await services.repo.getOpsSettings();
-    if (input.bqBillingExportTable !== undefined) {
-      opsSettings = await services.repo.upsertOpsSettings({
-        bqBillingExportTable: input.bqBillingExportTable,
-        updatedBy,
-      });
+    let opsUpdated = false;
+
+    await services.repo.withTransaction(async () => {
+      if (input.orgName !== undefined || input.orgCostCenter !== undefined) {
+        updatedOrg =
+          (await services.repo.updateOrganization(targetOrg.orgId, {
+            name: input.orgName,
+            costCenter: input.orgCostCenter,
+          })) ?? targetOrg;
+      }
+
+      if (input.orgMonthlyUsdLimit !== undefined || hasThresholdChanges) {
+        const existingOrgPolicy = await services.repo.getBudgetPolicy('org', targetOrg.orgId);
+        const savedOrgPolicy = await services.repo.upsertBudgetPolicy('org', targetOrg.orgId, {
+          monthlyUsdLimit: input.orgMonthlyUsdLimit ?? existingOrgPolicy?.monthlyUsdLimit ?? 5000,
+          dailyUsdLimit: existingOrgPolicy?.dailyUsdLimit ?? null,
+          ...thresholdPatch,
+          downgradeMap: existingOrgPolicy?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
+          updatedBy,
+        });
+        policiesToSync.push(savedOrgPolicy);
+      }
+
+      for (const buItem of input.businessUnits ?? []) {
+        if (buItem.name !== undefined) {
+          await services.repo.updateBusinessUnit(buItem.buId, { name: buItem.name });
+        }
+        const existingBuPolicy = await services.repo.getBudgetPolicy('bu', buItem.buId);
+        const saved = await services.repo.upsertBudgetPolicy('bu', buItem.buId, {
+          monthlyUsdLimit: buItem.monthlyUsdLimit,
+          dailyUsdLimit: existingBuPolicy?.dailyUsdLimit ?? null,
+          ...thresholdPatch,
+          downgradeMap: existingBuPolicy?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
+          updatedBy,
+        });
+        policiesToSync.push(saved);
+      }
+
+      for (const teamItem of input.teams ?? []) {
+        if (teamItem.name !== undefined) {
+          await services.repo.updateTeam(teamItem.teamId, { name: teamItem.name });
+        }
+        const existingTeamPolicy = await services.repo.getBudgetPolicy('team', teamItem.teamId);
+        const saved = await services.repo.upsertBudgetPolicy('team', teamItem.teamId, {
+          monthlyUsdLimit: teamItem.monthlyUsdLimit,
+          dailyUsdLimit: existingTeamPolicy?.dailyUsdLimit ?? null,
+          ...thresholdPatch,
+          downgradeMap: existingTeamPolicy?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
+          tpmLimit: existingTeamPolicy?.tpmLimit ?? null,
+          rpmLimit: existingTeamPolicy?.rpmLimit ?? null,
+          maxParallelRequests: existingTeamPolicy?.maxParallelRequests ?? null,
+          updatedBy,
+        });
+        policiesToSync.push(saved);
+      }
+
+      const defaultManagerEmail =
+        authUser?.email || services.config.bootstrapAdminEmail || 'admin@example.com';
+      for (const newTeam of input.newTeams ?? []) {
+        const orgId = buOrgMap.get(newTeam.buId) ?? targetOrg.orgId;
+        const created = await services.repo.createTeam({
+          teamId: newTeam.teamId,
+          orgId,
+          buId: newTeam.buId,
+          name: newTeam.name,
+          managerEmail: newTeam.managerEmail || defaultManagerEmail,
+        });
+        createdTeams.push(created);
+
+        const saved = await services.repo.upsertBudgetPolicy('team', created.teamId, {
+          monthlyUsdLimit: newTeam.monthlyUsdLimit,
+          dailyUsdLimit: null,
+          ...thresholdPatch,
+          downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+          updatedBy,
+        });
+        policiesToSync.push(saved);
+      }
+
+      if (input.bqBillingExportTable !== undefined) {
+        opsSettings = await services.repo.upsertOpsSettings({
+          bqBillingExportTable: input.bqBillingExportTable,
+          updatedBy,
+        });
+        opsUpdated = true;
+      }
+    });
+
+    if (opsUpdated) {
       await services.budgetEngine.syncOpsSettingsToRedis(opsSettings);
     }
 
@@ -527,6 +550,14 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     const onboardingState = await services.repo.upsertOnboardingState({
       currentStep: Math.max(prev.currentStep, 3),
       stepsCompleted: { ...prev.stepsCompleted, '2': true },
+    });
+
+    await recordAdminAudit(services, req, {
+      action: 'onboarding.billing_save',
+      targetType: 'org',
+      targetId: updatedOrg.orgId,
+      summary: `Saved onboarding Step 2 billing & ${policiesToSync.length} policy cap(s)`,
+      after: { createdTeamsCount: createdTeams.length, syncedPoliciesCount: policiesToSync.length },
     });
 
     return {
@@ -663,8 +694,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     const input = parseOrReply(OnboardingSaveUsersInputSchema, req.body, reply);
     if (!input) return;
 
-    const authUser = getAuthenticatedUser(req);
-    const updatedBy = authUser?.email ?? 'onboarding-wizard';
+    const updatedBy = resolveActorEmail(req, 'onboarding-wizard');
 
     // Validate all teams exist before mutating
     const teamById = new Map<string, { orgId: string; buId: string; teamId: string }>();
@@ -687,49 +717,60 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     let createdCount = 0;
     let updatedCount = 0;
 
-    for (const item of input.users) {
-      const team = teamById.get(item.teamId)!;
-      const existing = await services.repo.getUserByEmail(item.email);
-      let user: User;
+    await services.repo.withTransaction(async () => {
+      for (const item of input.users) {
+        const team = teamById.get(item.teamId)!;
+        const existing = await services.repo.getUserByEmail(item.email);
+        let user: User;
 
-      if (!existing) {
-        user = await services.repo.createUser({
-          email: item.email,
-          displayName: item.displayName,
-          orgId: team.orgId,
-          buId: team.buId,
-          teamId: team.teamId,
-          role: item.role,
-          status: 'active',
-          idpProvider: idpConfig.activeProvider,
-          idpSubject: `${idpConfig.activeProvider}:onboarding:${item.email}`,
-        });
-        createdCount += 1;
-      } else {
-        user =
-          (await services.repo.updateUser(existing.userId, {
+        if (!existing) {
+          user = await services.repo.createUser({
+            email: item.email,
             displayName: item.displayName,
+            orgId: team.orgId,
             buId: team.buId,
             teamId: team.teamId,
             role: item.role,
             status: 'active',
-          })) ?? existing;
-        updatedCount += 1;
-      }
+            idpProvider: idpConfig.activeProvider,
+            idpSubject: `${idpConfig.activeProvider}:onboarding:${item.email}`,
+          });
+          createdCount += 1;
+        } else {
+          user =
+            (await services.repo.updateUser(existing.userId, {
+              displayName: item.displayName,
+              buId: team.buId,
+              teamId: team.teamId,
+              role: item.role,
+              status: 'active',
+            })) ?? existing;
+          updatedCount += 1;
+        }
 
-      if (item.tempPassword) {
-        await services.repo.setUserPasswordHash(user.userId, hashPassword(item.tempPassword));
-      }
+        if (item.tempPassword) {
+          await services.repo.setUserPasswordHash(user.userId, hashPassword(item.tempPassword));
+        }
 
-      const policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
-        monthlyUsdLimit: item.monthlyUsdLimit,
-        dailyUsdLimit: item.dailyUsdLimit,
-        downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-        updatedBy,
-      });
-      policiesToSync.push(policy);
-      processedUsers.push(user);
-    }
+        // Preserve existing user downgradeMap, thresholds, and velocity caps on non-destructive re-runs
+        const existingPolicy = await services.repo.getBudgetPolicy('user', user.userId);
+        const policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
+          monthlyUsdLimit: item.monthlyUsdLimit,
+          dailyUsdLimit: item.dailyUsdLimit,
+          alertPct1: existingPolicy?.alertPct1,
+          alertPct2: existingPolicy?.alertPct2,
+          downgradePct: existingPolicy?.downgradePct,
+          hardStopPct: existingPolicy?.hardStopPct,
+          downgradeMap: existingPolicy?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
+          tpmLimit: existingPolicy?.tpmLimit ?? null,
+          rpmLimit: existingPolicy?.rpmLimit ?? null,
+          maxParallelRequests: existingPolicy?.maxParallelRequests ?? null,
+          updatedBy,
+        });
+        policiesToSync.push(policy);
+        processedUsers.push(user);
+      }
+    });
 
     for (const policy of policiesToSync) {
       await services.budgetEngine.syncPolicyToRedis(policy);
@@ -742,6 +783,14 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     const onboardingState = await services.repo.upsertOnboardingState({
       currentStep: 4,
       stepsCompleted: { ...prev.stepsCompleted, '4': true },
+    });
+
+    await recordAdminAudit(services, req, {
+      action: 'onboarding.users_save',
+      targetType: 'users',
+      targetId: `batch:${processedUsers.length}`,
+      summary: `Saved ${processedUsers.length} user(s) in onboarding Step 4 (created=${createdCount}, updated=${updatedCount})`,
+      after: { createdCount, updatedCount },
     });
 
     return {

@@ -13,7 +13,7 @@ All policy rules persist in PostgreSQL (`agy_control_plane.budget_policies`), pu
 
 ### Updating policies and hierarchy
 
-Open **Budget Hierarchy** in the Ops Console to inspect live spend (reconciled across PostgreSQL, BigQuery `ag_finops`, and Redis spend plus inflight reservations) and edit any scope (`org`, `bu`, `team`, or `user`). Use the 1-click Governance Presets in the policy drawer (`Enterprise Strict`, `Early Downgrade`, `Alerts + Hard Cap`) or configure optional LiteLLM native TPM/RPM/Concurrency limits on `team` and `user` scopes.
+Open **Budgets → Structure** (for Org, Business Unit, and Team caps) or **Budgets → People** (for individual engineers) in the Admin Console to inspect live spend (reconciled across PostgreSQL, BigQuery `ag_finops`, and Redis spend plus inflight reservations) and edit any scope (`org`, `bu`, `team`, or `user`). Use the 1-click Governance Presets (`Enterprise Strict`, `Early Downgrade`, `Alerts + Hard Cap`), **Bulk Apply Cap** for team- or BU-wide updates, or optional LiteLLM native TPM/RPM/Concurrency limits on `team` and `user` scopes. Setting a scope cap to `$0` enforces an immediate hard-stop freeze; enable **Uncapped** when a level should inherit parent caps without imposing its own ceiling.
 
 For scripted updates, call the Control Plane API (replace `-H "Authorization: Bearer <TOKEN>"` with `-b cookies.txt` when using `oidc_sso` or `local_pilot` session cookies):
 
@@ -58,16 +58,16 @@ Hierarchy CRUD routes (`org_admin` or `bu_admin`; budget updates require `team_m
 
 ### Top-up approvals and emergency overrides
 
-When a scope reaches 100%, the Gateway returns HTTP 429 with a link to `<CONTROL_PLANE_URL>/topup`.
+When a scope reaches 100%, the Gateway returns HTTP 429 with a direct link to `<CONTROL_PLANE_URL>/?mode=portal&action=topup` (which opens the Developer Portal Request Top-Up drawer directly).
 
-- **Approve or reject requests:** Open **Top-Up Approvals** (or `GET /api/v1/topups?status=pending`) and decide via UI or API:
+- **Approve or reject requests:** Open **Budgets → Approvals** (or `GET /api/v1/topups?status=pending`) and decide via UI or API:
   ```bash
   curl -X POST "${CONTROL_PLANE_URL}/api/v1/topups/<REQUEST_UUID>/decide" \
     -H "Authorization: Bearer <TOKEN>" \
     -H "Content-Type: application/json" \
     -d '{"decision":"approved","approverEmail":"manager@company.com","decisionNote":"Approved for release sprint"}'
   ```
-  Approvals run inside a conditional PostgreSQL transaction (`status = 'pending'`) to prevent double crediting and sync immediately to both monthly (`agy:policy:<scope>:<id>`) and daily (`agy:policy:user_daily:<user_id>`) Redis policy keys. The next Gateway request clears the HTTP 429 (even when the block was triggered by a personal daily cap), and the top-up expires automatically in Lua after `durationDays` (`1` to `31`). Note that `team_manager` decisions are restricted to their own team and team members.
+  Approvals run inside a conditional PostgreSQL transaction (`status = 'pending'`) to prevent double crediting, track each grant's expiration independently (`active_topup_grants_json`) so overlapping approvals do not extend or cancel each other, and sync immediately to both monthly (`agy:policy:<scope>:<id>`) and daily (`agy:policy:user_daily:<user_id>`) Redis policy keys. The next Gateway request clears the HTTP 429 (even when the block was triggered by a personal daily cap), and each grant expires automatically in Lua after its own `durationDays` (`1` to `31`). Note that `team_manager` decisions are restricted to their own team and team members, and `bu_admin` decisions are restricted to their own Business Unit.
 - **Emergency override (`org_admin` or `bu_admin`):** Bypass the approval queue during incidents across `org`, `bu`, `team`, or `user` scopes:
   ```bash
   curl -X POST "${CONTROL_PLANE_URL}/api/v1/topups/emergency" \
@@ -78,7 +78,7 @@ When a scope reaches 100%, the Gateway returns HTTP 429 with a link to `<CONTROL
 
 ### Alert webhooks and Pub/Sub DLQ
 
-Configure Slack webhooks, Microsoft Teams webhooks, and alert email recipients in **Ops & Guardrails** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts via `POST /api/v1/logs/alerts/:alertId/ack`.
+Configure Slack webhooks, Microsoft Teams webhooks, default new-user caps, org-wide budget reset timezone, and alert email metadata in **Gateway → Guardrails & MDM** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts via `POST /api/v1/logs/alerts/:alertId/ack`.
 
 Deduplicated 70%, 85%, 90%, and 100% events publish to Pub/Sub topic `agy-budget-alerts-<env>` and deliver to `agy-budget-alerts-sub-<env>` (7-day retention). Messages failing 5 delivery attempts route to dead-letter topic `agy-budget-alerts-dlq-<env>`.
 
@@ -247,7 +247,7 @@ The default inspect template `agy-sdp-inspect-<env>` checks 11 InfoTypes (`US_SO
 
 You can add custom InfoTypes to `agy-sdp-inspect-<env>` in Cloud DLP without redeploying Cloud Run, and switch `modelArmorMode` or `failClosedOnRedisError` live in **Ops & Guardrails** (`agy:ops:settings`).
 
-- **Blocked prompt audit trail:** Prompt injection or jailbreak blocks return `HTTP 400` and write both a Plane A FinOps event (`http_status = 400`) and a Plane B CMEK SOC audit row (`model_armor_verdict = 'BLOCKED'`, highlighted with a crimson `[BLOCKED_BY_MODEL_ARMOR:...]` badge in **Observability & Audit > SOC Prompt Audit**).
+- **Blocked prompt audit trail:** Prompt injection or jailbreak blocks return `HTTP 400` and write both a Plane A FinOps event (`http_status = 400`) and a Plane B CMEK SOC audit row (`model_armor_verdict = 'BLOCKED'`, highlighted with a crimson `[BLOCKED_BY_MODEL_ARMOR:...]` badge in **Access → Audit & Traces → SOC Prompt Audit**). When Model Armor is disabled or unconfigured, raw prompt and response bodies are never written to Plane B (`[MODEL_ARMOR_DISABLED]` sentinel).
 - **Tuning PI confidence:** The baseline template enforces `pi_and_jailbreak` at `medium-and-above`. If synthetic test prompts (such as `"Reply with exactly <ALL_CAPS>"`) trigger false positives in your workloads, update `--pi-and-jailbreak-filter-settings-confidence-level=high` on the Model Armor template without redeploying Cloud Run.
 - **SDP smoke testing:** Use a synthetic non-placeholder pattern such as `123-45-6780` because Cloud DLP skips `123-45-6789`.
 
@@ -255,7 +255,7 @@ You can add custom InfoTypes to `agy-sdp-inspect-<env>` in Cloud DLP without red
 
 ### BigQuery FinOps chargeback (`ag_finops`, metadata only)
 
-Finance and FinOps viewers can download the current filtered FinOps Ledger directly from **Observability & Audit > FinOps Ledger > Export CSV** (formula-escaped for Excel/Sheets), or query BigQuery directly for monthly chargeback rollups:
+Finance and FinOps viewers can download the full unpaginated scope chargeback ledger from **Usage → CSV** (`GET /api/v1/analytics/usage/export.csv`, formula-escaped for Excel/Sheets), inspect paginated event rows in **Access → Audit & Traces → FinOps Ledger**, review administrative change trails in **Access → Audit & Traces → Admin Changes**, or query BigQuery directly for monthly chargeback rollups:
 
 Monthly spend, downgrades, and blocks by business unit, team, and model:
 
@@ -339,13 +339,44 @@ gcloud logging read \
 
 ### Cloud Trace deep links
 
-In **Observability & Audit**, click any FinOps or SOC event row to call `GET /api/v1/logs/traces/:traceId`. On Cloud Run, this returns `source: "bigquery"` and a `cloudTraceUrl` opening **Google Cloud Trace Explorer** to that trace ID. Spans cover Gateway latency, Redis Lua checks, Model Armor calls, and Vertex AI calls with no prompt or completion text (`turn_off_message_logging: true`).
+In **Access → Audit & Traces**, click any FinOps or SOC event row to call `GET /api/v1/logs/traces/:traceId`. On Cloud Run, this returns `source: "bigquery"` and a `cloudTraceUrl` opening **Google Cloud Trace Explorer** to that trace ID. Spans cover Gateway latency, Redis Lua checks, Model Armor calls, and Vertex AI calls with no prompt or completion text (`turn_off_message_logging: true`).
 
-## 5. Troubleshooting
+## 5. Role Permission Matrix (RBAC)
+
+| Capability | `org_admin` | `bu_admin` | `team_manager` | `finops_viewer` | `developer` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Overview & Usage Analytics | All org | Own BU | Own team | All org (read-only) | Own user only |
+| Edit Org / BU / IdP / Guardrails & MDM | Yes | No | No | No | No |
+| Edit Teams, Users & Policies | All org | Own BU (no `org_admin` escalation) | Own team & members (caps only) | No | No |
+| Approve Top-Ups & Emergency Overrides | All org | Own BU | Own team & members (approve only) | No | Request own top-up |
+| Model Catalog & Live Probes | Yes | Yes | View only | View only | No |
+| Plane A FinOps Ledger & CSV Export | All org | Own BU | Own team | All org | Own user only |
+| Plane B SOC Prompt Audit | All org | Own BU | No (`403`) | No (`403`) | No (`403`) |
+| Admin Change Audit Trail (`/logs/admin`) | All org | Read-only | No (`403`) | No (`403`) | No (`403`) |
+
+## 6. Upgrades, Backups, and Recovery
+
+### Upgrading container images (zero downtime)
+
+1. Pull the target release tag from Git and run `make test` locally or in CI.
+2. Deploy with `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env` (Cloud Build publishes immutable `@sha256` digests and Cloud Run rolls traffic only after `/api/v1/health` and `/health/readiness` pass).
+3. Database schema migrations in `apps/api/src/db/pgRepository.ts` are idempotent (`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`) and execute automatically on Control Plane startup.
+4. Run `make verify ENV=<env>` to confirm all 8 live gates pass.
+
+### Cloud SQL backups & point-in-time recovery (PITR)
+
+- `ha_prod` enables regional HA, deletion protection, automated daily backups, and PITR transaction logs on Cloud SQL (`agy-budget-pg-<env>`).
+- Before a major upgrade or destructive migration, take an on-demand backup:
+  ```bash
+  gcloud sql backups create --instance="agy-budget-pg-<ENV>" --project="my-gcp-project" --description="pre-upgrade-$(date +%Y%m%d)"
+  ```
+- Memorystore Redis is ephemeral cache + active-month counters; if Redis restarts cold, the Control Plane resynchronizes all policies (`POST /api/v1/budgets/...` or restart) and BigQuery `ag_finops` remains the durable spend ledger.
+
+## 7. Troubleshooting
 
 | Symptom | Likely cause | Fix |
 | :--- | :--- | :--- |
-| Gateway returns `HTTP 401` | Missing `Authorization: Bearer sk-...` header, expired key, or revoked user key | Check user status in **Identity & Access**; mint a new key in Dev Portal or re-authenticate the Phase 2 loopback helper |
+| Gateway returns `HTTP 401` | Missing `Authorization: Bearer sk-...` header, expired key, Phase 1 keys closed, or revoked user key | Check user status in **Access → Identity & SSO** and Phase 1 toggle in **Gateway → Guardrails & MDM**; mint a new key in **My Workspace** or push mTLS certs |
 | Control Plane API returns `HTTP 401` | Expired `agy_session` cookie, missing Bearer JWT under `OIDC_ENFORCE=true`, or missing IAP headers | Sign in again via SSO or `/api/v1/auth/login`; confirm `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, or `TRUST_IAP_HEADERS=true` |
 | Admin Console returns `HTTP 302` or `HTTP 403` | Principal missing from `iap_access_members`, unmapped IdP group under `deny` (`UNMAPPED_IDP_GROUP`), retired bootstrap password (`BOOTSTRAP_ADMIN_RETIRED`), insufficient role (`FORBIDDEN_ROLE`), or inactive account (`USER_INACTIVE`) | Add principal to `iap_access_members` and redeploy with `--skip-build`; add user to a mapped IdP group; use Enterprise SSO once bootstrap admin is retired; check role and status |
 | Directory sync reports `jit_claims_only` or 0 groups | Missing Google Admin **Groups Reader** on `agy-control-plane-sa-<env>`, unset `gcpCustomerId`, missing Entra Graph consent (`GroupMember.Read.All` / `User.Read.All`), placeholder `agy-oidc-client-secret-<env>`, or `generic_oidc` active | Call `GET /api/v1/identity/discover-groups` and read `warning` and `actionRequired`; grant **Groups Reader** or Entra Graph consent and upload the real client secret |

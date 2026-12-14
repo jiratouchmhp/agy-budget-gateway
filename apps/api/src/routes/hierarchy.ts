@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import {
+  BulkApplyBudgetInputSchema,
   CreateBUInputSchema,
   CreateOrgInputSchema,
   CreateTeamInputSchema,
@@ -12,14 +13,18 @@ import {
   UpdateTeamInputSchema,
   UpdateUserInputSchema,
   UpsertBudgetPolicyInputSchema,
+  type BulkApplyBudgetResponse,
 } from '@agy/shared';
 import {
   buildHierarchyTree,
   getAuthenticatedUser,
   parseOrReply,
   queryPaginatedUsers,
+  recordAdminAudit,
+  resolveActorEmail,
   syncTeamToLiteLlm,
   syncUserKeyLimitsToLiteLlm,
+  wouldLeaveZeroActiveOrgAdmins,
   type AppServices,
 } from './context.js';
 
@@ -29,7 +34,10 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
   app.get('/api/v1/hierarchy', async (req) => {
     const q = (req.query ?? {}) as Record<string, unknown>;
     const includeUsers = String(q.includeUsers ?? 'true').toLowerCase() !== 'false';
-    return buildHierarchyTree(services, { includeUsers });
+    return buildHierarchyTree(services, {
+      includeUsers,
+      authUser: getAuthenticatedUser(req),
+    });
   });
 
   // High-scale server-paginated, searchable user directory (designed for 1,000–50,000+ users)
@@ -55,24 +63,41 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         .code(409)
         .send({ error: `Organization '${input.orgId}' already exists`, code: 'ORG_EXISTS' });
     }
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
     const org = await services.repo.createOrganization(input);
     const policy = await services.repo.upsertBudgetPolicy('org', org.orgId, {
       monthlyUsdLimit: input.monthlyUsdLimit ?? 25_000,
       dailyUsdLimit: null,
       downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-      updatedBy: 'ops-admin',
+      updatedBy: actorEmail,
     });
     await services.budgetEngine.syncPolicyToRedis(policy);
+    await recordAdminAudit(services, req, {
+      action: 'org.create',
+      targetType: 'org',
+      targetId: org.orgId,
+      summary: `Created organization '${org.name}' with $${policy.monthlyUsdLimit}/mo cap`,
+      after: { org, monthlyUsdLimit: policy.monthlyUsdLimit },
+    });
     return reply.code(201).send({ organization: org, policy });
   });
 
   app.patch<{ Params: { orgId: string } }>('/api/v1/hierarchy/orgs/:orgId', async (req, reply) => {
     const input = parseOrReply(UpdateOrgInputSchema, req.body, reply);
     if (!input) return;
+    const before = await services.repo.getOrganization(req.params.orgId);
     const updated = await services.repo.updateOrganization(req.params.orgId, input);
     if (!updated) {
       return reply.code(404).send({ error: 'Organization not found', code: 'NOT_FOUND' });
     }
+    await recordAdminAudit(services, req, {
+      action: 'org.update',
+      targetType: 'org',
+      targetId: updated.orgId,
+      summary: `Updated organization '${updated.name}'`,
+      before,
+      after: updated,
+    });
     return updated;
   });
 
@@ -89,24 +114,41 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         .code(409)
         .send({ error: `Business unit '${input.buId}' already exists`, code: 'BU_EXISTS' });
     }
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
     const businessUnit = await services.repo.createBusinessUnit(input);
     const policy = await services.repo.upsertBudgetPolicy('bu', businessUnit.buId, {
       monthlyUsdLimit: input.monthlyUsdLimit ?? 5_000,
       dailyUsdLimit: null,
       downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-      updatedBy: 'ops-admin',
+      updatedBy: actorEmail,
     });
     await services.budgetEngine.syncPolicyToRedis(policy);
+    await recordAdminAudit(services, req, {
+      action: 'bu.create',
+      targetType: 'bu',
+      targetId: businessUnit.buId,
+      summary: `Created business unit '${businessUnit.name}' with $${policy.monthlyUsdLimit}/mo cap`,
+      after: { businessUnit, monthlyUsdLimit: policy.monthlyUsdLimit },
+    });
     return reply.code(201).send({ businessUnit, policy });
   });
 
   app.patch<{ Params: { buId: string } }>('/api/v1/hierarchy/bus/:buId', async (req, reply) => {
     const input = parseOrReply(UpdateBUInputSchema, req.body, reply);
     if (!input) return;
+    const before = await services.repo.getBusinessUnit(req.params.buId);
     const updated = await services.repo.updateBusinessUnit(req.params.buId, input);
     if (!updated) {
       return reply.code(404).send({ error: 'Business unit not found', code: 'NOT_FOUND' });
     }
+    await recordAdminAudit(services, req, {
+      action: 'bu.update',
+      targetType: 'bu',
+      targetId: updated.buId,
+      summary: `Updated business unit '${updated.name}'`,
+      before,
+      after: updated,
+    });
     return updated;
   });
 
@@ -114,6 +156,13 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
   app.post('/api/v1/hierarchy/teams', async (req, reply) => {
     const input = parseOrReply(CreateTeamInputSchema, req.body, reply);
     if (!input) return;
+    const authUser = getAuthenticatedUser(req);
+    if (authUser?.role === 'bu_admin' && input.buId !== authUser.buId) {
+      return reply.code(403).send({
+        error: 'BU admins can only create teams within their own business unit',
+        code: 'FORBIDDEN_BU_SCOPE',
+      });
+    }
     const bu = await services.repo.getBusinessUnit(input.buId);
     if (!bu) {
       return reply.code(404).send({ error: `Business unit '${input.buId}' not found`, code: 'BU_NOT_FOUND' });
@@ -123,6 +172,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         .code(409)
         .send({ error: `Team '${input.teamId}' already exists`, code: 'TEAM_EXISTS' });
     }
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
     const team = await services.repo.createTeam({
       ...input,
       orgId: bu.orgId,
@@ -131,17 +181,37 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       monthlyUsdLimit: input.monthlyUsdLimit ?? 2_500,
       dailyUsdLimit: null,
       downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-      updatedBy: 'ops-admin',
+      updatedBy: actorEmail,
     });
     await services.budgetEngine.syncPolicyToRedis(policy);
     await syncTeamToLiteLlm(services, team.teamId, policy);
     const refreshedTeam = (await services.repo.getTeam(team.teamId)) ?? team;
+    await recordAdminAudit(services, req, {
+      action: 'team.create',
+      targetType: 'team',
+      targetId: team.teamId,
+      summary: `Created team '${team.name}' in BU '${bu.name}' ($${policy.monthlyUsdLimit}/mo)`,
+      after: { team: refreshedTeam, monthlyUsdLimit: policy.monthlyUsdLimit },
+    });
     return reply.code(201).send({ team: refreshedTeam, policy });
   });
 
   app.patch<{ Params: { teamId: string } }>('/api/v1/hierarchy/teams/:teamId', async (req, reply) => {
     const input = parseOrReply(UpdateTeamInputSchema, req.body, reply);
     if (!input) return;
+    const before = await services.repo.getTeam(req.params.teamId);
+    if (!before) {
+      return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
+    }
+    const authUser = getAuthenticatedUser(req);
+    if (authUser?.role === 'bu_admin') {
+      if (before.buId !== authUser.buId || (input.buId && input.buId !== authUser.buId)) {
+        return reply.code(403).send({
+          error: 'BU admins can only modify teams within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+    }
     if (input.buId) {
       const targetBu = await services.repo.getBusinessUnit(input.buId);
       if (!targetBu) {
@@ -153,7 +223,16 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
     }
     await syncTeamToLiteLlm(services, updated.teamId);
-    return (await services.repo.getTeam(updated.teamId)) ?? updated;
+    const refreshed = (await services.repo.getTeam(updated.teamId)) ?? updated;
+    await recordAdminAudit(services, req, {
+      action: 'team.update',
+      targetType: 'team',
+      targetId: updated.teamId,
+      summary: `Updated team '${refreshed.name}'`,
+      before,
+      after: refreshed,
+    });
+    return refreshed;
   });
 
   // User CRUD
@@ -164,24 +243,54 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     if (!team) {
       return reply.code(404).send({ error: `Team '${input.teamId}' not found`, code: 'TEAM_NOT_FOUND' });
     }
+    const authUser = getAuthenticatedUser(req);
+    if (authUser?.role === 'bu_admin') {
+      if (team.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only create users within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (input.role === 'org_admin') {
+        return reply.code(403).send({
+          error: 'BU admins cannot assign the org_admin role',
+          code: 'FORBIDDEN_ROLE_ESCALATION',
+        });
+      }
+    }
     const existingByEmail = await services.repo.getUserByEmail(input.email);
     if (existingByEmail) {
       return reply.code(409).send({ error: `User with email '${input.email}' already exists`, code: 'EMAIL_EXISTS' });
     }
 
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
+    const opsSettings = await services.repo.getOpsSettings();
     const user = await services.repo.createUser({
       ...input,
       orgId: team.orgId,
       buId: team.buId,
     });
     const policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
-      monthlyUsdLimit: input.monthlyUsdLimit ?? 500,
-      dailyUsdLimit: input.dailyUsdLimit !== undefined ? input.dailyUsdLimit : 75,
+      monthlyUsdLimit:
+        input.monthlyUsdLimit ?? opsSettings.defaultUserMonthlyUsdLimit ?? 500,
+      dailyUsdLimit:
+        input.dailyUsdLimit !== undefined
+          ? input.dailyUsdLimit
+          : opsSettings.defaultUserDailyUsdLimit !== undefined
+            ? opsSettings.defaultUserDailyUsdLimit
+            : 75,
       downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
-      updatedBy: 'ops-admin',
+      updatedBy: actorEmail,
     });
     await services.budgetEngine.syncPolicyToRedis(policy);
     await services.budgetEngine.syncUserIdentityToRedis(user);
+    await recordAdminAudit(services, req, {
+      action: 'user.create',
+      targetType: 'user',
+      targetId: user.userId,
+      summary: `Created user '${user.email}' (${user.role}) in team '${team.name}'`,
+      after: { email: user.email, role: user.role, teamId: user.teamId, monthlyUsdLimit: policy.monthlyUsdLimit },
+    });
     return reply.code(201).send({ user, policy });
   });
 
@@ -194,15 +303,66 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
     }
 
+    const authUser = getAuthenticatedUser(req);
+    if (authUser?.role === 'bu_admin') {
+      if (existing.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only modify users within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (existing.role === 'org_admin' || input.role === 'org_admin') {
+        return reply.code(403).send({
+          error: 'BU admins cannot assign or modify the org_admin role',
+          code: 'FORBIDDEN_ROLE_ESCALATION',
+        });
+      }
+    }
+
+    if (
+      authUser &&
+      authUser.userId === existing.userId &&
+      (input.status === 'offboarded' || input.status === 'suspended')
+    ) {
+      return reply.code(409).send({
+        error: 'Administrators cannot suspend or offboard their own account.',
+        code: 'SELF_OFFBOARD_FORBIDDEN',
+      });
+    }
+
+    const nextRole = input.role ?? existing.role;
+    const nextStatus = input.status ?? existing.status;
+    if (
+      await wouldLeaveZeroActiveOrgAdmins(services, existing.userId, nextRole, nextStatus)
+    ) {
+      return reply.code(409).send({
+        error:
+          'Cannot demote, suspend, or offboard the last active organization administrator.',
+        code: 'LAST_ORG_ADMIN_PROTECTED',
+      });
+    }
+
     const patch = { ...input };
     if (patch.teamId) {
       const targetTeam = await services.repo.getTeam(patch.teamId);
       if (!targetTeam) {
         return reply.code(404).send({ error: `Team '${patch.teamId}' not found`, code: 'TEAM_NOT_FOUND' });
       }
+      if (authUser?.role === 'bu_admin' && targetTeam.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins cannot move users to teams in another business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
       // Keep BU consistent with reassigned team
       patch.buId = targetTeam.buId;
     } else if (patch.buId) {
+      if (authUser?.role === 'bu_admin' && patch.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins cannot move users to another business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
       const targetBu = await services.repo.getBusinessUnit(patch.buId);
       if (!targetBu) {
         return reply.code(404).send({ error: `Business unit '${patch.buId}' not found`, code: 'BU_NOT_FOUND' });
@@ -240,7 +400,104 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       }
     }
 
+    await recordAdminAudit(services, req, {
+      action: 'user.update',
+      targetType: 'user',
+      targetId: updated.userId,
+      summary: `Updated user '${updated.email}' (role=${updated.role}, status=${updated.status})`,
+      before: { role: existing.role, status: existing.status, teamId: existing.teamId, buId: existing.buId },
+      after: { role: updated.role, status: updated.status, teamId: updated.teamId, buId: updated.buId },
+    });
+
     return updated;
+  });
+
+  // Bulk apply user monthly/daily budget caps to a team, BU, or explicit user list
+  app.post('/api/v1/budgets/bulk-apply', async (req, reply) => {
+    const input = parseOrReply(BulkApplyBudgetInputSchema, req.body, reply);
+    if (!input) return;
+
+    const authUser = getAuthenticatedUser(req);
+    let targetUsers = await services.repo.listUsers({ status: 'active' });
+
+    if (authUser?.role === 'team_manager') {
+      if (input.buId && input.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'Team managers can only bulk-update users in their own team',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      }
+      if (input.teamId && input.teamId !== authUser.teamId) {
+        return reply.code(403).send({
+          error: 'Team managers can only bulk-update users in their own team',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      }
+      targetUsers = targetUsers.filter((u) => u.teamId === authUser.teamId);
+    } else if (authUser?.role === 'bu_admin') {
+      if (input.buId && input.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only bulk-update users in their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      targetUsers = targetUsers.filter((u) => u.buId === authUser.buId);
+    }
+
+    if (input.buId) {
+      targetUsers = targetUsers.filter((u) => u.buId === input.buId);
+    }
+    if (input.teamId) {
+      targetUsers = targetUsers.filter((u) => u.teamId === input.teamId);
+    }
+    if (input.userIds && input.userIds.length > 0) {
+      const idSet = new Set(input.userIds);
+      targetUsers = targetUsers.filter((u) => idSet.has(u.userId));
+    }
+
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
+    let updatedCount = 0;
+    let syncedRedisCount = 0;
+
+    for (const u of targetUsers) {
+      const existing = await services.repo.getBudgetPolicy('user', u.userId);
+      const saved = await services.repo.upsertBudgetPolicy('user', u.userId, {
+        monthlyUsdLimit: input.monthlyUncapped ? 0 : input.monthlyUsdLimit,
+        monthlyUncapped: input.monthlyUncapped ?? false,
+        dailyUsdLimit:
+          input.dailyUsdLimit !== undefined
+            ? input.dailyUsdLimit
+            : (existing?.dailyUsdLimit ?? null),
+        alertPct1: input.alertPct1 ?? existing?.alertPct1,
+        alertPct2: input.alertPct2 ?? existing?.alertPct2,
+        downgradePct: input.downgradePct ?? existing?.downgradePct,
+        hardStopPct: input.hardStopPct ?? existing?.hardStopPct,
+        downgradeMap: existing?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
+        tpmLimit: existing?.tpmLimit ?? null,
+        rpmLimit: existing?.rpmLimit ?? null,
+        maxParallelRequests: existing?.maxParallelRequests ?? null,
+        updatedBy: actorEmail,
+      });
+      updatedCount += 1;
+      await services.budgetEngine.syncPolicyToRedis(saved);
+      syncedRedisCount += 1;
+    }
+
+    await recordAdminAudit(services, req, {
+      action: 'budget.bulk_apply',
+      targetType: input.teamId ? 'team' : input.buId ? 'bu' : 'user_batch',
+      targetId: input.teamId ?? input.buId ?? `batch:${updatedCount}`,
+      summary: `Bulk-applied ${input.monthlyUncapped ? 'uncapped' : `$${input.monthlyUsdLimit}/mo`} cap to ${updatedCount} user(s)`,
+      after: {
+        updatedCount,
+        monthlyUsdLimit: input.monthlyUsdLimit,
+        monthlyUncapped: input.monthlyUncapped ?? false,
+        dailyUsdLimit: input.dailyUsdLimit ?? null,
+      },
+    });
+
+    const response: BulkApplyBudgetResponse = { updatedCount, syncedRedisCount };
+    return response;
   });
 
   // Hierarchical Budget Policy Update (Org / BU / Team / User) + Immediate Redis Sync
@@ -268,6 +525,20 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           });
         }
       }
+      if (authUser && authUser.role === 'bu_admin') {
+        if (scopeParsed === 'org') {
+          return reply.code(403).send({
+            error: 'BU admins cannot modify the organization budget policy',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (scopeParsed === 'bu' && scopeId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins cannot modify another business unit budget policy',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+      }
 
       if (scopeParsed === 'org' && !(await services.repo.getOrganization(scopeId))) {
         return reply.code(404).send({ error: 'Organization not found', code: 'NOT_FOUND' });
@@ -275,9 +546,19 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       if (scopeParsed === 'bu' && !(await services.repo.getBusinessUnit(scopeId))) {
         return reply.code(404).send({ error: 'Business unit not found', code: 'NOT_FOUND' });
       }
-      if (scopeParsed === 'team' && !(await services.repo.getTeam(scopeId))) {
-        return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
+      if (scopeParsed === 'team') {
+        const targetTeam = await services.repo.getTeam(scopeId);
+        if (!targetTeam) {
+          return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
+        }
+        if (authUser && authUser.role === 'bu_admin' && targetTeam.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only modify budgets for teams in their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
       }
+      let targetUserObj = null;
       if (scopeParsed === 'user') {
         const targetUser = await services.repo.getUser(scopeId);
         if (!targetUser) {
@@ -289,15 +570,55 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             code: 'FORBIDDEN_TEAM_SCOPE',
           });
         }
+        if (authUser && authUser.role === 'bu_admin' && targetUser.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only modify budgets for users in their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        targetUserObj = targetUser;
       }
 
-      const policy = await services.repo.upsertBudgetPolicy(scopeParsed, scopeId, input);
+      const beforePolicy = await services.repo.getBudgetPolicy(scopeParsed, scopeId);
+      const actorEmail = resolveActorEmail(req, 'ops-admin', input.updatedBy);
+      const policy = await services.repo.upsertBudgetPolicy(scopeParsed, scopeId, {
+        ...input,
+        updatedBy: actorEmail,
+      });
       await services.budgetEngine.syncPolicyToRedis(policy);
       if (scopeParsed === 'team') {
         await syncTeamToLiteLlm(services, scopeId, policy);
       } else if (scopeParsed === 'user') {
         await syncUserKeyLimitsToLiteLlm(services, scopeId, policy);
+        if (targetUserObj) {
+          await services.budgetEngine.syncUserIdentityToRedis(targetUserObj);
+        }
       }
+      await recordAdminAudit(services, req, {
+        action: 'budget.update',
+        targetType: scopeParsed,
+        targetId: scopeId,
+        summary: `Updated ${scopeParsed}:${scopeId} policy to ${policy.monthlyUncapped ? 'uncapped' : `$${policy.monthlyUsdLimit}/mo`}`,
+        before: beforePolicy
+          ? {
+              monthlyUsdLimit: beforePolicy.monthlyUsdLimit,
+              monthlyUncapped: beforePolicy.monthlyUncapped ?? false,
+              dailyUsdLimit: beforePolicy.dailyUsdLimit,
+              downgradePct: beforePolicy.downgradePct,
+              hardStopPct: beforePolicy.hardStopPct,
+            }
+          : null,
+        after: {
+          monthlyUsdLimit: policy.monthlyUsdLimit,
+          monthlyUncapped: policy.monthlyUncapped ?? false,
+          dailyUsdLimit: policy.dailyUsdLimit,
+          downgradePct: policy.downgradePct,
+          hardStopPct: policy.hardStopPct,
+          tpmLimit: policy.tpmLimit ?? null,
+          rpmLimit: policy.rpmLimit ?? null,
+          maxParallelRequests: policy.maxParallelRequests ?? null,
+        },
+      });
       return policy;
     },
   );
