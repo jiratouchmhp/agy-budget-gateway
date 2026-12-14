@@ -28,10 +28,12 @@ import {
 import {
   getHierarchy,
   getModels,
+  getPaginatedUsers,
   simulateGatewayRequest,
   streamGatewayRequest,
   type LiveGatewayStreamOutcome,
 } from '../api/client';
+import { AsyncScopePicker } from '../components/AsyncScopePicker';
 import { BudgetBar } from '../components/BudgetBar';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import {
@@ -156,11 +158,11 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
   const isLiveGateway = capabilities?.liveGatewayConnected === true;
 
   const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
+  const [selectedUser, setSelectedUser] = useState<UserNode | null>(null);
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [selectedUserId, setSelectedUserId] = useState('');
   const [selectedModelId, setSelectedModelId] = useState('gemini-4-hydrogen');
   const [prompt, setPrompt] = useState(
     isLiveGateway ? LIVE_GATEWAY_PRESETS[0].prompt : LOCAL_DEV_PRESETS[0].prompt,
@@ -185,11 +187,24 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
   const [topUpTarget, setTopUpTarget] = useState<TopUpDrawerTarget | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  const selectedUserRef = useRef<UserNode | null>(null);
+  selectedUserRef.current = selectedUser;
+
   const loadData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const [h, m] = await Promise.all([getHierarchy(), getModels()]);
+      const currentSelected = selectedUserRef.current;
+      const [h, m, usersPage] = await Promise.all([
+        getHierarchy({ includeUsers: false }),
+        getModels(),
+        getPaginatedUsers({
+          q: currentSelected?.email || undefined,
+          page: 1,
+          pageSize: 25,
+          sortBy: 'spend_desc',
+        }),
+      ]);
       setTree(h);
 
       // Prefer enabled models sorted with 1P Google models first
@@ -203,24 +218,21 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
       const availableModels = enabledModels.length > 0 ? enabledModels : m;
       setModels(availableModels);
 
-      setSelectedUserId((prev) => {
-        if (prev) return prev;
-        const allUsers: UserNode[] = [];
-        for (const org of h.organizations) {
-          for (const bu of org.businessUnits) {
-            for (const team of bu.teams) {
-              for (const u of team.users) allUsers.push(u);
-            }
-          }
-        }
+      const matched = currentSelected
+        ? usersPage.items.find((u) => u.userId === currentSelected.userId)
+        : undefined;
+      if (matched) {
+        setSelectedUser(matched);
+      } else if (!currentSelected) {
         const preferred =
-          allUsers.find(
+          usersPage.items.find(
             (u) => u.userStatus === 'active' && u.utilizationPct >= 75 && u.utilizationPct < 100,
           ) ??
-          allUsers.find((u) => u.userStatus === 'active') ??
-          allUsers[0];
-        return preferred?.userId ?? '';
-      });
+          usersPage.items.find((u) => u.userStatus === 'active') ??
+          usersPage.items[0] ??
+          null;
+        setSelectedUser(preferred);
+      }
 
       setSelectedModelId((prev) => {
         if (availableModels.some((item) => item.modelId === prev)) return prev;
@@ -250,25 +262,22 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
     };
   }, [loadData]);
 
-  const flatUsers = useMemo<FlattenedUser[]>(() => {
-    if (!tree) return [];
-    const list: FlattenedUser[] = [];
+  const currentCtx = useMemo<FlattenedUser | null>(() => {
+    if (!tree || !selectedUser) return null;
     for (const org of tree.organizations) {
       for (const bu of org.businessUnits) {
         for (const team of bu.teams) {
-          for (const user of team.users) {
-            list.push({ user, team, bu, org });
+          if (team.teamId === selectedUser.teamId) {
+            return { user: selectedUser, team, bu, org };
           }
         }
       }
     }
-    return list;
-  }, [tree]);
-
-  const currentCtx = useMemo(
-    () => flatUsers.find((f) => f.user.userId === selectedUserId) ?? flatUsers[0] ?? null,
-    [flatUsers, selectedUserId],
-  );
+    const org = tree.organizations[0];
+    const bu = org?.businessUnits[0];
+    const team = bu?.teams[0];
+    return org && bu && team ? { user: selectedUser, team, bu, org } : null;
+  }, [tree, selectedUser]);
 
   function applyLivePreset(preset: LivePromptPreset) {
     setPrompt(preset.prompt);
@@ -527,33 +536,28 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
             />
           </div>
 
-          {/* User Selector */}
+          {/* User Selector (1,000+ user async search picker) */}
           <div>
-            <label htmlFor="sim-user-select" className="ledger-label">
-              {isLiveGateway ? 'Execute As Engineer (Live Hierarchy)' : 'Simulate As Engineer (Live Hierarchy)'}
+            <label className="ledger-label">
+              {isLiveGateway ? 'Execute As Engineer' : 'Simulate As Engineer'}
             </label>
-            <select
-              id="sim-user-select"
-              data-testid="sim-user-select"
-              value={selectedUserId}
-              onChange={(e) => setSelectedUserId(e.target.value)}
-              className="ledger-input"
-            >
-              {tree.organizations.map((org) =>
-                org.businessUnits.map((bu) =>
-                  bu.teams.map((team) => (
-                    <optgroup key={team.teamId} label={`${bu.name} / ${team.name}`}>
-                      {team.users.map((u) => (
-                        <option key={u.userId} value={u.userId}>
-                          {u.displayName} ({u.utilizationPct.toFixed(1)}% ·{' '}
-                          {u.userStatus !== 'active' ? u.userStatus.toUpperCase() : u.status})
-                        </option>
-                      ))}
-                    </optgroup>
-                  )),
-                ),
-              )}
-            </select>
+            <AsyncScopePicker
+              tree={tree}
+              value={{
+                scopeType: 'user',
+                scopeId: currentCtx.user.userId,
+                label: `${currentCtx.user.displayName} (${currentCtx.user.utilizationPct.toFixed(0)}%)`,
+              }}
+              allowedScopeTypes={['user']}
+              onChange={(next) => {
+                if (next.user) {
+                  setSelectedUser(next.user);
+                }
+              }}
+            />
+            <p className="ledger-hint mt-1 font-mono-tabular">
+              {currentCtx.user.email} · {currentCtx.bu.name} / {currentCtx.team.name}
+            </p>
           </div>
 
           {/* Model Selector */}

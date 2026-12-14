@@ -1087,6 +1087,96 @@ describe('Production Hardening', () => {
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
         }
+        if (body.query.includes('EXTRACT(HOUR FROM event_ts')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'hour_utc', type: 'INT64' },
+                  { name: 'req_count', type: 'INT64' },
+                  { name: 'total_usd', type: 'NUMERIC' },
+                  { name: 'total_tokens', type: 'INT64' },
+                ],
+              },
+              rows: [
+                { f: [{ v: '10' }, { v: '42' }, { v: '12.50' }, { v: '1500000' }] },
+                { f: [{ v: '21' }, { v: '5' }, { v: '3.25' }, { v: '310000' }] },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (body.query.includes('GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10')) {
+          return new Response(
+            JSON.stringify({
+              jobComplete: true,
+              schema: {
+                fields: [
+                  { name: 'usage_date', type: 'STRING' },
+                  { name: 'org_id', type: 'STRING' },
+                  { name: 'bu_id', type: 'STRING' },
+                  { name: 'team_id', type: 'STRING' },
+                  { name: 'user_id', type: 'STRING' },
+                  { name: 'user_email', type: 'STRING' },
+                  { name: 'client_surface', type: 'STRING' },
+                  { name: 'requested_model', type: 'STRING' },
+                  { name: 'served_model', type: 'STRING' },
+                  { name: 'budget_action', type: 'STRING' },
+                  { name: 'req_count', type: 'INT64' },
+                  { name: 'input_tokens', type: 'INT64' },
+                  { name: 'cached_input_tokens', type: 'INT64' },
+                  { name: 'output_tokens', type: 'INT64' },
+                  { name: 'thinking_tokens', type: 'INT64' },
+                  { name: 'estimated_usd', type: 'NUMERIC' },
+                ],
+              },
+              rows: [
+                {
+                  f: [
+                    { v: yesterdayStr },
+                    { v: 'org-enterprise' },
+                    { v: 'bu-engineering' },
+                    { v: 'team-platform' },
+                    { v: 'u-live-1' },
+                    { v: 'admin@enterprise.io' },
+                    { v: 'antigravity' },
+                    { v: 'gemini-4-hydrogen' },
+                    { v: 'gemini-4-hydrogen' },
+                    { v: 'ALLOW' },
+                    { v: '42' },
+                    { v: '1000000' },
+                    { v: '400000' },
+                    { v: '500000' },
+                    { v: '0' },
+                    { v: '12.50' },
+                  ],
+                },
+                {
+                  f: [
+                    { v: todayStr },
+                    { v: 'org-enterprise' },
+                    { v: 'bu-engineering' },
+                    { v: 'team-platform' },
+                    { v: 'u-live-1' },
+                    { v: 'admin@enterprise.io' },
+                    { v: 'agy-cli' },
+                    { v: 'gemini-4-neon' },
+                    { v: 'gemini-4-neon' },
+                    { v: 'ALLOW' },
+                    { v: '5' },
+                    { v: '200000' },
+                    { v: '50000' },
+                    { v: '100000' },
+                    { v: '10000' },
+                    { v: '3.25' },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
         if (body.query.includes('GROUP BY 1, 2')) {
           return new Response(
             JSON.stringify({
@@ -1358,7 +1448,7 @@ describe('Production Hardening', () => {
 
         const overview = (await app.inject({ method: 'GET', url: '/api/v1/overview' })).json();
         expect(overview.kpis.monthlySpendUsd).toBeCloseTo(15.75, 2);
-        expect(overview.kpis.totalRequestsMonth).toBe(42);
+        expect(overview.kpis.totalRequestsMonth).toBe(47);
         expect(overview.kpis.reconciliationStatus).toBe('RECONCILED');
         const yesterdayRow = overview.reconciliationRows.find(
           (r: { usageDate: string }) => r.usageDate === yesterdayStr,
@@ -4309,6 +4399,334 @@ describe('Production Hardening', () => {
         expect(parsedUserCfg.gateway.enabled).toBe(true);
         expect(parsedUserCfg.gateway.wireProtocol).toBe('genai');
         expect(parsedUserCfg.models.defaultModelId).toBe('gemini-4-hydrogen');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('scales to 1,200+ users with lightweight hierarchy, paginated /api/v1/users, executive overview aggregates, and paginated usage leaderboards', async () => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-scale-1200-'));
+      tempDirs.push(tmpDir);
+
+      const { app, services } = await buildApp({
+        sqlitePath: path.join(tmpDir, 'scale-1200.db'),
+        redisUrl: '',
+        litellmInternalUrl: '',
+        authMode: 'gcp_identity',
+        trustIapHeaders: true,
+        seedMode: 'bootstrap',
+        bootstrapAdminEmail: 'admin@scale.example.com',
+        webDistDir: path.join(tmpDir, 'no-web'),
+      });
+
+      try {
+        const orgs = await services.repo.listOrganizations();
+        const org = orgs[0]!;
+        const bu1 = (await services.repo.listBusinessUnits(org.orgId))[0]!;
+        const bu2 = await services.repo.createBusinessUnit({
+          orgId: org.orgId,
+          buId: 'bu-data-ai',
+          name: 'Data & AI Engineering',
+          costCenter: 'CC-8800',
+          buAdminEmail: 'bu-data@scale.example.com',
+        });
+        await services.repo.upsertBudgetPolicy('bu', bu2.buId, {
+          monthlyUsdLimit: 40_000,
+          dailyUsdLimit: null,
+          alertPct1: 70,
+          alertPct2: 85,
+          downgradePct: 90,
+          hardStopPct: 100,
+          downgradeMap: {},
+          resetTimezone: 'UTC',
+          updatedBy: 'test',
+        });
+
+        const team1 = (await services.repo.listTeams(bu1.buId))[0]!;
+        const team2 = await services.repo.createTeam({
+          orgId: org.orgId,
+          buId: bu1.buId,
+          teamId: 'team-core-infra',
+          name: 'Core Infrastructure',
+          managerEmail: 'mgr-infra@scale.example.com',
+        });
+        const team3 = await services.repo.createTeam({
+          orgId: org.orgId,
+          buId: bu2.buId,
+          teamId: 'team-ml-platform',
+          name: 'ML Platform',
+          managerEmail: 'mgr-ml@scale.example.com',
+        });
+        const team4 = await services.repo.createTeam({
+          orgId: org.orgId,
+          buId: bu2.buId,
+          teamId: 'team-applied-ai',
+          name: 'Applied AI',
+          managerEmail: 'mgr-applied@scale.example.com',
+        });
+
+        for (const tm of [team2, team3, team4]) {
+          await services.repo.upsertBudgetPolicy('team', tm.teamId, {
+            monthlyUsdLimit: 15_000,
+            dailyUsdLimit: null,
+            alertPct1: 70,
+            alertPct2: 85,
+            downgradePct: 90,
+            hardStopPct: 100,
+            downgradeMap: {},
+            resetTimezone: 'UTC',
+            updatedBy: 'test',
+          });
+        }
+
+        // Team manager & developer for RBAC verification
+        const mgrInfra = await services.repo.createUser({
+          orgId: org.orgId,
+          buId: bu1.buId,
+          teamId: team2.teamId,
+          email: 'mgr-infra@scale.example.com',
+          displayName: 'Infra Manager',
+          role: 'team_manager',
+          idpProvider: 'gcp_cloud_identity',
+          status: 'active',
+        });
+
+        const teamsPool = [
+          { buId: bu1.buId, teamId: team1.teamId },
+          { buId: bu1.buId, teamId: team2.teamId },
+          { buId: bu2.buId, teamId: team3.teamId },
+          { buId: bu2.buId, teamId: team4.teamId },
+        ];
+
+        const now = new Date();
+        const todayOffice = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 11, 15, 0),
+        ).toISOString();
+        const todayAfterHours = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 21, 30, 0),
+        ).toISOString();
+        const prevWindowDay = new Date(
+          Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 16, 14, 0, 0),
+        ).toISOString();
+
+        // Seed 1,200 engineers in one atomic transaction
+        const createdUsers: Array<{ userId: string; email: string; buId: string; teamId: string }> =
+          [];
+        await services.repo.withTransaction(async () => {
+          for (let i = 0; i < 1200; i += 1) {
+            const slot = teamsPool[i % teamsPool.length]!;
+            const pad = String(i).padStart(4, '0');
+            const email = `scale-eng-${pad}@scale.example.com`;
+            const u = await services.repo.createUser({
+              orgId: org.orgId,
+              buId: slot.buId,
+              teamId: slot.teamId,
+              email,
+              displayName: `Scale Engineer ${pad}`,
+              role: 'developer',
+              idpProvider: 'gcp_cloud_identity',
+              status: 'active',
+            });
+            createdUsers.push({
+              userId: u.userId,
+              email: u.email,
+              buId: slot.buId,
+              teamId: slot.teamId,
+            });
+            await services.repo.upsertBudgetPolicy('user', u.userId, {
+              monthlyUsdLimit: 100,
+              dailyUsdLimit: 25,
+              alertPct1: 70,
+              alertPct2: 85,
+              downgradePct: 90,
+              hardStopPct: 100,
+              downgradeMap: {},
+              resetTimezone: 'UTC',
+              updatedBy: 'test',
+            });
+          }
+
+          // Record representative FinOps usage across top 40 engineers + previous-period baseline
+          for (let i = 0; i < 40; i += 1) {
+            const u = createdUsers[i]!;
+            const isTop = i < 5;
+            const usd = isTop ? 92 + i * 3 : 12 + (i % 7) * 8;
+            await services.repo.insertFinOpsEvent({
+              eventId: `evt-scale-cur-${i}`,
+              requestId: `req-scale-cur-${i}`,
+              traceId: `trace-scale-cur-${i}`,
+              eventTs: i % 3 === 0 ? todayAfterHours : todayOffice,
+              orgId: org.orgId,
+              buId: u.buId,
+              teamId: u.teamId,
+              userId: u.userId,
+              userEmail: u.email,
+              clientSurface: i % 2 === 0 ? 'agy-cli' : 'vscode',
+              requestedModel: isTop ? 'gemini-4-carbon' : 'gemini-4-hydrogen',
+              servedModel: isTop ? 'gemini-4-hydrogen' : 'gemini-4-hydrogen',
+              provider: 'google',
+              budgetAction: isTop ? 'DOWNGRADE' : 'ALLOW',
+              triggeredScope: isTop ? 'user' : null,
+              wasDowngraded: isTop,
+              inputTokens: 180_000,
+              cachedInputTokens: 90_000,
+              outputTokens: 25_000,
+              thinkingTokens: 10_000,
+              costMicroUsd: Math.round(usd * 1_000_000),
+              estimatedUsd: usd,
+              cacheSavingsUsd: Number((usd * 0.12).toFixed(4)),
+              latencyMs: 420,
+              httpStatus: 200,
+            });
+
+            if (i < 15) {
+              await services.repo.insertFinOpsEvent({
+                eventId: `evt-scale-prev-${i}`,
+                requestId: `req-scale-prev-${i}`,
+                traceId: `trace-scale-prev-${i}`,
+                eventTs: prevWindowDay,
+                orgId: org.orgId,
+                buId: u.buId,
+                teamId: u.teamId,
+                userId: u.userId,
+                userEmail: u.email,
+                clientSurface: 'agy-cli',
+                requestedModel: 'gemini-4-neon',
+                servedModel: 'gemini-4-neon',
+                provider: 'google',
+                budgetAction: 'ALLOW',
+                triggeredScope: null,
+                wasDowngraded: false,
+                inputTokens: 100_000,
+                cachedInputTokens: 40_000,
+                outputTokens: 15_000,
+                thinkingTokens: 0,
+                costMicroUsd: 18_000_000,
+                estimatedUsd: 18,
+                cacheSavingsUsd: 1.5,
+                latencyMs: 390,
+                httpStatus: 200,
+              });
+            }
+          }
+        });
+
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:admin@scale.example.com',
+        };
+        const mgrHeaders = {
+          'x-goog-authenticated-user-email': `accounts.google.com:${mgrInfra.email}`,
+        };
+        const devHeaders = {
+          'x-goog-authenticated-user-email': `accounts.google.com:${createdUsers[0]!.email}`,
+        };
+
+        // 1. Lightweight hierarchy omits inline users while preserving exact user counts
+        const lightTreeRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/hierarchy?includeUsers=false',
+          headers: adminHeaders,
+        });
+        expect(lightTreeRes.statusCode).toBe(200);
+        const lightTree = lightTreeRes.json();
+        expect(lightTree.totals.totalUsers).toBeGreaterThanOrEqual(1202);
+        const allLightTeams = lightTree.organizations[0].businessUnits.flatMap(
+          (b: { teams: Array<{ users: unknown[]; userCount: number }> }) => b.teams,
+        );
+        expect(allLightTeams.every((t: { users: unknown[] }) => t.users.length === 0)).toBe(true);
+        const summedCounts = allLightTeams.reduce(
+          (sum: number, t: { userCount: number }) => sum + t.userCount,
+          0,
+        );
+        expect(summedCounts).toBe(lightTree.totals.totalUsers);
+
+        // 2. Paginated, searchable /api/v1/users endpoint + facets + RBAC
+        const page1Res = await app.inject({
+          method: 'GET',
+          url: '/api/v1/users?page=1&pageSize=25&sortBy=spend_desc',
+          headers: adminHeaders,
+        });
+        expect(page1Res.statusCode).toBe(200);
+        const page1 = page1Res.json();
+        expect(page1.items.length).toBe(25);
+        expect(page1.total).toBeGreaterThanOrEqual(1202);
+        expect(page1.totalPages).toBeGreaterThanOrEqual(49);
+        expect(page1.facets.total).toBe(page1.total);
+        expect(page1.items[0].monthlySpendUsd).toBeGreaterThanOrEqual(page1.items[1].monthlySpendUsd);
+
+        const searchRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/users?q=scale-eng-0420',
+          headers: adminHeaders,
+        });
+        expect(searchRes.statusCode).toBe(200);
+        expect(searchRes.json().total).toBe(1);
+        expect(searchRes.json().items[0].email).toBe('scale-eng-0420@scale.example.com');
+
+        // team_manager is strictly locked to their own team even if requesting another teamId
+        const mgrUsersRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/users?teamId=${team3.teamId}&pageSize=50`,
+          headers: mgrHeaders,
+        });
+        expect(mgrUsersRes.statusCode).toBe(200);
+        const mgrUsers = mgrUsersRes.json();
+        expect(mgrUsers.total).toBe(301); // 300 seeded engineers + mgrInfra
+        expect(
+          mgrUsers.items.every((u: { teamId: string }) => u.teamId === team2.teamId),
+        ).toBe(true);
+
+        // developer is blocked from org-wide /api/v1/users
+        const devBlocked = await app.inject({
+          method: 'GET',
+          url: '/api/v1/users?page=1&pageSize=10',
+          headers: devHeaders,
+        });
+        expect(devBlocked.statusCode).toBe(403);
+
+        // 3. Executive Overview aggregates across all 1,200+ users
+        const ovRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/overview?range=14d',
+          headers: adminHeaders,
+        });
+        expect(ovRes.statusCode).toBe(200);
+        const ov = ovRes.json();
+        expect(ov.range).toBe('14d');
+        expect(ov.dailySeries.length).toBe(14);
+        expect(ov.previousPeriod.dailySeries.length).toBe(14);
+        expect(ov.previousPeriod.spendUsd).toBeGreaterThan(0);
+        expect(ov.hourlySeries.length).toBe(24);
+        expect(ov.userSpendDistribution.length).toBe(7);
+        const distSum = ov.userSpendDistribution.reduce(
+          (sum: number, b: { userCount: number }) => sum + b.userCount,
+          0,
+        );
+        expect(distSum).toBeGreaterThanOrEqual(1202);
+        expect(ov.adoptionFunnel.length).toBe(4);
+        expect(ov.adoptionFunnel[0].count).toBeGreaterThanOrEqual(1202);
+        expect(ov.adoptionFunnel[1].count).toBeLessThanOrEqual(ov.adoptionFunnel[0].count);
+        expect(ov.adoptionFunnel[2].count).toBeLessThanOrEqual(ov.adoptionFunnel[1].count);
+        expect(ov.adoptionFunnel[3].count).toBeLessThanOrEqual(ov.adoptionFunnel[0].count);
+        expect(ov.topBusinessUnits.length).toBeGreaterThanOrEqual(2);
+        expect(ov.topTeams.length).toBeGreaterThanOrEqual(4);
+        expect(ov.topUsers.length).toBeLessThanOrEqual(10);
+        expect(ov.surfaceBreakdown.length).toBeGreaterThanOrEqual(2);
+        expect(ov.tokenMixSummary.totalTokens).toBeGreaterThan(0);
+
+        // 4. Server-paginated Usage Analytics leaderboard
+        const usageRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/analytics/usage?scopeType=team&scopeId=${team1.teamId}&range=30d&childPage=1&childPageSize=5&childSearch=scale-eng-000`,
+          headers: adminHeaders,
+        });
+        expect(usageRes.statusCode).toBe(200);
+        const usage = usageRes.json();
+        expect(usage.childPagination.page).toBe(1);
+        expect(usage.childPagination.pageSize).toBe(5);
+        expect(usage.byChildScope.length).toBeLessThanOrEqual(5);
+        expect(usage.byChildScope.length).toBeGreaterThan(0);
+        expect(usage.hourlySeries.length).toBe(24);
       } finally {
         await app.close();
       }

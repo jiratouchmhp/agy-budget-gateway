@@ -6,12 +6,14 @@ import type {
   IdpGroupMapping,
   IdpProvider,
   IdpSyncResult,
+  PaginatedUsersResponse,
   UnmappedUserPolicy,
   UserNode,
   UserRole,
 } from '@agy/shared';
 import {
   AlertTriangle,
+  ArrowUpRight,
   CheckCircle2,
   KeyRound,
   Plus,
@@ -28,12 +30,14 @@ import {
   getHierarchy,
   getIdpConfig,
   getIdpMappings,
+  getPaginatedUsers,
   revokeUser,
   runIdpSync,
   updateIdpConfig,
   type DiscoverIdentityGroupsResponse,
 } from '../api/client';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { PaginationBar } from '../components/PaginationBar';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import { StatusTag, UserStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
@@ -55,11 +59,16 @@ function providerTagTone(provider: IdpProvider): 'healthy' | 'cobalt' | 'neutral
   return 'neutral';
 }
 
-export function IdentityPage() {
+export function IdentityPage({ onOpenPeople }: { onOpenPeople?: () => void }) {
   const { pushToast } = useToast();
   const [config, setConfig] = useState<IdpConfig | null>(null);
   const [mappings, setMappings] = useState<IdpGroupMapping[]>([]);
   const [hierarchy, setHierarchy] = useState<HierarchyTreeResponse | null>(null);
+  const [usersRes, setUsersRes] = useState<PaginatedUsersResponse | null>(null);
+  const [userSearch, setUserSearch] = useState('');
+  const [debouncedUserSearch, setDebouncedUserSearch] = useState('');
+  const [userPage, setUserPage] = useState(1);
+  const [userPageSize, setUserPageSize] = useState(15);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -101,6 +110,28 @@ export function IdentityPage() {
   const [mappingError, setMappingError] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
 
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setDebouncedUserSearch(userSearch.trim());
+      setUserPage(1);
+    }, 200);
+    return () => window.clearTimeout(t);
+  }, [userSearch]);
+
+  const loadUsersPage = useCallback(async () => {
+    try {
+      const res = await getPaginatedUsers({
+        q: debouncedUserSearch || undefined,
+        page: userPage,
+        pageSize: userPageSize,
+        sortBy: 'spend_desc',
+      });
+      setUsersRes(res);
+    } catch {
+      // keep previous page if transient
+    }
+  }, [debouncedUserSearch, userPage, userPageSize]);
+
   const loadData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     setError(null);
@@ -108,7 +139,7 @@ export function IdentityPage() {
       const [cfg, maps, h] = await Promise.all([
         getIdpConfig(),
         getIdpMappings(),
-        getHierarchy(),
+        getHierarchy({ includeUsers: false }),
       ]);
       setConfig(cfg);
       setActiveProvider(cfg.activeProvider);
@@ -139,6 +170,10 @@ export function IdentityPage() {
   useEffect(() => {
     void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    void loadUsersPage();
+  }, [loadUsersPage]);
 
   const primaryOrg = hierarchy?.organizations[0];
   const businessUnits = useMemo(() => primaryOrg?.businessUnits ?? [], [primaryOrg]);
@@ -171,21 +206,6 @@ export function IdentityPage() {
       setMapTeamId(availableTeams[0].teamId);
     }
   }, [mappingDrawerOpen, availableTeams, mapTeamId]);
-
-  const allUsers = useMemo(() => {
-    const out: Array<{ user: UserNode; buName: string; teamName: string }> = [];
-    if (!hierarchy) return out;
-    for (const org of hierarchy.organizations) {
-      for (const bu of org.businessUnits) {
-        for (const team of bu.teams) {
-          for (const user of team.users) {
-            out.push({ user, buName: bu.name, teamName: team.name });
-          }
-        }
-      }
-    }
-    return out;
-  }, [hierarchy]);
 
   const discoveredGroups: DiscoveredIdpGroup[] = discoverResult?.groups ?? [];
 
@@ -267,7 +287,7 @@ export function IdentityPage() {
             : `Directory sync finished (${formatSyncModeLabel(res.syncMode)})`,
         description: `${res.groupsDiscovered} groups · ${res.usersCreated} created · ${res.usersUpdated} updated · ${res.usersOffboarded} offboarded · ${res.keysRevoked} key(s) revoked.`,
       });
-      await loadData(true);
+      await Promise.all([loadData(true), loadUsersPage()]);
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -311,7 +331,7 @@ export function IdentityPage() {
       setMappingDrawerOpen(false);
       setMapGroupId('');
       setMapGroupName('');
-      await loadData(true);
+      await Promise.all([loadData(true), loadUsersPage()]);
     } catch (err) {
       setMappingError(err instanceof Error ? err.message : 'Failed to create group mapping');
     } finally {
@@ -326,7 +346,7 @@ export function IdentityPage() {
         variant: 'info',
         title: `Removed mapping "${mapping.idpGroupName}"`,
       });
-      await loadData(true);
+      await Promise.all([loadData(true), loadUsersPage()]);
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -348,7 +368,7 @@ export function IdentityPage() {
         title: `Revoked & offboarded ${user.displayName}`,
         description: `${res.revokedKeysCount} active virtual key(s) immediately invalidated (HTTP 401 on next call).`,
       });
-      await loadData(true);
+      await Promise.all([loadData(true), loadUsersPage()]);
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -967,9 +987,9 @@ export function IdentityPage() {
         )}
       </section>
 
-      {/* SECTION 3: Active User Virtual Keys & Instant Offboarding */}
+      {/* SECTION 3: Active User Virtual Keys & Instant Offboarding (Server-Paginated for 1,000+ users) */}
       <section className="ledger-surface overflow-hidden">
-        <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
           <div>
             <h2 className="text-[14.5px] font-semibold text-ink-primary">
               Active User Keys &amp; Instant Offboarding
@@ -979,10 +999,28 @@ export function IdentityPage() {
               second.
             </p>
           </div>
-          <span className="font-mono-tabular text-xs text-ink-muted">
-            {allUsers.reduce((sum, item) => sum + item.user.activeKeyCount, 0)} active keys across{' '}
-            {allUsers.length} users
-          </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-ink-muted" />
+              <input
+                type="text"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder="Search users by name or email…"
+                className="h-8 w-56 rounded-lg border border-border bg-surface-subtle pr-2.5 pl-8 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:bg-surface focus:outline-none"
+              />
+            </div>
+            {onOpenPeople ? (
+              <button
+                type="button"
+                onClick={onOpenPeople}
+                className="ledger-btn-secondary h-8 px-2.5 text-xs"
+              >
+                Full People directory
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </button>
+            ) : null}
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -997,7 +1035,7 @@ export function IdentityPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {allUsers.map(({ user, buName, teamName }) => (
+              {(usersRes?.items ?? []).map((user) => (
                 <tr
                   key={user.userId}
                   data-testid={`identity-user-${user.userId}`}
@@ -1008,8 +1046,8 @@ export function IdentityPage() {
                     <p className="font-mono-tabular text-[11px] text-ink-muted">{user.email}</p>
                   </td>
                   <td className="px-3.5 py-3">
-                    <p className="text-ink-primary">{buName}</p>
-                    <p className="text-[11px] text-ink-muted">{teamName}</p>
+                    <p className="text-ink-primary">{user.buName}</p>
+                    <p className="text-[11px] text-ink-muted">{user.teamName}</p>
                   </td>
                   <td className="px-3.5 py-3">
                     <div className="flex flex-wrap items-center gap-2">
@@ -1056,6 +1094,21 @@ export function IdentityPage() {
             </tbody>
           </table>
         </div>
+
+        {usersRes ? (
+          <PaginationBar
+            page={usersRes.page}
+            pageSize={usersRes.pageSize}
+            total={usersRes.total}
+            totalPages={usersRes.totalPages}
+            itemLabel="users"
+            onPageChange={setUserPage}
+            onPageSizeChange={(sz) => {
+              setUserPageSize(sz);
+              setUserPage(1);
+            }}
+          />
+        ) : null}
       </section>
 
       {/* Add Mapping Drawer */}

@@ -5,6 +5,7 @@ import {
   CreateTeamInputSchema,
   CreateUserInputSchema,
   DEFAULT_DOWNGRADE_MAP,
+  PaginatedUsersQuerySchema,
   ScopeTypeSchema,
   UpdateBUInputSchema,
   UpdateOrgInputSchema,
@@ -16,15 +17,33 @@ import {
   buildHierarchyTree,
   getAuthenticatedUser,
   parseOrReply,
+  queryPaginatedUsers,
   syncTeamToLiteLlm,
   syncUserKeyLimitsToLiteLlm,
   type AppServices,
 } from './context.js';
 
 export function registerHierarchyRoutes(app: FastifyInstance, services: AppServices): void {
-  // Full live nested Org -> BU -> Team -> User tree
-  app.get('/api/v1/hierarchy', async () => {
-    return buildHierarchyTree(services);
+  // Live Org -> BU -> Team (-> optional User) hierarchy.
+  // Pass ?includeUsers=false for O(1)-size structure loads on 1,000+ user deployments.
+  app.get('/api/v1/hierarchy', async (req) => {
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const includeUsers = String(q.includeUsers ?? 'true').toLowerCase() !== 'false';
+    return buildHierarchyTree(services, { includeUsers });
+  });
+
+  // High-scale server-paginated, searchable user directory (designed for 1,000–50,000+ users)
+  app.get('/api/v1/users', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser?.role === 'developer') {
+      return reply.code(403).send({
+        error: 'Developers cannot list the organization user directory',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+    const parsed = parseOrReply(PaginatedUsersQuerySchema, req.query ?? {}, reply);
+    if (!parsed) return;
+    return queryPaginatedUsers(services, parsed, authUser);
   });
 
   // Organization CRUD

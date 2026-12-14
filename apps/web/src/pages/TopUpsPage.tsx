@@ -13,8 +13,10 @@ import {
   createTopUp,
   decideTopUp,
   getHierarchy,
+  getPaginatedUsers,
   getTopUps,
 } from '../api/client';
+import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import { TopUpStatusTag } from '../components/StatusTag';
@@ -45,16 +47,20 @@ export function TopUpsPage({
   const { pushToast } = useToast();
   const [requests, setRequests] = useState<TopUpRequest[]>([]);
   const [hierarchy, setHierarchy] = useState<HierarchyTreeResponse | null>(null);
+  const [teamMemberIds, setTeamMemberIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabFilter>('pending');
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  // Create / Emergency drawer
+  // Create / Emergency drawer (1,000+ user scalable AsyncScopePicker)
   const [drawerMode, setDrawerMode] = useState<'request' | 'emergency' | null>(null);
-  const [scopeType, setScopeType] = useState<ScopeType>('user');
-  const [scopeId, setScopeId] = useState('');
+  const [scopeSelection, setScopeSelection] = useState<ScopeSelection>({
+    scopeType: 'user',
+    scopeId: '',
+    label: 'Select target…',
+  });
   const [amountUsd, setAmountUsd] = useState('150');
   const [durationDays, setDurationDays] = useState('7');
   const [justification, setJustification] = useState('');
@@ -66,12 +72,18 @@ export function TopUpsPage({
       if (!silent) setLoading(true);
       setError(null);
       try {
-        const [topups, tree] = await Promise.all([
+        const [topups, tree, teamUsers] = await Promise.all([
           getTopUps(),
-          getHierarchy().catch(() => null),
+          getHierarchy({ includeUsers: false }).catch(() => null),
+          isTeamManager && userTeamId
+            ? getPaginatedUsers({ teamId: userTeamId, page: 1, pageSize: 100 }).catch(() => null)
+            : Promise.resolve(null),
         ]);
         setRequests(topups);
         if (tree) setHierarchy(tree);
+        if (teamUsers) {
+          setTeamMemberIds(new Set(teamUsers.items.map((u) => u.userId)));
+        }
         const pendingCount = topups.filter((r) => r.status === 'pending').length;
         onPendingCountChange?.(pendingCount);
       } catch (err) {
@@ -80,69 +92,29 @@ export function TopUpsPage({
         setLoading(false);
       }
     },
-    [onPendingCountChange],
+    [onPendingCountChange, isTeamManager, userTeamId],
   );
 
   useEffect(() => {
     void loadData(false);
   }, [loadData]);
 
-  const userTeamById = useMemo(() => {
-    const map: Record<string, string> = {};
-    if (!hierarchy) return map;
-    for (const org of hierarchy.organizations) {
-      for (const bu of org.businessUnits) {
-        for (const team of bu.teams) {
-          for (const user of team.users) {
-            map[user.userId] = team.teamId;
-          }
-        }
-      }
-    }
-    return map;
-  }, [hierarchy]);
-
   function canDecideRequest(req: TopUpRequest): boolean {
     if (isAdmin) return true;
     if (!isTeamManager || !userTeamId) return false;
     if (req.scopeType === 'team') return req.scopeId === userTeamId;
-    if (req.scopeType === 'user') return userTeamById[req.scopeId] === userTeamId;
+    if (req.scopeType === 'user') return teamMemberIds.size === 0 || teamMemberIds.has(req.scopeId);
     return false;
   }
 
-  const scopeOptions = useMemo(() => {
-    const out: Record<ScopeType, Array<{ id: string; label: string }>> = {
-      org: [],
-      bu: [],
-      team: [],
-      user: [],
-    };
-    if (!hierarchy) return out;
-    for (const org of hierarchy.organizations) {
-      out.org.push({ id: org.orgId, label: `${org.name} (${org.utilizationPct.toFixed(1)}%)` });
-      for (const bu of org.businessUnits) {
-        out.bu.push({ id: bu.buId, label: `${bu.name} (${bu.utilizationPct.toFixed(1)}%)` });
-        for (const team of bu.teams) {
-          out.team.push({
-            id: team.teamId,
-            label: `${team.name} — ${bu.name} (${team.utilizationPct.toFixed(1)}%)`,
-          });
-          for (const user of team.users) {
-            out.user.push({
-              id: user.userId,
-              label: `${user.displayName} (${user.email} · ${user.utilizationPct.toFixed(1)}%)`,
-            });
-          }
-        }
-      }
-    }
-    return out;
-  }, [hierarchy]);
-
   function openDrawer(mode: 'request' | 'emergency') {
     setDrawerMode(mode);
-    setScopeType('user');
-    setScopeId(scopeOptions.user[0]?.id ?? '');
+    const defaultTeam = hierarchy?.organizations[0]?.businessUnits[0]?.teams[0];
+    setScopeSelection(
+      defaultTeam
+        ? { scopeType: 'team', scopeId: defaultTeam.teamId, label: defaultTeam.name }
+        : { scopeType: 'user', scopeId: '', label: 'Search engineer or team…' },
+    );
     setAmountUsd(mode === 'emergency' ? '200' : '125');
     setDurationDays('7');
     setJustification(
@@ -152,14 +124,6 @@ export function TopUpsPage({
     );
     setFormError(null);
   }
-
-  useEffect(() => {
-    if (!drawerMode) return;
-    const opts = scopeOptions[scopeType];
-    if (opts.length > 0 && !opts.some((o) => o.id === scopeId)) {
-      setScopeId(opts[0].id);
-    }
-  }, [scopeType, scopeOptions, scopeId, drawerMode]);
 
   async function handleDecide(req: TopUpRequest, decision: 'approved' | 'rejected') {
     setBusyId(req.requestId);
@@ -199,6 +163,10 @@ export function TopUpsPage({
   async function handleCreateSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!drawerMode) return;
+    if (!scopeSelection.scopeId) {
+      setFormError('Select a target scope or engineer first.');
+      return;
+    }
     setFormError(null);
     setSubmitting(true);
     try {
@@ -206,8 +174,8 @@ export function TopUpsPage({
       const parsedDays = Math.round(Number(durationDays));
       if (drawerMode === 'emergency') {
         await applyEmergencyTopUp({
-          scopeType,
-          scopeId,
+          scopeType: scopeSelection.scopeType,
+          scopeId: scopeSelection.scopeId,
           amountUsd: parsedUsd,
           durationDays: parsedDays,
           reason: justification.trim(),
@@ -220,10 +188,12 @@ export function TopUpsPage({
         });
       } else {
         const reqScopeType: TopUpScopeType =
-          scopeType === 'org' ? 'bu' : (scopeType as TopUpScopeType);
+          scopeSelection.scopeType === 'org'
+            ? 'bu'
+            : (scopeSelection.scopeType as TopUpScopeType);
         await createTopUp({
           scopeType: reqScopeType,
-          scopeId,
+          scopeId: scopeSelection.scopeId,
           requestedUsd: parsedUsd,
           durationDays: parsedDays,
           justification: justification.trim(),
@@ -486,40 +456,25 @@ export function TopUpsPage({
           ) : null}
 
           <div>
-            <label htmlFor="tu-scope-type" className="mb-1.5 block text-xs font-medium text-ink-secondary">
-              Target Scope Level
+            <label className="mb-1.5 block text-xs font-medium text-ink-secondary">
+              Target Scope or Engineer
             </label>
-            <select
-              id="tu-scope-type"
-              value={scopeType}
-              onChange={(e) => setScopeType(e.target.value as ScopeType)}
-              className="ledger-input"
-            >
-              <option value="user">Individual Engineer</option>
-              <option value="team">Engineering Team</option>
-              <option value="bu">Business Unit</option>
-              {drawerMode === 'emergency' ? <option value="org">Organization</option> : null}
-            </select>
-          </div>
-
-          <div>
-            <label htmlFor="tu-scope-id" className="mb-1.5 block text-xs font-medium text-ink-secondary">
-              Target Entity
-            </label>
-            <select
-              id="tu-scope-id"
-              data-testid="tu-scope-id"
-              value={scopeId}
-              onChange={(e) => setScopeId(e.target.value)}
-              required
-              className="ledger-input"
-            >
-              {scopeOptions[scopeType].map((opt) => (
-                <option key={opt.id} value={opt.id}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+            <AsyncScopePicker
+              tree={hierarchy}
+              value={scopeSelection}
+              allowedScopeTypes={
+                drawerMode === 'emergency'
+                  ? (['user', 'team', 'bu', 'org'] as ScopeType[])
+                  : isTeamManager
+                    ? (['user', 'team'] as ScopeType[])
+                    : (['user', 'team', 'bu'] as ScopeType[])
+              }
+              userTeamId={isTeamManager ? userTeamId : null}
+              onChange={setScopeSelection}
+            />
+            <p className="ledger-hint mt-1.5">
+              Searches live across all organizations, teams, and engineers.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">

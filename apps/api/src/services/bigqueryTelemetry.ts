@@ -6,6 +6,7 @@ import {
   type BudgetDecision,
   type EnforcementScope,
   type FinOpsEvent,
+  type HourlyDemandPoint,
   type ModelArmorVerdict,
   type ModelProvider,
   type SocAuditEvent,
@@ -593,6 +594,86 @@ export class BigQueryTelemetryService {
       thinkingTokens: toNum(r.thinking_tokens),
       estimatedUsd: toNum(r.estimated_usd),
     }));
+  }
+
+  public async getHourlyDemandSeries(filter: UsageAnalyticsFilter): Promise<HourlyDemandPoint[]> {
+    const empty = () =>
+      Array.from({ length: 24 }, (_, hour) => ({
+        hour,
+        requests: 0,
+        usd: 0,
+        tokens: 0,
+        isOfficeHour: hour >= 9 && hour < 17,
+      }));
+    if (!this.finopsTable) return empty();
+    const projectId = this.finopsTable.split('.')[0];
+    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const params: BqQueryParameter[] = [
+      {
+        name: 'sinceTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.sinceIso },
+      },
+    ];
+    if (filter.orgId) {
+      clauses.push('org_id = @orgId');
+      params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = @buId');
+      params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = @teamId');
+      params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
+    }
+    if (filter.userId) {
+      clauses.push('user_id = @userId');
+      params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
+    }
+    if (filter.modelId) {
+      clauses.push('(served_model = @modelId OR requested_model = @modelId)');
+      params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
+    }
+    if (filter.clientSurface) {
+      clauses.push('client_surface = @clientSurface');
+      params.push({
+        name: 'clientSurface',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: filter.clientSurface },
+      });
+    }
+
+    const sql = `
+      SELECT
+        EXTRACT(HOUR FROM event_ts AT TIME ZONE 'UTC') AS hr,
+        COUNT(*) AS req_count,
+        SUM(COALESCE(estimated_usd, 0)) AS total_usd,
+        SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(thinking_tokens, 0)) AS total_tokens
+      FROM \`${this.finopsTable}\`
+      WHERE ${clauses.join(' AND ')}
+      GROUP BY 1
+    `;
+    const rows = await this.runQuery(projectId, sql, params);
+    const byHour = new Map<number, { requests: number; usd: number; tokens: number }>();
+    for (const r of rows) {
+      const hr = Math.max(0, Math.min(23, Math.floor(toNum(r.hr))));
+      byHour.set(hr, {
+        requests: toNum(r.req_count),
+        usd: Number(toNum(r.total_usd).toFixed(4)),
+        tokens: Math.round(toNum(r.total_tokens)),
+      });
+    }
+    return Array.from({ length: 24 }, (_, hour) => {
+      const hit = byHour.get(hour);
+      return {
+        hour,
+        requests: hit?.requests ?? 0,
+        usd: hit?.usd ?? 0,
+        tokens: hit?.tokens ?? 0,
+        isOfficeHour: hour >= 9 && hour < 17,
+      };
+    });
   }
 
   public async listFinOpsEvents(filter?: {

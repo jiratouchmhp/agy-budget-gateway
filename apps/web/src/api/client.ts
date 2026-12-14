@@ -12,6 +12,7 @@ import type {
   BudgetAlertEvent,
   BudgetDecision,
   BudgetPolicy,
+  BudgetStatus,
   BusinessUnit,
   CreateBUInput,
   CreateIdpGroupMappingInput,
@@ -51,6 +52,7 @@ import type {
   OpsSettings,
   Organization,
   OverviewStats,
+  PaginatedUsersResponse,
   PortalWhoAmIResponse,
   PublicTeamOption,
   RevokeUserInput,
@@ -66,6 +68,7 @@ import type {
   TokenExchangeResponse,
   TokenUsageAnalyticsResponse,
   TopUpRequest,
+  UserStatus,
   TopUpScopeType,
   TopUpStatus,
   TraceDetailResponse,
@@ -183,8 +186,19 @@ export async function getCapabilities(): Promise<OpsCapabilities> {
   return requestJson<OpsCapabilities>('/api/v1/ops/capabilities');
 }
 
-export async function getOverview(): Promise<OverviewStats> {
-  return requestJson<OverviewStats>('/api/v1/overview');
+export interface OverviewQueryParams {
+  range?: UsageTimeRange;
+  scopeType?: 'org' | 'bu' | 'team';
+  scopeId?: string;
+}
+
+export async function getOverview(params?: OverviewQueryParams): Promise<OverviewStats> {
+  const qs = toQueryString({
+    range: params?.range,
+    scopeType: params?.scopeType,
+    scopeId: params?.scopeId,
+  });
+  return requestJson<OverviewStats>(`/api/v1/overview${qs}`);
 }
 
 export interface UsageAnalyticsParams {
@@ -194,6 +208,10 @@ export interface UsageAnalyticsParams {
   provider?: 'all' | 'google' | 'anthropic' | 'openai' | 'xai';
   modelId?: string;
   clientSurface?: string;
+  childSearch?: string;
+  childSort?: 'spend_desc' | 'tokens_desc' | 'requests_desc' | 'name_asc';
+  childPage?: number;
+  childPageSize?: number;
 }
 
 export async function getUsageAnalytics(
@@ -206,6 +224,10 @@ export async function getUsageAnalytics(
     provider: params?.provider,
     modelId: params?.modelId,
     clientSurface: params?.clientSurface,
+    childSearch: params?.childSearch,
+    childSort: params?.childSort,
+    childPage: params?.childPage,
+    childPageSize: params?.childPageSize,
   });
   return requestJson<TokenUsageAnalyticsResponse>(`/api/v1/analytics/usage${qs}`);
 }
@@ -457,8 +479,41 @@ export async function resetOnboarding(): Promise<{ onboardingState: OnboardingSt
 // Hierarchy & Budget Policy CRUD
 // ---------------------------------------------------------------------------
 
-export async function getHierarchy(): Promise<HierarchyTreeResponse> {
-  return requestJson<HierarchyTreeResponse>('/api/v1/hierarchy');
+export async function getHierarchy(options?: {
+  includeUsers?: boolean;
+}): Promise<HierarchyTreeResponse> {
+  const qs =
+    options?.includeUsers === false ? '?includeUsers=false' : '';
+  return requestJson<HierarchyTreeResponse>(`/api/v1/hierarchy${qs}`);
+}
+
+export interface PaginatedUsersParams {
+  q?: string;
+  buId?: string;
+  teamId?: string;
+  role?: UserRole;
+  userStatus?: UserStatus;
+  budgetStatus?: BudgetStatus;
+  sortBy?: 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
+  page?: number;
+  pageSize?: number;
+}
+
+export async function getPaginatedUsers(
+  params?: PaginatedUsersParams,
+): Promise<PaginatedUsersResponse> {
+  const qs = toQueryString({
+    q: params?.q,
+    buId: params?.buId,
+    teamId: params?.teamId,
+    role: params?.role,
+    userStatus: params?.userStatus,
+    budgetStatus: params?.budgetStatus,
+    sortBy: params?.sortBy,
+    page: params?.page,
+    pageSize: params?.pageSize,
+  });
+  return requestJson<PaginatedUsersResponse>(`/api/v1/users${qs}`);
 }
 
 export async function createOrganization(input: CreateOrgInput): Promise<Organization> {

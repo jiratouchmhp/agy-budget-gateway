@@ -6,7 +6,6 @@ import type {
   PortalWhoAmIResponse,
   ScopeType,
 } from '@agy/shared';
-import { AnimatePresence, motion } from 'framer-motion';
 import { Lock, RefreshCw, ShieldAlert } from 'lucide-react';
 import {
   getCapabilities,
@@ -18,87 +17,39 @@ import {
   resetOnboarding,
   type HealthResponse,
 } from './api/client';
+import { CommandSearchModal } from './components/CommandSearchModal';
 import { ErrorBanner, LoadingLedger } from './components/PageState';
-import { Sidebar, type AppMode, type WorkspaceId } from './components/Sidebar';
 import { StatusTag } from './components/StatusTag';
 import { ToastProvider } from './components/ToastProvider';
-import { formatIdpProviderLabel } from './utils/format';
-import { AuditLogsPage } from './pages/AuditLogsPage';
+import { TopBar, type AppMode, type PrimarySection } from './components/TopBar';
+import { AccessWorkspace, type AccessTab } from './pages/AccessWorkspace';
 import { AuthGatePage } from './pages/AuthGatePage';
+import { BudgetsWorkspace, type BudgetsTab } from './pages/BudgetsWorkspace';
 import { DeveloperPortalPage } from './pages/DeveloperPortalPage';
-import { HierarchyPage } from './pages/HierarchyPage';
-import { IdentityPage } from './pages/IdentityPage';
-import { ModelsPage } from './pages/ModelsPage';
+import { GatewayWorkspace, type GatewayTab } from './pages/GatewayWorkspace';
 import { OnboardingWizardPage } from './pages/OnboardingWizardPage';
-import { OpsSettingsPage } from './pages/OpsSettingsPage';
 import { OverviewPage } from './pages/OverviewPage';
-import { SimulatorPage } from './pages/SimulatorPage';
 import {
   TokenAnalyticsPage,
   type AnalyticsInitialScope,
 } from './pages/TokenAnalyticsPage';
-import { TopUpsPage } from './pages/TopUpsPage';
+import { formatIdpProviderLabel } from './utils/format';
 
-const WORKSPACE_META: Record<WorkspaceId, { title: string; subtitle: string }> = {
-  overview: {
-    title: 'FinOps Overview',
-    subtitle:
-      'Executive spend telemetry, 1P vs. 3P model mix, cache savings, and Cloud Billing reconciliation.',
-  },
-  analytics: {
-    title: 'Token & Cost Analytics',
-    subtitle:
-      'Scope-filterable FinOps dashboard separating Uncached Input, Cached Input, Output, and Thinking token pricing, burn forecasts, and chargeback showback.',
-  },
-  hierarchy: {
-    title: 'Budget Hierarchy',
-    subtitle:
-      'Manage Organizations, Business Units, Teams, and Users with live 70/85/90/100% enforcement policies.',
-  },
-  simulator: {
-    title: 'Live Gateway Simulator',
-    subtitle:
-      'Execute real SSE inference streams through the atomic 5-scope budget engine and Model Armor SDP.',
-  },
-  models: {
-    title: 'Model Catalog & Pricing',
-    subtitle:
-      'Manage Gemini 4 1P and 3P Vertex AI Model Garden rates, live gateway probes, and 90% Gemini 4 Hydrogen fallback routing.',
-  },
-  topups: {
-    title: 'Top-Up Approvals',
-    subtitle: 'Review temporary quota requests or apply immediate Operations emergency overrides.',
-  },
-  identity: {
-    title: 'Identity & Access',
-    subtitle:
-      'Configure Google Cloud Identity, Microsoft Entra ID, or Generic OIDC, group mapping rules, and instant key revocation.',
-  },
-  ops: {
-    title: 'Operations & Guardrails',
-    subtitle:
-      'Tune Model Armor SDP enforcement, Redis fail-closed breakers, alert webhooks, and live MDM JSON.',
-  },
-  audit: {
-    title: 'Observability & Audit Logs',
-    subtitle:
-      'Split-plane FinOps metadata ledger with OTel trace waterfalls and CMEK-restricted SOC prompt audit.',
-  },
+const SECTION_TITLES: Record<PrimarySection, string> = {
+  overview: 'Overview',
+  usage: 'Usage',
+  budgets: 'Budgets',
+  gateway: 'Gateway',
+  access: 'Access',
 };
 
-const VALID_WORKSPACES: WorkspaceId[] = [
-  'overview',
-  'analytics',
-  'hierarchy',
-  'simulator',
-  'models',
-  'topups',
-  'identity',
-  'ops',
-  'audit',
-];
-
-function readInitialRoute(): { mode: AppMode; workspace: WorkspaceId } {
+function readInitialRoute(): {
+  mode: AppMode;
+  section: PrimarySection;
+  budgetsTab: BudgetsTab;
+  gatewayTab: GatewayTab;
+  accessTab: AccessTab;
+} {
   const params = new URLSearchParams(window.location.search);
   const modeParam = params.get('mode')?.toLowerCase();
   const rawTab = (
@@ -106,11 +57,38 @@ function readInitialRoute(): { mode: AppMode; workspace: WorkspaceId } {
     params.get('view') ||
     window.location.hash.replace(/^#\/?/, '')
   ).toLowerCase();
+
   const mode: AppMode = modeParam === 'portal' || rawTab === 'portal' ? 'portal' : 'admin';
-  const workspace: WorkspaceId = VALID_WORKSPACES.includes(rawTab as WorkspaceId)
-    ? (rawTab as WorkspaceId)
-    : 'overview';
-  return { mode, workspace };
+
+  // Support both new 5-tab URLs and legacy 9-tab bookmarks seamlessly
+  if (rawTab === 'usage' || rawTab === 'analytics') {
+    return { mode, section: 'usage', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity' };
+  }
+  if (rawTab === 'budgets' || rawTab === 'hierarchy') {
+    return { mode, section: 'budgets', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity' };
+  }
+  if (rawTab === 'people') {
+    return { mode, section: 'budgets', budgetsTab: 'people', gatewayTab: 'models', accessTab: 'identity' };
+  }
+  if (rawTab === 'topups' || rawTab === 'approvals') {
+    return { mode, section: 'budgets', budgetsTab: 'approvals', gatewayTab: 'models', accessTab: 'identity' };
+  }
+  if (rawTab === 'gateway' || rawTab === 'models') {
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity' };
+  }
+  if (rawTab === 'simulator' || rawTab === 'console') {
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'console', accessTab: 'identity' };
+  }
+  if (rawTab === 'ops') {
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'ops', accessTab: 'identity' };
+  }
+  if (rawTab === 'access' || rawTab === 'identity') {
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity' };
+  }
+  if (rawTab === 'audit') {
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'audit' };
+  }
+  return { mode, section: 'overview', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity' };
 }
 
 class WorkspaceErrorBoundary extends React.Component<
@@ -131,13 +109,13 @@ class WorkspaceErrorBoundary extends React.Component<
       return (
         <div className="ledger-surface m-6 border-status-blocked-border bg-status-blocked-bg/50 p-6">
           <h2 className="text-sm font-semibold text-status-blocked">Workspace recovery notice</h2>
-          <p className="mt-1 text-xs text-ink-secondary">{this.state.message}</p>
+          <p className="mt-1 text-xs text-mid">{this.state.message}</p>
           <button
             type="button"
             onClick={() => this.setState({ hasError: false, message: '' })}
             className="ledger-btn-secondary mt-4"
           >
-            Reload Workspace
+            Reload workspace
           </button>
         </div>
       );
@@ -149,13 +127,17 @@ class WorkspaceErrorBoundary extends React.Component<
 export function App() {
   const initial = readInitialRoute();
   const [mode, setMode] = useState<AppMode>(initial.mode);
-  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>(initial.workspace);
-  const [hierarchyFilter, setHierarchyFilter] = useState<'all' | BudgetStatus>('all');
-  const [analyticsScope, setAnalyticsScope] = useState<AnalyticsInitialScope | null>(null);
+  const [activeSection, setActiveSection] = useState<PrimarySection>(initial.section);
+  const [budgetsTab, setBudgetsTab] = useState<BudgetsTab>(initial.budgetsTab);
+  const [budgetsStatusFilter, setBudgetsStatusFilter] = useState<'all' | BudgetStatus>('all');
+  const [gatewayTab, setGatewayTab] = useState<GatewayTab>(initial.gatewayTab);
+  const [accessTab, setAccessTab] = useState<AccessTab>(initial.accessTab);
   const [auditInitialPlane, setAuditInitialPlane] = useState<'finops' | 'soc' | 'alerts'>('finops');
+  const [analyticsScope, setAnalyticsScope] = useState<AnalyticsInitialScope | null>(null);
+
   const [pendingTopupsCount, setPendingTopupsCount] = useState(0);
   const [health, setHealth] = useState<HealthResponse | null>(null);
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
 
   // Runtime Capabilities, Session & Onboarding State
   const [booting, setBooting] = useState(true);
@@ -190,7 +172,10 @@ export function App() {
       }
       setOnboardingCompleted(resolvedOnboardingCompleted);
 
-      if (who.authenticated && (who.user?.role === 'developer' || (who.authSource === 'iap' && !who.user))) {
+      if (
+        who.authenticated &&
+        (who.user?.role === 'developer' || (who.authSource === 'iap' && !who.user))
+      ) {
         setMode('portal');
       }
     } catch (err) {
@@ -205,6 +190,18 @@ export function App() {
   useEffect(() => {
     void loadBootContext(true);
   }, [loadBootContext]);
+
+  // Global ⌘K / Ctrl+K quick search shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const userRole = whoAmI?.user?.role ?? null;
   const userTeamId = whoAmI?.user?.teamId ?? null;
@@ -237,16 +234,7 @@ export function App() {
     (wizardForcedOpen || (isOrgAdmin && !onboardingCompleted && !onboardingDismissed));
 
   const effectiveMode: AppMode = canAccessOpsConsole ? mode : 'portal';
-  const effectiveWorkspace: WorkspaceId =
-    activeWorkspace === 'simulator' && !showSimulator
-      ? 'overview'
-      : activeWorkspace === 'identity' && !canViewIdentity
-        ? 'overview'
-        : activeWorkspace === 'ops' && !canViewOps
-          ? 'overview'
-          : activeWorkspace;
 
-  // Refresh pending top-up badge once authenticated for Ops Console roles
   useEffect(() => {
     if (
       booting ||
@@ -263,9 +251,7 @@ export function App() {
       .then((pending) => {
         if (active) setPendingTopupsCount(pending.length);
       })
-      .catch(() => {
-        // Ignore when role or transient error blocks badge query
-      });
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -277,11 +263,10 @@ export function App() {
     showOnboardingWizard,
     canAccessOpsConsole,
     effectiveMode,
-    effectiveWorkspace,
-    isLiveGateway,
+    activeSection,
   ]);
 
-  // Keep browser title & URL synchronized when inside main shell
+  // Synchronize browser title & clean URL params
   useEffect(() => {
     if (
       booting ||
@@ -292,27 +277,17 @@ export function App() {
     ) {
       return;
     }
-    const workspaceTitle =
-      effectiveWorkspace === 'simulator' && isLiveGateway
-        ? 'Live LLM Console'
-        : WORKSPACE_META[effectiveWorkspace].title;
-    const title =
+    document.title =
       effectiveMode === 'portal'
-        ? 'Developer Self-Serve Portal — Antigravity'
-        : `${workspaceTitle} — Antigravity FinOps`;
-    document.title = title;
+        ? 'My Workspace — Antigravity FinOps'
+        : `${SECTION_TITLES[activeSection]} — Antigravity FinOps`;
 
     const url = new URL(window.location.href);
     url.searchParams.delete('auth_error');
     url.searchParams.delete('email');
     url.searchParams.set('mode', effectiveMode);
-    if (effectiveMode === 'admin') {
-      url.searchParams.set('tab', effectiveWorkspace);
-      url.searchParams.set('view', effectiveWorkspace);
-    } else {
-      url.searchParams.set('tab', 'portal');
-      url.searchParams.delete('view');
-    }
+    url.searchParams.set('tab', effectiveMode === 'admin' ? activeSection : 'portal');
+    url.searchParams.delete('view');
     window.history.replaceState({}, '', url.toString());
   }, [
     booting,
@@ -321,8 +296,7 @@ export function App() {
     isIapAccessPending,
     showOnboardingWizard,
     effectiveMode,
-    effectiveWorkspace,
-    isLiveGateway,
+    activeSection,
   ]);
 
   async function handleAuthenticated(session: AuthSessionResponse) {
@@ -334,9 +308,8 @@ export function App() {
       setMode('portal');
     } else {
       setMode('admin');
-      setActiveWorkspace('overview');
+      setActiveSection('overview');
     }
-
     await loadBootContext(false);
   }
 
@@ -358,7 +331,7 @@ export function App() {
     setOnboardingDismissed(false);
     setWizardForcedOpen(false);
     setMode('admin');
-    setActiveWorkspace('overview');
+    setActiveSection('overview');
     await loadBootContext(false);
   }
 
@@ -366,7 +339,7 @@ export function App() {
     setOnboardingDismissed(true);
     setWizardForcedOpen(false);
     setMode('admin');
-    setActiveWorkspace('overview');
+    setActiveSection('overview');
   }
 
   function handleOpenOnboarding() {
@@ -382,70 +355,52 @@ export function App() {
     await loadBootContext(false);
   }
 
-  function handleSelectWorkspace(ws: WorkspaceId) {
-    if (ws !== 'hierarchy') setHierarchyFilter('all');
-    if (ws !== 'audit') setAuditInitialPlane('finops');
-    if (ws !== 'analytics') setAnalyticsScope(null);
-    if (ws === 'simulator' && !showSimulator) return;
-    if (ws === 'identity' && !canViewIdentity) return;
-    if (ws === 'ops' && !canViewOps) return;
+  function handleSelectSection(section: PrimarySection) {
+    if (section !== 'budgets') setBudgetsStatusFilter('all');
+    if (section !== 'usage') setAnalyticsScope(null);
     setMode('admin');
-    setActiveWorkspace(ws);
+    setActiveSection(section);
   }
 
   function handleInspectScopeUsage(scopeType: ScopeType, scopeId: string) {
     setAnalyticsScope({ scopeType, scopeId });
     setMode('admin');
-    setActiveWorkspace('analytics');
+    setActiveSection('usage');
   }
 
   function handleOverviewNavigate(
-    ws: 'analytics' | 'hierarchy' | 'topups' | 'simulator' | 'audit' | 'ops',
+    section: 'usage' | 'budgets' | 'gateway' | 'access',
     opts?: {
-      hierarchyStatusFilter?: 'alert' | 'downgraded' | 'blocked';
+      budgetsTab?: BudgetsTab;
+      gatewayTab?: GatewayTab;
+      accessTab?: AccessTab;
       auditPlane?: 'finops' | 'soc' | 'alerts';
+      scopeType?: ScopeType;
+      scopeId?: string;
     },
   ) {
-    if (ws === 'simulator' && !showSimulator) return;
-    if (ws === 'ops' && !canViewOps) return;
-    if (ws === 'hierarchy' && opts?.hierarchyStatusFilter) {
-      setHierarchyFilter(opts.hierarchyStatusFilter);
-    }
-    if (ws === 'audit') {
-      setAuditInitialPlane(opts?.auditPlane ?? 'finops');
+    if (opts?.budgetsTab) setBudgetsTab(opts.budgetsTab);
+    if (opts?.gatewayTab) setGatewayTab(opts.gatewayTab);
+    if (opts?.accessTab) setAccessTab(opts.accessTab);
+    if (opts?.auditPlane) setAuditInitialPlane(opts.auditPlane);
+    if (opts?.scopeType && opts?.scopeId) {
+      setAnalyticsScope({ scopeType: opts.scopeType, scopeId: opts.scopeId });
     }
     setMode('admin');
-    setActiveWorkspace(ws);
+    setActiveSection(section);
   }
-
-  const headerMeta =
-    effectiveMode === 'portal'
-      ? {
-          title: 'Developer Self-Serve Portal',
-          subtitle:
-            'Inspect your personal & team quotas, generate expiring Phase 1 virtual keys, or configure the Phase 2 loopback OIDC helper.',
-        }
-      : effectiveWorkspace === 'simulator' && isLiveGateway
-        ? {
-            title: 'Live LLM Console',
-            subtitle:
-              'Execute real Vertex AI inference through the LiteLLM Enterprise Gateway, live 5-scope Redis budgets, and Model Armor SDP.',
-          }
-        : WORKSPACE_META[effectiveWorkspace];
-
-  const transitionKey = effectiveMode === 'portal' ? 'portal' : effectiveWorkspace;
 
   return (
     <ToastProvider>
       {booting ? (
         <div
           data-testid="app-booting"
-          className="mx-auto flex min-h-screen max-w-[1160px] flex-col justify-center px-5 py-10"
+          className="mx-auto flex min-h-screen max-w-[1360px] flex-col justify-center bg-card px-6 py-10"
         >
           <LoadingLedger rows={4} />
         </div>
       ) : bootError && !capabilities ? (
-        <div className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-5 py-10">
+        <div className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center bg-card px-6 py-10">
           <ErrorBanner message={bootError} onRetry={() => void loadBootContext(true)} />
         </div>
       ) : requiresAuthGate && capabilities ? (
@@ -453,19 +408,20 @@ export function App() {
       ) : requiresGcpIapAuth ? (
         <div
           data-testid="gcp-identity-required"
-          className="flex min-h-screen items-center justify-center bg-canvas px-5 py-10"
+          className="flex min-h-screen items-center justify-center bg-paper px-5 py-10"
         >
           <div className="ledger-surface max-w-md space-y-4 p-6 text-center">
             <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-accent-border bg-accent-subtle text-plot">
               <Lock className="h-4 w-4" strokeWidth={1.75} />
             </span>
             <div>
-              <h1 className="text-base font-semibold text-ink-primary">
+              <h1 className="text-base font-semibold text-ink">
                 Google Cloud Identity Sign-In Required
               </h1>
-              <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
-                This deployment enforces <code className="font-mono-tabular">AUTH_MODE=gcp_identity</code>.
-                Open this portal through Cloud Run IAP or supply a verified OIDC Bearer token.
+              <p className="mt-1.5 text-xs leading-relaxed text-mid">
+                This deployment enforces{' '}
+                <code className="font-mono-tabular">AUTH_MODE=gcp_identity</code>. Open this portal
+                through Cloud Run IAP or supply a verified OIDC Bearer token.
               </p>
             </div>
             <button
@@ -473,21 +429,21 @@ export function App() {
               onClick={() => void loadBootContext(true)}
               className="ledger-btn-primary w-full justify-center"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Retry Session Check
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+              Retry session check
             </button>
           </div>
         </div>
       ) : isIapAccessPending ? (
         <div
           data-testid="iap-access-pending"
-          className="flex min-h-screen items-center justify-center bg-canvas px-5 py-10"
+          className="flex min-h-screen items-center justify-center bg-paper px-5 py-10"
         >
           <div className="ledger-surface w-full max-w-[480px] overflow-hidden">
-            <div className="border-b border-border bg-surface-subtle/60 px-6 py-4">
+            <div className="border-b border-line bg-paper px-6 py-4">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-status-alert uppercase">
-                  <ShieldAlert className="h-3.5 w-3.5" />
+                  <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.75} />
                   Group Authorization Required
                 </span>
                 <StatusTag
@@ -497,29 +453,28 @@ export function App() {
                   tone="cobalt"
                 />
               </div>
-              <h1 className="mt-2 text-[18px] font-semibold tracking-tight text-ink-primary">
-                Access Pending — IdP Group Membership Required
+              <h1 className="mt-2 text-[18px] font-semibold tracking-tight text-ink">
+                Access pending — IdP group membership required
               </h1>
             </div>
 
             <div className="space-y-4 p-6">
-              <div className="rounded-lg border border-border bg-surface-subtle/45 px-3.5 py-2.5">
-                <span className="block text-[10.5px] font-semibold tracking-wider text-ink-muted uppercase">
+              <div className="rounded-lg border border-line bg-paper px-3.5 py-2.5">
+                <span className="block text-[10.5px] font-semibold tracking-wider text-muted uppercase">
                   Verified Corporate Email
                 </span>
                 <code
                   data-testid="iap-pending-email"
-                  className="mt-0.5 block font-mono-tabular text-[13px] font-semibold text-ink-primary"
+                  className="mt-0.5 block font-mono-tabular text-[13px] font-semibold text-ink"
                 >
                   {whoAmI?.email ?? 'Unknown identity'}
                 </code>
               </div>
 
-              <p className="text-xs leading-relaxed text-ink-secondary">
-                Your identity was verified by Google Cloud IAP, but access to the Antigravity
-                Enterprise Gateway is controlled by enterprise IdP group mappings. Ask your
-                organization administrator to add your corporate account to an authorized group in{' '}
-                <strong className="font-semibold text-ink-primary">Identity &amp; Access</strong>.
+              <p className="text-xs leading-relaxed text-mid">
+                Your identity was verified by Google Cloud IAP, but access is controlled by
+                enterprise IdP group mappings. Ask your administrator to add your corporate account
+                to an authorized group under <strong className="font-semibold text-ink">Access</strong>.
               </p>
 
               <button
@@ -530,7 +485,7 @@ export function App() {
                 className="ledger-btn-primary w-full justify-center py-2.5 text-[13px] font-semibold"
               >
                 <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
-                Re-check Access
+                Re-check access
               </button>
             </div>
           </div>
@@ -542,145 +497,105 @@ export function App() {
           onCompleted={handleOnboardingCompleted}
         />
       ) : (
-        <div className="flex min-h-screen bg-canvas text-ink-primary">
-          <Sidebar
+        <div className="flex min-h-screen flex-col bg-card text-ink">
+          <TopBar
             mode={effectiveMode}
-            activeWorkspace={effectiveWorkspace}
+            activeSection={activeSection}
             pendingTopupsCount={pendingTopupsCount}
             health={health}
-            billingMonth={new Date().toISOString().slice(0, 7)}
             capabilities={capabilities}
             whoAmI={whoAmI}
             onboardingCompleted={onboardingCompleted}
             canAccessOpsConsole={canAccessOpsConsole}
             signingOut={signingOut}
-            mobileOpen={mobileOpen}
-            onCloseMobile={() => setMobileOpen(false)}
-            onOpenMobile={() => setMobileOpen(true)}
-            onSelectWorkspace={handleSelectWorkspace}
+            onSelectSection={handleSelectSection}
             onSwitchMode={(nextMode) => {
               if (nextMode === 'admin' && !canAccessOpsConsole) return;
               setMode(nextMode);
             }}
+            onOpenSearch={() => setSearchOpen(true)}
             onOpenOnboarding={handleOpenOnboarding}
             onSignOut={() => void handleSignOut()}
           />
 
-          <div className="flex min-w-0 flex-1 flex-col">
-            {/* Crisp Pocket Studio Top Header Bar */}
-            <header className="sticky top-0 z-20 border-b border-line bg-card/95 backdrop-blur-xs">
-              <div className="mx-auto flex min-h-16 max-w-[1440px] items-center justify-between gap-4 px-5 py-3 pl-14 lg:px-8">
-                <div className="min-w-0">
-                  <h1 className="truncate text-[20px] leading-7 font-semibold tracking-[-0.02em] text-ink">
-                    {headerMeta.title}
-                  </h1>
-                  <p className="mt-0.5 truncate text-[12.5px] text-mid">
-                    {headerMeta.subtitle}
-                  </p>
-                </div>
-                <div className="hidden shrink-0 items-center gap-2 sm:flex">
-                  {isLiveGateway ? (
-                    <span className="rounded-md bg-positive-soft px-2 py-1 font-mono-tabular text-[10.5px] font-semibold text-positive">
-                      LIVE GATEWAY
-                    </span>
-                  ) : null}
-                  {capabilities?.telemetrySource === 'bigquery' ? (
-                    <span className="rounded-md bg-positive-soft px-2 py-1 font-mono-tabular text-[10.5px] font-semibold text-positive">
-                      LIVE BIGQUERY
-                    </span>
-                  ) : null}
-                  <span className="rounded-lg border border-line bg-well px-2.5 py-1 font-mono-tabular text-[11px] font-medium text-mid">
-                    {effectiveMode === 'portal' ? 'DEVELOPER PORTAL' : 'OPS CONSOLE'}
-                  </span>
-                </div>
-              </div>
-            </header>
+          <main className="mx-auto w-full max-w-[1360px] flex-1 px-4 py-7 sm:px-8">
+            <WorkspaceErrorBoundary>
+              {effectiveMode === 'portal' ? (
+                <DeveloperPortalPage
+                  capabilities={capabilities}
+                  initialWhoAmI={whoAmI}
+                  onEnrolled={() => loadBootContext(false)}
+                />
+              ) : activeSection === 'overview' ? (
+                <OverviewPage
+                  capabilities={capabilities}
+                  approverEmail={whoAmI?.user?.email}
+                  userRole={userRole}
+                  userTeamId={userTeamId}
+                  isOrgAdmin={isOrgAdmin}
+                  onboardingCompleted={onboardingCompleted}
+                  onNavigate={handleOverviewNavigate}
+                  onOpenPortal={() => setMode('portal')}
+                  onOpenOnboarding={handleOpenOnboarding}
+                  onPendingTopupsChange={setPendingTopupsCount}
+                />
+              ) : activeSection === 'usage' ? (
+                <TokenAnalyticsPage
+                  capabilities={capabilities}
+                  userRole={userRole}
+                  userTeamId={userTeamId}
+                  initialScope={analyticsScope}
+                />
+              ) : activeSection === 'budgets' ? (
+                <BudgetsWorkspace
+                  initialTab={budgetsTab}
+                  initialStatusFilter={budgetsStatusFilter}
+                  userRole={userRole}
+                  userTeamId={userTeamId}
+                  operatorEmail={whoAmI?.user?.email}
+                  pendingTopupsCount={pendingTopupsCount}
+                  onPendingCountChange={setPendingTopupsCount}
+                  onInspectUsage={handleInspectScopeUsage}
+                />
+              ) : activeSection === 'gateway' ? (
+                <GatewayWorkspace
+                  initialTab={gatewayTab}
+                  capabilities={capabilities}
+                  userRole={userRole}
+                  isOrgAdmin={isOrgAdmin}
+                  onboardingCompleted={onboardingCompleted}
+                  operatorEmail={whoAmI?.user?.email}
+                  canViewOps={canViewOps}
+                  canUseConsole={showSimulator}
+                  onJumpToApprovals={() => {
+                    setBudgetsTab('approvals');
+                    setActiveSection('budgets');
+                  }}
+                  onOpenOnboarding={handleOpenOnboarding}
+                  onResetOnboarding={handleResetOnboarding}
+                />
+              ) : (
+                <AccessWorkspace
+                  initialTab={accessTab}
+                  initialAuditPlane={auditInitialPlane}
+                  capabilities={capabilities}
+                  userRole={userRole}
+                  canViewIdentity={canViewIdentity}
+                  onOpenPeople={() => {
+                    setBudgetsTab('people');
+                    setActiveSection('budgets');
+                  }}
+                />
+              )}
+            </WorkspaceErrorBoundary>
+          </main>
 
-            {/* Main Workspace Canvas */}
-            <main className="mx-auto w-full max-w-[1440px] flex-1 px-5 py-6 lg:px-8">
-              <WorkspaceErrorBoundary>
-                <AnimatePresence mode="wait" initial={false}>
-                  <motion.div
-                    key={transitionKey}
-                    initial={{ opacity: 0, y: 4 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -3 }}
-                    transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-                  >
-                    {effectiveMode === 'portal' ? (
-                      <DeveloperPortalPage
-                        capabilities={capabilities}
-                        initialWhoAmI={whoAmI}
-                        onEnrolled={() => loadBootContext(false)}
-                      />
-                    ) : effectiveWorkspace === 'overview' ? (
-                      <OverviewPage
-                        capabilities={capabilities}
-                        approverEmail={whoAmI?.user?.email}
-                        userRole={userRole}
-                        userTeamId={userTeamId}
-                        isOrgAdmin={isOrgAdmin}
-                        onboardingCompleted={onboardingCompleted}
-                        onNavigate={handleOverviewNavigate}
-                        onOpenPortal={() => setMode('portal')}
-                        onOpenOnboarding={handleOpenOnboarding}
-                        onPendingTopupsChange={setPendingTopupsCount}
-                      />
-                    ) : effectiveWorkspace === 'analytics' ? (
-                      <TokenAnalyticsPage
-                        capabilities={capabilities}
-                        userRole={userRole}
-                        userTeamId={userTeamId}
-                        initialScope={analyticsScope}
-                      />
-                    ) : effectiveWorkspace === 'hierarchy' ? (
-                      <HierarchyPage
-                        initialStatusFilter={hierarchyFilter}
-                        userRole={userRole}
-                        userTeamId={userTeamId}
-                        operatorEmail={whoAmI?.user?.email}
-                        onInspectUsage={handleInspectScopeUsage}
-                      />
-                    ) : effectiveWorkspace === 'simulator' && showSimulator ? (
-                      <SimulatorPage
-                        capabilities={capabilities}
-                        onJumpToTopUps={() => {
-                          setMode('admin');
-                          setActiveWorkspace('topups');
-                        }}
-                      />
-                    ) : effectiveWorkspace === 'models' ? (
-                      <ModelsPage userRole={userRole} />
-                    ) : effectiveWorkspace === 'topups' ? (
-                      <TopUpsPage
-                        operatorEmail={whoAmI?.user?.email}
-                        userRole={userRole}
-                        userTeamId={userTeamId}
-                        onPendingCountChange={setPendingTopupsCount}
-                      />
-                    ) : effectiveWorkspace === 'identity' ? (
-                      <IdentityPage />
-                    ) : effectiveWorkspace === 'ops' && canViewOps ? (
-                      <OpsSettingsPage
-                        capabilities={capabilities}
-                        isOrgAdmin={isOrgAdmin}
-                        onboardingCompleted={onboardingCompleted}
-                        operatorEmail={whoAmI?.user?.email}
-                        onOpenOnboarding={handleOpenOnboarding}
-                        onResetOnboarding={handleResetOnboarding}
-                      />
-                    ) : (
-                      <AuditLogsPage
-                        capabilities={capabilities}
-                        userRole={userRole}
-                        initialPlane={auditInitialPlane}
-                      />
-                    )}
-                  </motion.div>
-                </AnimatePresence>
-              </WorkspaceErrorBoundary>
-            </main>
-          </div>
+          <CommandSearchModal
+            open={searchOpen}
+            onClose={() => setSearchOpen(false)}
+            onSelectScope={handleInspectScopeUsage}
+            onJumpSection={handleSelectSection}
+          />
         </div>
       )}
     </ToastProvider>

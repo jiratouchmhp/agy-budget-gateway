@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
-  HierarchyTreeResponse,
   IssueKeyResponse,
   IssuedKey,
   OpsCapabilities,
+  PaginatedUsersResponse,
   PortalWhoAmIResponse,
   PublicTeamOption,
   TokenExchangeResponse,
@@ -25,9 +25,9 @@ import {
   ApiError,
   exchangeOidcToken,
   getAuthTeams,
-  getHierarchy,
   getIssuedKeys,
   getMdmConfig,
+  getPaginatedUsers,
   getPortalMe,
   getPortalWhoAmI,
   getUsageAnalytics,
@@ -72,7 +72,7 @@ export function DeveloperPortalPage({
   onEnrolled,
 }: DeveloperPortalPageProps) {
   const { pushToast } = useToast();
-  const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
+  const [demoUsers, setDemoUsers] = useState<PaginatedUsersResponse['items']>([]);
   const [portalMe, setPortalMe] = useState<PortalMeResponse | null>(null);
   const [whoami, setWhoami] = useState<PortalWhoAmIResponse | null>(initialWhoAmI ?? null);
   const [publicTeams, setPublicTeams] = useState<PublicTeamOption[]>([]);
@@ -127,49 +127,37 @@ export function DeveloperPortalPage({
 
       const isUnenrolledIap = Boolean(who?.authenticated && who.authSource === 'iap' && !who.user);
       if (isUnenrolledIap) {
-        setTree(null);
+        setDemoUsers([]);
         setPortalMe(null);
         return;
       }
 
-      const canLoadDemoTree = isDemoSeed && who?.user?.role !== 'developer';
-      if (canLoadDemoTree) {
-        const [h, me] = await Promise.all([
-          getHierarchy().catch(() => null),
+      const canLoadDemoList = isDemoSeed && who?.user?.role !== 'developer';
+      if (canLoadDemoList) {
+        const [usersPage, me] = await Promise.all([
+          getPaginatedUsers({ page: 1, pageSize: 25, sortBy: 'spend_desc' }).catch(() => null),
           getPortalMe(forceSelectUserId || who?.user?.userId).catch(() => null),
         ]);
-        setTree(h);
+        const items = usersPage?.items ?? [];
+        setDemoUsers(items);
         setPortalMe(me);
         if (me) setUserKeys(me.keys ?? []);
         setSelectedUserId((prev) => {
           if (forceSelectUserId) return forceSelectUserId;
           if (who?.authenticated && who.user && !prev) return who.user.userId;
           if (prev) return prev;
-          if (h) {
-            const users: UserNode[] = [];
-            for (const org of h.organizations) {
-              for (const bu of org.businessUnits) {
-                for (const team of bu.teams) {
-                  for (const u of team.users) users.push(u);
-                }
-              }
-            }
-            const preferred =
-              users.find((u) => u.userStatus === 'active' && u.role === 'developer') ?? users[0];
-            return preferred?.userId ?? '';
-          }
-          return me?.user.userId ?? '';
+          return me?.user.userId ?? items[0]?.userId ?? '';
         });
       } else {
         const me = await getPortalMe(forceSelectUserId || who?.user?.userId);
-        setTree(null);
+        setDemoUsers([]);
         setPortalMe(me);
         setUserKeys(me.keys ?? []);
         setSelectedUserId(me.user.userId);
       }
     } catch (err) {
       if (err instanceof ApiError && err.code === 'USER_NOT_ENROLLED') {
-        setTree(null);
+        setDemoUsers([]);
         setPortalMe(null);
       } else {
         setError(err instanceof Error ? err.message : 'Failed to load Developer Portal');
@@ -198,57 +186,28 @@ export function DeveloperPortalPage({
       setIssuedResult(null);
       setBrokerResult(null);
       void loadUserKeys(selectedUserId);
-    }
-  }, [selectedUserId, loadUserKeys]);
-
-  const flatUsers = useMemo<FlattenedUser[]>(() => {
-    if (tree) {
-      const list: FlattenedUser[] = [];
-      for (const org of tree.organizations) {
-        for (const bu of org.businessUnits) {
-          for (const team of bu.teams) {
-            for (const user of team.users) {
-              list.push({ user, team, bu, org });
-            }
-          }
-        }
+      if (portalMe && portalMe.user.userId !== selectedUserId) {
+        void getPortalMe(selectedUserId)
+          .then((me) => setPortalMe(me))
+          .catch(() => {});
       }
-      if (list.length > 0) return list;
     }
-    if (portalMe) {
-      return [
-        {
-          user: portalMe.user,
-          team: portalMe.team,
-          bu: portalMe.bu,
-          org: portalMe.org,
-        },
-      ];
-    }
-    return [];
-  }, [tree, portalMe]);
+  }, [selectedUserId, loadUserKeys, portalMe]);
 
-  const availableTeams = useMemo<Array<{ teamId: string; teamName: string; buName: string }>>(() => {
-    if (tree) {
-      const teams: Array<{ teamId: string; teamName: string; buName: string }> = [];
-      for (const org of tree.organizations) {
-        for (const bu of org.businessUnits) {
-          for (const team of bu.teams) {
-            if (team.active) {
-              teams.push({ teamId: team.teamId, teamName: team.name, buName: bu.name });
-            }
-          }
-        }
-      }
-      if (teams.length > 0) return teams;
-    }
-    return publicTeams.map((t) => ({ teamId: t.teamId, teamName: t.name, buName: t.buName }));
-  }, [tree, publicTeams]);
-
-  const currentCtx = useMemo(
-    () => flatUsers.find((f) => f.user.userId === selectedUserId) ?? flatUsers[0] ?? null,
-    [flatUsers, selectedUserId],
+  const availableTeams = useMemo<Array<{ teamId: string; teamName: string; buName: string }>>(
+    () => publicTeams.map((t) => ({ teamId: t.teamId, teamName: t.name, buName: t.buName })),
+    [publicTeams],
   );
+
+  const currentCtx = useMemo<FlattenedUser | null>(() => {
+    if (!portalMe) return null;
+    return {
+      user: portalMe.user,
+      team: portalMe.team,
+      bu: portalMe.bu,
+      org: portalMe.org,
+    };
+  }, [portalMe]);
 
   const currentUserId = currentCtx?.user.userId ?? '';
   useEffect(() => {
@@ -410,8 +369,8 @@ export function DeveloperPortalPage({
     whoami?.authenticated && whoami.authSource === 'iap' && !whoami.user && whoami.email,
   );
 
-  if (loading && !tree && !portalMe && !showIapEnrollBanner) return <LoadingLedger rows={5} />;
-  if (error && !tree && !portalMe && !showIapEnrollBanner) {
+  if (loading && !portalMe && !showIapEnrollBanner) return <LoadingLedger rows={5} />;
+  if (error && !portalMe && !showIapEnrollBanner) {
     return <ErrorBanner message={error} onRetry={() => void loadHierarchy(false)} />;
   }
 
@@ -605,6 +564,31 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
 
   return (
     <div className="space-y-6" data-testid="developer-portal-page">
+      {/* Pocket Studio Page Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.02em] text-ink">
+          My Workspace
+        </h1>
+        <button
+          type="button"
+          id="portal-request-topup-btn"
+          data-testid="portal-request-topup-btn"
+          onClick={() =>
+            setTopUpTarget({
+              mode: 'request',
+              scopeType: 'user',
+              scopeId: currentCtx.user.userId,
+              scopeName: currentCtx.user.displayName,
+              requesterUserId: currentCtx.user.userId,
+            })
+          }
+          className="ledger-btn-secondary h-9 text-[13px]"
+        >
+          <PlusCircle className="size-3.5 text-plot" strokeWidth={1.75} />
+          Request Top-Up
+        </button>
+      </div>
+
       {iapEnrollBanner}
       {/* SSO Identity & Persona Switch Strip */}
       <section className="ledger-surface flex flex-wrap items-center justify-between gap-4 p-4">
@@ -652,7 +636,7 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {showDemoPersonaSelector ? (
+          {showDemoPersonaSelector && demoUsers.length > 0 ? (
             <>
               <label htmlFor="portal-persona-select" className="text-xs font-medium text-ink-muted">
                 Preview as:
@@ -664,32 +648,14 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
                 onChange={(e) => setSelectedUserId(e.target.value)}
                 className="ledger-input w-56 py-1.5 text-xs"
               >
-                {flatUsers.map((item) => (
-                  <option key={item.user.userId} value={item.user.userId}>
-                    {item.user.displayName} ({item.team.name})
+                {demoUsers.map((item) => (
+                  <option key={item.userId} value={item.userId}>
+                    {item.displayName} ({item.teamName})
                   </option>
                 ))}
               </select>
             </>
           ) : null}
-          <button
-            type="button"
-            id="portal-request-topup-btn"
-            data-testid="portal-request-topup-btn"
-            onClick={() =>
-              setTopUpTarget({
-                mode: 'request',
-                scopeType: 'user',
-                scopeId: currentCtx.user.userId,
-                scopeName: currentCtx.user.displayName,
-                requesterUserId: currentCtx.user.userId,
-              })
-            }
-            className="ledger-btn-secondary py-1.5 text-xs"
-          >
-            <PlusCircle className="h-3.5 w-3.5 text-accent" />
-            Request Top-Up
-          </button>
         </div>
       </section>
 

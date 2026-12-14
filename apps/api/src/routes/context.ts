@@ -14,12 +14,17 @@ import {
   type HierarchyTreeTotals,
   type IdpProvider,
   type OrgNode,
+  type PaginatedUsersFacets,
+  type PaginatedUsersResponse,
   type PortalAuthSource,
   type ScopeBudgetMetrics,
   type ScopeType,
   type TeamNode,
   type User,
   type UserNode,
+  type UserRole,
+  type UserStatus,
+  type BudgetStatus,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 import type {
@@ -322,7 +327,11 @@ function buildMetrics(params: {
   };
 }
 
-export async function buildHierarchyTree(services: AppServices): Promise<HierarchyTreeResponse> {
+export async function buildHierarchyTree(
+  services: AppServices,
+  options: { includeUsers?: boolean } = {},
+): Promise<HierarchyTreeResponse> {
+  const includeUsers = options.includeUsers !== false;
   const now = new Date();
   const billingMonth = getUtcBillingMonth(now);
   const monthStartIso = getUtcMonthStartIso(now);
@@ -346,16 +355,17 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
             return emptyRollup();
           })
       : Promise.resolve(emptyRollup()),
-    services.repo.listIssuedKeys({ activeOnly: true }),
+    includeUsers ? services.repo.listIssuedKeys({ activeOnly: true }) : Promise.resolve([]),
   ]);
 
-  // Merge live Memorystore Redis spend & inflight counters written by LiteLLM callbacks.py
+  // Merge live Memorystore Redis spend & inflight counters written by LiteLLM callbacks.py.
+  // When includeUsers=false (1,000+ user overview/structure views), skip per-user Redis MGET fan-out.
   const redisSnap = await services.budgetEngine.getLiveRedisSpendSnapshot(
     {
       orgIds: orgs.map((o) => o.orgId),
       buIds: bus.map((b) => b.buId),
       teamIds: teams.map((t) => t.teamId),
-      userIds: users.map((u) => u.userId),
+      userIds: includeUsers ? users.map((u) => u.userId) : [],
     },
     now,
   );
@@ -384,27 +394,32 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
   };
 
   const userNodesByTeam = new Map<string, UserNode[]>();
+  const userCountByTeam = new Map<string, number>();
   for (const u of users) {
     if (u.status === 'active') totals.activeUsers += 1;
     else if (u.status === 'suspended') totals.suspendedUsers += 1;
     else totals.offboardedUsers += 1;
+
+    userCountByTeam.set(u.teamId, (userCountByTeam.get(u.teamId) ?? 0) + 1);
 
     const metrics = buildMetrics({
       policy: getPolicy('user', u.userId),
       agg: mergeScopeAggregate(
         rollup.monthlyByUser.get(u.userId),
         bqRollup.monthlyByUser.get(u.userId),
-        redisSnap.monthlyByUser.get(u.userId) ?? 0,
+        includeUsers ? (redisSnap.monthlyByUser.get(u.userId) ?? 0) : 0,
       ),
       dailyMicroUsd: Math.max(
         rollup.dailyByUser.get(u.userId) ?? 0,
         bqRollup.dailyByUser.get(u.userId) ?? 0,
-        redisSnap.dailyByUser.get(u.userId) ?? 0,
+        includeUsers ? (redisSnap.dailyByUser.get(u.userId) ?? 0) : 0,
       ),
-      inflightMicroUsd: Math.max(
-        services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
-        redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
-      ),
+      inflightMicroUsd: includeUsers
+        ? Math.max(
+            services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+            redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
+          )
+        : 0,
       now,
     });
 
@@ -413,21 +428,24 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
     else if (metrics.status === 'downgraded') totals.downgradedCount += 1;
     else totals.blockedCount += 1;
 
-    const { status: userStatus, ...userRest } = u;
-    const node: UserNode = {
-      ...userRest,
-      ...metrics,
-      userStatus,
-      activeKeyCount: keyCountByUser.get(u.userId) ?? 0,
-    };
-    const arr = userNodesByTeam.get(u.teamId) ?? [];
-    arr.push(node);
-    userNodesByTeam.set(u.teamId, arr);
+    if (includeUsers) {
+      const { status: userStatus, ...userRest } = u;
+      const node: UserNode = {
+        ...userRest,
+        ...metrics,
+        userStatus,
+        activeKeyCount: keyCountByUser.get(u.userId) ?? 0,
+      };
+      const arr = userNodesByTeam.get(u.teamId) ?? [];
+      arr.push(node);
+      userNodesByTeam.set(u.teamId, arr);
+    }
   }
 
   const teamNodesByBu = new Map<string, TeamNode[]>();
   for (const t of teams) {
-    const teamUsers = userNodesByTeam.get(t.teamId) ?? [];
+    const teamUsers = includeUsers ? (userNodesByTeam.get(t.teamId) ?? []) : [];
+    const teamUserCount = userCountByTeam.get(t.teamId) ?? 0;
     const metrics = buildMetrics({
       policy: getPolicy('team', t.teamId),
       agg: mergeScopeAggregate(
@@ -445,7 +463,7 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
     const node: TeamNode = {
       ...t,
       ...metrics,
-      userCount: teamUsers.length,
+      userCount: teamUserCount,
       users: teamUsers,
     };
     const arr = teamNodesByBu.get(t.buId) ?? [];
@@ -516,6 +534,212 @@ export async function buildHierarchyTree(services: AppServices): Promise<Hierarc
     generatedAt: now.toISOString(),
     organizations,
     totals,
+  };
+}
+
+export interface PaginatedUsersQueryInput {
+  q?: string;
+  buId?: string;
+  teamId?: string;
+  role?: UserRole;
+  userStatus?: UserStatus;
+  budgetStatus?: BudgetStatus;
+  sortBy: 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
+  page: number;
+  pageSize: number;
+}
+
+/**
+ * High-scale server-paginated user directory designed for 1,000–50,000+ users.
+ * Computes facets and sorting from SQL + BigQuery spend rollups, then hydrates live
+ * Memorystore Redis spend and active key counts ONLY for the active page slice (<= 100 rows).
+ */
+export async function queryPaginatedUsers(
+  services: AppServices,
+  query: PaginatedUsersQueryInput,
+  authUser?: User,
+): Promise<PaginatedUsersResponse> {
+  const now = new Date();
+  const billingMonth = getUtcBillingMonth(now);
+  const monthStartIso = getUtcMonthStartIso(now);
+  const dayStartIso = getUtcDayStartIso(now);
+
+  const effectiveTeamId =
+    authUser?.role === 'team_manager' ? authUser.teamId : query.teamId || undefined;
+  const effectiveBuId =
+    authUser?.role === 'team_manager' ? undefined : query.buId || undefined;
+
+  const [bus, teams, users, policies, rollup, bqRollup] = await Promise.all([
+    services.repo.listBusinessUnits(),
+    services.repo.listTeams(),
+    services.repo.listUsers({
+      buId: effectiveBuId,
+      teamId: effectiveTeamId,
+    }),
+    services.repo.listBudgetPolicies(),
+    services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
+    services.bqTelemetry.isFinOpsEnabled
+      ? services.bqTelemetry
+          .getScopeSpendSummary({ monthStartIso, dayStartIso })
+          .catch(() => emptyRollup())
+      : Promise.resolve(emptyRollup()),
+  ]);
+
+  const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
+  const teamNameById = new Map(teams.map((t) => [t.teamId, t.name]));
+  const policyByUser = new Map(
+    policies.filter((p) => p.scopeType === 'user').map((p) => [p.scopeId, p]),
+  );
+
+  const facets: PaginatedUsersFacets = {
+    total: users.length,
+    active: 0,
+    suspended: 0,
+    offboarded: 0,
+    healthy: 0,
+    alert: 0,
+    downgraded: 0,
+    blocked: 0,
+  };
+
+  const qLower = query.q?.trim().toLowerCase() ?? '';
+  const candidates: Array<{
+    user: User;
+    buName: string;
+    teamName: string;
+    metrics: ScopeBudgetMetrics;
+  }> = [];
+
+  for (const u of users) {
+    if (u.status === 'active') facets.active += 1;
+    else if (u.status === 'suspended') facets.suspended += 1;
+    else facets.offboarded += 1;
+
+    const metrics = buildMetrics({
+      policy: policyByUser.get(u.userId) ?? makeFallbackPolicy('user', u.userId),
+      agg: mergeScopeAggregate(rollup.monthlyByUser.get(u.userId), bqRollup.monthlyByUser.get(u.userId), 0),
+      dailyMicroUsd: Math.max(
+        rollup.dailyByUser.get(u.userId) ?? 0,
+        bqRollup.dailyByUser.get(u.userId) ?? 0,
+      ),
+      inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+      now,
+    });
+
+    if (metrics.status === 'healthy') facets.healthy += 1;
+    else if (metrics.status === 'alert') facets.alert += 1;
+    else if (metrics.status === 'downgraded') facets.downgraded += 1;
+    else facets.blocked += 1;
+
+    if (query.role && u.role !== query.role) continue;
+    if (query.userStatus && u.status !== query.userStatus) continue;
+    if (query.budgetStatus && metrics.status !== query.budgetStatus) continue;
+
+    const buName = buNameById.get(u.buId) ?? u.buId;
+    const teamName = teamNameById.get(u.teamId) ?? u.teamId;
+    if (qLower) {
+      const hay = `${u.displayName} ${u.email} ${u.userId} ${teamName} ${buName}`.toLowerCase();
+      if (!hay.includes(qLower)) continue;
+    }
+
+    candidates.push({ user: u, buName, teamName, metrics });
+  }
+
+  candidates.sort((a, b) => {
+    switch (query.sortBy) {
+      case 'utilization_desc':
+        return (
+          b.metrics.utilizationPct - a.metrics.utilizationPct ||
+          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
+          a.user.displayName.localeCompare(b.user.displayName)
+        );
+      case 'requests_desc':
+        return (
+          b.metrics.requestCount - a.metrics.requestCount ||
+          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd
+        );
+      case 'name_asc':
+        return a.user.displayName.localeCompare(b.user.displayName);
+      case 'spend_desc':
+      default:
+        return (
+          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
+          b.metrics.utilizationPct - a.metrics.utilizationPct ||
+          a.user.displayName.localeCompare(b.user.displayName)
+        );
+    }
+  });
+
+  const total = candidates.length;
+  const totalPages = Math.max(1, Math.ceil(total / query.pageSize));
+  const safePage = Math.min(Math.max(1, query.page), totalPages);
+  const startIdx = (safePage - 1) * query.pageSize;
+  const pageSlice = candidates.slice(startIdx, startIdx + query.pageSize);
+
+  // Hydrate live Redis spend + active key counts strictly for the current page (<= 100 users)
+  const sliceIds = pageSlice.map((c) => c.user.userId);
+  const [redisSnap, sliceKeyArrays] = await Promise.all([
+    sliceIds.length > 0
+      ? services.budgetEngine.getLiveRedisSpendSnapshot(
+          { orgIds: [], buIds: [], teamIds: [], userIds: sliceIds },
+          now,
+        )
+      : Promise.resolve({
+          monthlyByOrg: new Map<string, number>(),
+          monthlyByBu: new Map<string, number>(),
+          monthlyByTeam: new Map<string, number>(),
+          monthlyByUser: new Map<string, number>(),
+          dailyByUser: new Map<string, number>(),
+          inflightMonthlyByOrg: new Map<string, number>(),
+          inflightMonthlyByBu: new Map<string, number>(),
+          inflightMonthlyByTeam: new Map<string, number>(),
+          inflightMonthlyByUser: new Map<string, number>(),
+        }),
+    Promise.all(
+      sliceIds.map((uid) => services.repo.listIssuedKeys({ userId: uid, activeOnly: true })),
+    ),
+  ]);
+
+  const items = pageSlice.map((entry, idx) => {
+    const u = entry.user;
+    const hydratedMetrics = buildMetrics({
+      policy: entry.metrics.policy,
+      agg: mergeScopeAggregate(
+        rollup.monthlyByUser.get(u.userId),
+        bqRollup.monthlyByUser.get(u.userId),
+        redisSnap.monthlyByUser.get(u.userId) ?? 0,
+      ),
+      dailyMicroUsd: Math.max(
+        rollup.dailyByUser.get(u.userId) ?? 0,
+        bqRollup.dailyByUser.get(u.userId) ?? 0,
+        redisSnap.dailyByUser.get(u.userId) ?? 0,
+      ),
+      inflightMicroUsd: Math.max(
+        services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+        redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
+      ),
+      now,
+    });
+    const { status: userStatus, ...userRest } = u;
+    return {
+      ...userRest,
+      ...hydratedMetrics,
+      userStatus,
+      activeKeyCount: sliceKeyArrays[idx]?.length ?? 0,
+      buName: entry.buName,
+      teamName: entry.teamName,
+    };
+  });
+
+  return {
+    billingMonth,
+    generatedAt: now.toISOString(),
+    items,
+    total,
+    page: safePage,
+    pageSize: query.pageSize,
+    totalPages,
+    facets,
   };
 }
 

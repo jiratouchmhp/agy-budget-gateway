@@ -172,6 +172,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     (m === 'GET' || m === 'HEAD') &&
     (pathname === '/api/v1/overview' ||
       pathname === '/api/v1/hierarchy' ||
+      pathname === '/api/v1/users' ||
       pathname.startsWith('/api/v1/logs/finops') ||
       pathname.startsWith('/api/v1/logs/alerts') ||
       pathname.startsWith('/api/v1/logs/traces/'))

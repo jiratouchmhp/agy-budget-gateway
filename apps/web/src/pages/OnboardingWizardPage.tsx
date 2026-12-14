@@ -42,6 +42,7 @@ import {
   discoverIdentityGroups,
   getHierarchy,
   getOnboardingStatus,
+  getPaginatedUsers,
   saveOnboardingBilling,
   saveOnboardingIdp,
   saveOnboardingRoleMappings,
@@ -352,7 +353,10 @@ export function OnboardingWizardPage({
 
   const loadUserBudgets = useCallback(async () => {
     try {
-      const tree = await getHierarchy();
+      const [tree, usersPage] = await Promise.all([
+        getHierarchy({ includeUsers: false }),
+        getPaginatedUsers({ page: 1, pageSize: 100 }).catch(() => null),
+      ]);
       const map: Record<string, UserBudgetLookup> = {};
       for (const org of tree.organizations) {
         if (org.policy) {
@@ -361,16 +365,12 @@ export function OnboardingWizardPage({
           setDowngradePct((prev) => (prev === '90' ? String(org.policy.downgradePct) : prev));
           setHardStopPct((prev) => (prev === '100' ? String(org.policy.hardStopPct) : prev));
         }
-        for (const bu of org.businessUnits) {
-          for (const team of bu.teams) {
-            for (const user of team.users) {
-              map[user.userId] = {
-                monthlyUsdLimit: user.effectiveLimitUsd,
-                dailyUsdLimit: user.dailyLimitUsd,
-              };
-            }
-          }
-        }
+      }
+      for (const user of usersPage?.items ?? []) {
+        map[user.userId] = {
+          monthlyUsdLimit: user.effectiveLimitUsd,
+          dailyUsdLimit: user.dailyLimitUsd,
+        };
       }
       setUserBudgetsById(map);
     } catch {

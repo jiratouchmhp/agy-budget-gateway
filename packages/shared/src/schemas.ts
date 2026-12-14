@@ -398,6 +398,26 @@ export const UpsertBudgetPolicyInputSchema = z
 
 export const UsageTimeRangeSchema = z.enum(['1d', '7d', '14d', '30d', 'mtd']);
 
+export const OverviewQuerySchema = z.object({
+  range: UsageTimeRangeSchema.default('14d'),
+  scopeType: z.enum(['org', 'bu', 'team']).optional(),
+  scopeId: z.string().trim().min(1).max(128).optional(),
+});
+
+export const PaginatedUsersQuerySchema = z.object({
+  q: z.string().trim().max(120).optional(),
+  buId: z.string().trim().max(128).optional(),
+  teamId: z.string().trim().max(128).optional(),
+  role: UserRoleSchema.optional(),
+  userStatus: UserStatusSchema.optional(),
+  budgetStatus: BudgetStatusSchema.optional(),
+  sortBy: z
+    .enum(['spend_desc', 'utilization_desc', 'requests_desc', 'name_asc'])
+    .default('spend_desc'),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
+});
+
 export const UsageAnalyticsQuerySchema = z.object({
   scopeType: ScopeTypeSchema.optional(),
   scopeId: z.string().trim().min(1).max(128).optional(),
@@ -405,6 +425,10 @@ export const UsageAnalyticsQuerySchema = z.object({
   provider: z.enum(['all', 'google', 'anthropic', 'openai', 'xai']).default('all'),
   modelId: z.string().trim().max(128).optional(),
   clientSurface: z.string().trim().max(64).optional(),
+  childSearch: z.string().trim().max(120).optional(),
+  childSort: z.enum(['spend_desc', 'tokens_desc', 'requests_desc', 'name_asc']).default('spend_desc'),
+  childPage: z.coerce.number().int().min(1).default(1),
+  childPageSize: z.coerce.number().int().min(1).max(1000).default(25),
 });
 
 export const ScopeBudgetMetricsSchema = z.object({

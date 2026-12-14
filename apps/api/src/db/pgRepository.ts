@@ -18,6 +18,7 @@ import {
   type CreateUserInput,
   type EnforcementScope,
   type FinOpsEvent,
+  type HourlyDemandPoint,
   type IdpConfig,
   type IdpGroupMapping,
   type IdpProvider,
@@ -2232,6 +2233,59 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       thinkingTokens: toNum(r.thinking_tokens),
       estimatedUsd: toNum(r.estimated_usd),
     }));
+  }
+
+  public async getHourlyDemandSeries(filter: UsageAnalyticsFilter): Promise<HourlyDemandPoint[]> {
+    const clauses: string[] = ['event_ts >= $1::timestamptz'];
+    const args: unknown[] = [filter.sinceIso];
+    const addParam = (val: unknown): string => {
+      args.push(val);
+      return `$${args.length}`;
+    };
+
+    if (filter.orgId) clauses.push(`org_id = ${addParam(filter.orgId)}`);
+    if (filter.buId) clauses.push(`bu_id = ${addParam(filter.buId)}`);
+    if (filter.teamId) clauses.push(`team_id = ${addParam(filter.teamId)}`);
+    if (filter.userId) clauses.push(`user_id = ${addParam(filter.userId)}`);
+    if (filter.modelId) {
+      const p = addParam(filter.modelId);
+      clauses.push(`(served_model = ${p} OR requested_model = ${p})`);
+    }
+    if (filter.clientSurface) {
+      clauses.push(`client_surface = ${addParam(filter.clientSurface)}`);
+    }
+
+    const res = await this.query(
+      `SELECT EXTRACT(HOUR FROM event_ts AT TIME ZONE 'UTC')::int AS hr,
+              COUNT(*)::int AS req_count,
+              COALESCE(SUM(estimated_usd), 0)::double precision AS total_usd,
+              COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0)::bigint AS total_tokens
+       FROM finops_events
+       WHERE ${clauses.join(' AND ')}
+       GROUP BY 1`,
+      args,
+    );
+
+    const byHour = new Map<number, { requests: number; usd: number; tokens: number }>();
+    for (const r of res.rows) {
+      const hr = Math.max(0, Math.min(23, Math.floor(toNum(r.hr))));
+      byHour.set(hr, {
+        requests: toNum(r.req_count),
+        usd: Number(toNum(r.total_usd).toFixed(4)),
+        tokens: Math.round(toNum(r.total_tokens)),
+      });
+    }
+
+    return Array.from({ length: 24 }, (_, hour) => {
+      const hit = byHour.get(hour);
+      return {
+        hour,
+        requests: hit?.requests ?? 0,
+        usd: hit?.usd ?? 0,
+        tokens: hit?.tokens ?? 0,
+        isOfficeHour: hour >= 9 && hour < 17,
+      };
+    });
   }
 
   // Plane B SOC Audit Events

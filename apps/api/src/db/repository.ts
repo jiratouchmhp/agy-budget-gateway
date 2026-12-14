@@ -20,6 +20,7 @@ import {
   type CreateUserInput,
   type EnforcementScope,
   type FinOpsEvent,
+  type HourlyDemandPoint,
   type IdpConfig,
   type IdpGroupMapping,
   type IdpProvider,
@@ -299,6 +300,7 @@ export interface ControlPlaneRepository {
   getDailySpendSeries(sinceIso: string): Promise<DailySpendAggregateRow[]>;
   getModelSpendBreakdown(monthStartIso: string): Promise<ModelSpendAggregateRow[]>;
   getUsageAnalyticsBuckets(filter: UsageAnalyticsFilter): Promise<UsageAnalyticsBucketRow[]>;
+  getHourlyDemandSeries(filter: UsageAnalyticsFilter): Promise<HourlyDemandPoint[]>;
 
   // Plane B SOC Audit Events
   insertSocAuditEvent(event: SocAuditEvent): Promise<void>;
@@ -2564,6 +2566,68 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       thinkingTokens: toNum(r.thinking_tokens),
       estimatedUsd: toNum(r.estimated_usd),
     }));
+  }
+
+  public async getHourlyDemandSeries(filter: UsageAnalyticsFilter): Promise<HourlyDemandPoint[]> {
+    const clauses: string[] = ['event_ts >= ?'];
+    const args: Array<string | number> = [filter.sinceIso];
+    if (filter.orgId) {
+      clauses.push('org_id = ?');
+      args.push(filter.orgId);
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = ?');
+      args.push(filter.buId);
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = ?');
+      args.push(filter.teamId);
+    }
+    if (filter.userId) {
+      clauses.push('user_id = ?');
+      args.push(filter.userId);
+    }
+    if (filter.modelId) {
+      clauses.push('(served_model = ? OR requested_model = ?)');
+      args.push(filter.modelId, filter.modelId);
+    }
+    if (filter.clientSurface) {
+      clauses.push('client_surface = ?');
+      args.push(filter.clientSurface);
+    }
+
+    const rows = this.conn()
+      .prepare(
+        `SELECT CAST(substr(event_ts, 12, 2) AS INTEGER) AS hr,
+                COUNT(*) AS req_count,
+                COALESCE(SUM(estimated_usd), 0) AS total_usd,
+                COALESCE(SUM(input_tokens + output_tokens + thinking_tokens), 0) AS total_tokens
+         FROM finops_events
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY 1`,
+      )
+      .all(...args) as SqlRow[];
+
+    const byHour = new Map<number, { requests: number; usd: number; tokens: number }>();
+    for (const r of rows) {
+      const hr = Math.max(0, Math.min(23, Math.floor(toNum(r.hr))));
+      byHour.set(hr, {
+        requests: toNum(r.req_count),
+        usd: Number(toNum(r.total_usd).toFixed(4)),
+        tokens: Math.round(toNum(r.total_tokens)),
+      });
+    }
+
+    return Array.from({ length: 24 }, (_, hour) => {
+      const hit = byHour.get(hour);
+      return {
+        hour,
+        requests: hit?.requests ?? 0,
+        usd: hit?.usd ?? 0,
+        tokens: hit?.tokens ?? 0,
+        isOfficeHour: hour >= 9 && hour < 17,
+      };
+    });
   }
 
   // -------------------------------------------------------------------------

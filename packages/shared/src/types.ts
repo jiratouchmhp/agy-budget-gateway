@@ -811,15 +811,102 @@ export interface OverviewKpis {
   reconciliationDriftPct: number;
 }
 
+export interface HourlyDemandPoint {
+  hour: number;
+  requests: number;
+  usd: number;
+  tokens: number;
+  isOfficeHour: boolean;
+}
+
+export interface SpendDistributionBucket {
+  id: string;
+  label: string;
+  minUsd: number;
+  maxUsd: number | null;
+  userCount: number;
+  sharePct: number;
+  isPeak: boolean;
+}
+
+export interface AdoptionFunnelStage {
+  id: 'provisioned' | 'active' | 'cached' | 'guardrailed';
+  label: string;
+  count: number;
+  sharePct: number;
+}
+
+export interface PreviousPeriodDailyPoint {
+  date: string;
+  totalUsd: number;
+  requestCount: number;
+  totalTokens: number;
+}
+
+export interface PreviousPeriodSummary {
+  spendUsd: number;
+  requestCount: number;
+  cacheSavingsUsd: number;
+  activeUsers: number;
+  avgSpendPerUserUsd: number;
+  dailySeries: PreviousPeriodDailyPoint[];
+}
+
+export interface RankedScopeSummary {
+  scopeType: 'bu' | 'team' | 'user';
+  scopeId: string;
+  name: string;
+  subtitle: string | null;
+  spendUsd: number;
+  effectiveLimitUsd: number;
+  utilizationPct: number;
+  status: BudgetStatus;
+  userCount: number;
+  requestCount: number;
+}
+
+export interface PaginatedUsersFacets {
+  total: number;
+  active: number;
+  suspended: number;
+  offboarded: number;
+  healthy: number;
+  alert: number;
+  downgraded: number;
+  blocked: number;
+}
+
+export interface PaginatedUsersResponse {
+  billingMonth: string;
+  generatedAt: string;
+  items: Array<UserNode & { buName: string; teamName: string }>;
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  facets: PaginatedUsersFacets;
+}
+
 export interface OverviewStats {
   billingMonth: string;
   generatedAt: string;
+  range?: UsageTimeRange;
   kpis: OverviewKpis;
   dailySeries: DailySpendPoint[];
   modelBreakdown: ModelSpendBreakdown[];
   reconciliationRows: BillingReconciliationRow[];
   recentAlerts: BudgetAlertEvent[];
   pendingTopups: TopUpRequest[];
+  previousPeriod?: PreviousPeriodSummary;
+  hourlySeries?: HourlyDemandPoint[];
+  userSpendDistribution?: SpendDistributionBucket[];
+  adoptionFunnel?: AdoptionFunnelStage[];
+  topBusinessUnits?: RankedScopeSummary[];
+  topTeams?: RankedScopeSummary[];
+  topUsers?: RankedScopeSummary[];
+  surfaceBreakdown?: SurfaceUsageRow[];
+  tokenMixSummary?: TokenCostBreakdown;
+  medianSpendPerActiveUserUsd?: number;
 }
 
 export interface ScopeCheckSnapshot {
@@ -1269,6 +1356,14 @@ export interface TokenUsageAnalyticsResponse {
   byModel: ModelUsageRow[];
   childScopeType: ScopeType | 'surface';
   byChildScope: ScopeUsageRow[];
+  childPagination?: {
+    page: number;
+    pageSize: number;
+    total: number;
+    totalPages: number;
+  };
+  previousDailySeries?: PreviousPeriodDailyPoint[];
+  hourlySeries?: HourlyDemandPoint[];
   bySurface: SurfaceUsageRow[];
   litellmNative: LiteLlmNativeSyncSummary;
 }

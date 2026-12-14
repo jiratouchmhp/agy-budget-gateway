@@ -239,8 +239,16 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
 
     const fetchSinceIso = [sinceIso, monthStartIso, sevenDaysAgoIso].sort()[0];
 
+    const needsUsersInTree =
+      query.scopeType === 'team' ||
+      query.scopeType === 'user' ||
+      authUser?.role === 'developer' ||
+      authUser?.role === 'team_manager';
+
     const [tree, catalog] = await Promise.all([
-      buildHierarchyTree(services),
+      buildHierarchyTree(services, {
+        includeUsers: needsUsersInTree,
+      }),
       services.repo.listModels(),
     ]);
 
@@ -400,10 +408,15 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const todayDate = getUtcDateKey(now);
     const monthStartDate = `${billingMonth}-01`;
 
-    const [rawBuckets, litellmNative] = await Promise.all([
+    const [rawBuckets, hourlySeries, litellmNative] = await Promise.all([
       useBigQuery
         ? services.bqTelemetry.getUsageAnalyticsBuckets(bucketFilter)
         : services.repo.getUsageAnalyticsBuckets(bucketFilter),
+      useBigQuery
+        ? services.bqTelemetry
+            .getHourlyDemandSeries({ ...bucketFilter, sinceIso })
+            .catch(() => [])
+        : services.repo.getHourlyDemandSeries({ ...bucketFilter, sinceIso }),
       scopeType === 'org' && (!authUser || authUser.role !== 'developer')
         ? services.litellmClient.getNativeActivitySummary(rangeStartDate, todayDate)
         : Promise.resolve({
@@ -682,7 +695,37 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       }
     }
 
-    byChildScope.sort((a, b) => b.totalUsd - a.totalUsd || b.totalTokens - a.totalTokens);
+    // Optional search + sort + server-side pagination on child-scope rows (scales to 1,000+ users)
+    const childSearchLower = query.childSearch?.trim().toLowerCase() ?? '';
+    const filteredChildRows = childSearchLower
+      ? byChildScope.filter(
+          (r) =>
+            r.scopeName.toLowerCase().includes(childSearchLower) ||
+            (r.subtitle ?? '').toLowerCase().includes(childSearchLower) ||
+            (r.costCenter ?? '').toLowerCase().includes(childSearchLower) ||
+            r.scopeId.toLowerCase().includes(childSearchLower),
+        )
+      : byChildScope;
+
+    filteredChildRows.sort((a, b) => {
+      switch (query.childSort) {
+        case 'tokens_desc':
+          return b.totalTokens - a.totalTokens || b.totalUsd - a.totalUsd;
+        case 'requests_desc':
+          return b.requestCount - a.requestCount || b.totalUsd - a.totalUsd;
+        case 'name_asc':
+          return a.scopeName.localeCompare(b.scopeName);
+        case 'spend_desc':
+        default:
+          return b.totalUsd - a.totalUsd || b.totalTokens - a.totalTokens;
+      }
+    });
+
+    const childTotal = filteredChildRows.length;
+    const childTotalPages = Math.max(1, Math.ceil(childTotal / query.childPageSize));
+    const safeChildPage = Math.min(Math.max(1, query.childPage), childTotalPages);
+    const childStart = (safeChildPage - 1) * query.childPageSize;
+    const pagedChildRows = filteredChildRows.slice(childStart, childStart + query.childPageSize);
 
     // Burn-Rate & End-of-Month Forecast + 2x Daily Anomaly Spike Detection
     const daysInMonth = new Date(
@@ -785,7 +828,14 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       dailySeries,
       byModel,
       childScopeType,
-      byChildScope,
+      byChildScope: pagedChildRows,
+      childPagination: {
+        page: safeChildPage,
+        pageSize: query.childPageSize,
+        total: childTotal,
+        totalPages: childTotalPages,
+      },
+      hourlySeries,
       bySurface,
       litellmNative,
     };

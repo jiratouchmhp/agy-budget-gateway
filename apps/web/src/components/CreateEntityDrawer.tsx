@@ -37,7 +37,7 @@ export function CreateEntityDrawer({
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<UserRole>('developer');
   const [status, setStatus] = useState<UserStatus>('active');
-  const [idpProvider, setIdpProvider] = useState<IdpProvider>('entra_id');
+  const [idpProvider, setIdpProvider] = useState<IdpProvider>('gcp_cloud_identity');
   const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('');
   const [dailyUsdLimit, setDailyUsdLimit] = useState('');
   const [saving, setSaving] = useState(false);
@@ -87,7 +87,7 @@ export function CreateEntityDrawer({
       setEmail('');
       setRole('developer');
       setStatus('active');
-      setIdpProvider('entra_id');
+      setIdpProvider('gcp_cloud_identity');
       setMonthlyUsdLimit('250');
       setDailyUsdLimit('35');
     } else if (state.kind === 'edit-user') {
