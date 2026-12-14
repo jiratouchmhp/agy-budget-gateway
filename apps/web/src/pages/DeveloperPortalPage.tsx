@@ -1,15 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
-  BusinessUnitNode,
   HierarchyTreeResponse,
   IssueKeyResponse,
   IssuedKey,
   OpsCapabilities,
-  OpsSettings,
-  OrgNode,
   PortalWhoAmIResponse,
   PublicTeamOption,
-  TeamNode,
   TokenExchangeResponse,
   UserNode,
 } from '@agy/shared';
@@ -31,11 +27,13 @@ import {
   getHierarchy,
   getIssuedKeys,
   getMdmConfig,
-  getOpsSettings,
+  getPortalMe,
   getPortalWhoAmI,
   issuePersonalKey,
   revokePersonalKey,
   selfEnrollDeveloper,
+  type PortalMeResponse,
+  type PortalScopeSummary,
 } from '../api/client';
 import { BudgetBar } from '../components/BudgetBar';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
@@ -54,9 +52,9 @@ type SetupOsTab = 'unix' | 'windows' | 'jetbrains';
 
 interface FlattenedUser {
   user: UserNode;
-  team: TeamNode;
-  bu: BusinessUnitNode;
-  org: OrgNode;
+  team: PortalScopeSummary & { teamId: string; managerEmail?: string };
+  bu: PortalScopeSummary & { buId: string };
+  org: PortalScopeSummary & { orgId: string };
 }
 
 interface DeveloperPortalPageProps {
@@ -72,7 +70,7 @@ export function DeveloperPortalPage({
 }: DeveloperPortalPageProps) {
   const { pushToast } = useToast();
   const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
-  const [opsSettings, setOpsSettings] = useState<OpsSettings | null>(null);
+  const [portalMe, setPortalMe] = useState<PortalMeResponse | null>(null);
   const [whoami, setWhoami] = useState<PortalWhoAmIResponse | null>(initialWhoAmI ?? null);
   const [publicTeams, setPublicTeams] = useState<PublicTeamOption[]>([]);
   const [enrollTeamId, setEnrollTeamId] = useState(initialWhoAmI?.defaultTeamId ?? '');
@@ -126,39 +124,49 @@ export function DeveloperPortalPage({
       const isUnenrolledIap = Boolean(who?.authenticated && who.authSource === 'iap' && !who.user);
       if (isUnenrolledIap) {
         setTree(null);
+        setPortalMe(null);
         return;
       }
 
-      const [h, ops] = await Promise.all([
-        getHierarchy(),
-        getOpsSettings().catch(() => null),
-      ]);
-      setTree(h);
-      if (ops) setOpsSettings(ops);
-      setSelectedUserId((prev) => {
-        if (forceSelectUserId) return forceSelectUserId;
-        if (who?.authenticated && who.user) {
-          if (who.user.role === 'developer' || !isDemoSeed) {
-            return who.user.userId;
-          }
-          if (!prev) return who.user.userId;
-        }
-        if (prev) return prev;
-        const users: UserNode[] = [];
-        for (const org of h.organizations) {
-          for (const bu of org.businessUnits) {
-            for (const team of bu.teams) {
-              for (const u of team.users) users.push(u);
+      const canLoadDemoTree = isDemoSeed && who?.user?.role !== 'developer';
+      if (canLoadDemoTree) {
+        const [h, me] = await Promise.all([
+          getHierarchy().catch(() => null),
+          getPortalMe(forceSelectUserId || who?.user?.userId).catch(() => null),
+        ]);
+        setTree(h);
+        setPortalMe(me);
+        if (me) setUserKeys(me.keys ?? []);
+        setSelectedUserId((prev) => {
+          if (forceSelectUserId) return forceSelectUserId;
+          if (who?.authenticated && who.user && !prev) return who.user.userId;
+          if (prev) return prev;
+          if (h) {
+            const users: UserNode[] = [];
+            for (const org of h.organizations) {
+              for (const bu of org.businessUnits) {
+                for (const team of bu.teams) {
+                  for (const u of team.users) users.push(u);
+                }
+              }
             }
+            const preferred =
+              users.find((u) => u.userStatus === 'active' && u.role === 'developer') ?? users[0];
+            return preferred?.userId ?? '';
           }
-        }
-        const preferred =
-          users.find((u) => u.userStatus === 'active' && u.role === 'developer') ?? users[0];
-        return preferred?.userId ?? '';
-      });
+          return me?.user.userId ?? '';
+        });
+      } else {
+        const me = await getPortalMe(forceSelectUserId || who?.user?.userId);
+        setTree(null);
+        setPortalMe(me);
+        setUserKeys(me.keys ?? []);
+        setSelectedUserId(me.user.userId);
+      }
     } catch (err) {
       if (err instanceof ApiError && err.code === 'USER_NOT_ENROLLED') {
         setTree(null);
+        setPortalMe(null);
       } else {
         setError(err instanceof Error ? err.message : 'Failed to load Developer Portal');
       }
@@ -190,19 +198,31 @@ export function DeveloperPortalPage({
   }, [selectedUserId, loadUserKeys]);
 
   const flatUsers = useMemo<FlattenedUser[]>(() => {
-    if (!tree) return [];
-    const list: FlattenedUser[] = [];
-    for (const org of tree.organizations) {
-      for (const bu of org.businessUnits) {
-        for (const team of bu.teams) {
-          for (const user of team.users) {
-            list.push({ user, team, bu, org });
+    if (tree) {
+      const list: FlattenedUser[] = [];
+      for (const org of tree.organizations) {
+        for (const bu of org.businessUnits) {
+          for (const team of bu.teams) {
+            for (const user of team.users) {
+              list.push({ user, team, bu, org });
+            }
           }
         }
       }
+      if (list.length > 0) return list;
     }
-    return list;
-  }, [tree]);
+    if (portalMe) {
+      return [
+        {
+          user: portalMe.user,
+          team: portalMe.team,
+          bu: portalMe.bu,
+          org: portalMe.org,
+        },
+      ];
+    }
+    return [];
+  }, [tree, portalMe]);
 
   const availableTeams = useMemo<Array<{ teamId: string; teamName: string; buName: string }>>(() => {
     if (tree) {
@@ -367,8 +387,8 @@ export function DeveloperPortalPage({
     whoami?.authenticated && whoami.authSource === 'iap' && !whoami.user && whoami.email,
   );
 
-  if (loading && !tree && !showIapEnrollBanner) return <LoadingLedger rows={5} />;
-  if (error && !tree && !showIapEnrollBanner) {
+  if (loading && !tree && !portalMe && !showIapEnrollBanner) return <LoadingLedger rows={5} />;
+  if (error && !tree && !portalMe && !showIapEnrollBanner) {
     return <ErrorBanner message={error} onRetry={() => void loadHierarchy(false)} />;
   }
 
@@ -444,9 +464,9 @@ export function DeveloperPortalPage({
   }
 
   const showDemoPersonaSelector = isDemoSeed && whoami?.user?.role !== 'developer';
-  const gatewayUrl = opsSettings?.gatewayPublicHost ?? 'https://agy-gateway.corp.internal';
+  const gatewayUrl = portalMe?.gatewayPublicHost ?? 'https://agy-gateway.corp.internal';
   const controlPlaneUrl =
-    opsSettings?.controlPlaneHost ??
+    portalMe?.controlPlaneHost ??
     (typeof window !== 'undefined' ? window.location.origin : 'https://ai-portal.corp.internal');
   const activeKeyToken = issuedResult?.apiKey ?? 'sk-agy-xxxxxxxxxxxxxxxxxxxxxxxx';
   const phase2LaunchCommand = [

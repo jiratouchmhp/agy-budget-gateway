@@ -159,12 +159,26 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' && pathname.startsWith('/api/v1/logs/soc')) {
     return ['org_admin', 'bu_admin'];
   }
-  // Identity config & group mappings require elevated admin roles
-  if (m === 'GET' && pathname.startsWith('/api/v1/identity')) {
+  // Identity config, group mappings & ops guardrail settings (contains alert webhook URLs) require elevated admin roles
+  if (
+    m === 'GET' &&
+    (pathname.startsWith('/api/v1/identity') || pathname === '/api/v1/ops/settings')
+  ) {
     return ['org_admin', 'bu_admin'];
   }
+  // Executive Overview, full Org Hierarchy, FinOps Ledger, Traces & Org Alerts require Ops/Manager/FinOps roles
+  if (
+    (m === 'GET' || m === 'HEAD') &&
+    (pathname === '/api/v1/overview' ||
+      pathname === '/api/v1/hierarchy' ||
+      pathname.startsWith('/api/v1/logs/finops') ||
+      pathname.startsWith('/api/v1/logs/alerts') ||
+      pathname.startsWith('/api/v1/logs/traces/'))
+  ) {
+    return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'];
+  }
   if (m === 'GET' || m === 'HEAD') {
-    return null; // Any active authenticated user
+    return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
   }
   if (
     pathname.startsWith('/api/v1/hierarchy') ||

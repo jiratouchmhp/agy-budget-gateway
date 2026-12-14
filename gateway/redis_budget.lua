@@ -96,13 +96,13 @@ if mode == "CHECK_AND_RESERVE" then
         highest_pct = pct
       end
 
-      -- Deduplicated threshold alert checks
+      -- Deduplicated threshold alert checks (includes per-scope projected pct)
       local thresholds = { alert1_pct, alert2_pct, downgrade_pct, hard_stop_pct }
       for _, th in ipairs(thresholds) do
         if pct >= th then
           local dedup_key = alert_prefix .. ":" .. scope_label .. ":" .. scope_tag .. ":" .. tostring(th)
           if redis.call("SET", dedup_key, "1", "NX", "EX", 3888000) then
-            table.insert(new_alerts, scope_label .. ":" .. tostring(th))
+            table.insert(new_alerts, scope_label .. ":" .. tostring(th) .. ":" .. tostring(pct))
           end
         end
       end

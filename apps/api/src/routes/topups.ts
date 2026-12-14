@@ -9,11 +9,16 @@ import {
 import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
 
 export function registerTopUpRoutes(app: FastifyInstance, services: AppServices): void {
-  // List Top-Up requests
+  // List Top-Up requests (developers only see their own requests)
   app.get('/api/v1/topups', async (req, reply) => {
     const query = parseOrReply(TopUpsQuerySchema, req.query, reply);
     if (!query) return;
-    const topups = await services.repo.listTopUpRequests(query);
+    const authUser = getAuthenticatedUser(req);
+    const effectiveQuery =
+      authUser && authUser.role === 'developer'
+        ? { ...query, requesterUserId: authUser.userId }
+        : query;
+    const topups = await services.repo.listTopUpRequests(effectiveQuery);
     return { topups };
   });
 
@@ -23,29 +28,31 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
-    if (authUser && authUser.role === 'developer') {
+    const isSelfScopedRole =
+      authUser !== undefined &&
+      (authUser.role === 'developer' || authUser.role === 'finops_viewer');
+    if (isSelfScopedRole && authUser) {
       if (input.scopeType === 'user' && input.scopeId !== authUser.userId) {
         return reply.code(403).send({
-          error: 'Developers can only request personal top-ups for their own account',
+          error: 'Non-manager users can only request personal top-ups for their own account',
           code: 'FORBIDDEN_USER_SCOPE',
         });
       }
       if (input.scopeType === 'team' && input.scopeId !== authUser.teamId) {
         return reply.code(403).send({
-          error: 'Developers can only request team top-ups for their own team',
+          error: 'Non-manager users can only request team top-ups for their own team',
           code: 'FORBIDDEN_USER_SCOPE',
         });
       }
       if (input.scopeType === 'bu' && input.scopeId !== authUser.buId) {
         return reply.code(403).send({
-          error: 'Developers can only request BU top-ups for their own business unit',
+          error: 'Non-manager users can only request BU top-ups for their own business unit',
           code: 'FORBIDDEN_USER_SCOPE',
         });
       }
     }
 
-    let requesterUserId =
-      authUser && authUser.role === 'developer' ? authUser.userId : input.requesterUserId;
+    let requesterUserId = isSelfScopedRole && authUser ? authUser.userId : input.requesterUserId;
     if (!requesterUserId) {
       if (authUser) {
         requesterUserId = authUser.userId;
@@ -93,6 +100,34 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role === 'team_manager') {
+      const targetReq = await services.repo.getTopUpRequest(req.params.id);
+      if (!targetReq) {
+        return reply.code(404).send({ error: 'Top-up request not found', code: 'NOT_FOUND' });
+      }
+      if (targetReq.scopeType === 'bu') {
+        return reply.code(403).send({
+          error: 'Team managers cannot decide business unit top-up requests',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      }
+      if (targetReq.scopeType === 'team' && targetReq.scopeId !== authUser.teamId) {
+        return reply.code(403).send({
+          error: 'Team managers can only decide top-up requests for their own team',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      }
+      if (targetReq.scopeType === 'user') {
+        const targetUser = await services.repo.getUser(targetReq.scopeId);
+        if (!targetUser || targetUser.teamId !== authUser.teamId) {
+          return reply.code(403).send({
+            error: 'Team managers can only decide personal top-up requests for their own team members',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+      }
+    }
+
     const now = new Date();
     const nowIso = now.toISOString();
     const approverEmail = input.approverEmail ?? authUser?.email ?? 'org-admin@enterprise.local';

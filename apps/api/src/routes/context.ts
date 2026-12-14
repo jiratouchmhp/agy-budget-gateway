@@ -292,7 +292,10 @@ function buildMetrics(params: {
   const activeTopupUsd = computeActiveTopupUsd(params.policy, params.now);
   const effectiveLimitUsd = computeEffectiveLimitUsd(params.policy, params.now);
   const dailySpendUsd = microUsdToUsd(params.dailyMicroUsd);
-  const dailyLimitUsd = params.policy.dailyUsdLimit;
+  const dailyLimitUsd =
+    params.policy.dailyUsdLimit !== null && params.policy.dailyUsdLimit > 0
+      ? Number((params.policy.dailyUsdLimit + activeTopupUsd).toFixed(6))
+      : params.policy.dailyUsdLimit;
   const utilizationPct = computeUtilizationPct(monthlySpendUsd, effectiveLimitUsd);
   const dailyUtilizationPct =
     dailyLimitUsd !== null && dailyLimitUsd > 0

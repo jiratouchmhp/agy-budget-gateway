@@ -79,6 +79,7 @@ import type {
   UpdateUserInput,
   UpsertBudgetPolicyInput,
   User,
+  UserNode,
   UserRole,
 } from '@agy/shared';
 
@@ -672,11 +673,34 @@ export async function deleteIdpMapping(mappingId: string): Promise<{ deleted: bo
   );
 }
 
-export async function getIssuedKeys(userId?: string): Promise<IssuedKey[]> {
-  if (!userId) return [];
-  const data = await requestJson<{ keys?: IssuedKey[] }>(
+export interface PortalScopeSummary {
+  name: string;
+  monthlySpendUsd: number;
+  effectiveLimitUsd: number;
+  utilizationPct: number;
+  status: UserNode['status'];
+}
+
+export interface PortalMeResponse {
+  user: UserNode;
+  team: PortalScopeSummary & { teamId: string; managerEmail: string };
+  bu: PortalScopeSummary & { buId: string };
+  org: PortalScopeSummary & { orgId: string };
+  gatewayPublicHost?: string;
+  controlPlaneHost?: string;
+  keys: IssuedKey[];
+  recentTopups: TopUpRequest[];
+}
+
+export async function getPortalMe(userId?: string): Promise<PortalMeResponse> {
+  return requestJson<PortalMeResponse>(
     `/api/v1/portal/me${toQueryString({ userId })}`,
   );
+}
+
+export async function getIssuedKeys(userId?: string): Promise<IssuedKey[]> {
+  if (!userId) return [];
+  const data = await getPortalMe(userId);
   return Array.isArray(data.keys) ? data.keys : [];
 }
 

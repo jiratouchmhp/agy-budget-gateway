@@ -12,7 +12,12 @@ import {
   UpdateUserInputSchema,
   UpsertBudgetPolicyInputSchema,
 } from '@agy/shared';
-import { buildHierarchyTree, parseOrReply, type AppServices } from './context.js';
+import {
+  buildHierarchyTree,
+  getAuthenticatedUser,
+  parseOrReply,
+  type AppServices,
+} from './context.js';
 
 export function registerHierarchyRoutes(app: FastifyInstance, services: AppServices): void {
   // Full live nested Org -> BU -> Team -> User tree
@@ -222,6 +227,22 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       if (!input) return;
 
       const { scopeId } = req.params;
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role === 'team_manager') {
+        if (scopeParsed === 'org' || scopeParsed === 'bu') {
+          return reply.code(403).send({
+            error: 'Team managers can only modify budgets for their own team and team members',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+        if (scopeParsed === 'team' && scopeId !== authUser.teamId) {
+          return reply.code(403).send({
+            error: 'Team managers cannot modify another team budget policy',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+      }
+
       if (scopeParsed === 'org' && !(await services.repo.getOrganization(scopeId))) {
         return reply.code(404).send({ error: 'Organization not found', code: 'NOT_FOUND' });
       }
@@ -231,8 +252,17 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       if (scopeParsed === 'team' && !(await services.repo.getTeam(scopeId))) {
         return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
       }
-      if (scopeParsed === 'user' && !(await services.repo.getUser(scopeId))) {
-        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      if (scopeParsed === 'user') {
+        const targetUser = await services.repo.getUser(scopeId);
+        if (!targetUser) {
+          return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+        }
+        if (authUser && authUser.role === 'team_manager' && targetUser.teamId !== authUser.teamId) {
+          return reply.code(403).send({
+            error: 'Team managers can only modify budgets for users in their own team',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
       }
 
       const policy = await services.repo.upsertBudgetPolicy(scopeParsed, scopeId, input);

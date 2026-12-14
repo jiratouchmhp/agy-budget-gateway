@@ -777,6 +777,82 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         rank = {"PASS": 0, "MASKED": 1, "BLOCKED": 2}
         return incoming if rank.get(incoming, 0) > rank.get(current, 0) else current
 
+    async def _emit_blocked_audit(
+        self,
+        *,
+        user_api_key_dict: Any,
+        data: Dict[str, Any],
+        stage: str,
+        matched_filters: List[str],
+        sanitized_prompt: List[Dict[str, str]],
+    ) -> None:
+        """Persist Plane A (400 metadata) and Plane B (SOC BLOCKED) rows when Model Armor blocks a call."""
+        budget_cb = globals().get("hierarchical_budget")
+        if budget_cb is None or getattr(budget_cb, "_bq_client", None) is None:
+            return
+        ctx = _lookup_metadata_key(data, "_agy_ctx")
+        if isinstance(ctx, dict) and ctx.get("hierarchy"):
+            hierarchy = ctx["hierarchy"]
+            request_id = str(ctx.get("request_id") or uuid.uuid4())
+            trace_id = str(ctx.get("trace_id") or f"tr-{uuid.uuid4().hex[:16]}")
+            requested_model = str(ctx.get("requested_model") or _extract_requested_model(data, default="gemini-4-hydrogen"))
+            served_model = str(ctx.get("served_model") or requested_model)
+            started_ms = int(ctx.get("started_at_ms") or int(time.time() * 1000))
+            latency_ms = max(int(time.time() * 1000) - started_ms, 0)
+            # Release inflight reservation if Model Armor blocked after budget reserve (e.g. response stage)
+            try:
+                await budget_cb._settle_once(ctx, actual_micro_usd=0)
+            except Exception as exc:
+                logger.warning("Failed to release budget reservation after Model Armor block: %s", exc)
+        else:
+            hierarchy = HierarchicalBudgetCallback._extract_hierarchy(user_api_key_dict)
+            request_id = str(uuid.uuid4())
+            trace_id = str(_lookup_metadata_key(data, "trace_id") or f"tr-{uuid.uuid4().hex[:16]}")
+            requested_model = _extract_requested_model(data, default="gemini-4-hydrogen")
+            served_model = requested_model
+            latency_ms = 0
+
+        filter_label = ",".join(matched_filters) if matched_filters else "policy"
+        redacted_prompt = sanitized_prompt or [
+            {"role": "user", "text": f"[BLOCKED_BY_MODEL_ARMOR:{filter_label}]"}
+        ]
+        redacted_response = f"[BLOCKED_BY_MODEL_ARMOR:{stage}:{filter_label}]"
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(
+                None,
+                lambda: budget_cb._emit_finops_row(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    served_model=served_model,
+                    budget_action="ALLOW",
+                    triggered_scope=f"model_armor_{stage}",
+                    tokens=(0, 0, 0, 0),
+                    cost_usd=0.0,
+                    latency_ms=latency_ms,
+                    http_status=400,
+                ),
+            )
+        except Exception as exc:
+            logger.warning("Non-fatal BigQuery FinOps insert error on Model Armor BLOCK: %s", exc)
+        try:
+            await loop.run_in_executor(
+                None,
+                lambda: budget_cb._emit_soc_audit_row(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    hierarchy=hierarchy,
+                    served_model=served_model,
+                    model_armor_verdict="BLOCKED",
+                    redacted_prompt=redacted_prompt,
+                    redacted_response=redacted_response,
+                ),
+            )
+        except Exception as exc:
+            logger.warning("Non-fatal BigQuery SOC audit insert error on Model Armor BLOCK: %s", exc)
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: Any,
@@ -825,6 +901,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 ma_state["verdict"] = "BLOCKED"
                 ma_state["prompt_verdict"] = "BLOCKED"
                 if not observe_only:
+                    sanitized_prompt.append(
+                        {"role": role, "text": f"[BLOCKED_BY_MODEL_ARMOR:{','.join(filters) or 'policy'}]"}
+                    )
+                    ma_state["sanitized_prompt"] = sanitized_prompt
+                    await self._emit_blocked_audit(
+                        user_api_key_dict=user_api_key_dict,
+                        data=data,
+                        stage="prompt",
+                        matched_filters=list(ma_state["matched_filters"]),
+                        sanitized_prompt=sanitized_prompt,
+                    )
                     raise HTTPException(
                         status_code=400,
                         detail="Request blocked by Enterprise Model Armor policy.",
@@ -918,9 +1005,20 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             return response
 
         ma_state = self._ensure_ma_state(data if isinstance(data, dict) else {})
-        _, texts = await self._sanitize_genai_candidates(
-            response, ma_state, observe_only=(mode == "observe_only")
-        )
+        try:
+            _, texts = await self._sanitize_genai_candidates(
+                response, ma_state, observe_only=(mode == "observe_only")
+            )
+        except HTTPException as exc:
+            if exc.status_code == 400 and ma_state.get("response_verdict") == "BLOCKED":
+                await self._emit_blocked_audit(
+                    user_api_key_dict=user_api_key_dict,
+                    data=data if isinstance(data, dict) else {},
+                    stage="response",
+                    matched_filters=list(ma_state.get("matched_filters") or []),
+                    sanitized_prompt=list(ma_state.get("sanitized_prompt") or []),
+                )
+            raise
         if texts:
             ma_state["sanitized_response"] = "".join(texts)
         return response
@@ -1221,6 +1319,7 @@ class HierarchicalBudgetCallback(CustomLogger):
         requested_model: str,
         ops_cfg: Dict[str, str],
         now_utc: dt.datetime,
+        action: str = "ALLOW",
     ) -> None:
         if not alerts_csv:
             return
@@ -1232,30 +1331,35 @@ class HierarchicalBudgetCallback(CustomLogger):
                 hierarchy["user_id"],
                 f"{hierarchy['user_email']} (Daily)",
                 f"agy:spend:user_daily:{hierarchy['user_id']}:{day}",
+                f"agy:inflight:user_daily:{hierarchy['user_id']}:{day}",
                 f"agy:policy:user_daily:{hierarchy['user_id']}",
             ),
             "user_monthly": (
                 hierarchy["user_id"],
                 hierarchy["user_email"],
                 f"agy:spend:user_monthly:{hierarchy['user_id']}:{month}",
+                f"agy:inflight:user_monthly:{hierarchy['user_id']}:{month}",
                 f"agy:policy:user:{hierarchy['user_id']}",
             ),
             "team_monthly": (
                 hierarchy["team_id"],
                 hierarchy["team_id"],
                 f"agy:spend:team_monthly:{hierarchy['team_id']}:{month}",
+                f"agy:inflight:team_monthly:{hierarchy['team_id']}:{month}",
                 f"agy:policy:team:{hierarchy['team_id']}",
             ),
             "bu_monthly": (
                 hierarchy["bu_id"],
                 hierarchy["bu_id"],
                 f"agy:spend:bu_monthly:{hierarchy['bu_id']}:{month}",
+                f"agy:inflight:bu_monthly:{hierarchy['bu_id']}:{month}",
                 f"agy:policy:bu:{hierarchy['bu_id']}",
             ),
             "org_monthly": (
                 hierarchy["org_id"],
                 hierarchy["org_id"],
                 f"agy:spend:org_monthly:{hierarchy['org_id']}:{month}",
+                f"agy:inflight:org_monthly:{hierarchy['org_id']}:{month}",
                 f"agy:policy:org:{hierarchy['org_id']}",
             ),
         }
@@ -1272,15 +1376,16 @@ class HierarchicalBudgetCallback(CustomLogger):
         for item in alerts_csv.split(","):
             if ":" not in item:
                 continue
-            scope_label, pct_str = item.split(":", 1)
-            scope_label = scope_label.strip()
-            threshold_pct = _safe_int(pct_str.strip())
+            parts = [p.strip() for p in item.split(":")]
+            scope_label = parts[0]
+            threshold_pct = _safe_int(parts[1]) if len(parts) >= 2 else 0
+            scope_pct = _safe_int(parts[2]) if len(parts) >= 3 and parts[2] else highest_pct
             if not scope_label or threshold_pct <= 0:
                 continue
 
-            scope_id, scope_name, spend_key, policy_key = scope_meta.get(
+            scope_id, scope_name, spend_key, inflight_key, policy_key = scope_meta.get(
                 scope_label,
-                (hierarchy["user_id"], scope_label, "", ""),
+                (hierarchy["user_id"], scope_label, "", "", ""),
             )
             action_taken = (
                 "BLOCK"
@@ -1290,15 +1395,19 @@ class HierarchicalBudgetCallback(CustomLogger):
                 else "NOTIFY"
             )
 
-            spend_usd = 0.0
-            effective_limit_usd = 0.0
+            settled_micro = 0
+            inflight_micro = 0
+            effective_limit_micro = 0
             if r is not None and spend_key and policy_key:
                 try:
                     get_fn = getattr(r, "get", None)
                     hgetall_fn = getattr(r, "hgetall", None)
                     if callable(get_fn):
                         raw_spend = await get_fn(spend_key)
-                        spend_usd = round(_safe_int(raw_spend) / MICRO_USD, 4)
+                        settled_micro = _safe_int(raw_spend)
+                        if inflight_key:
+                            raw_inflight = await get_fn(inflight_key)
+                            inflight_micro = _safe_int(raw_inflight)
                     if callable(hgetall_fn):
                         pol = await hgetall_fn(policy_key)
                         if isinstance(pol, dict) and pol:
@@ -1307,9 +1416,19 @@ class HierarchicalBudgetCallback(CustomLogger):
                             exp_ep = _safe_int(pol.get("topup_expires_epoch"))
                             if exp_ep > 0 and int(time.time()) > exp_ep:
                                 top_m = 0
-                            effective_limit_usd = round((lim_m + top_m) / MICRO_USD, 4)
+                            effective_limit_micro = lim_m + top_m
                 except Exception:
                     pass
+
+            # Projected spend matches the exact numerator evaluated by redis_budget.lua:
+            # - Admitted calls already added est_reservation into `inflight_key`
+            # - BLOCKed calls did not reserve, so add est_reservation to match Lua's projected total
+            est_addon = self._est_reservation_micro_usd if action == "BLOCK" else 0
+            projected_micro = settled_micro + inflight_micro + est_addon
+            spend_usd = round(projected_micro / MICRO_USD, 4)
+            effective_limit_usd = round(effective_limit_micro / MICRO_USD, 4)
+            if len(parts) < 3 and effective_limit_micro > 0 and projected_micro > 0:
+                scope_pct = int((projected_micro * 100) // effective_limit_micro)
 
             alert_obj: Dict[str, Any] = {
                 "alertId": f"alt-gw-{uuid.uuid4().hex[:12]}",
@@ -1318,7 +1437,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 "scopeId": scope_id,
                 "scopeName": scope_name,
                 "thresholdPct": threshold_pct,
-                "actualPct": float(max(highest_pct, threshold_pct)),
+                "actualPct": float(max(scope_pct, threshold_pct)),
                 "spendUsd": spend_usd,
                 "effectiveLimitUsd": effective_limit_usd,
                 "requestedModel": requested_model,
@@ -1565,7 +1684,9 @@ class HierarchicalBudgetCallback(CustomLogger):
         for item in alerts_csv.split(","):
             if ":" not in item:
                 continue
-            scope_label, pct_str = item.split(":", 1)
+            parts = [p.strip() for p in item.split(":")]
+            scope_label = parts[0]
+            pct_str = parts[1] if len(parts) >= 2 else "0"
             payload = {
                 "event_type": "BUDGET_THRESHOLD_CROSSED",
                 "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -1655,6 +1776,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                 requested_model=requested_model,
                 ops_cfg=ops_cfg,
                 now_utc=now_utc,
+                action=action,
             )
 
         trace_id = str(_lookup_metadata_key(data, "trace_id") or f"tr-{uuid.uuid4().hex[:16]}")

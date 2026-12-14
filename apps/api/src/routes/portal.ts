@@ -361,6 +361,8 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           utilizationPct: match.org.utilizationPct,
           status: match.org.status,
         },
+        gatewayPublicHost: gwHost,
+        controlPlaneHost: cpHost,
         keys,
         recentTopups,
         setupSnippets: {

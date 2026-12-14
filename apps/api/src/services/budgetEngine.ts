@@ -450,8 +450,8 @@ export class BudgetEngine {
       if (policy.dailyUsdLimit && policy.dailyUsdLimit > 0) {
         pipe.hset(dailyKey, {
           limit_micro_usd: String(usdToMicroUsd(policy.dailyUsdLimit)),
-          topup_micro_usd: '0',
-          topup_expires_epoch: '0',
+          topup_micro_usd: String(usdToMicroUsd(policy.tempTopupUsd)),
+          topup_expires_epoch: String(Number.isFinite(topupExpEpoch) ? topupExpEpoch : 0),
           alert1_pct: String(policy.alertPct1),
           alert2_pct: String(policy.alertPct2),
           downgrade_pct: String(policy.downgradePct),
@@ -980,7 +980,11 @@ export class BudgetEngine {
       this.repo.getOrganization(user.orgId),
     ]);
 
-    const userDailyLimit = userPolicy?.dailyUsdLimit ?? 0;
+    const activeUserTopup = userPolicy ? computeActiveTopupUsd(userPolicy, now) : 0;
+    const userDailyLimit =
+      userPolicy?.dailyUsdLimit && userPolicy.dailyUsdLimit > 0
+        ? Number((userPolicy.dailyUsdLimit + activeUserTopup).toFixed(6))
+        : 0;
     const userMonthlyLimit = userPolicy ? computeEffectiveLimitUsd(userPolicy, now) : 0;
     const teamMonthlyLimit = teamPolicy ? computeEffectiveLimitUsd(teamPolicy, now) : 0;
     const buMonthlyLimit = buPolicy ? computeEffectiveLimitUsd(buPolicy, now) : 0;

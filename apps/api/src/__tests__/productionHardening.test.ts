@@ -3541,5 +3541,247 @@ describe('Production Hardening', () => {
         await app.close();
       }
     });
+
+    it('enforces strict GET RBAC for developers (BUG-01), team_manager scope isolation (BUG-02), and user_daily top-up unlock in Redis (BUG-03)', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-rbac-daily-topup-'));
+      tempDirs.push(dir);
+
+      const hashes = new Map<string, Record<string, string>>();
+      const mockRedis = {
+        status: 'ready',
+        on: vi.fn(),
+        ping: vi.fn(async () => 'PONG'),
+        script: vi.fn(async () => 'sha-mock'),
+        quit: vi.fn(async () => 'OK'),
+        disconnect: vi.fn(),
+        hset: vi.fn(async (key: string, fields: Record<string, string>) => {
+          hashes.set(key, { ...(hashes.get(key) ?? {}), ...fields });
+          return Object.keys(fields).length;
+        }),
+        del: vi.fn(async (key: string) => {
+          hashes.delete(key);
+          return 1;
+        }),
+        pipeline: vi.fn(() => {
+          const ops: Array<() => void> = [];
+          const pipe = {
+            hset: (key: string, fields: Record<string, string>) => {
+              ops.push(() => {
+                hashes.set(key, { ...(hashes.get(key) ?? {}), ...fields });
+              });
+              return pipe;
+            },
+            del: (key: string) => {
+              ops.push(() => {
+                hashes.delete(key);
+              });
+              return pipe;
+            },
+            set: () => pipe,
+            exec: async () => {
+              for (const fn of ops) fn();
+              return ops.map(() => [null, 'OK']);
+            },
+          };
+          return pipe;
+        }),
+        mget: vi.fn(async (...keys: string[]) => keys.map(() => null)),
+        lrange: vi.fn(async () => []),
+        smembers: vi.fn(async () => []),
+      } as unknown as Redis;
+
+      const { app, services } = await buildApp(
+        {
+          sqlitePath: path.join(dir, 'rbac-topup.db'),
+          redisUrl: '',
+          litellmInternalUrl: '',
+          seedMode: 'bootstrap',
+          authMode: 'gcp_identity',
+          trustIapHeaders: true,
+          adminUserEmail: 'admin@company.example.com',
+          webDistDir: path.join(dir, 'no-web'),
+        },
+        { redisClient: mockRedis },
+      );
+
+      try {
+        const adminHeaders = { 'x-goog-authenticated-user-email': 'accounts.google.com:admin@company.example.com' };
+
+        // Create a developer in team-platform, a team_manager in team-product, and a developer in team-product
+        const devPlat = await services.repo.createUser({
+          email: 'dev-plat@company.example.com',
+          displayName: 'Dev Platform',
+          orgId: 'org-enterprise',
+          buId: 'bu-engineering',
+          teamId: 'team-platform',
+          role: 'developer',
+          status: 'active',
+          idpProvider: 'gcp_cloud_identity',
+        });
+        await services.repo.upsertBudgetPolicy('user', devPlat.userId, {
+          monthlyUsdLimit: 100,
+          dailyUsdLimit: 10,
+          updatedBy: 'test',
+        });
+
+        const mgrProd = await services.repo.createUser({
+          email: 'mgr-prod@company.example.com',
+          displayName: 'Mgr Product',
+          orgId: 'org-enterprise',
+          buId: 'bu-engineering',
+          teamId: 'team-product',
+          role: 'team_manager',
+          status: 'active',
+          idpProvider: 'gcp_cloud_identity',
+        });
+        await services.repo.upsertBudgetPolicy('user', mgrProd.userId, {
+          monthlyUsdLimit: 150,
+          dailyUsdLimit: 10,
+          updatedBy: 'test',
+        });
+
+        const devProd = await services.repo.createUser({
+          email: 'dev-prod@company.example.com',
+          displayName: 'Dev Product',
+          orgId: 'org-enterprise',
+          buId: 'bu-engineering',
+          teamId: 'team-product',
+          role: 'developer',
+          status: 'active',
+          idpProvider: 'gcp_cloud_identity',
+        });
+        await services.repo.upsertBudgetPolicy('user', devProd.userId, {
+          monthlyUsdLimit: 100,
+          dailyUsdLimit: 0.1,
+          updatedBy: 'test',
+        });
+
+        const devPlatHeaders = { 'x-goog-authenticated-user-email': 'accounts.google.com:dev-plat@company.example.com' };
+        const mgrProdHeaders = { 'x-goog-authenticated-user-email': 'accounts.google.com:mgr-prod@company.example.com' };
+
+        // BUG-01: developer is blocked (HTTP 403) from org-wide GET endpoints & webhook settings
+        for (const restrictedPath of [
+          '/api/v1/overview',
+          '/api/v1/hierarchy',
+          '/api/v1/logs/finops',
+          '/api/v1/logs/alerts',
+          '/api/v1/logs/traces/tr-123',
+          '/api/v1/logs/soc',
+          '/api/v1/ops/settings',
+        ]) {
+          const res = await app.inject({ method: 'GET', url: restrictedPath, headers: devPlatHeaders });
+          expect(res.statusCode).toBe(403);
+          expect(res.json().code).toBe('FORBIDDEN_ROLE');
+        }
+
+        // BUG-01: developer CAN load user-scoped /api/v1/portal/me with gateway/control-plane host URLs
+        const meRes = await app.inject({ method: 'GET', url: '/api/v1/portal/me', headers: devPlatHeaders });
+        expect(meRes.statusCode).toBe(200);
+        const meBody = meRes.json();
+        expect(meBody.user.userId).toBe(devPlat.userId);
+        expect(typeof meBody.gatewayPublicHost).toBe('string');
+        expect(typeof meBody.controlPlaneHost).toBe('string');
+
+        // BUG-02: team_manager in team-product CANNOT modify org, bu, other team, or other team's user budget
+        const budgetBody = {
+          monthlyUsdLimit: 9999,
+          dailyUsdLimit: null,
+          alertPct1: 70,
+          alertPct2: 85,
+          downgradePct: 90,
+          hardStopPct: 100,
+          updatedBy: 'mgr-prod',
+        };
+        for (const forbiddenBudgetUrl of [
+          '/api/v1/budgets/org/org-enterprise',
+          '/api/v1/budgets/bu/bu-engineering',
+          '/api/v1/budgets/team/team-platform',
+          `/api/v1/budgets/user/${devPlat.userId}`,
+        ]) {
+          const res = await app.inject({
+            method: 'PUT',
+            url: forbiddenBudgetUrl,
+            headers: mgrProdHeaders,
+            payload: budgetBody,
+          });
+          expect(res.statusCode).toBe(403);
+          expect(res.json().code).toBe('FORBIDDEN_TEAM_SCOPE');
+        }
+
+        // BUG-02: team_manager CAN modify own team & own team member budgets
+        const ownTeamBudget = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/budgets/user/${devProd.userId}`,
+          headers: mgrProdHeaders,
+          payload: { ...budgetBody, monthlyUsdLimit: 120, dailyUsdLimit: 0.1 },
+        });
+        expect(ownTeamBudget.statusCode).toBe(200);
+
+        // BUG-02: team_manager CANNOT approve a top-up for a user in another team (team-platform)
+        const otherTopupRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/topups',
+          headers: devPlatHeaders,
+          payload: {
+            scopeType: 'user',
+            scopeId: devPlat.userId,
+            requestedUsd: 20,
+            durationDays: 7,
+            justification: 'Platform dev top-up request',
+          },
+        });
+        expect(otherTopupRes.statusCode).toBe(201);
+        const otherTopupId = otherTopupRes.json().requestId as string;
+
+        const crossTeamDecide = await app.inject({
+          method: 'POST',
+          url: `/api/v1/topups/${otherTopupId}/decide`,
+          headers: mgrProdHeaders,
+          payload: { decision: 'approved' },
+        });
+        expect(crossTeamDecide.statusCode).toBe(403);
+        expect(crossTeamDecide.json().code).toBe('FORBIDDEN_TEAM_SCOPE');
+
+        // BUG-03: devProd requests own top-up & team_manager approves -> propagates topup_micro_usd to agy:policy:user_daily:<id>
+        const devProdHeaders = { 'x-goog-authenticated-user-email': 'accounts.google.com:dev-prod@company.example.com' };
+        const ownTopupRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/topups',
+          headers: devProdHeaders,
+          payload: {
+            requesterUserId: devProd.userId,
+            scopeType: 'user',
+            scopeId: devProd.userId,
+            requestedUsd: 25,
+            durationDays: 7,
+            justification: 'Unlock daily runaway cap',
+          },
+        });
+        expect(ownTopupRes.statusCode).toBe(201);
+        const ownTopupId = ownTopupRes.json().requestId as string;
+
+        const ownDecide = await app.inject({
+          method: 'POST',
+          url: `/api/v1/topups/${ownTopupId}/decide`,
+          headers: mgrProdHeaders,
+          payload: { decision: 'approved', decisionNote: 'Approved by own team manager' },
+        });
+        expect(ownDecide.statusCode).toBe(200);
+
+        // Verify BOTH monthly AND user_daily Redis hashes received the +$25 top-up!
+        expect(hashes.get(`agy:policy:user:${devProd.userId}`)?.topup_micro_usd).toBe('25000000');
+        expect(hashes.get(`agy:policy:user_daily:${devProd.userId}`)?.topup_micro_usd).toBe('25000000');
+        expect(Number(hashes.get(`agy:policy:user_daily:${devProd.userId}`)?.topup_expires_epoch)).toBeGreaterThan(0);
+
+        // Developer GET /api/v1/topups only returns their own requests (not devProd's!)
+        const devTopupsList = await app.inject({ method: 'GET', url: '/api/v1/topups', headers: devPlatHeaders });
+        expect(devTopupsList.statusCode).toBe(200);
+        const devTopups = devTopupsList.json().topups as Array<{ requesterUserId: string }>;
+        expect(devTopups.length).toBe(1);
+        expect(devTopups.every((t) => t.requesterUserId === devPlat.userId)).toBe(true);
+      } finally {
+        await app.close();
+      }
+    });
   });
 });

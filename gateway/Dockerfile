@@ -35,6 +35,7 @@ USER 65532:65532
 ENV PORT=8080 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
+    NO_DOCS=True \
     PATH="/app/.venv/bin:${PATH}"
 
 EXPOSE 8080
