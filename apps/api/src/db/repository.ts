@@ -21,6 +21,7 @@ import {
   type CreateUserInput,
   type EnforcementScope,
   type FinOpsEvent,
+  type FinOpsStatusClass,
   type HourlyDemandPoint,
   type IdpConfig,
   type IdpGroupMapping,
@@ -299,6 +300,7 @@ export interface ControlPlaneRepository {
     userId?: string;
     modelId?: string;
     budgetAction?: BudgetDecision;
+    httpStatusClass?: FinOpsStatusClass;
     search?: string;
     limit?: number;
     offset?: number;
@@ -497,6 +499,11 @@ function mapUserRow(r: SqlRow): User {
 
 function mapPolicyRow(r: SqlRow): BudgetPolicy {
   const grants = parseJson<TopUpGrant[]>(r.active_topup_grants_json, []);
+  const rawAllowed = r.allowed_models_json
+    ? parseJson<string[] | null>(r.allowed_models_json, null)
+    : null;
+  const allowedModelIds =
+    Array.isArray(rawAllowed) && rawAllowed.length > 0 ? rawAllowed : null;
   return {
     policyId: toStr(r.policy_id),
     scopeType: toStr(r.scope_type) as ScopeType,
@@ -521,6 +528,7 @@ function mapPolicyRow(r: SqlRow): BudgetPolicy {
       r.max_parallel_requests === null || r.max_parallel_requests === undefined
         ? null
         : toNum(r.max_parallel_requests),
+    allowedModelIds,
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -1106,6 +1114,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ['max_parallel_requests', 'ALTER TABLE budget_policies ADD COLUMN max_parallel_requests INTEGER;'],
       ['monthly_uncapped', 'ALTER TABLE budget_policies ADD COLUMN monthly_uncapped INTEGER NOT NULL DEFAULT 0;'],
       ['active_topup_grants_json', "ALTER TABLE budget_policies ADD COLUMN active_topup_grants_json TEXT NOT NULL DEFAULT '[]';"],
+      ['allowed_models_json', 'ALTER TABLE budget_policies ADD COLUMN allowed_models_json TEXT;'],
     ];
     for (const [colName, alterSql] of policyMigrations) {
       if (!policyColNames.has(colName)) {
@@ -1570,6 +1579,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       input.maxParallelRequests !== undefined
         ? input.maxParallelRequests
         : (existing?.maxParallelRequests ?? null);
+    const normalizedAllowed =
+      input.allowedModelIds !== undefined
+        ? input.allowedModelIds && input.allowedModelIds.length > 0
+          ? Array.from(new Set(input.allowedModelIds.map((m) => m.trim()).filter(Boolean)))
+          : null
+        : (existing?.allowedModelIds ?? null);
     const updatedBy = input.updatedBy ?? existing?.updatedBy ?? 'ops-admin';
 
     this.conn()
@@ -1578,8 +1593,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            policy_id, scope_type, scope_id, monthly_usd_limit, monthly_uncapped, daily_usd_limit,
            alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
            temp_topup_usd, temp_topup_expires_at, active_topup_grants_json, reset_timezone,
-           tpm_limit, rpm_limit, max_parallel_requests, updated_by, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           tpm_limit, rpm_limit, max_parallel_requests, allowed_models_json, updated_by, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(scope_type, scope_id) DO UPDATE SET
            monthly_usd_limit = excluded.monthly_usd_limit,
            monthly_uncapped = excluded.monthly_uncapped,
@@ -1596,6 +1611,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            tpm_limit = excluded.tpm_limit,
            rpm_limit = excluded.rpm_limit,
            max_parallel_requests = excluded.max_parallel_requests,
+           allowed_models_json = excluded.allowed_models_json,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -1618,6 +1634,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         tpmLimit,
         rpmLimit,
         maxParallel,
+        normalizedAllowed ? JSON.stringify(normalizedAllowed) : null,
         updatedBy,
         now,
       );
@@ -2502,6 +2519,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     userId?: string;
     modelId?: string;
     budgetAction?: BudgetDecision;
+    httpStatusClass?: FinOpsStatusClass;
     search?: string;
     limit?: number;
     offset?: number;
@@ -2529,6 +2547,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.budgetAction) {
       clauses.push('budget_action = ?');
       params.push(filter.budgetAction);
+    }
+    if (filter?.httpStatusClass) {
+      if (filter.httpStatusClass === '2xx') clauses.push('http_status >= 200 AND http_status < 300');
+      else if (filter.httpStatusClass === '400') clauses.push('http_status = 400');
+      else if (filter.httpStatusClass === '403') clauses.push('http_status = 403');
+      else if (filter.httpStatusClass === '429') clauses.push('http_status = 429');
+      else if (filter.httpStatusClass === '5xx') clauses.push('http_status >= 500');
+      else if (filter.httpStatusClass === 'errors') clauses.push('http_status >= 400');
     }
     if (filter?.sinceIso) {
       clauses.push('event_ts >= ?');

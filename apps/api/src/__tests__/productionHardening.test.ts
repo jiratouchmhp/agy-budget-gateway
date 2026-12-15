@@ -3597,20 +3597,21 @@ describe('Production Hardening', () => {
         });
         expect(traceRes.statusCode).toBe(200);
         const trace = traceRes.json() as TraceDetailResponse;
-        expect(trace.source).toBe('bigquery');
+        expect(trace.source).toBe('bigquery_estimated');
         expect(trace.traceId).toBe('tr-bq-trace-42');
         expect(trace.requestId).toBe('req-bq-trace-42');
         expect(trace.totalDurationMs).toBe(740);
         expect(trace.cloudTraceUrl).toBe(
           'https://console.cloud.google.com/traces/explorer;query=trace_id%3Dtr-bq-trace-42?project=demo-ai-project',
         );
+        expect(trace.cloudLoggingUrl).toContain('console.cloud.google.com/logs/query');
         expect(trace.spans.map((s) => s.name)).toEqual([
-          'gateway_auth',
-          'redis_budget_check',
-          'model_armor_scan',
+          'agy.gateway.request',
+          'agy.model_armor.scan',
+          'agy.budget.check',
           'vertex_ai_stream',
         ]);
-        expect(trace.spans[2].attributes['model_armor.verdict']).toBe('MASKED');
+        expect(trace.spans[1].attributes['model_armor.verdict']).toBe('MASKED');
 
         // 3. Verify live Redis Gateway alerts merge into /api/v1/logs/alerts & /api/v1/overview
         const alertsBefore = (await app.inject({ method: 'GET', url: '/api/v1/logs/alerts' })).json();

@@ -24,7 +24,12 @@ CREATE TABLE IF NOT EXISTS `<PROJECT_ID>.ag_finops.inference_usage_events` (
   thinking_tokens      INT64,
   estimated_usd        NUMERIC,
   latency_ms           INT64,
-  http_status          INT64
+  http_status          INT64,
+  auth_method          STRING, -- mtls_cert, phase1_portal, phase2_loopback, ops_probe, virtual_key
+  error_code           STRING, -- BUDGET_EXHAUSTED, MODEL_ARMOR_BLOCKED, MODEL_NOT_ALLOWED_FOR_SCOPE, UPSTREAM_ERROR, etc.
+  ttft_ms              INT64,  -- measured time-to-first-token (streaming)
+  budget_check_ms      INT64,  -- measured Redis Lua budget check latency
+  model_armor_ms       INT64   -- measured Google Cloud Model Armor sanitization latency
 )
 PARTITION BY DATE(event_ts)
 CLUSTER BY org_id, bu_id, team_id, served_model;
@@ -43,7 +48,8 @@ CREATE TABLE IF NOT EXISTS `<PROJECT_ID>.ag_audit_prompts.prompt_audit_events` (
   model_armor_verdict    STRING, -- PASS, MASKED, BLOCKED
   redacted_prompt_json   STRING, -- Written ONLY after Model Armor SDP sanitization
   redacted_response_text STRING, -- Written ONLY after Model Armor SDP sanitization
-  client_ip_hash         STRING
+  client_ip_hash         STRING,
+  detected_findings      STRING  -- JSON array of Model Armor matched filter/infoType names
 )
 PARTITION BY DATE(event_ts)
 CLUSTER BY bu_id, user_email, model_armor_verdict

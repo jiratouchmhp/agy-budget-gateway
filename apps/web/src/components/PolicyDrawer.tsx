@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { BudgetPolicy, ModelCatalogEntry, ScopeType } from '@agy/shared';
 import { DEFAULT_DOWNGRADE_MAP } from '@agy/shared';
-import { ArrowRight, ChevronDown, ChevronRight, Gauge, Save } from 'lucide-react';
+import { ArrowRight, ChevronDown, ChevronRight, Gauge, Save, ShieldCheck } from 'lucide-react';
 import { upsertBudgetPolicy } from '../api/client';
 import { formatCurrency, formatScopeLabel } from '../utils/format';
 import { BudgetBar } from './BudgetBar';
@@ -45,6 +45,8 @@ export function PolicyDrawer({
   const [tpmLimit, setTpmLimit] = useState('');
   const [rpmLimit, setRpmLimit] = useState('');
   const [maxParallelRequests, setMaxParallelRequests] = useState('');
+  const [restrictModels, setRestrictModels] = useState(false);
+  const [allowedModelIds, setAllowedModelIds] = useState<string[]>([]);
   const [downgradeMap, setDowngradeMap] = useState<Record<string, string>>({});
   const [showAdvancedMap, setShowAdvancedMap] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -81,6 +83,14 @@ export function PolicyDrawer({
         ? String(target.policy.maxParallelRequests)
         : '',
     );
+    const existingAllowed = target.policy.allowedModelIds ?? null;
+    if (Array.isArray(existingAllowed) && existingAllowed.length > 0) {
+      setRestrictModels(true);
+      setAllowedModelIds(existingAllowed);
+    } else {
+      setRestrictModels(false);
+      setAllowedModelIds([]);
+    }
     setDowngradeMap({
       ...DEFAULT_DOWNGRADE_MAP,
       ...(target.policy.downgradeMap ?? {}),
@@ -103,6 +113,14 @@ export function PolicyDrawer({
         : ['gemini-4-hydrogen', 'claude-haiku-5-5'];
     return Array.from(new Set(ids));
   }, [models]);
+
+  const enabledCatalogModels = useMemo(() => models.filter((m) => m.enabled), [models]);
+
+  function toggleAllowedModel(modelId: string) {
+    setAllowedModelIds((prev) =>
+      prev.includes(modelId) ? prev.filter((id) => id !== modelId) : [...prev, modelId],
+    );
+  }
 
   const parsedMonthly = Number(monthlyUsdLimit);
   const previewEffectiveLimit = monthlyUncapped
@@ -166,6 +184,12 @@ export function PolicyDrawer({
       setFormError('Thresholds must be ordered: Alert 1 ≤ Alert 2 ≤ Downgrade ≤ Hard Stop.');
       return;
     }
+    if (restrictModels && allowedModelIds.length === 0) {
+      setFormError(
+        'Select at least one allowed model when restricting access, or switch back to "Inherit all enabled models".',
+      );
+      return;
+    }
 
     setSaving(true);
     try {
@@ -182,6 +206,7 @@ export function PolicyDrawer({
         tpmLimit: parsedTpm,
         rpmLimit: parsedRpm,
         maxParallelRequests: parsedParallel,
+        allowedModelIds: restrictModels ? allowedModelIds : null,
       });
       pushToast({
         variant: 'success',
@@ -509,6 +534,122 @@ export function PolicyDrawer({
               </div>
             </section>
           ) : null}
+
+          {/* Per-Scope Model Allowlist (Strict Intersection: Org ∩ BU ∩ Team ∩ User) */}
+          <section className="space-y-3 border-t border-border pt-5" data-testid="policy-model-allowlist">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <ShieldCheck className="h-3.5 w-3.5 text-accent" />
+                <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
+                  Allowed Models (Compliance Allowlist)
+                </h3>
+              </div>
+              <div className="inline-flex rounded-md border border-border bg-surface-subtle p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  id="policy-allowlist-inherit"
+                  onClick={() => setRestrictModels(false)}
+                  className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                    !restrictModels
+                      ? 'bg-surface text-ink-primary shadow-xs'
+                      : 'text-ink-muted hover:text-ink-primary'
+                  }`}
+                >
+                  Inherit All
+                </button>
+                <button
+                  type="button"
+                  id="policy-allowlist-restrict"
+                  onClick={() => {
+                    setRestrictModels(true);
+                    if (allowedModelIds.length === 0) {
+                      setAllowedModelIds(enabledCatalogModels.map((m) => m.modelId));
+                    }
+                  }}
+                  className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                    restrictModels
+                      ? 'bg-surface text-ink-primary shadow-xs'
+                      : 'text-ink-muted hover:text-ink-primary'
+                  }`}
+                >
+                  Restrict
+                </button>
+              </div>
+            </div>
+
+            {!restrictModels ? (
+              <p className="text-[11.5px] text-ink-muted">
+                Inherits all org-enabled models permitted by parent scopes (Org → BU → Team → User).
+                Switch to <strong>Restrict</strong> to confine this scope to specific 1P or 3P models.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] text-ink-muted">
+                    Strict intersection enforced at Gateway (HTTP 403 outside intersection) and MDM profiles.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAllowedModelIds(
+                          enabledCatalogModels
+                            .filter((m) => m.provider === 'google')
+                            .map((m) => m.modelId),
+                        )
+                      }
+                      className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                    >
+                      1P Gemini 4 Only
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAllowedModelIds(
+                          enabledCatalogModels
+                            .filter((m) => m.tier === 'flash' || m.tier === 'flash_lite')
+                            .map((m) => m.modelId),
+                        )
+                      }
+                      className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                    >
+                      Economy Floor Only
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAllowedModelIds(enabledCatalogModels.map((m) => m.modelId))}
+                      className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-muted hover:text-ink-primary"
+                    >
+                      Select All
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-1.5 rounded-lg border border-border bg-surface p-2.5 sm:grid-cols-2">
+                  {enabledCatalogModels.map((m) => {
+                    const checked = allowedModelIds.includes(m.modelId);
+                    return (
+                      <label
+                        key={m.modelId}
+                        className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-surface-hover"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleAllowedModel(m.modelId)}
+                          className="rounded border-border accent-plot"
+                        />
+                        <span className="min-w-0 flex-1 truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary">
+                          {m.modelId}
+                        </span>
+                        <span className="text-[10px] text-ink-muted uppercase">{m.provider}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </section>
 
           {/* Threshold Enforcement Tiers */}
           <section className="space-y-3 border-t border-border pt-5">

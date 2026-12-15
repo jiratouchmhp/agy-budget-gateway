@@ -1,9 +1,12 @@
 import type { FastifyInstance } from 'fastify';
 import {
+  AdminKeysQuerySchema,
   CreateIdpGroupMappingInputSchema,
   RevokeUserInputSchema,
   UpdateIdpConfigInputSchema,
   UpdateIdpGroupMappingInputSchema,
+  type AdminKeyRecord,
+  type PaginatedKeysResponse,
   type RevokeUserResponse,
 } from '@agy/shared';
 import {
@@ -280,6 +283,197 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         reason: input.reason,
       };
       return response;
+    },
+  );
+
+  // Org-Wide Virtual Key Inventory (role-scoped, searchable, paginated for 1,000+ users)
+  app.get('/api/v1/keys', async (req, reply) => {
+    const query = parseOrReply(AdminKeysQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    const authUser = getAuthenticatedUser(req);
+
+    const [keys, users, bus, teams] = await Promise.all([
+      services.repo.listIssuedKeys({ activeOnly: false }),
+      services.repo.listUsers(),
+      services.repo.listBusinessUnits(),
+      services.repo.listTeams(),
+    ]);
+
+    const userById = new Map(users.map((u) => [u.userId, u]));
+    const buById = new Map(bus.map((b) => [b.buId, b]));
+    const teamById = new Map(teams.map((t) => [t.teamId, t]));
+    const nowMs = Date.now();
+
+    const scopedRecords: AdminKeyRecord[] = [];
+    for (const k of keys) {
+      const owner = userById.get(k.userId);
+      if (!owner) continue;
+      if (authUser?.role === 'bu_admin' && owner.buId !== authUser.buId) continue;
+      if (authUser?.role === 'team_manager' && owner.teamId !== authUser.teamId) continue;
+
+      const expMs = Date.parse(k.expiresAt);
+      const isRevoked = Boolean(k.revokedAt);
+      const isExpired = !isRevoked && Number.isFinite(expMs) && expMs <= nowMs;
+      const daysRemaining =
+        !isRevoked && Number.isFinite(expMs)
+          ? Math.max(0, Math.ceil((expMs - nowMs) / 86_400_000))
+          : null;
+      const status: AdminKeyRecord['status'] = isRevoked
+        ? 'revoked'
+        : isExpired
+          ? 'expired'
+          : daysRemaining !== null && daysRemaining <= 7
+            ? 'expiring_soon'
+            : 'active';
+
+      scopedRecords.push({
+        keyId: k.keyId,
+        userId: k.userId,
+        userEmail: owner.email,
+        userDisplayName: owner.displayName,
+        userStatus: owner.status,
+        buId: owner.buId,
+        buName: buById.get(owner.buId)?.name ?? owner.buId,
+        teamId: owner.teamId,
+        teamName: teamById.get(owner.teamId)?.name ?? owner.teamId,
+        keyPrefix: k.keyPrefix,
+        keyAlias: k.keyAlias,
+        authPhase: k.authPhase,
+        status,
+        daysRemaining,
+        expiresAt: k.expiresAt,
+        createdAt: k.createdAt,
+        revokedAt: k.revokedAt,
+        revokedReason: k.revokedReason,
+      });
+    }
+
+    const summary = {
+      activeCount: scopedRecords.filter(
+        (r) => r.status === 'active' || r.status === 'expiring_soon',
+      ).length,
+      expiringWithin7dCount: scopedRecords.filter((r) => r.status === 'expiring_soon').length,
+      phase1ActiveCount: scopedRecords.filter(
+        (r) =>
+          (r.status === 'active' || r.status === 'expiring_soon') &&
+          r.authPhase === 'phase1_portal',
+      ).length,
+      phase2ActiveCount: scopedRecords.filter(
+        (r) =>
+          (r.status === 'active' || r.status === 'expiring_soon') &&
+          r.authPhase === 'phase2_broker',
+      ).length,
+      revokedCount: scopedRecords.filter((r) => r.status === 'revoked').length,
+    };
+
+    let filtered = scopedRecords;
+    if (query.status === 'active') {
+      filtered = filtered.filter((r) => r.status === 'active' || r.status === 'expiring_soon');
+    } else if (query.status !== 'all') {
+      filtered = filtered.filter((r) => r.status === query.status);
+    }
+    if (query.authPhase !== 'all') {
+      filtered = filtered.filter((r) => r.authPhase === query.authPhase);
+    }
+    if (query.buId) {
+      filtered = filtered.filter((r) => r.buId === query.buId);
+    }
+    if (query.teamId) {
+      filtered = filtered.filter((r) => r.teamId === query.teamId);
+    }
+    if (query.search) {
+      const q = query.search.toLowerCase();
+      filtered = filtered.filter(
+        (r) =>
+          r.userEmail.toLowerCase().includes(q) ||
+          r.userDisplayName.toLowerCase().includes(q) ||
+          r.keyAlias.toLowerCase().includes(q) ||
+          r.keyPrefix.toLowerCase().includes(q) ||
+          r.teamName.toLowerCase().includes(q),
+      );
+    }
+
+    filtered.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / query.pageSize));
+    const page = Math.min(query.page, totalPages);
+    const start = (page - 1) * query.pageSize;
+    const items = filtered.slice(start, start + query.pageSize);
+
+    const response: PaginatedKeysResponse = {
+      generatedAt: new Date().toISOString(),
+      items,
+      total,
+      page,
+      pageSize: query.pageSize,
+      totalPages,
+      summary,
+    };
+    return response;
+  });
+
+  // Single-key administrative revocation (immediately deletes from LiteLLM + records admin audit)
+  app.delete<{ Params: { keyId: string }; Querystring: { reason?: string } }>(
+    '/api/v1/keys/:keyId',
+    async (req, reply) => {
+      const allKeys = await services.repo.listIssuedKeys({ activeOnly: false });
+      const target = allKeys.find((k) => k.keyId === req.params.keyId);
+      if (!target) {
+        return reply.code(404).send({ error: 'Virtual key not found', code: 'NOT_FOUND' });
+      }
+      const owner = await services.repo.getUser(target.userId);
+      const authUser = getAuthenticatedUser(req);
+      if (owner && authUser?.role === 'bu_admin') {
+        if (owner.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only revoke keys for users in their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (owner.role === 'org_admin') {
+          return reply.code(403).send({
+            error: 'BU admins cannot revoke keys belonging to an organization administrator',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
+      if (owner && authUser?.role === 'team_manager') {
+        if (owner.teamId !== authUser.teamId) {
+          return reply.code(403).send({
+            error: 'Team managers can only revoke keys for users in their own team',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+        if (owner.role === 'org_admin' || owner.role === 'bu_admin') {
+          return reply.code(403).send({
+            error: 'Team managers cannot revoke keys belonging to an administrator',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
+
+      const reason =
+        (req.query?.reason ?? '').trim().slice(0, 200) || 'admin_single_key_revocation';
+      const revokedAt = new Date().toISOString();
+      const updated = await services.repo.revokeIssuedKey(target.keyId, reason, revokedAt);
+      await services.litellmClient.deleteKey(target.litellmKeyHash);
+
+      await recordAdminAudit(services, req, {
+        action: 'key.revoke',
+        targetType: 'issued_key',
+        targetId: target.keyId,
+        summary: `Revoked ${target.authPhase} key '${target.keyAlias}' (${target.keyPrefix}) for ${owner?.email ?? target.userId}`,
+        before: { keyPrefix: target.keyPrefix, authPhase: target.authPhase, expiresAt: target.expiresAt },
+        after: { revokedAt, reason },
+      });
+
+      return {
+        revoked: true,
+        keyId: target.keyId,
+        revokedAt: updated?.revokedAt ?? revokedAt,
+        reason,
+      };
     },
   );
 }

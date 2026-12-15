@@ -15,11 +15,14 @@ import {
   isSafeHttpsIssuerUrl,
   resolveModelAlias,
   type BudgetDecision,
+  type ComponentHealthCheck,
+  type GatewaySloSummary,
   type IdpProvider,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
   type ModelLiveTestResponse,
   type OpsCapabilities,
+  type OpsHealthSummaryResponse,
   type RevokePhase1KeysResponse,
   type TestTelemetrySourceResponse,
   type TestWebhookResponse,
@@ -144,6 +147,42 @@ function mapMdmProvider(provider: ModelCatalogEntry['provider']): string {
   // Antigravity MDM admin_settings.schema.json accepts 'google' | 'openai' | 'anthropic'
   if (provider === 'xai') return 'openai';
   return provider;
+}
+
+function computePercentile(values: number[], percentile: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(
+    sorted.length - 1,
+    Math.max(0, Math.floor((percentile / 100) * sorted.length)),
+  );
+  return Number(sorted[idx].toFixed(1));
+}
+
+function computeEffectiveAllowedModelSet(
+  lists: Array<string[] | null | undefined>,
+): Set<string> | null {
+  let effective: Set<string> | null = null;
+  for (const rawList of lists) {
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    const normalized = new Set(
+      rawList
+        .map((id) => resolveModelAlias(id.trim()))
+        .filter((id) => id.length > 0),
+    );
+    if (normalized.size === 0) continue;
+    if (effective === null) {
+      effective = normalized;
+    } else {
+      const prev: Set<string> = effective;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (normalized.has(id)) next.add(id);
+      }
+      effective = next;
+    }
+  }
+  return effective;
 }
 
 export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppServices): void {
@@ -506,6 +545,288 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   });
 
   // -------------------------------------------------------------------------
+  // SRE System Health & 24h Gateway SLO Summary
+  // -------------------------------------------------------------------------
+
+  app.get('/api/v1/ops/health-summary', async () => {
+    const since24hIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const gcpProjectId = resolveDeploymentGcpProjectId(services);
+
+    const timed = async <T>(fn: () => Promise<T>): Promise<{ value: T; latencyMs: number }> => {
+      const t0 = Date.now();
+      const value = await fn();
+      return { value, latencyMs: Math.max(1, Date.now() - t0) };
+    };
+
+    const [
+      dbProbe,
+      redisProbe,
+      gatewayProbe,
+      bqFinopsProbe,
+      bqSocProbe,
+      cloudTraceProbe,
+      opsSettings,
+      idpConfig,
+      allKeys,
+      slo24h,
+    ] = await Promise.all([
+      timed(() => services.repo.ping(2_500).catch(() => false)),
+      timed(() => services.budgetEngine.ping(2_500).catch(() => false)),
+      services.litellmClient.isRemote
+        ? timed(() =>
+            services.litellmClient
+              .listServedModels()
+              .then((set) =>
+                set
+                  ? { ok: true as const, count: set.size, error: null as string | null }
+                  : {
+                      ok: false as const,
+                      count: 0,
+                      error: 'Gateway /v1/models returned unavailable response',
+                    },
+              )
+              .catch((err) => ({
+                ok: false as const,
+                count: 0,
+                error: err instanceof Error ? err.message : 'LiteLLM unreachable',
+              })),
+          )
+        : Promise.resolve(null),
+      services.bqTelemetry.isFinOpsEnabled
+        ? timed(() => services.bqTelemetry.testTableAccess(services.bqTelemetry.finopsTableFqn))
+        : Promise.resolve(null),
+      services.bqTelemetry.isSocEnabled
+        ? timed(() => services.bqTelemetry.testTableAccess(services.bqTelemetry.socTableFqn))
+        : Promise.resolve(null),
+      gcpProjectId
+        ? services.cloudTraceClient.ping(gcpProjectId)
+        : Promise.resolve(null),
+      services.repo.getOpsSettings(),
+      services.repo.getIdpConfig(),
+      services.repo.listIssuedKeys({ activeOnly: false }),
+      (async (): Promise<GatewaySloSummary> => {
+        if (services.bqTelemetry.isFinOpsEnabled) {
+          return services.bqTelemetry.getGatewaySloSummary(since24hIso, 24).catch(() => ({
+            windowHours: 24,
+            totalRequests: 0,
+            successCount: 0,
+            successRatePct: 100,
+            error5xxCount: 0,
+            budgetBlock429Count: 0,
+            policyBlock403Count: 0,
+            modelArmorBlock400Count: 0,
+            downgradeCount: 0,
+            p50LatencyMs: null,
+            p95LatencyMs: null,
+            p50TtftMs: null,
+            p95TtftMs: null,
+            avgBudgetCheckMs: null,
+            avgModelArmorMs: null,
+            authMethodCounts: {},
+          }));
+        }
+        const sqlRes = await services.repo.listFinOpsEvents({ limit: 5_000 });
+        const recent = sqlRes.events.filter((e) => e.eventTs >= since24hIso);
+        const latencies = recent.map((e) => e.latencyMs).filter((ms) => ms > 0);
+        const ttfts = recent
+          .map((e) => e.ttftMs)
+          .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
+        const budgetChecks = recent
+          .map((e) => e.budgetCheckMs)
+          .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
+        const armorChecks = recent
+          .map((e) => e.modelArmorMs)
+          .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
+        const successCount = recent.filter((e) => e.httpStatus >= 200 && e.httpStatus < 300).length;
+        const authMethodCounts: Record<string, number> = {};
+        for (const ev of recent) {
+          const k = ev.authMethod || 'virtual_key';
+          authMethodCounts[k] = (authMethodCounts[k] ?? 0) + 1;
+        }
+        return {
+          windowHours: 24,
+          totalRequests: recent.length,
+          successCount,
+          successRatePct:
+            recent.length > 0 ? Number(((successCount / recent.length) * 100).toFixed(2)) : 100,
+          error5xxCount: recent.filter((e) => e.httpStatus >= 500).length,
+          budgetBlock429Count: recent.filter(
+            (e) => e.httpStatus === 429 || e.budgetAction === 'BLOCK',
+          ).length,
+          policyBlock403Count: recent.filter((e) => e.httpStatus === 403).length,
+          modelArmorBlock400Count: recent.filter((e) => e.httpStatus === 400).length,
+          downgradeCount: recent.filter((e) => e.budgetAction === 'DOWNGRADE').length,
+          p50LatencyMs: computePercentile(latencies, 50),
+          p95LatencyMs: computePercentile(latencies, 95),
+          p50TtftMs: computePercentile(ttfts, 50),
+          p95TtftMs: computePercentile(ttfts, 95),
+          avgBudgetCheckMs:
+            budgetChecks.length > 0
+              ? Number(
+                  (budgetChecks.reduce((a, b) => a + b, 0) / budgetChecks.length).toFixed(1),
+                )
+              : null,
+          avgModelArmorMs:
+            armorChecks.length > 0
+              ? Number((armorChecks.reduce((a, b) => a + b, 0) / armorChecks.length).toFixed(1))
+              : null,
+          authMethodCounts,
+        };
+      })(),
+    ]);
+
+    const components: ComponentHealthCheck[] = [];
+
+    components.push({
+      id: 'postgres',
+      label: services.repo.driver === 'postgres' ? 'Cloud SQL PostgreSQL' : 'SQLite Control Plane DB',
+      status: dbProbe.value ? 'healthy' : 'down',
+      latencyMs: dbProbe.latencyMs,
+      detail: dbProbe.value
+        ? `${services.repo.driver} connected and responding`
+        : `${services.repo.driver} health ping failed`,
+    });
+
+    const redisConfigured = services.budgetEngine.mode === 'redis';
+    components.push({
+      id: 'redis',
+      label: 'Memorystore Redis Budget Engine',
+      status: !redisConfigured
+        ? 'healthy'
+        : redisProbe.value && services.budgetEngine.policiesSynced
+          ? 'healthy'
+          : redisProbe.value
+            ? 'degraded'
+            : 'down',
+      latencyMs: redisConfigured ? redisProbe.latencyMs : null,
+      detail: !redisConfigured
+        ? 'In-memory local budget engine active (non-Redis dev mode)'
+        : redisProbe.value
+          ? services.budgetEngine.policiesSynced
+            ? 'Redis TLS connected; policies & allowlists synced'
+            : 'Redis connected, initial policy sync pending'
+          : 'Redis unreachable (gateway fails closed with HTTP 503)',
+    });
+
+    components.push({
+      id: 'gateway',
+      label: 'LiteLLM Enterprise Gateway',
+      status:
+        gatewayProbe === null
+          ? 'unconfigured'
+          : gatewayProbe.value.ok
+            ? 'healthy'
+            : 'down',
+      latencyMs: gatewayProbe?.latencyMs ?? null,
+      detail:
+        gatewayProbe === null
+          ? 'Local simulator mode (LITELLM_INTERNAL_URL not configured)'
+          : gatewayProbe.value.ok
+            ? `Live gateway reachable (${gatewayProbe.value.count} model(s) served)`
+            : gatewayProbe.value.error ?? 'Gateway health check failed',
+    });
+
+    components.push({
+      id: 'bigquery_finops',
+      label: 'BigQuery FinOps (Plane A)',
+      status:
+        bqFinopsProbe === null
+          ? 'unconfigured'
+          : bqFinopsProbe.value.ok
+            ? 'healthy'
+            : 'degraded',
+      latencyMs: bqFinopsProbe?.latencyMs ?? null,
+      detail:
+        bqFinopsProbe === null
+          ? 'Using local SQL telemetry (BQ_FINOPS_TABLE not configured)'
+          : bqFinopsProbe.value.message,
+    });
+
+    components.push({
+      id: 'bigquery_soc',
+      label: 'BigQuery SOC CMEK Audit (Plane B)',
+      status:
+        bqSocProbe === null
+          ? 'unconfigured'
+          : bqSocProbe.value.ok
+            ? 'healthy'
+            : 'degraded',
+      latencyMs: bqSocProbe?.latencyMs ?? null,
+      detail:
+        bqSocProbe === null
+          ? 'BQ_SOC_AUDIT_TABLE not configured'
+          : bqSocProbe.value.message,
+    });
+
+    components.push({
+      id: 'cloud_trace',
+      label: 'Google Cloud Trace API',
+      status:
+        cloudTraceProbe === null
+          ? 'unconfigured'
+          : cloudTraceProbe.ok
+            ? 'healthy'
+            : 'degraded',
+      latencyMs: cloudTraceProbe?.latencyMs ?? null,
+      detail:
+        cloudTraceProbe === null
+          ? 'GCP_PROJECT_ID not configured'
+          : cloudTraceProbe.detail,
+    });
+
+    const isLocalIdp =
+      idpConfig.activeProvider === 'standalone_local' || idpConfig.activeProvider === 'self_serve';
+    const lastSyncMs = idpConfig.lastSyncAt ? Date.parse(idpConfig.lastSyncAt) : Number.NaN;
+    const staleThresholdMs = Math.max(idpConfig.syncIntervalMinutes * 3, 120) * 60_000;
+    const idpHealthy = Number.isFinite(lastSyncMs) && Date.now() - lastSyncMs <= staleThresholdMs;
+    components.push({
+      id: 'idp_sync',
+      label: 'IdP Directory Sync',
+      status: isLocalIdp ? 'unconfigured' : idpHealthy ? 'healthy' : 'degraded',
+      latencyMs: null,
+      detail: isLocalIdp
+        ? `Local directory mode (${idpConfig.activeProvider})`
+        : idpConfig.lastSyncAt
+          ? `Last synced ${idpConfig.lastSyncAt} (interval ${idpConfig.syncIntervalMinutes}m)`
+          : 'Enterprise IdP configured but directory sync has not run yet',
+    });
+
+    const nowMs = Date.now();
+    const activeKeys = allKeys.filter((k) => !k.revokedAt && Date.parse(k.expiresAt) > nowMs);
+    const activePhase1Keys = activeKeys.filter((k) => k.authPhase === 'phase1_portal').length;
+    const activeLoopbackKeys = activeKeys.filter((k) => k.authPhase === 'phase2_broker').length;
+    const expiringWithin7dKeys = activeKeys.filter(
+      (k) => Date.parse(k.expiresAt) - nowMs <= 7 * 86_400_000,
+    ).length;
+
+    const criticalDown =
+      components.some((c) => c.id === 'postgres' && c.status === 'down') ||
+      (redisConfigured &&
+        opsSettings.failClosedOnRedisError &&
+        components.some((c) => c.id === 'redis' && c.status === 'down')) ||
+      components.some((c) => c.id === 'gateway' && c.status === 'down');
+    const anyDegraded =
+      components.some((c) => c.status === 'degraded' || c.status === 'down') ||
+      slo24h.error5xxCount > 0;
+
+    const response: OpsHealthSummaryResponse = {
+      generatedAt: new Date().toISOString(),
+      overallStatus: criticalDown ? 'down' : anyDegraded ? 'degraded' : 'healthy',
+      components,
+      slo24h,
+      workstationAuth: {
+        mtlsEnabled: services.config.mtlsEnabled,
+        allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+        activePhase1Keys,
+        expiringWithin7dKeys,
+        activeLoopbackKeys,
+      },
+      lastIdpSyncAt: idpConfig.lastSyncAt,
+    };
+    return response;
+  });
+
+  // -------------------------------------------------------------------------
   // Operations & Guardrail Settings CRUD
   // -------------------------------------------------------------------------
 
@@ -809,6 +1130,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       certPath?: string;
       keyPath?: string;
       caCertPath?: string;
+      buId?: string;
+      teamId?: string;
+      routeWebFetch?: string;
     };
   }>('/api/v1/ops/mdm-config/:phase', async (req, reply) => {
     const phase = req.params.phase.trim().toLowerCase();
@@ -857,12 +1181,41 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       };
     }
 
-    const [opsSettings, models] = await Promise.all([
+    const [opsSettings, models, orgs] = await Promise.all([
       services.repo.getOpsSettings(),
       services.repo.listModels(),
+      services.repo.listOrganizations(),
     ]);
 
-    const enabledModels = models.filter((m) => m.enabled);
+    // Optional BU / Team scoping: strictly intersect org ∩ bu ∩ team allowedModelIds
+    const reqTeamId = req.query?.teamId?.trim() || '';
+    const reqBuId = req.query?.buId?.trim() || '';
+    const scopedTeam = reqTeamId ? await services.repo.getTeam(reqTeamId) : null;
+    if (reqTeamId && !scopedTeam) {
+      return reply.code(404).send({ error: `Team '${reqTeamId}' not found`, code: 'TEAM_NOT_FOUND' });
+    }
+    const resolvedBuId = scopedTeam?.buId ?? reqBuId;
+    const scopedBu = resolvedBuId ? await services.repo.getBusinessUnit(resolvedBuId) : null;
+    if (reqBuId && !scopedBu) {
+      return reply.code(404).send({ error: `Business unit '${reqBuId}' not found`, code: 'BU_NOT_FOUND' });
+    }
+    const resolvedOrgId = scopedTeam?.orgId ?? scopedBu?.orgId ?? orgs[0]?.orgId ?? '';
+
+    const [orgPolicy, buPolicy, teamPolicy] = await Promise.all([
+      resolvedOrgId ? services.repo.getBudgetPolicy('org', resolvedOrgId) : Promise.resolve(null),
+      scopedBu ? services.repo.getBudgetPolicy('bu', scopedBu.buId) : Promise.resolve(null),
+      scopedTeam ? services.repo.getBudgetPolicy('team', scopedTeam.teamId) : Promise.resolve(null),
+    ]);
+
+    const effectiveAllowed = computeEffectiveAllowedModelSet([
+      orgPolicy?.allowedModelIds,
+      buPolicy?.allowedModelIds,
+      teamPolicy?.allowedModelIds,
+    ]);
+
+    const enabledModels = models.filter(
+      (m) => m.enabled && (effectiveAllowed === null || effectiveAllowed.has(resolveModelAlias(m.modelId))),
+    );
     const defaultFlash =
       enabledModels.find((m) => m.modelId === 'gemini-4-hydrogen') ??
       enabledModels.find((m) => m.tier === 'flash') ??
@@ -897,6 +1250,15 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       return item;
     });
 
+    const routeWebFetchParam = req.query?.routeWebFetch?.trim().toLowerCase();
+    const explicitRouteWebFetch =
+      routeWebFetchParam === 'true' ? true : routeWebFetchParam === 'false' ? false : undefined;
+    const scopeHeader = scopedTeam
+      ? `team:${scopedTeam.teamId}`
+      : scopedBu
+        ? `bu:${scopedBu.buId}`
+        : null;
+
     let gatewayConfig: Record<string, unknown>;
     let resolvedCaCertPath = caCertPath;
 
@@ -926,9 +1288,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         apiKey: 'mtls-workstation-managed',
         clientCertPath: certPath,
         clientKeyPath: keyPath,
-        routeWebFetch: true,
+        routeWebFetch: explicitRouteWebFetch ?? true,
         customHeaders: {
           'X-Enterprise-Deployment': 'mtls-workstation-cert',
+          ...(scopeHeader ? { 'X-Enterprise-Scope': scopeHeader } : {}),
         },
       };
     } else if (phase === 'phase1') {
@@ -936,9 +1299,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         enabled: true,
         url: opsSettings.gatewayPublicHost,
         wireProtocol: 'genai',
-        routeWebFetch: false,
+        routeWebFetch: explicitRouteWebFetch ?? false,
         customHeaders: {
           'X-Enterprise-Deployment': 'phase1-testing-portal',
+          ...(scopeHeader ? { 'X-Enterprise-Scope': scopeHeader } : {}),
         },
       };
     } else {
@@ -947,9 +1311,10 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         url: 'http://127.0.0.1:8787',
         wireProtocol: 'genai',
         apiKey: 'local-loopback-managed-by-agy-auth-helper',
-        routeWebFetch: false,
+        routeWebFetch: explicitRouteWebFetch ?? false,
         customHeaders: {
           'X-Enterprise-Deployment': 'phase2-loopback-sso',
+          ...(scopeHeader ? { 'X-Enterprise-Scope': scopeHeader } : {}),
         },
       };
     }

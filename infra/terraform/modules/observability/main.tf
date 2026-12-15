@@ -77,17 +77,22 @@ resource "google_bigquery_table" "inference_usage_events" {
     { name = "user_id", type = "STRING", mode = "REQUIRED" },
     { name = "user_email", type = "STRING", mode = "REQUIRED" },
     { name = "client_surface", type = "STRING", mode = "NULLABLE", description = "Parsed from User-Agent (hub, cli, vscode, acp)" },
+    { name = "auth_method", type = "STRING", mode = "NULLABLE", description = "Workstation auth mechanism (mtls_cert, phase1_portal, phase2_loopback, virtual_key)" },
     { name = "requested_model", type = "STRING", mode = "REQUIRED" },
     { name = "served_model", type = "STRING", mode = "REQUIRED" },
     { name = "budget_action", type = "STRING", mode = "REQUIRED", description = "ALLOW, DOWNGRADE, BLOCK" },
-    { name = "triggered_scope", type = "STRING", mode = "NULLABLE", description = "user_daily, user_monthly, team, bu, org" },
+    { name = "triggered_scope", type = "STRING", mode = "NULLABLE", description = "user_daily, user_monthly, team, bu, org, model_allowlist, auth_policy" },
     { name = "input_tokens", type = "INTEGER", mode = "NULLABLE" },
     { name = "cached_input_tokens", type = "INTEGER", mode = "NULLABLE" },
     { name = "output_tokens", type = "INTEGER", mode = "NULLABLE" },
     { name = "thinking_tokens", type = "INTEGER", mode = "NULLABLE" },
     { name = "estimated_usd", type = "NUMERIC", mode = "NULLABLE" },
     { name = "latency_ms", type = "INTEGER", mode = "NULLABLE" },
+    { name = "ttft_ms", type = "INTEGER", mode = "NULLABLE", description = "Measured time-to-first-token (ms) for streaming responses" },
+    { name = "budget_check_ms", type = "INTEGER", mode = "NULLABLE", description = "Measured Redis Lua budget & allowlist evaluation time (ms)" },
+    { name = "model_armor_ms", type = "INTEGER", mode = "NULLABLE", description = "Measured Model Armor prompt + response sanitization time (ms)" },
     { name = "http_status", type = "INTEGER", mode = "NULLABLE" },
+    { name = "error_code", type = "STRING", mode = "NULLABLE", description = "Canonical error or policy denial code (e.g. BUDGET_EXCEEDED, MODEL_NOT_ALLOWED_FOR_SCOPE, UPSTREAM_ERROR)" },
   ])
 }
 
@@ -166,6 +171,7 @@ resource "google_bigquery_table" "prompt_audit_events" {
     { name = "team_id", type = "STRING", mode = "REQUIRED" },
     { name = "served_model", type = "STRING", mode = "REQUIRED" },
     { name = "model_armor_verdict", type = "STRING", mode = "NULLABLE", description = "PASS, MASKED, BLOCKED" },
+    { name = "detected_findings", type = "STRING", mode = "NULLABLE", description = "JSON array of Model Armor matched filter / DLP InfoType names" },
     { name = "redacted_prompt_json", type = "STRING", mode = "NULLABLE", description = "Written ONLY after Model Armor SDP sanitization" },
     { name = "redacted_response_text", type = "STRING", mode = "NULLABLE", description = "Written ONLY after Model Armor SDP sanitization" },
     { name = "client_ip_hash", type = "STRING", mode = "NULLABLE" },
@@ -230,4 +236,157 @@ resource "google_pubsub_subscription_iam_member" "dlq_subscriber" {
   subscription = google_pubsub_subscription.budget_alerts_sub.name
   role         = "roles/pubsub.subscriber"
   member       = "serviceAccount:${google_project_service_identity.pubsub_sa.email}"
+}
+
+# ------------------------------------------------------------------------------
+# Cloud Monitoring SRE Alert Policies (Gateway 5xx, Control Plane 5xx, DLQ, IdP Sync)
+# ------------------------------------------------------------------------------
+locals {
+  effective_alert_email  = trimspace(var.alert_notification_email != "" ? var.alert_notification_email : var.admin_user_email)
+  effective_gateway_svc  = var.gateway_service_name != "" ? var.gateway_service_name : "agy-litellm-gateway-${var.environment}"
+  effective_cp_svc       = var.control_plane_service_name != "" ? var.control_plane_service_name : "agy-control-plane-${var.environment}"
+  effective_idp_sync_job = var.idp_sync_job_name != "" ? var.idp_sync_job_name : "agy-idp-directory-sync-job-${var.environment}"
+  monitoring_channels    = var.enable_monitoring_alerts && local.effective_alert_email != "" ? [google_monitoring_notification_channel.ops_email[0].id] : []
+}
+
+resource "google_monitoring_notification_channel" "ops_email" {
+  count        = var.enable_monitoring_alerts && local.effective_alert_email != "" ? 1 : 0
+  project      = var.project_id
+  display_name = "Antigravity Platform Ops (${var.environment})"
+  type         = "email"
+  labels = {
+    email_address = local.effective_alert_email
+  }
+}
+
+resource "google_monitoring_alert_policy" "gateway_5xx_spike" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Gateway HTTP 5xx / Fail-Closed Spike (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Gateway 5xx count > 3 in 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_gateway_svc}\" AND metric.type = \"run.googleapis.com/request_count\" AND metric.labels.response_code_class = \"5xx\""
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 3
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "LiteLLM Enterprise Gateway (`${local.effective_gateway_svc}`) returned more than 3 HTTP 5xx responses within 5 minutes. Inspect **Gateway → System Health**, Redis Memorystore connectivity (`BUDGET_FAIL_OPEN=false`), and Cloud Logging filtered by `severity>=ERROR`."
+  }
+}
+
+resource "google_monitoring_alert_policy" "control_plane_5xx_spike" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Control Plane HTTP 5xx Spike (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Control Plane 5xx count > 3 in 5m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_revision\" AND resource.labels.service_name = \"${local.effective_cp_svc}\" AND metric.type = \"run.googleapis.com/request_count\" AND metric.labels.response_code_class = \"5xx\""
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 3
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Antigravity Control Plane (`${local.effective_cp_svc}`) returned more than 3 HTTP 5xx responses within 5 minutes. Check Cloud SQL PostgreSQL connectivity, Redis TLS auth, and Control Plane structured Cloud Logs."
+  }
+}
+
+resource "google_monitoring_alert_policy" "budget_alerts_dlq" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY Budget Alerts Pub/Sub DLQ Backlog (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "Messages routed to budget alerts DLQ > 0 in 5m"
+    condition_threshold {
+      filter          = "resource.type = \"pubsub_topic\" AND resource.labels.topic_id = \"${google_pubsub_topic.budget_alerts_dlq.name}\" AND metric.type = \"pubsub.googleapis.com/topic/send_message_operation_count\""
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "One or more budget threshold notifications failed 5 delivery attempts and routed to `${google_pubsub_topic.budget_alerts_dlq.name}`. Inspect downstream Pub/Sub alert subscribers."
+  }
+}
+
+resource "google_monitoring_alert_policy" "idp_sync_job_failure" {
+  count        = var.enable_monitoring_alerts ? 1 : 0
+  project      = var.project_id
+  display_name = "AGY IdP Directory Sync Job Failure (${var.environment})"
+  combiner     = "OR"
+  enabled      = true
+
+  conditions {
+    display_name = "IdP Directory Sync Job failed executions > 0 in 15m"
+    condition_threshold {
+      filter          = "resource.type = \"cloud_run_job\" AND resource.labels.job_name = \"${local.effective_idp_sync_job}\" AND metric.type = \"run.googleapis.com/job/completed_execution_count\" AND metric.labels.result = \"failed\""
+      duration        = "0s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0
+      aggregations {
+        alignment_period     = "900s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  notification_channels = local.monitoring_channels
+
+  documentation {
+    mime_type = "text/markdown"
+    content   = "Scheduled IdP directory sync job (`${local.effective_idp_sync_job}`) failed. Offboarded users may not be automatically revoked until resolved. Check Cloud Run Job execution logs and Cloud Identity / Entra credentials."
+  }
 }

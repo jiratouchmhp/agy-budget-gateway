@@ -370,3 +370,21 @@ variable "allow_phase1_static_keys" {
   default     = null
   nullable    = true
 }
+
+variable "enable_monitoring_alerts" {
+  description = "When true (default), creates Cloud Monitoring SRE alert policies for Gateway 5xx, Control Plane 5xx, Pub/Sub DLQ backlog, and IdP Directory Sync Job failures."
+  type        = bool
+  default     = true
+}
+
+variable "alert_notification_email" {
+  description = "Optional email recipient for Cloud Monitoring SRE alert policies (defaults to admin_user_email when empty)."
+  type        = string
+  default     = ""
+}
+
+variable "gateway_otel_traces_sampler" {
+  description = "OpenTelemetry traces sampler on LiteLLM Gateway (always_on guarantees 100% capture of governance traces including 429 BLOCK and 90% DOWNGRADE)."
+  type        = string
+  default     = "always_on"
+}

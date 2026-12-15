@@ -4,8 +4,9 @@ import { cn } from '../utils/cn';
 import { ModelsPage } from './ModelsPage';
 import { OpsSettingsPage } from './OpsSettingsPage';
 import { SimulatorPage } from './SimulatorPage';
+import { SystemHealthPage } from './SystemHealthPage';
 
-export type GatewayTab = 'models' | 'console' | 'ops';
+export type GatewayTab = 'models' | 'console' | 'health' | 'ops';
 
 interface GatewayWorkspaceProps {
   initialTab?: GatewayTab;
@@ -17,6 +18,8 @@ interface GatewayWorkspaceProps {
   canViewOps: boolean;
   canUseConsole: boolean;
   onJumpToApprovals: () => void;
+  onJumpToAuditErrors?: () => void;
+  onJumpToActiveKeys?: () => void;
   onOpenOnboarding?: () => void;
   onResetOnboarding?: () => Promise<void>;
   onRefreshCapabilities?: () => void;
@@ -32,13 +35,19 @@ export function GatewayWorkspace({
   canViewOps,
   canUseConsole,
   onJumpToApprovals,
+  onJumpToAuditErrors,
+  onJumpToActiveKeys,
   onOpenOnboarding,
   onResetOnboarding,
   onRefreshCapabilities,
 }: GatewayWorkspaceProps) {
+  const canViewHealth =
+    !userRole || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'finops_viewer';
+
   const resolveValidTab = (tab: GatewayTab): GatewayTab => {
     if (tab === 'ops' && !canViewOps) return 'models';
     if (tab === 'console' && !canUseConsole) return 'models';
+    if (tab === 'health' && !canViewHealth) return 'models';
     return tab;
   };
 
@@ -46,7 +55,7 @@ export function GatewayWorkspace({
 
   useEffect(() => {
     setActiveTab(resolveValidTab(initialTab));
-  }, [initialTab, canViewOps, canUseConsole]);
+  }, [initialTab, canViewOps, canUseConsole, canViewHealth]);
 
   const isLiveGateway = capabilities?.liveGatewayConnected === true;
 
@@ -95,6 +104,24 @@ export function GatewayWorkspace({
                 {isLiveGateway ? 'Test Console' : 'Simulator'}
               </button>
             ) : null}
+            {canViewHealth ? (
+              <button
+                type="button"
+                id="gateway-tab-health"
+                data-testid="gateway-tab-health"
+                role="tab"
+                aria-selected={activeTab === 'health'}
+                onClick={() => setActiveTab('health')}
+                className={cn(
+                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  activeTab === 'health'
+                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                    : 'text-mid hover:text-ink',
+                )}
+              >
+                System Health
+              </button>
+            ) : null}
             {canViewOps ? (
               <button
                 type="button"
@@ -120,6 +147,12 @@ export function GatewayWorkspace({
         <ModelsPage userRole={userRole} />
       ) : activeTab === 'console' && canUseConsole ? (
         <SimulatorPage capabilities={capabilities} onJumpToTopUps={onJumpToApprovals} />
+      ) : activeTab === 'health' && canViewHealth ? (
+        <SystemHealthPage
+          onJumpToAuditErrors={onJumpToAuditErrors}
+          onJumpToActiveKeys={onJumpToActiveKeys}
+          onJumpToSettings={canViewOps ? () => setActiveTab('ops') : undefined}
+        />
       ) : activeTab === 'ops' && canViewOps ? (
         <OpsSettingsPage
           capabilities={capabilities}

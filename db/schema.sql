@@ -124,6 +124,7 @@ CREATE TABLE IF NOT EXISTS budget_policies (
     tpm_limit                 INT,          -- Optional LiteLLM OSS native tokens-per-minute limit (team/user)
     rpm_limit                 INT,          -- Optional LiteLLM OSS native requests-per-minute limit (team/user)
     max_parallel_requests     INT,          -- Optional LiteLLM OSS native max concurrent requests (team/user)
+    allowed_models_json       JSONB,        -- Optional explicit model allowlist (NULL = inherit all enabled models)
     updated_by                TEXT,
     updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (scope_type, scope_id)

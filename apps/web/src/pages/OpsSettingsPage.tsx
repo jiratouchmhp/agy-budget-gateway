@@ -24,6 +24,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  getHierarchy,
   getMdmConfig,
   getOpsSettings,
   revokePhase1Keys,
@@ -127,6 +128,11 @@ export function OpsSettingsPage({
 
   // Live MDM Generator state (default to Enterprise mTLS Certificate for production)
   const [mdmPhase, setMdmPhase] = useState<MdmPhase>('mtls');
+  const [mdmScopeSelection, setMdmScopeSelection] = useState<string>('');
+  const [mdmRouteWebFetch, setMdmRouteWebFetch] = useState<boolean>(true);
+  const [scopeOptions, setScopeOptions] = useState<
+    Array<{ value: string; label: string; buId?: string; teamId?: string }>
+  >([]);
   const [directProjectId, setDirectProjectId] = useState<string>(capabilities?.gcpProjectId ?? '');
   const [directLocation, setDirectLocation] = useState<DirectPaygoLocation>('global');
   const [directWifProvider, setDirectWifProvider] = useState<string>('');
@@ -135,6 +141,39 @@ export function OpsSettingsPage({
   const [copiedJson, setCopiedJson] = useState(false);
   const [osTab, setOsTab] = useState<OsTab>('macos');
   const [copiedCmd, setCopiedCmd] = useState(false);
+
+  useEffect(() => {
+    setMdmRouteWebFetch(mdmPhase === 'mtls');
+  }, [mdmPhase]);
+
+  useEffect(() => {
+    let active = true;
+    getHierarchy({ includeUsers: false })
+      .then((tree) => {
+        if (!active) return;
+        const opts: Array<{ value: string; label: string; buId?: string; teamId?: string }> = [];
+        for (const org of tree.organizations) {
+          for (const bu of org.businessUnits) {
+            opts.push({ value: `bu:${bu.buId}`, label: `BU · ${bu.name}`, buId: bu.buId });
+            for (const team of bu.teams) {
+              opts.push({
+                value: `team:${team.teamId}`,
+                label: `Team · ${bu.name} / ${team.name}`,
+                buId: bu.buId,
+                teamId: team.teamId,
+              });
+            }
+          }
+        }
+        setScopeOptions(opts);
+      })
+      .catch(() => {
+        // Optional BU/Team scope selector degrades gracefully
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (capabilities?.activePhase1KeyCount !== undefined) {
@@ -160,6 +199,7 @@ export function OpsSettingsPage({
     ) => {
       setLoadingMdm(true);
       try {
+        const selectedOpt = scopeOptions.find((o) => o.value === mdmScopeSelection);
         const cfg = await getMdmConfig(
           phase,
           phase === 'direct_paygo'
@@ -168,9 +208,12 @@ export function OpsSettingsPage({
                 gcpLocation: opts?.gcpLocation ?? directLocation,
                 wifProvider: opts?.wifProvider ?? directWifProvider,
               }
-            : phase === 'mtls'
-              ? { os: opts?.os ?? osTab }
-              : undefined,
+            : {
+                ...(phase === 'mtls' ? { os: opts?.os ?? osTab } : {}),
+                buId: selectedOpt?.buId,
+                teamId: selectedOpt?.teamId,
+                routeWebFetch: mdmRouteWebFetch,
+              },
         );
         setMdmJson(JSON.stringify(cfg, null, 2));
       } catch (err) {
@@ -179,7 +222,15 @@ export function OpsSettingsPage({
         setLoadingMdm(false);
       }
     },
-    [directProjectId, directLocation, directWifProvider, osTab],
+    [
+      directProjectId,
+      directLocation,
+      directWifProvider,
+      osTab,
+      scopeOptions,
+      mdmScopeSelection,
+      mdmRouteWebFetch,
+    ],
   );
 
   const loadSettings = useCallback(async () => {
@@ -1466,6 +1517,44 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
               </div>
             </div>
 
+            {mdmPhase !== 'direct_paygo' ? (
+              <div className="mt-4 grid grid-cols-1 items-end gap-3 rounded-lg border border-border bg-surface-subtle/45 p-3 sm:grid-cols-12">
+                <div className="sm:col-span-8">
+                  <label htmlFor="mdm-scope-select" className="ledger-label">
+                    Target BU / Team Allowlist Scope (Optional)
+                  </label>
+                  <select
+                    id="mdm-scope-select"
+                    data-testid="mdm-scope-select"
+                    value={mdmScopeSelection}
+                    onChange={(e) => setMdmScopeSelection(e.target.value)}
+                    className="ledger-input h-8.5 py-1 text-xs"
+                  >
+                    <option value="">Organization Default (All Org-Allowed Models)</option>
+                    {scopeOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-4">
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs">
+                    <input
+                      id="mdm-route-webfetch"
+                      type="checkbox"
+                      checked={mdmRouteWebFetch}
+                      onChange={(e) => setMdmRouteWebFetch(e.target.checked)}
+                      className="rounded border-border accent-plot"
+                    />
+                    <span className="font-mono-tabular text-[11px] font-medium text-ink-primary">
+                      routeWebFetch
+                    </span>
+                  </label>
+                </div>
+              </div>
+            ) : null}
+
             {mdmPhase === 'mtls' ? (
               <div
                 data-testid="mdm-mtls-info-banner"
@@ -1622,6 +1711,44 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
             <pre className="overflow-x-auto font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary">
               {activeOsInstall.command}
             </pre>
+            {mdmPhase !== 'direct_paygo' ? (
+              <div className="mt-4 grid grid-cols-1 items-end gap-3 rounded-lg border border-border bg-surface-subtle/45 p-3 sm:grid-cols-12">
+                <div className="sm:col-span-8">
+                  <label htmlFor="mdm-scope-select" className="ledger-label">
+                    Target BU / Team Allowlist Scope (Optional)
+                  </label>
+                  <select
+                    id="mdm-scope-select"
+                    data-testid="mdm-scope-select"
+                    value={mdmScopeSelection}
+                    onChange={(e) => setMdmScopeSelection(e.target.value)}
+                    className="ledger-input h-8.5 py-1 text-xs"
+                  >
+                    <option value="">Organization Default (All Org-Allowed Models)</option>
+                    {scopeOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-4">
+                  <label className="flex cursor-pointer items-center gap-2 rounded-md border border-border bg-surface px-2.5 py-1.5 text-xs">
+                    <input
+                      id="mdm-route-webfetch"
+                      type="checkbox"
+                      checked={mdmRouteWebFetch}
+                      onChange={(e) => setMdmRouteWebFetch(e.target.checked)}
+                      className="rounded border-border accent-plot"
+                    />
+                    <span className="font-mono-tabular text-[11px] font-medium text-ink-primary">
+                      routeWebFetch
+                    </span>
+                  </label>
+                </div>
+              </div>
+            ) : null}
+
             {mdmPhase === 'mtls' ? (
               <p className="mt-2.5 text-[11px] text-ink-muted">
                 Need a quick test certificate before connecting ADCS/Jamf/Intune? Run{' '}

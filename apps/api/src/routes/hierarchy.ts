@@ -557,6 +557,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         tpmLimit: existing?.tpmLimit ?? null,
         rpmLimit: existing?.rpmLimit ?? null,
         maxParallelRequests: existing?.maxParallelRequests ?? null,
+        allowedModelIds: existing?.allowedModelIds ?? null,
         updatedBy: actorEmail,
       });
       updatedCount += 1;
@@ -687,6 +688,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
               dailyUsdLimit: beforePolicy.dailyUsdLimit,
               downgradePct: beforePolicy.downgradePct,
               hardStopPct: beforePolicy.hardStopPct,
+              allowedModelIds: beforePolicy.allowedModelIds ?? null,
             }
           : null,
         after: {
@@ -698,6 +700,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
           tpmLimit: policy.tpmLimit ?? null,
           rpmLimit: policy.rpmLimit ?? null,
           maxParallelRequests: policy.maxParallelRequests ?? null,
+          allowedModelIds: policy.allowedModelIds ?? null,
         },
       });
       return policy;

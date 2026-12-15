@@ -19,6 +19,7 @@ import {
   type CreateUserInput,
   type EnforcementScope,
   type FinOpsEvent,
+  type FinOpsStatusClass,
   type HourlyDemandPoint,
   type IdpConfig,
   type IdpGroupMapping,
@@ -193,6 +194,12 @@ function mapPolicyRow(r: PgRow): BudgetPolicy {
       r.max_parallel_requests === null || r.max_parallel_requests === undefined
         ? null
         : toNum(r.max_parallel_requests),
+    allowedModelIds: (() => {
+      const parsed = r.allowed_models_json
+        ? parseJson<string[] | null>(r.allowed_models_json, null)
+        : null;
+      return Array.isArray(parsed) && parsed.length > 0 ? parsed : null;
+    })(),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -721,6 +728,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS max_parallel_requests INT;
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS monthly_uncapped BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS active_topup_grants_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS allowed_models_json JSONB;
 
       CREATE TABLE IF NOT EXISTS model_catalog (
         model_id                   TEXT PRIMARY KEY,
@@ -1252,15 +1260,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       input.activeTopupGrants !== undefined
         ? input.activeTopupGrants
         : (existing?.activeTopupGrants ?? []);
+    const normalizedAllowed =
+      input.allowedModelIds !== undefined
+        ? input.allowedModelIds && input.allowedModelIds.length > 0
+          ? Array.from(new Set(input.allowedModelIds.map((m) => m.trim()).filter(Boolean)))
+          : null
+        : (existing?.allowedModelIds ?? null);
     const res = await this.query(
       `INSERT INTO budget_policies (
          policy_id, scope_type, scope_id, monthly_usd_limit, monthly_uncapped, daily_usd_limit,
          alert_pct_1, alert_pct_2, downgrade_pct, hard_stop_pct, downgrade_map_json,
          temp_topup_usd, temp_topup_expires_at, active_topup_grants_json, reset_timezone,
-         tpm_limit, rpm_limit, max_parallel_requests, updated_by, updated_at
+         tpm_limit, rpm_limit, max_parallel_requests, allowed_models_json, updated_by, updated_at
        ) VALUES (
          $1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13::timestamptz, $14::jsonb, $15,
-         $16, $17, $18, $19, NOW()
+         $16, $17, $18, $19::jsonb, $20, NOW()
        )
        ON CONFLICT (scope_type, scope_id) DO UPDATE SET
          monthly_usd_limit = EXCLUDED.monthly_usd_limit,
@@ -1278,6 +1292,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          tpm_limit = EXCLUDED.tpm_limit,
          rpm_limit = EXCLUDED.rpm_limit,
          max_parallel_requests = EXCLUDED.max_parallel_requests,
+         allowed_models_json = EXCLUDED.allowed_models_json,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -1308,6 +1323,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.maxParallelRequests !== undefined
           ? input.maxParallelRequests
           : (existing?.maxParallelRequests ?? null),
+        normalizedAllowed ? JSON.stringify(normalizedAllowed) : null,
         input.updatedBy ?? existing?.updatedBy ?? 'ops-admin',
       ],
     );
@@ -2129,6 +2145,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     userId?: string;
     modelId?: string;
     budgetAction?: BudgetDecision;
+    httpStatusClass?: FinOpsStatusClass;
     search?: string;
     limit?: number;
     offset?: number;
@@ -2157,6 +2174,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.budgetAction) {
       params.push(filter.budgetAction);
       clauses.push(`budget_action = $${params.length}`);
+    }
+    if (filter?.httpStatusClass) {
+      if (filter.httpStatusClass === '2xx') clauses.push('http_status >= 200 AND http_status < 300');
+      else if (filter.httpStatusClass === '400') clauses.push('http_status = 400');
+      else if (filter.httpStatusClass === '403') clauses.push('http_status = 403');
+      else if (filter.httpStatusClass === '429') clauses.push('http_status = 429');
+      else if (filter.httpStatusClass === '5xx') clauses.push('http_status >= 500');
+      else if (filter.httpStatusClass === 'errors') clauses.push('http_status >= 400');
     }
     if (filter?.sinceIso) {
       params.push(filter.sinceIso);

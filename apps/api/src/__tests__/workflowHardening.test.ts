@@ -10,6 +10,7 @@ import {
 } from '@agy/shared';
 import { buildApp } from '../server.js';
 import { BigQueryTelemetryService } from '../services/bigqueryTelemetry.js';
+import { CloudTraceClient } from '../services/cloudTraceClient.js';
 import { IdpDirectorySyncService } from '../services/idpDirectorySync.js';
 import { loadConfig } from '../config.js';
 import { SEED_BU_IDS, SEED_ORG_ID, SEED_TEAM_IDS, SEED_USER_IDS } from '../db/seed.js';
@@ -923,6 +924,381 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
             ),
           ).toBe(true);
         }
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  describe('Enterprise Managed Ops & End-to-End Cloud Trace Hardening', () => {
+    it('fetches live Cloud Trace spans, falls back to bigquery_measured and bigquery_estimated, includes cloudLoggingUrl, and enforces RBAC', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+
+      const liveTraceId = '667be54623c79266a02dfbd46d690894';
+      const measuredTraceId = '11111111111111111111111111111111';
+      const legacyTraceId = '22222222222222222222222222222222';
+
+      const mockTraceFetch = vi.fn(async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes(`/traces/${liveTraceId}`)) {
+          return new Response(
+            JSON.stringify({
+              projectId: 'demo-proj',
+              traceId: liveTraceId,
+              spans: [
+                {
+                  spanId: '100',
+                  name: 'litellm_request',
+                  startTime: '2026-12-15T05:00:00.000000000Z',
+                  endTime: '2026-12-15T05:00:01.200000000Z',
+                  labels: { '/http/status_code': '200' },
+                },
+                {
+                  spanId: '101',
+                  parentSpanId: '100',
+                  name: 'agy.model_armor.prompt',
+                  startTime: '2026-12-15T05:00:00.010000000Z',
+                  endTime: '2026-12-15T05:00:00.834000000Z',
+                  labels: { 'agy.model_armor.verdict': 'MASKED', 'agy.model_armor.findings': 'US_SSN' },
+                },
+                {
+                  spanId: '102',
+                  parentSpanId: '100',
+                  name: 'agy.budget.check',
+                  startTime: '2026-12-15T05:00:00.835000000Z',
+                  endTime: '2026-12-15T05:00:00.836500000Z',
+                  labels: { 'agy.budget.action': 'DOWNGRADE' },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ error: { code: 404, message: 'Not Found' } }), {
+          status: 404,
+        });
+      });
+
+      const makeBqRow = (tid: string, buId: string, teamId: string, withMeasured: boolean) => ({
+        jobComplete: true,
+        schema: {
+          fields: [
+            { name: 'event_ts', type: 'STRING' },
+            { name: 'request_id', type: 'STRING' },
+            { name: 'trace_id', type: 'STRING' },
+            { name: 'org_id', type: 'STRING' },
+            { name: 'bu_id', type: 'STRING' },
+            { name: 'team_id', type: 'STRING' },
+            { name: 'user_id', type: 'STRING' },
+            { name: 'user_email', type: 'STRING' },
+            { name: 'client_surface', type: 'STRING' },
+            { name: 'auth_method', type: 'STRING' },
+            { name: 'requested_model', type: 'STRING' },
+            { name: 'served_model', type: 'STRING' },
+            { name: 'budget_action', type: 'STRING' },
+            { name: 'triggered_scope', type: 'STRING' },
+            { name: 'input_tokens', type: 'INT64' },
+            { name: 'cached_input_tokens', type: 'INT64' },
+            { name: 'output_tokens', type: 'INT64' },
+            { name: 'thinking_tokens', type: 'INT64' },
+            { name: 'estimated_usd', type: 'FLOAT64' },
+            { name: 'latency_ms', type: 'INT64' },
+            { name: 'ttft_ms', type: 'INT64' },
+            { name: 'budget_check_ms', type: 'INT64' },
+            { name: 'model_armor_ms', type: 'INT64' },
+            { name: 'http_status', type: 'INT64' },
+            { name: 'error_code', type: 'STRING' },
+          ],
+        },
+        rows: [
+          {
+            f: [
+              { v: '2026-12-15T05:00:00.000Z' },
+              { v: `req-${tid.slice(0, 8)}` },
+              { v: tid },
+              { v: SEED_ORG_ID },
+              { v: buId },
+              { v: teamId },
+              { v: SEED_USER_IDS.elena },
+              { v: 'elena.rostova@acme-fin.internal' },
+              { v: 'agy-cli' },
+              { v: 'mtls_cert' },
+              { v: 'gemini-4-neon' },
+              { v: 'gemini-4-hydrogen' },
+              { v: 'DOWNGRADE' },
+              { v: 'user_daily' },
+              { v: '1200' },
+              { v: '200' },
+              { v: '300' },
+              { v: '100' },
+              { v: '0.012' },
+              { v: '1200' },
+              { v: withMeasured ? '410' : null },
+              { v: withMeasured ? '4' : null },
+              { v: withMeasured ? '320' : null },
+              { v: '200' },
+              { v: null },
+            ],
+          },
+        ],
+      });
+
+      const mockBqFetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          query?: string;
+          queryParameters?: Array<{ name: string; parameterValue: { value: string } }>;
+        };
+        const tid = body.queryParameters?.find((p) => p.name === 'traceId')?.parameterValue?.value ?? '';
+        if (body.query?.includes('prompt_audit_events')) {
+          return new Response(JSON.stringify({ jobComplete: true, rows: [] }), { status: 200 });
+        }
+        if (tid === liveTraceId) {
+          return new Response(
+            JSON.stringify(makeBqRow(liveTraceId, SEED_BU_IDS.platform, SEED_TEAM_IDS.paymentsCore, true)),
+            { status: 200 },
+          );
+        }
+        if (tid === measuredTraceId) {
+          return new Response(
+            JSON.stringify(makeBqRow(measuredTraceId, SEED_BU_IDS.platform, SEED_TEAM_IDS.paymentsCore, true)),
+            { status: 200 },
+          );
+        }
+        if (tid === legacyTraceId) {
+          return new Response(
+            JSON.stringify(makeBqRow(legacyTraceId, SEED_BU_IDS.platform, SEED_TEAM_IDS.paymentsCore, false)),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ jobComplete: true, rows: [] }), { status: 200 });
+      });
+
+      const cfg = loadConfig();
+      const bqTelemetry = new BigQueryTelemetryService(
+        {
+          ...cfg,
+          bqFinopsTable: 'demo-proj.ag_finops.inference_usage_events',
+          bqSocAuditTable: 'demo-proj.ag_audit_prompts.prompt_audit_events',
+        },
+        {
+          fetchImpl: mockBqFetch as unknown as typeof fetch,
+          tokenFetcher: async () => 'bq-tok',
+        },
+      );
+      const cloudTraceClient = new CloudTraceClient({
+        fetchImpl: mockTraceFetch as unknown as typeof fetch,
+        tokenFetcher: async () => 'trace-tok',
+      });
+
+      const { app } = await buildApp(
+        { sqlitePath: makeTempDb('agy-wh-trace-') },
+        { bqTelemetry, cloudTraceClient },
+      );
+
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+        const otherBuHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:marcus.vance@acme-fin.internal',
+        };
+
+        // 1. Live Cloud Trace spans returned with exact Model Armor 824ms and Cloud Logging deep link
+        const liveRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/logs/traces/${liveTraceId}`,
+          headers: adminHeaders,
+        });
+        expect(liveRes.statusCode).toBe(200);
+        const liveBody = liveRes.json();
+        expect(liveBody.source).toBe('cloud_trace');
+        expect(liveBody.spans.length).toBe(3);
+        const maSpan = liveBody.spans.find((s: { name: string }) => s.name === 'agy.model_armor.prompt');
+        expect(maSpan.durationMs).toBe(824);
+        expect(maSpan.status).toBe('warning');
+        expect(liveBody.cloudLoggingUrl).toContain(encodeURIComponent(`trace="projects/demo-proj/traces/${liveTraceId}"`));
+
+        // 2. RBAC enforced BEFORE Cloud Trace lookup for cross-BU admin (403)
+        const forbiddenRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/logs/traces/${liveTraceId}`,
+          headers: otherBuHeaders,
+        });
+        expect(forbiddenRes.statusCode).toBe(403);
+
+        // 3. Measured BigQuery fallback when Cloud Trace returns 404
+        const measuredRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/logs/traces/${measuredTraceId}`,
+          headers: adminHeaders,
+        });
+        expect(measuredRes.statusCode).toBe(200);
+        expect(measuredRes.json().source).toBe('bigquery_measured');
+        expect(
+          measuredRes.json().spans.find((s: { name: string }) => s.name === 'agy.model_armor.scan')?.durationMs,
+        ).toBe(320);
+
+        // 4. Legacy pre-migration BigQuery rows explicitly labeled bigquery_estimated
+        const legacyRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/logs/traces/${legacyTraceId}`,
+          headers: adminHeaders,
+        });
+        expect(legacyRes.statusCode).toBe(200);
+        expect(legacyRes.json().source).toBe('bigquery_estimated');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('enforces per-scope allowedModelIds intersection in MDM config, exports FinOps CSV with status filter, serves System Health, and governs Active Keys', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+      const { app } = await buildApp({ sqlitePath: makeTempDb('agy-wh-enterprise-ops-') });
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+        const buAdminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:marcus.vance@acme-fin.internal',
+        };
+        const tmHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:david.chen@acme-fin.internal',
+        };
+
+        // 1. Configure org allowlist (3 Gemini 4 models) and BU allowlist (only hydrogen + neon) -> strict intersection
+        const orgPut = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/budgets/org/${SEED_ORG_ID}`,
+          headers: adminHeaders,
+          payload: {
+            monthlyUsdLimit: 25000,
+            allowedModelIds: ['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'],
+          },
+        });
+        expect(orgPut.statusCode).toBe(200);
+        expect(orgPut.json().allowedModelIds).toEqual([
+          'gemini-4-hydrogen',
+          'gemini-4-neon',
+          'gemini-4-carbon',
+        ]);
+
+        const buPut = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/budgets/bu/${SEED_BU_IDS.platform}`,
+          headers: adminHeaders,
+          payload: {
+            monthlyUsdLimit: 12000,
+            allowedModelIds: ['gemini-4-hydrogen', 'gemini-4-neon', 'claude-sonnet-5-5'],
+          },
+        });
+        expect(buPut.statusCode).toBe(200);
+
+        const mdmRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/ops/mdm-config/mtls?os=macos&buId=${SEED_BU_IDS.platform}&routeWebFetch=false`,
+          headers: adminHeaders,
+        });
+        expect(mdmRes.statusCode).toBe(200);
+        const mdmBody = mdmRes.json() as {
+          gateway: { routeWebFetch: boolean; customHeaders: Record<string, string> };
+          models: { list: Array<{ modelId: string }> };
+        };
+        const mdmModelIds = mdmBody.models.list.map((m) => m.modelId).sort();
+        expect(mdmModelIds).toEqual(['gemini-4-hydrogen', 'gemini-4-neon']);
+        expect(mdmBody.gateway.routeWebFetch).toBe(false);
+        expect(mdmBody.gateway.customHeaders['X-Enterprise-Scope']).toBe(
+          `bu:${SEED_BU_IDS.platform}`,
+        );
+
+        // 2. Server-side FinOps CSV export + httpStatusClass filter
+        const csvRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/finops/export.csv?httpStatusClass=2xx',
+          headers: adminHeaders,
+        });
+        expect(csvRes.statusCode).toBe(200);
+        expect(csvRes.headers['content-type']).toContain('text/csv');
+        expect(csvRes.body).toContain('event_ts,request_id,trace_id');
+        expect(csvRes.body).toContain('ttft_ms,budget_check_ms,model_armor_ms,http_status,error_code');
+
+        // 3. SRE System Health summary endpoint
+        const healthRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/health-summary',
+          headers: adminHeaders,
+        });
+        expect(healthRes.statusCode).toBe(200);
+        const healthBody = healthRes.json();
+        expect(['healthy', 'degraded', 'down']).toContain(healthBody.overallStatus);
+        expect(Array.isArray(healthBody.components)).toBe(true);
+        expect(healthBody.components.some((c: { id: string }) => c.id === 'postgres')).toBe(true);
+        expect(typeof healthBody.slo24h.totalRequests).toBe('number');
+
+        // 4. Org-wide Active Keys inventory (RBAC-scoped) + single-key revocation + audit log
+        const issueRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/portal/keys/issue',
+          headers: {
+            'x-goog-authenticated-user-email': 'accounts.google.com:hannah.brooks@acme-fin.internal',
+          },
+          payload: { userId: SEED_USER_IDS.hannah, alias: 'hannah-test-laptop', durationDays: 5 },
+        });
+        expect(issueRes.statusCode).toBe(201);
+        const issuedKeyId = issueRes.json().keyId as string;
+
+        const keysAdmin = await app.inject({
+          method: 'GET',
+          url: '/api/v1/keys?status=expiring_soon',
+          headers: adminHeaders,
+        });
+        expect(keysAdmin.statusCode).toBe(200);
+        expect(
+          keysAdmin.json().items.some((k: { keyId: string }) => k.keyId === issuedKeyId),
+        ).toBe(true);
+
+        // Cross-BU bu_admin (Marcus in bu-digital) cannot see or revoke Elena's key (bu-platform)
+        const keysOtherBu = await app.inject({
+          method: 'GET',
+          url: '/api/v1/keys?status=all',
+          headers: buAdminHeaders,
+        });
+        expect(keysOtherBu.statusCode).toBe(200);
+        expect(
+          keysOtherBu.json().items.some((k: { keyId: string }) => k.keyId === issuedKeyId),
+        ).toBe(false);
+
+        const crossBuRevoke = await app.inject({
+          method: 'DELETE',
+          url: `/api/v1/keys/${issuedKeyId}`,
+          headers: buAdminHeaders,
+        });
+        expect(crossBuRevoke.statusCode).toBe(403);
+
+        // Elena's team_manager (David Chen in team-payments-core) CAN revoke her key
+        const tmRevoke = await app.inject({
+          method: 'DELETE',
+          url: `/api/v1/keys/${issuedKeyId}?reason=lost_laptop_test`,
+          headers: tmHeaders,
+        });
+        expect(tmRevoke.statusCode).toBe(200);
+        expect(tmRevoke.json().revoked).toBe(true);
+
+        const auditRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/admin?action=key.revoke&limit=10',
+          headers: adminHeaders,
+        });
+        expect(auditRes.statusCode).toBe(200);
+        expect(
+          auditRes.json().events.some(
+            (e: { targetId: string; actorEmail: string }) =>
+              e.targetId === issuedKeyId && e.actorEmail === 'david.chen@acme-fin.internal',
+          ),
+        ).toBe(true);
       } finally {
         await app.close();
       }

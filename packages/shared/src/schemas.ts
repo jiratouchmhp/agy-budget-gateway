@@ -386,6 +386,7 @@ export const BudgetPolicySchema = z.object({
   tpmLimit: z.number().int().positive().nullable().optional(),
   rpmLimit: z.number().int().positive().nullable().optional(),
   maxParallelRequests: z.number().int().positive().nullable().optional(),
+  allowedModelIds: z.array(SlugIdSchema).max(64).nullable().optional(),
   updatedBy: z.string().nullable(),
   updatedAt: z.string(),
 });
@@ -407,6 +408,7 @@ export const UpsertBudgetPolicyInputSchema = z
     tpmLimit: z.number().int().min(1_000).max(100_000_000).nullable().optional(),
     rpmLimit: z.number().int().min(1).max(100_000).nullable().optional(),
     maxParallelRequests: z.number().int().min(1).max(1_000).nullable().optional(),
+    allowedModelIds: z.array(SlugIdSchema).max(64).nullable().optional(),
     updatedBy: z.string().trim().max(120).optional(),
   })
   .refine((val) => val.alertPct1 <= val.alertPct2, {
@@ -1119,16 +1121,29 @@ export const ModelLiveTestResponseSchema = z.object({
 // Query String Filter Schemas (for Control Plane REST Routes)
 // ---------------------------------------------------------------------------
 
+export const FinOpsStatusClassSchema = z.enum(['2xx', '400', '403', '429', '5xx', 'errors']);
+
 export const FinOpsLogsQuerySchema = z.object({
   buId: z.string().trim().optional(),
   teamId: z.string().trim().optional(),
   userId: z.string().trim().optional(),
   modelId: z.string().trim().optional(),
   budgetAction: BudgetDecisionSchema.optional(),
+  httpStatusClass: FinOpsStatusClassSchema.optional(),
   search: z.string().trim().optional(),
   limit: z.coerce.number().int().min(1).max(500).default(100),
   page: z.coerce.number().int().min(1).default(1),
   offset: z.coerce.number().int().min(0).optional(),
+});
+
+export const AdminKeysQuerySchema = z.object({
+  status: z.enum(['all', 'active', 'expiring_soon', 'expired', 'revoked']).default('active'),
+  authPhase: z.enum(['all', 'phase1_portal', 'phase2_broker', 'mtls_cert']).default('all'),
+  buId: z.string().trim().max(128).optional(),
+  teamId: z.string().trim().max(128).optional(),
+  search: z.string().trim().max(120).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
 });
 
 export const SocLogsQuerySchema = z.object({

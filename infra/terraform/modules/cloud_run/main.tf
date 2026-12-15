@@ -388,6 +388,10 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         name  = "OTEL_SERVICE_NAME"
         value = var.gateway_service_name
       }
+      env {
+        name  = "OTEL_TRACES_SAMPLER"
+        value = var.gateway_otel_traces_sampler
+      }
     }
 
     # OpenTelemetry Collector sidecar -> Google Cloud Trace (prompt bodies excluded)

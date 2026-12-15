@@ -670,10 +670,13 @@ PYEOF
 import json, sys
 from urllib.parse import urlparse
 d = json.load(open(sys.argv[1], encoding="utf-8")); tid = sys.argv[2]
-assert d.get("source") == "bigquery", f"expected source=bigquery, got {d.get('source')}"
+valid_sources = ("cloud_trace", "bigquery_measured", "bigquery_estimated", "bigquery")
+assert d.get("source") in valid_sources, f"expected source in {valid_sources}, got {d.get('source')}"
 u = str(d.get("cloudTraceUrl") or ""); p = urlparse(u)
 assert p.scheme == "https" and p.netloc == "console.cloud.google.com" and "/traces" in p.path and tid in u, f"bad cloudTraceUrl: {u}"
-print(f"  Trace deep-link -> source={d['source']} url={u}")
+lu = str(d.get("cloudLoggingUrl") or ""); lp = urlparse(lu)
+assert lp.scheme == "https" and lp.netloc == "console.cloud.google.com" and "/logs" in lp.path and tid in lu, f"bad cloudLoggingUrl: {lu}"
+print(f"  Trace deep-link -> source={d['source']} spans={len(d.get('spans') or [])} url={u}")
 PYEOF
   pass "Gate 7: Live BigQuery FinOps/SOC telemetry & Cloud Trace deep-link verified"
 }

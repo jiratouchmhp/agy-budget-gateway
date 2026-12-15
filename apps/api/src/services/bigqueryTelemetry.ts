@@ -8,6 +8,8 @@ import {
   type BudgetDecision,
   type EnforcementScope,
   type FinOpsEvent,
+  type FinOpsStatusClass,
+  type GatewaySloSummary,
   type HourlyDemandPoint,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
@@ -109,6 +111,36 @@ function toNullStr(raw: unknown): string | null {
   if (raw === null || raw === undefined) return null;
   const s = String(raw).trim();
   return s.length > 0 ? s : null;
+}
+
+function toOptNum(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseStoredSocFindings(raw: unknown): string[] | null {
+  if (raw === null || raw === undefined) return null;
+  if (Array.isArray(raw)) {
+    const cleaned = raw.map((v) => String(v).trim()).filter(Boolean);
+    return cleaned.length > 0 ? cleaned : null;
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+  try {
+    const parsed = JSON.parse(str);
+    if (Array.isArray(parsed)) {
+      const cleaned = parsed.map((v) => String(v).trim()).filter(Boolean);
+      return cleaned.length > 0 ? cleaned : null;
+    }
+  } catch {
+    const parts = str
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length > 0) return parts;
+  }
+  return null;
 }
 
 function inferSocFindings(
@@ -1288,10 +1320,12 @@ export class BigQueryTelemetryService {
     userId?: string;
     modelId?: string;
     budgetAction?: BudgetDecision;
+    httpStatusClass?: FinOpsStatusClass;
     search?: string;
     limit?: number;
     offset?: number;
     sinceIso?: string;
+    maxLimit?: number;
   }): Promise<{ events: FinOpsEvent[]; total: number }> {
     if (!this.finopsTable) return { events: [], total: 0 };
     const projectId = this.finopsTable.split('.')[0];
@@ -1322,6 +1356,28 @@ export class BigQueryTelemetryService {
         parameterValue: { value: filter.budgetAction },
       });
     }
+    if (filter?.httpStatusClass) {
+      switch (filter.httpStatusClass) {
+        case '2xx':
+          clauses.push('(COALESCE(http_status, 200) >= 200 AND COALESCE(http_status, 200) < 300)');
+          break;
+        case '400':
+          clauses.push('COALESCE(http_status, 200) = 400');
+          break;
+        case '403':
+          clauses.push('COALESCE(http_status, 200) = 403');
+          break;
+        case '429':
+          clauses.push('COALESCE(http_status, 200) = 429');
+          break;
+        case '5xx':
+          clauses.push('COALESCE(http_status, 200) >= 500');
+          break;
+        case 'errors':
+          clauses.push('COALESCE(http_status, 200) >= 400');
+          break;
+      }
+    }
     if (filter?.sinceIso) {
       clauses.push('event_ts >= @sinceTs');
       params.push({
@@ -1332,7 +1388,7 @@ export class BigQueryTelemetryService {
     }
     if (filter?.search) {
       clauses.push(
-        '(LOWER(user_email) LIKE @search OR LOWER(requested_model) LIKE @search OR LOWER(served_model) LIKE @search OR LOWER(COALESCE(trace_id, "")) LIKE @search OR LOWER(request_id) LIKE @search)',
+        '(LOWER(user_email) LIKE @search OR LOWER(requested_model) LIKE @search OR LOWER(served_model) LIKE @search OR LOWER(COALESCE(trace_id, "")) LIKE @search OR LOWER(request_id) LIKE @search OR LOWER(COALESCE(error_code, "")) LIKE @search)',
       );
       params.push({
         name: 'search',
@@ -1341,7 +1397,8 @@ export class BigQueryTelemetryService {
       });
     }
 
-    const limit = Math.min(500, Math.max(1, filter?.limit ?? 100));
+    const cap = Math.min(25_000, Math.max(1, filter?.maxLimit ?? 500));
+    const limit = Math.min(cap, Math.max(1, filter?.limit ?? 100));
     const offset = Math.max(0, filter?.offset ?? 0);
     params.push({
       name: 'limit',
@@ -1366,6 +1423,7 @@ export class BigQueryTelemetryService {
         user_id,
         user_email,
         COALESCE(client_surface, 'antigravity') AS client_surface,
+        auth_method,
         requested_model,
         served_model,
         budget_action,
@@ -1376,7 +1434,11 @@ export class BigQueryTelemetryService {
         COALESCE(thinking_tokens, 0) AS thinking_tokens,
         COALESCE(estimated_usd, 0) AS estimated_usd,
         COALESCE(latency_ms, 0) AS latency_ms,
+        ttft_ms,
+        budget_check_ms,
+        model_armor_ms,
         COALESCE(http_status, 200) AS http_status,
+        error_code,
         COUNT(*) OVER() AS _total_count
       FROM \`${this.finopsTable}\`
       ${where}
@@ -1431,6 +1493,11 @@ export class BigQueryTelemetryService {
         cacheSavingsUsd,
         latencyMs: toNum(r.latency_ms),
         httpStatus: toNum(r.http_status, 200),
+        authMethod: toNullStr(r.auth_method),
+        errorCode: toNullStr(r.error_code),
+        ttftMs: toOptNum(r.ttft_ms),
+        budgetCheckMs: toOptNum(r.budget_check_ms),
+        modelArmorMs: toOptNum(r.model_armor_ms),
       };
     });
 
@@ -1456,6 +1523,7 @@ export class BigQueryTelemetryService {
         user_id,
         user_email,
         COALESCE(client_surface, 'antigravity') AS client_surface,
+        auth_method,
         requested_model,
         served_model,
         budget_action,
@@ -1466,7 +1534,11 @@ export class BigQueryTelemetryService {
         COALESCE(thinking_tokens, 0) AS thinking_tokens,
         COALESCE(estimated_usd, 0) AS estimated_usd,
         COALESCE(latency_ms, 0) AS latency_ms,
-        COALESCE(http_status, 200) AS http_status
+        ttft_ms,
+        budget_check_ms,
+        model_armor_ms,
+        COALESCE(http_status, 200) AS http_status,
+        error_code
       FROM \`${this.finopsTable}\`
       WHERE trace_id = @traceId OR request_id = @traceId
       ORDER BY event_ts DESC
@@ -1524,6 +1596,11 @@ export class BigQueryTelemetryService {
       cacheSavingsUsd,
       latencyMs: toNum(r.latency_ms),
       httpStatus: toNum(r.http_status, 200),
+      authMethod: toNullStr(r.auth_method),
+      errorCode: toNullStr(r.error_code),
+      ttftMs: toOptNum(r.ttft_ms),
+      budgetCheckMs: toOptNum(r.budget_check_ms),
+      modelArmorMs: toOptNum(r.model_armor_ms),
     };
   }
 
@@ -1540,6 +1617,7 @@ export class BigQueryTelemetryService {
         team_id,
         served_model,
         COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
+        detected_findings,
         COALESCE(redacted_prompt_json, '[]') AS redacted_prompt_json,
         COALESCE(redacted_response_text, '') AS redacted_response_text,
         client_ip_hash
@@ -1561,6 +1639,7 @@ export class BigQueryTelemetryService {
     const verdict = toStr(r.model_armor_verdict, 'PASS') as ModelArmorVerdict;
     const redactedPromptJson = toStr(r.redacted_prompt_json, '[]');
     const redactedResponseText = toStr(r.redacted_response_text, '');
+    const storedFindings = parseStoredSocFindings(r.detected_findings);
     return {
       auditId: `aud-${requestId}`,
       requestId,
@@ -1571,7 +1650,8 @@ export class BigQueryTelemetryService {
       teamId: toStr(r.team_id),
       servedModel: toStr(r.served_model),
       modelArmorVerdict: verdict,
-      detectedFindings: inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
+      detectedFindings:
+        storedFindings ?? inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
       redactedPromptJson,
       redactedResponseText,
       clientIpHash: toNullStr(r.client_ip_hash),
@@ -1593,6 +1673,7 @@ export class BigQueryTelemetryService {
         team_id,
         served_model,
         COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
+        detected_findings,
         COALESCE(redacted_prompt_json, '[]') AS redacted_prompt_json,
         COALESCE(redacted_response_text, '') AS redacted_response_text,
         client_ip_hash
@@ -1614,6 +1695,7 @@ export class BigQueryTelemetryService {
     const verdict = toStr(r.model_armor_verdict, 'PASS') as ModelArmorVerdict;
     const redactedPromptJson = toStr(r.redacted_prompt_json, '[]');
     const redactedResponseText = toStr(r.redacted_response_text, '');
+    const storedFindings = parseStoredSocFindings(r.detected_findings);
     return {
       auditId: `aud-${reqId}`,
       requestId: reqId,
@@ -1624,7 +1706,8 @@ export class BigQueryTelemetryService {
       teamId: toStr(r.team_id),
       servedModel: toStr(r.served_model),
       modelArmorVerdict: verdict,
-      detectedFindings: inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
+      detectedFindings:
+        storedFindings ?? inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
       redactedPromptJson,
       redactedResponseText,
       clientIpHash: toNullStr(r.client_ip_hash),
@@ -1658,7 +1741,7 @@ export class BigQueryTelemetryService {
     }
     if (filter?.search) {
       clauses.push(
-        '(LOWER(user_email) LIKE @search OR LOWER(served_model) LIKE @search OR LOWER(COALESCE(redacted_prompt_json, "")) LIKE @search OR LOWER(COALESCE(trace_id, "")) LIKE @search)',
+        '(LOWER(user_email) LIKE @search OR LOWER(served_model) LIKE @search OR LOWER(COALESCE(redacted_prompt_json, "")) LIKE @search OR LOWER(COALESCE(detected_findings, "")) LIKE @search OR LOWER(COALESCE(trace_id, "")) LIKE @search)',
       );
       params.push({
         name: 'search',
@@ -1699,6 +1782,21 @@ export class BigQueryTelemetryService {
         team_id,
         served_model,
         COALESCE(model_armor_verdict, 'PASS') AS model_armor_verdict,
+        COALESCE(
+          NULLIF(detected_findings, ''),
+          CASE
+            WHEN COALESCE(model_armor_verdict, 'PASS') = 'PASS' THEN NULL
+            ELSE ARRAY_TO_STRING(ARRAY(
+              SELECT tag FROM UNNEST([
+                IF(REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)SSN_REDACTED|US_SOCIAL_SECURITY_NUMBER'), 'US_SSN', NULL),
+                IF(REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)CREDIT_CARD_REDACTED|CREDIT_CARD_NUMBER'), 'CREDIT_CARD', NULL),
+                IF(REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)API_KEY_REDACTED|GCP_API_KEY|AUTH_TOKEN'), 'API_KEY_SECRET', NULL),
+                IF(REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)EMAIL_REDACTED|EMAIL_ADDRESS'), 'EMAIL_ADDRESS', NULL),
+                IF(REGEXP_CONTAINS(CONCAT(COALESCE(redacted_prompt_json, ''), ' ', COALESCE(redacted_response_text, '')), r'(?i)PHONE_REDACTED|PHONE_NUMBER'), 'PHONE_NUMBER', NULL)
+              ]) AS tag WHERE tag IS NOT NULL
+            ), ',')
+          END
+        ) AS detected_findings,
         ${promptExpr} AS redacted_prompt_json,
         ${responseExpr} AS redacted_response_text,
         client_ip_hash,
@@ -1717,6 +1815,7 @@ export class BigQueryTelemetryService {
       const verdict = toStr(r.model_armor_verdict, 'PASS') as ModelArmorVerdict;
       const redactedPromptJson = toStr(r.redacted_prompt_json, '[]');
       const redactedResponseText = toStr(r.redacted_response_text, '');
+      const storedFindings = parseStoredSocFindings(r.detected_findings);
       return {
         auditId: `aud-${requestId}`,
         requestId,
@@ -1727,7 +1826,8 @@ export class BigQueryTelemetryService {
         teamId: toStr(r.team_id),
         servedModel: toStr(r.served_model),
         modelArmorVerdict: verdict,
-        detectedFindings: inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
+        detectedFindings:
+          storedFindings ?? inferSocFindings(verdict, redactedPromptJson, redactedResponseText),
         redactedPromptJson,
         redactedResponseText,
         clientIpHash: toNullStr(r.client_ip_hash),
@@ -1735,6 +1835,106 @@ export class BigQueryTelemetryService {
     });
 
     return { events, total };
+  }
+
+  /**
+   * Computes rolling Gateway SLO metrics (reliability, p50/p95 latency & TTFT, stage overhead, auth split)
+   * over the requested lookback window from Plane A BigQuery FinOps.
+   */
+  public async getGatewaySloSummary(
+    sinceIso: string,
+    windowHours = 24,
+  ): Promise<GatewaySloSummary> {
+    const empty: GatewaySloSummary = {
+      windowHours,
+      totalRequests: 0,
+      successCount: 0,
+      successRatePct: 100,
+      error5xxCount: 0,
+      budgetBlock429Count: 0,
+      policyBlock403Count: 0,
+      modelArmorBlock400Count: 0,
+      downgradeCount: 0,
+      p50LatencyMs: null,
+      p95LatencyMs: null,
+      p50TtftMs: null,
+      p95TtftMs: null,
+      avgBudgetCheckMs: null,
+      avgModelArmorMs: null,
+      authMethodCounts: {},
+    };
+    if (!this.finopsTable) return empty;
+    const projectId = this.finopsTable.split('.')[0];
+    const params: BqQueryParameter[] = [
+      {
+        name: 'sinceTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: sinceIso },
+      },
+    ];
+
+    const sloSql = `
+      SELECT
+        COUNT(*) AS total_requests,
+        COUNTIF(COALESCE(http_status, 200) >= 200 AND COALESCE(http_status, 200) < 300) AS success_count,
+        COUNTIF(COALESCE(http_status, 200) >= 500) AS error_5xx_count,
+        COUNTIF(COALESCE(http_status, 200) = 429 OR budget_action = 'BLOCK') AS budget_block_429_count,
+        COUNTIF(COALESCE(http_status, 200) = 403) AS policy_block_403_count,
+        COUNTIF(COALESCE(http_status, 200) = 400) AS model_armor_block_400_count,
+        COUNTIF(budget_action = 'DOWNGRADE') AS downgrade_count,
+        APPROX_QUANTILES(IF(COALESCE(latency_ms, 0) > 0, latency_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(50)] AS p50_latency_ms,
+        APPROX_QUANTILES(IF(COALESCE(latency_ms, 0) > 0, latency_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_latency_ms,
+        APPROX_QUANTILES(IF(ttft_ms IS NOT NULL AND ttft_ms >= 0, ttft_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(50)] AS p50_ttft_ms,
+        APPROX_QUANTILES(IF(ttft_ms IS NOT NULL AND ttft_ms >= 0, ttft_ms, NULL), 100 IGNORE NULLS)[SAFE_OFFSET(95)] AS p95_ttft_ms,
+        ROUND(AVG(IF(budget_check_ms IS NOT NULL AND budget_check_ms >= 0, budget_check_ms, NULL)), 1) AS avg_budget_check_ms,
+        ROUND(AVG(IF(model_armor_ms IS NOT NULL AND model_armor_ms >= 0, model_armor_ms, NULL)), 1) AS avg_model_armor_ms
+      FROM \`${this.finopsTable}\`
+      WHERE event_ts >= @sinceTs
+    `;
+
+    const authSql = `
+      SELECT
+        COALESCE(NULLIF(auth_method, ''), 'virtual_key') AS auth_method,
+        COUNT(*) AS req_count
+      FROM \`${this.finopsTable}\`
+      WHERE event_ts >= @sinceTs
+      GROUP BY 1
+    `;
+
+    const [sloRows, authRows] = await Promise.all([
+      this.runQuery(projectId, sloSql, params),
+      this.runQuery(projectId, authSql, params).catch(() => []),
+    ]);
+
+    const r = sloRows[0];
+    if (!r) return empty;
+    const totalRequests = Math.round(toNum(r.total_requests));
+    const successCount = Math.round(toNum(r.success_count));
+    const authMethodCounts: Record<string, number> = {};
+    for (const ar of authRows) {
+      const k = toStr(ar.auth_method, 'virtual_key');
+      authMethodCounts[k] = Math.round(toNum(ar.req_count));
+    }
+
+    return {
+      windowHours,
+      totalRequests,
+      successCount,
+      successRatePct:
+        totalRequests > 0 ? Number(((successCount / totalRequests) * 100).toFixed(2)) : 100,
+      error5xxCount: Math.round(toNum(r.error_5xx_count)),
+      budgetBlock429Count: Math.round(toNum(r.budget_block_429_count)),
+      policyBlock403Count: Math.round(toNum(r.policy_block_403_count)),
+      modelArmorBlock400Count: Math.round(toNum(r.model_armor_block_400_count)),
+      downgradeCount: Math.round(toNum(r.downgrade_count)),
+      p50LatencyMs: toOptNum(r.p50_latency_ms),
+      p95LatencyMs: toOptNum(r.p95_latency_ms),
+      p50TtftMs: toOptNum(r.p50_ttft_ms),
+      p95TtftMs: toOptNum(r.p95_ttft_ms),
+      avgBudgetCheckMs: toOptNum(r.avg_budget_check_ms),
+      avgModelArmorMs: toOptNum(r.avg_model_armor_ms),
+      authMethodCounts,
+    };
   }
 
   /**

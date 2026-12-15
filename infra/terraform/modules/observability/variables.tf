@@ -57,3 +57,33 @@ variable "enable_console_soc_audit_viewer" {
   type        = bool
   default     = true
 }
+
+variable "enable_monitoring_alerts" {
+  description = "When true, creates production Cloud Monitoring SRE alert policies for Gateway 5xx, Control Plane 5xx, Pub/Sub DLQ backlog, and IdP Sync Job failures."
+  type        = bool
+  default     = true
+}
+
+variable "alert_notification_email" {
+  description = "Optional email recipient for Cloud Monitoring SRE alert notifications (defaults to admin_user_email when empty)."
+  type        = string
+  default     = ""
+}
+
+variable "gateway_service_name" {
+  description = "Cloud Run Gateway service name monitored by Gateway 5xx alert policy."
+  type        = string
+  default     = ""
+}
+
+variable "control_plane_service_name" {
+  description = "Cloud Run Control Plane service name monitored by Control Plane 5xx alert policy."
+  type        = string
+  default     = ""
+}
+
+variable "idp_sync_job_name" {
+  description = "Cloud Run IdP directory sync job name monitored by IdP Sync Job failure alert policy."
+  type        = string
+  default     = ""
+}

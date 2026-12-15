@@ -6,6 +6,7 @@ import {
   Clock,
   Database,
   ExternalLink,
+  FileText,
   Layers,
 } from 'lucide-react';
 import { getTraceDetail } from '../api/client';
@@ -24,6 +25,49 @@ const SPAN_BAR_COLOR: Record<TraceSpan['status'], string> = {
   warning: 'bg-status-downgraded hatch',
   error: 'bg-status-blocked hatch',
 };
+
+function getTraceSourceBadge(source: TraceDetailResponse['source']): {
+  label: string;
+  tone: 'healthy' | 'cobalt' | 'alert' | 'neutral';
+} {
+  switch (source) {
+    case 'cloud_trace':
+      return { label: 'LIVE CLOUD TRACE', tone: 'healthy' };
+    case 'bigquery_measured':
+      return { label: 'MEASURED BIGQUERY', tone: 'cobalt' };
+    case 'bigquery_estimated':
+      return { label: 'ESTIMATED (LEGACY)', tone: 'alert' };
+    case 'bigquery':
+      return { label: 'BIGQUERY TELEMETRY', tone: 'neutral' };
+    case 'sql':
+      return { label: 'SQL LEDGER', tone: 'neutral' };
+    default:
+      return { label: 'LIVE SESSION', tone: 'neutral' };
+  }
+}
+
+function computeSpanDepthMap(spans: TraceSpan[]): Map<string, number> {
+  const byId = new Map(spans.map((s) => [s.spanId, s]));
+  const memo = new Map<string, number>();
+  const getDepth = (spanId: string, seen = new Set<string>()): number => {
+    const cached = memo.get(spanId);
+    if (cached !== undefined) return cached;
+    if (seen.has(spanId)) return 0;
+    seen.add(spanId);
+    const sp = byId.get(spanId);
+    if (!sp?.parentSpanId || !byId.has(sp.parentSpanId)) {
+      memo.set(spanId, 0);
+      return 0;
+    }
+    const d = Math.min(4, getDepth(sp.parentSpanId, seen) + 1);
+    memo.set(spanId, d);
+    return d;
+  };
+  for (const sp of spans) {
+    getDepth(sp.spanId);
+  }
+  return memo;
+}
 
 export function TraceWaterfallDrawer({
   traceId,
@@ -101,6 +145,8 @@ export function TraceWaterfallDrawer({
   }, [traceId, preloadedSpans]);
 
   const totalMs = Math.max(trace?.totalDurationMs ?? 1, 1);
+  const sourceBadge = getTraceSourceBadge(trace?.source);
+  const spanDepths = trace ? computeSpanDepthMap(trace.spans) : new Map<string, number>();
 
   return (
     <SlideOverDrawer
@@ -112,6 +158,19 @@ export function TraceWaterfallDrawer({
       testId="trace-waterfall-drawer"
       footer={
         <>
+          {trace?.cloudLoggingUrl ? (
+            <a
+              href={trace.cloudLoggingUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              id="btn-open-cloud-logging-footer"
+              data-testid="btn-open-cloud-logging"
+              className="ledger-btn-secondary"
+            >
+              <FileText className="h-3.5 w-3.5" />
+              Open in Cloud Logging
+            </a>
+          ) : null}
           {trace?.cloudTraceUrl ? (
             <a
               href={trace.cloudTraceUrl}
@@ -143,35 +202,38 @@ export function TraceWaterfallDrawer({
         </div>
       ) : trace && trace.spans.length > 0 ? (
         <div className="space-y-5">
-          {/* Trace Source & Cloud Trace External Link Strip */}
+          {/* Trace Source & Cloud Trace / Cloud Logging External Links Strip */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/55 px-3.5 py-2.5 text-xs">
             <div className="flex items-center gap-2">
               <Database className="h-3.5 w-3.5 text-accent" />
               <span className="font-medium text-ink-secondary">Telemetry Source:</span>
-              <StatusTag
-                label={
-                  trace.source === 'bigquery'
-                    ? 'BIGQUERY TELEMETRY'
-                    : trace.source === 'sql'
-                      ? 'SQL LEDGER'
-                      : 'LIVE SESSION'
-                }
-                tone={trace.source === 'bigquery' ? 'healthy' : 'neutral'}
-                mono
-              />
+              <StatusTag label={sourceBadge.label} tone={sourceBadge.tone} mono />
             </div>
 
-            {trace.cloudTraceUrl ? (
-              <a
-                href={trace.cloudTraceUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-[11.5px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle/60"
-              >
-                <ExternalLink className="h-3 w-3" />
-                Open in Google Cloud Trace
-              </a>
-            ) : null}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {trace.cloudLoggingUrl ? (
+                <a
+                  href={trace.cloudLoggingUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-accent hover:text-accent"
+                >
+                  <FileText className="h-3 w-3" />
+                  Cloud Logging
+                </a>
+              ) : null}
+              {trace.cloudTraceUrl ? (
+                <a
+                  href={trace.cloudTraceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-[11.5px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle/60"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  Cloud Trace
+                </a>
+              ) : null}
+            </div>
           </div>
 
           {/* Summary Metadata Bar */}
@@ -229,6 +291,7 @@ export function TraceWaterfallDrawer({
                 );
                 const isExpanded = expandedSpanId === span.spanId;
                 const attrEntries = Object.entries(span.attributes ?? {});
+                const depth = spanDepths.get(span.spanId) ?? 0;
 
                 return (
                   <div key={span.spanId} className="bg-surface">
@@ -237,7 +300,10 @@ export function TraceWaterfallDrawer({
                       onClick={() => setExpandedSpanId(isExpanded ? null : span.spanId)}
                       className="grid w-full grid-cols-12 items-center gap-2 px-3.5 py-3 text-left transition-colors hover:bg-surface-hover"
                     >
-                      <div className="col-span-5 flex min-w-0 items-center gap-1.5">
+                      <div
+                        className="col-span-5 flex min-w-0 items-center gap-1.5"
+                        style={{ paddingLeft: depth > 0 ? `${depth * 12}px` : undefined }}
+                      >
                         {isExpanded ? (
                           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
                         ) : (

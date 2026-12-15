@@ -34,13 +34,16 @@ Provides three production hooks:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
+import hashlib
 import ipaddress
 import json
 import logging
 import os
 import pathlib
 import re
+import sys
 import tempfile
 import time
 import uuid
@@ -48,7 +51,7 @@ try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
-from typing import Any, AsyncGenerator, Dict, List, Optional, Set, Tuple
+from typing import Any, AsyncGenerator, Dict, Iterator, List, Optional, Set, Tuple
 
 
 def _resolve_org_tz(tz_name: Optional[str]) -> dt.tzinfo:
@@ -89,7 +92,32 @@ except ImportError:  # pragma: no cover
     bigquery = None
     pubsub_v1 = None
 
+try:
+    from opentelemetry import trace as otel_trace
+    from opentelemetry.trace import (
+        NonRecordingSpan as OtelNonRecordingSpan,
+        SpanContext as OtelSpanContext,
+        StatusCode as OtelStatusCode,
+        TraceFlags as OtelTraceFlags,
+        set_span_in_context as otel_set_span_in_context,
+    )
+except ImportError:  # pragma: no cover - optional outside gateway container image
+    otel_trace = None  # type: ignore[assignment]
+    OtelNonRecordingSpan = None  # type: ignore[assignment]
+    OtelSpanContext = None  # type: ignore[assignment]
+    OtelStatusCode = None  # type: ignore[assignment]
+    OtelTraceFlags = None  # type: ignore[assignment]
+    otel_set_span_in_context = None  # type: ignore[assignment]
+
 logger = logging.getLogger("agy.gateway.callbacks")
+
+_structured_logger = logging.getLogger("agy.gateway.structured")
+if not _structured_logger.handlers:
+    _structured_handler = logging.StreamHandler(sys.stdout)
+    _structured_handler.setFormatter(logging.Formatter("%(message)s"))
+    _structured_logger.addHandler(_structured_handler)
+    _structured_logger.setLevel(logging.INFO)
+    _structured_logger.propagate = False
 
 MICRO_USD = 1_000_000
 
@@ -146,6 +174,13 @@ EFFORT_SUFFIXES: Tuple[str, ...] = (
 _GENAI_URL_MODEL_RE = re.compile(r"/models/([^/:?]+)(?::[a-zA-Z0-9_]+)?(?:\?|$)")
 _SSE_EVENT_SPLIT_RE = re.compile(r"\r?\n\r?\n")
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_TRACEPARENT_RE = re.compile(
+    r"^\s*([0-9a-fA-F]{2})-([0-9a-fA-F]{32})-([0-9a-fA-F]{16})-([0-9a-fA-F]{2})\s*$"
+)
+_CLOUD_TRACE_RE = re.compile(r"^\s*([0-9a-fA-F]{32})(?:/(\d+))?(?:;o=([01]))?\s*$")
+_HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_ZERO_TRACE_ID = "0" * 32
+_ZERO_SPAN_ID = "0" * 16
 
 THINKING_LEVEL_TO_BUDGET: Dict[str, int] = {
     "XHIGH": 32768,
@@ -301,8 +336,8 @@ def _lookup_metadata_key(container: Any, key: str) -> Any:
     return None
 
 
-def _extract_client_surface(data: Any) -> str:
-    """Derive a clean FinOps client_surface label from X-AGY-Client-Surface or User-Agent."""
+def _collect_request_headers(data: Any) -> Dict[str, str]:
+    """Collect incoming request headers across proxy_server_request, metadata, and extra_headers."""
     headers: Dict[str, Any] = {}
     if isinstance(data, dict):
         proxy_req = data.get("proxy_server_request")
@@ -312,11 +347,329 @@ def _extract_client_surface(data: Any) -> str:
             md = data.get(md_key)
             if isinstance(md, dict) and isinstance(md.get("headers"), dict):
                 headers.update(md["headers"])
+        lp = data.get("litellm_params")
+        if isinstance(lp, dict):
+            for md_key in ("metadata", "litellm_metadata"):
+                md = lp.get(md_key)
+                if isinstance(md, dict) and isinstance(md.get("headers"), dict):
+                    headers.update(md["headers"])
         extra_headers = data.get("extra_headers")
         if isinstance(extra_headers, dict):
             headers.update(extra_headers)
+    return {str(k).lower(): str(v) for k, v in headers.items() if v is not None}
 
-    lower_headers = {str(k).lower(): str(v) for k, v in headers.items() if v is not None}
+
+def _normalize_trace_id(raw: Any) -> str:
+    """Return a valid lowercase 32-hex W3C trace ID, or empty string if invalid."""
+    if not raw:
+        return ""
+    cleaned = str(raw).strip().replace("-", "")
+    if _HEX32_RE.match(cleaned) and cleaned != _ZERO_TRACE_ID:
+        return cleaned.lower()
+    return ""
+
+
+def _extract_trace_context(data: Any) -> Tuple[str, str]:
+    """Extract W3C 32-hex trace_id and optional 16-hex span_id from headers, OTel, or metadata."""
+    cached = _lookup_metadata_key(data, "_agy_trace_ctx")
+    if (
+        isinstance(cached, (tuple, list))
+        and len(cached) == 2
+        and _normalize_trace_id(cached[0])
+    ):
+        return _normalize_trace_id(cached[0]), str(cached[1] or "").lower()
+
+    trace_id = ""
+    span_id = ""
+
+    # 1. LiteLLM parent OTel span (when present on metadata)
+    parent_span = _lookup_metadata_key(data, "litellm_parent_otel_span")
+    if parent_span is not None:
+        get_ctx = getattr(parent_span, "get_span_context", None)
+        if callable(get_ctx):
+            try:
+                sc = get_ctx()
+                if getattr(sc, "is_valid", False) and getattr(sc, "trace_id", 0):
+                    trace_id = f"{int(sc.trace_id):032x}"
+                    sid = int(getattr(sc, "span_id", 0) or 0)
+                    if sid:
+                        span_id = f"{sid:016x}"
+            except Exception:
+                pass
+
+    # 2. Incoming W3C traceparent / GCP X-Cloud-Trace-Context headers
+    if not trace_id:
+        lower_headers = _collect_request_headers(data)
+        tp = lower_headers.get("traceparent", "")
+        if tp:
+            m = _TRACEPARENT_RE.match(tp)
+            if m and m.group(2) != _ZERO_TRACE_ID:
+                trace_id = m.group(2).lower()
+                if m.group(3) != _ZERO_SPAN_ID:
+                    span_id = m.group(3).lower()
+        if not trace_id:
+            ctc = lower_headers.get("x-cloud-trace-context", "")
+            if ctc:
+                m = _CLOUD_TRACE_RE.match(ctc)
+                if m and m.group(1) != _ZERO_TRACE_ID:
+                    trace_id = m.group(1).lower()
+                    if m.group(2):
+                        try:
+                            dec_span = int(m.group(2)) & 0xFFFFFFFFFFFFFFFF
+                            if dec_span > 0:
+                                span_id = f"{dec_span:016x}"
+                        except ValueError:
+                            pass
+
+    # 3. Active OpenTelemetry current span
+    if not trace_id and otel_trace is not None:
+        try:
+            cur_span = otel_trace.get_current_span()
+            sc = cur_span.get_span_context() if cur_span is not None else None
+            if sc is not None and getattr(sc, "is_valid", False) and getattr(sc, "trace_id", 0):
+                trace_id = f"{int(sc.trace_id):032x}"
+                sid = int(getattr(sc, "span_id", 0) or 0)
+                if sid:
+                    span_id = f"{sid:016x}"
+        except Exception:
+            pass
+
+    # 4. Existing valid 32-hex / UUID trace_id in metadata
+    if not trace_id:
+        trace_id = _normalize_trace_id(_lookup_metadata_key(data, "trace_id"))
+
+    # 5. Valid W3C 32-hex fallback (never empty or legacy tr-*)
+    if not trace_id:
+        trace_id = uuid.uuid4().hex
+
+    if isinstance(data, dict):
+        _sync_metadata_key(data, "_agy_trace_ctx", (trace_id, span_id))
+    return trace_id, span_id
+
+
+def _extract_client_ip_hash(data: Any) -> Optional[str]:
+    """Return a privacy-safe salted SHA-256 hash of the caller IP for Plane B SOC audit."""
+    lower_headers = _collect_request_headers(data)
+    raw_ip = ""
+    xff = lower_headers.get("x-forwarded-for", "")
+    if xff:
+        raw_ip = xff.split(",", 1)[0].strip()
+    if not raw_ip:
+        raw_ip = (
+            lower_headers.get("x-real-ip", "").strip()
+            or lower_headers.get("x-envoy-external-address", "").strip()
+        )
+    if not raw_ip and isinstance(data, dict):
+        proxy_req = data.get("proxy_server_request")
+        if isinstance(proxy_req, dict):
+            client_val = proxy_req.get("client_host") or proxy_req.get("client")
+            if isinstance(client_val, str):
+                raw_ip = client_val.strip()
+            elif isinstance(client_val, (tuple, list)) and client_val:
+                raw_ip = str(client_val[0]).strip()
+            elif isinstance(client_val, dict) and client_val.get("host"):
+                raw_ip = str(client_val["host"]).strip()
+    if not raw_ip:
+        return None
+    salt = os.getenv("CLIENT_IP_HASH_SALT", "agy-soc-v1")
+    digest = hashlib.sha256(f"{salt}:{raw_ip}".encode("utf-8")).hexdigest()[:32]
+    return f"sha256:{digest}"
+
+
+def _extract_auth_method(user_api_key_dict: Any) -> str:
+    """Resolve workstation authentication mechanism for FinOps & SLO observability."""
+    meta = getattr(user_api_key_dict, "metadata", None) or {}
+    if isinstance(user_api_key_dict, dict):
+        meta = user_api_key_dict.get("metadata") or {}
+    auth_phase = str(meta.get("auth_phase") or meta.get("auth_method") or "").strip().lower()
+    if auth_phase in ("mtls_cert", "phase1_portal", "phase2_broker", "phase2_loopback"):
+        return auth_phase
+    api_key = (
+        user_api_key_dict.get("api_key", "")
+        if isinstance(user_api_key_dict, dict)
+        else getattr(user_api_key_dict, "api_key", "")
+    )
+    if str(api_key or "").startswith("mtls:"):
+        return "mtls_cert"
+    if auth_phase:
+        return auth_phase
+    return "virtual_key"
+
+
+def _extract_failure_status_and_code(exc: Any, response_obj: Any = None) -> Tuple[int, str]:
+    """Derive canonical HTTP status and error_code for upstream/gateway failures."""
+    raw_status: Any = None
+    for obj in (exc, response_obj, getattr(exc, "response", None)):
+        if obj is None:
+            continue
+        for attr in ("status_code", "http_status", "code"):
+            val = _safe_field(obj, attr)
+            if isinstance(val, int) and 400 <= val <= 599:
+                raw_status = val
+                break
+        if raw_status is not None:
+            break
+
+    exc_name = type(exc).__name__.lower() if exc is not None else ""
+    exc_text = str(exc or "").lower()
+    is_timeout = "timeout" in exc_name or "timed out" in exc_text or "deadline" in exc_text
+
+    status = int(raw_status) if raw_status is not None else (504 if is_timeout else 500)
+    if status == 429:
+        return 429, "UPSTREAM_RATE_LIMIT"
+    if status == 504 or is_timeout:
+        return status, "UPSTREAM_TIMEOUT"
+    if status == 503:
+        return 503, "UPSTREAM_UNAVAILABLE"
+    if status == 502:
+        return 502, "UPSTREAM_BAD_GATEWAY"
+    if status == 400:
+        return 400, "UPSTREAM_BAD_REQUEST"
+    if status in (401, 403):
+        return status, "UPSTREAM_AUTH_ERROR"
+    if status >= 500:
+        return status, "UPSTREAM_ERROR"
+    return status, "REQUEST_FAILED"
+
+
+def _log_structured(
+    severity: str,
+    message: str,
+    *,
+    trace_id: str = "",
+    span_id: str = "",
+    **fields: Any,
+) -> None:
+    """Emit a single-line JSON structured log correlated with Google Cloud Trace."""
+    payload: Dict[str, Any] = {
+        "severity": str(severity or "INFO").upper(),
+        "message": message,
+        "component": "agy-litellm-gateway",
+    }
+    gcp_project = os.getenv("GCP_PROJECT_ID", "").strip()
+    norm_tid = _normalize_trace_id(trace_id)
+    if gcp_project and norm_tid:
+        payload["logging.googleapis.com/trace"] = f"projects/{gcp_project}/traces/{norm_tid}"
+    if span_id:
+        payload["logging.googleapis.com/spanId"] = str(span_id)
+    for k, v in fields.items():
+        if v is not None:
+            payload[k] = v
+    try:
+        _structured_logger.info(json.dumps(payload, default=str, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def _get_otel_tracer() -> Any:
+    """Resolve LiteLLM's active OTel tracer when available, falling back to global OTel tracer."""
+    if otel_trace is None:
+        return None
+    litellm_mod = sys.modules.get("litellm")
+    if litellm_mod is not None:
+        candidates: List[Any] = []
+        for attr in ("callbacks", "success_callback", "_async_success_callback"):
+            val = getattr(litellm_mod, attr, None)
+            if isinstance(val, (list, tuple, set)):
+                candidates.extend(val)
+        mgr = getattr(litellm_mod, "logging_callback_manager", None)
+        if mgr is not None:
+            for attr in ("_async_success_callbacks", "_success_callbacks", "custom_logger_callbacks"):
+                val = getattr(mgr, attr, None)
+                if isinstance(val, (list, tuple, set)):
+                    candidates.extend(val)
+        for cb in candidates:
+            tracer = getattr(cb, "tracer", None)
+            if tracer is not None and callable(getattr(tracer, "start_as_current_span", None)):
+                return tracer
+    try:
+        return otel_trace.get_tracer("agy.gateway")
+    except Exception:
+        return None
+
+
+@contextlib.contextmanager
+def _otel_span(
+    name: str,
+    data: Any = None,
+    attributes: Optional[Dict[str, Any]] = None,
+) -> Iterator[Any]:
+    """Start a real OpenTelemetry child span linked to the incoming trace context."""
+    tracer = _get_otel_tracer()
+    if tracer is None or otel_trace is None:
+        yield None
+        return
+
+    parent_ctx: Any = None
+    try:
+        parent_span = _lookup_metadata_key(data, "litellm_parent_otel_span")
+        if parent_span is not None and otel_set_span_in_context is not None:
+            get_sc = getattr(parent_span, "get_span_context", None)
+            if callable(get_sc) and getattr(get_sc(), "is_valid", False):
+                parent_ctx = otel_set_span_in_context(parent_span)
+        if parent_ctx is None:
+            cur_span = otel_trace.get_current_span()
+            cur_sc = cur_span.get_span_context() if cur_span is not None else None
+            if cur_sc is None or not getattr(cur_sc, "is_valid", False):
+                tid, sid = _extract_trace_context(data)
+                if (
+                    tid
+                    and OtelSpanContext is not None
+                    and OtelNonRecordingSpan is not None
+                    and OtelTraceFlags is not None
+                    and otel_set_span_in_context is not None
+                ):
+                    sid_int = 0
+                    if sid and len(sid) == 16:
+                        try:
+                            sid_int = int(sid, 16)
+                        except ValueError:
+                            sid_int = 0
+                    if sid_int == 0:
+                        sid_int = int(uuid.uuid4().hex[:16], 16) or 1
+                    sc = OtelSpanContext(
+                        trace_id=int(tid, 16),
+                        span_id=sid_int,
+                        is_remote=True,
+                        trace_flags=OtelTraceFlags(OtelTraceFlags.SAMPLED),
+                    )
+                    parent_ctx = otel_set_span_in_context(OtelNonRecordingSpan(sc))
+    except Exception:
+        parent_ctx = None
+
+    cm = (
+        tracer.start_as_current_span(name, context=parent_ctx)
+        if parent_ctx is not None
+        else tracer.start_as_current_span(name)
+    )
+    with cm as span:
+        if span is not None and attributes:
+            for k, v in attributes.items():
+                if v is None:
+                    continue
+                try:
+                    if isinstance(v, (bool, int, float, str)):
+                        span.set_attribute(k, v)
+                    elif isinstance(v, (list, tuple)):
+                        span.set_attribute(k, ",".join(str(x) for x in v))
+                    else:
+                        span.set_attribute(k, str(v))
+                except Exception:
+                    pass
+        try:
+            yield span
+        except Exception as exc:
+            if span is not None and OtelStatusCode is not None:
+                try:
+                    span.set_status(OtelStatusCode.ERROR, str(exc)[:256])
+                except Exception:
+                    pass
+            raise
+
+
+def _extract_client_surface(data: Any) -> str:
+    """Derive a clean FinOps client_surface label from X-AGY-Client-Surface or User-Agent."""
+    lower_headers = _collect_request_headers(data)
     explicit = lower_headers.get("x-agy-client-surface", "").strip().lower()
     if explicit:
         return re.sub(r"[^a-z0-9._-]", "-", explicit)[:48]
@@ -826,6 +1179,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
     def _ensure_ma_state(data: Dict[str, Any]) -> Dict[str, Any]:
         existing = _lookup_metadata_key(data, "_agy_model_armor")
         if isinstance(existing, dict):
+            existing.setdefault("prompt_ms", 0.0)
+            existing.setdefault("response_ms", 0.0)
             return existing
         state: Dict[str, Any] = {
             "verdict": "PASS",
@@ -835,6 +1190,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             "sanitized_response": "",
             "sanitized_response_chunks": [],
             "matched_filters": [],
+            "prompt_ms": 0.0,
+            "response_ms": 0.0,
         }
         _sync_metadata_key(data, "_agy_model_armor", state)
         return state
@@ -855,30 +1212,55 @@ class NativeGenAIModelArmorCallback(CustomLogger):
     ) -> None:
         """Persist Plane A (400 metadata) and Plane B (SOC BLOCKED) rows when Model Armor blocks a call."""
         budget_cb = globals().get("hierarchical_budget")
-        if budget_cb is None or getattr(budget_cb, "_bq_client", None) is None:
-            return
         ctx = _lookup_metadata_key(data, "_agy_ctx")
+        ma_state = _lookup_metadata_key(data, "_agy_model_armor")
+        model_armor_ms: Optional[int] = None
+        if isinstance(ma_state, dict):
+            total_ma = float(ma_state.get("prompt_ms") or 0.0) + float(
+                ma_state.get("response_ms") or 0.0
+            )
+            if total_ma > 0:
+                model_armor_ms = int(round(total_ma))
+
+        extracted_trace_id, extracted_span_id = _extract_trace_context(data)
         if isinstance(ctx, dict) and ctx.get("hierarchy"):
             hierarchy = ctx["hierarchy"]
             request_id = str(ctx.get("request_id") or uuid.uuid4())
-            trace_id = str(ctx.get("trace_id") or f"tr-{uuid.uuid4().hex[:16]}")
-            requested_model = str(ctx.get("requested_model") or _extract_requested_model(data, default="gemini-4-hydrogen"))
+            trace_id = _normalize_trace_id(ctx.get("trace_id")) or extracted_trace_id
+            span_id = str(ctx.get("span_id") or extracted_span_id)
+            requested_model = str(
+                ctx.get("requested_model") or _extract_requested_model(data, default="gemini-4-hydrogen")
+            )
             served_model = str(ctx.get("served_model") or requested_model)
             started_ms = int(ctx.get("started_at_ms") or int(time.time() * 1000))
             latency_ms = max(int(time.time() * 1000) - started_ms, 0)
+            auth_method = str(ctx.get("auth_method") or _extract_auth_method(user_api_key_dict))
+            client_ip_hash = ctx.get("client_ip_hash") or _extract_client_ip_hash(data)
+            budget_check_ms = ctx.get("budget_check_ms")
+            ttft_ms = ctx.get("ttft_ms")
+            ctx["_finops_emitted"] = True
             # Release inflight reservation if Model Armor blocked after budget reserve (e.g. response stage)
-            try:
-                await budget_cb._settle_once(ctx, actual_micro_usd=0)
-            except Exception as exc:
-                logger.warning("Failed to release budget reservation after Model Armor block: %s", exc)
+            if budget_cb is not None:
+                try:
+                    await budget_cb._settle_once(ctx, actual_micro_usd=0)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to release budget reservation after Model Armor block: %s", exc
+                    )
         else:
             hierarchy = HierarchicalBudgetCallback._extract_hierarchy(user_api_key_dict)
             request_id = str(uuid.uuid4())
-            trace_id = str(_lookup_metadata_key(data, "trace_id") or f"tr-{uuid.uuid4().hex[:16]}")
+            trace_id = extracted_trace_id
+            span_id = extracted_span_id
             requested_model = _extract_requested_model(data, default="gemini-4-hydrogen")
             served_model = requested_model
-            latency_ms = 0
+            latency_ms = model_armor_ms or 0
+            auth_method = _extract_auth_method(user_api_key_dict)
+            client_ip_hash = _extract_client_ip_hash(data)
+            budget_check_ms = None
+            ttft_ms = None
 
+        error_code = f"MODEL_ARMOR_{stage.upper()}_BLOCKED"
         filter_label = ",".join(matched_filters) if matched_filters else "policy"
         redacted_prompt = sanitized_prompt or [
             {"role": "user", "text": f"[BLOCKED_BY_MODEL_ARMOR:{filter_label}]"}
@@ -889,6 +1271,33 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             if isinstance(ctx, dict) and ctx
             else _extract_client_surface(data)
         ) or "antigravity"
+
+        _log_structured(
+            "WARNING",
+            f"Model Armor blocked {stage}",
+            trace_id=trace_id,
+            span_id=span_id,
+            request_id=request_id,
+            user_email=hierarchy["user_email"],
+            bu_id=hierarchy["bu_id"],
+            team_id=hierarchy["team_id"],
+            auth_method=auth_method,
+            requested_model=requested_model,
+            served_model=served_model,
+            budget_action="BLOCK",
+            triggered_scope=f"model_armor_{stage}",
+            http_status=400,
+            error_code=error_code,
+            model_armor_verdict="BLOCKED",
+            detected_findings=list(matched_filters),
+            latency_ms=latency_ms,
+            model_armor_ms=model_armor_ms,
+            budget_check_ms=budget_check_ms,
+        )
+
+        if budget_cb is None or getattr(budget_cb, "_bq_client", None) is None:
+            return
+
         loop = asyncio.get_running_loop()
         try:
             await loop.run_in_executor(
@@ -906,6 +1315,11 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     latency_ms=latency_ms,
                     http_status=400,
                     client_surface=client_surface,
+                    auth_method=auth_method,
+                    error_code=error_code,
+                    ttft_ms=ttft_ms,
+                    budget_check_ms=budget_check_ms,
+                    model_armor_ms=model_armor_ms,
                 ),
             )
         except Exception as exc:
@@ -921,6 +1335,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     model_armor_verdict="BLOCKED",
                     redacted_prompt=redacted_prompt,
                     redacted_response=redacted_response,
+                    client_ip_hash=client_ip_hash,
+                    detected_findings=list(matched_filters),
                 ),
             )
         except Exception as exc:
@@ -965,45 +1381,82 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                         targets.append((role, part))
 
         sanitized_prompt: List[Dict[str, str]] = []
-        for role, part in targets:
-            verdict, sanitized_text, filters = await self._sanitize_text(
-                "sanitizeUserPrompt", part["text"]
-            )
-            if filters:
-                for flt in filters:
-                    if flt not in ma_state["matched_filters"]:
-                        ma_state["matched_filters"].append(flt)
-            if verdict == "BLOCKED":
-                ma_state["verdict"] = "BLOCKED"
-                ma_state["prompt_verdict"] = "BLOCKED"
-                if not observe_only:
-                    sanitized_prompt.append(
-                        {"role": role, "text": f"[BLOCKED_BY_MODEL_ARMOR:{','.join(filters) or 'policy'}]"}
+        t0 = time.monotonic()
+        with _otel_span(
+            "agy.model_armor.prompt",
+            data,
+            {
+                "agy.model_armor.mode": mode,
+                "agy.requested_model": _extract_requested_model(data, default="gemini-4-hydrogen"),
+                "agy.model_armor.parts_count": len(targets),
+            },
+        ) as span:
+            try:
+                for role, part in targets:
+                    verdict, sanitized_text, filters = await self._sanitize_text(
+                        "sanitizeUserPrompt", part["text"]
                     )
-                    ma_state["sanitized_prompt"] = sanitized_prompt
-                    await self._emit_blocked_audit(
-                        user_api_key_dict=user_api_key_dict,
-                        data=data,
-                        stage="prompt",
-                        matched_filters=list(ma_state["matched_filters"]),
-                        sanitized_prompt=sanitized_prompt,
-                    )
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Request blocked by Enterprise Model Armor policy.",
-                    )
-                sanitized_prompt.append({"role": role, "text": "[OBSERVED_POLICY_VIOLATION]"})
-                continue
-            if verdict == "MASKED":
-                ma_state["prompt_verdict"] = self._merge_verdict(
-                    ma_state["prompt_verdict"], "MASKED"
-                )
-                ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
-                if not observe_only:
-                    part["text"] = sanitized_text
-                sanitized_prompt.append({"role": role, "text": sanitized_text})
-                continue
-            sanitized_prompt.append({"role": role, "text": part["text"]})
+                    if filters:
+                        for flt in filters:
+                            if flt not in ma_state["matched_filters"]:
+                                ma_state["matched_filters"].append(flt)
+                    if verdict == "BLOCKED":
+                        ma_state["verdict"] = "BLOCKED"
+                        ma_state["prompt_verdict"] = "BLOCKED"
+                        ma_state["prompt_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+                        if span is not None:
+                            try:
+                                span.set_attribute("agy.model_armor.verdict", "BLOCKED")
+                                span.set_attribute(
+                                    "agy.model_armor.findings",
+                                    ",".join(ma_state["matched_filters"]),
+                                )
+                            except Exception:
+                                pass
+                        if not observe_only:
+                            sanitized_prompt.append(
+                                {
+                                    "role": role,
+                                    "text": f"[BLOCKED_BY_MODEL_ARMOR:{','.join(filters) or 'policy'}]",
+                                }
+                            )
+                            ma_state["sanitized_prompt"] = sanitized_prompt
+                            await self._emit_blocked_audit(
+                                user_api_key_dict=user_api_key_dict,
+                                data=data,
+                                stage="prompt",
+                                matched_filters=list(ma_state["matched_filters"]),
+                                sanitized_prompt=sanitized_prompt,
+                            )
+                            raise HTTPException(
+                                status_code=400,
+                                detail="Request blocked by Enterprise Model Armor policy.",
+                            )
+                        sanitized_prompt.append({"role": role, "text": "[OBSERVED_POLICY_VIOLATION]"})
+                        continue
+                    if verdict == "MASKED":
+                        ma_state["prompt_verdict"] = self._merge_verdict(
+                            ma_state["prompt_verdict"], "MASKED"
+                        )
+                        ma_state["verdict"] = self._merge_verdict(ma_state["verdict"], "MASKED")
+                        if not observe_only:
+                            part["text"] = sanitized_text
+                        sanitized_prompt.append({"role": role, "text": sanitized_text})
+                        continue
+                    sanitized_prompt.append({"role": role, "text": part["text"]})
+            finally:
+                ma_state["prompt_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.model_armor.verdict", str(ma_state["prompt_verdict"]))
+                        span.set_attribute("agy.model_armor.prompt_ms", ma_state["prompt_ms"])
+                        if ma_state["matched_filters"]:
+                            span.set_attribute(
+                                "agy.model_armor.findings",
+                                ",".join(ma_state["matched_filters"]),
+                            )
+                    except Exception:
+                        pass
 
         ma_state["sanitized_prompt"] = sanitized_prompt
         return data
@@ -1031,9 +1484,17 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 text = _safe_field(part, "text")
                 if not isinstance(text, str) or not text:
                     continue
-                verdict, sanitized_text, filters = await self._sanitize_text(
-                    "sanitizeModelResponse", text
-                )
+                t0 = time.monotonic()
+                try:
+                    verdict, sanitized_text, filters = await self._sanitize_text(
+                        "sanitizeModelResponse", text
+                    )
+                finally:
+                    ma_state["response_ms"] = round(
+                        float(ma_state.get("response_ms") or 0.0)
+                        + (time.monotonic() - t0) * 1000.0,
+                        2,
+                    )
                 if filters:
                     for flt in filters:
                         if flt not in ma_state["matched_filters"]:
@@ -1082,20 +1543,42 @@ class NativeGenAIModelArmorCallback(CustomLogger):
             return response
 
         ma_state = self._ensure_ma_state(data if isinstance(data, dict) else {})
-        try:
-            _, texts = await self._sanitize_genai_candidates(
-                response, ma_state, observe_only=(mode == "observe_only")
-            )
-        except HTTPException as exc:
-            if exc.status_code == 400 and ma_state.get("response_verdict") == "BLOCKED":
-                await self._emit_blocked_audit(
-                    user_api_key_dict=user_api_key_dict,
-                    data=data if isinstance(data, dict) else {},
-                    stage="response",
-                    matched_filters=list(ma_state.get("matched_filters") or []),
-                    sanitized_prompt=list(ma_state.get("sanitized_prompt") or []),
+        with _otel_span(
+            "agy.model_armor.response",
+            data,
+            {"agy.model_armor.mode": mode, "agy.model_armor.streaming": False},
+        ) as span:
+            try:
+                _, texts = await self._sanitize_genai_candidates(
+                    response, ma_state, observe_only=(mode == "observe_only")
                 )
-            raise
+            except HTTPException as exc:
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.model_armor.verdict", str(ma_state.get("response_verdict") or "BLOCKED"))
+                        span.set_attribute("agy.model_armor.response_ms", float(ma_state.get("response_ms") or 0.0))
+                    except Exception:
+                        pass
+                if exc.status_code == 400 and ma_state.get("response_verdict") == "BLOCKED":
+                    await self._emit_blocked_audit(
+                        user_api_key_dict=user_api_key_dict,
+                        data=data if isinstance(data, dict) else {},
+                        stage="response",
+                        matched_filters=list(ma_state.get("matched_filters") or []),
+                        sanitized_prompt=list(ma_state.get("sanitized_prompt") or []),
+                    )
+                raise
+            if span is not None:
+                try:
+                    span.set_attribute("agy.model_armor.verdict", str(ma_state.get("response_verdict") or "PASS"))
+                    span.set_attribute("agy.model_armor.response_ms", float(ma_state.get("response_ms") or 0.0))
+                    if ma_state.get("matched_filters"):
+                        span.set_attribute(
+                            "agy.model_armor.findings",
+                            ",".join(str(f) for f in ma_state["matched_filters"]),
+                        )
+                except Exception:
+                    pass
         if texts:
             ma_state["sanitized_response"] = "".join(texts)
         return response
@@ -1243,9 +1726,35 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                 )
                 out_frame = f"{processed}\n\n"
                 yield out_frame.encode("utf-8") if emit_bytes else out_frame
+        except HTTPException as exc:
+            if exc.status_code == 400 and ma_state.get("response_verdict") == "BLOCKED":
+                await self._emit_blocked_audit(
+                    user_api_key_dict=user_api_key_dict,
+                    data=req_data,
+                    stage="response",
+                    matched_filters=list(ma_state.get("matched_filters") or []),
+                    sanitized_prompt=list(ma_state.get("sanitized_prompt") or []),
+                )
+            raise
         finally:
             if ma_state.get("sanitized_response_chunks"):
                 ma_state["sanitized_response"] = "".join(ma_state["sanitized_response_chunks"])
+            if float(ma_state.get("response_ms") or 0.0) > 0.0:
+                with _otel_span(
+                    "agy.model_armor.response",
+                    req_data,
+                    {
+                        "agy.model_armor.mode": mode,
+                        "agy.model_armor.streaming": True,
+                        "agy.model_armor.verdict": str(ma_state.get("response_verdict") or "PASS"),
+                        "agy.model_armor.response_ms": float(ma_state.get("response_ms") or 0.0),
+                        "agy.model_armor.findings": ",".join(
+                            str(f) for f in (ma_state.get("matched_filters") or [])
+                        )
+                        or None,
+                    },
+                ):
+                    pass
 
 
 class HierarchicalBudgetCallback(CustomLogger):
@@ -1279,10 +1788,56 @@ class HierarchicalBudgetCallback(CustomLogger):
         )  # Align with 60m streaming timeout
         self._config_cache_ttl_sec: float = DEFAULT_CONFIG_CACHE_TTL_SEC
         self._model_cache: Dict[str, Tuple[float, Optional[Dict[str, str]]]] = {}
+        self._allowlist_cache: Dict[str, Tuple[float, Optional[Set[str]]]] = {}
         self._ops_cache: Optional[Tuple[float, Dict[str, str]]] = None
         self._bg_tasks: Set[asyncio.Task[Any]] = set()
         self._webhook_client: Any = None
         self._webhook_lock = asyncio.Lock()
+
+    async def _get_scope_allowed_models(self, policy_key: str) -> Optional[Set[str]]:
+        """Read `allowed_models_json` from a Redis policy hash (15s TTL). None = inherit all."""
+        now_mono = time.monotonic()
+        cached = self._allowlist_cache.get(policy_key)
+        if cached is not None and now_mono < cached[0]:
+            return cached[1]
+        try:
+            r = await self._get_redis()
+            hget_fn = getattr(r, "hget", None)
+            if not callable(hget_fn):
+                return None
+            raw = await hget_fn(policy_key, "allowed_models_json")
+            allowed: Optional[Set[str]] = None
+            if isinstance(raw, str) and raw.strip():
+                parsed = json.loads(raw)
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    normalized = {
+                        _normalize_model_id(item)
+                        for item in parsed
+                        if _normalize_model_id(item)
+                    }
+                    if normalized:
+                        allowed = normalized
+            self._allowlist_cache[policy_key] = (now_mono + self._config_cache_ttl_sec, allowed)
+            return allowed
+        except Exception as exc:
+            logger.debug("Optional Redis allowlist read failed for %s: %s", policy_key, exc)
+            return cached[1] if cached is not None else None
+
+    async def _get_effective_allowed_models(self, hierarchy: Dict[str, str]) -> Optional[Set[str]]:
+        """Compute strict intersection of non-empty allowedModelIds across org -> bu -> team -> user."""
+        policy_keys = [
+            f"agy:policy:org:{hierarchy['org_id']}",
+            f"agy:policy:bu:{hierarchy['bu_id']}",
+            f"agy:policy:team:{hierarchy['team_id']}",
+            f"agy:policy:user:{hierarchy['user_id']}",
+        ]
+        effective: Optional[Set[str]] = None
+        for pkey in policy_keys:
+            scope_allowed = await self._get_scope_allowed_models(pkey)
+            if scope_allowed is None:
+                continue
+            effective = set(scope_allowed) if effective is None else (effective & scope_allowed)
+        return effective
 
     async def _get_model_config(self, model_id: str) -> Optional[Dict[str, str]]:
         """Read live model config hash `agy:model:<model_id>` with 15s TTL in-memory cache."""
@@ -1398,12 +1953,14 @@ class HierarchicalBudgetCallback(CustomLogger):
         ops_cfg: Dict[str, str],
         now_utc: dt.datetime,
         action: str = "ALLOW",
+        org_tz: Optional[dt.tzinfo] = None,
     ) -> None:
         if not alerts_csv:
             return
 
-        day = now_utc.strftime("%Y-%m-%d")
-        month = now_utc.strftime("%Y-%m")
+        local_dt = now_utc.astimezone(org_tz) if org_tz is not None else now_utc
+        day = local_dt.strftime("%Y-%m-%d")
+        month = local_dt.strftime("%Y-%m")
         scope_meta = {
             "user_daily": (
                 hierarchy["user_id"],
@@ -1547,8 +2104,16 @@ class HierarchicalBudgetCallback(CustomLogger):
         triggered_scope: str,
         hierarchy: Dict[str, str],
         model_cfg: Optional[Dict[str, str]],
+        effective_allowed: Optional[Set[str]] = None,
     ) -> Optional[str]:
-        """Resolve 90% downgrade target honoring policy map override, live Redis model config, and fallback map."""
+        """Resolve 90% downgrade target honoring policy map override, live Redis model config, fallback map, and scope allowlist."""
+        def _is_permitted(candidate: Optional[str]) -> bool:
+            if not candidate or candidate == requested_model:
+                return False
+            if effective_allowed is not None and candidate not in effective_allowed:
+                return False
+            return True
+
         # 1. Check triggered scope policy hash for an explicit downgrade_map_json override
         policy_suffix_map = {
             "user_daily": f"user:{hierarchy['user_id']}",
@@ -1569,7 +2134,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         if isinstance(parsed_map, dict) and requested_model in parsed_map:
                             candidate = _normalize_model_id(parsed_map[requested_model])
                             default_target = DEFAULT_DOWNGRADE_MAP.get(requested_model)
-                            if candidate and candidate != requested_model and candidate != default_target:
+                            if _is_permitted(candidate) and candidate != default_target:
                                 return candidate
             except Exception:
                 pass
@@ -1580,7 +2145,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             if not raw_target:
                 return None
             target = _normalize_model_id(raw_target)
-            if target and target != requested_model:
+            if _is_permitted(target):
                 target_cfg = await self._get_model_config(target)
                 if target_cfg and str(target_cfg.get("enabled", "true")).strip().lower() == "false":
                     return None
@@ -1589,7 +2154,7 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         # 3. Fallback static downgrade map
         fallback = DEFAULT_DOWNGRADE_MAP.get(requested_model)
-        if fallback and fallback != requested_model:
+        if _is_permitted(fallback):
             return fallback
         return None
 
@@ -1794,6 +2359,86 @@ class HierarchicalBudgetCallback(CustomLogger):
             except Exception as exc:
                 logger.warning("Failed to publish budget threshold alert to Pub/Sub: %s", exc)
 
+    async def _emit_policy_rejection_telemetry(
+        self,
+        *,
+        request_id: str,
+        trace_id: str,
+        span_id: str,
+        hierarchy: Dict[str, str],
+        requested_model: str,
+        triggered_scope: str,
+        http_status: int,
+        error_code: str,
+        client_surface: str,
+        auth_method: str,
+        latency_ms: int = 0,
+        budget_check_ms: Optional[int] = None,
+        model_armor_ms: Optional[int] = None,
+        budget_action: str = "BLOCK",
+        message: str = "Gateway policy rejected request",
+    ) -> None:
+        """Emit structured log + non-fatal BigQuery FinOps row on 403/429/503 pre-call blocks."""
+        _log_structured(
+            "ERROR" if http_status >= 500 else "WARNING",
+            message,
+            trace_id=trace_id,
+            span_id=span_id,
+            request_id=request_id,
+            user_email=hierarchy["user_email"],
+            bu_id=hierarchy["bu_id"],
+            team_id=hierarchy["team_id"],
+            auth_method=auth_method,
+            requested_model=requested_model,
+            served_model=requested_model,
+            budget_action=budget_action,
+            triggered_scope=triggered_scope,
+            http_status=http_status,
+            error_code=error_code,
+            latency_ms=latency_ms,
+            budget_check_ms=budget_check_ms,
+            model_armor_ms=model_armor_ms,
+        )
+        if not self._bq_client or not self._bq_finops_table:
+            return
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(
+                None,
+                lambda: self._emit_finops_row(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    served_model=requested_model,
+                    budget_action=budget_action,
+                    triggered_scope=triggered_scope,
+                    tokens=(0, 0, 0, 0),
+                    cost_usd=0.0,
+                    latency_ms=latency_ms,
+                    http_status=http_status,
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    error_code=error_code,
+                    budget_check_ms=budget_check_ms,
+                    model_armor_ms=model_armor_ms,
+                ),
+            )
+        except Exception as exc:
+            logger.warning(
+                "Non-fatal BigQuery FinOps insert error on %s path: %s", error_code, exc
+            )
+
+    @staticmethod
+    def _extract_model_armor_ms(container: Any) -> Optional[int]:
+        ma_state = _lookup_metadata_key(container, "_agy_model_armor")
+        if not isinstance(ma_state, dict):
+            return None
+        total = float(ma_state.get("prompt_ms") or 0.0) + float(
+            ma_state.get("response_ms") or 0.0
+        )
+        return int(round(total)) if total > 0 else None
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: Any,
@@ -1805,167 +2450,318 @@ class HierarchicalBudgetCallback(CustomLogger):
         hierarchy = self._extract_hierarchy(user_api_key_dict)
         now_utc = dt.datetime.now(dt.timezone.utc)
         requested_model = _extract_requested_model(data, default="gemini-4-hydrogen")
-
-        # Live Redis model enablement check (fail-closed HTTP 403 when disabled by enterprise policy)
-        model_cfg = await self._get_model_config(requested_model)
-        if model_cfg is not None and str(model_cfg.get("enabled", "true")).strip().lower() == "false":
-            raise HTTPException(
-                status_code=403,
-                detail=f"Model '{requested_model}' is disabled by enterprise policy",
-            )
-
-        # Live Redis Ops guardrail settings (15s TTL cached)
-        ops_cfg = await self._get_ops_settings()
-        # Real-time Phase 1 ("Testing / POC Only") kill-switch: blocks static Phase 1 keys
-        # immediately while leaving mTLS workstation certs, Phase 2 loopback keys, and ops probes untouched.
-        allow_phase1_static_keys = (
-            str(ops_cfg.get("allow_phase1_static_keys", "true")).strip().lower() != "false"
-        )
-        if self._extract_auth_phase(user_api_key_dict) == "phase1_portal" and not allow_phase1_static_keys:
-            raise HTTPException(
-                status_code=403,
-                detail=(
-                    "Phase 1 static API keys (Testing / POC Only) are disabled by organization policy. "
-                    "Use corporate mTLS workstation certificates managed by IT."
-                ),
-            )
-        if "fail_closed_on_redis_error" in ops_cfg:
-            fail_closed = str(ops_cfg["fail_closed_on_redis_error"]).strip().lower() != "false"
-        else:
-            fail_closed = not self._fail_open
-        auto_downgrade_enabled = (
-            str(ops_cfg.get("auto_downgrade_enabled", "true")).strip().lower() != "false"
-        )
-
-        org_tz_name = str(ops_cfg.get("default_reset_timezone", "UTC") or "UTC").strip()
-        org_tz = _resolve_org_tz(org_tz_name)
-        keys, labels, tags = self._build_scope_keys(hierarchy, now_utc, org_tz)
         request_id = str(uuid.uuid4())
-
-        try:
-            result = await self._eval_lua(
-                keys,
-                [
-                    "CHECK_AND_RESERVE",
-                    str(self._est_reservation_micro_usd),
-                    str(int(time.time())),
-                    "agy:alerted",
-                    *labels,
-                    *tags,
-                    request_id,
-                    str(self._reservation_ttl_sec),
-                ],
-            )
-            action, triggered_scope, highest_pct, alerts_csv = (
-                str(result[0]),
-                str(result[1]),
-                int(result[2]),
-                str(result[3]),
-            )
-        except Exception as exc:
-            logger.exception("Redis hierarchical budget check failed: %s", exc)
-            if fail_closed:
-                raise HTTPException(
-                    status_code=503,
-                    detail="Enterprise AI budget service temporarily unavailable (fail-closed).",
-                ) from exc
-            return data
-
-        # Fire deduplicated Pub/Sub notifications, push to Redis `agy:alerts:recent` & dispatch webhooks
-        self._publish_alerts_async(hierarchy, alerts_csv, requested_model)
-        if alerts_csv:
-            await self._record_alerts_and_dispatch_webhooks(
-                hierarchy=hierarchy,
-                alerts_csv=alerts_csv,
-                highest_pct=highest_pct,
-                requested_model=requested_model,
-                ops_cfg=ops_cfg,
-                now_utc=now_utc,
-                action=action,
-            )
-
-        trace_id = str(_lookup_metadata_key(data, "trace_id") or f"tr-{uuid.uuid4().hex[:16]}")
+        trace_id, span_id = _extract_trace_context(data)
         client_surface = _extract_client_surface(data)
+        client_ip_hash = _extract_client_ip_hash(data)
+        auth_method = _extract_auth_method(user_api_key_dict)
+        ma_prompt_ms = self._extract_model_armor_ms(data)
+        budget_t0 = time.monotonic()
 
-        if action == "BLOCK":
-            loop = asyncio.get_running_loop()
-            try:
-                await loop.run_in_executor(
-                    None,
-                    lambda: self._emit_finops_row(
-                        request_id=request_id,
-                        trace_id=trace_id,
-                        hierarchy=hierarchy,
-                        requested_model=requested_model,
-                        served_model=requested_model,
-                        budget_action="BLOCK",
-                        triggered_scope=triggered_scope,
-                        tokens=(0, 0, 0, 0),
-                        cost_usd=0.0,
-                        latency_ms=0,
-                        http_status=429,
-                        client_surface=client_surface,
+        with _otel_span(
+            "agy.budget.check",
+            data,
+            {
+                "agy.org_id": hierarchy["org_id"],
+                "agy.bu_id": hierarchy["bu_id"],
+                "agy.team_id": hierarchy["team_id"],
+                "agy.user_email": hierarchy["user_email"],
+                "agy.auth_method": auth_method,
+                "agy.requested_model": requested_model,
+                "agy.client_surface": client_surface,
+            },
+        ) as span:
+            # 1. Live Redis model enablement check (fail-closed HTTP 403 when disabled by enterprise policy)
+            model_cfg = await self._get_model_config(requested_model)
+            if (
+                model_cfg is not None
+                and str(model_cfg.get("enabled", "true")).strip().lower() == "false"
+            ):
+                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.error_code", "MODEL_DISABLED")
+                        span.set_attribute("agy.budget.action", "BLOCK")
+                    except Exception:
+                        pass
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    triggered_scope="model_catalog",
+                    http_status=403,
+                    error_code="MODEL_DISABLED",
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    message=f"Blocked disabled model '{requested_model}'",
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Model '{requested_model}' is disabled by enterprise policy",
+                )
+
+            # 2. Live Redis Ops guardrail settings (15s TTL cached)
+            ops_cfg = await self._get_ops_settings()
+            # Real-time Phase 1 ("Testing / POC Only") kill-switch: blocks static Phase 1 keys
+            # immediately while leaving mTLS workstation certs, Phase 2 loopback keys, and ops probes untouched.
+            allow_phase1_static_keys = (
+                str(ops_cfg.get("allow_phase1_static_keys", "true")).strip().lower() != "false"
+            )
+            if (
+                self._extract_auth_phase(user_api_key_dict) == "phase1_portal"
+                and not allow_phase1_static_keys
+            ):
+                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.error_code", "PHASE1_STATIC_KEYS_DISABLED")
+                        span.set_attribute("agy.budget.action", "BLOCK")
+                    except Exception:
+                        pass
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    triggered_scope="auth_policy",
+                    http_status=403,
+                    error_code="PHASE1_STATIC_KEYS_DISABLED",
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    message="Blocked Phase 1 static key (kill-switch active)",
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Phase 1 static API keys (Testing / POC Only) are disabled by organization policy. "
+                        "Use corporate mTLS workstation certificates managed by IT."
                     ),
                 )
-            except Exception as exc:
-                logger.warning("Non-fatal BigQuery FinOps insert error on BLOCK path: %s", exc)
 
-            raise HTTPException(
-                status_code=429,
-                detail=(
-                    f"Enterprise AI budget exhausted at scope '{triggered_scope}' "
-                    f"({highest_pct}% used). Request a temporary top-up at "
-                    f"{self._portal_topup_url()}"
-                ),
-            )
+            # 3. Per-scope model allowlist enforcement (strict intersection: org ∩ bu ∩ team ∩ user)
+            effective_allowed = await self._get_effective_allowed_models(hierarchy)
+            if effective_allowed is not None and requested_model not in effective_allowed:
+                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.error_code", "MODEL_NOT_ALLOWED_FOR_SCOPE")
+                        span.set_attribute("agy.budget.action", "BLOCK")
+                    except Exception:
+                        pass
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
+                    requested_model=requested_model,
+                    triggered_scope="model_allowlist",
+                    http_status=403,
+                    error_code="MODEL_NOT_ALLOWED_FOR_SCOPE",
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    message=f"Model '{requested_model}' denied by scope allowlist",
+                )
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        f"Model '{requested_model}' is not permitted by your "
+                        "organization/BU/team model allowlist."
+                    ),
+                )
 
-        served_model = requested_model
-        effective_action = action
-        if action == "DOWNGRADE":
-            if not auto_downgrade_enabled:
-                effective_action = "ALLOW"
-                logger.info(
-                    "Auto-downgrade disabled via agy:ops:settings; allowing %s for %s (%s=%d%%)",
-                    requested_model,
-                    hierarchy["user_email"],
-                    triggered_scope,
-                    highest_pct,
+            if "fail_closed_on_redis_error" in ops_cfg:
+                fail_closed = (
+                    str(ops_cfg["fail_closed_on_redis_error"]).strip().lower() != "false"
                 )
             else:
-                downgrade_target = await self._resolve_live_downgrade_target(
+                fail_closed = not self._fail_open
+            auto_downgrade_enabled = (
+                str(ops_cfg.get("auto_downgrade_enabled", "true")).strip().lower() != "false"
+            )
+
+            org_tz_name = str(ops_cfg.get("default_reset_timezone", "UTC") or "UTC").strip()
+            org_tz = _resolve_org_tz(org_tz_name)
+            keys, labels, tags = self._build_scope_keys(hierarchy, now_utc, org_tz)
+
+            try:
+                result = await self._eval_lua(
+                    keys,
+                    [
+                        "CHECK_AND_RESERVE",
+                        str(self._est_reservation_micro_usd),
+                        str(int(time.time())),
+                        "agy:alerted",
+                        *labels,
+                        *tags,
+                        request_id,
+                        str(self._reservation_ttl_sec),
+                    ],
+                )
+                action, triggered_scope, highest_pct, alerts_csv = (
+                    str(result[0]),
+                    str(result[1]),
+                    int(result[2]),
+                    str(result[3]),
+                )
+            except Exception as exc:
+                check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+                logger.exception("Redis hierarchical budget check failed: %s", exc)
+                if fail_closed:
+                    if span is not None:
+                        try:
+                            span.set_attribute("agy.error_code", "REDIS_UNAVAILABLE")
+                        except Exception:
+                            pass
+                    await self._emit_policy_rejection_telemetry(
+                        request_id=request_id,
+                        trace_id=trace_id,
+                        span_id=span_id,
+                        hierarchy=hierarchy,
+                        requested_model=requested_model,
+                        triggered_scope="redis_budget",
+                        http_status=503,
+                        error_code="REDIS_UNAVAILABLE",
+                        client_surface=client_surface,
+                        auth_method=auth_method,
+                        latency_ms=check_ms + (ma_prompt_ms or 0),
+                        budget_check_ms=check_ms,
+                        model_armor_ms=ma_prompt_ms,
+                        message="Redis budget service unavailable (fail-closed)",
+                    )
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Enterprise AI budget service temporarily unavailable (fail-closed).",
+                    ) from exc
+                return data
+
+            budget_check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
+
+            # Fire deduplicated Pub/Sub notifications, push to Redis `agy:alerts:recent` & dispatch webhooks
+            self._publish_alerts_async(hierarchy, alerts_csv, requested_model)
+            if alerts_csv:
+                await self._record_alerts_and_dispatch_webhooks(
+                    hierarchy=hierarchy,
+                    alerts_csv=alerts_csv,
+                    highest_pct=highest_pct,
+                    requested_model=requested_model,
+                    ops_cfg=ops_cfg,
+                    now_utc=now_utc,
+                    action=action,
+                    org_tz=org_tz,
+                )
+
+            if action == "BLOCK":
+                if span is not None:
+                    try:
+                        span.set_attribute("agy.budget.action", "BLOCK")
+                        span.set_attribute("agy.budget.triggered_scope", triggered_scope)
+                        span.set_attribute("agy.budget.highest_pct", highest_pct)
+                        span.set_attribute("agy.budget.check_ms", budget_check_ms)
+                        span.set_attribute("agy.error_code", "BUDGET_EXCEEDED")
+                    except Exception:
+                        pass
+                await self._emit_policy_rejection_telemetry(
+                    request_id=request_id,
+                    trace_id=trace_id,
+                    span_id=span_id,
+                    hierarchy=hierarchy,
                     requested_model=requested_model,
                     triggered_scope=triggered_scope,
-                    hierarchy=hierarchy,
-                    model_cfg=model_cfg,
+                    http_status=429,
+                    error_code="BUDGET_EXCEEDED",
+                    client_surface=client_surface,
+                    auth_method=auth_method,
+                    latency_ms=budget_check_ms + (ma_prompt_ms or 0),
+                    budget_check_ms=budget_check_ms,
+                    model_armor_ms=ma_prompt_ms,
+                    budget_action="BLOCK",
+                    message=f"Budget exceeded at scope '{triggered_scope}' ({highest_pct}%)",
                 )
-                if downgrade_target:
-                    served_model = downgrade_target
-                    data["model"] = served_model
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        f"Enterprise AI budget exhausted at scope '{triggered_scope}' "
+                        f"({highest_pct}% used). Request a temporary top-up at "
+                        f"{self._portal_topup_url()}"
+                    ),
+                )
+
+            served_model = requested_model
+            effective_action = action
+            if action == "DOWNGRADE":
+                if not auto_downgrade_enabled:
+                    effective_action = "ALLOW"
                     logger.info(
-                        "Downgraded request %s for %s (%s=%d%%): %s -> %s",
-                        request_id,
+                        "Auto-downgrade disabled via agy:ops:settings; allowing %s for %s (%s=%d%%)",
+                        requested_model,
                         hierarchy["user_email"],
                         triggered_scope,
                         highest_pct,
-                        requested_model,
-                        served_model,
                     )
+                else:
+                    downgrade_target = await self._resolve_live_downgrade_target(
+                        requested_model=requested_model,
+                        triggered_scope=triggered_scope,
+                        hierarchy=hierarchy,
+                        model_cfg=model_cfg,
+                        effective_allowed=effective_allowed,
+                    )
+                    if downgrade_target:
+                        served_model = downgrade_target
+                        data["model"] = served_model
+                        logger.info(
+                            "Downgraded request %s for %s (%s=%d%%): %s -> %s",
+                            request_id,
+                            hierarchy["user_email"],
+                            triggered_scope,
+                            highest_pct,
+                            requested_model,
+                            served_model,
+                        )
+
+            if span is not None:
+                try:
+                    span.set_attribute("agy.budget.action", effective_action)
+                    span.set_attribute("agy.budget.triggered_scope", triggered_scope)
+                    span.set_attribute("agy.budget.highest_pct", highest_pct)
+                    span.set_attribute("agy.budget.check_ms", budget_check_ms)
+                    span.set_attribute("agy.served_model", served_model)
+                except Exception:
+                    pass
 
         # Attach tracking state in metadata for post-call settlement & headers
         ctx = {
             "request_id": request_id,
             "trace_id": trace_id,
+            "span_id": span_id,
             "hierarchy": hierarchy,
             "requested_model": requested_model,
             "served_model": served_model,
             "budget_action": effective_action,
             "triggered_scope": triggered_scope,
             "client_surface": client_surface,
+            "client_ip_hash": client_ip_hash,
+            "auth_method": auth_method,
+            "budget_check_ms": budget_check_ms,
+            "ttft_ms": None,
             "reserved_micro_usd": self._est_reservation_micro_usd,
             "started_at_ms": int(time.time() * 1000),
             "now_iso": now_utc.isoformat(),
             "org_tz": org_tz_name,
             "_settled": False,
+            "_finops_emitted": False,
         }
         _sync_metadata_key(data, "_agy_ctx", ctx)
         return data
@@ -1977,20 +2773,63 @@ class HierarchicalBudgetCallback(CustomLogger):
         request_data: Dict[str, Any],
         **kwargs: Any,
     ) -> AsyncGenerator[Any, None]:
-        """Release Redis inflight budget reservation immediately if a client cancels/disconnects mid-SSE stream."""
+        """Track TTFT on first chunk and settle + audit immediately if client disconnects mid-SSE stream."""
         completed_normally = False
+        caught_exc: Optional[BaseException] = None
+        ctx = _lookup_metadata_key(request_data, "_agy_ctx")
         try:
             async for chunk in response:
+                if isinstance(ctx, dict) and ctx.get("ttft_ms") is None:
+                    ctx["ttft_ms"] = max(
+                        int(time.time() * 1000) - int(ctx.get("started_at_ms") or 0), 0
+                    )
                 yield chunk
             completed_normally = True
+        except BaseException as exc:
+            caught_exc = exc
+            raise
         finally:
             if not completed_normally:
-                ctx = _lookup_metadata_key(request_data, "_agy_ctx")
-                if isinstance(ctx, dict) and ctx and not ctx.get("_settled"):
-                    try:
-                        await asyncio.shield(self._settle_once(ctx, actual_micro_usd=0))
-                    except Exception:
-                        pass
+                ctx_now = _lookup_metadata_key(request_data, "_agy_ctx")
+                if isinstance(ctx_now, dict) and ctx_now:
+                    if not ctx_now.get("_settled"):
+                        try:
+                            await asyncio.shield(self._settle_once(ctx_now, actual_micro_usd=0))
+                        except Exception:
+                            pass
+                    is_client_disconnect = caught_exc is None or isinstance(
+                        caught_exc, (GeneratorExit, asyncio.CancelledError)
+                    )
+                    if is_client_disconnect and not ctx_now.get("_finops_emitted"):
+                        ctx_now["_finops_emitted"] = True
+                        latency_ms = max(
+                            int(time.time() * 1000) - int(ctx_now.get("started_at_ms") or 0), 0
+                        )
+                        ma_ms = self._extract_model_armor_ms(request_data)
+                        try:
+                            await asyncio.shield(
+                                self._emit_policy_rejection_telemetry(
+                                    request_id=str(ctx_now.get("request_id") or ""),
+                                    trace_id=str(ctx_now.get("trace_id") or ""),
+                                    span_id=str(ctx_now.get("span_id") or ""),
+                                    hierarchy=ctx_now["hierarchy"],
+                                    requested_model=str(ctx_now.get("requested_model") or ""),
+                                    triggered_scope=str(ctx_now.get("triggered_scope") or ""),
+                                    http_status=499,
+                                    error_code="CLIENT_DISCONNECTED",
+                                    client_surface=str(
+                                        ctx_now.get("client_surface") or "antigravity"
+                                    ),
+                                    auth_method=str(ctx_now.get("auth_method") or "virtual_key"),
+                                    latency_ms=latency_ms,
+                                    budget_check_ms=ctx_now.get("budget_check_ms"),
+                                    model_armor_ms=ma_ms,
+                                    budget_action=str(ctx_now.get("budget_action") or "ALLOW"),
+                                    message="Client disconnected mid-stream",
+                                )
+                            )
+                        except Exception:
+                            pass
 
     async def async_post_call_response_headers_hook(
         self,
@@ -2161,6 +3000,11 @@ class HierarchicalBudgetCallback(CustomLogger):
         latency_ms: int,
         http_status: int,
         client_surface: str = "antigravity",
+        auth_method: Optional[str] = None,
+        error_code: Optional[str] = None,
+        ttft_ms: Optional[int] = None,
+        budget_check_ms: Optional[int] = None,
+        model_armor_ms: Optional[int] = None,
     ) -> None:
         if not self._bq_client or not self._bq_finops_table:
             return
@@ -2175,6 +3019,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             "user_id": hierarchy["user_id"],
             "user_email": hierarchy["user_email"],
             "client_surface": client_surface or "antigravity",
+            "auth_method": auth_method,
             "requested_model": requested_model,
             "served_model": served_model,
             "budget_action": budget_action,
@@ -2185,7 +3030,11 @@ class HierarchicalBudgetCallback(CustomLogger):
             "thinking_tokens": think_tok,
             "estimated_usd": round(cost_usd, 6),
             "latency_ms": latency_ms,
+            "ttft_ms": ttft_ms,
+            "budget_check_ms": budget_check_ms,
+            "model_armor_ms": model_armor_ms,
             "http_status": http_status,
+            "error_code": error_code,
         }
         errors = self._bq_client.insert_rows_json(self._bq_finops_table, [row])
         if errors:
@@ -2201,10 +3050,13 @@ class HierarchicalBudgetCallback(CustomLogger):
         model_armor_verdict: str,
         redacted_prompt: Any,
         redacted_response: str,
+        client_ip_hash: Optional[str] = None,
+        detected_findings: Optional[List[str]] = None,
     ) -> None:
         """Persist ONLY Model Armor SDP-sanitized payloads to CMEK SOC BigQuery dataset."""
         if not self._bq_client or not self._bq_soc_table:
             return
+        findings_clean = [str(f) for f in (detected_findings or []) if str(f).strip()]
         row = {
             "event_ts": dt.datetime.now(dt.timezone.utc).isoformat(),
             "request_id": request_id,
@@ -2214,8 +3066,10 @@ class HierarchicalBudgetCallback(CustomLogger):
             "team_id": hierarchy["team_id"],
             "served_model": served_model,
             "model_armor_verdict": model_armor_verdict,
+            "detected_findings": json.dumps(findings_clean) if findings_clean else None,
             "redacted_prompt_json": json.dumps(redacted_prompt, default=str)[:65536],
             "redacted_response_text": str(redacted_response)[:65536],
+            "client_ip_hash": client_ip_hash,
         }
         errors = self._bq_client.insert_rows_json(self._bq_soc_table, [row])
         if errors:
@@ -2329,9 +3183,20 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         # Sink 1: Redis budget settlement (isolated from BigQuery sinks)
         await self._settle_once(ctx, cost_micro)
+        ctx["_finops_emitted"] = True
 
         latency_ms = max(int(time.time() * 1000) - int(ctx["started_at_ms"]), 0)
-        trace_id = str(_lookup_metadata_key(kwargs, "trace_id") or ctx.get("trace_id") or "")
+        trace_id = (
+            _normalize_trace_id(ctx.get("trace_id"))
+            or _normalize_trace_id(_lookup_metadata_key(kwargs, "trace_id"))
+            or _extract_trace_context(kwargs)[0]
+        )
+        span_id = str(ctx.get("span_id") or "")
+        auth_method = str(ctx.get("auth_method") or "virtual_key")
+        budget_check_ms = ctx.get("budget_check_ms")
+        ttft_ms = ctx.get("ttft_ms")
+        model_armor_ms = self._extract_model_armor_ms(kwargs)
+        client_ip_hash = ctx.get("client_ip_hash") or _extract_client_ip_hash(kwargs)
         loop = asyncio.get_running_loop()
 
         # Sink 2: Plane A — Metadata-only FinOps record
@@ -2351,6 +3216,10 @@ class HierarchicalBudgetCallback(CustomLogger):
                     latency_ms=latency_ms,
                     http_status=200,
                     client_surface=str(ctx.get("client_surface") or "antigravity"),
+                    auth_method=auth_method,
+                    ttft_ms=ttft_ms,
+                    budget_check_ms=budget_check_ms,
+                    model_armor_ms=model_armor_ms,
                 ),
             )
         except Exception as exc:
@@ -2358,8 +3227,10 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         # Sink 3: Plane B — SDP-sanitized SOC Prompt Audit record (NEVER store unredacted raw prompts)
         ma_state = _lookup_metadata_key(kwargs, "_agy_model_armor")
+        detected_findings: List[str] = []
         if isinstance(ma_state, dict):
             verdict = str(ma_state.get("verdict") or "PASS")
+            detected_findings = [str(f) for f in (ma_state.get("matched_filters") or []) if str(f).strip()]
             sanitized_messages = ma_state.get("sanitized_prompt") or []
             sanitized_text = str(ma_state.get("sanitized_response") or "")
             if not sanitized_text:
@@ -2376,6 +3247,34 @@ class HierarchicalBudgetCallback(CustomLogger):
                 sanitized_messages = ["[MODEL_ARMOR_DISABLED — raw prompt not logged]"]
                 sanitized_text = "[MODEL_ARMOR_DISABLED — raw response not logged]"
 
+        _log_structured(
+            "INFO",
+            "Gateway inference completed",
+            trace_id=trace_id,
+            span_id=span_id,
+            request_id=ctx["request_id"],
+            user_email=ctx["hierarchy"]["user_email"],
+            bu_id=ctx["hierarchy"]["bu_id"],
+            team_id=ctx["hierarchy"]["team_id"],
+            auth_method=auth_method,
+            requested_model=ctx["requested_model"],
+            served_model=served_model,
+            budget_action=ctx["budget_action"],
+            triggered_scope=ctx["triggered_scope"],
+            input_tokens=in_tok,
+            cached_input_tokens=cache_tok,
+            output_tokens=out_tok,
+            thinking_tokens=think_tok,
+            estimated_usd=round(cost_micro / MICRO_USD, 6),
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+            budget_check_ms=budget_check_ms,
+            model_armor_ms=model_armor_ms,
+            model_armor_verdict=verdict,
+            detected_findings=detected_findings or None,
+            http_status=200,
+        )
+
         try:
             await loop.run_in_executor(
                 None,
@@ -2387,6 +3286,8 @@ class HierarchicalBudgetCallback(CustomLogger):
                     model_armor_verdict=verdict,
                     redacted_prompt=sanitized_messages,
                     redacted_response=sanitized_text,
+                    client_ip_hash=client_ip_hash,
+                    detected_findings=detected_findings,
                 ),
             )
         except Exception as exc:
@@ -2399,6 +3300,75 @@ class HierarchicalBudgetCallback(CustomLogger):
             return
         # Always release inflight reservation on upstream error (idempotent)
         await self._settle_once(ctx, actual_micro_usd=0)
+
+        if ctx.get("_finops_emitted"):
+            return
+        ctx["_finops_emitted"] = True
+
+        exc = kwargs.get("exception") or kwargs.get("original_exception")
+        http_status, error_code = _extract_failure_status_and_code(exc, response_obj)
+        latency_ms = max(int(time.time() * 1000) - int(ctx.get("started_at_ms") or 0), 0)
+        trace_id = (
+            _normalize_trace_id(ctx.get("trace_id"))
+            or _normalize_trace_id(_lookup_metadata_key(kwargs, "trace_id"))
+            or _extract_trace_context(kwargs)[0]
+        )
+        span_id = str(ctx.get("span_id") or "")
+        auth_method = str(ctx.get("auth_method") or "virtual_key")
+        budget_check_ms = ctx.get("budget_check_ms")
+        ttft_ms = ctx.get("ttft_ms")
+        model_armor_ms = self._extract_model_armor_ms(kwargs)
+
+        _log_structured(
+            "ERROR" if http_status >= 500 else "WARNING",
+            "Gateway upstream request failed",
+            trace_id=trace_id,
+            span_id=span_id,
+            request_id=ctx["request_id"],
+            user_email=ctx["hierarchy"]["user_email"],
+            bu_id=ctx["hierarchy"]["bu_id"],
+            team_id=ctx["hierarchy"]["team_id"],
+            auth_method=auth_method,
+            requested_model=ctx["requested_model"],
+            served_model=ctx["served_model"],
+            budget_action=ctx["budget_action"],
+            triggered_scope=ctx["triggered_scope"],
+            latency_ms=latency_ms,
+            ttft_ms=ttft_ms,
+            budget_check_ms=budget_check_ms,
+            model_armor_ms=model_armor_ms,
+            http_status=http_status,
+            error_code=error_code,
+        )
+
+        if not self._bq_client or not self._bq_finops_table:
+            return
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(
+                None,
+                lambda: self._emit_finops_row(
+                    request_id=ctx["request_id"],
+                    trace_id=trace_id,
+                    hierarchy=ctx["hierarchy"],
+                    requested_model=ctx["requested_model"],
+                    served_model=ctx["served_model"],
+                    budget_action=ctx["budget_action"],
+                    triggered_scope=ctx["triggered_scope"],
+                    tokens=(0, 0, 0, 0),
+                    cost_usd=0.0,
+                    latency_ms=latency_ms,
+                    http_status=http_status,
+                    client_surface=str(ctx.get("client_surface") or "antigravity"),
+                    auth_method=auth_method,
+                    error_code=error_code,
+                    ttft_ms=ttft_ms,
+                    budget_check_ms=budget_check_ms,
+                    model_armor_ms=model_armor_ms,
+                ),
+            )
+        except Exception as bq_exc:
+            logger.warning("Non-fatal BigQuery FinOps insert error on failure path: %s", bq_exc)
 
 
 # Export singleton instances referenced by gateway/config.yaml

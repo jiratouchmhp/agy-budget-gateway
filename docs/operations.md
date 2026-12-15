@@ -7,6 +7,7 @@ Operational procedures for Platform Ops, FinOps, and SecOps teams running Antigr
 Governance operates across two complementary axes so you do not have to choose between financial spend caps and real-time burst protection:
 
 - **Financial spend caps (Redis Lua atomic engine):** Enforces micro-USD monthly caps across `org`, `bu`, `team`, and `user`, plus a personal **Daily Loop Cap** (`user_daily`) on `user` policies to halt runaway coding loops. Supports progressive thresholds (`70%` / `85%` alerts, `90%` auto-downgrade to `gemini-4-hydrogen`, `100%` fail-closed HTTP 429).
+- **Per-scope model allowlists (`allowedModelIds`):** Optional compliance allowlists on `org`, `bu`, `team`, and `user` policies sync to Redis (`allowed_models_json`) and enforce **strict intersection** (`Org ∩ BU ∩ Team ∩ User` — child scopes can only narrow parent allowlists). Disallowed requests fail closed at the Gateway with HTTP `403` (`MODEL_NOT_ALLOWED_FOR_SCOPE`), 90% auto-downgrade respects the effective intersection, and **Gateway → Guardrails & Settings → Workstation Auth & MDM** exports BU- or Team-scoped `admin_settings.json` (`GET /api/v1/ops/mdm-config/:phase?buId=...&teamId=...`) matching the same allowlist.
 - **Throughput & burst guardrails (LiteLLM OSS native):** Optional `tpmLimit` (tokens/min), `rpmLimit` (requests/min), and `maxParallelRequests` on `team` and `user` policies sync directly into LiteLLM OSS native Teams (`/team/new`, `/team/update`) and Virtual Keys (`/key/generate`, `/key/update`), where LiteLLM enforces Redis-backed rate limits natively.
 
 All policy rules persist in PostgreSQL (`agy_control_plane.budget_policies`), push immediately to Memorystore Redis (`agy:policy:*`), and synchronize team/key limits to LiteLLM OSS.
@@ -339,9 +340,20 @@ gcloud logging read \
   --limit=50
 ```
 
-### Cloud Trace deep links
+### Cloud Logging correlation, Cloud Trace waterfalls, and System Health
 
-In **Access → Audit & Traces**, click any FinOps or SOC event row to call `GET /api/v1/logs/traces/:traceId`. On Cloud Run, this returns `source: "bigquery"` and a `cloudTraceUrl` opening **Google Cloud Trace Explorer** to that trace ID. Spans cover Gateway latency, Redis Lua checks, Model Armor calls, and Vertex AI calls with no prompt or completion text (`turn_off_message_logging: true`).
+- **Live Cloud Trace & 100% Governance Sampling:** `agy-litellm-gateway-<env>` runs with `OTEL_TRACES_SAMPLER=always_on` (configurable via `gateway_otel_traces_sampler`), propagates incoming W3C `traceparent` and `X-Cloud-Trace-Context` headers, and emits real OpenTelemetry child spans (`agy.model_armor.prompt`, `agy.budget.check`, `agy.model_armor.response`) even on `429 BLOCK`, `90% DOWNGRADE`, `403`, and `400 Model Armor` requests.
+- **3-tier Trace Waterfall Drawer:** Clicking any row in **Access → Audit & Traces** calls `GET /api/v1/logs/traces/:traceId`, which enforces caller RBAC and loads:
+  1. **Live Google Cloud Trace API spans** (`source: "cloud_trace"`, requiring `roles/cloudtrace.user` on `agy-control-plane-sa-<env>`).
+  2. **Measured BigQuery stage spans** (`source: "bigquery_measured"`, using persisted `budget_check_ms`, `model_armor_ms`, `ttft_ms`, and `latency_ms`) if Cloud Trace has aged out.
+  3. **Legacy estimated fallback** (`source: "bigquery_estimated"`) explicitly labeled for pre-migration rows.
+  The drawer provides 1-click links to both **Google Cloud Trace Explorer** (`cloudTraceUrl`) and **Cloud Logging** (`cloudLoggingUrl`, pre-filtered by `trace="projects/<project>/traces/<traceId>"`).
+- **Correlated Structured JSON Logs:** Both `agy-litellm-gateway` and `agy-control-plane` emit structured Cloud Logging JSON with `severity`, `logging.googleapis.com/trace`, and `logging.googleapis.com/spanId` (suppressing noisy HTTP `200` `/healthz` probe logs on the Control Plane).
+- **SRE System Health & Active Keys Governance:**
+  - Open **Gateway → System Health** (`GET /api/v1/ops/health-summary`) for live dependency pings (PostgreSQL, Memorystore Redis, LiteLLM Gateway, BigQuery FinOps/SOC, Cloud Trace API, IdP Sync), 24h Gateway SLO metrics (`2xx` availability, p50/p95 latency & TTFT, stage overhead, `5xx`/`429`/`403`/`400` counts), and workstation auth readiness.
+  - Open **Access → Active Keys** (`GET /api/v1/keys`, `DELETE /api/v1/keys/:keyId`) to audit active/expiring-soon/revoked virtual keys across Phase 1 and Phase 2 and revoke individual keys with an admin audit record.
+  - Download the full filtered FinOps ledger (up to 25,000 rows, formula-escaped) via **Access → Audit & Traces → Export CSV** (`GET /api/v1/logs/finops/export.csv`).
+- **Cloud Monitoring SRE Alerts:** Terraform (`enable_monitoring_alerts = true`) provisions 4 Cloud Monitoring alert policies (Gateway `5xx` spike, Control Plane `5xx` spike, Pub/Sub DLQ backlog, and IdP Sync Job failure) routed to `alert_notification_email` (or `admin_user_email`).
 
 ## 5. Role Permission Matrix (RBAC)
 

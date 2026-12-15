@@ -17,6 +17,7 @@ import {
   recordAdminAudit,
   type AppServices,
 } from './context.js';
+import { isValidW3cTraceId } from '../services/cloudTraceClient.js';
 
 const AlertsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
@@ -31,45 +32,127 @@ function buildCloudTraceUrl(traceId: string, projectId: string | null): string {
   return projectId ? `${base}?project=${encodeURIComponent(projectId)}` : base;
 }
 
+function buildCloudLoggingUrl(traceId: string, projectId: string | null): string | null {
+  if (!traceId.trim()) return null;
+  if (projectId && isValidW3cTraceId(traceId)) {
+    const query = `trace="projects/${projectId}/traces/${traceId.trim().toLowerCase()}"`;
+    return `https://console.cloud.google.com/logs/query;query=${encodeURIComponent(query)}?project=${encodeURIComponent(projectId)}`;
+  }
+  const fallbackQuery = `jsonPayload.trace_id="${traceId.trim()}" OR jsonPayload.request_id="${traceId.trim()}"`;
+  const base = `https://console.cloud.google.com/logs/query;query=${encodeURIComponent(fallbackQuery)}`;
+  return projectId ? `${base}?project=${encodeURIComponent(projectId)}` : base;
+}
+
+function escapeCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  let str = String(value);
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
 function buildBigQueryTraceSpans(
   event: FinOpsEvent,
   socEvent: SocAuditEvent | null,
-): TraceSpan[] {
+): { spans: TraceSpan[]; source: 'bigquery_measured' | 'bigquery_estimated' } {
   const traceId = event.traceId || event.requestId;
   const prefix = `sp-bq-${event.requestId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12)}`;
-  const rootSpanId = `${prefix}-auth`;
-  const totalMs = Math.max(10, event.latencyMs || 10);
-  const authMs = Math.min(8, Math.max(2, Math.round(totalMs * 0.03)));
-  const budgetMs = Math.min(10, Math.max(2, Math.round(totalMs * 0.03)));
+  const rootSpanId = `${prefix}-gateway`;
+  const hasMeasuredStages =
+    event.budgetCheckMs !== null && event.budgetCheckMs !== undefined ||
+    event.modelArmorMs !== null && event.modelArmorMs !== undefined ||
+    event.ttftMs !== null && event.ttftMs !== undefined;
+  const source: 'bigquery_measured' | 'bigquery_estimated' = hasMeasuredStages
+    ? 'bigquery_measured'
+    : 'bigquery_estimated';
+
+  const totalMs = Math.max(1, event.latencyMs || 1);
+  const measuredBudget =
+    event.budgetCheckMs !== null && event.budgetCheckMs !== undefined
+      ? Math.max(0.5, event.budgetCheckMs)
+      : Math.min(10, Math.max(2, Math.round(totalMs * 0.03)));
+  const measuredArmor =
+    event.modelArmorMs !== null && event.modelArmorMs !== undefined
+      ? Math.max(0, event.modelArmorMs)
+      : event.httpStatus === 400
+        ? Math.max(4, totalMs - measuredBudget)
+        : Math.min(45, Math.max(8, Math.round(totalMs * 0.12)));
 
   const spans: TraceSpan[] = [
     {
       spanId: rootSpanId,
       traceId,
       parentSpanId: null,
-      name: 'gateway_auth',
+      name: 'agy.gateway.request',
       service: 'agy-litellm-gateway',
       startOffsetMs: 0,
-      durationMs: authMs,
-      status: 'ok',
+      durationMs: totalMs,
+      status:
+        event.httpStatus >= 400 || event.budgetAction === 'BLOCK'
+          ? 'error'
+          : event.budgetAction === 'DOWNGRADE'
+            ? 'warning'
+            : 'ok',
       attributes: {
         'enduser.id': event.userEmail,
         'agy.org_id': event.orgId,
         'agy.bu_id': event.buId,
         'agy.team_id': event.teamId,
         'agy.client_surface': event.clientSurface,
+        'agy.auth_method': event.authMethod ?? 'virtual_key',
+        'http.status_code': event.httpStatus,
+        ...(event.errorCode ? { 'agy.error_code': event.errorCode } : {}),
+        'agy.span_timing_source': source,
       },
     },
-    {
+  ];
+
+  let cursor = 0;
+
+  // Model Armor scan (pre-call runs before or alongside budget check)
+  const verdict = socEvent?.modelArmorVerdict ?? (event.httpStatus === 400 ? 'BLOCKED' : 'PASS');
+  const includeArmor =
+    event.modelArmorMs !== null && event.modelArmorMs !== undefined
+      ? event.modelArmorMs > 0 || verdict !== 'PASS'
+      : !(event.budgetAction === 'BLOCK' || event.httpStatus === 429 || event.httpStatus === 403);
+
+  if (includeArmor && measuredArmor > 0) {
+    spans.push({
+      spanId: `${prefix}-armor`,
+      traceId,
+      parentSpanId: rootSpanId,
+      name: 'agy.model_armor.scan',
+      service: 'gcp-model-armor',
+      startOffsetMs: cursor,
+      durationMs: Number(measuredArmor.toFixed(1)),
+      status: verdict === 'BLOCKED' ? 'error' : verdict === 'MASKED' ? 'warning' : 'ok',
+      attributes: {
+        'model_armor.verdict': verdict,
+        'model_armor.findings_count': socEvent?.detectedFindings.length ?? 0,
+        ...(socEvent?.detectedFindings.length
+          ? { 'model_armor.findings': socEvent.detectedFindings.join(',') }
+          : {}),
+      },
+    });
+    cursor += measuredArmor;
+  }
+
+  // Redis Budget Check & Policy Evaluation
+  if (!(event.httpStatus === 400 && String(event.triggeredScope ?? '') === 'model_armor_prompt')) {
+    spans.push({
       spanId: `${prefix}-budget`,
       traceId,
       parentSpanId: rootSpanId,
-      name: 'redis_budget_check',
+      name: 'agy.budget.check',
       service: 'budget-engine',
-      startOffsetMs: authMs,
-      durationMs: budgetMs,
+      startOffsetMs: Number(cursor.toFixed(1)),
+      durationMs: Number(measuredBudget.toFixed(1)),
       status:
-        event.budgetAction === 'BLOCK'
+        event.budgetAction === 'BLOCK' || event.httpStatus === 429 || event.httpStatus === 403
           ? 'error'
           : event.budgetAction === 'DOWNGRADE'
             ? 'warning'
@@ -79,49 +162,31 @@ function buildBigQueryTraceSpans(
         'budget.triggered_scope': event.triggeredScope ?? 'none',
         'llm.requested_model': event.requestedModel,
         'llm.served_model': event.servedModel,
+        ...(event.errorCode ? { 'agy.error_code': event.errorCode } : {}),
       },
-    },
-  ];
-
-  if (event.budgetAction === 'BLOCK' || event.httpStatus === 429) {
-    return spans;
+    });
+    cursor += measuredBudget;
   }
 
-  const remainingMs = Math.max(4, totalMs - authMs - budgetMs);
-  const armorMs =
-    event.httpStatus === 400
-      ? remainingMs
-      : Math.min(45, Math.max(8, Math.round(remainingMs * 0.12)));
-  const verdict = socEvent?.modelArmorVerdict ?? (event.httpStatus === 400 ? 'BLOCKED' : 'PASS');
-
-  spans.push({
-    spanId: `${prefix}-armor`,
-    traceId,
-    parentSpanId: rootSpanId,
-    name: 'model_armor_scan',
-    service: 'gcp-model-armor',
-    startOffsetMs: authMs + budgetMs,
-    durationMs: armorMs,
-    status: verdict === 'BLOCKED' ? 'error' : verdict === 'MASKED' ? 'warning' : 'ok',
-    attributes: {
-      'model_armor.verdict': verdict,
-      'model_armor.findings_count': socEvent?.detectedFindings.length ?? 0,
-    },
-  });
-
-  if (event.httpStatus === 400 && verdict === 'BLOCKED') {
-    return spans;
+  if (
+    event.budgetAction === 'BLOCK' ||
+    event.httpStatus === 429 ||
+    event.httpStatus === 403 ||
+    (event.httpStatus === 400 && verdict === 'BLOCKED')
+  ) {
+    return { spans, source };
   }
 
-  const streamMs = Math.max(4, totalMs - authMs - budgetMs - armorMs);
+  const streamMs = Math.max(1, totalMs - cursor);
+  const ttft = event.ttftMs !== null && event.ttftMs !== undefined ? event.ttftMs : null;
   spans.push({
     spanId: `${prefix}-stream`,
     traceId,
     parentSpanId: rootSpanId,
     name: 'vertex_ai_stream',
     service: 'vertex-model-garden',
-    startOffsetMs: authMs + budgetMs + armorMs,
-    durationMs: streamMs,
+    startOffsetMs: Number(cursor.toFixed(1)),
+    durationMs: Number(streamMs.toFixed(1)),
     status: event.httpStatus >= 400 ? 'error' : 'ok',
     attributes: {
       'http.status_code': event.httpStatus,
@@ -133,10 +198,12 @@ function buildBigQueryTraceSpans(
       'llm.output_tokens': event.outputTokens,
       'llm.thinking_tokens': event.thinkingTokens,
       'llm.estimated_usd': event.estimatedUsd,
+      ...(ttft !== null ? { 'llm.ttft_ms': ttft } : {}),
+      ...(event.errorCode ? { 'agy.error_code': event.errorCode } : {}),
     },
   });
 
-  return spans;
+  return { spans, source };
 }
 
 async function filterAlertsForUser(
@@ -267,6 +334,96 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     };
   });
 
+  // Plane A: Server-side full FinOps CSV Export (formula-safe, role-scoped, up to 25,000 rows)
+  app.get('/api/v1/logs/finops/export.csv', async (req, reply) => {
+    const query = parseOrReply(FinOpsLogsQuerySchema, req.query, reply);
+    if (!query) return;
+    const authUser = getAuthenticatedUser(req);
+    const effectiveFilter = {
+      ...query,
+      limit: 25_000,
+      maxLimit: 25_000,
+      offset: 0,
+      teamId: authUser?.role === 'team_manager' ? authUser.teamId : query.teamId,
+      buId:
+        authUser?.role === 'bu_admin'
+          ? authUser.buId
+          : authUser?.role === 'team_manager'
+            ? undefined
+            : query.buId,
+    };
+    const res = services.bqTelemetry.isFinOpsEnabled
+      ? await services.bqTelemetry.listFinOpsEvents(effectiveFilter)
+      : await services.repo.listFinOpsEvents(effectiveFilter);
+
+    const header = [
+      'event_ts',
+      'request_id',
+      'trace_id',
+      'org_id',
+      'bu_id',
+      'team_id',
+      'user_email',
+      'client_surface',
+      'auth_method',
+      'requested_model',
+      'served_model',
+      'budget_action',
+      'triggered_scope',
+      'input_tokens',
+      'cached_input_tokens',
+      'output_tokens',
+      'thinking_tokens',
+      'estimated_usd',
+      'cache_savings_usd',
+      'latency_ms',
+      'ttft_ms',
+      'budget_check_ms',
+      'model_armor_ms',
+      'http_status',
+      'error_code',
+    ];
+    const lines = [header.join(',')];
+    for (const ev of res.events) {
+      lines.push(
+        [
+          ev.eventTs,
+          ev.requestId,
+          ev.traceId,
+          ev.orgId,
+          ev.buId,
+          ev.teamId,
+          ev.userEmail,
+          ev.clientSurface,
+          ev.authMethod ?? '',
+          ev.requestedModel,
+          ev.servedModel,
+          ev.budgetAction,
+          ev.triggeredScope ?? '',
+          ev.inputTokens,
+          ev.cachedInputTokens,
+          ev.outputTokens,
+          ev.thinkingTokens,
+          ev.estimatedUsd.toFixed(6),
+          ev.cacheSavingsUsd.toFixed(6),
+          ev.latencyMs,
+          ev.ttftMs ?? '',
+          ev.budgetCheckMs ?? '',
+          ev.modelArmorMs ?? '',
+          ev.httpStatus,
+          ev.errorCode ?? '',
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      );
+    }
+
+    return reply
+      .header('Content-Type', 'text/csv; charset=utf-8')
+      .header('Content-Disposition', 'attachment; filename="agy-finops-ledger.csv"')
+      .send(`${lines.join('\n')}\n`);
+  });
+
   // Plane B: SOC Redacted Prompt & Response Audit (Model Armor SDP, paginated, bounded previews by default)
   app.get('/api/v1/logs/soc', async (req, reply) => {
     const query = parseOrReply(SocLogsQuerySchema, req.query, reply);
@@ -336,9 +493,15 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     };
   });
 
-  // OpenTelemetry Waterfall Spans by Trace ID (SQL + live BigQuery FinOps/SOC fallback, role-scoped)
+  // OpenTelemetry Waterfall Spans by Trace ID (3-tier: SQL -> Live Cloud Trace -> Measured/Estimated BigQuery, role-scoped)
   app.get<{ Params: { traceId: string } }>('/api/v1/logs/traces/:traceId', async (req, reply) => {
     const authUser = getAuthenticatedUser(req);
+    const projectId =
+      services.bqTelemetry.finopsProjectId ||
+      process.env.GCP_PROJECT_ID?.trim() ||
+      process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
+      null;
+
     const trace = await services.repo.getTraceById(req.params.traceId);
     if (trace) {
       if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
@@ -368,15 +531,15 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         totalDurationMs: Number(totalDurationMs.toFixed(1)),
         spans: trace.spans,
         source: 'sql',
-        cloudTraceUrl: services.bqTelemetry.finopsProjectId
-          ? buildCloudTraceUrl(trace.traceId, services.bqTelemetry.finopsProjectId)
-          : null,
+        cloudTraceUrl: projectId ? buildCloudTraceUrl(trace.traceId, projectId) : null,
+        cloudLoggingUrl: buildCloudLoggingUrl(trace.traceId, projectId),
       };
       return response;
     }
 
+    let bqEvent: FinOpsEvent | null = null;
     if (services.bqTelemetry.isFinOpsEnabled) {
-      const bqEvent = await services.bqTelemetry.getEventByTraceId(req.params.traceId);
+      bqEvent = await services.bqTelemetry.getEventByTraceId(req.params.traceId);
       if (bqEvent) {
         if (authUser?.role === 'team_manager' && bqEvent.teamId !== authUser.teamId) {
           return reply.code(403).send({
@@ -390,27 +553,58 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
             code: 'FORBIDDEN_BU_SCOPE',
           });
         }
-        const socEvent = services.bqTelemetry.isSocEnabled
-          ? await services.bqTelemetry
-              .getSocAuditByTraceId(bqEvent.traceId || req.params.traceId)
-              .catch(() => null)
-          : null;
-        const spans = buildBigQueryTraceSpans(bqEvent, socEvent);
-        const totalDurationMs = Math.max(
-          bqEvent.latencyMs,
-          spans.reduce((max, sp) => Math.max(max, sp.startOffsetMs + sp.durationMs), 0),
-        );
-        const resolvedTraceId = bqEvent.traceId || req.params.traceId;
+      }
+    }
+
+    const resolvedTraceId = bqEvent?.traceId || req.params.traceId;
+
+    // Tier 2: Fetch real OpenTelemetry spans from Google Cloud Trace API v1 when available
+    // (For team_manager/bu_admin, only after RBAC was verified via bqEvent above!)
+    const canQueryCloudTraceDirectly =
+      Boolean(bqEvent) ||
+      !authUser ||
+      authUser.role === 'org_admin' ||
+      authUser.role === 'finops_viewer';
+    if (projectId && canQueryCloudTraceDirectly && isValidW3cTraceId(resolvedTraceId)) {
+      const liveTrace = await services.cloudTraceClient
+        .getTrace(projectId, resolvedTraceId)
+        .catch(() => null);
+      if (liveTrace && liveTrace.spans.length > 0) {
         const response: TraceDetailResponse = {
-          traceId: resolvedTraceId,
-          requestId: bqEvent.requestId,
-          totalDurationMs: Number(totalDurationMs.toFixed(1)),
-          spans,
-          source: 'bigquery',
-          cloudTraceUrl: buildCloudTraceUrl(resolvedTraceId, services.bqTelemetry.finopsProjectId),
+          traceId: liveTrace.traceId,
+          requestId: bqEvent?.requestId ?? liveTrace.traceId,
+          totalDurationMs: liveTrace.totalDurationMs,
+          spans: liveTrace.spans,
+          source: 'cloud_trace',
+          cloudTraceUrl: buildCloudTraceUrl(liveTrace.traceId, projectId),
+          cloudLoggingUrl: buildCloudLoggingUrl(liveTrace.traceId, projectId),
         };
         return response;
       }
+    }
+
+    // Tier 3: Fallback to BigQuery measured (or explicitly flagged legacy estimated) stage spans
+    if (bqEvent) {
+      const socEvent = services.bqTelemetry.isSocEnabled
+        ? await services.bqTelemetry
+            .getSocAuditByTraceId(resolvedTraceId)
+            .catch(() => null)
+        : null;
+      const { spans, source } = buildBigQueryTraceSpans(bqEvent, socEvent);
+      const totalDurationMs = Math.max(
+        bqEvent.latencyMs,
+        spans.reduce((max, sp) => Math.max(max, sp.startOffsetMs + sp.durationMs), 0),
+      );
+      const response: TraceDetailResponse = {
+        traceId: resolvedTraceId,
+        requestId: bqEvent.requestId,
+        totalDurationMs: Number(totalDurationMs.toFixed(1)),
+        spans,
+        source,
+        cloudTraceUrl: buildCloudTraceUrl(resolvedTraceId, projectId),
+        cloudLoggingUrl: buildCloudLoggingUrl(resolvedTraceId, projectId),
+      };
+      return response;
     }
 
     return reply.code(404).send({ error: 'Trace not found', code: 'TRACE_NOT_FOUND' });

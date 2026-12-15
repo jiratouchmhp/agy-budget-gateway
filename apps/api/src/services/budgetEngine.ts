@@ -534,6 +534,10 @@ export class BudgetEngine {
       downgrade_pct: String(policy.downgradePct),
       hard_stop_pct: String(policy.hardStopPct),
       downgrade_map_json: JSON.stringify(policy.downgradeMap),
+      allowed_models_json:
+        policy.allowedModelIds && policy.allowedModelIds.length > 0
+          ? JSON.stringify(policy.allowedModelIds)
+          : '',
     });
     if (policy.scopeType === 'user') {
       const dailyKey = `agy:policy:user_daily:${policy.scopeId}`;

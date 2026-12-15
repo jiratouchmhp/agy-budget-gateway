@@ -982,6 +982,34 @@ fi
 echo ""
 
 # ------------------------------------------------------------------------------
+# Step 5b: Idempotent Additive BigQuery Telemetry Column Migration (Zero Downtime)
+# ------------------------------------------------------------------------------
+# Ensure existing BigQuery tables have additive tracing/observability columns
+# BEFORE Gateway Cloud Run rollout so streaming inserts never hit unknown-column errors.
+migrate_bq_additive_columns() {
+  local token
+  token="$(gcloud auth print-access-token --quiet 2>/dev/null || true)"
+  if [[ -z "${token}" ]]; then
+    return 0
+  fi
+  local bq_url="https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/queries"
+  local finops_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.inference_usage_events\` ADD COLUMN IF NOT EXISTS auth_method STRING, ADD COLUMN IF NOT EXISTS error_code STRING, ADD COLUMN IF NOT EXISTS ttft_ms INT64, ADD COLUMN IF NOT EXISTS budget_check_ms INT64, ADD COLUMN IF NOT EXISTS model_armor_ms INT64"
+  local soc_ddl="ALTER TABLE \`${PROJECT_ID}.ag_audit_prompts.prompt_audit_events\` ADD COLUMN IF NOT EXISTS detected_findings STRING"
+  for ddl in "${finops_ddl}" "${soc_ddl}"; do
+    local payload
+    payload="$(python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1], "useLegacySql": False, "location": sys.argv[2]}))' "${ddl}" "${REGION}" 2>/dev/null || true)"
+    if [[ -n "${payload}" ]]; then
+      curl -sS -o /dev/null -X POST "${bq_url}" \
+        -H "Authorization: Bearer ${token}" \
+        -H "Content-Type: application/json" \
+        -d "${payload}" || true
+    fi
+  done
+}
+echo "  Running idempotent additive BigQuery column check (if datasets already exist)..."
+migrate_bq_additive_columns
+
+# ------------------------------------------------------------------------------
 # Step 6: Terraform Validate, Plan & Apply
 # ------------------------------------------------------------------------------
 echo "==> [Step 6/${TOTAL_STEPS}] Running Terraform validate, plan & apply..."

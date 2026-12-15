@@ -248,6 +248,12 @@ variable "idp_provider" {
   type        = string
 }
 
+variable "gateway_otel_traces_sampler" {
+  description = "OpenTelemetry sampler configured on LiteLLM Gateway (always_on ensures 100% capture of governance traces including 429 BLOCK and 90% DOWNGRADE)."
+  type        = string
+  default     = "always_on"
+}
+
 variable "oidc_issuer_url" {
   description = "OIDC issuer URL for Entra ID, Google Cloud Identity, or Generic OIDC (Okta / Ping / Keycloak / Auth0)."
   type        = string

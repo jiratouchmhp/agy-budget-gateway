@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import type {
   AuthSessionResponse,
   BudgetStatus,
+  FinOpsStatusClass,
   OpsCapabilities,
   PortalWhoAmIResponse,
   ScopeType,
@@ -117,7 +118,8 @@ function readInitialRoute(): {
     return { mode, section: 'budgets', budgetsTab: 'approvals', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'gateway' || rawTab === 'models') {
-    const gt: GatewayTab = rawSub === 'console' || rawSub === 'ops' ? rawSub : 'models';
+    const gt: GatewayTab =
+      rawSub === 'console' || rawSub === 'health' || rawSub === 'ops' ? rawSub : 'models';
     return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: gt, accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'simulator' || rawTab === 'console') {
@@ -127,7 +129,8 @@ function readInitialRoute(): {
     return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'ops', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'access' || rawTab === 'identity') {
-    const at: AccessTab = rawSub === 'audit' ? 'audit' : 'identity';
+    const at: AccessTab =
+      rawSub === 'audit' || rawSub === 'keys' ? rawSub : 'identity';
     return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: at, range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'audit') {
@@ -181,6 +184,9 @@ export function App() {
   const [accessTab, setAccessTab] = useState<AccessTab>(initial.accessTab);
   const [auditInitialPlane, setAuditInitialPlane] = useState<'finops' | 'soc' | 'alerts' | 'admin'>(
     'finops',
+  );
+  const [auditInitialStatusClass, setAuditInitialStatusClass] = useState<'' | FinOpsStatusClass>(
+    '',
   );
   const [sharedRange, setSharedRange] = useState<UsageTimeRange>(initial.range);
   const [sharedMonth, setSharedMonth] = useState<string | null>(initial.month);
@@ -495,6 +501,7 @@ export function App() {
     if (opts?.gatewayTab) setGatewayTab(opts.gatewayTab);
     if (opts?.accessTab) setAccessTab(opts.accessTab);
     if (opts?.auditPlane) setAuditInitialPlane(opts.auditPlane);
+    setAuditInitialStatusClass('');
     setMode('admin');
     setActiveSection(section);
   }
@@ -681,6 +688,16 @@ export function App() {
                       setBudgetsTab('approvals');
                       setActiveSection('budgets');
                     }}
+                    onJumpToAuditErrors={() => {
+                      setAccessTab('audit');
+                      setAuditInitialPlane('finops');
+                      setAuditInitialStatusClass('errors');
+                      setActiveSection('access');
+                    }}
+                    onJumpToActiveKeys={() => {
+                      setAccessTab('keys');
+                      setActiveSection('access');
+                    }}
                     onOpenOnboarding={handleOpenOnboarding}
                     onResetOnboarding={handleResetOnboarding}
                     onRefreshCapabilities={() => void loadBootContext(false)}
@@ -689,6 +706,7 @@ export function App() {
                   <AccessWorkspace
                     initialTab={accessTab}
                     initialAuditPlane={auditInitialPlane}
+                    initialAuditStatusClass={auditInitialStatusClass}
                     capabilities={capabilities}
                     userRole={userRole}
                     canViewIdentity={canViewIdentity}

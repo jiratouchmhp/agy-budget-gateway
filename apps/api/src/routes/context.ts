@@ -34,6 +34,7 @@ import type {
   ScopeSpendRollup,
 } from '../db/repository.js';
 import type { BigQueryTelemetryService } from '../services/bigqueryTelemetry.js';
+import type { CloudTraceClient } from '../services/cloudTraceClient.js';
 import {
   getUtcBillingMonth,
   getUtcDayStartIso,
@@ -52,6 +53,7 @@ export interface AppServices {
   idpDirectorySync: IdpDirectorySyncService;
   litellmClient: LiteLlmClient;
   bqTelemetry: BigQueryTelemetryService;
+  cloudTraceClient: CloudTraceClient;
   sessionSecret: string;
   oidcFetchImpl?: FetchImpl;
 }

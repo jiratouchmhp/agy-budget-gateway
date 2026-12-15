@@ -241,6 +241,8 @@ export interface BudgetPolicy {
   rpmLimit?: number | null;
   /** Optional LiteLLM OSS native concurrent SSE request cap (team & user scopes). */
   maxParallelRequests?: number | null;
+  /** Optional model allowlist for this scope (null/empty = inherit all org-enabled models). */
+  allowedModelIds?: string[] | null;
   updatedBy: string | null;
   updatedAt: string;
 }
@@ -261,6 +263,7 @@ export interface UpsertBudgetPolicyInput {
   tpmLimit?: number | null;
   rpmLimit?: number | null;
   maxParallelRequests?: number | null;
+  allowedModelIds?: string[] | null;
   updatedBy?: string;
 }
 
@@ -768,6 +771,8 @@ export interface AdminAuditEvent {
 // (g) Split-Plane Observability, Overview Stats & Live Gateway Simulation
 // ---------------------------------------------------------------------------
 
+export type FinOpsStatusClass = '2xx' | '400' | '403' | '429' | '5xx' | 'errors';
+
 /** Plane A: Metadata-only FinOps & chargeback event (strictly zero prompt/response bodies). */
 export interface FinOpsEvent {
   eventId: string;
@@ -795,6 +800,11 @@ export interface FinOpsEvent {
   cacheSavingsUsd: number;
   latencyMs: number;
   httpStatus: number;
+  authMethod?: string | null;
+  errorCode?: string | null;
+  ttftMs?: number | null;
+  budgetCheckMs?: number | null;
+  modelArmorMs?: number | null;
 }
 
 /** Plane B: SOC prompt & response audit record (CMEK restricted, Model Armor SDP redacted). */
@@ -833,7 +843,87 @@ export interface TraceDetailResponse {
   totalDurationMs: number;
   spans: TraceSpan[];
   cloudTraceUrl?: string | null;
-  source?: 'sql' | 'bigquery';
+  cloudLoggingUrl?: string | null;
+  source?: 'cloud_trace' | 'bigquery_measured' | 'bigquery_estimated' | 'bigquery' | 'sql';
+}
+
+export interface AdminKeyRecord {
+  keyId: string;
+  userId: string;
+  userEmail: string;
+  userDisplayName: string;
+  userStatus: UserStatus;
+  buId: string;
+  buName: string;
+  teamId: string;
+  teamName: string;
+  keyPrefix: string;
+  keyAlias: string;
+  authPhase: AuthPhase;
+  status: 'active' | 'expiring_soon' | 'expired' | 'revoked';
+  daysRemaining: number | null;
+  expiresAt: string;
+  createdAt: string;
+  revokedAt: string | null;
+  revokedReason: string | null;
+}
+
+export interface PaginatedKeysResponse {
+  generatedAt: string;
+  items: AdminKeyRecord[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  summary: {
+    activeCount: number;
+    expiringWithin7dCount: number;
+    phase1ActiveCount: number;
+    phase2ActiveCount: number;
+    revokedCount: number;
+  };
+}
+
+export interface ComponentHealthCheck {
+  id: 'postgres' | 'redis' | 'gateway' | 'bigquery_finops' | 'bigquery_soc' | 'cloud_trace' | 'idp_sync';
+  label: string;
+  status: 'healthy' | 'degraded' | 'unconfigured' | 'down';
+  latencyMs: number | null;
+  detail: string;
+}
+
+export interface GatewaySloSummary {
+  windowHours: number;
+  totalRequests: number;
+  successCount: number;
+  successRatePct: number;
+  error5xxCount: number;
+  budgetBlock429Count: number;
+  policyBlock403Count: number;
+  modelArmorBlock400Count: number;
+  downgradeCount: number;
+  p50LatencyMs: number | null;
+  p95LatencyMs: number | null;
+  p50TtftMs: number | null;
+  p95TtftMs: number | null;
+  avgBudgetCheckMs: number | null;
+  avgModelArmorMs: number | null;
+  authMethodCounts: Record<string, number>;
+}
+
+export interface OpsHealthSummaryResponse {
+  generatedAt: string;
+  overallStatus: 'healthy' | 'degraded' | 'down';
+  components: ComponentHealthCheck[];
+  slo24h: GatewaySloSummary;
+  workstationAuth: {
+    mtlsEnabled: boolean;
+    allowPhase1StaticKeys: boolean;
+    activePhase1Keys: number;
+    expiringWithin7dKeys: number;
+    activeLoopbackKeys: number;
+  };
+  lastIdpSyncAt: string | null;
 }
 
 export interface BudgetAlertEvent {

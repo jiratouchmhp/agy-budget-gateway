@@ -2262,5 +2262,337 @@ class TestFinOpsTelemetryAndPricingAlignment(unittest.IsolatedAsyncioTestCase):
         self.assertIn("effective_limit <= 0", lua)
 
 
+class TestEnterpriseTracingLoggingAndAllowlists(unittest.IsolatedAsyncioTestCase):
+    def _make_cb(
+        self,
+        fake_redis: FakeAsyncRedis,
+        *,
+        bq: Optional[FakeBQClient] = None,
+    ) -> callbacks.HierarchicalBudgetCallback:
+        cb = callbacks.HierarchicalBudgetCallback()
+        cb._redis = fake_redis
+        cb._lua_sha = "fake-lua-sha"
+        cb._bq_client = bq
+        cb._bq_finops_table = "demo.ag_finops.inference_usage_events"
+        cb._bq_soc_table = "demo.ag_audit_prompts.prompt_audit_events"
+        return cb
+
+    def test_extract_trace_context_parses_traceparent_cloud_trace_and_valid_fallback(self) -> None:
+        # 1. W3C traceparent
+        tid, sid = callbacks._extract_trace_context(
+            {
+                "proxy_server_request": {
+                    "headers": {
+                        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                    }
+                }
+            }
+        )
+        self.assertEqual(tid, "4bf92f3577b34da6a3ce929d0e0e4736")
+        self.assertEqual(sid, "00f067aa0ba902b7")
+
+        # 2. GCP X-Cloud-Trace-Context
+        tid2, sid2 = callbacks._extract_trace_context(
+            {
+                "proxy_server_request": {
+                    "headers": {
+                        "X-Cloud-Trace-Context": "667be54623c79266a02dfbd46d690894/255;o=1"
+                    }
+                }
+            }
+        )
+        self.assertEqual(tid2, "667be54623c79266a02dfbd46d690894")
+        self.assertEqual(sid2, "00000000000000ff")
+
+        # 3. Invalid legacy tr-* metadata falls back to valid 32-hex W3C ID
+        tid3, sid3 = callbacks._extract_trace_context({"metadata": {"trace_id": "tr-1234567890abcdef"}})
+        self.assertRegex(tid3, r"^[0-9a-f]{32}$")
+        self.assertEqual(sid3, "")
+
+    def test_extract_client_ip_hash_and_structured_log_trace_correlation(self) -> None:
+        ip_hash = callbacks._extract_client_ip_hash(
+            {"proxy_server_request": {"headers": {"X-Forwarded-For": "203.0.113.42, 10.0.0.1"}}}
+        )
+        self.assertIsNotNone(ip_hash)
+        self.assertTrue(str(ip_hash).startswith("sha256:"))
+        self.assertEqual(len(str(ip_hash)), len("sha256:") + 32)
+        self.assertNotIn("203.0.113.42", str(ip_hash))
+
+        emitted: List[str] = []
+        with (
+            mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "demo-gcp-proj"}),
+            mock.patch.object(callbacks._structured_logger, "info", side_effect=emitted.append),
+        ):
+            callbacks._log_structured(
+                "WARNING",
+                "Test correlated event",
+                trace_id="667be54623c79266a02dfbd46d690894",
+                span_id="00f067aa0ba902b7",
+                error_code="BUDGET_EXCEEDED",
+                http_status=429,
+            )
+        self.assertEqual(len(emitted), 1)
+        parsed = json.loads(emitted[0])
+        self.assertEqual(parsed["severity"], "WARNING")
+        self.assertEqual(
+            parsed["logging.googleapis.com/trace"],
+            "projects/demo-gcp-proj/traces/667be54623c79266a02dfbd46d690894",
+        )
+        self.assertEqual(parsed["logging.googleapis.com/spanId"], "00f067aa0ba902b7")
+        self.assertEqual(parsed["error_code"], "BUDGET_EXCEEDED")
+
+    async def test_per_scope_model_allowlist_strict_intersection_and_downgrade_respect(self) -> None:
+        fake_redis = FakeAsyncRedis(
+            check_result=["ALLOW", "", 15, ""],
+            hashes={
+                "agy:policy:org:org-acme": {
+                    "allowed_models_json": json.dumps(
+                        ["gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"]
+                    )
+                },
+                "agy:policy:bu:bu-eng": {
+                    "allowed_models_json": json.dumps(["gemini-4-hydrogen", "gemini-4-neon"])
+                },
+                "agy:policy:team:team-platform": {
+                    "allowed_models_json": json.dumps(["gemini-4-neon"])
+                },
+            },
+        )
+        fake_bq = FakeBQClient()
+        cb = self._make_cb(fake_redis, bq=fake_bq)
+
+        # Model outside intersection (claude-sonnet-5-5 allowed at org, denied by BU/team) -> 403 + FinOps row
+        with self.assertRaises(HTTPException) as ctx_err:
+            await cb.async_pre_call_hook(
+                _make_user_key_dict(),
+                None,
+                {
+                    "model": "claude-sonnet-5-5",
+                    "proxy_server_request": {
+                        "headers": {
+                            "traceparent": "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01"
+                        }
+                    },
+                },
+                "completion",
+            )
+        self.assertEqual(ctx_err.exception.status_code, 403)
+        self.assertEqual(len(fake_bq.inserts), 1)
+        row = fake_bq.inserts[0]["rows"][0]
+        self.assertEqual(row["http_status"], 403)
+        self.assertEqual(row["error_code"], "MODEL_NOT_ALLOWED_FOR_SCOPE")
+        self.assertEqual(row["trace_id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+        # Model inside intersection (gemini-4-neon) succeeds; even at 90% DOWNGRADE it will NOT
+        # downgrade to gemini-4-hydrogen because team allowlist excludes gemini-4-hydrogen.
+        fake_redis.check_result = ["DOWNGRADE", "team_monthly", 92, ""]
+        out = await cb.async_pre_call_hook(
+            _make_user_key_dict(),
+            None,
+            {"model": "gemini-4-neon", "metadata": {}},
+            "completion",
+        )
+        self.assertEqual(out["metadata"]["_agy_ctx"]["served_model"], "gemini-4-neon")
+
+    async def test_upstream_failure_and_streaming_disconnect_emit_finops_without_double_emit(self) -> None:
+        fake_redis = FakeAsyncRedis(check_result=["ALLOW", "", 10, ""])
+        fake_bq = FakeBQClient()
+        cb = self._make_cb(fake_redis, bq=fake_bq)
+
+        data: Dict[str, Any] = {
+            "model": "gemini-4-neon",
+            "proxy_server_request": {
+                "headers": {
+                    "traceparent": "00-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-2222222222222222-01",
+                    "x-forwarded-for": "198.51.100.7",
+                }
+            },
+        }
+        out = await cb.async_pre_call_hook(_make_user_key_dict(), None, data, "completion")
+        upstream_err = SimpleNamespace(status_code=503)
+        await cb.async_log_failure_event(
+            kwargs={"litellm_params": {"metadata": out["metadata"]}, "exception": upstream_err},
+            response_obj=None,
+            start_time=0.0,
+            end_time=1.0,
+        )
+        # Second failure call must not double-emit
+        await cb.async_log_failure_event(
+            kwargs={"litellm_params": {"metadata": out["metadata"]}, "exception": upstream_err},
+            response_obj=None,
+            start_time=0.0,
+            end_time=1.0,
+        )
+        self.assertEqual(len(fake_bq.inserts), 1)
+        row = fake_bq.inserts[0]["rows"][0]
+        self.assertEqual(row["http_status"], 503)
+        self.assertEqual(row["error_code"], "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(row["trace_id"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+        # Streaming disconnect emits 499 CLIENT_DISCONNECTED and records ttft_ms
+        fake_bq2 = FakeBQClient()
+        cb2 = self._make_cb(FakeAsyncRedis(check_result=["ALLOW", "", 10, ""]), bq=fake_bq2)
+        out2 = await cb2.async_pre_call_hook(
+            _make_user_key_dict(), None, {"model": "gemini-4-hydrogen", "metadata": {}}, "generate_content"
+        )
+
+        async def aborted_stream():
+            yield b'data: {"candidates": []}\n\n'
+            raise asyncio.CancelledError("client closed")
+
+        gen = cb2.async_post_call_streaming_iterator_hook(_make_user_key_dict(), aborted_stream(), out2)
+        await gen.__anext__()
+        with self.assertRaises(asyncio.CancelledError):
+            await gen.__anext__()
+        self.assertIsNotNone(out2["metadata"]["_agy_ctx"]["ttft_ms"])
+        self.assertEqual(len(fake_bq2.inserts), 1)
+        self.assertEqual(fake_bq2.inserts[0]["rows"][0]["http_status"], 499)
+        self.assertEqual(fake_bq2.inserts[0]["rows"][0]["error_code"], "CLIENT_DISCONNECTED")
+
+    async def test_streaming_model_armor_response_block_emits_soc_findings_and_ip_hash(self) -> None:
+        fake_redis = FakeAsyncRedis(check_result=["ALLOW", "", 10, ""])
+        fake_bq = FakeBQClient()
+        budget_cb = self._make_cb(fake_redis, bq=fake_bq)
+
+        ma = callbacks.NativeGenAIModelArmorCallback()
+        ma._project_id = "demo-proj"
+        ma._location = "asia-southeast1"
+        ma._template_id = "tpl-enterprise"
+        ma._redis = fake_redis
+
+        req_data: Dict[str, Any] = {
+            "model": "gemini-4-hydrogen",
+            "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+            "proxy_server_request": {
+                "url": "/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse",
+                "headers": {
+                    "traceparent": "00-cccccccccccccccccccccccccccccccc-3333333333333333-01",
+                    "x-forwarded-for": "198.51.100.99",
+                },
+            },
+        }
+        out = await budget_cb.async_pre_call_hook(_make_user_key_dict(), None, req_data, "generate_content")
+
+        async def mock_ma_call(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                "sanitizationResult": {
+                    "invocationResult": "SUCCESS",
+                    "filterMatchState": "MATCH_FOUND",
+                    "filterResults": {
+                        "rai": {"raiFilterResult": {"matchState": "MATCH_FOUND"}},
+                    },
+                }
+            }
+
+        async def bad_sse_stream():
+            yield b'data: {"candidates":[{"content":{"parts":[{"text":"unsafe content"}]}}]}\n\n'
+
+        with (
+            mock.patch.object(callbacks, "hierarchical_budget", budget_cb),
+            mock.patch.object(ma, "_call_model_armor", side_effect=mock_ma_call),
+        ):
+            stream_gen = ma.async_post_call_streaming_iterator_hook(
+                _make_user_key_dict(), bad_sse_stream(), out
+            )
+            with self.assertRaises(HTTPException) as err_ctx:
+                async for _ in stream_gen:
+                    pass
+            self.assertEqual(err_ctx.exception.status_code, 400)
+
+        self.assertEqual(len(fake_bq.inserts), 2)
+        finops_row = fake_bq.inserts[0]["rows"][0]
+        soc_row = fake_bq.inserts[1]["rows"][0]
+        self.assertEqual(finops_row["http_status"], 400)
+        self.assertEqual(finops_row["error_code"], "MODEL_ARMOR_RESPONSE_BLOCKED")
+        self.assertEqual(finops_row["trace_id"], "cccccccccccccccccccccccccccccccc")
+        self.assertEqual(soc_row["model_armor_verdict"], "BLOCKED")
+        self.assertEqual(json.loads(soc_row["detected_findings"]), ["rai"])
+        self.assertTrue(str(soc_row["client_ip_hash"]).startswith("sha256:"))
+
+    async def test_alert_dispatch_uses_org_timezone_for_local_midnight_spend_lookup(self) -> None:
+        # 2026-12-14 18:30 UTC == 2026-12-15 01:30 Asia/Bangkok (UTC+7)
+        utc_ts = dt.datetime(2026, 12, 14, 18, 30, 0, tzinfo=dt.timezone.utc)
+        bangkok_tz = callbacks._resolve_org_tz("Asia/Bangkok")
+        fake_redis = FakeAsyncRedis(
+            kv={
+                "agy:spend:user_daily:u-alice:2026-12-15": "18500000",  # $18.50 in local day
+                "agy:inflight:user_daily:u-alice:2026-12-15": "250000",
+                "agy:spend:user_daily:u-alice:2026-12-14": "0",  # UTC day is $0
+            },
+            hashes={"agy:policy:user_daily:u-alice": {"limit_micro_usd": "20000000"}},
+        )
+        cb = self._make_cb(fake_redis)
+        await cb._record_alerts_and_dispatch_webhooks(
+            hierarchy={
+                "org_id": "org-acme",
+                "bu_id": "bu-eng",
+                "team_id": "team-platform",
+                "user_id": "u-alice",
+                "user_email": "alice@corp.internal",
+            },
+            alerts_csv="user_daily:90:93",
+            highest_pct=93,
+            requested_model="gemini-4-neon",
+            ops_cfg={},
+            now_utc=utc_ts,
+            action="DOWNGRADE",
+            org_tz=bangkok_tz,
+        )
+        recent = fake_redis.lists.get("agy:alerts:recent") or []
+        self.assertEqual(len(recent), 1)
+        alert = json.loads(recent[0])
+        self.assertAlmostEqual(alert["spendUsd"], 18.75, places=2)
+        self.assertAlmostEqual(alert["effectiveLimitUsd"], 20.0, places=2)
+
+    async def test_otel_child_span_records_agy_budget_check_attributes(self) -> None:
+        recorded_spans: List[Dict[str, Any]] = []
+
+        class FakeSpan:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.attrs: Dict[str, Any] = {}
+                self.status: Any = None
+
+            def set_attribute(self, k: str, v: Any) -> None:
+                self.attrs[k] = v
+
+            def set_status(self, code: Any, desc: str = "") -> None:
+                self.status = (code, desc)
+
+            def __enter__(self) -> "FakeSpan":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                recorded_spans.append({"name": self.name, "attrs": dict(self.attrs)})
+
+        class FakeTracer:
+            def start_as_current_span(self, name: str, context: Any = None) -> FakeSpan:
+                return FakeSpan(name)
+
+        fake_otel_mod = SimpleNamespace(
+            get_current_span=lambda: SimpleNamespace(
+                get_span_context=lambda: SimpleNamespace(is_valid=True, trace_id=1, span_id=2)
+            ),
+            get_tracer=lambda _name: FakeTracer(),
+        )
+        fake_redis = FakeAsyncRedis(check_result=["ALLOW", "", 22, ""])
+        cb = self._make_cb(fake_redis)
+
+        with (
+            mock.patch.object(callbacks, "otel_trace", fake_otel_mod),
+            mock.patch.object(callbacks, "_get_otel_tracer", return_value=FakeTracer()),
+        ):
+            await cb.async_pre_call_hook(
+                _make_user_key_dict(),
+                None,
+                {"model": "gemini-4-neon", "metadata": {}},
+                "completion",
+            )
+        self.assertEqual(len(recorded_spans), 1)
+        self.assertEqual(recorded_spans[0]["name"], "agy.budget.check")
+        self.assertEqual(recorded_spans[0]["attrs"]["agy.requested_model"], "gemini-4-neon")
+        self.assertEqual(recorded_spans[0]["attrs"]["agy.budget.action"], "ALLOW")
+
+
 if __name__ == "__main__":
     unittest.main()

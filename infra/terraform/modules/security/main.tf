@@ -59,6 +59,7 @@ locals {
     "roles/cloudsql.client",   # Private Cloud SQL PostgreSQL connectivity
     "roles/logging.logWriter", # Structured Cloud Logging
     "roles/bigquery.jobUser",  # Execute FinOps reconciliation queries (dataset-level READER granted in observability)
+    "roles/cloudtrace.user",   # Read live Gateway OpenTelemetry spans in Trace Waterfall Drawer & System Health
     # NOTE: Pub/Sub publish access is scoped strictly to the budget_alerts topic in modules/observability.
   ]
 

@@ -16,6 +16,7 @@ import {
 import { seedIfEmpty } from './db/seed.js';
 import { BigQueryTelemetryService } from './services/bigqueryTelemetry.js';
 import { BudgetEngine, BudgetServiceUnavailableError } from './services/budgetEngine.js';
+import { CloudTraceClient } from './services/cloudTraceClient.js';
 import { IdpAdapter, type VerifiedOidcClaims } from './services/idpAdapter.js';
 import { IdpDirectorySyncService } from './services/idpDirectorySync.js';
 import { LiteLlmClient, LiteLlmUpstreamError, type FetchImpl } from './services/litellmClient.js';
@@ -55,10 +56,75 @@ export interface BuiltApp {
 
 export interface BuildAppServiceOverrides {
   bqTelemetry?: BigQueryTelemetryService;
+  cloudTraceClient?: CloudTraceClient;
   idpDirectorySync?: IdpDirectorySyncService;
   litellmClient?: LiteLlmClient;
   redisClient?: Redis;
   oidcFetchImpl?: FetchImpl;
+}
+
+const HEALTH_PROBE_PATHS = new Set(['/healthz', '/health', '/api/v1/health']);
+
+function mapPinoLevelToCloudSeverity(label: string): string {
+  switch (label.toLowerCase()) {
+    case 'trace':
+    case 'debug':
+      return 'DEBUG';
+    case 'info':
+      return 'INFO';
+    case 'warn':
+      return 'WARNING';
+    case 'error':
+      return 'ERROR';
+    case 'fatal':
+      return 'CRITICAL';
+    default:
+      return 'DEFAULT';
+  }
+}
+
+function extractTraceFieldsFromHeaders(
+  req: FastifyRequest,
+  gcpProjectId: string | null,
+): Record<string, string> {
+  let traceId = '';
+  let spanId = '';
+
+  const rawTp = req.headers.traceparent;
+  const tp = (Array.isArray(rawTp) ? rawTp[0] : rawTp)?.trim() ?? '';
+  const tpMatch = tp.match(/^([0-9a-fA-F]{2})-([0-9a-fA-F]{32})-([0-9a-fA-F]{16})-([0-9a-fA-F]{2})$/);
+  if (tpMatch && !/^0{32}$/.test(tpMatch[2])) {
+    traceId = tpMatch[2].toLowerCase();
+    if (!/^0{16}$/.test(tpMatch[3])) {
+      spanId = tpMatch[3].toLowerCase();
+    }
+  } else {
+    const rawCtc = req.headers['x-cloud-trace-context'];
+    const ctc = (Array.isArray(rawCtc) ? rawCtc[0] : rawCtc)?.trim() ?? '';
+    const ctcMatch = ctc.match(/^([0-9a-fA-F]{32})(?:\/(\d+))?(?:;o=([01]))?$/);
+    if (ctcMatch && !/^0{32}$/.test(ctcMatch[1])) {
+      traceId = ctcMatch[1].toLowerCase();
+      if (ctcMatch[2]) {
+        try {
+          const decSpan = BigInt(ctcMatch[2]) & 0xffffffffffffffffn;
+          if (decSpan > 0n) {
+            spanId = decSpan.toString(16).padStart(16, '0');
+          }
+        } catch {
+          // ignore malformed span id
+        }
+      }
+    }
+  }
+
+  const out: Record<string, string> = {};
+  if (traceId && gcpProjectId) {
+    out['logging.googleapis.com/trace'] = `projects/${gcpProjectId}/traces/${traceId}`;
+  }
+  if (spanId) {
+    out['logging.googleapis.com/spanId'] = spanId;
+  }
+  return out;
 }
 
 const EXPOSED_AGY_HEADERS = [
@@ -167,6 +233,14 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     (pathname.startsWith('/api/v1/identity') || pathname === '/api/v1/ops/settings')
   ) {
     return ['org_admin', 'bu_admin'];
+  }
+  // SRE System Health & SLO Summary
+  if (m === 'GET' && pathname === '/api/v1/ops/health-summary') {
+    return ['org_admin', 'bu_admin', 'finops_viewer'];
+  }
+  // Org-Wide Active Virtual Key Inventory & Single-Key Revocation (route enforces BU/Team scope)
+  if ((m === 'GET' || m === 'DELETE') && (pathname === '/api/v1/keys' || pathname.startsWith('/api/v1/keys/'))) {
+    return ['org_admin', 'bu_admin', 'team_manager'];
   }
   // Admin audit trail requires elevated admin roles
   if (m === 'GET' && pathname.startsWith('/api/v1/logs/admin')) {
@@ -355,6 +429,12 @@ export async function buildApp(
     serviceOverrides.idpDirectorySync ?? new IdpDirectorySyncService(config);
   const litellmClient = serviceOverrides.litellmClient ?? new LiteLlmClient(config);
   const bqTelemetry = serviceOverrides.bqTelemetry ?? new BigQueryTelemetryService(config);
+  const cloudTraceClient = serviceOverrides.cloudTraceClient ?? new CloudTraceClient();
+  const gcpProjectIdForLogs =
+    process.env.GCP_PROJECT_ID?.trim() ||
+    process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
+    bqTelemetry.finopsProjectId ||
+    null;
 
   const services: AppServices = {
     config,
@@ -364,14 +444,59 @@ export async function buildApp(
     idpDirectorySync,
     litellmClient,
     bqTelemetry,
+    cloudTraceClient,
     sessionSecret,
     oidcFetchImpl: serviceOverrides.oidcFetchImpl,
   };
 
   const app = Fastify({
-    logger: config.logLevel === 'silent' ? false : { level: config.logLevel },
+    logger:
+      config.logLevel === 'silent'
+        ? false
+        : {
+            level: config.logLevel,
+            messageKey: 'message',
+            formatters: {
+              level(label) {
+                return { severity: mapPinoLevelToCloudSeverity(label) };
+              },
+            },
+          },
+    disableRequestLogging: true,
     trustProxy: true,
     bodyLimit: 2 * 1024 * 1024,
+  });
+
+  // Correlate Control Plane structured logs with Google Cloud Trace and suppress 200 /healthz probe noise
+  const reqStartTimes = new WeakMap<FastifyRequest, number>();
+  app.addHook('onRequest', async (req) => {
+    reqStartTimes.set(req, Date.now());
+    const traceFields = extractTraceFieldsFromHeaders(req, gcpProjectIdForLogs);
+    if (Object.keys(traceFields).length > 0) {
+      req.log = req.log.child(traceFields);
+    }
+  });
+  app.addHook('onResponse', async (req, reply) => {
+    const pathname = (req.url || '').split('?')[0];
+    if (HEALTH_PROBE_PATHS.has(pathname) && reply.statusCode < 400) {
+      return;
+    }
+    const elapsedMs = Math.max(0, Date.now() - (reqStartTimes.get(req) ?? Date.now()));
+    const authUser = getAuthenticatedUser(req);
+    const meta = {
+      method: req.method,
+      path: pathname,
+      statusCode: reply.statusCode,
+      responseTimeMs: elapsedMs,
+      ...(authUser ? { userEmail: authUser.email, userRole: authUser.role } : {}),
+    };
+    if (reply.statusCode >= 500) {
+      req.log.error(meta, 'request completed with server error');
+    } else if (reply.statusCode >= 400) {
+      req.log.warn(meta, 'request completed with client error');
+    } else {
+      req.log.info(meta, 'request completed');
+    }
   });
 
   const corsAllowlist = buildCorsOriginAllowlist(config);

@@ -4,6 +4,7 @@ import type {
   BudgetAlertEvent,
   BudgetDecision,
   FinOpsEvent,
+  FinOpsStatusClass,
   ModelArmorVerdict,
   OpsCapabilities,
   SocAuditEvent,
@@ -28,6 +29,7 @@ import {
   ApiError,
   acknowledgeAllBudgetAlerts,
   acknowledgeBudgetAlert,
+  buildFinOpsExportCsvUrl,
   getAdminAuditLogs,
   getBudgetAlerts,
   getFinOpsLogsPage,
@@ -105,12 +107,14 @@ interface AuditLogsPageProps {
   capabilities?: OpsCapabilities | null;
   userRole?: UserRole | null;
   initialPlane?: AuditPlane;
+  initialStatusClass?: '' | FinOpsStatusClass;
 }
 
 export function AuditLogsPage({
   capabilities,
   userRole,
   initialPlane = 'finops',
+  initialStatusClass = '',
 }: AuditLogsPageProps) {
   const { pushToast } = useToast();
   const [plane, setPlane] = useState<AuditPlane>(initialPlane);
@@ -135,6 +139,9 @@ export function AuditLogsPage({
   // Filters
   const [search, setSearch] = useState('');
   const [actionFilter, setActionFilter] = useState<'' | BudgetDecision>('');
+  const [statusClassFilter, setStatusClassFilter] = useState<'' | FinOpsStatusClass>(
+    initialStatusClass,
+  );
   const [verdictFilter, setVerdictFilter] = useState<'' | ModelArmorVerdict>('');
   const [alertAckFilter, setAlertAckFilter] = useState<AlertAckFilter>('all');
   const [expandedSocIds, setExpandedSocIds] = useState<Record<string, boolean>>({});
@@ -144,6 +151,11 @@ export function AuditLogsPage({
     setPlane(initialPlane);
     setPage(1);
   }, [initialPlane]);
+
+  useEffect(() => {
+    setStatusClassFilter(initialStatusClass);
+    setPage(1);
+  }, [initialStatusClass]);
 
   const isBigQueryLive = capabilities?.telemetrySource === 'bigquery';
   const isLiveGateway = capabilities?.liveGatewayConnected === true;
@@ -193,6 +205,7 @@ export function AuditLogsPage({
           const res = await getFinOpsLogsPage({
             search: search.trim() || undefined,
             budgetAction: actionFilter || undefined,
+            httpStatusClass: statusClassFilter || undefined,
             limit: pageSize,
             page,
           });
@@ -254,6 +267,7 @@ export function AuditLogsPage({
       plane,
       search,
       actionFilter,
+      statusClassFilter,
       verdictFilter,
       alertAckFilter,
       page,
@@ -287,67 +301,22 @@ export function AuditLogsPage({
   }, [loadLogs]);
 
   function handleExportFinOpsCsv() {
-    if (finopsEvents.length === 0) return;
-    const headers = [
-      'event_ts',
-      'event_id',
-      'trace_id',
-      'user_email',
-      'bu_id',
-      'team_id',
-      'client_surface',
-      'requested_model',
-      'served_model',
-      'was_downgraded',
-      'budget_action',
-      'http_status',
-      'input_tokens',
-      'cached_input_tokens',
-      'output_tokens',
-      'thinking_tokens',
-      'estimated_usd',
-      'latency_ms',
-    ];
-    const lines = [
-      headers.join(','),
-      ...finopsEvents.map((ev) =>
-        [
-          ev.eventTs,
-          ev.eventId,
-          ev.traceId,
-          ev.userEmail,
-          ev.buId,
-          ev.teamId,
-          ev.clientSurface,
-          ev.requestedModel,
-          ev.servedModel,
-          ev.wasDowngraded ? 'true' : 'false',
-          ev.budgetAction,
-          ev.httpStatus,
-          ev.inputTokens,
-          ev.cachedInputTokens,
-          ev.outputTokens,
-          ev.thinkingTokens,
-          ev.estimatedUsd.toFixed(6),
-          ev.latencyMs,
-        ]
-          .map(escapeCsvCell)
-          .join(','),
-      ),
-    ];
-    const blob = new Blob([`${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
+    if (finopsTotal === 0) return;
+    const url = buildFinOpsExportCsvUrl({
+      search: search.trim() || undefined,
+      budgetAction: actionFilter || undefined,
+      httpStatusClass: statusClassFilter || undefined,
+    });
     const link = document.createElement('a');
     link.href = url;
     link.download = `agy-finops-ledger-${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
     pushToast({
       variant: 'success',
-      title: `Exported ${finopsEvents.length} FinOps rows to CSV`,
-      description: 'Metadata-only Plane A ledger ready for Finance chargeback import.',
+      title: `Exporting up to ${finopsTotal.toLocaleString()} FinOps rows`,
+      description: 'Server-side Plane A CSV download started with active filters applied.',
     });
   }
 
@@ -609,21 +578,42 @@ export function AuditLogsPage({
           </div>
 
           {plane === 'finops' ? (
-            <select
-              id="audit-action-filter"
-              aria-label="Filter by budget action"
-              value={actionFilter}
-              onChange={(e) => {
-                setActionFilter(e.target.value as '' | BudgetDecision);
-                setPage(1);
-              }}
-              className="ledger-input h-9 w-40 py-1 text-xs"
-            >
-              <option value="">All Decisions</option>
-              <option value="ALLOW">ALLOW</option>
-              <option value="DOWNGRADE">DOWNGRADE</option>
-              <option value="BLOCK">BLOCK 429</option>
-            </select>
+            <>
+              <select
+                id="audit-action-filter"
+                aria-label="Filter by budget action"
+                value={actionFilter}
+                onChange={(e) => {
+                  setActionFilter(e.target.value as '' | BudgetDecision);
+                  setPage(1);
+                }}
+                className="ledger-input h-9 w-36 py-1 text-xs"
+              >
+                <option value="">All Decisions</option>
+                <option value="ALLOW">ALLOW</option>
+                <option value="DOWNGRADE">DOWNGRADE</option>
+                <option value="BLOCK">BLOCK 429</option>
+              </select>
+              <select
+                id="audit-status-class-filter"
+                data-testid="audit-status-class-filter"
+                aria-label="Filter by HTTP status class"
+                value={statusClassFilter}
+                onChange={(e) => {
+                  setStatusClassFilter(e.target.value as '' | FinOpsStatusClass);
+                  setPage(1);
+                }}
+                className="ledger-input h-9 w-40 py-1 text-xs"
+              >
+                <option value="">All HTTP Status</option>
+                <option value="2xx">2xx OK</option>
+                <option value="errors">Errors (4xx/5xx)</option>
+                <option value="429">429 Budget Stop</option>
+                <option value="400">400 Model Armor</option>
+                <option value="403">403 Policy Denied</option>
+                <option value="5xx">5xx Upstream</option>
+              </select>
+            </>
           ) : plane === 'soc' ? (
             <select
               id="audit-verdict-filter"
@@ -825,18 +815,27 @@ export function AuditLogsPage({
                     <tr
                       key={ev.eventId}
                       data-testid={`finops-row-${ev.eventId}`}
-                      onClick={() => setSelectedTraceId(ev.traceId)}
+                      onClick={() => setSelectedTraceId(ev.traceId || ev.requestId)}
                       className="cursor-pointer transition-colors hover:bg-surface-hover"
                     >
                       <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
                         {formatDateTime(ev.eventTs)}
                       </td>
-                      <td className="max-w-[220px] px-3.5 py-2.5">
+                      <td className="max-w-[240px] px-3.5 py-2.5">
                         <p className="truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary">
                           {ev.userEmail}
                         </p>
-                        <p className="font-mono-tabular text-[10.5px] text-ink-muted">
-                          {ev.clientSurface} · HTTP {ev.httpStatus}
+                        <p className="flex flex-wrap items-center gap-1.5 font-mono-tabular text-[10.5px] text-ink-muted">
+                          <span>{ev.clientSurface}</span>
+                          {ev.authMethod ? <span>· {ev.authMethod}</span> : null}
+                          <span className={ev.httpStatus >= 400 ? 'font-semibold text-status-blocked' : ''}>
+                            · HTTP {ev.httpStatus}
+                          </span>
+                          {ev.errorCode ? (
+                            <span className="rounded bg-status-blocked-bg px-1 py-0 text-[9.5px] font-semibold text-status-blocked">
+                              {ev.errorCode}
+                            </span>
+                          ) : null}
                         </p>
                       </td>
                       <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] whitespace-nowrap">
@@ -863,13 +862,20 @@ export function AuditLogsPage({
                       </td>
                       <td className="px-3.5 py-2.5 text-right font-mono-tabular text-[11px] whitespace-nowrap">
                         <div className="text-ink-primary">
-                          {formatTokens(ev.inputTokens + ev.outputTokens)}
+                          {formatTokens(ev.inputTokens + ev.outputTokens + ev.thinkingTokens)}
                         </div>
-                        {ev.cachedInputTokens > 0 ? (
-                          <div className="text-[10px] text-status-healthy">
-                            {formatTokens(ev.cachedInputTokens)} cache
-                          </div>
-                        ) : null}
+                        <div className="flex items-center justify-end gap-1.5 text-[10px]">
+                          {ev.cachedInputTokens > 0 ? (
+                            <span className="text-status-healthy">
+                              {formatTokens(ev.cachedInputTokens)} cache
+                            </span>
+                          ) : null}
+                          {ev.thinkingTokens > 0 ? (
+                            <span className="text-ink-muted">
+                              {formatTokens(ev.thinkingTokens)} think
+                            </span>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="px-3.5 py-2.5 text-right font-mono-tabular font-semibold text-ink-primary whitespace-nowrap">
                         {formatCurrency(ev.estimatedUsd, 4)}
@@ -884,7 +890,7 @@ export function AuditLogsPage({
                           data-testid={`view-trace-${ev.eventId}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            setSelectedTraceId(ev.traceId);
+                            setSelectedTraceId(ev.traceId || ev.requestId);
                           }}
                           className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2.5 font-mono-tabular text-[11px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle"
                         >

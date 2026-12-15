@@ -30,6 +30,7 @@ import type {
   EnforcementScope,
   ExecutionMode,
   FinOpsEvent,
+  FinOpsStatusClass,
   GatewaySimulateRequest,
   GatewaySimulateResult,
   HierarchyTreeResponse,
@@ -53,9 +54,11 @@ import type {
   OnboardingTestBillingResponse,
   OnboardingTestIdpResponse,
   OpsCapabilities,
+  OpsHealthSummaryResponse,
   OpsSettings,
   Organization,
   OverviewStats,
+  PaginatedKeysResponse,
   PaginatedUsersResponse,
   PortalWhoAmIResponse,
   PublicTeamOption,
@@ -987,6 +990,43 @@ export async function getOpsSettings(): Promise<OpsSettings> {
   return requestJson<OpsSettings>('/api/v1/ops/settings');
 }
 
+export async function getOpsHealthSummary(): Promise<OpsHealthSummaryResponse> {
+  return requestJson<OpsHealthSummaryResponse>('/api/v1/ops/health-summary');
+}
+
+export interface AdminKeysParams {
+  status?: 'all' | 'active' | 'expiring_soon' | 'expired' | 'revoked';
+  authPhase?: 'all' | 'phase1_portal' | 'phase2_broker' | 'mtls_cert';
+  buId?: string;
+  teamId?: string;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export async function getAdminKeys(params?: AdminKeysParams): Promise<PaginatedKeysResponse> {
+  const qs = toQueryString({
+    status: params?.status,
+    authPhase: params?.authPhase,
+    buId: params?.buId,
+    teamId: params?.teamId,
+    search: params?.search,
+    page: params?.page,
+    pageSize: params?.pageSize,
+  });
+  return requestJson<PaginatedKeysResponse>(`/api/v1/keys${qs}`);
+}
+
+export async function revokeAdminKey(
+  keyId: string,
+  reason = 'admin_single_key_revocation',
+): Promise<{ revoked: boolean; keyId: string; revokedAt: string; reason: string }> {
+  const qs = toQueryString({ reason });
+  return requestJson(`/api/v1/keys/${encodeURIComponent(keyId)}${qs}`, {
+    method: 'DELETE',
+  });
+}
+
 export async function updateOpsSettings(input: UpdateOpsSettingsInput): Promise<OpsSettings> {
   return requestJson<OpsSettings>('/api/v1/ops/settings', {
     method: 'PUT',
@@ -1029,6 +1069,9 @@ export async function getMdmConfig(
     gcpProjectId?: string;
     gcpLocation?: 'global' | 'us' | 'eu';
     wifProvider?: string;
+    buId?: string;
+    teamId?: string;
+    routeWebFetch?: boolean;
   },
 ): Promise<Record<string, unknown>> {
   let qs = '';
@@ -1038,12 +1081,20 @@ export async function getMdmConfig(
       gcpLocation: params.gcpLocation || undefined,
       wifProvider: params.wifProvider?.trim() || undefined,
     });
-  } else if (phase === 'mtls' && params) {
+  } else if (params) {
     qs = toQueryString({
-      os: params.os,
-      certPath: params.certPath?.trim() || undefined,
-      keyPath: params.keyPath?.trim() || undefined,
-      caCertPath: params.caCertPath?.trim() || undefined,
+      ...(phase === 'mtls'
+        ? {
+            os: params.os,
+            certPath: params.certPath?.trim() || undefined,
+            keyPath: params.keyPath?.trim() || undefined,
+            caCertPath: params.caCertPath?.trim() || undefined,
+          }
+        : {}),
+      buId: params.buId?.trim() || undefined,
+      teamId: params.teamId?.trim() || undefined,
+      routeWebFetch:
+        params.routeWebFetch === undefined ? undefined : params.routeWebFetch ? 'true' : 'false',
     });
   }
   return requestJson<Record<string, unknown>>(`/api/v1/ops/mdm-config/${phase}${qs}`);
@@ -1053,16 +1104,21 @@ export async function getMdmConfig(
 // Observability & Split-Plane Audit Logs
 // ---------------------------------------------------------------------------
 
-export async function getFinOpsLogsPage(params?: {
+export interface FinOpsLogsFilterParams {
   buId?: string;
   teamId?: string;
   userId?: string;
   modelId?: string;
   budgetAction?: BudgetDecision;
+  httpStatusClass?: FinOpsStatusClass;
   search?: string;
   limit?: number;
   page?: number;
-}): Promise<{ events: FinOpsEvent[]; total: number; page: number; limit: number }> {
+}
+
+export async function getFinOpsLogsPage(
+  params?: FinOpsLogsFilterParams,
+): Promise<{ events: FinOpsEvent[]; total: number; page: number; limit: number }> {
   const limit = params?.limit ?? 50;
   const page = params?.page ?? 1;
   const qs = toQueryString({
@@ -1071,6 +1127,7 @@ export async function getFinOpsLogsPage(params?: {
     userId: params?.userId,
     modelId: params?.modelId,
     budgetAction: params?.budgetAction,
+    httpStatusClass: params?.httpStatusClass,
     search: params?.search,
     limit,
     page,
@@ -1085,6 +1142,19 @@ export async function getFinOpsLogsPage(params?: {
     page: typeof data.page === 'number' ? data.page : page,
     limit: typeof data.limit === 'number' ? data.limit : limit,
   };
+}
+
+export function buildFinOpsExportCsvUrl(params?: FinOpsLogsFilterParams): string {
+  const qs = toQueryString({
+    buId: params?.buId,
+    teamId: params?.teamId,
+    userId: params?.userId,
+    modelId: params?.modelId,
+    budgetAction: params?.budgetAction,
+    httpStatusClass: params?.httpStatusClass,
+    search: params?.search,
+  });
+  return `/api/v1/logs/finops/export.csv${qs}`;
 }
 
 export async function getFinOpsLogs(params?: {

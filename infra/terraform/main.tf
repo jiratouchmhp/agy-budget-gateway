@@ -129,6 +129,11 @@ module "observability" {
   soc_audit_cmek_key_id           = module.security.soc_audit_cmek_key_id
   prompt_audit_retention_days     = var.prompt_audit_retention_days
   enable_console_soc_audit_viewer = var.enable_console_soc_audit_viewer
+  enable_monitoring_alerts        = var.enable_monitoring_alerts
+  alert_notification_email        = var.alert_notification_email
+  gateway_service_name            = local.gateway_service_name
+  control_plane_service_name      = local.control_plane_service_name
+  idp_sync_job_name               = "agy-idp-directory-sync-job-${var.environment}"
 }
 
 # 5. Cloud Run Services (LiteLLM Gateway + OTel Sidecar, Control Plane) & IdP Sync / Bootstrap Reset Jobs
@@ -189,6 +194,7 @@ module "cloud_run" {
   enable_gateway_mtls             = var.enable_gateway_mtls
   mtls_edge_secret                = module.networking.mtls_edge_secret
   allow_phase1_static_keys        = local.effective_allow_phase1_keys
+  gateway_otel_traces_sampler     = var.gateway_otel_traces_sampler
 }
 
 # 6. Optional Private IAP-Accessible Antigravity CLI Test VM (Zero Public IP)
