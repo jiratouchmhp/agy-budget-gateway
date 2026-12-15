@@ -38,6 +38,11 @@ import {
   type TopUpRequest,
   type TopUpScopeType,
   type TopUpStatus,
+  type ToolCategory,
+  type ToolEventKind,
+  type ToolExecutionStatus,
+  type ToolTelemetrySource,
+  type ToolUsageEvent,
   type TraceSpan,
   type UpdateBUInput,
   type UpdateIdpConfigInput,
@@ -58,6 +63,8 @@ import {
   makeDefaultOpsSettings,
   slugify,
   type ControlPlaneRepository,
+  type InferenceToolTokenSummary,
+  type ToolUsageQueryFilter,
   type CreateIssuedKeyRecordInput,
   type CreateTopUpRecordInput,
   type DailySpendAggregateRow,
@@ -374,6 +381,69 @@ function mapFinOpsRow(r: PgRow): FinOpsEvent {
     cacheSavingsUsd: toNum(r.cache_savings_usd),
     latencyMs: toNum(r.latency_ms),
     httpStatus: toNum(r.http_status),
+    toolCallCount: r.tool_call_count !== undefined && r.tool_call_count !== null ? toNum(r.tool_call_count) : null,
+    toolNames: r.tool_names_json ? parseJson<string[]>(r.tool_names_json, []) : undefined,
+    declaredToolCount:
+      r.declared_tool_count !== undefined && r.declared_tool_count !== null
+        ? toNum(r.declared_tool_count)
+        : null,
+    toolSchemaEstTokens:
+      r.tool_schema_est_tokens !== undefined && r.tool_schema_est_tokens !== null
+        ? toNum(r.tool_schema_est_tokens)
+        : null,
+  };
+}
+
+function mapToolUsageRow(r: PgRow): ToolUsageEvent {
+  return {
+    eventId: String(r.event_id),
+    eventTs: toIso(r.event_ts),
+    telemetrySource: String(r.telemetry_source ?? 'gateway_wire') as ToolTelemetrySource,
+    eventKind: String(r.event_kind ?? 'tool_execution') as ToolEventKind,
+    requestId: toNullStr(r.request_id),
+    traceId: toNullStr(r.trace_id),
+    conversationId: toNullStr(r.conversation_id),
+    trajectoryId: toNullStr(r.trajectory_id),
+    executionId: toNullStr(r.execution_id),
+    toolCallId: toNullStr(r.tool_call_id),
+    orgId: String(r.org_id),
+    buId: String(r.bu_id),
+    teamId: String(r.team_id),
+    userId: String(r.user_id),
+    userEmail: String(r.user_email),
+    clientSurface: String(r.client_surface ?? 'antigravity'),
+    clientVersion: toNullStr(r.client_version),
+    authMethod: toNullStr(r.auth_method),
+    servedModel: toNullStr(r.served_model),
+    toolName: String(r.tool_name ?? 'unknown_tool'),
+    toolCategory: String(r.tool_category ?? 'other') as ToolCategory,
+    mcpServer: toNullStr(r.mcp_server),
+    stepType: toNullStr(r.step_type),
+    status: String(r.status ?? 'DONE') as ToolExecutionStatus,
+    errorCode: toNullStr(r.error_code),
+    durationMs: r.duration_ms !== undefined && r.duration_ms !== null ? toNum(r.duration_ms) : null,
+    argBytes: r.arg_bytes !== undefined && r.arg_bytes !== null ? toNum(r.arg_bytes) : null,
+    resultBytes: r.result_bytes !== undefined && r.result_bytes !== null ? toNum(r.result_bytes) : null,
+    resultEstTokens:
+      r.result_est_tokens !== undefined && r.result_est_tokens !== null
+        ? toNum(r.result_est_tokens)
+        : null,
+    declaredToolCount:
+      r.declared_tool_count !== undefined && r.declared_tool_count !== null
+        ? toNum(r.declared_tool_count)
+        : null,
+    toolSchemaEstTokens:
+      r.tool_schema_est_tokens !== undefined && r.tool_schema_est_tokens !== null
+        ? toNum(r.tool_schema_est_tokens)
+        : null,
+    attributedUsd:
+      r.attributed_usd !== undefined && r.attributed_usd !== null ? toNum(r.attributed_usd) : null,
+    generatorInvocations:
+      r.generator_invocations !== undefined && r.generator_invocations !== null
+        ? toNum(r.generator_invocations)
+        : null,
+    programmingLanguage: toNullStr(r.programming_language),
+    terminationReason: toNullStr(r.termination_reason),
   };
 }
 
@@ -859,7 +929,53 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         estimated_usd        NUMERIC(14, 6) NOT NULL DEFAULT 0,
         cache_savings_usd    NUMERIC(14, 6) NOT NULL DEFAULT 0,
         latency_ms           INT NOT NULL DEFAULT 0,
-        http_status          INT NOT NULL DEFAULT 200
+        http_status          INT NOT NULL DEFAULT 200,
+        tool_call_count      INT NOT NULL DEFAULT 0,
+        tool_names_json      TEXT,
+        declared_tool_count  INT,
+        tool_schema_est_tokens INT
+      );
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS tool_call_count INT NOT NULL DEFAULT 0;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS tool_names_json TEXT;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS declared_tool_count INT;
+      ALTER TABLE finops_events ADD COLUMN IF NOT EXISTS tool_schema_est_tokens INT;
+
+      CREATE TABLE IF NOT EXISTS tool_usage_events (
+        event_id                TEXT PRIMARY KEY,
+        event_ts                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        telemetry_source        TEXT NOT NULL,
+        event_kind              TEXT NOT NULL,
+        request_id              TEXT,
+        trace_id                TEXT,
+        conversation_id         TEXT,
+        trajectory_id           TEXT,
+        execution_id            TEXT,
+        tool_call_id            TEXT,
+        org_id                  TEXT NOT NULL,
+        bu_id                   TEXT NOT NULL,
+        team_id                 TEXT NOT NULL,
+        user_id                 TEXT NOT NULL,
+        user_email              TEXT NOT NULL,
+        client_surface          TEXT NOT NULL DEFAULT 'antigravity',
+        client_version          TEXT,
+        auth_method             TEXT,
+        served_model            TEXT,
+        tool_name               TEXT NOT NULL,
+        tool_category           TEXT NOT NULL DEFAULT 'other',
+        mcp_server              TEXT,
+        step_type               TEXT,
+        status                  TEXT NOT NULL DEFAULT 'DONE',
+        error_code              TEXT,
+        duration_ms             INT,
+        arg_bytes               INT,
+        result_bytes            INT,
+        result_est_tokens       INT,
+        declared_tool_count     INT,
+        tool_schema_est_tokens  INT,
+        attributed_usd          NUMERIC(14, 6),
+        generator_invocations   INT,
+        programming_language    TEXT,
+        termination_reason      TEXT
       );
 
       CREATE TABLE IF NOT EXISTS soc_audit_events (
@@ -926,6 +1042,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_finops_team_ts ON finops_events (team_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_finops_bu_ts ON finops_events (bu_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_finops_org_ts ON finops_events (org_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_ts ON tool_usage_events (event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_scope_ts ON tool_usage_events (org_id, bu_id, team_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_call_id ON tool_usage_events (tool_call_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_trace ON tool_usage_events (trace_id);
       CREATE INDEX IF NOT EXISTS idx_pg_soc_ts ON soc_audit_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
       CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);
@@ -958,6 +1078,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           budget_alerts,
           trace_spans,
           soc_audit_events,
+          tool_usage_events,
           finops_events,
           topup_requests,
           issued_keys,
@@ -2926,5 +3047,177 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [alertIds],
     );
     return res.rowCount ?? 0;
+  }
+
+  // Plane A (Tools): Antigravity Tool & Agentic Usage Events
+  public async insertToolUsageEvent(event: ToolUsageEvent): Promise<void> {
+    await this.query(
+      `INSERT INTO tool_usage_events (
+         event_id, event_ts, telemetry_source, event_kind,
+         request_id, trace_id, conversation_id, trajectory_id, execution_id, tool_call_id,
+         org_id, bu_id, team_id, user_id, user_email,
+         client_surface, client_version, auth_method, served_model,
+         tool_name, tool_category, mcp_server, step_type, status, error_code,
+         duration_ms, arg_bytes, result_bytes, result_est_tokens,
+         declared_tool_count, tool_schema_est_tokens, attributed_usd,
+         generator_invocations, programming_language, termination_reason
+       ) VALUES (
+         $1, $2::timestamptz, $3, $4,
+         $5, $6, $7, $8, $9, $10,
+         $11, $12, $13, $14, $15,
+         $16, $17, $18, $19,
+         $20, $21, $22, $23, $24, $25,
+         $26, $27, $28, $29,
+         $30, $31, $32,
+         $33, $34, $35
+       ) ON CONFLICT (event_id) DO NOTHING`,
+      [
+        event.eventId,
+        event.eventTs,
+        event.telemetrySource,
+        event.eventKind,
+        event.requestId,
+        event.traceId,
+        event.conversationId,
+        event.trajectoryId,
+        event.executionId,
+        event.toolCallId,
+        event.orgId,
+        event.buId,
+        event.teamId,
+        event.userId,
+        event.userEmail,
+        event.clientSurface,
+        event.clientVersion,
+        event.authMethod,
+        event.servedModel,
+        event.toolName,
+        event.toolCategory,
+        event.mcpServer,
+        event.stepType,
+        event.status,
+        event.errorCode,
+        event.durationMs,
+        event.argBytes,
+        event.resultBytes,
+        event.resultEstTokens,
+        event.declaredToolCount,
+        event.toolSchemaEstTokens,
+        event.attributedUsd,
+        event.generatorInvocations,
+        event.programmingLanguage,
+        event.terminationReason,
+      ],
+    );
+  }
+
+  public async listToolUsageEvents(
+    filter?: ToolUsageQueryFilter,
+  ): Promise<{ events: ToolUsageEvent[]; total: number }> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    const add = (colExpr: string, val: unknown) => {
+      params.push(val);
+      clauses.push(`${colExpr} $${params.length}`);
+    };
+    if (filter?.orgId) add('org_id =', filter.orgId);
+    if (filter?.buId) add('bu_id =', filter.buId);
+    if (filter?.teamId) add('team_id =', filter.teamId);
+    if (filter?.userId) add('user_id =', filter.userId);
+    if (filter?.sinceIso) {
+      params.push(filter.sinceIso);
+      clauses.push(`event_ts >= $${params.length}::timestamptz`);
+    }
+    if (filter?.untilIso) {
+      params.push(filter.untilIso);
+      clauses.push(`event_ts < $${params.length}::timestamptz`);
+    }
+    if (filter?.toolCategory) add('tool_category =', filter.toolCategory);
+    if (filter?.mcpServer) {
+      params.push(filter.mcpServer);
+      clauses.push(`LOWER(COALESCE(mcp_server, '')) = LOWER($${params.length})`);
+    }
+    if (filter?.status) add('status =', filter.status);
+    if (filter?.telemetrySource) add('telemetry_source =', filter.telemetrySource);
+    if (filter?.eventKind) add('event_kind =', filter.eventKind);
+    if (filter?.search) {
+      params.push(`%${filter.search.toLowerCase()}%`);
+      const p = `$${params.length}`;
+      clauses.push(
+        `(LOWER(tool_name) LIKE ${p} OR LOWER(COALESCE(mcp_server, '')) LIKE ${p} OR LOWER(user_email) LIKE ${p} OR LOWER(COALESCE(trace_id, '')) LIKE ${p} OR LOWER(COALESCE(error_code, '')) LIKE ${p})`,
+      );
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRes = await this.query(
+      `SELECT COUNT(*)::int AS cnt FROM tool_usage_events ${where}`,
+      params,
+    );
+    const limit = Math.min(25_000, Math.max(1, filter?.limit ?? 100));
+    const offset = Math.max(0, filter?.offset ?? 0);
+    const rowsRes = await this.query(
+      `SELECT * FROM tool_usage_events ${where} ORDER BY event_ts DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, limit, offset],
+    );
+    return {
+      events: rowsRes.rows.map(mapToolUsageRow),
+      total: toNum(countRes.rows[0]?.cnt, 0),
+    };
+  }
+
+  public async getToolUsageEventsByTraceId(traceId: string): Promise<ToolUsageEvent[]> {
+    const res = await this.query(
+      'SELECT * FROM tool_usage_events WHERE trace_id = $1 ORDER BY event_ts ASC LIMIT 200',
+      [traceId],
+    );
+    return res.rows.map(mapToolUsageRow);
+  }
+
+  public async getInferenceToolTokenSummary(filter: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    userId?: string;
+    sinceIso: string;
+    untilIso?: string;
+  }): Promise<InferenceToolTokenSummary> {
+    const clauses: string[] = ['event_ts >= $1::timestamptz'];
+    const params: unknown[] = [filter.sinceIso];
+    if (filter.untilIso) {
+      params.push(filter.untilIso);
+      clauses.push(`event_ts < $${params.length}::timestamptz`);
+    }
+    if (filter.orgId) {
+      params.push(filter.orgId);
+      clauses.push(`org_id = $${params.length}`);
+    }
+    if (filter.buId) {
+      params.push(filter.buId);
+      clauses.push(`bu_id = $${params.length}`);
+    }
+    if (filter.teamId) {
+      params.push(filter.teamId);
+      clauses.push(`team_id = $${params.length}`);
+    }
+    if (filter.userId) {
+      params.push(filter.userId);
+      clauses.push(`user_id = $${params.length}`);
+    }
+    const res = await this.query(
+      `SELECT
+         COUNT(*)::int AS total_requests,
+         COALESCE(SUM(input_tokens), 0)::bigint AS total_input_tokens,
+         COALESCE(SUM(COALESCE(tool_schema_est_tokens, 0)), 0)::bigint AS total_schema_est_tokens,
+         COALESCE(SUM(estimated_usd), 0)::double precision AS total_estimated_usd
+       FROM finops_events
+       WHERE ${clauses.join(' AND ')}`,
+      params,
+    );
+    const r = res.rows[0] ?? {};
+    return {
+      totalRequests: toNum(r.total_requests),
+      totalInputTokens: toNum(r.total_input_tokens),
+      totalSchemaEstTokens: toNum(r.total_schema_est_tokens),
+      totalEstimatedUsd: toNum(r.total_estimated_usd),
+    };
   }
 }

@@ -15,17 +15,24 @@ import {
   type ModelCatalogEntry,
   type ModelProvider,
   type SocAuditEvent,
+  type ToolCategory,
+  type ToolEventKind,
+  type ToolExecutionStatus,
+  type ToolTelemetrySource,
+  type ToolUsageEvent,
   type User,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 import type {
   DailySpendAggregateRow,
   EfficiencySignalRow,
+  InferenceToolTokenSummary,
   ModelSpendAggregateRow,
   RawRunawayBurstRow,
   RunawayBurstThresholdOptions,
   ScopeAggregate,
   ScopeSpendRollup,
+  ToolUsageQueryFilter,
   UsageAnalyticsBucketRow,
   UsageAnalyticsFilter,
 } from '../db/repository.js';
@@ -201,6 +208,7 @@ export class BigQueryTelemetryService {
   private readonly tokenFetcher?: () => Promise<string>;
   private readonly now: () => number;
   private readonly finopsTable: string;
+  private readonly toolUsageTable: string;
   private readonly socTable: string;
   private readonly defaultBillingTable: string;
   private readonly defaultVertexDirectTable: string;
@@ -225,13 +233,22 @@ export class BigQueryTelemetryService {
     string,
     { expiresAtMs: number; value: RawRunawayBurstRow[] }
   >();
+  private readonly toolUsageCache = new Map<
+    string,
+    { expiresAtMs: number; value: ToolUsageEvent[] }
+  >();
 
   constructor(
     private readonly config: Pick<
       AppConfig,
       'bqFinopsTable' | 'bqSocAuditTable' | 'bqBillingExportTable'
     > &
-      Partial<Pick<AppConfig, 'bqAgyVertexDirectTable' | 'bqAgyVertexAuditTable'>>,
+      Partial<
+        Pick<
+          AppConfig,
+          'bqToolUsageTable' | 'bqAgyVertexDirectTable' | 'bqAgyVertexAuditTable'
+        >
+      >,
     options: BigQueryTelemetryOptions = {},
   ) {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
@@ -239,6 +256,13 @@ export class BigQueryTelemetryService {
     this.now = options.now ?? (() => Date.now());
 
     this.finopsTable = this.validateOptionalTable(config.bqFinopsTable, 'BQ_FINOPS_TABLE');
+    const derivedTools =
+      (config.bqToolUsageTable ?? '').trim() ||
+      (() => {
+        const parts = this.finopsTable.split('.');
+        return parts.length === 3 ? `${parts[0]}.${parts[1]}.tool_usage_events` : '';
+      })();
+    this.toolUsageTable = this.validateOptionalTable(derivedTools, 'BQ_TOOL_USAGE_TABLE');
     this.socTable = this.validateOptionalTable(config.bqSocAuditTable, 'BQ_SOC_AUDIT_TABLE');
     this.defaultBillingTable = this.validateOptionalTable(
       config.bqBillingExportTable,
@@ -268,6 +292,14 @@ export class BigQueryTelemetryService {
 
   public get isFinOpsEnabled(): boolean {
     return this.finopsTable.length > 0;
+  }
+
+  public get isToolUsageEnabled(): boolean {
+    return this.toolUsageTable.length > 0;
+  }
+
+  public get toolUsageTableFqn(): string {
+    return this.toolUsageTable;
   }
 
   public get isSocEnabled(): boolean {
@@ -315,6 +347,7 @@ export class BigQueryTelemetryService {
     this.dailySeriesCache.clear();
     this.efficiencySignalCache.clear();
     this.runawayBurstCache.clear();
+    this.toolUsageCache.clear();
   }
 
   private async getAccessToken(): Promise<string> {
@@ -1452,6 +1485,10 @@ export class BigQueryTelemetryService {
         model_armor_ms,
         COALESCE(http_status, 200) AS http_status,
         error_code,
+        tool_call_count,
+        tool_names_json,
+        declared_tool_count,
+        tool_schema_est_tokens,
         COUNT(*) OVER() AS _total_count
       FROM \`${this.finopsTable}\`
       ${where}
@@ -1511,6 +1548,19 @@ export class BigQueryTelemetryService {
         ttftMs: toOptNum(r.ttft_ms),
         budgetCheckMs: toOptNum(r.budget_check_ms),
         modelArmorMs: toOptNum(r.model_armor_ms),
+        toolCallCount: toOptNum(r.tool_call_count),
+        toolNames: (() => {
+          const raw = toNullStr(r.tool_names_json);
+          if (!raw) return undefined;
+          try {
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed.map(String) : undefined;
+          } catch {
+            return undefined;
+          }
+        })(),
+        declaredToolCount: toOptNum(r.declared_tool_count),
+        toolSchemaEstTokens: toOptNum(r.tool_schema_est_tokens),
       };
     });
 
@@ -2258,5 +2308,327 @@ export class BigQueryTelemetryService {
         message: err instanceof Error ? err.message : 'BigQuery table access check failed',
       };
     }
+  }
+
+  private mapBqToolUsageRow(r: Record<string, unknown>): ToolUsageEvent {
+    return {
+      eventId: toStr(r.event_id),
+      eventTs: parseBqTimestamp(r.event_ts),
+      telemetrySource: (toStr(r.telemetry_source, 'gateway_wire') as ToolTelemetrySource),
+      eventKind: (toStr(r.event_kind, 'tool_execution') as ToolEventKind),
+      requestId: toNullStr(r.request_id),
+      traceId: toNullStr(r.trace_id),
+      conversationId: toNullStr(r.conversation_id),
+      trajectoryId: toNullStr(r.trajectory_id),
+      executionId: toNullStr(r.execution_id),
+      toolCallId: toNullStr(r.tool_call_id),
+      orgId: toStr(r.org_id),
+      buId: toStr(r.bu_id),
+      teamId: toStr(r.team_id),
+      userId: toStr(r.user_id),
+      userEmail: toStr(r.user_email),
+      clientSurface: toStr(r.client_surface, 'antigravity'),
+      clientVersion: toNullStr(r.client_version),
+      authMethod: toNullStr(r.auth_method),
+      servedModel: toNullStr(r.served_model),
+      toolName: toStr(r.tool_name, 'unknown_tool'),
+      toolCategory: (toStr(r.tool_category, 'other') as ToolCategory),
+      mcpServer: toNullStr(r.mcp_server),
+      stepType: toNullStr(r.step_type),
+      status: (toStr(r.status, 'DONE') as ToolExecutionStatus),
+      errorCode: toNullStr(r.error_code),
+      durationMs: toOptNum(r.duration_ms),
+      argBytes: toOptNum(r.arg_bytes),
+      resultBytes: toOptNum(r.result_bytes),
+      resultEstTokens: toOptNum(r.result_est_tokens),
+      declaredToolCount: toOptNum(r.declared_tool_count),
+      toolSchemaEstTokens: toOptNum(r.tool_schema_est_tokens),
+      attributedUsd: toOptNum(r.attributed_usd),
+      generatorInvocations: toOptNum(r.generator_invocations),
+      programmingLanguage: toNullStr(r.programming_language),
+      terminationReason: toNullStr(r.termination_reason),
+    };
+  }
+
+  private buildToolFilterClauses(filter?: ToolUsageQueryFilter): {
+    where: string;
+    params: BqQueryParameter[];
+  } {
+    const clauses: string[] = [];
+    const params: BqQueryParameter[] = [];
+    if (filter?.orgId) {
+      clauses.push('org_id = @orgId');
+      params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
+    }
+    if (filter?.buId) {
+      clauses.push('bu_id = @buId');
+      params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
+    }
+    if (filter?.teamId) {
+      clauses.push('team_id = @teamId');
+      params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
+    }
+    if (filter?.userId) {
+      clauses.push('user_id = @userId');
+      params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
+    }
+    if (filter?.sinceIso) {
+      clauses.push('event_ts >= @sinceTs');
+      params.push({ name: 'sinceTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.sinceIso } });
+    }
+    if (filter?.untilIso) {
+      clauses.push('event_ts < @untilTs');
+      params.push({ name: 'untilTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.untilIso } });
+    }
+    if (filter?.toolCategory) {
+      clauses.push('tool_category = @toolCategory');
+      params.push({ name: 'toolCategory', parameterType: { type: 'STRING' }, parameterValue: { value: filter.toolCategory } });
+    }
+    if (filter?.mcpServer) {
+      clauses.push('LOWER(COALESCE(mcp_server, "")) = LOWER(@mcpServer)');
+      params.push({ name: 'mcpServer', parameterType: { type: 'STRING' }, parameterValue: { value: filter.mcpServer } });
+    }
+    if (filter?.status) {
+      clauses.push('status = @status');
+      params.push({ name: 'status', parameterType: { type: 'STRING' }, parameterValue: { value: filter.status } });
+    }
+    if (filter?.telemetrySource) {
+      clauses.push('telemetry_source = @telemetrySource');
+      params.push({ name: 'telemetrySource', parameterType: { type: 'STRING' }, parameterValue: { value: filter.telemetrySource } });
+    }
+    if (filter?.eventKind) {
+      clauses.push('event_kind = @eventKind');
+      params.push({ name: 'eventKind', parameterType: { type: 'STRING' }, parameterValue: { value: filter.eventKind } });
+    }
+    if (filter?.search) {
+      clauses.push(
+        '(LOWER(COALESCE(tool_name, "")) LIKE @search OR LOWER(COALESCE(mcp_server, "")) LIKE @search OR LOWER(user_email) LIKE @search OR LOWER(COALESCE(trace_id, "")) LIKE @search OR LOWER(COALESCE(error_code, "")) LIKE @search)',
+      );
+      params.push({
+        name: 'search',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: `%${filter.search.toLowerCase()}%` },
+      });
+    }
+    return {
+      where: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
+      params,
+    };
+  }
+
+  /**
+   * Lists paginated Plane A tool usage rows from `ag_finops.tool_usage_events`.
+   */
+  public async listToolUsageEvents(
+    filter?: ToolUsageQueryFilter,
+  ): Promise<{ events: ToolUsageEvent[]; total: number }> {
+    if (!this.toolUsageTable) return { events: [], total: 0 };
+    const projectId = this.toolUsageTable.split('.')[0];
+    const { where, params } = this.buildToolFilterClauses(filter);
+    const limit = Math.min(25_000, Math.max(1, filter?.limit ?? 100));
+    const offset = Math.max(0, filter?.offset ?? 0);
+    params.push(
+      { name: 'limit', parameterType: { type: 'INT64' }, parameterValue: { value: String(limit) } },
+      { name: 'offset', parameterType: { type: 'INT64' }, parameterValue: { value: String(offset) } },
+    );
+
+    const sql = `
+      SELECT
+        FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
+        event_id,
+        telemetry_source,
+        event_kind,
+        request_id,
+        trace_id,
+        conversation_id,
+        trajectory_id,
+        execution_id,
+        tool_call_id,
+        org_id,
+        bu_id,
+        team_id,
+        user_id,
+        user_email,
+        COALESCE(client_surface, 'antigravity') AS client_surface,
+        client_version,
+        auth_method,
+        served_model,
+        COALESCE(tool_name, 'unknown_tool') AS tool_name,
+        COALESCE(tool_category, 'other') AS tool_category,
+        mcp_server,
+        step_type,
+        COALESCE(status, 'DONE') AS status,
+        error_code,
+        duration_ms,
+        arg_bytes,
+        result_bytes,
+        result_est_tokens,
+        declared_tool_count,
+        tool_schema_est_tokens,
+        attributed_usd,
+        generator_invocations,
+        programming_language,
+        termination_reason,
+        COUNT(*) OVER() AS _total_count
+      FROM \`${this.toolUsageTable}\`
+      ${where}
+      ORDER BY event_ts DESC
+      LIMIT @limit OFFSET @offset
+    `;
+
+    try {
+      const rows = await this.runQuery(projectId, sql, params);
+      const validRows = rows.filter((r) => Boolean(toStr(r.event_id) && toStr(r.tool_name)));
+      const total = validRows.length > 0 ? toNum(validRows[0]._total_count, validRows.length) : 0;
+      return {
+        events: validRows.map((r) => this.mapBqToolUsageRow(r)),
+        total,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/not found:\s*table/i.test(msg)) {
+        return { events: [], total: 0 };
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Fetches bounded raw tool usage events for analytics aggregation (45s TTL cache).
+   */
+  public async listToolUsageEventsForRange(
+    filter: ToolUsageQueryFilter,
+  ): Promise<ToolUsageEvent[]> {
+    if (!this.toolUsageTable) return [];
+    const cacheKey = JSON.stringify({ ...filter, limit: filter.limit ?? 20_000 });
+    const cached = this.toolUsageCache.get(cacheKey);
+    if (cached && this.now() < cached.expiresAtMs) {
+      return cached.value;
+    }
+    const res = await this.listToolUsageEvents({
+      ...filter,
+      limit: Math.min(25_000, filter.limit ?? 20_000),
+      offset: 0,
+    });
+    this.toolUsageCache.set(cacheKey, {
+      expiresAtMs: this.now() + BQ_SUMMARY_CACHE_TTL_MS,
+      value: res.events,
+    });
+    return res.events;
+  }
+
+  public async getToolUsageEventsByTraceId(traceId: string): Promise<ToolUsageEvent[]> {
+    if (!this.toolUsageTable || !traceId.trim()) return [];
+    const projectId = this.toolUsageTable.split('.')[0];
+    const sql = `
+      SELECT
+        FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', event_ts, 'UTC') AS event_ts,
+        event_id,
+        telemetry_source,
+        event_kind,
+        request_id,
+        trace_id,
+        conversation_id,
+        trajectory_id,
+        execution_id,
+        tool_call_id,
+        org_id,
+        bu_id,
+        team_id,
+        user_id,
+        user_email,
+        COALESCE(client_surface, 'antigravity') AS client_surface,
+        client_version,
+        auth_method,
+        served_model,
+        COALESCE(tool_name, 'unknown_tool') AS tool_name,
+        COALESCE(tool_category, 'other') AS tool_category,
+        mcp_server,
+        step_type,
+        COALESCE(status, 'DONE') AS status,
+        error_code,
+        duration_ms,
+        arg_bytes,
+        result_bytes,
+        result_est_tokens,
+        declared_tool_count,
+        tool_schema_est_tokens,
+        attributed_usd,
+        generator_invocations,
+        programming_language,
+        termination_reason
+      FROM \`${this.toolUsageTable}\`
+      WHERE trace_id = @traceId
+      ORDER BY event_ts ASC
+      LIMIT 200
+    `;
+    try {
+      const rows = await this.runQuery(projectId, sql, [
+        { name: 'traceId', parameterType: { type: 'STRING' }, parameterValue: { value: traceId.trim() } },
+      ]);
+      return rows
+        .filter((r) => Boolean(toStr(r.event_id) && toStr(r.tool_name)))
+        .map((r) => this.mapBqToolUsageRow(r));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/not found:\s*table/i.test(msg)) return [];
+      throw err;
+    }
+  }
+
+  public async getInferenceToolTokenSummary(filter: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    userId?: string;
+    sinceIso: string;
+    untilIso?: string;
+  }): Promise<InferenceToolTokenSummary> {
+    if (!this.finopsTable) {
+      return { totalRequests: 0, totalInputTokens: 0, totalSchemaEstTokens: 0, totalEstimatedUsd: 0 };
+    }
+    const projectId = this.finopsTable.split('.')[0];
+    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const params: BqQueryParameter[] = [
+      { name: 'sinceTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.sinceIso } },
+    ];
+    if (filter.untilIso) {
+      clauses.push('event_ts < @untilTs');
+      params.push({ name: 'untilTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.untilIso } });
+    }
+    if (filter.orgId) {
+      clauses.push('org_id = @orgId');
+      params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = @buId');
+      params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = @teamId');
+      params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
+    }
+    if (filter.userId) {
+      clauses.push('user_id = @userId');
+      params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
+    }
+
+    const sql = `
+      SELECT
+        COUNT(*) AS total_requests,
+        COALESCE(SUM(COALESCE(input_tokens, 0)), 0) AS total_input_tokens,
+        COALESCE(SUM(COALESCE(tool_schema_est_tokens, 0)), 0) AS total_schema_est_tokens,
+        COALESCE(SUM(COALESCE(estimated_usd, 0)), 0) AS total_estimated_usd
+      FROM \`${this.finopsTable}\`
+      WHERE ${clauses.join(' AND ')}
+    `;
+    const rows = await this.runQuery(projectId, sql, params);
+    const r = rows[0] ?? {};
+    return {
+      totalRequests: Math.round(toNum(r.total_requests)),
+      totalInputTokens: Math.round(toNum(r.total_input_tokens)),
+      totalSchemaEstTokens: Math.round(toNum(r.total_schema_est_tokens)),
+      totalEstimatedUsd: toNum(r.total_estimated_usd),
+    };
   }
 }

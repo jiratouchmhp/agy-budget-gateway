@@ -363,6 +363,19 @@ gcloud logging read \
   - Download the full filtered FinOps ledger (up to 25,000 rows, formula-escaped) via **Access → Audit & Traces → Export CSV** (`GET /api/v1/logs/finops/export.csv`).
 - **Cloud Monitoring SRE Alerts:** Terraform (`enable_monitoring_alerts = true`) provisions 4 Cloud Monitoring alert policies (Gateway `5xx` spike, Control Plane `5xx` spike, Pub/Sub DLQ backlog, and IdP Sync Job failure) routed to `alert_notification_email` (or `admin_user_email`).
 
+### Dual-Layer Antigravity Tool-Level Usage Telemetry (Non-Native PAYG Mode)
+
+Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes around Gemini Enterprise native telemetry (`businessaicode.googleapis.com`), the platform captures tool-level usage across two complementary, strictly metadata-only layers persisted to Plane A BigQuery (`ag_finops.tool_usage_events`):
+
+1. **Layer 1 — Zero-Touch Gateway Wire Extraction (`gateway/callbacks.py`, Always On):**
+   Automatically inspects GenAI (`functionCall` / `functionResponse`, including SSE streams) and OpenAI (`tool_calls` / `role: "tool"`) frames plus declared `tools` schemas to log tool names, categories, MCP server names, argument/result byte sizes, tool-schema token overhead, and attributed LLM spend. Zero workstation configuration is needed, and no shell commands, file paths, tool arguments, or stdout are ever logged.
+2. **Layer 2 — Antigravity Built-In Client OTLP/HTTP Exporter (`gateway/otel_ingest.py`):**
+   Antigravity (`agy >= 1.5.31`, Desktop Hub, VS Code) includes an enterprise OTLP/HTTP exporter (`ANTIGRAVITY_OTEL_EXPORTER_OTLP_*`) that posts operational tool duration (`duration_ms`), terminal outcomes (`DONE` / `ERROR` / `CANCELED` / `DENIED`), agentic turn loop depth, lifecycle hook blocks, and client fleet versions directly to `POST https://<GATEWAY_URL>/agy-otel/v1/logs` and `/v1/traces` (supporting both `http/protobuf` and `http/json` with `gzip`, authenticated by the developer's existing virtual key or mTLS client certificate).
+3. **Zero Double-Counting & Visualization:**
+   Both `ag_finops.v_tool_usage_unified` and `GET /api/v1/analytics/tools` coalesce overlapping Layer 1 and Layer 2 records by `tool_call_id` (preferring Client OTLP latency/status while preserving Gateway Wire cost and schema-token metrics). Inspect org/BU/team/user trends in **Dashboard → Tools & Agent**, raw events in **Access → Audit & Traces → Tools**, and correlated `execute_tool` spans in the **Trace Waterfall Drawer**.
+
+*Legacy fallback (`agy < 1.5.31`):* Workstations on older builds that lack `ANTIGRAVITY_OTEL_*` still get full Layer 1 Gateway Wire coverage automatically; if local execution latency is needed before upgrading, teams can optionally add a lightweight `PostToolUse` command hook in `~/.gemini/config/hooks.json` that forwards metadata-only OTLP JSON to `POST https://<GATEWAY_URL>/agy-otel/v1/logs`.
+
 ## 5. Role Permission Matrix (RBAC)
 
 | Capability | `org_admin` | `bu_admin` | `team_manager` | `finops_viewer` | `developer` |

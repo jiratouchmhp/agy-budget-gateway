@@ -264,6 +264,9 @@ resource "google_compute_region_url_map" "internal_alb" {
           prefix_match = "/v1internal:"
         }
         match_rules {
+          prefix_match = "/agy-otel/"
+        }
+        match_rules {
           prefix_match = "/health/"
         }
       }
@@ -327,6 +330,9 @@ resource "google_compute_region_url_map" "internal_alb" {
       }
       match_rules {
         prefix_match = "/v1internal:"
+      }
+      match_rules {
+        prefix_match = "/agy-otel/"
       }
     }
 

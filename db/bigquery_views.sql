@@ -29,10 +29,58 @@ CREATE TABLE IF NOT EXISTS `<PROJECT_ID>.ag_finops.inference_usage_events` (
   error_code           STRING, -- BUDGET_EXHAUSTED, MODEL_ARMOR_BLOCKED, MODEL_NOT_ALLOWED_FOR_SCOPE, UPSTREAM_ERROR, etc.
   ttft_ms              INT64,  -- measured time-to-first-token (streaming)
   budget_check_ms      INT64,  -- measured Redis Lua budget check latency
-  model_armor_ms       INT64   -- measured Google Cloud Model Armor sanitization latency
+  model_armor_ms       INT64,  -- measured Google Cloud Model Armor sanitization latency
+  tool_call_count      INT64,  -- number of tool calls proposed by model on this turn
+  tool_names_json      STRING, -- JSON array of proposed tool names (metadata only)
+  declared_tool_count  INT64,  -- total tools advertised in request
+  tool_schema_est_tokens INT64 -- estimated prompt tokens consumed by tool/MCP schemas
 )
 PARTITION BY DATE(event_ts)
 CLUSTER BY org_id, bu_id, team_id, served_model;
+
+-- ==============================================================================
+-- PLANE A (TOOLS): Dual-Layer Tool & Agentic Usage Table (METADATA ONLY)
+-- Combines Layer 1 (gateway_wire) and Layer 2 (client_otlp) coalesced by tool_call_id
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS `<PROJECT_ID>.ag_finops.tool_usage_events` (
+  event_ts               TIMESTAMP NOT NULL,
+  event_id               STRING NOT NULL,
+  telemetry_source       STRING NOT NULL, -- gateway_wire, client_otlp
+  event_kind             STRING NOT NULL, -- tool_execution, agent_turn, hook_execution, command_usage
+  request_id             STRING,
+  trace_id               STRING,
+  conversation_id        STRING,
+  trajectory_id          STRING,
+  execution_id           STRING,
+  tool_call_id           STRING,
+  org_id                 STRING NOT NULL,
+  bu_id                  STRING NOT NULL,
+  team_id                STRING NOT NULL,
+  user_id                STRING NOT NULL,
+  user_email             STRING NOT NULL,
+  client_surface         STRING,
+  client_version         STRING,
+  auth_method            STRING,
+  served_model           STRING,
+  tool_name              STRING,
+  tool_category          STRING,
+  mcp_server             STRING,
+  step_type              STRING,
+  status                 STRING NOT NULL, -- DONE, ERROR, CANCELED, DENIED, PROPOSED
+  error_code             STRING,
+  duration_ms            INT64,
+  arg_bytes              INT64,
+  result_bytes           INT64,
+  result_est_tokens      INT64,
+  declared_tool_count    INT64,
+  tool_schema_est_tokens INT64,
+  attributed_usd         NUMERIC,
+  generator_invocations  INT64,
+  programming_language   STRING,
+  termination_reason     STRING
+)
+PARTITION BY DATE(event_ts)
+CLUSTER BY org_id, bu_id, team_id, tool_name;
 
 -- ==============================================================================
 -- PLANE B: SOC Prompt & Response Audit Table (CMEK Dataset, SDP-Redacted Only)
@@ -145,6 +193,55 @@ SELECT
   'USD' AS BillingCurrency
 FROM `<PROJECT_ID>.ag_finops.inference_usage_events`
 GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14;
+
+-- ==============================================================================
+-- Unified Tool Usage View (Coalesces Layer 1 gateway_wire + Layer 2 client_otlp)
+-- Zero double-counting when both layers observe the same tool_call_id
+-- ==============================================================================
+CREATE OR REPLACE VIEW `<PROJECT_ID>.ag_finops.v_tool_usage_unified` AS
+SELECT
+  SPLIT(COALESCE(NULLIF(tool_call_id, ''), event_id), '__thought__')[SAFE_OFFSET(0)] AS dedup_key,
+  MIN(event_ts) AS event_ts,
+  ANY_VALUE(org_id) AS org_id,
+  ANY_VALUE(bu_id) AS bu_id,
+  ANY_VALUE(team_id) AS team_id,
+  ANY_VALUE(user_id) AS user_id,
+  ANY_VALUE(user_email) AS user_email,
+  ANY_VALUE(event_kind) AS event_kind,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', tool_name, NULL)),
+    ANY_VALUE(tool_name)
+  ) AS tool_name,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', tool_category, NULL)),
+    ANY_VALUE(tool_category)
+  ) AS tool_category,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', mcp_server, NULL)),
+    ANY_VALUE(mcp_server)
+  ) AS mcp_server,
+  IF(LOGICAL_OR(telemetry_source = 'client_otlp'), 'client_otlp', 'gateway_wire') AS primary_source,
+  COALESCE(
+    MAX(IF(telemetry_source = 'client_otlp', status, NULL)),
+    MAX(IF(status IN ('ERROR', 'DENIED', 'CANCELED'), status, NULL)),
+    MAX(IF(status = 'DONE', status, NULL)),
+    ANY_VALUE(status)
+  ) AS status,
+  MAX(IF(telemetry_source = 'client_otlp', duration_ms, NULL)) AS duration_ms,
+  MAX(arg_bytes) AS arg_bytes,
+  MAX(result_bytes) AS result_bytes,
+  MAX(result_est_tokens) AS result_est_tokens,
+  MAX(tool_schema_est_tokens) AS tool_schema_est_tokens,
+  MAX(attributed_usd) AS attributed_usd,
+  COALESCE(MAX(served_model), ANY_VALUE(served_model)) AS served_model,
+  COALESCE(MAX(client_surface), 'antigravity') AS client_surface,
+  MAX(client_version) AS client_version,
+  MAX(trace_id) AS trace_id,
+  MAX(conversation_id) AS conversation_id,
+  MAX(generator_invocations) AS generator_invocations,
+  MAX(error_code) AS error_code
+FROM `<PROJECT_ID>.ag_finops.tool_usage_events`
+GROUP BY 1;
 
 -- ==============================================================================
 -- Example Row-Level Security (RLS) Policy for BU Managers on FinOps Table

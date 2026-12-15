@@ -8,6 +8,10 @@ import type {
   ModelArmorVerdict,
   OpsCapabilities,
   SocAuditEvent,
+  ToolCategory,
+  ToolExecutionStatus,
+  ToolTelemetrySource,
+  ToolUsageEvent,
   UserRole,
 } from '@agy/shared';
 import {
@@ -24,6 +28,7 @@ import {
   Search,
   ShieldCheck,
   ShieldOff,
+  Wrench,
 } from 'lucide-react';
 import {
   ApiError,
@@ -35,6 +40,7 @@ import {
   getFinOpsLogsPage,
   getSocLogDetail,
   getSocLogsPage,
+  getToolLogsPage,
 } from '../api/client';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
@@ -53,7 +59,7 @@ import {
   formatTokens,
 } from '../utils/format';
 
-type AuditPlane = 'finops' | 'soc' | 'alerts' | 'admin';
+type AuditPlane = 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
 type AlertAckFilter = 'all' | 'unacked' | 'acked';
 
 // Matches real Cloud DLP InfoType tags (e.g. [US_SOCIAL_SECURITY_NUMBER], [GCP_API_KEY], [PASSPORT]),
@@ -120,6 +126,11 @@ export function AuditLogsPage({
   const [plane, setPlane] = useState<AuditPlane>(initialPlane);
   const [finopsEvents, setFinopsEvents] = useState<FinOpsEvent[]>([]);
   const [finopsTotal, setFinopsTotal] = useState(0);
+  const [toolEvents, setToolEvents] = useState<ToolUsageEvent[]>([]);
+  const [toolTotal, setToolTotal] = useState(0);
+  const [toolCategoryFilter, setToolCategoryFilter] = useState<'' | ToolCategory>('');
+  const [toolStatusFilter, setToolStatusFilter] = useState<'' | ToolExecutionStatus>('');
+  const [toolSourceFilter, setToolSourceFilter] = useState<'' | ToolTelemetrySource>('');
   const [socEvents, setSocEvents] = useState<SocAuditEvent[]>([]);
   const [socTotal, setSocTotal] = useState(0);
   const [socDetailsById, setSocDetailsById] = useState<Record<string, SocAuditEvent>>({});
@@ -211,6 +222,17 @@ export function AuditLogsPage({
           });
           setFinopsEvents(res.events);
           setFinopsTotal(res.total);
+        } else if (plane === 'tools') {
+          const res = await getToolLogsPage({
+            search: search.trim() || undefined,
+            toolCategory: toolCategoryFilter || undefined,
+            status: toolStatusFilter || undefined,
+            telemetrySource: toolSourceFilter || undefined,
+            page,
+            pageSize,
+          });
+          setToolEvents(res.items);
+          setToolTotal(res.total);
         } else if (plane === 'soc') {
           const res = await getSocLogsPage({
             search: search.trim() || undefined,
@@ -268,6 +290,9 @@ export function AuditLogsPage({
       search,
       actionFilter,
       statusClassFilter,
+      toolCategoryFilter,
+      toolStatusFilter,
+      toolSourceFilter,
       verdictFilter,
       alertAckFilter,
       page,
@@ -488,6 +513,25 @@ export function AuditLogsPage({
           </button>
           <button
             type="button"
+            id="audit-plane-tools"
+            data-testid="audit-plane-tools"
+            role="tab"
+            aria-selected={plane === 'tools'}
+            onClick={() => {
+              setPlane('tools');
+              setPage(1);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              plane === 'tools'
+                ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                : 'text-ink-secondary hover:text-ink-primary'
+            }`}
+          >
+            <Wrench className="h-3 w-3 text-plot" />
+            Tools
+          </button>
+          <button
+            type="button"
             id="audit-plane-soc"
             data-testid="audit-plane-soc"
             role="tab"
@@ -562,11 +606,13 @@ export function AuditLogsPage({
               placeholder={
                 plane === 'finops'
                   ? 'Filter user, model, request ID…'
-                  : plane === 'soc'
-                    ? 'Filter user, finding, prompt…'
-                    : plane === 'admin'
-                      ? 'Filter actor, action, target…'
-                      : 'Filter scope, user, model…'
+                  : plane === 'tools'
+                    ? 'Filter tool, MCP server, user, trace…'
+                    : plane === 'soc'
+                      ? 'Filter user, finding, prompt…'
+                      : plane === 'admin'
+                        ? 'Filter actor, action, target…'
+                        : 'Filter scope, user, model…'
               }
               value={search}
               onChange={(e) => {
@@ -612,6 +658,57 @@ export function AuditLogsPage({
                 <option value="400">400 Model Armor</option>
                 <option value="403">403 Policy Denied</option>
                 <option value="5xx">5xx Upstream</option>
+              </select>
+            </>
+          ) : plane === 'tools' ? (
+            <>
+              <select
+                aria-label="Filter tool category"
+                value={toolCategoryFilter}
+                onChange={(e) => {
+                  setToolCategoryFilter(e.target.value as '' | ToolCategory);
+                  setPage(1);
+                }}
+                className="ledger-input h-9 w-36 py-1 text-xs"
+              >
+                <option value="">All Categories</option>
+                <option value="filesystem">Filesystem</option>
+                <option value="terminal">Terminal</option>
+                <option value="code_search">Code Search</option>
+                <option value="mcp">MCP</option>
+                <option value="web_browser">Web &amp; Browser</option>
+                <option value="subagent">Subagent</option>
+                <option value="planning">Planning</option>
+                <option value="hook">Hooks</option>
+              </select>
+              <select
+                aria-label="Filter tool status"
+                value={toolStatusFilter}
+                onChange={(e) => {
+                  setToolStatusFilter(e.target.value as '' | ToolExecutionStatus);
+                  setPage(1);
+                }}
+                className="ledger-input h-9 w-32 py-1 text-xs"
+              >
+                <option value="">All Statuses</option>
+                <option value="DONE">DONE</option>
+                <option value="PROPOSED">PROPOSED</option>
+                <option value="ERROR">ERROR</option>
+                <option value="DENIED">DENIED</option>
+                <option value="CANCELED">CANCELED</option>
+              </select>
+              <select
+                aria-label="Filter tool telemetry source"
+                value={toolSourceFilter}
+                onChange={(e) => {
+                  setToolSourceFilter(e.target.value as '' | ToolTelemetrySource);
+                  setPage(1);
+                }}
+                className="ledger-input h-9 w-36 py-1 text-xs"
+              >
+                <option value="">All Layers</option>
+                <option value="gateway_wire">Layer 1: Wire</option>
+                <option value="client_otlp">Layer 2: OTLP</option>
               </select>
             </>
           ) : plane === 'soc' ? (
@@ -726,6 +823,24 @@ export function AuditLogsPage({
               mono
             />
           </div>
+        </div>
+      ) : plane === 'tools' ? (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary">
+          <div className="flex items-center gap-2.5">
+            <Wrench className="h-4 w-4 shrink-0 text-plot" />
+            <span>
+              <strong className="font-semibold text-ink-primary">
+                Plane A (BigQuery ag_finops.tool_usage_events):
+              </strong>{' '}
+              Dual-layer tool metadata stream combining always-on Gateway Wire calls and Antigravity
+              Client OTLP execution events (zero prompts, paths, commands, or stdout).
+            </span>
+          </div>
+          <StatusTag
+            label={isBigQueryLive ? 'Live BigQuery' : 'SQL Ledger'}
+            tone={isBigQueryLive ? 'healthy' : 'neutral'}
+            mono
+          />
         </div>
       ) : plane === 'soc' ? (
         <div
@@ -856,6 +971,16 @@ export function AuditLogsPage({
                         ) : (
                           <span className="text-ink-primary">{ev.servedModel}</span>
                         )}
+                        {ev.toolCallCount && ev.toolCallCount > 0 ? (
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                            <span className="rounded bg-blue-1/70 px-1.5 py-0 font-mono-tabular text-[10px] font-medium text-blue-5">
+                              {ev.toolCallCount} tool{ev.toolCallCount > 1 ? 's' : ''}
+                              {ev.toolNames && ev.toolNames.length > 0
+                                ? `: ${ev.toolNames.slice(0, 2).join(', ')}${ev.toolNames.length > 2 ? '…' : ''}`
+                                : ''}
+                            </span>
+                          </div>
+                        ) : null}
                       </td>
                       <td className="px-3.5 py-2.5 whitespace-nowrap">
                         <BudgetDecisionTag decision={ev.budgetAction} />
@@ -917,6 +1042,147 @@ export function AuditLogsPage({
                 }}
               />
             ) : null}
+            </>
+          )}
+        </section>
+      ) : plane === 'tools' ? (
+        <section className="ledger-surface overflow-hidden" data-testid="tools-events-table">
+          {toolEvents.length === 0 ? (
+            <EmptyState
+              title="No tool usage events match"
+              description="Run an Antigravity agentic prompt that invokes tools (or enable Client OTLP via ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT) to stream real tool execution records here."
+            />
+          ) : (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[980px] border-collapse text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th className="ledger-th">Timestamp</th>
+                      <th className="ledger-th">User / Surface</th>
+                      <th className="ledger-th">Tool &amp; Category</th>
+                      <th className="ledger-th">Layer</th>
+                      <th className="ledger-th">Status</th>
+                      <th className="ledger-th text-right">Duration</th>
+                      <th className="ledger-th text-right">Payload / Schema</th>
+                      <th className="ledger-th text-right">Trace</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {toolEvents.map((ev) => (
+                      <tr
+                        key={ev.eventId}
+                        onClick={() => {
+                          if (ev.traceId) setSelectedTraceId(ev.traceId);
+                        }}
+                        className={
+                          ev.traceId
+                            ? 'cursor-pointer transition-colors hover:bg-surface-hover'
+                            : 'hover:bg-surface-hover/50'
+                        }
+                      >
+                        <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
+                          {formatDateTime(ev.eventTs)}
+                        </td>
+                        <td className="max-w-[230px] px-3.5 py-2.5">
+                          <p className="truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary">
+                            {ev.userEmail}
+                          </p>
+                          <p className="font-mono-tabular text-[10.5px] text-ink-muted">
+                            {ev.teamId} · {ev.clientSurface}
+                            {ev.clientVersion ? ` v${ev.clientVersion}` : ''}
+                          </p>
+                        </td>
+                        <td className="px-3.5 py-2.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono-tabular text-[11.5px] font-semibold text-ink-primary">
+                              {ev.toolName}
+                            </span>
+                            <span className="rounded bg-well px-1.5 py-0 font-mono-tabular text-[10px] text-mid">
+                              {ev.toolCategory}
+                            </span>
+                            {ev.mcpServer ? (
+                              <span className="rounded bg-blue-1/70 px-1.5 py-0 font-mono-tabular text-[10px] font-semibold text-blue-5">
+                                mcp:{ev.mcpServer}
+                              </span>
+                            ) : null}
+                          </div>
+                          {ev.servedModel ? (
+                            <p className="mt-0.5 font-mono-tabular text-[10.5px] text-ink-muted">
+                              model: {ev.servedModel}
+                            </p>
+                          ) : null}
+                        </td>
+                        <td className="px-3.5 py-2.5 whitespace-nowrap">
+                          <StatusTag
+                            label={ev.telemetrySource === 'client_otlp' ? 'CLIENT OTLP' : 'GATEWAY WIRE'}
+                            tone={ev.telemetrySource === 'client_otlp' ? 'cobalt' : 'neutral'}
+                            mono
+                          />
+                        </td>
+                        <td className="px-3.5 py-2.5 whitespace-nowrap">
+                          <StatusTag
+                            label={ev.status}
+                            tone={
+                              ev.status === 'ERROR' || ev.status === 'DENIED'
+                                ? 'blocked'
+                                : ev.status === 'CANCELED'
+                                  ? 'alert'
+                                  : ev.status === 'PROPOSED'
+                                    ? 'neutral'
+                                    : 'healthy'
+                            }
+                            mono
+                          />
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
+                          {ev.durationMs !== null ? formatLatency(ev.durationMs) : '—'}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right font-mono-tabular text-[11px] text-ink-secondary whitespace-nowrap">
+                          {ev.resultEstTokens
+                            ? `${formatTokens(ev.resultEstTokens)} res`
+                            : ev.toolSchemaEstTokens
+                              ? `${formatTokens(ev.toolSchemaEstTokens)} schema`
+                              : ev.argBytes
+                                ? `${ev.argBytes} B args`
+                                : '—'}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
+                          {ev.traceId ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedTraceId(ev.traceId);
+                              }}
+                              className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2.5 font-mono-tabular text-[11px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle"
+                            >
+                              <Activity className="h-3 w-3" />
+                              Trace
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-ink-muted">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="border-t border-border px-4 py-2.5">
+                <PaginationBar
+                  page={page}
+                  pageSize={pageSize}
+                  total={toolTotal}
+                  totalPages={Math.max(1, Math.ceil(toolTotal / pageSize))}
+                  onPageChange={setPage}
+                  onPageSizeChange={(next) => {
+                    setPageSize(next);
+                    setPage(1);
+                  }}
+                  itemLabel="tool events"
+                />
+              </div>
             </>
           )}
         </section>

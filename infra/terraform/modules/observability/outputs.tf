@@ -13,6 +13,11 @@ output "finops_table_fqn" {
   value       = "${var.project_id}.${google_bigquery_table.inference_usage_events.dataset_id}.${google_bigquery_table.inference_usage_events.table_id}"
 }
 
+output "tool_usage_table_fqn" {
+  description = "Fully-qualified BigQuery table name for metadata-only Antigravity tool & agent usage events."
+  value       = "${var.project_id}.${google_bigquery_table.tool_usage_events.dataset_id}.${google_bigquery_table.tool_usage_events.table_id}"
+}
+
 output "soc_audit_table_fqn" {
   description = "Fully-qualified BigQuery table name for Model Armor SDP-redacted SOC prompt audit inserts."
   value       = "${var.project_id}.${google_bigquery_table.prompt_audit_events.dataset_id}.${google_bigquery_table.prompt_audit_events.table_id}"

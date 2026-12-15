@@ -40,6 +40,11 @@ import {
   type TopUpRequest,
   type TopUpScopeType,
   type TopUpStatus,
+  type ToolCategory,
+  type ToolEventKind,
+  type ToolExecutionStatus,
+  type ToolTelemetrySource,
+  type ToolUsageEvent,
   type TraceSpan,
   type UpdateBUInput,
   type UpdateIdpConfigInput,
@@ -190,6 +195,30 @@ export interface RunawayBurstThresholdOptions {
   minHourlyUsd: number;
   minHourlyRequests: number;
   limit?: number;
+}
+
+export interface ToolUsageQueryFilter {
+  orgId?: string;
+  buId?: string;
+  teamId?: string;
+  userId?: string;
+  sinceIso?: string;
+  untilIso?: string;
+  toolCategory?: ToolCategory;
+  mcpServer?: string;
+  status?: ToolExecutionStatus;
+  telemetrySource?: ToolTelemetrySource;
+  eventKind?: ToolEventKind;
+  search?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface InferenceToolTokenSummary {
+  totalRequests: number;
+  totalInputTokens: number;
+  totalSchemaEstTokens: number;
+  totalEstimatedUsd: number;
 }
 
 export interface ControlPlaneRepository {
@@ -362,6 +391,21 @@ export interface ControlPlaneRepository {
     filter: UsageAnalyticsFilter,
     thresholds: RunawayBurstThresholdOptions,
   ): Promise<RawRunawayBurstRow[]>;
+
+  // Plane A (Tools) Antigravity Tool & Agent Usage Events
+  insertToolUsageEvent(event: ToolUsageEvent): Promise<void>;
+  listToolUsageEvents(
+    filter?: ToolUsageQueryFilter,
+  ): Promise<{ events: ToolUsageEvent[]; total: number }>;
+  getToolUsageEventsByTraceId(traceId: string): Promise<ToolUsageEvent[]>;
+  getInferenceToolTokenSummary(filter: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    userId?: string;
+    sinceIso: string;
+    untilIso?: string;
+  }): Promise<InferenceToolTokenSummary>;
 
   // Plane B SOC Audit Events
   insertSocAuditEvent(event: SocAuditEvent): Promise<void>;
@@ -743,6 +787,69 @@ function mapFinOpsRow(r: SqlRow): FinOpsEvent {
     cacheSavingsUsd: toNum(r.cache_savings_usd),
     latencyMs: toNum(r.latency_ms),
     httpStatus: toNum(r.http_status),
+    toolCallCount: r.tool_call_count !== undefined && r.tool_call_count !== null ? toNum(r.tool_call_count) : null,
+    toolNames: r.tool_names_json ? parseJson<string[]>(r.tool_names_json, []) : undefined,
+    declaredToolCount:
+      r.declared_tool_count !== undefined && r.declared_tool_count !== null
+        ? toNum(r.declared_tool_count)
+        : null,
+    toolSchemaEstTokens:
+      r.tool_schema_est_tokens !== undefined && r.tool_schema_est_tokens !== null
+        ? toNum(r.tool_schema_est_tokens)
+        : null,
+  };
+}
+
+function mapToolUsageRow(r: SqlRow): ToolUsageEvent {
+  return {
+    eventId: toStr(r.event_id),
+    eventTs: toStr(r.event_ts),
+    telemetrySource: (toStr(r.telemetry_source, 'gateway_wire') as ToolTelemetrySource),
+    eventKind: (toStr(r.event_kind, 'tool_execution') as ToolEventKind),
+    requestId: toNullStr(r.request_id),
+    traceId: toNullStr(r.trace_id),
+    conversationId: toNullStr(r.conversation_id),
+    trajectoryId: toNullStr(r.trajectory_id),
+    executionId: toNullStr(r.execution_id),
+    toolCallId: toNullStr(r.tool_call_id),
+    orgId: toStr(r.org_id),
+    buId: toStr(r.bu_id),
+    teamId: toStr(r.team_id),
+    userId: toStr(r.user_id),
+    userEmail: toStr(r.user_email),
+    clientSurface: toStr(r.client_surface, 'antigravity'),
+    clientVersion: toNullStr(r.client_version),
+    authMethod: toNullStr(r.auth_method),
+    servedModel: toNullStr(r.served_model),
+    toolName: toStr(r.tool_name, 'unknown_tool'),
+    toolCategory: (toStr(r.tool_category, 'other') as ToolCategory),
+    mcpServer: toNullStr(r.mcp_server),
+    stepType: toNullStr(r.step_type),
+    status: (toStr(r.status, 'DONE') as ToolExecutionStatus),
+    errorCode: toNullStr(r.error_code),
+    durationMs: r.duration_ms !== undefined && r.duration_ms !== null ? toNum(r.duration_ms) : null,
+    argBytes: r.arg_bytes !== undefined && r.arg_bytes !== null ? toNum(r.arg_bytes) : null,
+    resultBytes: r.result_bytes !== undefined && r.result_bytes !== null ? toNum(r.result_bytes) : null,
+    resultEstTokens:
+      r.result_est_tokens !== undefined && r.result_est_tokens !== null
+        ? toNum(r.result_est_tokens)
+        : null,
+    declaredToolCount:
+      r.declared_tool_count !== undefined && r.declared_tool_count !== null
+        ? toNum(r.declared_tool_count)
+        : null,
+    toolSchemaEstTokens:
+      r.tool_schema_est_tokens !== undefined && r.tool_schema_est_tokens !== null
+        ? toNum(r.tool_schema_est_tokens)
+        : null,
+    attributedUsd:
+      r.attributed_usd !== undefined && r.attributed_usd !== null ? toNum(r.attributed_usd) : null,
+    generatorInvocations:
+      r.generator_invocations !== undefined && r.generator_invocations !== null
+        ? toNum(r.generator_invocations)
+        : null,
+    programmingLanguage: toNullStr(r.programming_language),
+    terminationReason: toNullStr(r.termination_reason),
   };
 }
 
@@ -1097,11 +1204,53 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         after_json   TEXT
       );
 
+      CREATE TABLE IF NOT EXISTS tool_usage_events (
+        event_id                TEXT PRIMARY KEY,
+        event_ts                TEXT NOT NULL,
+        telemetry_source        TEXT NOT NULL,
+        event_kind              TEXT NOT NULL,
+        request_id              TEXT,
+        trace_id                TEXT,
+        conversation_id         TEXT,
+        trajectory_id           TEXT,
+        execution_id            TEXT,
+        tool_call_id            TEXT,
+        org_id                  TEXT NOT NULL,
+        bu_id                   TEXT NOT NULL,
+        team_id                 TEXT NOT NULL,
+        user_id                 TEXT NOT NULL,
+        user_email              TEXT NOT NULL,
+        client_surface          TEXT NOT NULL DEFAULT 'antigravity',
+        client_version          TEXT,
+        auth_method             TEXT,
+        served_model            TEXT,
+        tool_name               TEXT NOT NULL,
+        tool_category           TEXT NOT NULL DEFAULT 'other',
+        mcp_server              TEXT,
+        step_type               TEXT,
+        status                  TEXT NOT NULL DEFAULT 'DONE',
+        error_code              TEXT,
+        duration_ms             INTEGER,
+        arg_bytes               INTEGER,
+        result_bytes            INTEGER,
+        result_est_tokens       INTEGER,
+        declared_tool_count     INTEGER,
+        tool_schema_est_tokens  INTEGER,
+        attributed_usd          REAL,
+        generator_invocations   INTEGER,
+        programming_language    TEXT,
+        termination_reason      TEXT
+      );
+
       CREATE INDEX IF NOT EXISTS idx_finops_ts ON finops_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_finops_user_ts ON finops_events (user_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_finops_team_ts ON finops_events (team_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_finops_bu_ts ON finops_events (bu_id, event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_finops_org_ts ON finops_events (org_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_tool_usage_ts ON tool_usage_events (event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_tool_usage_scope_ts ON tool_usage_events (org_id, bu_id, team_id, event_ts DESC);
+      CREATE INDEX IF NOT EXISTS idx_tool_usage_call_id ON tool_usage_events (tool_call_id);
+      CREATE INDEX IF NOT EXISTS idx_tool_usage_trace ON tool_usage_events (trace_id);
       CREATE INDEX IF NOT EXISTS idx_soc_ts ON soc_audit_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
       CREATE INDEX IF NOT EXISTS idx_alerts_ts ON budget_alerts (event_ts DESC);
@@ -1191,6 +1340,19 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         this.db.exec(alterSql);
       }
     }
+    const finopsCols = this.db.prepare('PRAGMA table_info(finops_events)').all() as SqlRow[];
+    const finopsColNames = new Set(finopsCols.map((c) => toStr(c.name)));
+    const finopsMigrations: Array<[string, string]> = [
+      ['tool_call_count', 'ALTER TABLE finops_events ADD COLUMN tool_call_count INTEGER NOT NULL DEFAULT 0;'],
+      ['tool_names_json', 'ALTER TABLE finops_events ADD COLUMN tool_names_json TEXT;'],
+      ['declared_tool_count', 'ALTER TABLE finops_events ADD COLUMN declared_tool_count INTEGER;'],
+      ['tool_schema_est_tokens', 'ALTER TABLE finops_events ADD COLUMN tool_schema_est_tokens INTEGER;'],
+    ];
+    for (const [colName, alterSql] of finopsMigrations) {
+      if (!finopsColNames.has(colName)) {
+        this.db.exec(alterSql);
+      }
+    }
   }
 
   public async close(): Promise<void> {
@@ -1250,6 +1412,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'budget_alerts',
         'trace_spans',
         'soc_audit_events',
+        'tool_usage_events',
         'finops_events',
         'topup_requests',
         'issued_keys',
@@ -3403,5 +3566,189 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       )
       .run(...alertIds);
     return Number(result.changes ?? 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // Plane A (Tools): Antigravity Tool & Agentic Usage Events
+  // -------------------------------------------------------------------------
+
+  public async insertToolUsageEvent(event: ToolUsageEvent): Promise<void> {
+    this.conn()
+      .prepare(
+        `INSERT OR REPLACE INTO tool_usage_events (
+           event_id, event_ts, telemetry_source, event_kind,
+           request_id, trace_id, conversation_id, trajectory_id, execution_id, tool_call_id,
+           org_id, bu_id, team_id, user_id, user_email,
+           client_surface, client_version, auth_method, served_model,
+           tool_name, tool_category, mcp_server, step_type, status, error_code,
+           duration_ms, arg_bytes, result_bytes, result_est_tokens,
+           declared_tool_count, tool_schema_est_tokens, attributed_usd,
+           generator_invocations, programming_language, termination_reason
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        event.eventId,
+        event.eventTs,
+        event.telemetrySource,
+        event.eventKind,
+        event.requestId,
+        event.traceId,
+        event.conversationId,
+        event.trajectoryId,
+        event.executionId,
+        event.toolCallId,
+        event.orgId,
+        event.buId,
+        event.teamId,
+        event.userId,
+        event.userEmail,
+        event.clientSurface,
+        event.clientVersion,
+        event.authMethod,
+        event.servedModel,
+        event.toolName,
+        event.toolCategory,
+        event.mcpServer,
+        event.stepType,
+        event.status,
+        event.errorCode,
+        event.durationMs,
+        event.argBytes,
+        event.resultBytes,
+        event.resultEstTokens,
+        event.declaredToolCount,
+        event.toolSchemaEstTokens,
+        event.attributedUsd,
+        event.generatorInvocations,
+        event.programmingLanguage,
+        event.terminationReason,
+      );
+  }
+
+  public async listToolUsageEvents(
+    filter?: ToolUsageQueryFilter,
+  ): Promise<{ events: ToolUsageEvent[]; total: number }> {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.orgId) {
+      clauses.push('org_id = ?');
+      params.push(filter.orgId);
+    }
+    if (filter?.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter?.teamId) {
+      clauses.push('team_id = ?');
+      params.push(filter.teamId);
+    }
+    if (filter?.userId) {
+      clauses.push('user_id = ?');
+      params.push(filter.userId);
+    }
+    if (filter?.sinceIso) {
+      clauses.push('event_ts >= ?');
+      params.push(filter.sinceIso);
+    }
+    if (filter?.untilIso) {
+      clauses.push('event_ts < ?');
+      params.push(filter.untilIso);
+    }
+    if (filter?.toolCategory) {
+      clauses.push('tool_category = ?');
+      params.push(filter.toolCategory);
+    }
+    if (filter?.mcpServer) {
+      clauses.push('LOWER(COALESCE(mcp_server, "")) = LOWER(?)');
+      params.push(filter.mcpServer);
+    }
+    if (filter?.status) {
+      clauses.push('status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.telemetrySource) {
+      clauses.push('telemetry_source = ?');
+      params.push(filter.telemetrySource);
+    }
+    if (filter?.eventKind) {
+      clauses.push('event_kind = ?');
+      params.push(filter.eventKind);
+    }
+    if (filter?.search) {
+      clauses.push(
+        '(LOWER(tool_name) LIKE ? OR LOWER(COALESCE(mcp_server, "")) LIKE ? OR LOWER(user_email) LIKE ? OR LOWER(COALESCE(trace_id, "")) LIKE ? OR LOWER(COALESCE(error_code, "")) LIKE ?)',
+      );
+      const like = `%${filter.search.toLowerCase()}%`;
+      params.push(like, like, like, like, like);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRow = this.conn()
+      .prepare(`SELECT COUNT(*) AS cnt FROM tool_usage_events ${where}`)
+      .get(...params) as SqlRow;
+    const limit = Math.min(25_000, Math.max(1, filter?.limit ?? 100));
+    const offset = Math.max(0, filter?.offset ?? 0);
+    const rows = this.conn()
+      .prepare(`SELECT * FROM tool_usage_events ${where} ORDER BY event_ts DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as SqlRow[];
+    return {
+      events: rows.map(mapToolUsageRow),
+      total: toNum(countRow?.cnt, 0),
+    };
+  }
+
+  public async getToolUsageEventsByTraceId(traceId: string): Promise<ToolUsageEvent[]> {
+    const rows = this.conn()
+      .prepare('SELECT * FROM tool_usage_events WHERE trace_id = ? ORDER BY event_ts ASC LIMIT 200')
+      .all(traceId) as SqlRow[];
+    return rows.map(mapToolUsageRow);
+  }
+
+  public async getInferenceToolTokenSummary(filter: {
+    orgId?: string;
+    buId?: string;
+    teamId?: string;
+    userId?: string;
+    sinceIso: string;
+    untilIso?: string;
+  }): Promise<InferenceToolTokenSummary> {
+    const clauses: string[] = ['event_ts >= ?'];
+    const params: Array<string | number> = [filter.sinceIso];
+    if (filter.untilIso) {
+      clauses.push('event_ts < ?');
+      params.push(filter.untilIso);
+    }
+    if (filter.orgId) {
+      clauses.push('org_id = ?');
+      params.push(filter.orgId);
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = ?');
+      params.push(filter.teamId);
+    }
+    if (filter.userId) {
+      clauses.push('user_id = ?');
+      params.push(filter.userId);
+    }
+    const row = this.conn()
+      .prepare(
+        `SELECT
+           COUNT(*) AS total_requests,
+           COALESCE(SUM(input_tokens), 0) AS total_input_tokens,
+           COALESCE(SUM(COALESCE(tool_schema_est_tokens, 0)), 0) AS total_schema_est_tokens,
+           COALESCE(SUM(estimated_usd), 0) AS total_estimated_usd
+         FROM finops_events
+         WHERE ${clauses.join(' AND ')}`,
+      )
+      .get(...params) as SqlRow;
+    return {
+      totalRequests: toNum(row?.total_requests),
+      totalInputTokens: toNum(row?.total_input_tokens),
+      totalSchemaEstTokens: toNum(row?.total_schema_est_tokens),
+      totalEstimatedUsd: toNum(row?.total_estimated_usd),
+    };
   }
 }

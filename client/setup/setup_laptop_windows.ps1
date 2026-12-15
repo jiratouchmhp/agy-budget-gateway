@@ -67,6 +67,9 @@ param(
     [switch]$SkipTest,
 
     [Parameter(Mandatory = $false)]
+    [switch]$NoOtel,
+
+    [Parameter(Mandatory = $false)]
     [switch]$Reset
 )
 
@@ -82,7 +85,10 @@ $AllGatewayEnvNames = @(
     "AGY_LLM_GATEWAY_MODELS",
     "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
     "AGY_LLM_GATEWAY_TIER_FLASH",
-    "AGY_LLM_GATEWAY_TIER_PRO"
+    "AGY_LLM_GATEWAY_TIER_PRO",
+    "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT",
+    "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL",
+    "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"
 )
 
 function Convert-ToOrderedHashtable {
@@ -310,6 +316,12 @@ elseif ($Mode -eq "env") {
         "AGY_LLM_GATEWAY_TIER_FLASH_LITE" = $TierFlashLite
         "AGY_LLM_GATEWAY_TIER_FLASH"      = $TierFlash
         "AGY_LLM_GATEWAY_TIER_PRO"        = $TierPro
+    }
+    if (-not $NoOtel) {
+        $gwTrimmed = $GatewayUrl.TrimEnd('/')
+        $envVars["ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT"] = "$gwTrimmed/agy-otel"
+        $envVars["ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/json"
+        $envVars["ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS"]  = "Authorization=Bearer $ApiKey"
     }
 
     foreach ($entry in $envVars.GetEnumerator()) {

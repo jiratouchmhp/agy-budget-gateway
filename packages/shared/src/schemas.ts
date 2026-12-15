@@ -1524,3 +1524,65 @@ export const SendFinOpsDigestInputSchema = z.object({
   range: UsageTimeRangeSchema.default('7d'),
   month: BillingMonthParamSchema,
 });
+
+// ---------------------------------------------------------------------------
+// (k) Dual-Layer Antigravity Tool & Agentic Usage Schemas
+// ---------------------------------------------------------------------------
+
+export const ToolCategorySchema = z.enum([
+  'filesystem',
+  'terminal',
+  'code_search',
+  'web_browser',
+  'mcp',
+  'subagent',
+  'planning',
+  'hook',
+  'command',
+  'other',
+]);
+
+export const ToolTelemetrySourceSchema = z.enum(['gateway_wire', 'client_otlp']);
+export const ToolEventKindSchema = z.enum([
+  'tool_execution',
+  'agent_turn',
+  'hook_execution',
+  'command_usage',
+]);
+export const ToolExecutionStatusSchema = z.enum([
+  'DONE',
+  'ERROR',
+  'CANCELED',
+  'DENIED',
+  'PROPOSED',
+]);
+
+export const ToolAnalyticsQuerySchema = z.object({
+  scopeType: ScopeTypeSchema.optional(),
+  scopeId: z.string().trim().min(1).max(128).optional(),
+  range: UsageTimeRangeSchema.default('14d'),
+  month: BillingMonthParamSchema,
+  toolCategory: z.union([z.literal('all'), ToolCategorySchema]).default('all'),
+  mcpServer: z.string().trim().max(96).optional(),
+  telemetrySource: z.union([z.literal('all'), ToolTelemetrySourceSchema]).default('all'),
+  search: z.string().trim().max(120).optional(),
+  sortBy: z
+    .enum(['invocations_desc', 'spend_desc', 'error_rate_desc', 'latency_desc', 'name_asc'])
+    .default('invocations_desc'),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(25),
+});
+
+export const ToolLogsQuerySchema = z.object({
+  search: z.string().trim().max(120).optional(),
+  toolCategory: ToolCategorySchema.optional(),
+  mcpServer: z.string().trim().max(96).optional(),
+  status: ToolExecutionStatusSchema.optional(),
+  telemetrySource: ToolTelemetrySourceSchema.optional(),
+  eventKind: ToolEventKindSchema.optional(),
+  buId: z.string().trim().max(128).optional(),
+  teamId: z.string().trim().max(128).optional(),
+  userId: z.string().trim().max(128).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(200).default(50),
+});

@@ -814,6 +814,10 @@ export interface FinOpsEvent {
   ttftMs?: number | null;
   budgetCheckMs?: number | null;
   modelArmorMs?: number | null;
+  toolCallCount?: number | null;
+  toolNames?: string[];
+  declaredToolCount?: number | null;
+  toolSchemaEstTokens?: number | null;
 }
 
 /** Plane B: SOC prompt & response audit record (CMEK restricted, Model Armor SDP redacted). */
@@ -2219,5 +2223,232 @@ export interface DeveloperCoachingSummary {
     requestSharePct: number;
     requests: number;
   }>;
+  topTools?: Array<{
+    toolName: string;
+    category: ToolCategory;
+    mcpServer: string | null;
+    invocations: number;
+    errorRatePct: number;
+    avgDurationMs: number | null;
+  }>;
   tips: DeveloperCoachingTip[];
+}
+
+// ---------------------------------------------------------------------------
+// (k) Dual-Layer Antigravity Tool & Agentic Usage Telemetry (Plane A Metadata)
+// ---------------------------------------------------------------------------
+
+export type ToolCategory =
+  | 'filesystem'
+  | 'terminal'
+  | 'code_search'
+  | 'web_browser'
+  | 'mcp'
+  | 'subagent'
+  | 'planning'
+  | 'hook'
+  | 'command'
+  | 'other';
+
+export type ToolTelemetrySource = 'gateway_wire' | 'client_otlp';
+export type ToolEventKind = 'tool_execution' | 'agent_turn' | 'hook_execution' | 'command_usage';
+export type ToolExecutionStatus = 'DONE' | 'ERROR' | 'CANCELED' | 'DENIED' | 'PROPOSED';
+
+/** Plane A metadata-only tool or agentic execution event (zero prompts, args, paths, or stdout). */
+export interface ToolUsageEvent {
+  eventId: string;
+  eventTs: string;
+  telemetrySource: ToolTelemetrySource;
+  eventKind: ToolEventKind;
+  requestId: string | null;
+  traceId: string | null;
+  conversationId: string | null;
+  trajectoryId: string | null;
+  executionId: string | null;
+  toolCallId: string | null;
+  orgId: string;
+  buId: string;
+  teamId: string;
+  userId: string;
+  userEmail: string;
+  clientSurface: string;
+  clientVersion: string | null;
+  authMethod: string | null;
+  servedModel: string | null;
+  toolName: string;
+  toolCategory: ToolCategory;
+  mcpServer: string | null;
+  stepType: string | null;
+  status: ToolExecutionStatus;
+  errorCode: string | null;
+  durationMs: number | null;
+  argBytes: number | null;
+  resultBytes: number | null;
+  resultEstTokens: number | null;
+  declaredToolCount: number | null;
+  toolSchemaEstTokens: number | null;
+  attributedUsd: number | null;
+  generatorInvocations: number | null;
+  programmingLanguage: string | null;
+  terminationReason: string | null;
+}
+
+export interface ToolLeaderboardRow {
+  toolName: string;
+  category: ToolCategory;
+  mcpServer: string | null;
+  invocations: number;
+  sharePct: number;
+  successCount: number;
+  errorCount: number;
+  deniedCount: number;
+  canceledCount: number;
+  successRatePct: number;
+  errorRatePct: number;
+  p50DurationMs: number | null;
+  p95DurationMs: number | null;
+  avgResultEstTokens: number;
+  attributedUsd: number;
+  uniqueUsers: number;
+  primarySource: ToolTelemetrySource;
+}
+
+export interface McpServerUsageRow {
+  mcpServer: string;
+  toolCount: number;
+  topTools: string[];
+  invocations: number;
+  shareOfMcpPct: number;
+  errorRatePct: number;
+  p95DurationMs: number | null;
+  attributedUsd: number;
+  resultEstTokens: number;
+  uniqueUsers: number;
+}
+
+export interface ToolCategoryMixRow {
+  category: ToolCategory;
+  label: string;
+  invocations: number;
+  sharePct: number;
+  errorCount: number;
+  errorRatePct: number;
+  attributedUsd: number;
+}
+
+export interface ToolDailyPoint {
+  date: string;
+  totalInvocations: number;
+  errorCount: number;
+  errorRatePct: number;
+  filesystem: number;
+  terminal: number;
+  codeSearch: number;
+  mcp: number;
+  webBrowser: number;
+  subagent: number;
+  planning: number;
+  other: number;
+}
+
+export interface HookOutcomeRow {
+  hookName: string;
+  invocations: number;
+  allowedCount: number;
+  deniedCount: number;
+  errorCount: number;
+  avgDurationMs: number | null;
+}
+
+export interface ClientFleetRow {
+  clientSurface: string;
+  clientVersion: string;
+  events: number;
+  uniqueUsers: number;
+  otlpEnabled: boolean;
+}
+
+export interface ToolScopeBreakdownRow {
+  scopeType: ScopeType;
+  scopeId: string;
+  scopeName: string;
+  subtitle?: string | null;
+  invocations: number;
+  mcpInvocations: number;
+  errorCount: number;
+  errorRatePct: number;
+  attributedUsd: number;
+  resultEstTokens: number;
+  topTool: string | null;
+  uniqueUsers: number;
+}
+
+export interface ToolUsageAnalyticsResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  month: string | null;
+  scope: {
+    scopeType: ScopeType;
+    scopeId: string;
+    scopeName: string;
+  };
+  coverage: {
+    gatewayWireActive: boolean;
+    gatewayWireEvents: number;
+    clientOtlpActive: boolean;
+    clientOtlpEvents: number;
+    clientOtlpUsers: number;
+    deduplicatedCount: number;
+    otlpEndpointUrl: string;
+  };
+  summary: {
+    totalInvocations: number;
+    previousPeriodInvocations: number;
+    invocationsDeltaPct: number | null;
+    builtinInvocations: number;
+    mcpInvocations: number;
+    mcpSharePct: number;
+    successRatePct: number;
+    errorCount: number;
+    deniedCount: number;
+    canceledCount: number;
+    activeMcpServers: number;
+    distinctToolsUsed: number;
+    toolSchemaEstTokens: number;
+    toolResultEstTokens: number;
+    toolTokenTaxSharePct: number | null;
+    estimatedToolTokenTaxUsd: number;
+    avgToolsPerInferenceTurn: number;
+    p50DurationMs: number | null;
+    p95DurationMs: number | null;
+    avgLlmCallsPerAgentTurn: number | null;
+    totalAgentTurns: number;
+    totalHookEvaluations: number;
+    hookDeniedCount: number;
+  };
+  dailyTrend: ToolDailyPoint[];
+  categoryMix: ToolCategoryMixRow[];
+  topTools: ToolLeaderboardRow[];
+  mcpServers: McpServerUsageRow[];
+  hookOutcomes: HookOutcomeRow[];
+  clientFleet: ClientFleetRow[];
+  byScope: ToolScopeBreakdownRow[];
+  tablePagination: {
+    page: number;
+    pageSize: number;
+    totalTools: number;
+    totalPages: number;
+  };
+}
+
+export interface PaginatedToolLogsResponse {
+  generatedAt: string;
+  source: 'bigquery' | 'sql';
+  items: ToolUsageEvent[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
 }

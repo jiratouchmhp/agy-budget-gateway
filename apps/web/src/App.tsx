@@ -182,7 +182,7 @@ export function App() {
   );
   const [gatewayTab, setGatewayTab] = useState<GatewayTab>(initial.gatewayTab);
   const [accessTab, setAccessTab] = useState<AccessTab>(initial.accessTab);
-  const [auditInitialPlane, setAuditInitialPlane] = useState<'finops' | 'soc' | 'alerts' | 'admin'>(
+  const [auditInitialPlane, setAuditInitialPlane] = useState<'finops' | 'tools' | 'soc' | 'alerts' | 'admin'>(
     'finops',
   );
   const [auditInitialStatusClass, setAuditInitialStatusClass] = useState<'' | FinOpsStatusClass>(
@@ -493,7 +493,7 @@ export function App() {
       statusFilter?: 'all' | BudgetStatus;
       gatewayTab?: GatewayTab;
       accessTab?: AccessTab;
-      auditPlane?: 'finops' | 'soc' | 'alerts' | 'admin';
+      auditPlane?: 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
     },
   ) {
     if (opts?.budgetsTab) setBudgetsTab(opts.budgetsTab);

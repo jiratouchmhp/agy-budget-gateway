@@ -11,6 +11,9 @@ import type {
   ScopeUsageRow,
   TelemetrySourceId,
   TokenUsageAnalyticsResponse,
+  ToolCategory,
+  ToolTelemetrySource,
+  ToolUsageAnalyticsResponse,
   UsageTimeRange,
   UserRole,
 } from '@agy/shared';
@@ -31,6 +34,7 @@ import {
 } from 'lucide-react';
 import {
   acknowledgeBudgetAlert,
+  buildToolAnalyticsExportCsvUrl,
   buildUsageExportCsvUrl,
   decideTopUp,
   getFinOpsChargeback,
@@ -38,6 +42,7 @@ import {
   getFinOpsEfficiency,
   getHierarchy,
   getModels,
+  getToolUsageAnalytics,
   getUsageAnalytics,
 } from '../api/client';
 import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
@@ -56,6 +61,7 @@ import {
 } from '../components/charts/TokenMonitorWidgets';
 import { ChargebackFocusTab } from '../components/finops/ChargebackFocusTab';
 import { FinOpsEfficiencyTab } from '../components/finops/FinOpsEfficiencyTab';
+import { ToolsUsageTab } from '../components/finops/ToolsUsageTab';
 import { WhatIfSimulatorTab } from '../components/finops/WhatIfSimulatorTab';
 import { ModelVendorIcon } from '../components/icons/BrandIcons';
 import { DownloadIcon, RefreshCwIcon } from '../components/icons/ShadcnIcons';
@@ -79,7 +85,7 @@ type ChildSort = 'spend_desc' | 'tokens_desc' | 'requests_desc' | 'name_asc';
 type BreakdownTab = 'scope' | 'model' | 'daily';
 type GovernanceCardTab = 'approvals' | 'alerts';
 type AdoptionCardTab = 'funnel' | 'distribution';
-type DashboardViewTab = 'overview' | 'efficiency' | 'simulator' | 'chargeback';
+type DashboardViewTab = 'overview' | 'efficiency' | 'tools' | 'simulator' | 'chargeback';
 
 const DEEP_TELEMETRY_STORAGE_KEY = 'agy.dashboard.deepOpen';
 
@@ -131,7 +137,7 @@ interface DashboardPageProps {
       statusFilter?: 'all' | BudgetStatus;
       gatewayTab?: 'models' | 'console' | 'ops';
       accessTab?: 'identity' | 'keys' | 'audit';
-      auditPlane?: 'finops' | 'soc' | 'alerts' | 'admin';
+      auditPlane?: 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
     },
   ) => void;
   onOpenOnboarding?: () => void;
@@ -200,7 +206,9 @@ export function DashboardPage({
   const [dashTab, setDashTab] = useState<DashboardViewTab>(() => {
     if (typeof window === 'undefined') return 'overview';
     const raw = new URLSearchParams(window.location.search).get('dashTab');
-    return raw === 'efficiency' || raw === 'simulator' || raw === 'chargeback' ? raw : 'overview';
+    return raw === 'efficiency' || raw === 'tools' || raw === 'simulator' || raw === 'chargeback'
+      ? raw
+      : 'overview';
   });
   const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>('scope');
   const [adoptionTab, setAdoptionTab] = useState<AdoptionCardTab>('funnel');
@@ -212,6 +220,17 @@ export function DashboardPage({
   const [digestPreview, setDigestPreview] = useState<FinOpsDigestPayload | null>(null);
   const [loadingChargeback, setLoadingChargeback] = useState(false);
   const [chargebackError, setChargebackError] = useState<string | null>(null);
+  const [toolsData, setToolsData] = useState<ToolUsageAnalyticsResponse | null>(null);
+  const [loadingTools, setLoadingTools] = useState(false);
+  const [toolsError, setToolsError] = useState<string | null>(null);
+  const [toolCategoryFilter, setToolCategoryFilter] = useState<'all' | ToolCategory>('all');
+  const [toolSourceFilter, setToolSourceFilter] = useState<'all' | ToolTelemetrySource>('all');
+  const [toolSearch, setToolSearch] = useState('');
+  const [toolSortBy, setToolSortBy] = useState<
+    'invocations_desc' | 'spend_desc' | 'error_rate_desc' | 'latency_desc' | 'name_asc'
+  >('invocations_desc');
+  const [toolPage, setToolPage] = useState(1);
+  const [toolPageSize, setToolPageSize] = useState(25);
   const [deepOpen, setDeepOpen] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(DEEP_TELEMETRY_STORAGE_KEY) === '1';
@@ -415,13 +434,53 @@ export function DashboardPage({
     }
   }, [scopeType, scopeId, range, month, source, provider]);
 
+  const loadTools = useCallback(async () => {
+    setLoadingTools(true);
+    setToolsError(null);
+    try {
+      const res = await getToolUsageAnalytics({
+        scopeType: scopeId ? scopeType : undefined,
+        scopeId: scopeId || undefined,
+        range,
+        month: month || undefined,
+        toolCategory: toolCategoryFilter,
+        telemetrySource: toolSourceFilter,
+        search: toolSearch.trim() || undefined,
+        sortBy: toolSortBy,
+        page: toolPage,
+        pageSize: toolPageSize,
+      });
+      setToolsData(res);
+    } catch (err) {
+      setToolsError(err instanceof Error ? err.message : 'Failed to load tool usage telemetry');
+    } finally {
+      setLoadingTools(false);
+    }
+  }, [
+    scopeType,
+    scopeId,
+    range,
+    month,
+    toolCategoryFilter,
+    toolSourceFilter,
+    toolSearch,
+    toolSortBy,
+    toolPage,
+    toolPageSize,
+  ]);
+
   useEffect(() => {
     if (dashTab === 'efficiency' || dashTab === 'simulator') {
       void loadEfficiency();
     } else if (dashTab === 'chargeback') {
       void loadChargeback();
+    } else if (dashTab === 'tools') {
+      const t = window.setTimeout(() => {
+        void loadTools();
+      }, 100);
+      return () => window.clearTimeout(t);
     }
-  }, [dashTab, loadEfficiency, loadChargeback]);
+  }, [dashTab, loadEfficiency, loadChargeback, loadTools]);
 
   function openPolicyByScope(targetType: ScopeType, targetId: string) {
     if (!tree) return;
@@ -712,6 +771,7 @@ export function DashboardPage({
                 [
                   ['overview', 'Overview'],
                   ['efficiency', 'Efficiency & Waste'],
+                  ['tools', 'Tools & Agent'],
                   ['simulator', 'What-If Simulator'],
                   ['chargeback', 'Chargeback & FOCUS'],
                 ] as const
@@ -863,14 +923,15 @@ export function DashboardPage({
                 void loadDashboard(true);
                 if (dashTab === 'efficiency' || dashTab === 'simulator') void loadEfficiency();
                 if (dashTab === 'chargeback') void loadChargeback();
+                if (dashTab === 'tools') void loadTools();
               }}
-              disabled={refreshing || loadingEfficiency || loadingChargeback}
+              disabled={refreshing || loadingEfficiency || loadingChargeback || loadingTools}
               aria-label="Refresh dashboard"
               className="grid size-9 place-items-center rounded-lg border border-line bg-card text-mid transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
             >
               <RefreshCwIcon
                 size={15}
-                spinning={refreshing || loadingEfficiency || loadingChargeback}
+                spinning={refreshing || loadingEfficiency || loadingChargeback || loadingTools}
               />
             </button>
           </div>
@@ -987,6 +1048,61 @@ export function DashboardPage({
             onJumpToSimulator={() => setDashTab('simulator')}
             onOpenScopePolicy={openPolicyByScope}
             onNavigate={onNavigate}
+          />
+        ) : null
+      ) : dashTab === 'tools' ? (
+        loadingTools && !toolsData ? (
+          <LoadingLedger rows={5} />
+        ) : toolsError && !toolsData ? (
+          <ErrorBanner message={toolsError} onRetry={() => void loadTools()} />
+        ) : toolsData ? (
+          <ToolsUsageTab
+            data={toolsData}
+            categoryFilter={toolCategoryFilter}
+            onCategoryFilterChange={(cat) => {
+              setToolCategoryFilter(cat);
+              setToolPage(1);
+            }}
+            sourceFilter={toolSourceFilter}
+            onSourceFilterChange={(src) => {
+              setToolSourceFilter(src);
+              setToolPage(1);
+            }}
+            search={toolSearch}
+            onSearchChange={(val) => {
+              setToolSearch(val);
+              setToolPage(1);
+            }}
+            sortBy={toolSortBy}
+            onSortByChange={(val) => {
+              setToolSortBy(val);
+              setToolPage(1);
+            }}
+            page={toolPage}
+            pageSize={toolPageSize}
+            onPageChange={setToolPage}
+            onPageSizeChange={setToolPageSize}
+            onExportCsv={() => {
+              const url = buildToolAnalyticsExportCsvUrl({
+                scopeType: scopeId ? scopeType : undefined,
+                scopeId: scopeId || undefined,
+                range,
+                month: month || undefined,
+                toolCategory: toolCategoryFilter,
+                telemetrySource: toolSourceFilter,
+                search: toolSearch.trim() || undefined,
+                sortBy: toolSortBy,
+              });
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `agy-tools-usage-${month || range}-${new Date().toISOString().slice(0, 10)}.csv`;
+              document.body.appendChild(a);
+              a.click();
+              a.remove();
+            }}
+            onOpenToolAuditLogs={() =>
+              onNavigate('access', { accessTab: 'audit', auditPlane: 'tools' })
+            }
           />
         ) : null
       ) : dashTab === 'simulator' ? (

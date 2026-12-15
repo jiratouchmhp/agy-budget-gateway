@@ -16,7 +16,7 @@ A deployment separates administration, inference proxying, private state, and ob
 
 | Attribute | Plane A: `ag_finops.inference_usage_events` | Plane B: `ag_audit_prompts.prompt_audit_events` |
 | :--- | :--- | :--- |
-| Contents | Metadata only: timestamps, `request_id`, `trace_id`, hierarchy IDs, `user_email`, `client_surface`, `auth_method`, requested/served model, `budget_action`, `triggered_scope`, token counts, `estimated_usd`, `latency_ms`, `ttft_ms`, `budget_check_ms`, `model_armor_ms`, `http_status`, `error_code` | Redacted audit payload: `request_id`, `trace_id`, `user_email`, `bu_id`, `team_id`, `served_model`, `model_armor_verdict` (`PASS`, `MASKED`, `BLOCKED`), `detected_findings`, `redacted_prompt_json`, `redacted_response_text`, `client_ip_hash` |
+| Contents | Metadata only: timestamps, `request_id`, `trace_id`, hierarchy IDs, `user_email`, `client_surface`, `auth_method`, requested/served model, `budget_action`, `triggered_scope`, token counts, `estimated_usd`, `latency_ms`, `ttft_ms`, `budget_check_ms`, `model_armor_ms`, `tool_call_count`, `tool_names_json`, `declared_tool_count`, `tool_schema_est_tokens`, `http_status`, `error_code`. Companion table `ag_finops.tool_usage_events` (plus coalesced view `ag_finops.v_tool_usage_unified`) stores metadata-only per-tool executions from Layer 1 Gateway wire extraction and Layer 2 `/agy-otel/v1/{logs,traces}` OTLP ingestion | Redacted audit payload: `request_id`, `trace_id`, `user_email`, `bu_id`, `team_id`, `served_model`, `model_armor_verdict` (`PASS`, `MASKED`, `BLOCKED`), `detected_findings`, `redacted_prompt_json`, `redacted_response_text`, `client_ip_hash` |
 | Raw prompts or code | Never stored | Never stored raw; written only after Model Armor SDP sanitization |
 | Encryption | Google-managed | Cloud KMS CMEK (`agy-soc-prompt-audit-key`, 90-day rotation) |
 | Partitioning and clustering | Daily `DATE(event_ts)`; clustered by `org_id, bu_id, team_id, served_model` | Daily `DATE(event_ts)`; clustered by `bu_id, user_email, model_armor_verdict` |
@@ -87,7 +87,7 @@ Pick `pilot` to keep spend low during trials and staging. Pick `ha_prod` for pro
 
 **`internal_vpc`:** Both Cloud Run services enforce `INGRESS_TRAFFIC_INTERNAL_ONLY` behind the Regional Internal HTTPS ALB (`INTERNAL_MANAGED`) for workstations reaching GCP over Cloud VPN or Cloud Interconnect.
 - Attach a corporate PKI certificate via `internal_alb_ssl_certificate_id` (with SANs for both hostnames), or set `create_self_signed_internal_cert = true` for evaluation.
-- The ALB routes `/v1beta/`, `/v1beta1/`, `/v1beta:`, `/v1/`, `/models`, `/chat/`, `/key/`, and `/v1internal:` to the Gateway, and `/api/`, `/healthz`, and `/` to the Control Plane.
+- The ALB routes `/v1beta/`, `/v1beta1/`, `/v1beta:`, `/v1/`, `/models`, `/chat/`, `/key/`, `/v1internal:`, and `/agy-otel/` to the Gateway, and `/api/`, `/healthz`, and `/` to the Control Plane.
 
 ### Custom domains and Cloud Armor
 

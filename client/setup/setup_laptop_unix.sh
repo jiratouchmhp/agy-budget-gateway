@@ -35,6 +35,7 @@ CA_CERT_PATH=""
 CLIENT_CERT_PATH=""
 CLIENT_KEY_PATH=""
 SKIP_TEST="false"
+NO_OTEL="false"
 RESET_CONFIG="false"
 
 MODELS_CSV="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
@@ -67,6 +68,7 @@ Options:
   --ca-cert <path>         Optional custom CA certificate PEM path to embed in `mdm`/`mtls` admin_settings.json
                            (omit for public trusted HTTPS endpoints).
   --skip-test              Skip `agy models` and live prompt connectivity verification.
+  --no-otel                Skip configuring Antigravity native OTLP/HTTP client tool telemetry env vars.
   --reset                  Remove gateway/models entries from ~/.gemini/config/config.json and
                            delete ~/.config/antigravity/gateway.env.
   -h, --help               Show this help message.
@@ -105,6 +107,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-test)
       SKIP_TEST="true"
+      shift
+      ;;
+    --no-otel)
+      NO_OTEL="true"
       shift
       ;;
     --reset)
@@ -403,6 +409,14 @@ export AGY_LLM_GATEWAY_TIER_FLASH_LITE=$(sh_quote "${TIER_FLASH_LITE}")
 export AGY_LLM_GATEWAY_TIER_FLASH=$(sh_quote "${TIER_FLASH}")
 export AGY_LLM_GATEWAY_TIER_PRO=$(sh_quote "${TIER_PRO}")
 EOF
+    if [[ "${NO_OTEL}" != "true" ]]; then
+      cat <<EOF >>"${ENV_FILE}"
+# Antigravity Native Client OTLP/HTTP Telemetry (metadata only — zero prompts/code/args)
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=$(sh_quote "${GATEWAY_URL%/}/agy-otel")
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/json'
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=$(sh_quote "Authorization=Bearer ${API_KEY}")
+EOF
+    fi
   )
   chmod 0600 "${ENV_FILE}"
   echo "[OK] Saved ${ENV_FILE} (mode 600; personal API key protected)."
@@ -591,6 +605,13 @@ EOF
 # Gateway URL & model catalog are governed by ${MDM_PATH}.
 export AGY_LLM_GATEWAY_API_KEY=$(sh_quote "${API_KEY}")
 EOF
+      if [[ "${NO_OTEL}" != "true" ]]; then
+        cat <<EOF >>"${ENV_FILE}"
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=$(sh_quote "${GATEWAY_URL%/}/agy-otel")
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL='http/json'
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=$(sh_quote "Authorization=Bearer ${API_KEY}")
+EOF
+      fi
     )
     chmod 0600 "${ENV_FILE}"
     echo "[OK] Saved personal API key separately in ${USER_GEMINI_CONFIG} & ${ENV_FILE} (chmod 600, never stored in world-readable admin_settings.json)."

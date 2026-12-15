@@ -6,6 +6,7 @@ import {
   SelfEnrollInputSchema,
   TokenExchangeInputSchema,
   buildDeveloperCoachingSummary,
+  coalesceToolUsageEvents,
   computeCostBreakdown,
   getDefaultModelPricing,
   resolveModelAlias,
@@ -15,6 +16,7 @@ import {
   type ResolvedUserHierarchy,
   type SelfEnrollResponse,
   type TokenExchangeResponse,
+  type ToolCategory,
   type User,
 } from '@agy/shared';
 import {
@@ -395,7 +397,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       const coachingSinceIso = [monthStartIso, fourteenDaysAgoIso].sort()[0];
       const useBq = services.bqTelemetry.isFinOpsEnabled;
 
-      const [userBuckets, teamBuckets, userSignals] = await Promise.all([
+      const [userBuckets, teamBuckets, userSignals, userRawTools] = await Promise.all([
         (useBq
           ? services.bqTelemetry
               .getUsageAnalyticsBuckets({ userId: targetUser.userId, sinceIso: coachingSinceIso }, tz)
@@ -420,7 +422,59 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
               userId: targetUser.userId,
               sinceIso: monthStartIso,
             })),
+        (services.bqTelemetry.isToolUsageEnabled
+          ? services.bqTelemetry
+              .listToolUsageEventsForRange({
+                userId: targetUser.userId,
+                sinceIso: coachingSinceIso,
+                eventKind: 'tool_execution',
+                limit: 2000,
+              })
+              .catch(() => [])
+          : services.repo
+              .listToolUsageEvents({
+                userId: targetUser.userId,
+                sinceIso: coachingSinceIso,
+                eventKind: 'tool_execution',
+                limit: 2000,
+              })
+              .then((r) => r.events)
+              .catch(() => [])),
       ]);
+
+      const personalToolMap = new Map<
+        string,
+        { category: ToolCategory; mcpServer: string | null; count: number; errors: number; durSum: number; durCnt: number }
+      >();
+      for (const tev of coalesceToolUsageEvents(userRawTools).events) {
+        if (tev.eventKind !== 'tool_execution') continue;
+        const cur = personalToolMap.get(tev.toolName) ?? {
+          category: tev.toolCategory,
+          mcpServer: tev.mcpServer,
+          count: 0,
+          errors: 0,
+          durSum: 0,
+          durCnt: 0,
+        };
+        cur.count += 1;
+        if (tev.status === 'ERROR' || tev.status === 'DENIED') cur.errors += 1;
+        if (typeof tev.durationMs === 'number' && tev.durationMs >= 0) {
+          cur.durSum += tev.durationMs;
+          cur.durCnt += 1;
+        }
+        personalToolMap.set(tev.toolName, cur);
+      }
+      const topTools = Array.from(personalToolMap.entries())
+        .sort((a, b) => b[1].count - a[1].count)
+        .slice(0, 6)
+        .map(([toolName, v]) => ({
+          toolName,
+          category: v.category,
+          mcpServer: v.mcpServer,
+          invocations: v.count,
+          errorRatePct: v.count > 0 ? Number(((v.errors / v.count) * 100).toFixed(1)) : 0,
+          avgDurationMs: v.durCnt > 0 ? Math.round(v.durSum / v.durCnt) : null,
+        }));
 
       const catalogById = new Map(models.map((m) => [resolveModelAlias(m.modelId), m]));
       const monthStartDate = monthStartIso.slice(0, 10);
@@ -593,6 +647,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         }),
         topModels,
       });
+      coaching.topTools = topTools;
 
       return {
         user: userNode,

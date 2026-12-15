@@ -48,6 +48,7 @@ import { registerOidcSsoRoutes } from './routes/oidcSso.js';
 import { registerOnboardingRoutes } from './routes/onboarding.js';
 import { registerOverviewRoutes } from './routes/overview.js';
 import { registerPortalRoutes } from './routes/portal.js';
+import { registerToolRoutes } from './routes/tools.js';
 import { registerTopUpRoutes } from './routes/topups.js';
 
 export interface BuiltApp {
@@ -258,7 +259,10 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
       pathname === '/api/v1/analytics/chargeback' ||
       pathname === '/api/v1/analytics/focus/export.csv' ||
       pathname === '/api/v1/analytics/digest/preview' ||
+      pathname === '/api/v1/analytics/tools' ||
+      pathname === '/api/v1/analytics/tools/export.csv' ||
       pathname.startsWith('/api/v1/logs/finops') ||
+      pathname.startsWith('/api/v1/logs/tools') ||
       pathname.startsWith('/api/v1/logs/alerts') ||
       pathname.startsWith('/api/v1/logs/traces/'))
   ) {
@@ -870,6 +874,7 @@ export async function buildApp(
   registerOverviewRoutes(app, services);
   registerAnalyticsRoutes(app, services);
   registerFinOpsRoutes(app, services);
+  registerToolRoutes(app, services);
   registerHierarchyRoutes(app, services);
   registerModelAndOpsRoutes(app, services);
   registerTopUpRoutes(app, services);

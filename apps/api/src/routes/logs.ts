@@ -4,9 +4,11 @@ import {
   AdminAuditLogsQuerySchema,
   FinOpsLogsQuerySchema,
   SocLogsQuerySchema,
+  coalesceToolUsageEvents,
   type BudgetAlertEvent,
   type FinOpsEvent,
   type SocAuditEvent,
+  type ToolUsageEvent,
   type TraceDetailResponse,
   type TraceSpan,
   type User,
@@ -204,6 +206,60 @@ function buildBigQueryTraceSpans(
   });
 
   return { spans, source };
+}
+
+function appendCorrelatedToolSpans(
+  baseSpans: TraceSpan[],
+  traceId: string,
+  toolEvents: ToolUsageEvent[],
+  baseTotalMs: number,
+): TraceSpan[] {
+  if (toolEvents.length === 0) return baseSpans;
+  const existingToolNames = new Set(
+    baseSpans
+      .filter((s) => s.name.startsWith('execute_tool'))
+      .map((s) => `${s.name}:${String(s.attributes?.['gen_ai.tool.call.id'] ?? '')}`),
+  );
+  const rootSpanId = baseSpans[0]?.spanId ?? null;
+  const coalesced = coalesceToolUsageEvents(toolEvents).events.filter(
+    (e) => e.eventKind === 'tool_execution',
+  );
+  if (coalesced.length === 0) return baseSpans;
+
+  const extraSpans: TraceSpan[] = [];
+  let cursor = Math.max(0, baseTotalMs);
+  for (const ev of coalesced) {
+    const spanName = `execute_tool ${ev.toolName}`;
+    const dedupKey = `${spanName}:${ev.toolCallId ?? ''}`;
+    if (existingToolNames.has(dedupKey)) continue;
+    const dur = Math.max(1, ev.durationMs ?? 5);
+    const attrs: Record<string, string | number | boolean> = {
+      'gen_ai.operation.name': 'execute_tool',
+      'gen_ai.tool.name': ev.toolName,
+      'agy.tool.category': ev.toolCategory,
+      'agy.tool.source': ev.telemetrySource,
+      'agy.tool.status': ev.status,
+    };
+    if (ev.toolCallId) attrs['gen_ai.tool.call.id'] = ev.toolCallId;
+    if (ev.mcpServer) attrs['agy.tool.mcp_server'] = ev.mcpServer;
+    if (ev.resultEstTokens) attrs['agy.tool.result_est_tokens'] = ev.resultEstTokens;
+    if (ev.errorCode) attrs['agy.error_code'] = ev.errorCode;
+
+    extraSpans.push({
+      spanId: `sp-tool-${ev.eventId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 14)}`,
+      traceId,
+      parentSpanId: rootSpanId,
+      name: spanName,
+      service: ev.telemetrySource === 'client_otlp' ? 'antigravity-client' : 'agy-tool-wire',
+      startOffsetMs: Number(cursor.toFixed(1)),
+      durationMs: Number(dur.toFixed(1)),
+      status: ev.status === 'ERROR' || ev.status === 'DENIED' ? 'error' : ev.status === 'CANCELED' ? 'warning' : 'ok',
+      attributes: attrs,
+    });
+    cursor += dur;
+  }
+
+  return [...baseSpans, ...extraSpans];
 }
 
 async function filterAlertsForUser(
@@ -557,6 +613,9 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     }
 
     const resolvedTraceId = bqEvent?.traceId || req.params.traceId;
+    const correlatedToolEvents = services.bqTelemetry.isToolUsageEnabled
+      ? await services.bqTelemetry.getToolUsageEventsByTraceId(resolvedTraceId).catch(() => [])
+      : await services.repo.getToolUsageEventsByTraceId(resolvedTraceId).catch(() => []);
 
     // Tier 2: Fetch real OpenTelemetry spans from Google Cloud Trace API v1 when available
     // (For team_manager/bu_admin, only after RBAC was verified via bqEvent above!)
@@ -570,11 +629,21 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         .getTrace(projectId, resolvedTraceId)
         .catch(() => null);
       if (liveTrace && liveTrace.spans.length > 0) {
+        const mergedSpans = appendCorrelatedToolSpans(
+          liveTrace.spans,
+          liveTrace.traceId,
+          correlatedToolEvents,
+          liveTrace.totalDurationMs,
+        );
+        const totalDurationMs = Math.max(
+          liveTrace.totalDurationMs,
+          mergedSpans.reduce((max, sp) => Math.max(max, sp.startOffsetMs + sp.durationMs), 0),
+        );
         const response: TraceDetailResponse = {
           traceId: liveTrace.traceId,
           requestId: bqEvent?.requestId ?? liveTrace.traceId,
-          totalDurationMs: liveTrace.totalDurationMs,
-          spans: liveTrace.spans,
+          totalDurationMs: Number(totalDurationMs.toFixed(1)),
+          spans: mergedSpans,
           source: 'cloud_trace',
           cloudTraceUrl: buildCloudTraceUrl(liveTrace.traceId, projectId),
           cloudLoggingUrl: buildCloudLoggingUrl(liveTrace.traceId, projectId),
@@ -590,9 +659,19 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
             .getSocAuditByTraceId(resolvedTraceId)
             .catch(() => null)
         : null;
-      const { spans, source } = buildBigQueryTraceSpans(bqEvent, socEvent);
-      const totalDurationMs = Math.max(
+      const { spans: baseSpans, source } = buildBigQueryTraceSpans(bqEvent, socEvent);
+      const baseTotal = Math.max(
         bqEvent.latencyMs,
+        baseSpans.reduce((max, sp) => Math.max(max, sp.startOffsetMs + sp.durationMs), 0),
+      );
+      const spans = appendCorrelatedToolSpans(
+        baseSpans,
+        resolvedTraceId,
+        correlatedToolEvents,
+        baseTotal,
+      );
+      const totalDurationMs = Math.max(
+        baseTotal,
         spans.reduce((max, sp) => Math.max(max, sp.startOffsetMs + sp.durationMs), 0),
       );
       const response: TraceDetailResponse = {
@@ -602,6 +681,38 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         spans,
         source,
         cloudTraceUrl: buildCloudTraceUrl(resolvedTraceId, projectId),
+        cloudLoggingUrl: buildCloudLoggingUrl(resolvedTraceId, projectId),
+      };
+      return response;
+    }
+
+    // Tier 4: Standalone Client OTLP tool trace (e.g., local execution span before/without matching gateway FinOps row)
+    if (correlatedToolEvents.length > 0) {
+      const sample = correlatedToolEvents[0];
+      if (authUser?.role === 'team_manager' && sample.teamId !== authUser.teamId) {
+        return reply.code(403).send({
+          error: 'Team managers can only inspect traces for their own team',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      }
+      if (authUser?.role === 'bu_admin' && sample.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only inspect traces for their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      const spans = appendCorrelatedToolSpans([], resolvedTraceId, correlatedToolEvents, 0);
+      const totalDurationMs = spans.reduce(
+        (max, sp) => Math.max(max, sp.startOffsetMs + sp.durationMs),
+        0,
+      );
+      const response: TraceDetailResponse = {
+        traceId: resolvedTraceId,
+        requestId: sample.requestId ?? resolvedTraceId,
+        totalDurationMs: Number(totalDurationMs.toFixed(1)),
+        spans,
+        source: services.bqTelemetry.isToolUsageEnabled ? 'bigquery_measured' : 'sql',
+        cloudTraceUrl: projectId ? buildCloudTraceUrl(resolvedTraceId, projectId) : null,
         cloudLoggingUrl: buildCloudLoggingUrl(resolvedTraceId, projectId),
       };
       return response;

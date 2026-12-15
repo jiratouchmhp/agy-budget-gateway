@@ -1428,5 +1428,213 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
         await app.close();
       }
     });
+
+    it('serves dual-layer tool analytics, coalesced tool logs, correlated trace tool spans, portal topTools & strict RBAC', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+      const { app, services } = await buildApp({ sqlitePath: makeTempDb('agy-wh-tools-telemetry-') });
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+        const devHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:hannah.brooks@acme-fin.internal',
+        };
+        const tmHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:david.chen@acme-fin.internal',
+        };
+
+        const users = await services.repo.listUsers();
+        const devUser = users.find((u) => u.email === 'hannah.brooks@acme-fin.internal')!;
+        const tmUser = users.find((u) => u.email === 'david.chen@acme-fin.internal')!;
+        const nowIso = new Date().toISOString();
+        const traceId = 'c'.repeat(32);
+
+        // Insert overlapping Layer 1 (gateway_wire) + Layer 2 (client_otlp) rows with same toolCallId
+        await services.repo.insertToolUsageEvent({
+          eventId: 'wire-prop-1',
+          eventTs: nowIso,
+          telemetrySource: 'gateway_wire',
+          eventKind: 'tool_execution',
+          requestId: 'req-tool-1',
+          traceId,
+          conversationId: null,
+          trajectoryId: null,
+          executionId: null,
+          toolCallId: 'call-dedup-1',
+          orgId: devUser.orgId,
+          buId: devUser.buId,
+          teamId: devUser.teamId,
+          userId: devUser.userId,
+          userEmail: devUser.email,
+          clientSurface: 'agy-cli',
+          clientVersion: null,
+          authMethod: 'virtual_key',
+          servedModel: 'gemini-4-neon',
+          toolName: 'mcp__github__list_prs',
+          toolCategory: 'mcp',
+          mcpServer: 'github',
+          stepType: null,
+          status: 'PROPOSED',
+          errorCode: null,
+          durationMs: null,
+          argBytes: 120,
+          resultBytes: null,
+          resultEstTokens: null,
+          declaredToolCount: 12,
+          toolSchemaEstTokens: 2400,
+          attributedUsd: 0.04,
+          generatorInvocations: null,
+          programmingLanguage: null,
+          terminationReason: null,
+        });
+        await services.repo.insertToolUsageEvent({
+          eventId: 'otlp-exec-1',
+          eventTs: nowIso,
+          telemetrySource: 'client_otlp',
+          eventKind: 'tool_execution',
+          requestId: null,
+          traceId,
+          conversationId: 'conv-1',
+          trajectoryId: 'traj-1',
+          executionId: 'exec-1',
+          toolCallId: 'call-dedup-1',
+          orgId: devUser.orgId,
+          buId: devUser.buId,
+          teamId: devUser.teamId,
+          userId: devUser.userId,
+          userEmail: devUser.email,
+          clientSurface: 'agy-cli',
+          clientVersion: '1.5.31',
+          authMethod: 'virtual_key',
+          servedModel: null,
+          toolName: 'mcp__github__list_prs',
+          toolCategory: 'mcp',
+          mcpServer: 'github',
+          stepType: 'CORTEX_STEP_TYPE_MCP_TOOL',
+          status: 'DONE',
+          errorCode: null,
+          durationMs: 420,
+          argBytes: null,
+          resultBytes: null,
+          resultEstTokens: null,
+          declaredToolCount: null,
+          toolSchemaEstTokens: null,
+          attributedUsd: null,
+          generatorInvocations: null,
+          programmingLanguage: null,
+          terminationReason: null,
+        });
+        await services.repo.insertToolUsageEvent({
+          eventId: 'otlp-tm-1',
+          eventTs: nowIso,
+          telemetrySource: 'client_otlp',
+          eventKind: 'tool_execution',
+          requestId: null,
+          traceId: 'd'.repeat(32),
+          conversationId: 'conv-2',
+          trajectoryId: 'traj-2',
+          executionId: 'exec-2',
+          toolCallId: 'call-tm-1',
+          orgId: tmUser.orgId,
+          buId: tmUser.buId,
+          teamId: tmUser.teamId,
+          userId: tmUser.userId,
+          userEmail: tmUser.email,
+          clientSurface: 'agy-cli',
+          clientVersion: '1.5.31',
+          authMethod: 'mtls_cert',
+          servedModel: 'gemini-4-hydrogen',
+          toolName: 'run_command',
+          toolCategory: 'terminal',
+          mcpServer: null,
+          stepType: 'CORTEX_STEP_TYPE_RUN_COMMAND',
+          status: 'DONE',
+          errorCode: null,
+          durationMs: 185,
+          argBytes: null,
+          resultBytes: null,
+          resultEstTokens: null,
+          declaredToolCount: null,
+          toolSchemaEstTokens: null,
+          attributedUsd: 0.01,
+          generatorInvocations: null,
+          programmingLanguage: null,
+          terminationReason: null,
+        });
+
+        // 1. Admin sees coalesced count = 2 (not 3!) with 1 deduplicated pair
+        const toolsAdmin = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/tools?range=14d',
+          headers: adminHeaders,
+        });
+        expect(toolsAdmin.statusCode).toBe(200);
+        const ta = toolsAdmin.json();
+        expect(ta.summary.totalInvocations).toBe(2);
+        expect(ta.coverage.deduplicatedCount).toBe(1);
+        expect(ta.coverage.gatewayWireActive).toBe(true);
+        expect(ta.coverage.clientOtlpActive).toBe(true);
+        expect(ta.mcpServers.length).toBe(1);
+        expect(ta.mcpServers[0].mcpServer).toBe('github');
+
+        // 2. Developer blocked (403) on org analytics/logs; team_manager clamped to own team
+        const toolsDev = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/tools?range=14d',
+          headers: devHeaders,
+        });
+        expect(toolsDev.statusCode).toBe(403);
+
+        const toolsTm = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/tools?range=14d',
+          headers: tmHeaders,
+        });
+        expect(toolsTm.statusCode).toBe(200);
+        expect(toolsTm.json().scope.scopeType).toBe('team');
+        expect(toolsTm.json().scope.scopeId).toBe(tmUser.teamId);
+
+        // 3. CSV export & paginated /api/v1/logs/tools
+        const csvRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/tools/export.csv?range=14d',
+          headers: adminHeaders,
+        });
+        expect(csvRes.statusCode).toBe(200);
+        expect(csvRes.headers['content-type']).toContain('text/csv');
+        expect(csvRes.body).toContain('mcp__github__list_prs');
+
+        const logsRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/tools?toolCategory=mcp',
+          headers: adminHeaders,
+        });
+        expect(logsRes.statusCode).toBe(200);
+        expect(logsRes.json().items.length).toBe(2);
+
+        // 4. Trace waterfall correlates execute_tool span by traceId
+        const traceRes = await app.inject({
+          method: 'GET',
+          url: `/api/v1/logs/traces/${traceId}`,
+          headers: adminHeaders,
+        });
+        expect(traceRes.statusCode).toBe(200);
+        expect(traceRes.json().spans.some((s: { name: string }) => s.name === 'execute_tool mcp__github__list_prs')).toBe(true);
+
+        // 5. Developer Portal coaching includes personal topTools
+        const portalRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/me',
+          headers: devHeaders,
+        });
+        expect(portalRes.statusCode).toBe(200);
+        expect(portalRes.json().coaching.topTools[0].toolName).toBe('mcp__github__list_prs');
+        expect(portalRes.json().coaching.topTools[0].invocations).toBe(1);
+      } finally {
+        await app.close();
+      }
+    });
   });
 });

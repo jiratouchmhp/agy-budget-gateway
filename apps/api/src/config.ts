@@ -87,6 +87,8 @@ export interface AppConfig {
   selfServeInviteCode: string;
   /** Live BigQuery Plane A FinOps usage table FQN (`project.dataset.table`) */
   bqFinopsTable: string;
+  /** Live BigQuery Plane A Antigravity Tool & Agent usage table FQN (`project.dataset.table`) */
+  bqToolUsageTable: string;
   /** Live BigQuery Plane B CMEK SOC prompt audit table FQN (`project.dataset.table`) */
   bqSocAuditTable: string;
   /** Optional GCP Cloud Billing export table FQN (`project.dataset.table`) for real reconciliation */
@@ -316,6 +318,13 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     ),
     selfServeInviteCode: env.SELF_SERVE_INVITE_CODE?.trim() ?? '',
     bqFinopsTable: env.BQ_FINOPS_TABLE?.trim() ?? '',
+    bqToolUsageTable:
+      env.BQ_TOOL_USAGE_TABLE?.trim() ||
+      (() => {
+        const finops = env.BQ_FINOPS_TABLE?.trim() ?? '';
+        const parts = finops.split('.');
+        return parts.length === 3 ? `${parts[0]}.${parts[1]}.tool_usage_events` : '';
+      })(),
     bqSocAuditTable: env.BQ_SOC_AUDIT_TABLE?.trim() ?? '',
     bqBillingExportTable: env.BQ_BILLING_EXPORT_TABLE?.trim() ?? '',
     bqAgyVertexDirectTable: env.BQ_AGY_VERTEX_DIRECT_TABLE?.trim() ?? '',

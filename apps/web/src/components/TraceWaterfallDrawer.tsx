@@ -310,9 +310,16 @@ export function TraceWaterfallDrawer({
                           <ChevronRight className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
                         )}
                         <div className="min-w-0">
-                          <p className="truncate font-mono-tabular text-xs font-semibold text-ink-primary">
-                            {span.name}
-                          </p>
+                          <div className="flex items-center gap-1.5">
+                            <p className="truncate font-mono-tabular text-xs font-semibold text-ink-primary">
+                              {span.name}
+                            </p>
+                            {span.name.startsWith('execute_tool') ? (
+                              <span className="shrink-0 rounded bg-blue-1/70 px-1 py-0 font-mono-tabular text-[9.5px] font-semibold text-blue-5">
+                                TOOL
+                              </span>
+                            ) : null}
+                          </div>
                           <p className="truncate text-[11px] text-ink-muted">{span.service}</p>
                         </div>
                       </div>

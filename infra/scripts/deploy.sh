@@ -993,9 +993,10 @@ migrate_bq_additive_columns() {
     return 0
   fi
   local bq_url="https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/queries"
-  local finops_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.inference_usage_events\` ADD COLUMN IF NOT EXISTS auth_method STRING, ADD COLUMN IF NOT EXISTS error_code STRING, ADD COLUMN IF NOT EXISTS ttft_ms INT64, ADD COLUMN IF NOT EXISTS budget_check_ms INT64, ADD COLUMN IF NOT EXISTS model_armor_ms INT64"
+  local finops_ddl="ALTER TABLE \`${PROJECT_ID}.ag_finops.inference_usage_events\` ADD COLUMN IF NOT EXISTS auth_method STRING, ADD COLUMN IF NOT EXISTS error_code STRING, ADD COLUMN IF NOT EXISTS ttft_ms INT64, ADD COLUMN IF NOT EXISTS budget_check_ms INT64, ADD COLUMN IF NOT EXISTS model_armor_ms INT64, ADD COLUMN IF NOT EXISTS tool_call_count INT64, ADD COLUMN IF NOT EXISTS tool_names_json STRING, ADD COLUMN IF NOT EXISTS declared_tool_count INT64, ADD COLUMN IF NOT EXISTS tool_schema_est_tokens INT64"
   local soc_ddl="ALTER TABLE \`${PROJECT_ID}.ag_audit_prompts.prompt_audit_events\` ADD COLUMN IF NOT EXISTS detected_findings STRING"
-  for ddl in "${finops_ddl}" "${soc_ddl}"; do
+  local tools_ddl="CREATE TABLE IF NOT EXISTS \`${PROJECT_ID}.ag_finops.tool_usage_events\` (event_ts TIMESTAMP NOT NULL, event_id STRING NOT NULL, telemetry_source STRING NOT NULL, event_kind STRING NOT NULL, request_id STRING, trace_id STRING, conversation_id STRING, trajectory_id STRING, execution_id STRING, tool_call_id STRING, org_id STRING NOT NULL, bu_id STRING NOT NULL, team_id STRING NOT NULL, user_id STRING NOT NULL, user_email STRING NOT NULL, client_surface STRING, client_version STRING, auth_method STRING, served_model STRING, tool_name STRING, tool_category STRING, mcp_server STRING, step_type STRING, status STRING NOT NULL, error_code STRING, duration_ms INT64, arg_bytes INT64, result_bytes INT64, result_est_tokens INT64, declared_tool_count INT64, tool_schema_est_tokens INT64, attributed_usd NUMERIC, generator_invocations INT64, programming_language STRING, termination_reason STRING) PARTITION BY DATE(event_ts) CLUSTER BY org_id, bu_id, team_id, tool_name"
+  for ddl in "${finops_ddl}" "${soc_ddl}" "${tools_ddl}"; do
     local payload
     payload="$(python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1], "useLegacySql": False, "location": sys.argv[2]}))' "${ddl}" "${REGION}" 2>/dev/null || true)"
     if [[ -n "${payload}" ]]; then

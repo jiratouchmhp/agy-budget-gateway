@@ -238,6 +238,12 @@ variable "finops_table_fqn" {
   type        = string
 }
 
+variable "tool_usage_table_fqn" {
+  description = "Fully-qualified BigQuery table for metadata-only Antigravity tool & agent usage events."
+  type        = string
+  default     = ""
+}
+
 variable "soc_audit_table_fqn" {
   description = "Fully-qualified BigQuery table for CMEK-encrypted redacted SOC prompt audit events."
   type        = string

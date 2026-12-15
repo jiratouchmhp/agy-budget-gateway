@@ -544,6 +544,9 @@ PYEOF
     AGY_LLM_GATEWAY_URL="${GATEWAY_URL}" AGY_LLM_GATEWAY_API_KEY="${VIRTUAL_KEY}" AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai" \
       AGY_LLM_GATEWAY_MODELS="${AGY_MODELS_CSV}" AGY_LLM_GATEWAY_TIER_FLASH_LITE="${FLASH_MODEL}" \
       AGY_LLM_GATEWAY_TIER_FLASH="${FLASH_MODEL}" AGY_LLM_GATEWAY_TIER_PRO="${PRO_MODEL}" \
+      ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT="${GATEWAY_URL%/}/agy-otel" \
+      ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL="http/json" \
+      ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${VIRTUAL_KEY}" \
       run_with_timeout 90 agy --model "${FLASH_MODEL}" -p "Reply with exactly GATEWAY_VERIFY_OK" </dev/null >"${ap}" 2>&1 \
       || fail "Gate 4: 'agy -p' failed: $(cat "${ap}")"
     if grep -Eqi "sign in with google|accounts\.google\.com/o/oauth2|please log in" "${ap}"; then fail "Gate 4: agy prompted for Google login"; fi
@@ -679,6 +682,25 @@ assert lp.scheme == "https" and lp.netloc == "console.cloud.google.com" and "/lo
 print(f"  Trace deep-link -> source={d['source']} spans={len(d.get('spans') or [])} url={u}")
 PYEOF
   pass "Gate 7: Live BigQuery FinOps/SOC telemetry & Cloud Trace deep-link verified"
+
+  local tools_f="${TMP_DIR}/tools_analytics.json" tool_logs_f="${TMP_DIR}/tools_logs.json"
+  [[ "$(cp_curl -o "${tools_f}" -w "%{http_code}" --max-time 25 "${CONTROL_PLANE_URL}/api/v1/analytics/tools?range=14d")" == "200" ]] \
+    || fail "Gate 7: /api/v1/analytics/tools failed"
+  [[ "$(cp_curl -o "${tool_logs_f}" -w "%{http_code}" --max-time 25 "${CONTROL_PLANE_URL}/api/v1/logs/tools?page=1&pageSize=10")" == "200" ]] \
+    || fail "Gate 7: /api/v1/logs/tools failed"
+  python3 - "${tools_f}" "${tool_logs_f}" <<'PYEOF'
+import json, sys
+ta = json.load(open(sys.argv[1], encoding="utf-8"))
+tl = json.load(open(sys.argv[2], encoding="utf-8"))
+assert ta.get("source") in ("bigquery", "sql"), f"unexpected tools source: {ta.get('source')}"
+assert isinstance(ta.get("summary", {}).get("totalInvocations"), int), "missing totalInvocations"
+assert isinstance(tl.get("items"), list), "missing tool log items"
+cov = ta.get("coverage") or {}
+print(
+    f"  Tools telemetry -> source={ta['source']} invocations={ta['summary']['totalInvocations']} "
+    f"wire={cov.get('gatewayWireEvents', 0)} otlp={cov.get('clientOtlpEvents', 0)} logRows={len(tl['items'])}"
+)
+PYEOF
 }
 
 gate8_idp_sync_job_and_cleanup() {

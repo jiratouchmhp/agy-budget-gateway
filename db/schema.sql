@@ -242,9 +242,52 @@ CREATE TABLE IF NOT EXISTS finops_events (
     thinking_tokens      INT NOT NULL DEFAULT 0,
     cost_micro_usd       BIGINT NOT NULL DEFAULT 0,
     estimated_usd        NUMERIC(14, 6) NOT NULL DEFAULT 0,
-    cache_savings_usd    NUMERIC(14, 6) NOT NULL DEFAULT 0,
-    latency_ms           INT NOT NULL DEFAULT 0,
-    http_status          INT NOT NULL DEFAULT 200
+    cache_savings_usd       NUMERIC(14, 6) NOT NULL DEFAULT 0,
+    latency_ms              INT NOT NULL DEFAULT 0,
+    http_status             INT NOT NULL DEFAULT 200,
+    tool_call_count         INT NOT NULL DEFAULT 0,
+    tool_names_json         TEXT,
+    declared_tool_count     INT,
+    tool_schema_est_tokens  INT
+);
+
+-- 8b. Plane A (Tools): Metadata-only Antigravity Tool & Agent Usage Events
+CREATE TABLE IF NOT EXISTS tool_usage_events (
+    event_id                TEXT PRIMARY KEY,
+    event_ts                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    telemetry_source        TEXT NOT NULL, -- gateway_wire, client_otlp
+    event_kind              TEXT NOT NULL, -- tool_execution, agent_turn, hook_execution, command_usage
+    request_id              TEXT,
+    trace_id                TEXT,
+    conversation_id         TEXT,
+    trajectory_id           TEXT,
+    execution_id            TEXT,
+    tool_call_id            TEXT,
+    org_id                  TEXT NOT NULL,
+    bu_id                   TEXT NOT NULL,
+    team_id                 TEXT NOT NULL,
+    user_id                 TEXT NOT NULL,
+    user_email              TEXT NOT NULL,
+    client_surface          TEXT NOT NULL DEFAULT 'antigravity',
+    client_version          TEXT,
+    auth_method             TEXT,
+    served_model            TEXT,
+    tool_name               TEXT NOT NULL,
+    tool_category           TEXT NOT NULL DEFAULT 'other',
+    mcp_server              TEXT,
+    step_type               TEXT,
+    status                  TEXT NOT NULL DEFAULT 'DONE',
+    error_code              TEXT,
+    duration_ms             INT,
+    arg_bytes               INT,
+    result_bytes            INT,
+    result_est_tokens       INT,
+    declared_tool_count     INT,
+    tool_schema_est_tokens  INT,
+    attributed_usd          NUMERIC(14, 6),
+    generator_invocations   INT,
+    programming_language    TEXT,
+    termination_reason      TEXT
 );
 
 -- 9. Plane B: SOC Redacted Prompt & Response Audit Events (Model Armor SDP)
@@ -315,6 +358,10 @@ CREATE INDEX IF NOT EXISTS idx_pg_finops_user_ts ON finops_events (user_id, even
 CREATE INDEX IF NOT EXISTS idx_pg_finops_team_ts ON finops_events (team_id, event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_bu_ts ON finops_events (bu_id, event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_finops_org_ts ON finops_events (org_id, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_ts ON tool_usage_events (event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_scope_ts ON tool_usage_events (org_id, bu_id, team_id, event_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_call_id ON tool_usage_events (tool_call_id);
+CREATE INDEX IF NOT EXISTS idx_pg_tool_usage_trace ON tool_usage_events (trace_id);
 CREATE INDEX IF NOT EXISTS idx_pg_soc_ts ON soc_audit_events (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_spans_trace ON trace_spans (trace_id, start_offset_ms ASC);
 CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);

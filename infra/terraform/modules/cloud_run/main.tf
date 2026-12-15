@@ -327,6 +327,10 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         value = var.finops_table_fqn
       }
       env {
+        name  = "BQ_TOOL_USAGE_TABLE"
+        value = var.tool_usage_table_fqn
+      }
+      env {
         name  = "BQ_SOC_AUDIT_TABLE"
         value = var.soc_audit_table_fqn
       }
@@ -720,6 +724,10 @@ resource "google_cloud_run_v2_service" "control_plane" {
       env {
         name  = "BQ_FINOPS_TABLE"
         value = var.finops_table_fqn
+      }
+      env {
+        name  = "BQ_TOOL_USAGE_TABLE"
+        value = var.tool_usage_table_fqn
       }
       env {
         name  = "BQ_SOC_AUDIT_TABLE"
@@ -1276,6 +1284,10 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
         env {
           name  = "BQ_FINOPS_TABLE"
           value = var.finops_table_fqn
+        }
+        env {
+          name  = "BQ_TOOL_USAGE_TABLE"
+          value = var.tool_usage_table_fqn
         }
         env {
           name  = "BQ_SOC_AUDIT_TABLE"

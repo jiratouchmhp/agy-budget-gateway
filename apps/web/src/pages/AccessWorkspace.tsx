@@ -9,7 +9,7 @@ export type AccessTab = 'identity' | 'keys' | 'audit';
 
 interface AccessWorkspaceProps {
   initialTab?: AccessTab;
-  initialAuditPlane?: 'finops' | 'soc' | 'alerts' | 'admin';
+  initialAuditPlane?: 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
   initialAuditStatusClass?: '' | FinOpsStatusClass;
   capabilities?: OpsCapabilities | null;
   userRole?: UserRole | null;

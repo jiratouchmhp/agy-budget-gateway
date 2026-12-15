@@ -179,6 +179,7 @@ module "cloud_run" {
   model_armor_location            = var.model_armor_location
   budget_alerts_topic_id          = module.observability.budget_alerts_topic_id
   finops_table_fqn                = module.observability.finops_table_fqn
+  tool_usage_table_fqn            = module.observability.tool_usage_table_fqn
   soc_audit_table_fqn             = module.observability.soc_audit_table_fqn
   idp_provider                    = var.idp_provider
   gcp_directory_customer_id       = var.gcp_directory_customer_id

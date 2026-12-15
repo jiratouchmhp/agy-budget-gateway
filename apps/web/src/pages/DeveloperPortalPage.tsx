@@ -490,10 +490,13 @@ bash client/setup/setup_laptop_unix.sh \\
   --api-key "${activeKeyToken}" \\
   --profile ~/.zshrc
 
-# Or paste-only without cloning the repo (writes ~/.gemini/config/config.json + CLI test):
+# Or paste-only without cloning the repo (includes native Client OTLP tool telemetry):
 export AGY_LLM_GATEWAY_URL="${gatewayUrl}"
 export AGY_LLM_GATEWAY_API_KEY="${activeKeyToken}"
 export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT="${gatewayUrl}/agy-otel"
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL="http/json"
+export ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${activeKeyToken}"
 agy models && agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`,
     },
     windows: {
@@ -519,6 +522,9 @@ AGY_LLM_GATEWAY_MODELS=gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-
 AGY_LLM_GATEWAY_TIER_FLASH_LITE=gemini-4-hydrogen
 AGY_LLM_GATEWAY_TIER_FLASH=gemini-4-hydrogen
 AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=${gatewayUrl}/agy-otel
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
 
 # Note: ACP requires wireProtocol "genai" (pinned in MDM admin_settings.json).`,
     },
@@ -1056,6 +1062,25 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
                         className="rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-ink"
                       >
                         {m.modelId}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {portalMe.coaching.topTools && portalMe.coaching.topTools.length > 0 ? (
+                <div className="border-t border-line pt-2.5">
+                  <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
+                    My top tools used (30D)
+                  </h3>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {portalMe.coaching.topTools.map((t) => (
+                      <span
+                        key={t.toolName}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-ink"
+                      >
+                        <span>{t.toolName}</span>
+                        <span className="text-muted">{t.invocations}×</span>
                       </span>
                     ))}
                   </div>

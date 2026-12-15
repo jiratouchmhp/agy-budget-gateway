@@ -63,6 +63,7 @@ import type {
   Organization,
   OverviewStats,
   PaginatedKeysResponse,
+  PaginatedToolLogsResponse,
   PaginatedUsersResponse,
   PortalWhoAmIResponse,
   PublicTeamOption,
@@ -85,6 +86,11 @@ import type {
   TokenExchangeInput,
   TokenExchangeResponse,
   TokenUsageAnalyticsResponse,
+  ToolCategory,
+  ToolEventKind,
+  ToolExecutionStatus,
+  ToolTelemetrySource,
+  ToolUsageAnalyticsResponse,
   TopUpRequest,
   UserStatus,
   TopUpScopeType,
@@ -1813,4 +1819,92 @@ export async function sendFinOpsDigest(input: {
     method: 'POST',
     body: JSON.stringify(input),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Dual-Layer Antigravity Tool & Agentic Usage Telemetry
+// ---------------------------------------------------------------------------
+
+export interface ToolAnalyticsParams {
+  scopeType?: ScopeType;
+  scopeId?: string;
+  range?: UsageTimeRange;
+  month?: string;
+  toolCategory?: 'all' | ToolCategory;
+  mcpServer?: string;
+  telemetrySource?: 'all' | ToolTelemetrySource;
+  search?: string;
+  sortBy?: 'invocations_desc' | 'spend_desc' | 'error_rate_desc' | 'latency_desc' | 'name_asc';
+  page?: number;
+  pageSize?: number;
+}
+
+export async function getToolUsageAnalytics(
+  params: ToolAnalyticsParams = {},
+  options?: { signal?: AbortSignal },
+): Promise<ToolUsageAnalyticsResponse> {
+  const qs = toQueryString({
+    scopeType: params.scopeType,
+    scopeId: params.scopeId,
+    range: params.range,
+    month: params.month,
+    toolCategory: params.toolCategory,
+    mcpServer: params.mcpServer,
+    telemetrySource: params.telemetrySource,
+    search: params.search,
+    sortBy: params.sortBy,
+    page: params.page,
+    pageSize: params.pageSize,
+  });
+  return requestJson<ToolUsageAnalyticsResponse>(`/api/v1/analytics/tools${qs}`, {
+    signal: options?.signal,
+  });
+}
+
+export function buildToolAnalyticsExportCsvUrl(params: ToolAnalyticsParams = {}): string {
+  const qs = toQueryString({
+    scopeType: params.scopeType,
+    scopeId: params.scopeId,
+    range: params.range,
+    month: params.month,
+    toolCategory: params.toolCategory,
+    mcpServer: params.mcpServer,
+    telemetrySource: params.telemetrySource,
+    search: params.search,
+    sortBy: params.sortBy,
+  });
+  return `/api/v1/analytics/tools/export.csv${qs}`;
+}
+
+export interface ToolLogsParams {
+  search?: string;
+  toolCategory?: ToolCategory;
+  mcpServer?: string;
+  status?: ToolExecutionStatus;
+  telemetrySource?: ToolTelemetrySource;
+  eventKind?: ToolEventKind;
+  buId?: string;
+  teamId?: string;
+  userId?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export async function getToolLogsPage(
+  params: ToolLogsParams = {},
+): Promise<PaginatedToolLogsResponse> {
+  const qs = toQueryString({
+    search: params.search,
+    toolCategory: params.toolCategory,
+    mcpServer: params.mcpServer,
+    status: params.status,
+    telemetrySource: params.telemetrySource,
+    eventKind: params.eventKind,
+    buId: params.buId,
+    teamId: params.teamId,
+    userId: params.userId,
+    page: params.page,
+    pageSize: params.pageSize,
+  });
+  return requestJson<PaginatedToolLogsResponse>(`/api/v1/logs/tools${qs}`);
 }

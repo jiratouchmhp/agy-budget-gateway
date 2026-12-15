@@ -93,6 +93,63 @@ resource "google_bigquery_table" "inference_usage_events" {
     { name = "model_armor_ms", type = "INTEGER", mode = "NULLABLE", description = "Measured Model Armor prompt + response sanitization time (ms)" },
     { name = "http_status", type = "INTEGER", mode = "NULLABLE" },
     { name = "error_code", type = "STRING", mode = "NULLABLE", description = "Canonical error or policy denial code (e.g. BUDGET_EXCEEDED, MODEL_NOT_ALLOWED_FOR_SCOPE, UPSTREAM_ERROR)" },
+    { name = "tool_call_count", type = "INTEGER", mode = "NULLABLE", description = "Number of tool calls proposed by the model on this turn" },
+    { name = "tool_names_json", type = "STRING", mode = "NULLABLE", description = "JSON array of tool names proposed on this turn (metadata only)" },
+    { name = "declared_tool_count", type = "INTEGER", mode = "NULLABLE", description = "Total tool declarations advertised on the request" },
+    { name = "tool_schema_est_tokens", type = "INTEGER", mode = "NULLABLE", description = "Estimated input tokens consumed by tool and MCP schema definitions" },
+  ])
+}
+
+resource "google_bigquery_table" "tool_usage_events" {
+  project             = var.project_id
+  dataset_id          = google_bigquery_dataset.ag_finops.dataset_id
+  table_id            = "tool_usage_events"
+  friendly_name       = "Antigravity Tool & Agentic Usage Events (Metadata Only — Layer 1 Wire + Layer 2 Client OTLP)"
+  deletion_protection = false
+
+  time_partitioning {
+    type  = "DAY"
+    field = "event_ts"
+  }
+
+  clustering = ["org_id", "bu_id", "team_id", "tool_name"]
+
+  schema = jsonencode([
+    { name = "event_ts", type = "TIMESTAMP", mode = "REQUIRED" },
+    { name = "event_id", type = "STRING", mode = "REQUIRED" },
+    { name = "telemetry_source", type = "STRING", mode = "REQUIRED", description = "gateway_wire or client_otlp" },
+    { name = "event_kind", type = "STRING", mode = "REQUIRED", description = "tool_execution, agent_turn, hook_execution, command_usage" },
+    { name = "request_id", type = "STRING", mode = "NULLABLE" },
+    { name = "trace_id", type = "STRING", mode = "NULLABLE" },
+    { name = "conversation_id", type = "STRING", mode = "NULLABLE" },
+    { name = "trajectory_id", type = "STRING", mode = "NULLABLE" },
+    { name = "execution_id", type = "STRING", mode = "NULLABLE" },
+    { name = "tool_call_id", type = "STRING", mode = "NULLABLE", description = "Canonical deduplication key linking gateway_wire and client_otlp" },
+    { name = "org_id", type = "STRING", mode = "REQUIRED" },
+    { name = "bu_id", type = "STRING", mode = "REQUIRED" },
+    { name = "team_id", type = "STRING", mode = "REQUIRED" },
+    { name = "user_id", type = "STRING", mode = "REQUIRED" },
+    { name = "user_email", type = "STRING", mode = "REQUIRED" },
+    { name = "client_surface", type = "STRING", mode = "NULLABLE" },
+    { name = "client_version", type = "STRING", mode = "NULLABLE" },
+    { name = "auth_method", type = "STRING", mode = "NULLABLE" },
+    { name = "served_model", type = "STRING", mode = "NULLABLE" },
+    { name = "tool_name", type = "STRING", mode = "NULLABLE" },
+    { name = "tool_category", type = "STRING", mode = "NULLABLE", description = "filesystem, terminal, code_search, web_browser, mcp, subagent, planning, hook, command, other" },
+    { name = "mcp_server", type = "STRING", mode = "NULLABLE" },
+    { name = "step_type", type = "STRING", mode = "NULLABLE" },
+    { name = "status", type = "STRING", mode = "REQUIRED", description = "DONE, ERROR, CANCELED, DENIED, PROPOSED" },
+    { name = "error_code", type = "STRING", mode = "NULLABLE" },
+    { name = "duration_ms", type = "INTEGER", mode = "NULLABLE" },
+    { name = "arg_bytes", type = "INTEGER", mode = "NULLABLE" },
+    { name = "result_bytes", type = "INTEGER", mode = "NULLABLE" },
+    { name = "result_est_tokens", type = "INTEGER", mode = "NULLABLE" },
+    { name = "declared_tool_count", type = "INTEGER", mode = "NULLABLE" },
+    { name = "tool_schema_est_tokens", type = "INTEGER", mode = "NULLABLE" },
+    { name = "attributed_usd", type = "NUMERIC", mode = "NULLABLE" },
+    { name = "generator_invocations", type = "INTEGER", mode = "NULLABLE" },
+    { name = "programming_language", type = "STRING", mode = "NULLABLE" },
+    { name = "termination_reason", type = "STRING", mode = "NULLABLE" },
   ])
 }
 
