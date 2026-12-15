@@ -8,6 +8,7 @@ import {
   MtlsMdmQuerySchema,
   RevokePhase1KeysInputSchema,
   TestTelemetrySourceInputSchema,
+  TestWebhookInputSchema,
   UpdateModelCatalogInputSchema,
   UpdateOpsSettingsInputSchema,
   computeCostBreakdown,
@@ -21,6 +22,7 @@ import {
   type OpsCapabilities,
   type RevokePhase1KeysResponse,
   type TestTelemetrySourceResponse,
+  type TestWebhookResponse,
   type User,
   type WorkstationOs,
 } from '@agy/shared';
@@ -534,6 +536,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         failClosedOnRedisError: before.failClosedOnRedisError,
         defaultResetTimezone: before.defaultResetTimezone,
         defaultUserMonthlyUsdLimit: before.defaultUserMonthlyUsdLimit,
+        seatBenchmarkUsdPerUser: before.seatBenchmarkUsdPerUser,
       },
       after: {
         modelArmorMode: updated.modelArmorMode,
@@ -543,9 +546,76 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         failClosedOnRedisError: updated.failClosedOnRedisError,
         defaultResetTimezone: updated.defaultResetTimezone,
         defaultUserMonthlyUsdLimit: updated.defaultUserMonthlyUsdLimit,
+        seatBenchmarkUsdPerUser: updated.seatBenchmarkUsdPerUser,
       },
     });
     return updated;
+  });
+
+  // Live Slack / Microsoft Teams Alert Webhook Test (SSRF-guarded public HTTPS only)
+  app.post('/api/v1/ops/test-webhook', async (req, reply) => {
+    const input = parseOrReply(TestWebhookInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    const targetUrl = (
+      input.webhookUrl?.trim() ||
+      (input.channel === 'slack' ? opsSettings.slackWebhookUrl : opsSettings.teamsWebhookUrl) ||
+      ''
+    ).trim();
+
+    if (!targetUrl) {
+      return reply.code(400).send({
+        error: `No ${input.channel === 'slack' ? 'Slack' : 'Microsoft Teams'} webhook URL configured or provided`,
+        code: 'WEBHOOK_NOT_CONFIGURED',
+      });
+    }
+    if (!isSafeHttpsIssuerUrl(targetUrl)) {
+      return reply.code(400).send({
+        error: 'Webhook URL must be a public HTTPS endpoint (private/link-local hosts are blocked)',
+        code: 'UNSAFE_WEBHOOK_URL',
+      });
+    }
+
+    const hostLabel = opsSettings.controlPlaneHost || services.config.controlPlaneHost;
+    const payload =
+      input.channel === 'slack'
+        ? {
+            text: `Antigravity FinOps webhook test — connection verified (${hostLabel}).`,
+          }
+        : {
+            '@type': 'MessageCard',
+            '@context': 'http://schema.org/extensions',
+            summary: 'Antigravity FinOps Webhook Test',
+            themeColor: '2E6FFF',
+            title: 'Antigravity FinOps Alert Webhook Verified',
+            text: `Budget guardrail notifications from ${hostLabel} are connected and delivering properly.`,
+          };
+
+    try {
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(8_000),
+      });
+      const response: TestWebhookResponse = {
+        ok: res.ok,
+        channel: input.channel,
+        statusCode: res.status,
+        message: res.ok
+          ? `${input.channel === 'slack' ? 'Slack' : 'Microsoft Teams'} accepted test alert (HTTP ${res.status}).`
+          : `Webhook returned HTTP ${res.status}. Verify the channel webhook URL and permissions.`,
+      };
+      return response;
+    } catch (err) {
+      const response: TestWebhookResponse = {
+        ok: false,
+        channel: input.channel,
+        message: `Webhook delivery failed: ${err instanceof Error ? err.message : 'network error'}`,
+      };
+      return response;
+    }
   });
 
   // Bulk-revoke all active Phase 1 static virtual keys (Testing / POC Only -> Production mTLS cutover)

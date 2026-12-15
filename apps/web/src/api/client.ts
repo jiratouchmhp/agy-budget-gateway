@@ -72,6 +72,8 @@ import type {
   TelemetrySourceId,
   TestTelemetrySourceInput,
   TestTelemetrySourceResponse,
+  TestWebhookInput,
+  TestWebhookResponse,
   TokenExchangeInput,
   TokenExchangeResponse,
   TokenUsageAnalyticsResponse,
@@ -579,6 +581,19 @@ export async function getPaginatedUsers(
   });
 }
 
+export function buildUsersExportCsvUrl(params?: PaginatedUsersParams): string {
+  const qs = toQueryString({
+    q: params?.q,
+    buId: params?.buId,
+    teamId: params?.teamId,
+    role: params?.role,
+    userStatus: params?.userStatus,
+    budgetStatus: params?.budgetStatus,
+    sortBy: params?.sortBy,
+  });
+  return `/api/v1/users/export.csv${qs}`;
+}
+
 export async function createOrganization(input: CreateOrgInput): Promise<Organization> {
   const res = await requestJson<{ organization?: Organization } & Organization>(
     '/api/v1/hierarchy/orgs',
@@ -997,6 +1012,13 @@ export async function testTelemetrySource(
   });
 }
 
+export async function testAlertWebhook(input: TestWebhookInput): Promise<TestWebhookResponse> {
+  return requestJson<TestWebhookResponse>('/api/v1/ops/test-webhook', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
 export async function getMdmConfig(
   phase: MdmConfigProfile,
   params?: {
@@ -1185,6 +1207,13 @@ export async function acknowledgeBudgetAlert(alertId: string): Promise<BudgetAle
       body: JSON.stringify({}),
     },
   );
+}
+
+export async function acknowledgeAllBudgetAlerts(): Promise<{ acknowledgedCount: number }> {
+  return requestJson<{ acknowledgedCount: number }>('/api/v1/logs/alerts/ack-all', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
 }
 
 // ---------------------------------------------------------------------------

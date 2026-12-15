@@ -27,6 +27,7 @@ import {
   getMdmConfig,
   getOpsSettings,
   revokePhase1Keys,
+  testAlertWebhook,
   testTelemetrySource,
   updateOpsSettings,
 } from '../api/client';
@@ -38,6 +39,7 @@ import { formatDateTime } from '../utils/format';
 
 type MdmPhase = MdmConfigProfile;
 type OsTab = 'macos' | 'linux' | 'windows';
+type SettingsSubTab = 'guardrails' | 'workstation' | 'telemetry';
 
 const OS_INSTALL_COMMANDS: Record<OsTab, { path: string; command: string }> = {
   macos: {
@@ -94,6 +96,13 @@ export function OpsSettingsPage({
   );
   const [defaultUserMonthlyUsd, setDefaultUserMonthlyUsd] = useState('200');
   const [defaultUserDailyUsd, setDefaultUserDailyUsd] = useState('25');
+  const [seatBenchmarkUsd, setSeatBenchmarkUsd] = useState('30');
+  const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('guardrails');
+  const [testingWebhook, setTestingWebhook] = useState<'slack' | 'teams' | null>(null);
+  const [webhookTestMsg, setWebhookTestMsg] = useState<
+    Partial<Record<'slack' | 'teams', { ok: boolean; message: string }>>
+  >({});
+  const [showAdvancedPhase2Mdm, setShowAdvancedPhase2Mdm] = useState(false);
   const [confirmRevokePhase1, setConfirmRevokePhase1] = useState(false);
   const [closeConfirmText, setCloseConfirmText] = useState('');
   const [revokingPhase1, setRevokingPhase1] = useState(false);
@@ -190,6 +199,7 @@ export function OpsSettingsPage({
           ? String(s.defaultUserDailyUsdLimit)
           : '',
       );
+      setSeatBenchmarkUsd(String(s.seatBenchmarkUsdPerUser ?? 30));
       setSlackWebhookUrl(s.slackWebhookUrl ?? '');
       setTeamsWebhookUrl(s.teamsWebhookUrl ?? '');
       setAlertEmailsRaw(s.alertEmailRecipients.join(', '));
@@ -240,6 +250,7 @@ export function OpsSettingsPage({
       const parsedDefaultMonthly = Number(defaultUserMonthlyUsd);
       const parsedDefaultDaily =
         defaultUserDailyUsd.trim() !== '' ? Number(defaultUserDailyUsd) : null;
+      const parsedSeatBenchmark = Number(seatBenchmarkUsd);
 
       const updated = await updateOpsSettings({
         modelArmorMode,
@@ -257,6 +268,10 @@ export function OpsSettingsPage({
           parsedDefaultDaily >= 0
             ? parsedDefaultDaily
             : null,
+        seatBenchmarkUsdPerUser:
+          Number.isFinite(parsedSeatBenchmark) && parsedSeatBenchmark >= 0
+            ? Math.min(1000, parsedSeatBenchmark)
+            : 30,
         slackWebhookUrl: slackWebhookUrl.trim() || null,
         teamsWebhookUrl: teamsWebhookUrl.trim() || null,
         alertEmailRecipients: recipients,
@@ -287,6 +302,33 @@ export function OpsSettingsPage({
       });
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleTestWebhook(channel: 'slack' | 'teams') {
+    const rawUrl = (channel === 'slack' ? slackWebhookUrl : teamsWebhookUrl).trim();
+    if (!rawUrl) {
+      pushToast({
+        variant: 'warning',
+        title: `Enter a ${channel === 'slack' ? 'Slack' : 'Microsoft Teams'} webhook URL first`,
+      });
+      return;
+    }
+    setTestingWebhook(channel);
+    try {
+      const res = await testAlertWebhook({ channel, webhookUrl: rawUrl });
+      setWebhookTestMsg((prev) => ({ ...prev, [channel]: { ok: res.ok, message: res.message } }));
+      pushToast({
+        variant: res.ok ? 'success' : 'warning',
+        title: res.ok ? 'Webhook verified' : 'Webhook test failed',
+        description: res.message,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Webhook test failed';
+      setWebhookTestMsg((prev) => ({ ...prev, [channel]: { ok: false, message: msg } }));
+      pushToast({ variant: 'error', title: 'Webhook test failed', description: msg });
+    } finally {
+      setTestingWebhook(null);
     }
   }
 
@@ -454,6 +496,7 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
           settings.defaultUserDailyUsdLimit !== undefined
             ? String(settings.defaultUserDailyUsdLimit)
             : '') ||
+        seatBenchmarkUsd !== String(settings.seatBenchmarkUsdPerUser ?? 30) ||
         slackWebhookUrl.trim() !== (settings.slackWebhookUrl ?? '') ||
         teamsWebhookUrl.trim() !== (settings.teamsWebhookUrl ?? '') ||
         alertEmailsRaw.trim() !== settings.alertEmailRecipients.join(', ') ||
@@ -467,8 +510,46 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
   );
 
   return (
-    <div className="space-y-6" data-testid="ops-settings-page">
-      {showWizardCard ? (
+    <div className="space-y-5" data-testid="ops-settings-page">
+      {/* Clean 3-Section Settings Sub-Navigation */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="Guardrails and settings sections"
+          className="inline-flex rounded-lg border border-border bg-surface-subtle p-0.5 text-[12.5px]"
+        >
+          {(
+            [
+              ['guardrails', 'Guardrails & ROI'],
+              ['workstation', 'Workstation Auth & MDM'],
+              ['telemetry', 'Telemetry & Alerts'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              id={`ops-subtab-${id}`}
+              role="tab"
+              aria-selected={settingsSubTab === id}
+              onClick={() => setSettingsSubTab(id)}
+              className={`rounded-md px-3 py-1.5 font-medium transition-colors ${
+                settingsSubTab === id
+                  ? 'bg-surface text-ink-primary shadow-xs'
+                  : 'text-ink-secondary hover:text-ink-primary'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {isDirty ? <StatusTag label="UNSAVED CHANGES" tone="alert" mono /> : null}
+          <StatusTag label="LIVE REDIS SYNC (15S)" tone="healthy" mono />
+        </div>
+      </div>
+
+      {showWizardCard && settingsSubTab === 'guardrails' ? (
         <section
           data-testid="ops-setup-wizard-card"
           className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/40 p-4"
@@ -522,31 +603,16 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
         </section>
       ) : null}
 
-      {/* Live Redis Sync Notice */}
-      <div
-        data-testid="ops-redis-sync-notice"
-        className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-status-healthy-border bg-status-healthy-bg/50 px-4 py-2.5 text-xs text-ink-secondary"
-      >
-        <div className="flex items-center gap-2.5">
-          <ShieldCheck className="h-4 w-4 shrink-0 text-status-healthy" />
-          <span>
-            <strong className="font-semibold text-ink-primary">Live Gateway Redis Sync:</strong>{' '}
-            Model Armor enforcement mode, 90% Auto-Downgrade, Fail-Closed Redis breaker, and
-            Slack/Teams alert webhooks sync immediately to{' '}
-            <code className="font-mono-tabular text-ink-primary">agy:ops:settings</code> on save
-            (15s worker cache TTL).
-          </span>
-        </div>
-        <StatusTag label="LIVE REDIS SYNC" tone="healthy" mono />
-      </div>
-
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-      {/* LEFT COLUMN: Workstation Auth Policy, Guardrails, Circuit Breakers & Alert Routing */}
-      <form onSubmit={handleSave} className="space-y-5 xl:col-span-6">
+      {/* LEFT / MAIN FORM: Guardrails, ROI, Workstation Policy & Telemetry */}
+      <form
+        onSubmit={handleSave}
+        className={`space-y-5 ${settingsSubTab === 'workstation' ? 'xl:col-span-6' : 'xl:col-span-12'}`}
+      >
         {/* Workstation Authentication Policy: Enterprise mTLS vs Phase 1 Testing Kill-Switch */}
         <section
           data-testid="ops-workstation-auth-policy"
-          className="ledger-surface space-y-4 p-5"
+          className={`ledger-surface space-y-4 p-5 ${settingsSubTab !== 'workstation' ? 'hidden' : ''}`}
         >
           <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3">
             <div>
@@ -693,7 +759,7 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
         </section>
 
         {/* Model Armor Guardrail */}
-        <section className="ledger-surface space-y-4 p-5">
+        <section className={`ledger-surface space-y-4 p-5 ${settingsSubTab !== 'guardrails' ? 'hidden' : ''}`}>
           <div className="flex items-start justify-between border-b border-border pb-3">
             <div>
               <h2 className="text-[14.5px] font-semibold text-ink-primary">
@@ -765,7 +831,7 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
         </section>
 
         {/* Emergency Circuit Breakers */}
-        <section className="ledger-surface space-y-4 p-5">
+        <section className={`ledger-surface space-y-4 p-5 ${settingsSubTab !== 'guardrails' ? 'hidden' : ''}`}>
           <div className="border-b border-border pb-3">
             <h2 className="text-[14.5px] font-semibold text-ink-primary">
               Emergency Circuit Breakers
@@ -838,67 +904,18 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
           </div>
         </section>
 
-        {/* Alert Routing & CMEK Retention */}
-        <section className="ledger-surface space-y-4 p-5">
+        {/* Defaults, ROI Benchmark & Reset Cycle */}
+        <section className={`ledger-surface space-y-4 p-5 ${settingsSubTab !== 'guardrails' ? 'hidden' : ''}`}>
           <div className="border-b border-border pb-3">
             <h2 className="text-[14.5px] font-semibold text-ink-primary">
-              Alert Routing &amp; Audit Retention
+              Defaults, ROI Benchmark &amp; Hosts
             </h2>
             <p className="mt-0.5 text-xs text-ink-secondary">
-              Pub/Sub fan-out targets for 70/85/90/100% budget alerts and BigQuery CMEK TTL.
+              Default developer quotas, configurable fixed-seat ROI benchmark, reset timezone, and public service URLs.
             </p>
           </div>
 
-          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
-            <div>
-              <label htmlFor="ops-slack" className="ledger-label">
-                Slack Incoming Webhook
-              </label>
-              <input
-                id="ops-slack"
-                type="url"
-                placeholder="https://hooks.slack.com/services/T000/B000/XXX"
-                value={slackWebhookUrl}
-                onChange={(e) => setSlackWebhookUrl(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-              <p className="ledger-hint">HTTPS-only webhook synced live to Gateway Redis alerts.</p>
-            </div>
-
-            <div>
-              <label htmlFor="ops-teams" className="ledger-label">
-                Microsoft Teams Webhook
-              </label>
-              <input
-                id="ops-teams"
-                type="url"
-                placeholder="https://outlook.office.com/webhook/..."
-                value={teamsWebhookUrl}
-                onChange={(e) => setTeamsWebhookUrl(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-              <p className="ledger-hint">HTTPS-only connector receiving 70/85/90/100% alerts.</p>
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="ops-emails" className="ledger-label">
-              Alert Email Recipients (Pub/Sub Metadata)
-            </label>
-            <input
-              id="ops-emails"
-              type="text"
-              placeholder="finops-alerts@company.example.com, soc-ai@company.example.com"
-              value={alertEmailsRaw}
-              onChange={(e) => setAlertEmailsRaw(e.target.value)}
-              className="ledger-input font-mono-tabular"
-            />
-            <p className="ledger-hint">
-              Stored metadata for downstream Pub/Sub email subscribers (Slack &amp; Teams webhooks above deliver live from Gateway).
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
+          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-3">
             <div>
               <label htmlFor="ops-default-user-monthly" className="ledger-label">
                 Default New-User Monthly Cap (USD)
@@ -934,9 +951,28 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
                 Per-day runaway loop breaker assigned to newly provisioned developers.
               </p>
             </div>
+            <div>
+              <label htmlFor="ops-seat-benchmark" className="ledger-label">
+                Fixed-Seat ROI Benchmark (USD / user / mo)
+              </label>
+              <input
+                id="ops-seat-benchmark"
+                data-testid="ops-seat-benchmark"
+                type="number"
+                min="0"
+                max="1000"
+                step="1"
+                value={seatBenchmarkUsd}
+                onChange={(e) => setSeatBenchmarkUsd(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                Compares PAYG spend against flat per-seat licenses on Dashboard. Set to 0 to hide.
+              </p>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
+          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-3">
             <div>
               <label htmlFor="ops-gateway-host" className="ledger-label">
                 Gateway Public Host
@@ -949,7 +985,7 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
                 onChange={(e) => setGatewayPublicHost(e.target.value)}
                 className="ledger-input font-mono-tabular"
               />
-              <p className="ledger-hint">Published in MDM admin_settings.json &amp; Dev Portal snippets.</p>
+              <p className="ledger-hint">Published in MDM admin_settings.json &amp; Dev Portal.</p>
             </div>
             <div>
               <label htmlFor="ops-control-plane-host" className="ledger-label">
@@ -963,7 +999,124 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
                 onChange={(e) => setControlPlaneHost(e.target.value)}
                 className="ledger-input font-mono-tabular"
               />
-              <p className="ledger-hint">Used in HTTP 429 top-up links and Phase 2 loopback helper.</p>
+              <p className="ledger-hint">Used in HTTP 429 top-up links.</p>
+            </div>
+            <div>
+              <label htmlFor="ops-reset-tz" className="ledger-label">
+                Org-Wide Budget Reset Timezone
+              </label>
+              <input
+                id="ops-reset-tz"
+                type="text"
+                placeholder="UTC"
+                value={defaultResetTimezone}
+                onChange={(e) => setDefaultResetTimezone(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                IANA timezone (e.g. Asia/Bangkok, UTC) synced live to Redis &amp; BigQuery.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* Alert Routing & CMEK Retention */}
+        <section className={`ledger-surface space-y-4 p-5 ${settingsSubTab !== 'telemetry' ? 'hidden' : ''}`}>
+          <div className="border-b border-border pb-3">
+            <h2 className="text-[14.5px] font-semibold text-ink-primary">
+              Alert Routing &amp; Audit Retention
+            </h2>
+            <p className="mt-0.5 text-xs text-ink-secondary">
+              Live Slack/Teams webhook targets for 70/85/90/100% budget alerts and BigQuery telemetry connectors.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
+            <div>
+              <label htmlFor="ops-slack" className="ledger-label">
+                Slack Incoming Webhook
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="ops-slack"
+                  type="url"
+                  placeholder="https://hooks.slack.com/services/T000/B000/XXX"
+                  value={slackWebhookUrl}
+                  onChange={(e) => setSlackWebhookUrl(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+                <button
+                  type="button"
+                  id="btn-test-slack-webhook"
+                  disabled={testingWebhook !== null || !slackWebhookUrl.trim()}
+                  onClick={() => void handleTestWebhook('slack')}
+                  className="ledger-btn-secondary shrink-0 px-3 text-xs"
+                >
+                  {testingWebhook === 'slack' ? 'Sending…' : 'Send Test'}
+                </button>
+              </div>
+              {webhookTestMsg.slack ? (
+                <p
+                  className={`mt-1 text-[11px] ${webhookTestMsg.slack.ok ? 'text-status-healthy' : 'text-status-blocked'}`}
+                >
+                  {webhookTestMsg.slack.message}
+                </p>
+              ) : (
+                <p className="ledger-hint">HTTPS-only webhook synced live to Gateway Redis alerts.</p>
+              )}
+            </div>
+
+            <div>
+              <label htmlFor="ops-teams" className="ledger-label">
+                Microsoft Teams Webhook
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="ops-teams"
+                  type="url"
+                  placeholder="https://outlook.office.com/webhook/..."
+                  value={teamsWebhookUrl}
+                  onChange={(e) => setTeamsWebhookUrl(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+                <button
+                  type="button"
+                  id="btn-test-teams-webhook"
+                  disabled={testingWebhook !== null || !teamsWebhookUrl.trim()}
+                  onClick={() => void handleTestWebhook('teams')}
+                  className="ledger-btn-secondary shrink-0 px-3 text-xs"
+                >
+                  {testingWebhook === 'teams' ? 'Sending…' : 'Send Test'}
+                </button>
+              </div>
+              {webhookTestMsg.teams ? (
+                <p
+                  className={`mt-1 text-[11px] ${webhookTestMsg.teams.ok ? 'text-status-healthy' : 'text-status-blocked'}`}
+                >
+                  {webhookTestMsg.teams.message}
+                </p>
+              ) : (
+                <p className="ledger-hint">HTTPS-only connector receiving 70/85/90/100% alerts.</p>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-2">
+            <div>
+              <label htmlFor="ops-emails" className="ledger-label">
+                Alert Email Recipients (Pub/Sub Metadata)
+              </label>
+              <input
+                id="ops-emails"
+                type="text"
+                placeholder="finops-alerts@company.example.com, soc-ai@company.example.com"
+                value={alertEmailsRaw}
+                onChange={(e) => setAlertEmailsRaw(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                Stored metadata for downstream Pub/Sub email subscribers.
+              </p>
             </div>
             <div>
               <label htmlFor="ops-retention" className="ledger-label">
@@ -981,22 +1134,6 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
               />
               <p className="ledger-hint">
                 Target retention metadata; BigQuery partition expiration is enforced by Terraform.
-              </p>
-            </div>
-            <div>
-              <label htmlFor="ops-reset-tz" className="ledger-label">
-                Org-Wide Budget Reset Timezone
-              </label>
-              <input
-                id="ops-reset-tz"
-                type="text"
-                placeholder="UTC"
-                value={defaultResetTimezone}
-                onChange={(e) => setDefaultResetTimezone(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-              <p className="ledger-hint">
-                IANA timezone (e.g. Asia/Bangkok, America/New_York) synced live to Redis &amp; BigQuery.
               </p>
             </div>
           </div>
@@ -1019,7 +1156,7 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
               className="ledger-input font-mono-tabular"
             />
             <p className="ledger-hint">
-              Optional — leave blank to display Export Not Configured on Overview with zero synthetic data.
+              Optional — leave blank to display Export Not Configured on Dashboard with zero synthetic data.
             </p>
           </div>
 
@@ -1171,32 +1308,31 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
               </pre>
             </div>
           </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono-tabular text-[11px] text-ink-muted">
-                Last saved {formatDateTime(settings.updatedAt)}
-              </span>
-              {isDirty ? (
-                <StatusTag label="UNSAVED CHANGES" tone="alert" mono />
-              ) : null}
-            </div>
-            <button
-              type="submit"
-              id="btn-save-ops-settings"
-              data-testid="btn-save-ops-settings"
-              disabled={saving}
-              className="ledger-btn-primary"
-            >
-              <Save className="h-3.5 w-3.5" />
-              {saving ? 'Saving…' : 'Save Guardrails & Settings'}
-            </button>
-          </div>
         </section>
+
+        {/* Persistent Save Bar (visible across all 3 settings tabs) */}
+        <div className="ledger-surface flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-mono-tabular text-[11px] text-ink-muted">
+              Last saved {formatDateTime(settings.updatedAt)}
+            </span>
+            {isDirty ? <StatusTag label="UNSAVED CHANGES" tone="alert" mono /> : null}
+          </div>
+          <button
+            type="submit"
+            id="btn-save-ops-settings"
+            data-testid="btn-save-ops-settings"
+            disabled={saving}
+            className="ledger-btn-primary"
+          >
+            <Save className="h-3.5 w-3.5" />
+            {saving ? 'Saving…' : 'Save Guardrails & Settings'}
+          </button>
+        </div>
       </form>
 
-      {/* RIGHT COLUMN: Live MDM admin_settings.json Generator */}
-      <div className="space-y-5 xl:col-span-6">
+      {/* RIGHT COLUMN: Live MDM admin_settings.json Generator (shown in Workstation Auth & MDM tab) */}
+      <div className={`space-y-5 xl:col-span-6 ${settingsSubTab !== 'workstation' ? 'hidden' : ''}`}>
         <section className="ledger-surface overflow-hidden" data-testid="mdm-generator-panel">
           <div className="border-b border-border p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1262,21 +1398,6 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
                 </button>
                 <button
                   type="button"
-                  id="mdm-phase2-tab"
-                  data-testid="mdm-phase2-tab"
-                  role="tab"
-                  aria-selected={mdmPhase === 'phase2'}
-                  onClick={() => setMdmPhase('phase2')}
-                  className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                    mdmPhase === 'phase2'
-                      ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                      : 'text-ink-secondary hover:text-ink-primary'
-                  }`}
-                >
-                  Phase 2 (Loopback)
-                </button>
-                <button
-                  type="button"
                   id="mdm-direct-paygo-tab"
                   data-testid="mdm-direct-paygo-tab"
                   role="tab"
@@ -1290,6 +1411,35 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
                 >
                   Direct PAYG / WIF
                 </button>
+                {showAdvancedPhase2Mdm || mdmPhase === 'phase2' ? (
+                  <button
+                    type="button"
+                    id="mdm-phase2-tab"
+                    data-testid="mdm-phase2-tab"
+                    role="tab"
+                    aria-selected={mdmPhase === 'phase2'}
+                    onClick={() => setMdmPhase('phase2')}
+                    className={`rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      mdmPhase === 'phase2'
+                        ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                        : 'text-ink-secondary hover:text-ink-primary'
+                    }`}
+                  >
+                    Phase 2 (Loopback)
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowAdvancedPhase2Mdm(true);
+                      setMdmPhase('phase2');
+                    }}
+                    className="rounded-md px-2 py-1.5 text-[11px] font-medium text-ink-muted hover:text-ink-primary"
+                    title="Show alternative local OIDC loopback helper MDM profile"
+                  >
+                    + Loopback
+                  </button>
+                )}
               </div>
 
               <div className="flex items-center gap-1.5">

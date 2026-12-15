@@ -89,7 +89,7 @@ See [Infrastructure and Security](docs/infrastructure.md#sizing-profiles-ingress
 After `make deploy` finishes, onboard your team in two straightforward stages:
 
 1. **Stage 1 — 15-Minute Pilot (Phase 1 Testing Keys):** Open the **Admin Console URL**, finish the 4-step Setup Wizard (IdP, budgets, role mappings, and workstation auth choice), and connect 2–5 test laptops with one command (`client/setup/setup_laptop_unix.sh` or `setup_laptop_windows.ps1`).
-2. **Stage 2 — Enterprise Production (mTLS Workstation Certs, Zero API Keys):** Enable `enable_gateway_mtls = true` in Terraform with your corporate Root CA PEM, push device certificates + `admin_settings.json` via MDM (or `setup_laptop_unix.sh --mode mtls` / `setup_laptop_windows.ps1 -Mode mtls`), then open **Gateway → Guardrails & MDM** and click **Close Phase 1 & Revoke Keys**.
+2. **Stage 2 — Enterprise Production (mTLS Workstation Certs, Zero API Keys):** Enable `enable_gateway_mtls = true` in Terraform with your corporate Root CA PEM, push device certificates + `admin_settings.json` via MDM (or `setup_laptop_unix.sh --mode mtls` / `setup_laptop_windows.ps1 -Mode mtls`), then open **Gateway → Guardrails & Settings → Workstation Auth & MDM** and click **Close Phase 1 & Revoke Keys**.
 
 Both stages skip Antigravity's Google Cloud / WIF / Billing Model prompts completely and route Antigravity App, `agy` CLI, VS Code, and Visual Studio directly through Governed Vertex AI PAYG. Full admin, mTLS PKI, and MDM instructions live in [Admin and Developer Onboarding](docs/onboarding.md).
 

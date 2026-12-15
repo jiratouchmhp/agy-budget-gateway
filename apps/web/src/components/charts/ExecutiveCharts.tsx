@@ -1,7 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import type {
   AdoptionFunnelStage,
-  DailySpendPoint,
   HourlyDemandPoint,
   ModelSpendBreakdown,
   PreviousPeriodDailyPoint,
@@ -82,7 +81,18 @@ function DeltaPill({
  * 1. Full-Width Hero Trend Panel (Pocket Studio ReplyTrendPanel geometry)
  * -------------------------------------------------------------------------*/
 
-type HeroMetric = 'spend' | 'requests' | 'cache';
+type HeroMetric = 'spend' | 'savings' | 'tokens' | 'requests';
+
+export interface UnifiedTrendPoint {
+  date: string;
+  totalUsd: number;
+  requestCount: number;
+  cacheSavingsUsd: number;
+  downgradeSavingsUsd?: number;
+  totalTokens?: number;
+  firstPartyUsd?: number;
+  thirdPartyUsd?: number;
+}
 
 function buildSmoothBezierPath(values: number[], width: number, height: number, maxVal: number): string {
   if (values.length === 0) return '';
@@ -109,7 +119,7 @@ function buildSmoothBezierPath(values: number[], width: number, height: number, 
 }
 
 interface SpendTrendHeroPanelProps {
-  dailySeries: DailySpendPoint[];
+  dailySeries: UnifiedTrendPoint[];
   previousDailySeries?: PreviousPeriodDailyPoint[];
   previousSpendUsd?: number;
   previousRequests?: number;
@@ -134,7 +144,13 @@ export function SpendTrendHeroPanel({
   const { currentValues, previousValues, headline, previousLabel, currentTotal, previousTotal } =
     useMemo(() => {
       const curVals = dailySeries.map((d) =>
-        metric === 'spend' ? d.totalUsd : metric === 'requests' ? d.requestCount : d.cacheSavingsUsd,
+        metric === 'spend'
+          ? d.totalUsd
+          : metric === 'savings'
+            ? d.cacheSavingsUsd + (d.downgradeSavingsUsd ?? 0)
+            : metric === 'tokens'
+              ? (d.totalTokens ?? 0)
+              : d.requestCount,
       );
       const prevVals = dailySeries.map((_, idx) => {
         const p = previousDailySeries[idx];
@@ -149,18 +165,25 @@ export function SpendTrendHeroPanel({
           ? previousSpendUsd
           : metric === 'requests'
             ? previousRequests
-            : previousCacheSavingsUsd;
+            : metric === 'savings'
+              ? previousCacheSavingsUsd
+              : 0;
 
       const fmtVal = (v: number) =>
         metric === 'requests'
           ? Math.round(v).toLocaleString('en-US')
-          : formatCurrency(v, v < 10 ? 2 : 0);
+          : metric === 'tokens'
+            ? formatTokens(v)
+            : formatCurrency(v, v < 10 ? 2 : 0);
 
       return {
         currentValues: curVals,
         previousValues: prevVals,
         headline: fmtVal(sumCur),
-        previousLabel: `${fmtVal(sumPrev)} previous period`,
+        previousLabel:
+          metric === 'tokens'
+            ? `${dailySeries.length}-day total tokens`
+            : `${fmtVal(sumPrev)} previous period`,
         currentTotal: sumCur,
         previousTotal: sumPrev,
       };
@@ -169,7 +192,7 @@ export function SpendTrendHeroPanel({
   const maxVal = Math.max(1, ...currentValues, ...previousValues) * 1.12;
   const currentPath = buildSmoothBezierPath(currentValues, chartW, chartH, maxVal);
   const previousPath =
-    metric !== 'cache' && previousValues.some((v) => v > 0)
+    (metric === 'spend' || metric === 'requests') && previousValues.some((v) => v > 0)
       ? buildSmoothBezierPath(previousValues, chartW, chartH, maxVal)
       : '';
 
@@ -202,18 +225,19 @@ export function SpendTrendHeroPanel({
 
   const titles: Record<HeroMetric, string> = {
     spend: 'Inference spend',
+    savings: 'Optimization savings',
+    tokens: 'Token volume',
     requests: 'Request volume',
-    cache: 'Prompt cache savings',
   };
 
   return (
-    <article className="ledger-surface flex min-h-[304px] flex-col p-6">
+    <article className="ledger-surface flex min-h-[296px] flex-col p-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-3">
             <CardTitle
               title={titles[metric]}
-              tip="Settled gateway telemetry across all provisioned teams and models in the selected period"
+              tip="Consolidated Vertex AI Pay-As-You-Go telemetry across the selected scope and period"
             />
             <div
               role="tablist"
@@ -223,8 +247,9 @@ export function SpendTrendHeroPanel({
               {(
                 [
                   ['spend', 'Spend'],
+                  ['savings', 'Savings & ROI'],
+                  ['tokens', 'Tokens'],
                   ['requests', 'Requests'],
-                  ['cache', 'Cache saved'],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -252,7 +277,7 @@ export function SpendTrendHeroPanel({
               <span className="size-2 rounded-full bg-blue-4" />
               This period
             </span>
-            {metric !== 'cache' ? (
+            {metric === 'spend' || metric === 'requests' ? (
               <span className="flex items-center gap-1.5">
                 <span className="size-2 rounded-full bg-previous" />
                 Previous period
@@ -367,16 +392,23 @@ export function SpendTrendHeroPanel({
             <p className="font-semibold text-ink">{formatShortDate(activePoint.date)}</p>
             <div className="mt-1 space-y-0.5 font-mono-tabular text-mid">
               <div className="flex items-center justify-between gap-4">
-                <span>Settled</span>
+                <span>Spend</span>
                 <strong className="text-ink">{formatCurrency(activePoint.totalUsd, 2)}</strong>
               </div>
-              <div className="flex items-center justify-between gap-4">
-                <span>1P / 3P</span>
-                <span>
-                  {formatCurrency(activePoint.firstPartyUsd, 2)} /{' '}
-                  {formatCurrency(activePoint.thirdPartyUsd, 2)}
-                </span>
-              </div>
+              {activePoint.totalTokens !== undefined ? (
+                <div className="flex items-center justify-between gap-4">
+                  <span>Tokens</span>
+                  <span>{formatTokens(activePoint.totalTokens)}</span>
+                </div>
+              ) : activePoint.firstPartyUsd !== undefined ? (
+                <div className="flex items-center justify-between gap-4">
+                  <span>1P / 3P</span>
+                  <span>
+                    {formatCurrency(activePoint.firstPartyUsd, 2)} /{' '}
+                    {formatCurrency(activePoint.thirdPartyUsd ?? 0, 2)}
+                  </span>
+                </div>
+              ) : null}
               <div className="flex items-center justify-between gap-4">
                 <span>Requests</span>
                 <span>{activePoint.requestCount.toLocaleString('en-US')}</span>
@@ -387,6 +419,14 @@ export function SpendTrendHeroPanel({
                   {formatCurrency(activePoint.cacheSavingsUsd, 2)}
                 </span>
               </div>
+              {(activePoint.downgradeSavingsUsd ?? 0) > 0 ? (
+                <div className="flex items-center justify-between gap-4">
+                  <span>Downgrade saved</span>
+                  <span className="text-positive">
+                    {formatCurrency(activePoint.downgradeSavingsUsd ?? 0, 2)}
+                  </span>
+                </div>
+              ) : null}
               {activePrev ? (
                 <div className="flex items-center justify-between gap-4 border-t border-line pt-0.5 text-muted">
                   <span>Prior ({formatShortDate(activePrev.date)})</span>

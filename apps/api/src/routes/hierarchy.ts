@@ -54,6 +54,87 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     return queryPaginatedUsers(services, parsed, authUser);
   });
 
+  // Full unpaginated People & Budgets CSV export (respects caller RBAC + active filters)
+  app.get('/api/v1/users/export.csv', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser?.role === 'developer') {
+      return reply.code(403).send({
+        error: 'Developers cannot export the organization user directory',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+    const parsed = parseOrReply(PaginatedUsersQuerySchema, req.query ?? {}, reply);
+    if (!parsed) return;
+
+    const escapeCsv = (raw: string | number | null | undefined): string => {
+      const s = raw === null || raw === undefined ? '' : String(raw);
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+    };
+
+    const header = [
+      'user_id',
+      'display_name',
+      'email',
+      'role',
+      'account_status',
+      'business_unit',
+      'team',
+      'budget_status',
+      'limiting_scope',
+      'monthly_spend_usd',
+      'effective_monthly_limit_usd',
+      'utilization_pct',
+      'daily_spend_usd',
+      'daily_limit_usd',
+      'requests_mtd',
+      'active_keys',
+    ].join(',');
+    const lines: string[] = [header];
+
+    let currentPage = 1;
+    let totalPages = 1;
+    const maxPages = 250; // up to 25,000 users safely
+    while (currentPage <= totalPages && currentPage <= maxPages) {
+      const batch = await queryPaginatedUsers(
+        services,
+        { ...parsed, page: currentPage, pageSize: 100 },
+        authUser,
+      );
+      totalPages = batch.totalPages;
+      for (const u of batch.items) {
+        lines.push(
+          [
+            u.userId,
+            u.displayName,
+            u.email,
+            u.role,
+            u.userStatus,
+            u.buName,
+            u.teamName,
+            u.status,
+            u.limitingScope ?? '',
+            u.monthlySpendUsd.toFixed(4),
+            u.policy.monthlyUncapped ? 'UNCAPPED' : u.effectiveLimitUsd.toFixed(2),
+            u.utilizationPct.toFixed(1),
+            u.dailySpendUsd.toFixed(4),
+            u.dailyLimitUsd !== null ? u.dailyLimitUsd.toFixed(2) : '',
+            u.requestCount,
+            u.activeKeyCount,
+          ]
+            .map(escapeCsv)
+            .join(','),
+        );
+      }
+      currentPage += 1;
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    reply.header('Content-Type', 'text/csv; charset=utf-8');
+    reply.header('Content-Disposition', `attachment; filename="agy-people-budgets-${today}.csv"`);
+    return reply.send(lines.join('\n') + '\n');
+  });
+
   // Organization CRUD
   app.post('/api/v1/hierarchy/orgs', async (req, reply) => {
     const input = parseOrReply(CreateOrgInputSchema, req.body, reply);

@@ -4,10 +4,14 @@ import {
   DecideTopUpInputSchema,
   EmergencyTopUpInputSchema,
   TopUpsQuerySchema,
+  computeEffectiveLimitUsd,
+  computeUtilizationPct,
+  microUsdToUsd,
   type BudgetPolicy,
   type TopUpRequest,
   type User,
 } from '@agy/shared';
+import { getMonthStartIsoInTz, normalizeTimeZone } from '../services/budgetEngine.js';
 import {
   getAuthenticatedUser,
   parseOrReply,
@@ -79,10 +83,98 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 200;
     const offset = (page - 1) * pageSize;
-    const pageSlice = scoped.slice(offset, offset + pageSize).map((t) => ({
-      ...t,
-      canDecide: computeCanDecide(t),
-    }));
+    const rawSlice = scoped.slice(offset, offset + pageSize);
+
+    // Enrich each visible top-up request with live spend & utilization of its target scope
+    const now = new Date();
+    const pendingTargets = rawSlice.filter((t) => t.status === 'pending');
+    const contextByKey = new Map<
+      string,
+      { spendUsd: number; limitUsd: number; utilizationPct: number }
+    >();
+    if (pendingTargets.length > 0) {
+      const buIds = Array.from(
+        new Set(pendingTargets.filter((t) => t.scopeType === 'bu').map((t) => t.scopeId)),
+      );
+      const teamIds = Array.from(
+        new Set(pendingTargets.filter((t) => t.scopeType === 'team').map((t) => t.scopeId)),
+      );
+      const userIds = Array.from(
+        new Set(pendingTargets.filter((t) => t.scopeType === 'user').map((t) => t.scopeId)),
+      );
+      const [opsSettings, redisSnap] = await Promise.all([
+        services.repo.getOpsSettings(),
+        services.budgetEngine.getLiveRedisSpendSnapshot(
+          { orgIds: [], buIds, teamIds, userIds },
+          now,
+        ),
+      ]);
+      const monthStartIso = getMonthStartIsoInTz(
+        now,
+        normalizeTimeZone(opsSettings.defaultResetTimezone),
+      );
+      const uniqueTargets = new Map<string, { scopeType: TopUpRequest['scopeType']; scopeId: string }>();
+      for (const t of pendingTargets) {
+        uniqueTargets.set(`${t.scopeType}:${t.scopeId}`, {
+          scopeType: t.scopeType,
+          scopeId: t.scopeId,
+        });
+      }
+      await Promise.all(
+        Array.from(uniqueTargets.entries()).map(async ([k, target]) => {
+          try {
+            const policy = await services.repo.getBudgetPolicy(target.scopeType, target.scopeId);
+            if (!policy) return;
+            const effLimit = computeEffectiveLimitUsd(policy, now);
+            const snapScope =
+              target.scopeType === 'user'
+                ? 'user_monthly'
+                : target.scopeType === 'team'
+                  ? 'team_monthly'
+                  : 'bu_monthly';
+            const sqlMicro = await services.repo.getSingleScopeSpendMicroUsd(
+              snapScope,
+              target.scopeId,
+              monthStartIso,
+            );
+            const redisMicro =
+              target.scopeType === 'user'
+                ? (redisSnap.monthlyByUser.get(target.scopeId) ?? 0)
+                : target.scopeType === 'team'
+                  ? (redisSnap.monthlyByTeam.get(target.scopeId) ?? 0)
+                  : (redisSnap.monthlyByBu.get(target.scopeId) ?? 0);
+            const spendUsd = Number(microUsdToUsd(Math.max(sqlMicro, redisMicro)).toFixed(2));
+            const utilPct = computeUtilizationPct(
+              spendUsd,
+              effLimit,
+              Boolean(policy.monthlyUncapped),
+            );
+            contextByKey.set(k, {
+              spendUsd,
+              limitUsd: Number(effLimit.toFixed(2)),
+              utilizationPct: utilPct,
+            });
+          } catch {
+            // Best-effort enrichment
+          }
+        }),
+      );
+    }
+
+    const pageSlice = rawSlice.map((t) => {
+      const ctx = contextByKey.get(`${t.scopeType}:${t.scopeId}`);
+      return {
+        ...t,
+        canDecide: computeCanDecide(t),
+        ...(ctx
+          ? {
+              scopeMonthlySpendUsd: ctx.spendUsd,
+              scopeEffectiveLimitUsd: ctx.limitUsd,
+              scopeUtilizationPct: ctx.utilizationPct,
+            }
+          : {}),
+      };
+    });
 
     return {
       topups: pageSlice,

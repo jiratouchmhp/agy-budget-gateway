@@ -20,6 +20,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  buildUsersExportCsvUrl,
   bulkApplyBudget,
   getHierarchy,
   getModels,
@@ -30,7 +31,7 @@ import {
 } from '../api/client';
 import { BudgetBar } from '../components/BudgetBar';
 import { CreateEntityDrawer, type EntityDrawerState } from '../components/CreateEntityDrawer';
-import { RefreshCwIcon } from '../components/icons/ShadcnIcons';
+import { DownloadIcon, RefreshCwIcon } from '../components/icons/ShadcnIcons';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
 import { PolicyDrawer, type PolicyTarget } from '../components/PolicyDrawer';
@@ -503,6 +504,34 @@ export function BudgetsWorkspace({
                     {primaryOrg.buCount} business units · {primaryOrg.teamCount} teams ·{' '}
                     {primaryOrg.userCount.toLocaleString('en-US')} provisioned people
                   </p>
+                  {(() => {
+                    const allocatedBuUsd = businessUnits.reduce(
+                      (acc, b) => acc + (b.policy.monthlyUncapped ? 0 : b.effectiveLimitUsd),
+                      0,
+                    );
+                    const hasUncappedBu = businessUnits.some((b) => b.policy.monthlyUncapped);
+                    const overAllocated =
+                      !primaryOrg.policy.monthlyUncapped &&
+                      primaryOrg.effectiveLimitUsd > 0 &&
+                      allocatedBuUsd > primaryOrg.effectiveLimitUsd;
+                    return (
+                      <p className="mt-1.5 flex flex-wrap items-center gap-2 font-mono-tabular text-[11.5px] text-muted">
+                        <span>
+                          Allocated across BUs: {formatCurrency(allocatedBuUsd, 0)}
+                          {!primaryOrg.policy.monthlyUncapped
+                            ? ` / ${formatCurrency(primaryOrg.effectiveLimitUsd, 0)}`
+                            : ''}
+                          {hasUncappedBu ? ' (+ uncapped BU)' : ''}
+                        </span>
+                        {overAllocated ? (
+                          <span className="rounded bg-status-alert-bg px-1.5 py-0.5 text-[10.5px] font-semibold text-status-alert">
+                            Over-allocated by{' '}
+                            {formatCurrency(allocatedBuUsd - primaryOrg.effectiveLimitUsd, 0)}
+                          </span>
+                        ) : null}
+                      </p>
+                    );
+                  })()}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3">
@@ -564,8 +593,32 @@ export function BudgetsWorkspace({
                           </span>
                         ) : null}
                       </div>
-                      <p className="mt-0.5 text-[12.5px] text-mid">
-                        {bu.teamCount} teams · {bu.userCount.toLocaleString('en-US')} people
+                      <p className="mt-0.5 flex flex-wrap items-center gap-2 text-[12.5px] text-mid">
+                        <span>
+                          {bu.teamCount} teams · {bu.userCount.toLocaleString('en-US')} people
+                        </span>
+                        {(() => {
+                          const teamCapSum = bu.teams.reduce(
+                            (acc, t) => acc + (t.policy.monthlyUncapped ? 0 : t.effectiveLimitUsd),
+                            0,
+                          );
+                          const overBu =
+                            !bu.policy.monthlyUncapped &&
+                            bu.effectiveLimitUsd > 0 &&
+                            teamCapSum > bu.effectiveLimitUsd;
+                          return (
+                            <>
+                              <span className="font-mono-tabular text-[11.5px] text-muted">
+                                · Team caps {formatCurrency(teamCapSum, 0)}
+                              </span>
+                              {overBu ? (
+                                <span className="rounded bg-status-alert-bg px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold text-status-alert">
+                                  +{formatCurrency(teamCapSum - bu.effectiveLimitUsd, 0)} over BU cap
+                                </span>
+                              ) : null}
+                            </>
+                          );
+                        })()}
                       </p>
                     </div>
 
@@ -780,15 +833,33 @@ export function BudgetsWorkspace({
                 ))}
               </div>
 
-              <button
-                type="button"
-                onClick={() => void loadPeople()}
-                disabled={loadingPeople}
-                aria-label="Refresh people"
-                className="grid size-8 place-items-center rounded-lg border border-line bg-card text-mid hover:bg-well hover:text-ink"
-              >
-                <RefreshCwIcon size={14} spinning={loadingPeople} />
-              </button>
+              <div className="flex items-center gap-1.5">
+                <a
+                  href={buildUsersExportCsvUrl({
+                    q: debouncedPeopleQ || undefined,
+                    buId: filterBuId || undefined,
+                    teamId: filterTeamId || undefined,
+                    budgetStatus: budgetFilter === 'all' ? undefined : budgetFilter,
+                    sortBy,
+                  })}
+                  download
+                  id="people-export-csv-btn"
+                  data-testid="people-export-csv-btn"
+                  className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                >
+                  <DownloadIcon size={13} />
+                  CSV
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void loadPeople()}
+                  disabled={loadingPeople}
+                  aria-label="Refresh people"
+                  className="grid size-8 place-items-center rounded-lg border border-line bg-card text-mid hover:bg-well hover:text-ink"
+                >
+                  <RefreshCwIcon size={14} spinning={loadingPeople} />
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">

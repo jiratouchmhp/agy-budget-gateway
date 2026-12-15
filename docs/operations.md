@@ -37,7 +37,9 @@ curl -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/<USER_UUID>" \
 
 ### FinOps Token & Cost Analytics and 3-Source PAYG Telemetry
 
-Open **Overview** or **Usage** in the Ops Console to query `GET /api/v1/overview?source=...` and `GET /api/v1/analytics/usage?source=...` across any `Org -> BU -> Team -> Engineer` scope and time window (`1d`, `7d`, `14d`, `30d`, `mtd`), focused strictly on **Google Antigravity** running on **Consumption Pay-As-You-Go (Vertex AI PAYG)** (no Gemini Enterprise seat-licensed native models):
+Open **Dashboard** in the Ops Console to inspect consolidated ROI, adoption, spend, budget pacing, and Org → BU → Team → Engineer drill-downs via `GET /api/v1/analytics/usage` across any scope, rolling timeframe (`7d`, `14d`, `30d`, `mtd`, `last_month`), or historical billing month (`YYYY-MM`). Telemetry is focused strictly on **Google Antigravity** running on **Consumption Pay-As-You-Go (Vertex AI PAYG)** (zero Gemini Enterprise seat-licensed native models):
+- **ROI & Fixed-Seat Benchmark:** Compares actual PAYG spend against both automatic optimization savings (Prompt Cache + 90% Auto-Downgrade) and a configurable Fixed-Seat Benchmark (`seatBenchmarkUsdPerUser` in **Gateway → Guardrails & Settings → Guardrails & ROI**, default `$30/user/mo`, set `$0` to disable).
+- **Quiet Source Health Popover:** Click **Unified PAYG** in the top filter bar to inspect live Gateway Logs, LiteLLM Cross-Check drift, Direct Vertex PAYG, and Cloud Billing status or isolate a single source during FinOps troubleshooting.
 
 - **Three unified real telemetry sources (zero double-counting):**
   1. **Custom Gateway Logs (`custom_logs`):** Plane A per-request telemetry written by `gateway/callbacks.py` (`ag_finops.inference_usage_events` in BigQuery or `finops_events` in Cloud SQL) with 4-way token splits, budget decisions, latency, and client surface (`hub`, `cli`, `vscode`, `visual_studio`, `acp`).
@@ -46,7 +48,7 @@ Open **Overview** or **Usage** in the Ops Console to query `GET /api/v1/overview
   - **Anti-double-counting rule:** Because `custom_logs` and `litellm` observe the same gateway traffic, **All Unified (`source=all`)** always sums **`Gateway (Custom Logs, falling back to LiteLLM if Custom Logs is empty) + Direct Vertex AI PAYG`**, never `Custom Logs + LiteLLM`.
 - **4-way token anatomy, throughput velocity, & streaks:** Separates every request into **Uncached Input**, **Cached Input** (prompt cache reads at 90–95% discount), **Output**, and **Thinking / Reasoning** tokens with exact Vertex AI PAYG USD cost per component. Computes exact additive `tok/s` and `TPM` velocity (dividing summed tokens by summed positive latencies rather than averaging ratios), a rolling 90-day 5-level activity heatmap with engagement streaks, a `Bars` / `K-Line (OHLC)` volatility view, and click-to-expand per-model cache breakdown rows.
 - **Forecasting, anomaly detection & chargeback CSV:** Projects End-of-Month (EOM) burn rate and estimated 90% downgrade / 100% hard-stop dates, flags days exceeding `2x` the rolling 7-day daily average, and exports a formula-safe CSV ledger for finance allocation.
-- **Configuring Source 3 in Day-2 Ops:** Open **Gateway → Guardrails & MDM** to paste your `BQ_AGY_VERTEX_DIRECT_TABLE` or `BQ_AGY_VERTEX_AUDIT_TABLE` table FQN, copy the ready-to-run `gcloud logging sinks create` command, and click **Test** (`POST /api/v1/ops/test-telemetry-source`) to verify live BigQuery read access.
+- **Configuring Source 3 in Day-2 Ops:** Open **Gateway → Guardrails & Settings → Telemetry & Alerts** to paste your `BQ_AGY_VERTEX_DIRECT_TABLE` or `BQ_AGY_VERTEX_AUDIT_TABLE` table FQN, copy the ready-to-run `gcloud logging sinks create` command, and click **Test** (`POST /api/v1/ops/test-telemetry-source`) to verify live BigQuery read access.
 
 Role isolation applies identically across all three telemetry sources: `developer` accounts can query only their own `user` scope (also displayed inline on **Dev Portal**), `team_manager` accounts can query their own `team` and its members, and `finops_viewer`, `bu_admin`, and `org_admin` have organization-wide visibility.
 
@@ -78,7 +80,7 @@ When a scope reaches 100%, the Gateway returns HTTP 429 with a direct link to `<
 
 ### Alert webhooks and Pub/Sub DLQ
 
-Configure Slack webhooks, Microsoft Teams webhooks, default new-user caps, org-wide budget reset timezone, and alert email metadata in **Gateway → Guardrails & MDM** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts via `POST /api/v1/logs/alerts/:alertId/ack`.
+Configure Slack webhooks, Microsoft Teams webhooks (with live **Send Test** verification via `POST /api/v1/ops/test-webhook`), default new-user caps, fixed-seat ROI benchmark, org-wide budget reset timezone, and alert email metadata in **Gateway → Guardrails & Settings** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts individually (`POST /api/v1/logs/alerts/:alertId/ack`) or in bulk (`POST /api/v1/logs/alerts/ack-all`).
 
 Deduplicated 70%, 85%, 90%, and 100% events publish to Pub/Sub topic `agy-budget-alerts-<env>` and deliver to `agy-budget-alerts-sub-<env>` (7-day retention). Messages failing 5 delivery attempts route to dead-letter topic `agy-budget-alerts-dlq-<env>`.
 
@@ -179,7 +181,7 @@ gcloud logging read \
 
 #### Closing Phase 1 static keys for production cutover
 
-Once corporate mTLS workstation certificates are deployed, close Phase 1 ("Testing / POC Only") in **Gateway → Guardrails & MDM** by toggling **Allow Phase 1 Static Virtual Keys** OFF and clicking **Close Phase 1 & Revoke Keys**, or call the API directly:
+Once corporate mTLS workstation certificates are deployed, close Phase 1 ("Testing / POC Only") in **Gateway → Guardrails & Settings → Workstation Auth & MDM** by toggling **Allow Phase 1 Static Virtual Keys** OFF and clicking **Close Phase 1 & Revoke Keys**, or call the API directly:
 
 ```bash
 curl -X POST "${CONTROL_PLANE_URL}/api/v1/ops/revoke-phase1-keys" \
@@ -255,7 +257,7 @@ You can add custom InfoTypes to `agy-sdp-inspect-<env>` in Cloud DLP without red
 
 ### BigQuery FinOps chargeback (`ag_finops`, metadata only)
 
-Finance and FinOps viewers can download the full unpaginated scope chargeback ledger from **Usage → CSV** (`GET /api/v1/analytics/usage/export.csv`, formula-escaped for Excel/Sheets), inspect paginated event rows in **Access → Audit & Traces → FinOps Ledger**, review administrative change trails in **Access → Audit & Traces → Admin Changes**, or query BigQuery directly for monthly chargeback rollups:
+Finance and FinOps viewers can download the full unpaginated scope chargeback & ROI ledger from **Dashboard → CSV** (`GET /api/v1/analytics/usage/export.csv`, formula-escaped for Excel/Sheets), export the user budget roster from **Budgets → People → CSV** (`GET /api/v1/users/export.csv`), inspect and export paginated logs across **Access → Audit & Traces** (`FinOps Ledger`, `Gateway Alerts`, and `Admin Changes`), or query BigQuery directly for monthly chargeback rollups:
 
 Monthly spend, downgrades, and blocks by business unit, team, and model:
 
@@ -345,8 +347,8 @@ In **Access → Audit & Traces**, click any FinOps or SOC event row to call `GET
 
 | Capability | `org_admin` | `bu_admin` | `team_manager` | `finops_viewer` | `developer` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Overview & Usage Analytics | All org | Own BU | Own team | All org (read-only) | Own user only |
-| Edit Org / BU / IdP / Guardrails & MDM | Yes | No | No | No | No |
+| Dashboard (ROI & Usage Analytics) | All org | Own BU | Own team | All org (read-only) | Own user only |
+| Edit Org / BU / IdP / Guardrails & Settings | Yes | No | No | No | No |
 | Edit Teams, Users & Policies | All org | Own BU (no `org_admin` escalation) | Own team & members (caps only) | No | No |
 | Approve Top-Ups & Emergency Overrides | All org | Own BU | Own team & members (approve only) | No | Request own top-up |
 | Model Catalog & Live Probes | Yes | Yes | View only | View only | No |
@@ -376,7 +378,7 @@ In **Access → Audit & Traces**, click any FinOps or SOC event row to call `GET
 
 | Symptom | Likely cause | Fix |
 | :--- | :--- | :--- |
-| Gateway returns `HTTP 401` | Missing `Authorization: Bearer sk-...` header, expired key, Phase 1 keys closed, or revoked user key | Check user status in **Access → Identity & SSO** and Phase 1 toggle in **Gateway → Guardrails & MDM**; mint a new key in **My Workspace** or push mTLS certs |
+| Gateway returns `HTTP 401` | Missing `Authorization: Bearer sk-...` header, expired key, Phase 1 keys closed, or revoked user key | Check user status in **Access → Identity & SSO** and Phase 1 toggle in **Gateway → Guardrails & Settings → Workstation Auth & MDM**; mint a new key in **My Workspace** or push mTLS certs |
 | Control Plane API returns `HTTP 401` | Expired `agy_session` cookie, missing Bearer JWT under `OIDC_ENFORCE=true`, or missing IAP headers | Sign in again via SSO or `/api/v1/auth/login`; confirm `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, or `TRUST_IAP_HEADERS=true` |
 | Admin Console returns `HTTP 302` or `HTTP 403` | Principal missing from `iap_access_members`, unmapped IdP group under `deny` (`UNMAPPED_IDP_GROUP`), retired bootstrap password (`BOOTSTRAP_ADMIN_RETIRED`), insufficient role (`FORBIDDEN_ROLE`), or inactive account (`USER_INACTIVE`) | Add principal to `iap_access_members` and redeploy with `--skip-build`; add user to a mapped IdP group; use Enterprise SSO once bootstrap admin is retired; check role and status |
 | Directory sync reports `jit_claims_only` or 0 groups | Missing Google Admin **Groups Reader** on `agy-control-plane-sa-<env>`, unset `gcpCustomerId`, missing Entra Graph consent (`GroupMember.Read.All` / `User.Read.All`), placeholder `agy-oidc-client-secret-<env>`, or `generic_oidc` active | Call `GET /api/v1/identity/discover-groups` and read `warning` and `actionRequired`; grant **Groups Reader** or Entra Graph consent and upload the real client secret |
@@ -384,7 +386,7 @@ In **Access → Audit & Traces**, click any FinOps or SOC event row to call `GET
 | Gateway returns `HTTP 400` | Model Armor blocked the prompt or response, or a 3P partner model is not enabled in Model Garden | Inspect `ag_audit_prompts.prompt_audit_events` for `BLOCKED` verdicts; confirm 3P publisher model enablement in Vertex AI Model Garden |
 | Gateway returns `HTTP 429` | One of the 5 budget scopes hit 100%, or Vertex AI upstream quota is exhausted | Read `triggered_scope` in the response; approve a top-up (`POST /api/v1/topups/:id/decide`) or issue an emergency override; check Vertex AI quotas if budgets have headroom |
 | Gateway or `/api/v1/health` returns `HTTP 503` | Fail-closed breaker tripped: Memorystore unreachable (`BUDGET_FAIL_OPEN=false`), policies unsynced, Cloud SQL unreachable, or Model Armor timeout (`MODEL_ARMOR_FAIL_ON_ERROR=true`) | Check `GET /api/v1/health` (`dbConnected`, `redisConnected`, `policiesSynced`); verify Memorystore health, PSA peering, `agy-redis-auth-<env>`, and Model Armor SA DLP roles |
-| Overview shows `NOT_CONFIGURED` or empty charts | `BQ_BILLING_EXPORT_TABLE` unset, BigQuery streaming buffer lag (5 to 30s), or missing `roles/bigquery.dataViewer` on cross-project billing dataset | Check `GET /api/v1/ops/capabilities`; set the billing table in Step 2 or `PUT /api/v1/ops/settings` and grant `roles/bigquery.dataViewer` to `agy-control-plane-sa-<env>` |
+| Dashboard shows `NOT_CONFIGURED` or empty charts | `BQ_BILLING_EXPORT_TABLE` unset, BigQuery streaming buffer lag (5 to 30s), or missing `roles/bigquery.dataViewer` on cross-project billing dataset | Check `GET /api/v1/ops/capabilities`; set the billing table in Step 2 or **Gateway → Guardrails & Settings → Telemetry & Alerts** and grant `roles/bigquery.dataViewer` to `agy-control-plane-sa-<env>` |
 | `admin_settings.json` ignored or `agy` opens Google login | File mode `0600` (from `sudo cp`) instead of `0644`, missing Windows `Users:(R)` ACL, nonexistent `caCertPath` on `*.run.app`, or missing JetBrains/Zed IDE env vars | Reinstall with `sudo install -m 0644` (Unix) or `icacls` (Windows); drop `caCertPath` for public Cloud Run URLs; set `AGY_LLM_GATEWAY_*` inside JetBrains/Zed Agent Server settings |
 | SSE streams disconnect mid-turn | Corporate egress proxy buffering or timeout shorter than `3600s` | Confirm `timeout = 3600s` on `agy-litellm-gateway-<env>` and disable response buffering on corporate egress proxies; stale inflight ZSET reservations expire after 3600s |
 

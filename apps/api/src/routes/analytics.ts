@@ -1,29 +1,40 @@
 import type { FastifyInstance } from 'fastify';
 import {
   UsageAnalyticsQuerySchema,
+  computeBudgetStatus,
   computeCostBreakdown,
   computeDowngradeSavingsMicroUsd,
+  computeEffectiveLimitUsd,
   computeUtilizationPct,
   getDefaultModelPricing,
   isFirstPartyModel,
   microUsdToUsd,
   resolveModelAlias,
+  type AdoptionFunnelStage,
+  type BillingReconciliationRow,
   type DailyUsagePoint,
   type ModelCatalogEntry,
   type ModelProvider,
   type ModelUsageRow,
+  type PreviousPeriodDailyPoint,
+  type ReconciliationStatus,
+  type RoiSummary,
+  type ScopeBreadcrumbItem,
   type ScopeType,
   type ScopeUsageRow,
+  type SpendDistributionBucket,
   type SpendForecast,
   type SurfaceUsageRow,
   type TokenCostBreakdown,
   type TokenUsageAnalyticsResponse,
+  type TopUpRequest,
   type UsageTimeRange,
 } from '@agy/shared';
 import type { UsageAnalyticsBucketRow } from '../db/repository.js';
 import {
   getBillingMonthInTz,
   getDateKeyInTz,
+  getDayStartIsoInTz,
   getLocalMidnightIsoInTz,
   getMonthStartIsoInTz,
   getUtcDateKey,
@@ -36,6 +47,7 @@ import {
   parseOrReply,
   type AppServices,
 } from './context.js';
+import { listMergedBudgetAlerts } from './logs.js';
 
 function inferProvider(modelId: string, catalogById: Map<string, ModelCatalogEntry>): ModelProvider {
   const resolved = resolveModelAlias(modelId);
@@ -53,7 +65,12 @@ function computeRangeStart(
   now: Date,
   timeZone: string,
   explicitMonth?: string,
-): { sinceIso: string; dayKeys: string[] } {
+): {
+  sinceIso: string;
+  dayKeys: string[];
+  previousSinceIso: string;
+  previousKeys: string[];
+} {
   const todayKey = getDateKeyInTz(now, timeZone);
   const [ty, tm, td] = todayKey.split('-').map(Number);
   const todayUtc = new Date(Date.UTC(ty, tm - 1, td));
@@ -86,11 +103,34 @@ function computeRangeStart(
     dayKeys.push(getUtcDateKey(cursor));
     cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
+
+  const spanDays = Math.max(1, dayKeys.length);
+  const prevStart = new Date(startUtc.getTime());
+  prevStart.setUTCDate(prevStart.getUTCDate() - spanDays);
+  const previousKeys: string[] = [];
+  const prevCursor = new Date(prevStart.getTime());
+  for (let i = 0; i < spanDays; i += 1) {
+    previousKeys.push(getUtcDateKey(prevCursor));
+    prevCursor.setUTCDate(prevCursor.getUTCDate() + 1);
+  }
+
   return {
     sinceIso: getLocalMidnightIsoInTz(dayKeys[0] ?? todayKey, timeZone),
     dayKeys,
+    previousSinceIso: getLocalMidnightIsoInTz(previousKeys[0] ?? todayKey, timeZone),
+    previousKeys,
   };
 }
+
+const SPEND_BUCKET_DEFS: Array<{ id: string; label: string; minUsd: number; maxUsd: number | null }> = [
+  { id: 'zero', label: '$0', minUsd: 0, maxUsd: 0 },
+  { id: '1_10', label: 'Under $10', minUsd: 0.000001, maxUsd: 10 },
+  { id: '10_25', label: '$10–25', minUsd: 10, maxUsd: 25 },
+  { id: '25_50', label: '$25–50', minUsd: 25, maxUsd: 50 },
+  { id: '50_100', label: '$50–100', minUsd: 50, maxUsd: 100 },
+  { id: '100_250', label: '$100–250', minUsd: 100, maxUsd: 250 },
+  { id: '250_plus', label: '$250+', minUsd: 250, maxUsd: null },
+];
 
 function escapeCsvCell(raw: string | number | null | undefined): string {
   const str = raw === null || raw === undefined ? '' : String(raw);
@@ -268,12 +308,18 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
     const billingMonth = getBillingMonthInTz(now, timeZone);
     const monthStartIso = getMonthStartIsoInTz(now, timeZone);
-    const { sinceIso, dayKeys } = computeRangeStart(query.range, now, timeZone, query.month);
+    const dayStartIso = getDayStartIsoInTz(now, timeZone);
+    const { sinceIso, dayKeys, previousSinceIso, previousKeys } = computeRangeStart(
+      query.range,
+      now,
+      timeZone,
+      query.month,
+    );
     const sevenDaysAgoIso = new Date(
       Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 7),
     ).toISOString();
 
-    const fetchSinceIso = [sinceIso, monthStartIso, sevenDaysAgoIso].sort()[0];
+    const fetchSinceIso = [sinceIso, previousSinceIso, monthStartIso, sevenDaysAgoIso].sort()[0];
 
     const needsUsersInTree =
       query.scopeType === 'team' ||
@@ -281,12 +327,13 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       authUser?.role === 'developer' ||
       authUser?.role === 'team_manager';
 
-    const [tree, catalog] = await Promise.all([
+    const [tree, catalog, allActiveOrgUsers] = await Promise.all([
       buildHierarchyTree(services, {
         includeUsers: needsUsersInTree,
         authUser,
       }),
       services.repo.listModels(),
+      services.repo.listUsers({ status: 'active' }),
     ]);
 
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
@@ -479,43 +526,86 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
     const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
     const todayDate = getDateKeyInTz(now, timeZone);
+    const [ty, tm, td] = todayDate.split('-').map(Number);
+    const sevenDaysAgoDate = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - 6)));
+    const yesterdayKey = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - 1)));
     const monthStartDate = `${billingMonth}-01`;
 
-    const directConfigured = Boolean(
-      (
-        opsSettings.bqAgyVertexDirectTable ||
-        services.config.bqAgyVertexDirectTable ||
-        opsSettings.bqAgyVertexAuditTable ||
-        services.config.bqAgyVertexAuditTable ||
-        ''
-      ).trim(),
-    );
-    const usersForDirect = directConfigured
-      ? await services.repo.listUsers({
-          buId: bucketFilter.buId,
-          teamId: bucketFilter.teamId,
-        })
-      : [];
+    const scopedActiveUsers = allActiveOrgUsers.filter((u) => {
+      if (scopeType === 'user') return u.userId === scopeId;
+      if (scopeType === 'team') return u.teamId === scopeId;
+      if (scopeType === 'bu') return u.buId === scopeId;
+      return true;
+    });
+
+    const billingExportTable = (
+      opsSettings.bqBillingExportTable ||
+      services.config.bqBillingExportTable ||
+      ''
+    ).trim();
+    let billingQueryError: string | null = null;
 
     const allowOrgWideLitellm =
       scopeType === 'org' &&
       (!authUser || (authUser.role !== 'developer' && authUser.role !== 'team_manager'));
 
-    const unified = await fetchUnifiedTelemetry({
-      services,
-      opsSettings,
-      users: usersForDirect,
-      catalog,
-      primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
-      source: query.source,
-      windowKeys: dayKeys,
-      fetchSinceIso,
-      hourlySinceIso: sinceIso,
-      filter: bucketFilter,
-      providerFilter: query.provider,
-      allowOrgWideLitellm,
-      now,
-    });
+    const [
+      unified,
+      allPendingTopups,
+      alertsRes,
+      sqlRollup,
+      bqRollup,
+      userPolicies,
+      billingMap,
+    ] = await Promise.all([
+      fetchUnifiedTelemetry({
+        services,
+        opsSettings,
+        users: scopedActiveUsers,
+        catalog,
+        primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+        source: query.source,
+        windowKeys: dayKeys,
+        fetchSinceIso,
+        hourlySinceIso: sinceIso,
+        filter: bucketFilter,
+        providerFilter: query.provider,
+        allowOrgWideLitellm,
+        now,
+      }),
+      services.repo.listTopUpRequests({ status: 'pending' }),
+      listMergedBudgetAlerts(services, { limit: 20, authUser }),
+      services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
+      useBigQuery
+        ? services.bqTelemetry
+            .getScopeSpendSummary({ monthStartIso, dayStartIso })
+            .catch(() => ({
+              monthlyByUser: new Map(),
+              dailyByUser: new Map(),
+              monthlyByTeam: new Map(),
+              monthlyByBu: new Map(),
+              monthlyByOrg: new Map(),
+            }))
+        : Promise.resolve({
+            monthlyByUser: new Map(),
+            dailyByUser: new Map(),
+            monthlyByTeam: new Map(),
+            monthlyByBu: new Map(),
+            monthlyByOrg: new Map(),
+          }),
+      services.repo
+        .listBudgetPolicies()
+        .then((all) => all.filter((p) => p.scopeType === 'user')),
+      billingExportTable && scopeType === 'org'
+        ? services.bqTelemetry
+            .getBillingReconciliation(sevenDaysAgoDate, billingExportTable)
+            .catch((err) => {
+              billingQueryError =
+                err instanceof Error ? err.message : 'BigQuery Cloud Billing reconciliation failed';
+              return null;
+            })
+        : Promise.resolve(null),
+    ]);
 
     const filteredBuckets = unified.activeBuckets;
     const hourlySeries = unified.hourlySeries;
@@ -535,7 +625,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
           syncedTeamsCount: syncedTeamsCountFallback,
         };
 
-    // Aggregate selected range + MTD forecast + 7d anomaly rolling window in one pass
+    // Aggregate selected range + previous comparison window + MTD forecast + 7d anomaly rolling window in one pass
     const summaryTotals = emptyBreakdown();
     let requestCount = 0;
     let allowCount = 0;
@@ -543,11 +633,29 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     let blockedCount = 0;
     let frontierSpendUsd = 0;
     const activeUsers = new Set<string>();
+    const activeUsersByBu = new Map<string, Set<string>>();
+    const activeUsersByTeam = new Map<string, Set<string>>();
+    const userWindowSpend = new Map<string, number>();
+    const userCacheHitIds = new Set<string>();
+    const userGuardrailedIds = new Set<string>();
 
     const dailyMap = new Map<string, MutableBreakdown & { requestCount: number }>();
     for (const dk of dayKeys) {
       dailyMap.set(dk, { ...emptyBreakdown(), requestCount: 0 });
     }
+
+    const previousKeySet = new Set(previousKeys);
+    const prevDailyMap = new Map<
+      string,
+      { totalUsd: number; requestCount: number; totalTokens: number }
+    >();
+    for (const pk of previousKeys) {
+      prevDailyMap.set(pk, { totalUsd: 0, requestCount: 0, totalTokens: 0 });
+    }
+    let prevSpendUsd = 0;
+    let prevRequestCount = 0;
+    let prevCacheSavingsUsd = 0;
+    const prevActiveUsers = new Set<string>();
 
     const modelMap = new Map<string, MutableBreakdown & { requestCount: number }>();
     const surfaceMap = new Map<string, { requestCount: number; totalTokens: number; totalUsd: number }>();
@@ -584,6 +692,19 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         recentDaySpend.set(b.usageDate, (recentDaySpend.get(b.usageDate) ?? 0) + calc.totalUsd);
       }
 
+      if (previousKeySet.has(b.usageDate)) {
+        prevSpendUsd += calc.totalUsd;
+        prevRequestCount += b.requestCount;
+        prevCacheSavingsUsd += calc.cacheSavingsUsd;
+        if (b.userId) prevActiveUsers.add(b.userId);
+        const pDay = prevDailyMap.get(b.usageDate);
+        if (pDay) {
+          pDay.totalUsd += calc.totalUsd;
+          pDay.requestCount += b.requestCount;
+          pDay.totalTokens += calc.totalTokens;
+        }
+      }
+
       if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) {
         continue;
       }
@@ -593,7 +714,30 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       if (b.budgetAction === 'BLOCK') blockedCount += b.requestCount;
       else if (b.budgetAction === 'DOWNGRADE') downgradedCount += b.requestCount;
       else allowCount += b.requestCount;
-      if (b.userId) activeUsers.add(b.userId);
+      if (b.userId) {
+        activeUsers.add(b.userId);
+        userWindowSpend.set(b.userId, (userWindowSpend.get(b.userId) ?? 0) + calc.totalUsd);
+        if (b.cachedInputTokens > 0) userCacheHitIds.add(b.userId);
+        if (b.budgetAction === 'DOWNGRADE' || b.budgetAction === 'BLOCK') {
+          userGuardrailedIds.add(b.userId);
+        }
+        if (b.buId) {
+          let s = activeUsersByBu.get(b.buId);
+          if (!s) {
+            s = new Set<string>();
+            activeUsersByBu.set(b.buId, s);
+          }
+          s.add(b.userId);
+        }
+        if (b.teamId) {
+          let s = activeUsersByTeam.get(b.teamId);
+          if (!s) {
+            s = new Set<string>();
+            activeUsersByTeam.set(b.teamId, s);
+          }
+          s.add(b.userId);
+        }
+      }
 
       const resolvedModel = resolveModelAlias(b.servedModel);
       const modelEntry = catalogById.get(resolvedModel) ?? getDefaultModelPricing(resolvedModel);
@@ -701,6 +845,48 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       }))
       .sort((a, b) => b.totalUsd - a.totalUsd || b.requestCount - a.requestCount);
 
+    const daysInMonthForRoi = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+    const periodProrationFactor =
+      query.month || query.range === 'last_month' || query.range === '30d'
+        ? 1
+        : query.range === 'mtd'
+          ? Math.min(1, Math.max(1 / daysInMonthForRoi, dayKeys.length / daysInMonthForRoi))
+          : Math.min(1, Math.max(1 / 30, dayKeys.length / 30));
+    const seatBenchmarkUsdPerUser = opsSettings.seatBenchmarkUsdPerUser ?? 30;
+
+    // Provisioned active user counts & active ID sets per BU and Team for bounded (0-100%) adoption & PAYG-vs-seats ROI
+    const provisionedByBu = new Map<string, number>();
+    const provisionedByTeam = new Map<string, number>();
+    const activeProvisionedIdsByBu = new Map<string, Set<string>>();
+    const activeProvisionedIdsByTeam = new Map<string, Set<string>>();
+    for (const u of allActiveOrgUsers) {
+      provisionedByBu.set(u.buId, (provisionedByBu.get(u.buId) ?? 0) + 1);
+      provisionedByTeam.set(u.teamId, (provisionedByTeam.get(u.teamId) ?? 0) + 1);
+      let bSet = activeProvisionedIdsByBu.get(u.buId);
+      if (!bSet) {
+        bSet = new Set<string>();
+        activeProvisionedIdsByBu.set(u.buId, bSet);
+      }
+      bSet.add(u.userId);
+      let tSet = activeProvisionedIdsByTeam.get(u.teamId);
+      if (!tSet) {
+        tSet = new Set<string>();
+        activeProvisionedIdsByTeam.set(u.teamId, tSet);
+      }
+      tSet.add(u.userId);
+    }
+    const countProvisionedActive = (
+      observed: Set<string> | undefined,
+      provisioned: Set<string> | undefined,
+    ): number => {
+      if (!observed || !provisioned) return 0;
+      let n = 0;
+      for (const uid of observed) {
+        if (provisioned.has(uid)) n += 1;
+      }
+      return n;
+    };
+
     // Build complete Child-Scope Chargeback / Showback Leaderboard (including $0 scopes for full org coverage)
     const byChildScope: ScopeUsageRow[] = [];
     const pushChildRow = (
@@ -714,11 +900,34 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         tpmLimit?: number | null;
         rpmLimit?: number | null;
         maxParallelRequests?: number | null;
+        provisionedUsersCount?: number;
+        activeUsersCount?: number;
       },
     ) => {
       const m = childMap.get(id);
       const f = finalizeBreakdown(m ?? emptyBreakdown());
       const reqs = m?.requestCount ?? 0;
+      const prov = opts.provisionedUsersCount;
+      const act = opts.activeUsersCount;
+      const adoptionRatePct =
+        prov !== undefined && prov > 0 && act !== undefined
+          ? Number((Math.min(100, (act / prov) * 100)).toFixed(1))
+          : prov !== undefined
+            ? 0
+            : undefined;
+      const avgSpendPerActiveUserUsd =
+        act !== undefined && act > 0
+          ? Number((f.totalUsd / act).toFixed(2))
+          : act !== undefined
+            ? 0
+            : undefined;
+      const paygVsSeatsSavingsUsd =
+        prov !== undefined && seatBenchmarkUsdPerUser > 0
+          ? Number((prov * seatBenchmarkUsdPerUser * periodProrationFactor - f.totalUsd).toFixed(2))
+          : prov !== undefined
+            ? null
+            : undefined;
+
       byChildScope.push({
         scopeType: childScopeType,
         scopeId: id,
@@ -734,6 +943,11 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         tpmLimit: opts.tpmLimit ?? null,
         rpmLimit: opts.rpmLimit ?? null,
         maxParallelRequests: opts.maxParallelRequests ?? null,
+        ...(prov !== undefined ? { provisionedUsersCount: prov } : {}),
+        ...(act !== undefined ? { activeUsersCount: act } : {}),
+        ...(adoptionRatePct !== undefined ? { adoptionRatePct } : {}),
+        ...(avgSpendPerActiveUserUsd !== undefined ? { avgSpendPerActiveUserUsd } : {}),
+        ...(paygVsSeatsSavingsUsd !== undefined ? { paygVsSeatsSavingsUsd } : {}),
         ...f,
       });
     };
@@ -741,24 +955,38 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     if (childScopeType === 'bu') {
       const org = orgById.get(scopeId) ?? primaryOrg;
       for (const bu of org?.businessUnits ?? []) {
+        const prov = provisionedByBu.get(bu.buId) ?? bu.userCount;
+        const act = countProvisionedActive(
+          activeUsersByBu.get(bu.buId),
+          activeProvisionedIdsByBu.get(bu.buId),
+        );
         pushChildRow(bu.buId, bu.name, {
-          subtitle: `${bu.teamCount} team${bu.teamCount === 1 ? '' : 's'} · ${bu.userCount} users`,
+          subtitle: `${bu.teamCount} team${bu.teamCount === 1 ? '' : 's'} · ${prov} provisioned`,
           costCenter: bu.costCenter,
           effectiveLimitUsd: bu.effectiveLimitUsd,
           utilizationPct: bu.utilizationPct,
+          provisionedUsersCount: prov,
+          activeUsersCount: act,
         });
       }
     } else if (childScopeType === 'team') {
       const bu = buById.get(scopeId);
       for (const team of bu?.teams ?? []) {
+        const prov = provisionedByTeam.get(team.teamId) ?? team.userCount;
+        const act = countProvisionedActive(
+          activeUsersByTeam.get(team.teamId),
+          activeProvisionedIdsByTeam.get(team.teamId),
+        );
         pushChildRow(team.teamId, team.name, {
-          subtitle: `${team.userCount} member${team.userCount === 1 ? '' : 's'} · ${team.managerEmail}`,
+          subtitle: `${prov} member${prov === 1 ? '' : 's'} · ${team.managerEmail}`,
           costCenter: bu?.costCenter ?? null,
           effectiveLimitUsd: team.effectiveLimitUsd,
           utilizationPct: team.utilizationPct,
           tpmLimit: team.policy.tpmLimit ?? null,
           rpmLimit: team.policy.rpmLimit ?? null,
           maxParallelRequests: team.policy.maxParallelRequests ?? null,
+          provisionedUsersCount: prov,
+          activeUsersCount: act,
         });
       }
     } else if (childScopeType === 'user') {
@@ -818,8 +1046,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const pagedChildRows = filteredChildRows.slice(childStart, childStart + query.childPageSize);
 
     // Burn-Rate & End-of-Month Forecast + 2x Daily Anomaly Spike Detection
-    const [ty, tm, td] = todayDate.split('-').map(Number);
-    const daysInMonth = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+    const daysInMonth = daysInMonthForRoi;
     const daysElapsed = Math.max(1, td);
     const elapsedDaysFrac = Math.max(
       0.5,
@@ -877,14 +1104,391 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       anomalyDetected,
     };
 
+    // Consolidated Management ROI, Adoption Funnel, Guardrails, Previous Period & Reconciliation
+    // Intersect observed BigQuery/SQL users with currently active provisioned accounts so historical
+    // offboarded/test users never push adoption > 100% or corrupt idle-seat counts.
+    const scopedActiveUserIds = new Set(scopedActiveUsers.map((u) => u.userId));
+    const provisionedUsersCount = scopedActiveUsers.length;
+    const activeProvisionedUsersCount = countProvisionedActive(activeUsers, scopedActiveUserIds);
+    const adoptionRatePct =
+      provisionedUsersCount > 0
+        ? Number((Math.min(100, (activeProvisionedUsersCount / provisionedUsersCount) * 100)).toFixed(1))
+        : 0;
+    const avgSpendPerActiveUserUsd =
+      activeProvisionedUsersCount > 0
+        ? Number((summaryFinal.totalUsd / activeProvisionedUsersCount).toFixed(4))
+        : activeUsersCount > 0
+          ? Number((summaryFinal.totalUsd / activeUsersCount).toFixed(4))
+          : 0;
+
+    const activeSpendsSorted = scopedActiveUsers
+      .map((u) => userWindowSpend.get(u.userId) ?? 0)
+      .filter((v) => v > 0)
+      .sort((a, b) => a - b);
+    const medianSpendPerActiveUserUsd =
+      activeSpendsSorted.length === 0
+        ? 0
+        : activeSpendsSorted.length % 2 === 1
+          ? Number(activeSpendsSorted[Math.floor(activeSpendsSorted.length / 2)].toFixed(2))
+          : Number(
+              (
+                (activeSpendsSorted[activeSpendsSorted.length / 2 - 1] +
+                  activeSpendsSorted[activeSpendsSorted.length / 2]) /
+                2
+              ).toFixed(2),
+            );
+
+    // Guardrail counts across active users in selected scope (blocked, downgraded, near-cap)
+    const userPolicyById = new Map(userPolicies.map((p) => [p.scopeId, p]));
+    let activeUsersBlockedCount = 0;
+    let activeUsersDowngradedCount = 0;
+    let activeUsersAlertCount = 0;
+    for (const u of scopedActiveUsers) {
+      const pol = userPolicyById.get(u.userId);
+      const effLimit = pol ? computeEffectiveLimitUsd(pol, now) : 100;
+      const sqlMicro = sqlRollup.monthlyByUser.get(u.userId)?.spendMicroUsd ?? 0;
+      const bqMicro = bqRollup.monthlyByUser.get(u.userId)?.spendMicroUsd ?? 0;
+      const mtdUserUsd = microUsdToUsd(Math.max(sqlMicro, bqMicro));
+      const pct = computeUtilizationPct(mtdUserUsd, effLimit, Boolean(pol?.monthlyUncapped));
+      const st = computeBudgetStatus(
+        pct,
+        pol ?? { alertPct1: 70, downgradePct: 90, hardStopPct: 100, monthlyUncapped: false },
+      );
+      if (st === 'blocked') {
+        activeUsersBlockedCount += 1;
+        userGuardrailedIds.add(u.userId);
+      } else if (st === 'downgraded') {
+        activeUsersDowngradedCount += 1;
+        userGuardrailedIds.add(u.userId);
+      } else if (st === 'alert') {
+        activeUsersAlertCount += 1;
+      }
+    }
+
+    const cachedProvisionedCount = countProvisionedActive(userCacheHitIds, scopedActiveUserIds);
+    const guardrailedProvisionedCount = countProvisionedActive(
+      userGuardrailedIds,
+      scopedActiveUserIds,
+    );
+    const adoptionFunnel: AdoptionFunnelStage[] = [
+      {
+        id: 'provisioned',
+        label: 'Provisioned',
+        count: provisionedUsersCount,
+        sharePct: 100,
+      },
+      {
+        id: 'active',
+        label: 'Active',
+        count: activeProvisionedUsersCount,
+        sharePct: adoptionRatePct,
+      },
+      {
+        id: 'cached',
+        label: 'Cache-Hit',
+        count: cachedProvisionedCount,
+        sharePct:
+          provisionedUsersCount > 0
+            ? Number(((cachedProvisionedCount / provisionedUsersCount) * 100).toFixed(1))
+            : 0,
+      },
+      {
+        id: 'guardrailed',
+        label: 'Guardrailed',
+        count: guardrailedProvisionedCount,
+        sharePct:
+          provisionedUsersCount > 0
+            ? Number(((guardrailedProvisionedCount / provisionedUsersCount) * 100).toFixed(1))
+            : 0,
+      },
+    ];
+
+    const rawDistribution = SPEND_BUCKET_DEFS.map((def) => {
+      let count = 0;
+      for (const u of scopedActiveUsers) {
+        const sp = userWindowSpend.get(u.userId) ?? 0;
+        if (def.maxUsd === 0) {
+          if (sp === 0) count += 1;
+        } else if (def.maxUsd === null) {
+          if (sp >= def.minUsd) count += 1;
+        } else if (sp >= def.minUsd && sp < def.maxUsd) {
+          count += 1;
+        }
+      }
+      return {
+        id: def.id,
+        label: def.label,
+        minUsd: def.minUsd,
+        maxUsd: def.maxUsd,
+        userCount: count,
+        sharePct:
+          provisionedUsersCount > 0
+            ? Number(((count / provisionedUsersCount) * 100).toFixed(1))
+            : 0,
+      };
+    });
+    const peakBucketCount = Math.max(0, ...rawDistribution.map((b) => b.userCount));
+    let peakAssigned = false;
+    const spendDistribution: SpendDistributionBucket[] = rawDistribution.map((b) => {
+      const isPeak = peakBucketCount > 0 && !peakAssigned && b.userCount === peakBucketCount;
+      if (isPeak) peakAssigned = true;
+      return { ...b, isPeak };
+    });
+
+    const totalOptimizationSavingsUsd = Number(
+      (summaryFinal.cacheSavingsUsd + summaryFinal.downgradeSavingsUsd).toFixed(4),
+    );
+    const grossBaselineUsd = summaryFinal.totalUsd + totalOptimizationSavingsUsd;
+    const effectiveDiscountPct =
+      grossBaselineUsd > 0
+        ? Number(((totalOptimizationSavingsUsd / grossBaselineUsd) * 100).toFixed(1))
+        : 0;
+    const idleProvisionedUsersCount = Math.max(
+      0,
+      provisionedUsersCount - activeProvisionedUsersCount,
+    );
+    const equivalentSeatCostUsd =
+      seatBenchmarkUsdPerUser > 0 && provisionedUsersCount > 0
+        ? Number((provisionedUsersCount * seatBenchmarkUsdPerUser * periodProrationFactor).toFixed(2))
+        : null;
+    const paygVsSeatsSavingsUsd =
+      equivalentSeatCostUsd !== null
+        ? Number((equivalentSeatCostUsd - summaryFinal.totalUsd).toFixed(2))
+        : null;
+    const paygVsSeatsSavingsPct =
+      equivalentSeatCostUsd !== null && equivalentSeatCostUsd > 0 && paygVsSeatsSavingsUsd !== null
+        ? Number(((paygVsSeatsSavingsUsd / equivalentSeatCostUsd) * 100).toFixed(1))
+        : null;
+    const idleSeatWasteAvoidedUsd =
+      seatBenchmarkUsdPerUser > 0
+        ? Number(
+            (idleProvisionedUsersCount * seatBenchmarkUsdPerUser * periodProrationFactor).toFixed(2),
+          )
+        : null;
+
+    const roi: RoiSummary = {
+      cacheSavingsUsd: summaryFinal.cacheSavingsUsd,
+      downgradeSavingsUsd: summaryFinal.downgradeSavingsUsd,
+      totalOptimizationSavingsUsd,
+      effectiveDiscountPct,
+      seatBenchmarkUsdPerUser,
+      equivalentSeatCostUsd,
+      paygVsSeatsSavingsUsd,
+      paygVsSeatsSavingsPct,
+      idleProvisionedUsersCount,
+      idleSeatWasteAvoidedUsd,
+      periodProrationFactor: Number(periodProrationFactor.toFixed(4)),
+    };
+
+    const previousDailySeries: PreviousPeriodDailyPoint[] = previousKeys.map((pk) => {
+      const p = prevDailyMap.get(pk) ?? { totalUsd: 0, requestCount: 0, totalTokens: 0 };
+      return {
+        date: pk,
+        totalUsd: Number(p.totalUsd.toFixed(4)),
+        requestCount: p.requestCount,
+        totalTokens: p.totalTokens,
+      };
+    });
+
+    // Scope-filtered pending top-ups & recent alerts for Governance Action card
+    const scopedUserIdSet = new Set(scopedActiveUsers.map((u) => u.userId));
+    const scopedTeamIdSet = new Set(
+      scopeType === 'team'
+        ? [scopeId]
+        : scopeType === 'bu'
+          ? (buById.get(scopeId)?.teams.map((t) => t.teamId) ?? [])
+          : scopeType === 'user'
+            ? [userById.get(scopeId)?.teamId ?? '']
+            : Array.from(teamById.keys()),
+    );
+    const scopedBuIdSet = new Set(
+      scopeType === 'bu'
+        ? [scopeId]
+        : scopeType === 'team'
+          ? [teamById.get(scopeId)?.buId ?? '']
+          : scopeType === 'user'
+            ? [userById.get(scopeId)?.buId ?? '']
+            : Array.from(buById.keys()),
+    );
+
+    const canDecideTopUp = (t: TopUpRequest): boolean => {
+      if (t.status !== 'pending') return false;
+      if (!authUser || authUser.role === 'org_admin') return true;
+      if (authUser.role === 'bu_admin') {
+        if (t.scopeType === 'bu') return t.scopeId === authUser.buId;
+        if (t.scopeType === 'team') return teamById.get(t.scopeId)?.buId === authUser.buId;
+        return allActiveOrgUsers.find((u) => u.userId === t.scopeId)?.buId === authUser.buId;
+      }
+      if (authUser.role === 'team_manager') {
+        if (t.scopeType === 'bu') return false;
+        if (t.scopeType === 'team') return t.scopeId === authUser.teamId;
+        return allActiveOrgUsers.find((u) => u.userId === t.scopeId)?.teamId === authUser.teamId;
+      }
+      return false;
+    };
+
+    const scopedPendingTopups: TopUpRequest[] = allPendingTopups
+      .filter((t) => {
+        if (scopeType === 'org') return true;
+        if (t.scopeType === 'bu') return scopedBuIdSet.has(t.scopeId) && scopeType === 'bu';
+        if (t.scopeType === 'team') return scopedTeamIdSet.has(t.scopeId);
+        return scopedUserIdSet.has(t.scopeId);
+      })
+      .map((t) => ({ ...t, canDecide: canDecideTopUp(t) }));
+
+    const scopedRecentAlerts = alertsRes.alerts.filter((a) => {
+      if (scopeType === 'org') return true;
+      if (a.scopeType === 'org_monthly') return false;
+      if (a.scopeType === 'bu_monthly') return scopeType === 'bu' && scopedBuIdSet.has(a.scopeId);
+      if (a.scopeType === 'team_monthly') return scopedTeamIdSet.has(a.scopeId);
+      return scopedUserIdSet.has(a.scopeId);
+    });
+
+    // Org-wide Cloud Billing reconciliation (honest NOT_CONFIGURED / QUERY_FAILED / RECONCILED / RATE_DRIFT_REVIEW)
+    let reconciliation: TokenUsageAnalyticsResponse['reconciliation'];
+    if (scopeType === 'org') {
+      let reconStatus: ReconciliationStatus = 'NOT_CONFIGURED';
+      let avgAbsDriftPct = 0;
+      let avgSignedDriftPct: number | null = null;
+      let reconRows: BillingReconciliationRow[] = [];
+
+      if (billingQueryError) {
+        reconStatus = 'QUERY_FAILED';
+      } else if (billingMap) {
+        const recent7 = dailySeries.slice(-7);
+        reconRows = recent7.map((pt) => {
+          const estimated = pt.totalUsd;
+          const billedRaw = billingMap.get(pt.date);
+          if (billedRaw === undefined) {
+            const isRecentLag = pt.date === todayDate || pt.date === yesterdayKey;
+            return {
+              usageDate: pt.date,
+              gatewayEstimatedUsd: Number(estimated.toFixed(2)),
+              gcpBilledNetUsd: null,
+              varianceUsd: null,
+              variancePct: null,
+              status:
+                isRecentLag || estimated === 0
+                  ? 'PENDING_BILLING_EXPORT'
+                  : 'MISSING_BILLING_DATA',
+            };
+          }
+          const billed = Number(billedRaw.toFixed(2));
+          const estRounded = Number(estimated.toFixed(2));
+          const varianceUsd = Number((billed - estRounded).toFixed(2));
+          const variancePct =
+            estRounded > 0
+              ? Number(((varianceUsd / estRounded) * 100).toFixed(2))
+              : billed > 0
+                ? 100
+                : 0;
+          const rowStatus: ReconciliationStatus =
+            Math.abs(variancePct) > 2.0 ? 'RATE_DRIFT_REVIEW' : 'RECONCILED';
+          return {
+            usageDate: pt.date,
+            gatewayEstimatedUsd: estRounded,
+            gcpBilledNetUsd: billed,
+            varianceUsd,
+            variancePct,
+            status: rowStatus,
+          };
+        });
+        const settled = reconRows.filter((r) => r.variancePct !== null);
+        avgAbsDriftPct =
+          settled.length > 0
+            ? Number(
+                (
+                  settled.reduce((sum, r) => sum + Math.abs(r.variancePct ?? 0), 0) /
+                  settled.length
+                ).toFixed(2),
+              )
+            : 0;
+        avgSignedDriftPct =
+          settled.length > 0
+            ? Number(
+                (settled.reduce((sum, r) => sum + (r.variancePct ?? 0), 0) / settled.length).toFixed(
+                  2,
+                ),
+              )
+            : null;
+        reconStatus =
+          settled.length === 0
+            ? 'PENDING_BILLING_EXPORT'
+            : settled.some((r) => r.status === 'RATE_DRIFT_REVIEW') || avgAbsDriftPct > 2.0
+              ? 'RATE_DRIFT_REVIEW'
+              : 'RECONCILED';
+      }
+
+      reconciliation = {
+        status: reconStatus,
+        driftPct: avgAbsDriftPct,
+        driftPctSigned: avgSignedDriftPct,
+        error: billingQueryError,
+        rows: reconRows,
+      };
+    }
+
+    // Build role-safe interactive scope breadcrumbs (Org -> BU -> Team -> User)
+    const breadcrumbs: ScopeBreadcrumbItem[] = [];
+    const allowOrgCrumb = !authUser || authUser.role === 'org_admin' || authUser.role === 'finops_viewer';
+    const allowBuCrumb = allowOrgCrumb || authUser?.role === 'bu_admin';
+    const allowTeamCrumb = allowBuCrumb || authUser?.role === 'team_manager';
+
+    if (primaryOrg && allowOrgCrumb) {
+      breadcrumbs.push({
+        scopeType: 'org',
+        scopeId: primaryOrg.orgId,
+        scopeName: primaryOrg.name,
+      });
+    }
+    if (scopeType === 'bu') {
+      const buNode = buById.get(scopeId);
+      if (buNode && allowBuCrumb) {
+        breadcrumbs.push({ scopeType: 'bu', scopeId: buNode.buId, scopeName: buNode.name });
+      }
+    } else if (scopeType === 'team') {
+      const teamNode = teamById.get(scopeId);
+      const buNode = teamNode ? buById.get(teamNode.buId) : undefined;
+      if (buNode && allowBuCrumb) {
+        breadcrumbs.push({ scopeType: 'bu', scopeId: buNode.buId, scopeName: buNode.name });
+      }
+      if (teamNode && allowTeamCrumb) {
+        breadcrumbs.push({ scopeType: 'team', scopeId: teamNode.teamId, scopeName: teamNode.name });
+      }
+    } else if (scopeType === 'user') {
+      const uNode = userById.get(scopeId) ?? allActiveOrgUsers.find((u) => u.userId === scopeId);
+      const teamNode = uNode ? teamById.get(uNode.teamId) : undefined;
+      const buNode = uNode ? buById.get(uNode.buId) : undefined;
+      if (buNode && allowBuCrumb) {
+        breadcrumbs.push({ scopeType: 'bu', scopeId: buNode.buId, scopeName: buNode.name });
+      }
+      if (teamNode && allowTeamCrumb) {
+        breadcrumbs.push({ scopeType: 'team', scopeId: teamNode.teamId, scopeName: teamNode.name });
+      }
+      if (uNode) {
+        breadcrumbs.push({
+          scopeType: 'user',
+          scopeId: uNode.userId,
+          scopeName: uNode.displayName,
+        });
+      }
+    }
+
+    const clampedByRole =
+      (authUser?.role === 'bu_admin' && (query.scopeType === 'org' || !query.scopeType)) ||
+      (authUser?.role === 'team_manager' && !query.scopeType) ||
+      (authUser?.role === 'developer' && !query.scopeType);
+
     const response: TokenUsageAnalyticsResponse = {
       generatedAt: now.toISOString(),
+      timezone: timeZone,
       source: useBigQuery ? 'bigquery' : 'sql',
       billingModel: unified.billingModel,
       activeSource: unified.activeSource,
       sourceHealth: unified.sourceHealth,
       customVsLitellmDriftPct: unified.customVsLitellmDriftPct,
       range: query.range,
+      month: query.month ?? null,
       sinceIso,
       scope: {
         scopeType,
@@ -896,6 +1500,8 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         tpmLimit,
         rpmLimit,
         maxParallelRequests,
+        clamped: clampedByRole,
+        breadcrumbs,
       },
       filters: {
         provider: query.provider,
@@ -914,13 +1520,39 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
           requestCount > 0 ? Number((summaryFinal.totalUsd / requestCount).toFixed(6)) : 0,
         avgTokensPerRequest:
           requestCount > 0 ? Math.round(summaryFinal.totalTokens / requestCount) : 0,
-        avgCostPerActiveUserUsd:
-          activeUsersCount > 0 ? Number((summaryFinal.totalUsd / activeUsersCount).toFixed(4)) : 0,
+        avgCostPerActiveUserUsd: Number(avgSpendPerActiveUserUsd.toFixed(2)),
         frontierSharePct:
           summaryFinal.totalUsd > 0
             ? Number(((frontierSpendUsd / summaryFinal.totalUsd) * 100).toFixed(1))
             : 0,
       },
+      roi,
+      adoption: {
+        provisionedUsersCount,
+        activeUsersCount: activeProvisionedUsersCount,
+        adoptionRatePct,
+        medianSpendPerActiveUserUsd,
+        avgSpendPerActiveUserUsd: Number(avgSpendPerActiveUserUsd.toFixed(2)),
+        funnel: adoptionFunnel,
+        spendDistribution,
+      },
+      guardrails: {
+        blockedCount: activeUsersBlockedCount,
+        downgradedCount: activeUsersDowngradedCount,
+        nearCapCount: activeUsersAlertCount,
+        pendingTopupsCount: scopedPendingTopups.length,
+      },
+      previousPeriod: {
+        spendUsd: Number(prevSpendUsd.toFixed(2)),
+        requestCount: prevRequestCount,
+        cacheSavingsUsd: Number(prevCacheSavingsUsd.toFixed(2)),
+        activeUsers: prevActiveUsers.size,
+        dailySeries: previousDailySeries,
+      },
+      previousDailySeries,
+      pendingTopups: scopedPendingTopups.slice(0, 10),
+      recentAlerts: scopedRecentAlerts.slice(0, 10),
+      ...(reconciliation ? { reconciliation } : {}),
       forecast,
       dailySeries,
       byModel,
@@ -1041,8 +1673,23 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
 
     const childMap = new Map<
       string,
-      MutableBreakdown & { requestCount: number; downgradedCount: number; blockedCount: number; label?: string }
+      MutableBreakdown & {
+        requestCount: number;
+        downgradedCount: number;
+        blockedCount: number;
+        activeUsers: Set<string>;
+        label?: string;
+      }
     >();
+
+    const activeUsersOnly = allUsers.filter((u) => u.status === 'active');
+    const activeUserIdsCsv = new Set(activeUsersOnly.map((u) => u.userId));
+    const provByBu = new Map<string, number>();
+    const provByTeam = new Map<string, number>();
+    for (const u of activeUsersOnly) {
+      provByBu.set(u.buId, (provByBu.get(u.buId) ?? 0) + 1);
+      provByTeam.set(u.teamId, (provByTeam.get(u.teamId) ?? 0) + 1);
+    }
 
     for (const b of unified.activeBuckets) {
       if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
@@ -1060,14 +1707,31 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         requestCount: 0,
         downgradedCount: 0,
         blockedCount: 0,
+        activeUsers: new Set<string>(),
         label: childScopeType === 'user' ? b.userEmail : undefined,
       };
       addComputed(cEntry, calc);
       cEntry.requestCount += b.requestCount;
+      if (
+        b.userId &&
+        (childScopeType === 'user' || childScopeType === 'surface' || activeUserIdsCsv.has(b.userId))
+      ) {
+        cEntry.activeUsers.add(b.userId);
+      }
       if (b.budgetAction === 'DOWNGRADE') cEntry.downgradedCount += b.requestCount;
       if (b.budgetAction === 'BLOCK') cEntry.blockedCount += b.requestCount;
       childMap.set(childKey, cEntry);
     }
+    const todayKeyCsv = getDateKeyInTz(now, timeZone);
+    const [cy, cm] = todayKeyCsv.split('-').map(Number);
+    const daysInMonthCsv = new Date(Date.UTC(cy, cm, 0)).getUTCDate();
+    const prorationCsv =
+      query.month || query.range === 'last_month' || query.range === '30d'
+        ? 1
+        : query.range === 'mtd'
+          ? Math.min(1, Math.max(1 / daysInMonthCsv, dayKeys.length / daysInMonthCsv))
+          : Math.min(1, Math.max(1 / 30, dayKeys.length / 30));
+    const seatBenchCsv = opsSettings.seatBenchmarkUsdPerUser ?? 30;
 
     const header = [
       'scope_type',
@@ -1078,6 +1742,9 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       'period_end',
       'timezone',
       'telemetry_source',
+      'provisioned_users',
+      'active_users',
+      'adoption_pct',
       'requests',
       'uncached_input_tokens',
       'cached_input_tokens',
@@ -1089,16 +1756,35 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       'output_usd',
       'thinking_usd',
       'total_usd',
+      'avg_usd_per_active_user',
       'cache_savings_usd',
       'downgrade_savings_usd',
+      'payg_vs_seats_usd',
       'downgraded_count',
       'blocked_count',
     ].join(',');
 
     const csvLines: string[] = [header];
-    const emitRow = (id: string, name: string, costCenter: string | null) => {
+    const emitRow = (
+      id: string,
+      name: string,
+      costCenter: string | null,
+      provisionedCount?: number,
+    ) => {
       const m = childMap.get(id);
       const f = finalizeBreakdown(m ?? emptyBreakdown());
+      const actCount = m?.activeUsers.size ?? 0;
+      const adoptPct =
+        provisionedCount !== undefined && provisionedCount > 0
+          ? ((actCount / provisionedCount) * 100).toFixed(1)
+          : provisionedCount !== undefined
+            ? '0.0'
+            : '';
+      const avgPerActive = actCount > 0 ? (f.totalUsd / actCount).toFixed(4) : '';
+      const paygVsSeats =
+        provisionedCount !== undefined && seatBenchCsv > 0
+          ? (provisionedCount * seatBenchCsv * prorationCsv - f.totalUsd).toFixed(2)
+          : '';
       csvLines.push(
         [
           childScopeType,
@@ -1109,6 +1795,9 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
           rangeEndDate,
           timeZone,
           query.source,
+          provisionedCount ?? '',
+          actCount,
+          adoptPct,
           m?.requestCount ?? 0,
           f.uncachedInputTokens,
           f.cachedInputTokens,
@@ -1120,8 +1809,10 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
           f.outputCostUsd.toFixed(6),
           f.thinkingCostUsd.toFixed(6),
           f.totalUsd.toFixed(6),
+          avgPerActive,
           f.cacheSavingsUsd.toFixed(6),
           f.downgradeSavingsUsd.toFixed(6),
+          paygVsSeats,
           m?.downgradedCount ?? 0,
           m?.blockedCount ?? 0,
         ]
@@ -1134,13 +1825,18 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     if (childScopeType === 'bu') {
       for (const bu of primaryOrg?.businessUnits ?? []) {
         emittedIds.add(bu.buId);
-        emitRow(bu.buId, bu.name, bu.costCenter);
+        emitRow(bu.buId, bu.name, bu.costCenter, provByBu.get(bu.buId) ?? bu.userCount);
       }
     } else if (childScopeType === 'team') {
       const bu = buById.get(scopeId);
       for (const team of bu?.teams ?? []) {
         emittedIds.add(team.teamId);
-        emitRow(team.teamId, team.name, bu?.costCenter ?? null);
+        emitRow(
+          team.teamId,
+          team.name,
+          bu?.costCenter ?? null,
+          provByTeam.get(team.teamId) ?? team.userCount,
+        );
       }
     } else if (childScopeType === 'user') {
       const team = teamById.get(scopeId);

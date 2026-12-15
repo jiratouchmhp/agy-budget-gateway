@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { OpsCapabilities, PortalWhoAmIResponse } from '@agy/shared';
 import {
-  BarChart3,
   Cpu,
   LayoutDashboard,
   LogOut,
@@ -24,7 +23,7 @@ import {
   formatRoleLabel,
 } from '../utils/format';
 
-export type PrimarySection = 'overview' | 'usage' | 'budgets' | 'gateway' | 'access';
+export type PrimarySection = 'dashboard' | 'budgets' | 'gateway' | 'access';
 export type AppMode = 'admin' | 'portal';
 
 const SIDEBAR_STORAGE_KEY = 'agy.sidebar.collapsed';
@@ -121,8 +120,7 @@ export function Sidebar({
     icon: typeof LayoutDashboard;
     count?: number;
   }> = [
-    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'usage', label: 'Usage', icon: BarChart3 },
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     {
       id: 'budgets',
       label: 'Budgets',
@@ -162,7 +160,7 @@ export function Sidebar({
             onClick={() => {
               if (canAccessOpsConsole) {
                 onSwitchMode('admin');
-                onSelectSection('overview');
+                onSelectSection('dashboard');
               } else {
                 onSwitchMode('portal');
               }

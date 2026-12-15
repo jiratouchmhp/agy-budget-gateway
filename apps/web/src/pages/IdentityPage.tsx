@@ -109,6 +109,7 @@ export function IdentityPage({ onOpenPeople }: { onOpenPeople?: () => void }) {
   const [savingMapping, setSavingMapping] = useState(false);
   const [mappingError, setMappingError] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [confirmOffboardUser, setConfirmOffboardUser] = useState<UserNode | null>(null);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -382,6 +383,7 @@ export function IdentityPage({ onOpenPeople }: { onOpenPeople?: () => void }) {
       });
     } finally {
       setBusyUserId(null);
+      setConfirmOffboardUser(null);
     }
   }
 
@@ -1110,7 +1112,7 @@ export function IdentityPage({ onOpenPeople }: { onOpenPeople?: () => void }) {
                         busyUserId === user.userId ||
                         (user.userStatus === 'offboarded' && user.activeKeyCount === 0)
                       }
-                      onClick={() => void handleInstantOffboard(user)}
+                      onClick={() => setConfirmOffboardUser(user)}
                       className="ledger-btn-danger px-2.5 py-1 text-[11.5px]"
                     >
                       <ShieldOff className="h-3.5 w-3.5" />
@@ -1140,6 +1142,54 @@ export function IdentityPage({ onOpenPeople }: { onOpenPeople?: () => void }) {
           />
         ) : null}
       </section>
+
+      {/* Explicit Offboard & Key Revocation Confirmation Modal */}
+      {confirmOffboardUser ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm offboard user"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[1px]"
+          onClick={() => setConfirmOffboardUser(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-line bg-card p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-[15.5px] font-semibold text-ink">
+              Offboard {confirmOffboardUser.displayName}?
+            </h3>
+            <p className="mt-1.5 text-[13px] leading-relaxed text-mid">
+              This immediately sets{' '}
+              <code className="font-mono-tabular text-ink">{confirmOffboardUser.email}</code> to{' '}
+              <strong>offboarded</strong>, revokes all active virtual keys ({confirmOffboardUser.activeKeyCount}),
+              and blocks future mTLS and key requests across all gateway nodes.
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmOffboardUser(null)}
+                className="ledger-btn-secondary"
+                disabled={busyUserId === confirmOffboardUser.userId}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                id="identity-confirm-offboard-btn"
+                data-testid="identity-confirm-offboard-btn"
+                onClick={() => void handleInstantOffboard(confirmOffboardUser)}
+                className="ledger-btn-danger"
+                disabled={busyUserId === confirmOffboardUser.userId}
+              >
+                {busyUserId === confirmOffboardUser.userId
+                  ? 'Offboarding…'
+                  : 'Offboard & Revoke Keys'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Add Mapping Drawer */}
       <SlideOverDrawer

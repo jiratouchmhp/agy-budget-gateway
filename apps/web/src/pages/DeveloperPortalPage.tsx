@@ -12,6 +12,8 @@ import type {
 } from '@agy/shared';
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   KeyRound,
@@ -39,7 +41,7 @@ import {
 } from '../api/client';
 import { BudgetBar } from '../components/BudgetBar';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
-import { BudgetStatusTag, StatusTag } from '../components/StatusTag';
+import { BudgetStatusTag, StatusTag, TopUpStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
 import { TopUpDrawer, type TopUpDrawerTarget } from '../components/TopUpDrawer';
 import {
@@ -95,7 +97,8 @@ export function DeveloperPortalPage({
   const [copiedKey, setCopiedKey] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  // Phase 2 Loopback Token Broker
+  // Phase 2 Loopback Token Broker (tucked under Advanced disclosure by default)
+  const [phase2Open, setPhase2Open] = useState(false);
   const [exchanging, setExchanging] = useState(false);
   const [brokerResult, setBrokerResult] = useState<TokenExchangeResponse | null>(null);
   const [copiedBroker, setCopiedBroker] = useState(false);
@@ -971,10 +974,10 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
         </div>
       </section>
 
-      {/* Two Onboarding Tracks: Enterprise mTLS / Phase 1 Testing vs Phase 2 */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+      {/* Primary Workstation Access + My Top-Up Requests */}
+      <div className="space-y-6">
         {/* WORKSTATION ACCESS: Managed mTLS (Production) or Phase 1 Static Key (Testing Only) */}
-        <section className="ledger-surface space-y-4 p-5 xl:col-span-7" data-testid="portal-phase1">
+        <section className="ledger-surface space-y-4 p-5" data-testid="portal-phase1">
           {(portalMe?.allowPhase1StaticKeys ?? capabilities?.allowPhase1StaticKeys ?? true) ? (
             <>
               <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
@@ -1287,24 +1290,100 @@ agy --model gemini-4-hydrogen -p "Reply OK"`}
           )}
         </section>
 
-        {/* PHASE 2: Local Loopback SSO Token Broker */}
-        <section className="ledger-surface space-y-4 p-5 xl:col-span-5" data-testid="portal-phase2">
-          <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
+        {/* My Top-Up Requests History */}
+        <section className="ledger-surface overflow-hidden" data-testid="portal-topups-history">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
             <div>
-              <div className="flex items-center gap-2">
-                <Terminal className="h-4 w-4 text-accent" />
-                <h2 className="text-[14.5px] font-semibold text-ink-primary">
-                  Phase 2: Local Loopback SSO Token Broker
-                </h2>
-              </div>
-              <p className="mt-0.5 text-xs text-ink-secondary">
-                Zero static API keys on disk. Local daemon{' '}
-                <code className="font-mono-tabular text-ink-primary">127.0.0.1:8787</code>{' '}
-                exchanges OIDC tokens for 4-hour memory-only keys.
+              <h2 className="text-[14.5px] font-semibold text-ink-primary">
+                My Top-Up Requests ({(portalMe?.recentTopups ?? []).length})
+              </h2>
+              <p className="text-xs text-ink-secondary">
+                Track approval status, temporary headroom expiry, and manager notes.
               </p>
             </div>
-            <StatusTag label="PHASE 2" tone="cobalt" mono />
+            <button
+              type="button"
+              onClick={() =>
+                setTopUpTarget({
+                  mode: 'request',
+                  scopeType: 'user',
+                  scopeId: currentCtx.user.userId,
+                  scopeName: currentCtx.user.displayName,
+                })
+              }
+              className="ledger-btn-secondary text-xs"
+            >
+              <PlusCircle className="h-3.5 w-3.5" />
+              Request Top-Up
+            </button>
           </div>
+          {(portalMe?.recentTopups ?? []).length === 0 ? (
+            <p className="px-5 py-6 text-center text-xs text-ink-muted">
+              No top-up requests submitted yet. If you hit 90% auto-downgrade or 100% hard stop,
+              submit a request above for manager approval.
+            </p>
+          ) : (
+            <div className="divide-y divide-border text-xs">
+              {(portalMe?.recentTopups ?? []).slice(0, 8).map((req) => (
+                <div
+                  key={req.requestId}
+                  className="flex flex-wrap items-start justify-between gap-3 px-5 py-3"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono-tabular font-semibold text-ink-primary">
+                        +{formatCurrency(req.requestedUsd, 2)} · {req.durationDays}d
+                      </span>
+                      <TopUpStatusTag status={req.status} />
+                      <span className="text-[11px] text-ink-muted">{req.scopeName}</span>
+                    </div>
+                    <p className="text-ink-secondary">{req.justification}</p>
+                    {req.decisionNote ? (
+                      <p className="text-[11px] text-ink-muted">
+                        Manager note: <span className="text-ink-secondary">{req.decisionNote}</span>
+                      </p>
+                    ) : null}
+                  </div>
+                  <div className="shrink-0 text-right font-mono-tabular text-[11px] text-ink-muted">
+                    <div>Requested {formatDateTime(req.createdAt)}</div>
+                    {req.expiresAt ? <div>Expires {formatDateTime(req.expiresAt)}</div> : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* PHASE 2: Collapsible Alternative Local Loopback SSO Token Broker */}
+        <section className="ledger-surface overflow-hidden" data-testid="portal-phase2">
+          <button
+            type="button"
+            id="portal-phase2-toggle"
+            aria-expanded={phase2Open}
+            onClick={() => setPhase2Open((v) => !v)}
+            className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors hover:bg-surface-hover"
+          >
+            <div className="flex items-center gap-2.5">
+              <Terminal className="h-4 w-4 text-accent" />
+              <div>
+                <h2 className="text-[14px] font-semibold text-ink-primary">
+                  Alternative: Local OIDC Loopback Helper (Advanced)
+                </h2>
+                <p className="text-[11.5px] text-ink-secondary">
+                  Optional <code className="font-mono-tabular">127.0.0.1:8787</code> daemon for
+                  4-hour memory-only OIDC key rotation when corporate mTLS certificates are not deployed.
+                </p>
+              </div>
+            </div>
+            {phase2Open ? (
+              <ChevronDown className="h-4 w-4 shrink-0 text-ink-muted" />
+            ) : (
+              <ChevronRight className="h-4 w-4 shrink-0 text-ink-muted" />
+            )}
+          </button>
+
+          {phase2Open ? (
+            <div className="space-y-4 border-t border-border p-5">
 
           <div className="rounded-lg border border-border bg-surface-subtle/50 p-3.5 text-xs leading-relaxed text-ink-secondary">
             <div className="flex items-center justify-between gap-2">
@@ -1467,6 +1546,8 @@ agy --model gemini-4-hydrogen -p "Reply OK"`}
               {phase2LaunchCommand}
             </pre>
           </div>
+            </div>
+          ) : null}
         </section>
       </div>
 

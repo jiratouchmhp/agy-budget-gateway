@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import {
   ApiError,
+  acknowledgeAllBudgetAlerts,
   acknowledgeBudgetAlert,
   getAdminAuditLogs,
   getBudgetAlerts,
@@ -129,6 +130,7 @@ export function AuditLogsPage({
   const [error, setError] = useState<string | null>(null);
   const [socForbidden, setSocForbidden] = useState(false);
   const [ackingAlertId, setAckingAlertId] = useState<string | null>(null);
+  const [ackingAll, setAckingAll] = useState(false);
 
   // Filters
   const [search, setSearch] = useState('');
@@ -376,6 +378,118 @@ export function AuditLogsPage({
     }
   }
 
+  async function handleAckAllAlerts() {
+    setAckingAll(true);
+    try {
+      const res = await acknowledgeAllBudgetAlerts();
+      setAlerts((prev) => prev.map((a) => ({ ...a, acknowledged: true })));
+      setUnackedCount(0);
+      pushToast({
+        variant: 'success',
+        title: `Acknowledged ${res.acknowledgedCount} alert${res.acknowledgedCount === 1 ? '' : 's'}`,
+      });
+      if (alertAckFilter === 'unacked') {
+        void loadLogs(true);
+      }
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Bulk acknowledge failed',
+        description: err instanceof Error ? err.message : 'Unable to acknowledge alerts',
+      });
+    } finally {
+      setAckingAll(false);
+    }
+  }
+
+  function handleExportAdminAuditCsv() {
+    const headers = [
+      'event_ts',
+      'audit_id',
+      'actor_email',
+      'actor_role',
+      'action',
+      'target_type',
+      'target_id',
+      'summary',
+    ];
+    const lines = [
+      headers.join(','),
+      ...adminEvents.map((ev) =>
+        [
+          ev.eventTs,
+          ev.auditId,
+          ev.actorEmail,
+          ev.actorRole,
+          ev.action,
+          ev.targetType,
+          ev.targetId,
+          ev.summary,
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      ),
+    ];
+    const blob = new Blob([`${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `agy-admin-audit-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    pushToast({
+      variant: 'success',
+      title: `Exported ${adminEvents.length} admin change records`,
+    });
+  }
+
+  function handleExportAlertsCsv() {
+    const headers = [
+      'event_ts',
+      'alert_id',
+      'scope',
+      'scope_id',
+      'scope_name',
+      'threshold_pct',
+      'utilization_pct',
+      'action_taken',
+      'acknowledged',
+    ];
+    const lines = [
+      headers.join(','),
+      ...alerts.map((a) =>
+        [
+          a.eventTs,
+          a.alertId,
+          a.scopeType,
+          a.scopeId,
+          a.scopeName,
+          a.thresholdPct,
+          a.actualPct.toFixed(1),
+          a.actionTaken,
+          a.acknowledged ? 'true' : 'false',
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      ),
+    ];
+    const blob = new Blob([`${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `agy-budget-alerts-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    pushToast({
+      variant: 'success',
+      title: `Exported ${alerts.length} budget alert records`,
+    });
+  }
+
   return (
     <div className="space-y-5" data-testid="audit-logs-page">
       {/* Split-Plane Switcher + Search/Filter Toolbar */}
@@ -552,6 +666,43 @@ export function AuditLogsPage({
               <Download className="h-3.5 w-3.5" />
               Export CSV
             </button>
+          ) : plane === 'admin' ? (
+            <button
+              type="button"
+              id="audit-export-admin-csv-btn"
+              disabled={adminEvents.length === 0}
+              onClick={handleExportAdminAuditCsv}
+              className="ledger-btn-secondary h-9 py-1"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export CSV
+            </button>
+          ) : plane === 'alerts' ? (
+            <>
+              {unackedCount > 0 ? (
+                <button
+                  type="button"
+                  id="audit-ack-all-alerts-btn"
+                  data-testid="audit-ack-all-alerts-btn"
+                  disabled={ackingAll}
+                  onClick={() => void handleAckAllAlerts()}
+                  className="ledger-btn-secondary h-9 py-1"
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  {ackingAll ? 'Acknowledging…' : `Acknowledge all (${unackedCount})`}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                id="audit-export-alerts-csv-btn"
+                disabled={alerts.length === 0}
+                onClick={handleExportAlertsCsv}
+                className="ledger-btn-secondary h-9 py-1"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export CSV
+              </button>
+            </>
           ) : null}
 
           <button

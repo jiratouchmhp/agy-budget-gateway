@@ -99,7 +99,7 @@ Create all target teams here so they are available for group mapping in Step 3.
 
 1. Review or update your organization name, cost center, monthly cap, business units, and teams, or add new teams inline.
 2. Adjust progressive thresholds (defaults: `70%` / `85%` / `90%` / `100%`, non-decreasing).
-3. Optional: enter your BigQuery Standard Cloud Billing Export table (`<BILLING_PROJECT>.<DATASET>.gcp_billing_export_v1_<ID>`) and click **Test BigQuery Table**. If the table lives in another project, grant `roles/bigquery.dataViewer` on that dataset to `agy-control-plane-sa-<env>@my-gcp-project.iam.gserviceaccount.com`. Leave blank if not ready; Overview reconciliation reports `NOT_CONFIGURED` instead of fabricating values.
+3. Optional: enter your BigQuery Standard Cloud Billing Export table (`<BILLING_PROJECT>.<DATASET>.gcp_billing_export_v1_<ID>`) and click **Test BigQuery Table**. If the table lives in another project, grant `roles/bigquery.dataViewer` on that dataset to `agy-control-plane-sa-<env>@my-gcp-project.iam.gserviceaccount.com`. Leave blank if not ready; Dashboard reconciliation reports `NOT_CONFIGURED` instead of fabricating values.
 4. Save Step 2. Org, BU, and Team budget policies push immediately to Memorystore Redis.
 
 #### Step 3: Role Mapping, RBAC Matrix & Unmapped Policy
@@ -112,15 +112,15 @@ Endpoint: `POST /api/v1/onboarding/role-mappings`
    - **`jit_default_team`:** Auto-provisions unmapped authenticated users as `developer` in `defaultTeamId` (or enables self-enrollment in IAP mode) with default personal caps (`$100/month`, `$25/day`). Useful for open pilots.
 3. Save Step 3.
 
-| Role | Overview | Token Analytics | Hierarchy CRUD | Budgets | Approve Top-Ups | Models & Ops | Onboarding Wizard | FinOps Logs | SOC Audit | My Workspace |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `org_admin` | Yes | All scopes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| `bu_admin` | Own BU | Own BU | Own BU* | Own BU | Own BU | Models only* | No | Own BU | Own BU | Yes |
-| `team_manager` | Own team† | Own team† | No | Own team† | Own team† | Read-only Models | No | Own team† | No | Yes |
-| `finops_viewer` | Yes | All scopes (CSV) | No | Read-only | Read-only | Read-only Models | No | Yes (CSV) | No | Yes |
-| `developer` | No | Self | No | No | No | No | No | No | No | Yes |
+| Role | Dashboard (ROI & Usage) | Hierarchy CRUD | Budgets | Approve Top-Ups | Models & Settings | Onboarding Wizard | FinOps Logs | SOC Audit | My Workspace |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `org_admin` | All scopes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| `bu_admin` | Own BU | Own BU* | Own BU | Own BU | Models only* | No | Own BU | Own BU | Yes |
+| `team_manager` | Own team† | No | Own team† | Own team† | Read-only Models | No | Own team† | No | Yes |
+| `finops_viewer` | All scopes (CSV) | No | Read-only | Read-only | Read-only Models | No | Yes (CSV) | No | Yes |
+| `developer` | Self (Portal) | No | No | No | No | No | No | No | Yes |
 
-\* `bu_admin` manages teams, users, budgets, top-ups, and models inside their assigned Business Unit without `org_admin` privilege escalation; org-wide IdP configuration, group mappings, Guardrails & MDM settings, and the Setup Wizard (`/api/v1/onboarding/*`) are restricted to `org_admin`.
+\* `bu_admin` manages teams, users, budgets, top-ups, and models inside their assigned Business Unit without `org_admin` privilege escalation; org-wide IdP configuration, group mappings, Guardrails & Settings, and the Setup Wizard (`/api/v1/onboarding/*`) are restricted to `org_admin`.
 † Both API routes and Admin UI strictly enforce role isolation: `team_manager` budget edits, analytics queries, FinOps logs, alerts, and top-up decisions are scoped to their own team and team members (attempting cross-team access returns `HTTP 403`), `finops_viewer` receives read-only views plus chargeback/FinOps CSV exports and alert acknowledgement, and `developer` accounts are locked to **My Workspace** (`/api/v1/portal/me` and their own `user` token breakdown).
 
 #### Step 4: Sync Users, Choose Workstation Auth Mode & Activate
@@ -130,7 +130,7 @@ Endpoints: `POST /api/v1/onboarding/sync-idp-users`, `POST /api/v1/onboarding/us
 1. Click **Sync Users from IdP Now** (`gcp_cloud_identity` or `entra_id`) to import members from mapped groups with their assigned team, role, and default personal budget caps. For `standalone_local` (or exception accounts), bulk-add up to 100 users inline with optional temporary passwords (`>= 10` characters).
 2. Choose your **Workstation Auth Mode** right in Step 4:
    - **Corporate mTLS Certificate (Recommended Production):** Zero static API keys and zero login on laptops; automatically closes Phase 1 static key issuance (`allowPhase1StaticKeys: false`) on activation.
-   - **Phase 1 Static Keys (Testing / POC Only):** Keeps temporary personal keys open for quick 2–5 laptop pilot testing; close anytime in **Gateway → Guardrails & MDM**.
+   - **Phase 1 Static Keys (Testing / POC Only):** Keeps temporary personal keys open for quick 2–5 laptop pilot testing; close anytime in **Gateway → Guardrails & Settings → Workstation Auth & MDM**.
 3. Pick `macOS`, `Linux`, or `Windows` to download a pre-filled `admin_settings.json` or copy the 1-command workstation install script, complete the Bootstrap Admin handoff, and click **Complete Setup & Activate Platform**.
 4. Open **Gateway → Models**, click **Test Live** on `gemini-4-hydrogen`, and confirm a real Vertex AI response (`executionMode: "live_gateway"`) before rolling out to developers.
 
@@ -166,7 +166,7 @@ flowchart LR
 - **IDE extensions:** VS Code, Visual Studio, or JetBrains / Zed (ACP `>= 1.3.0`).
 - **Portal and Gateway URLs:** Provided by your platform team.
 
-Antigravity Web does not support Enterprise Gateway mode. If a hybrid team requires Antigravity Web or direct WIF access without a proxy, export a **Direct GCP PAYG / WIF** MDM profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Gateway → Guardrails & MDM** to lock `licenseType: "paygo"` and your `wifProvider` cleanly. A canonical mTLS reference template is also checked into `client/mdm/admin_settings.mtls.json`.
+Antigravity Web does not support Enterprise Gateway mode. If a hybrid team requires Antigravity Web or direct WIF access without a proxy, export a **Direct GCP PAYG / WIF** MDM profile (`GET /api/v1/ops/mdm-config/direct_paygo`) from **Gateway → Guardrails & Settings → Workstation Auth & MDM** to lock `licenseType: "paygo"` and your `wifProvider` cleanly. A canonical mTLS reference template is also checked into `client/mdm/admin_settings.mtls.json`.
 
 ### 1. Choose your rollout stage (Production mTLS vs. Pilot Phase 1 Testing)
 
@@ -200,11 +200,11 @@ In production, workstations never store static personal API keys and developers 
        -GatewayUrl "https://agy-gateway.company.com" `
        -ClientCertPath .\client.pem -ClientKeyPath .\client.key
      ```
-4. **Close Phase 1 for production:** Open **Gateway → Guardrails & MDM** in the Admin Console and click **Close Phase 1 & Revoke Keys**. The Developer Portal automatically switches to **Managed by Corporate Workstation Certificate (mTLS)**.
+4. **Close Phase 1 for production:** Open **Gateway → Guardrails & Settings → Workstation Auth & MDM** in the Admin Console and click **Close Phase 1 & Revoke Keys**. The Developer Portal automatically switches to **Managed by Corporate Workstation Certificate (mTLS)**.
 
 #### Stage B: Pilot / POC Testing Only — Phase 1 Expiring Personal Key
 
-For rapid 15-minute evaluation before PKI/MDM is wired up, leave **Allow Phase 1 Static Virtual Keys (Testing / POC Only)** turned ON in **Gateway → Guardrails & MDM**.
+For rapid 15-minute evaluation before PKI/MDM is wired up, leave **Allow Phase 1 Static Virtual Keys (Testing / POC Only)** turned ON in **Gateway → Guardrails & Settings → Workstation Auth & MDM**.
 
 Open the **Admin Console & Developer Portal** URL (`https://agy-control-plane-<ENV>-123456789012.<REGION>.run.app` or your corporate hostname):
 

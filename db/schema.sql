@@ -163,6 +163,7 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     allow_phase1_static_keys        BOOLEAN NOT NULL DEFAULT TRUE,
     default_user_monthly_usd_limit  NUMERIC(12, 4) NOT NULL DEFAULT 100,
     default_user_daily_usd_limit    NUMERIC(12, 4) DEFAULT 25,
+    seat_benchmark_usd_per_user     NUMERIC(12, 4) NOT NULL DEFAULT 30,
     bq_billing_export_table         TEXT,
     bq_agy_vertex_direct_table   TEXT,
     bq_agy_vertex_audit_table    TEXT,

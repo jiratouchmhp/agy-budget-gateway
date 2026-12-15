@@ -363,6 +363,7 @@ export interface ControlPlaneRepository {
     acknowledged?: boolean;
   }): Promise<{ alerts: BudgetAlertEvent[]; total: number }>;
   acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent | null>;
+  acknowledgeBudgetAlertsByIds(alertIds: string[]): Promise<number>;
 }
 
 export function slugify(prefix: string, name: string): string {
@@ -570,6 +571,10 @@ function mapOpsRow(r: SqlRow): OpsSettings {
         : r.default_user_daily_usd_limit === null
           ? null
           : toNum(r.default_user_daily_usd_limit, 25),
+    seatBenchmarkUsdPerUser:
+      r.seat_benchmark_usd_per_user === undefined || r.seat_benchmark_usd_per_user === null
+        ? 30
+        : toNum(r.seat_benchmark_usd_per_user, 30),
     bqBillingExportTable: toNullStr(r.bq_billing_export_table),
     bqAgyVertexDirectTable: toNullStr(r.bq_agy_vertex_direct_table),
     bqAgyVertexAuditTable: toNullStr(r.bq_agy_vertex_audit_table),
@@ -1069,6 +1074,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!opsCols.some((c) => toStr(c.name) === 'default_user_daily_usd_limit')) {
       this.db.exec(
         'ALTER TABLE ops_settings ADD COLUMN default_user_daily_usd_limit REAL DEFAULT 25;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'seat_benchmark_usd_per_user')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN seat_benchmark_usd_per_user REAL NOT NULL DEFAULT 30;',
       );
     }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
@@ -1808,6 +1818,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.defaultUserDailyUsdLimit !== undefined
           ? input.defaultUserDailyUsdLimit
           : (current.defaultUserDailyUsdLimit !== undefined ? current.defaultUserDailyUsdLimit : 25),
+      seatBenchmarkUsdPerUser:
+        input.seatBenchmarkUsdPerUser !== undefined
+          ? input.seatBenchmarkUsdPerUser
+          : (current.seatBenchmarkUsdPerUser ?? 30),
       bqBillingExportTable:
         input.bqBillingExportTable !== undefined
           ? input.bqBillingExportTable
@@ -1831,10 +1845,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
            default_reset_timezone, gateway_public_host, control_plane_host,
            prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
-           default_user_monthly_usd_limit, default_user_daily_usd_limit,
+           default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
            bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
            updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -1850,6 +1864,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            allow_phase1_static_keys = excluded.allow_phase1_static_keys,
            default_user_monthly_usd_limit = excluded.default_user_monthly_usd_limit,
            default_user_daily_usd_limit = excluded.default_user_daily_usd_limit,
+           seat_benchmark_usd_per_user = excluded.seat_benchmark_usd_per_user,
            bq_billing_export_table = excluded.bq_billing_export_table,
            bq_agy_vertex_direct_table = excluded.bq_agy_vertex_direct_table,
            bq_agy_vertex_audit_table = excluded.bq_agy_vertex_audit_table,
@@ -1871,6 +1886,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.allowPhase1StaticKeys ? 1 : 0,
         next.defaultUserMonthlyUsdLimit ?? 100,
         next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
+        next.seatBenchmarkUsdPerUser ?? 30,
         next.bqBillingExportTable,
         next.bqAgyVertexDirectTable ?? null,
         next.bqAgyVertexAuditTable ?? null,
@@ -3119,5 +3135,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare('SELECT * FROM budget_alerts WHERE alert_id = ?')
       .get(alertId) as SqlRow | undefined;
     return row ? mapAlertRow(row) : null;
+  }
+
+  public async acknowledgeBudgetAlertsByIds(alertIds: string[]): Promise<number> {
+    if (alertIds.length === 0) return 0;
+    const placeholders = alertIds.map(() => '?').join(', ');
+    const result = this.conn()
+      .prepare(
+        `UPDATE budget_alerts SET acknowledged = 1 WHERE acknowledged = 0 AND alert_id IN (${placeholders})`,
+      )
+      .run(...alertIds);
+    return Number(result.changes ?? 0);
   }
 }

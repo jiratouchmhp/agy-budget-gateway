@@ -15,6 +15,7 @@ import {
   getTopUpsPage,
 } from '../api/client';
 import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
+import { BudgetBar } from '../components/BudgetBar';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
@@ -344,6 +345,23 @@ export function TopUpsPage({
                   </div>
 
                   <p className="text-xs leading-relaxed text-ink-secondary">{req.justification}</p>
+
+                  {req.status === 'pending' &&
+                  req.scopeEffectiveLimitUsd !== undefined &&
+                  req.scopeMonthlySpendUsd !== undefined &&
+                  req.scopeUtilizationPct !== undefined ? (
+                    <div className="max-w-sm rounded-lg border border-border bg-paper px-3 py-2">
+                      <div className="flex items-center justify-between font-mono-tabular text-[11px]">
+                        <span className="text-ink-muted">Current MTD utilization</span>
+                        <span className="font-semibold text-ink-primary">
+                          {formatCurrency(req.scopeMonthlySpendUsd, 2)} /{' '}
+                          {formatCurrency(req.scopeEffectiveLimitUsd, 0)} (
+                          {req.scopeUtilizationPct.toFixed(0)}%)
+                        </span>
+                      </div>
+                      <BudgetBar utilizationPct={req.scopeUtilizationPct} compact className="mt-1.5" />
+                    </div>
+                  ) : null}
 
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-tabular text-[11px] text-ink-muted">
                     <span>

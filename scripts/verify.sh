@@ -505,7 +505,7 @@ PYEOF
         -H "Content-Type: application/json" -d '{"status":"active"}' >/dev/null 2>&1 || true
       cp_curl -o /dev/null --max-time 20 -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/${TEST_USER_ID}" \
         -H "Content-Type: application/json" \
-        -d '{"monthlyUsdLimit":50,"dailyUsdLimit":10,"alertPct1":70,"alertPct2":85,"downgradePct":90,"hardStopPct":100}' >/dev/null 2>&1 || true
+        -d '{"monthlyUsdLimit":50,"dailyUsdLimit":10,"alertPct1":70,"alertPct2":85,"downgradePct":90,"hardStopPct":100,"tempTopupUsd":0,"tempTopupExpiresAt":null,"activeTopupGrants":[]}' >/dev/null 2>&1 || true
       info "Reusing canary account ${email} (${TEST_USER_ID})"
     else
       local u_f="${TMP_DIR}/create_user.json" u_code
@@ -577,7 +577,7 @@ print(f"{l90:.4f} {l100:.4f} {orig_m} {orig_d}")
 PYEOF
 )"
   [[ "$(cp_curl -o /dev/null -w "%{http_code}" --max-time 20 -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/${TEST_USER_ID}" \
-    -H "Content-Type: application/json" -d "{\"monthlyUsdLimit\":${limit_90},\"dailyUsdLimit\":null,\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100,\"updatedBy\":\"verify-suite\"}")" == "200" ]] \
+    -H "Content-Type: application/json" -d "{\"monthlyUsdLimit\":${limit_90},\"dailyUsdLimit\":null,\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100,\"tempTopupUsd\":0,\"tempTopupExpiresAt\":null,\"activeTopupGrants\":[],\"updatedBy\":\"verify-suite\"}")" == "200" ]] \
     || fail "Gate 5: setting 90% limit failed"
   local dg_raw="${TMP_DIR}/dg.txt" dg_hdr="${TMP_DIR}/dg_hdr.txt" served_hdr
   gw_curl -i -N --max-time 60 -X POST "${GATEWAY_URL}/v1beta/models/${PRO_MODEL}:streamGenerateContent?alt=sse" \
@@ -593,7 +593,7 @@ PYEOF
   [[ "${served_lc}" == *"${flash_lc}"* ]] || fail "Gate 5: expected ${FLASH_MODEL}, got '${served_hdr}'"
 
   [[ "$(cp_curl -o /dev/null -w "%{http_code}" --max-time 20 -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/${TEST_USER_ID}" \
-    -H "Content-Type: application/json" -d "{\"monthlyUsdLimit\":${limit_100},\"dailyUsdLimit\":null,\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100,\"updatedBy\":\"verify-suite\"}")" == "200" ]] \
+    -H "Content-Type: application/json" -d "{\"monthlyUsdLimit\":${limit_100},\"dailyUsdLimit\":null,\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100,\"tempTopupUsd\":0,\"tempTopupExpiresAt\":null,\"activeTopupGrants\":[],\"updatedBy\":\"verify-suite\"}")" == "200" ]] \
     || fail "Gate 5: setting 100% limit failed"
   local blk_f="${TMP_DIR}/blk429.txt" blk_code
   blk_code="$(gw_curl -o "${blk_f}" -w "%{http_code}" --max-time 30 -X POST "${GATEWAY_URL}/v1beta/models/${FLASH_MODEL}:generateContent" \

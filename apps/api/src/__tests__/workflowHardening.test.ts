@@ -621,4 +621,311 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
       }
     });
   });
+
+  describe('Consolidated ROI Dashboard & Platform Gap Closures', () => {
+    it('returns ROI, adoption, guardrails, breadcrumbs, previousPeriod, and respects seatBenchmarkUsdPerUser=0', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+      const { app } = await buildApp({ sqlitePath: makeTempDb('agy-roi-dash-') });
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+        const tmHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:david.chen@acme-fin.internal',
+        };
+
+        // Org-level unified analytics response
+        const orgRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/usage?scopeType=org&range=14d',
+          headers: adminHeaders,
+        });
+        expect(orgRes.statusCode).toBe(200);
+        const orgBody = orgRes.json();
+        expect(orgBody.timezone).toBeTruthy();
+        expect(orgBody.scope.scopeType).toBe('org');
+        expect(Array.isArray(orgBody.scope.breadcrumbs)).toBe(true);
+        expect(orgBody.scope.breadcrumbs.length).toBeGreaterThanOrEqual(1);
+        expect(orgBody.roi).toBeTruthy();
+        expect(orgBody.roi.seatBenchmarkUsdPerUser).toBe(30);
+        expect(typeof orgBody.roi.equivalentSeatCostUsd).toBe('number');
+        expect(typeof orgBody.roi.paygVsSeatsSavingsUsd).toBe('number');
+        expect(typeof orgBody.roi.idleProvisionedUsersCount).toBe('number');
+        expect(typeof orgBody.roi.idleSeatWasteAvoidedUsd).toBe('number');
+        expect(typeof orgBody.roi.totalOptimizationSavingsUsd).toBe('number');
+        expect(typeof orgBody.roi.effectiveDiscountPct).toBe('number');
+        expect(orgBody.adoption.provisionedUsersCount).toBeGreaterThan(0);
+        expect(orgBody.adoption.activeUsersCount).toBeLessThanOrEqual(
+          orgBody.adoption.provisionedUsersCount,
+        );
+        expect(orgBody.adoption.adoptionRatePct).toBeLessThanOrEqual(100);
+        expect(Array.isArray(orgBody.adoption.funnel)).toBe(true);
+        expect(Array.isArray(orgBody.adoption.spendDistribution)).toBe(true);
+        expect(orgBody.guardrails).toBeTruthy();
+        expect(orgBody.previousPeriod).toBeTruthy();
+        expect(Array.isArray(orgBody.byChildScope)).toBe(true);
+        if (orgBody.byChildScope.length > 0) {
+          expect(typeof orgBody.byChildScope[0].provisionedUsersCount).toBe('number');
+          expect(typeof orgBody.byChildScope[0].adoptionRatePct).toBe('number');
+          expect(orgBody.byChildScope[0].adoptionRatePct).toBeLessThanOrEqual(100);
+        }
+
+        // Offboarding a user who already has spend must never push adoptionRatePct > 100%
+        const offRes = await app.inject({
+          method: 'PATCH',
+          url: `/api/v1/hierarchy/users/${SEED_USER_IDS.noah}`,
+          headers: adminHeaders,
+          payload: { status: 'offboarded' },
+        });
+        expect(offRes.statusCode).toBe(200);
+        const postOffOrg = (
+          await app.inject({
+            method: 'GET',
+            url: '/api/v1/analytics/usage?scopeType=org&range=14d',
+            headers: adminHeaders,
+          })
+        ).json();
+        expect(postOffOrg.adoption.adoptionRatePct).toBeLessThanOrEqual(100);
+        expect(postOffOrg.adoption.activeUsersCount).toBeLessThanOrEqual(
+          postOffOrg.adoption.provisionedUsersCount,
+        );
+
+        // Team manager default request clamps to own team and includes role-safe breadcrumb
+        const tmRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/usage?range=14d',
+          headers: tmHeaders,
+        });
+        expect(tmRes.statusCode).toBe(200);
+        const tmBody = tmRes.json();
+        expect(tmBody.scope.scopeType).toBe('team');
+        expect(tmBody.scope.scopeId).toBe(SEED_TEAM_IDS.paymentsCore);
+        expect(tmBody.scope.breadcrumbs.every((b: { scopeType: string }) => b.scopeType !== 'org' && b.scopeType !== 'bu')).toBe(true);
+
+        // Team manager explicitly asking for org still receives 403
+        const tmForbidden = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/usage?scopeType=org&range=14d',
+          headers: tmHeaders,
+        });
+        expect(tmForbidden.statusCode).toBe(403);
+
+        // Disabling seat benchmark via Ops Settings sets seat comparison values to null
+        const disableBench = await app.inject({
+          method: 'PUT',
+          url: '/api/v1/ops/settings',
+          headers: adminHeaders,
+          payload: { seatBenchmarkUsdPerUser: 0 },
+        });
+        expect(disableBench.statusCode).toBe(200);
+        expect(disableBench.json().seatBenchmarkUsdPerUser).toBe(0);
+
+        const noBenchRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/usage?scopeType=org&range=14d',
+          headers: adminHeaders,
+        });
+        expect(noBenchRes.statusCode).toBe(200);
+        expect(noBenchRes.json().roi.seatBenchmarkUsdPerUser).toBe(0);
+        expect(noBenchRes.json().roi.equivalentSeatCostUsd).toBeNull();
+        expect(noBenchRes.json().roi.paygVsSeatsSavingsUsd).toBeNull();
+
+        // Enriched usage CSV export includes adoption and PAYG vs Seats columns
+        const usageCsv = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/usage/export.csv?scopeType=org&range=mtd',
+          headers: adminHeaders,
+        });
+        expect(usageCsv.statusCode).toBe(200);
+        expect(usageCsv.body).toContain('provisioned_users,active_users,adoption_pct');
+        expect(usageCsv.body).toContain('payg_vs_seats_usd');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('guards /api/v1/ops/test-webhook against SSRF and unconfigured channels', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+      const { app } = await buildApp({ sqlitePath: makeTempDb('agy-roi-webhook-') });
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+        const devHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:hannah.brooks@acme-fin.internal',
+        };
+
+        // Developer blocked by RBAC
+        const devBlocked = await app.inject({
+          method: 'POST',
+          url: '/api/v1/ops/test-webhook',
+          headers: devHeaders,
+          payload: { channel: 'slack' },
+        });
+        expect(devBlocked.statusCode).toBe(403);
+
+        // Unconfigured channel returns 400 WEBHOOK_NOT_CONFIGURED
+        const missing = await app.inject({
+          method: 'POST',
+          url: '/api/v1/ops/test-webhook',
+          headers: adminHeaders,
+          payload: { channel: 'slack' },
+        });
+        expect(missing.statusCode).toBe(400);
+        expect(missing.json().code).toBe('WEBHOOK_NOT_CONFIGURED');
+
+        // Metadata / private / non-HTTPS URLs rejected
+        const ssrfMetadata = await app.inject({
+          method: 'POST',
+          url: '/api/v1/ops/test-webhook',
+          headers: adminHeaders,
+          payload: {
+            channel: 'slack',
+            webhookUrl: 'http://169.254.169.254/latest/meta-data',
+          },
+        });
+        expect(ssrfMetadata.statusCode).toBe(400);
+
+        const ssrfLocalHttps = await app.inject({
+          method: 'POST',
+          url: '/api/v1/ops/test-webhook',
+          headers: adminHeaders,
+          payload: {
+            channel: 'teams',
+            webhookUrl: 'https://127.0.0.1/webhook',
+          },
+        });
+        expect(ssrfLocalHttps.statusCode).toBe(400);
+        expect(ssrfLocalHttps.json().code).toBe('UNSAFE_WEBHOOK_URL');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('supports role-scoped People CSV export, bulk alert ack-all with audit, and live top-up utilization context', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+      const { app } = await buildApp({ sqlitePath: makeTempDb('agy-roi-gaps-') });
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+        const tmHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:david.chen@acme-fin.internal',
+        };
+        const devHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:hannah.brooks@acme-fin.internal',
+        };
+
+        // People CSV export RBAC: developer -> 403, org_admin & team_manager -> 200 text/csv
+        const devCsv = await app.inject({
+          method: 'GET',
+          url: '/api/v1/users/export.csv',
+          headers: devHeaders,
+        });
+        expect(devCsv.statusCode).toBe(403);
+
+        const adminCsv = await app.inject({
+          method: 'GET',
+          url: '/api/v1/users/export.csv',
+          headers: adminHeaders,
+        });
+        expect(adminCsv.statusCode).toBe(200);
+        expect(adminCsv.headers['content-type']).toContain('text/csv');
+        expect(adminCsv.body).toContain('user_id,display_name,email,role,account_status');
+
+        const tmCsv = await app.inject({
+          method: 'GET',
+          url: '/api/v1/users/export.csv',
+          headers: tmHeaders,
+        });
+        expect(tmCsv.statusCode).toBe(200);
+        // David Chen (team-payments-core) sees Hannah (same team), not Marcus (another BU/team)
+        expect(tmCsv.body).toContain('hannah.brooks@acme-fin.internal');
+        expect(tmCsv.body).not.toContain('marcus.vance@acme-fin.internal');
+
+        // Pending top-ups include live scopeMonthlySpendUsd, scopeEffectiveLimitUsd, scopeUtilizationPct
+        const createTopup = await app.inject({
+          method: 'POST',
+          url: '/api/v1/topups',
+          headers: devHeaders,
+          payload: {
+            scopeType: 'user',
+            scopeId: SEED_USER_IDS.hannah,
+            requestedUsd: 50,
+            durationDays: 5,
+            justification: 'Sprint migration',
+          },
+        });
+        expect(createTopup.statusCode).toBe(201);
+
+        const topupsRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/topups?status=pending',
+          headers: adminHeaders,
+        });
+        expect(topupsRes.statusCode).toBe(200);
+        const pendingList = topupsRes.json().topups as Array<{
+          scopeId: string;
+          scopeMonthlySpendUsd?: number;
+          scopeEffectiveLimitUsd?: number;
+          scopeUtilizationPct?: number;
+        }>;
+        const hannahReq = pendingList.find((r) => r.scopeId === SEED_USER_IDS.hannah);
+        expect(hannahReq).toBeTruthy();
+        expect(typeof hannahReq?.scopeMonthlySpendUsd).toBe('number');
+        expect(typeof hannahReq?.scopeEffectiveLimitUsd).toBe('number');
+        expect(typeof hannahReq?.scopeUtilizationPct).toBe('number');
+
+        // Bulk alert acknowledge works and records alerts.ack_all audit entry when alerts exist
+        const alertsBefore = (
+          await app.inject({
+            method: 'GET',
+            url: '/api/v1/logs/alerts?acknowledged=false',
+            headers: adminHeaders,
+          })
+        ).json() as { alerts: Array<{ alertId: string }> };
+
+        const ackAllRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/logs/alerts/ack-all',
+          headers: adminHeaders,
+          payload: {},
+        });
+        expect(ackAllRes.statusCode).toBe(200);
+        expect(ackAllRes.json().acknowledgedCount).toBeGreaterThanOrEqual(alertsBefore.alerts.length);
+
+        const alertsAfter = (
+          await app.inject({
+            method: 'GET',
+            url: '/api/v1/logs/alerts?acknowledged=false',
+            headers: adminHeaders,
+          })
+        ).json() as { alerts: Array<{ alertId: string }> };
+        expect(alertsAfter.alerts.length).toBe(0);
+
+        if (alertsBefore.alerts.length > 0) {
+          const auditAfter = (
+            await app.inject({
+              method: 'GET',
+              url: '/api/v1/logs/admin?action=alerts.ack_all&limit=5',
+              headers: adminHeaders,
+            })
+          ).json() as { events: Array<{ action: string; actorEmail: string }> };
+          expect(
+            auditAfter.events.some(
+              (e) => e.action === 'alerts.ack_all' && e.actorEmail === 'priya.nair@acme-fin.internal',
+            ),
+          ).toBe(true);
+        }
+      } finally {
+        await app.close();
+      }
+    });
+  });
 });

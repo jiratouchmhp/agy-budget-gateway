@@ -6,7 +6,7 @@
  * ramp + restrained semantic accents, tabular numerals, zero gimmicky animations.
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   computeOhlcCandles,
   type ActivityEngagementSummary,
@@ -15,12 +15,13 @@ import {
   type DailyLedgerRow,
   type DailyUsagePoint,
   type ModelUsageRow,
+  type ReconciliationStatus,
   type TelemetrySourceHealth,
   type TelemetrySourceId,
   type TokenCostBreakdown,
   type TokenVelocitySummary,
 } from '@agy/shared';
-import { ChevronDown, ChevronRight, Zap } from 'lucide-react';
+import { ChevronDown, ChevronRight, Database, Zap } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import {
   formatCurrency as formatUsd,
@@ -47,10 +48,182 @@ function formatFullInt(n: number): string {
 
 const SOURCE_LABELS: Record<TelemetrySourceId, string> = {
   all: 'All Unified',
-  custom_logs: 'Custom Logs',
-  litellm: 'LiteLLM',
-  antigravity_direct: 'Direct WIF / Cloud ID',
+  custom_logs: 'Gateway Logs',
+  litellm: 'LiteLLM Native',
+  antigravity_direct: 'Direct Vertex PAYG',
 };
+
+// ---------------------------------------------------------------------------
+// 1b. TelemetryHealthPopover — Quiet 1-Button Source Health & Filter Popover
+// ---------------------------------------------------------------------------
+
+export function TelemetryHealthPopover({
+  activeSource,
+  onSelectSource,
+  sourceHealth = [],
+  customVsLitellmDriftPct,
+  reconciliationStatus,
+  onOpenTelemetrySettings,
+}: {
+  activeSource: TelemetrySourceId;
+  onSelectSource: (source: TelemetrySourceId) => void;
+  sourceHealth?: TelemetrySourceHealth[];
+  customVsLitellmDriftPct?: number | null;
+  reconciliationStatus?: ReconciliationStatus;
+  onOpenTelemetrySettings?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const degradedCount = sourceHealth.filter((s) => s.status === 'degraded').length;
+  const options: TelemetrySourceId[] = ['all', 'custom_logs', 'litellm', 'antigravity_direct'];
+  const byId = new Map(sourceHealth.map((h) => [h.source, h]));
+
+  return (
+    <div ref={ref} className="relative">
+      <button
+        type="button"
+        id="dashboard-telemetry-health-btn"
+        data-testid="dashboard-telemetry-health-btn"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="flex h-9 items-center gap-2 rounded-lg border border-line bg-card px-2.5 text-[12.5px] font-medium text-mid transition-colors hover:border-border-strong hover:text-ink"
+      >
+        <span
+          className={cn(
+            'size-2 rounded-full',
+            degradedCount > 0 ? 'bg-amber-500' : 'bg-positive',
+          )}
+        />
+        <span className="text-ink">
+          {activeSource === 'all' ? 'Unified PAYG' : SOURCE_LABELS[activeSource]}
+        </span>
+        <ChevronDown className="size-3.5 text-muted" strokeWidth={1.75} />
+      </button>
+
+      {open ? (
+        <div
+          role="dialog"
+          aria-label="Telemetry sources and data health"
+          className="absolute top-11 right-0 z-40 w-[330px] rounded-xl border border-line bg-card p-3.5 shadow-[var(--shadow-popover)]"
+        >
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-line">
+            <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-ink">
+              <Database className="size-3.5 text-plot" strokeWidth={1.75} />
+              Vertex AI PAYG Telemetry
+            </span>
+            {customVsLitellmDriftPct !== null && customVsLitellmDriftPct !== undefined ? (
+              <span
+                className={cn(
+                  'rounded px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold',
+                  Math.abs(customVsLitellmDriftPct) <= 2
+                    ? 'bg-positive-soft text-positive'
+                    : 'bg-status-alert-bg text-status-alert',
+                )}
+              >
+                Drift {customVsLitellmDriftPct > 0 ? '+' : ''}
+                {customVsLitellmDriftPct.toFixed(1)}%
+              </span>
+            ) : null}
+          </div>
+
+          <p className="mt-2 text-[11px] leading-relaxed text-muted">
+            Consolidated view combines Gateway and Direct Vertex AI PAYG traffic without double-counting.
+          </p>
+
+          <div className="mt-2.5 space-y-1">
+            {options.map((opt) => {
+              const h = opt === 'all' ? undefined : byId.get(opt);
+              const selected = activeSource === opt;
+              const dotClass =
+                opt === 'all'
+                  ? 'bg-blue-4'
+                  : h?.status === 'live'
+                    ? 'bg-positive'
+                    : h?.status === 'degraded'
+                      ? 'bg-amber-500'
+                      : 'bg-muted/40';
+              return (
+                <button
+                  key={opt}
+                  type="button"
+                  data-testid={`source-tab-${opt}`}
+                  onClick={() => {
+                    onSelectSource(opt);
+                    setOpen(false);
+                  }}
+                  className={cn(
+                    'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] transition-colors',
+                    selected ? 'bg-well font-semibold text-ink' : 'text-mid hover:bg-paper hover:text-ink',
+                  )}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span className={cn('size-2 shrink-0 rounded-full', dotClass)} />
+                    <span className="truncate">{SOURCE_LABELS[opt]}</span>
+                  </span>
+                  <span className="shrink-0 font-mono-tabular text-[11px] text-muted">
+                    {opt === 'all'
+                      ? 'Recommended'
+                      : h?.status === 'live'
+                        ? `${formatCompactNumber(h.totalTokens)} tok`
+                        : h?.status === 'degraded'
+                          ? 'Degraded'
+                          : 'Unconfigured'}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-2.5 flex items-center justify-between border-t border-line pt-2 text-[11px]">
+            <span className="text-muted">
+              GCP Billing:{' '}
+              <strong className="font-medium text-ink">
+                {reconciliationStatus === 'RECONCILED'
+                  ? 'Reconciled'
+                  : reconciliationStatus === 'RATE_DRIFT_REVIEW'
+                    ? 'Drift review'
+                    : reconciliationStatus === 'QUERY_FAILED'
+                      ? 'Query failed'
+                      : reconciliationStatus === 'PENDING_BILLING_EXPORT'
+                        ? 'Pending lag'
+                        : 'Not linked'}
+              </strong>
+            </span>
+            {onOpenTelemetrySettings ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenTelemetrySettings();
+                }}
+                className="font-medium text-plot hover:underline"
+              >
+                Configure →
+              </button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 // ---------------------------------------------------------------------------
 // 1. SourceHealthStrip — 3-Source Vertex AI PAYG Switcher + Drift Indicator

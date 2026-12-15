@@ -612,6 +612,7 @@ export const OpsSettingsSchema = z.object({
   allowPhase1StaticKeys: z.boolean().default(true),
   defaultUserMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   defaultUserDailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
+  seatBenchmarkUsdPerUser: z.number().min(0).max(1_000).optional(),
   bqBillingExportTable: z.string().nullable().default(null),
   bqAgyVertexDirectTable: z.string().nullable().optional().default(null),
   bqAgyVertexAuditTable: z.string().nullable().optional().default(null),
@@ -634,6 +635,7 @@ export const UpdateOpsSettingsInputSchema = z.object({
   allowPhase1StaticKeys: z.boolean().optional(),
   defaultUserMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   defaultUserDailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
+  seatBenchmarkUsdPerUser: z.number().min(0).max(1_000).optional(),
   bqBillingExportTable: OptionalNullableBigQueryTableSchema.optional(),
   bqAgyVertexDirectTable: OptionalNullableBigQueryTableSchema.optional(),
   bqAgyVertexAuditTable: OptionalNullableBigQueryTableSchema.optional(),
@@ -643,6 +645,11 @@ export const UpdateOpsSettingsInputSchema = z.object({
 export const TestTelemetrySourceInputSchema = z.object({
   source: ConcreteTelemetrySourceIdSchema,
   tableFqn: OptionalNullableBigQueryTableSchema.optional(),
+});
+
+export const TestWebhookInputSchema = z.object({
+  channel: z.enum(['slack', 'teams']),
+  webhookUrl: OptionalNullableUrlSchema.optional(),
 });
 
 export const RevokePhase1KeysInputSchema = z.object({

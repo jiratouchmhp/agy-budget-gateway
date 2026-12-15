@@ -8,7 +8,7 @@ interface CommandSearchModalProps {
   open: boolean;
   onClose: () => void;
   onSelectScope: (scopeType: ScopeType, scopeId: string) => void;
-  onJumpSection: (section: 'overview' | 'usage' | 'budgets' | 'gateway' | 'access') => void;
+  onJumpSection: (section: 'dashboard' | 'budgets' | 'gateway' | 'access') => void;
 }
 
 /**
@@ -269,8 +269,7 @@ export function CommandSearchModal({
               <div className="flex flex-wrap gap-1.5 px-2">
                 {(
                   [
-                    ['overview', 'Overview'],
-                    ['usage', 'Usage & FinOps'],
+                    ['dashboard', 'Dashboard & ROI'],
                     ['budgets', 'Budgets & People'],
                     ['gateway', 'Gateway & Models'],
                     ['access', 'Access & Audit'],

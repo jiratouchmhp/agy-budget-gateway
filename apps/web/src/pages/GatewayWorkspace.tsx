@@ -92,7 +92,7 @@ export function GatewayWorkspace({
                     : 'text-mid hover:text-ink',
                 )}
               >
-                {isLiveGateway ? 'Live Console' : 'Simulator'}
+                {isLiveGateway ? 'Test Console' : 'Simulator'}
               </button>
             ) : null}
             {canViewOps ? (
@@ -109,7 +109,7 @@ export function GatewayWorkspace({
                     : 'text-mid hover:text-ink',
                 )}
               >
-                Guardrails &amp; MDM
+                Guardrails &amp; Settings
               </button>
             ) : null}
           </div>

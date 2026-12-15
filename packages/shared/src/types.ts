@@ -461,6 +461,8 @@ export interface OpsSettings {
   defaultUserMonthlyUsdLimit?: number;
   /** Default daily USD cap applied to newly provisioned users. */
   defaultUserDailyUsdLimit?: number | null;
+  /** Configurable fixed-seat benchmark (USD / user / month) for PAYG vs seat ROI calculation. Set 0 to disable. */
+  seatBenchmarkUsdPerUser?: number;
   bqBillingExportTable: string | null;
   /** Primary Source 3 (Direct Vertex AI PAYG): Vertex AI Request-Response BigQuery logging table */
   bqAgyVertexDirectTable?: string | null;
@@ -485,6 +487,7 @@ export interface UpdateOpsSettingsInput {
   allowPhase1StaticKeys?: boolean;
   defaultUserMonthlyUsdLimit?: number;
   defaultUserDailyUsdLimit?: number | null;
+  seatBenchmarkUsdPerUser?: number;
   bqBillingExportTable?: string | null;
   bqAgyVertexDirectTable?: string | null;
   bqAgyVertexAuditTable?: string | null;
@@ -513,6 +516,10 @@ export interface TopUpRequest {
   expiresAt: string | null;
   /** Server-evaluated authorization flag indicating whether the signed-in actor can decide this request. */
   canDecide?: boolean;
+  /** Live spend & cap context of the target scope when viewing pending approvals. */
+  scopeMonthlySpendUsd?: number;
+  scopeEffectiveLimitUsd?: number;
+  scopeUtilizationPct?: number;
   createdAt: string;
 }
 
@@ -1409,6 +1416,12 @@ export interface ScopeUsageRow extends TokenCostBreakdown {
   tpmLimit?: number | null;
   rpmLimit?: number | null;
   maxParallelRequests?: number | null;
+  /** Management adoption & ROI rollup fields (populated for BU and Team rows). */
+  provisionedUsersCount?: number;
+  activeUsersCount?: number;
+  adoptionRatePct?: number;
+  avgSpendPerActiveUserUsd?: number;
+  paygVsSeatsSavingsUsd?: number | null;
 }
 
 export interface SurfaceUsageRow {
@@ -1562,14 +1575,48 @@ export interface TestTelemetrySourceResponse {
   message: string;
 }
 
+export interface TestWebhookInput {
+  channel: 'slack' | 'teams';
+  webhookUrl?: string | null;
+}
+
+export interface TestWebhookResponse {
+  ok: boolean;
+  channel: 'slack' | 'teams';
+  statusCode?: number;
+  message: string;
+}
+
+export interface RoiSummary {
+  cacheSavingsUsd: number;
+  downgradeSavingsUsd: number;
+  totalOptimizationSavingsUsd: number;
+  effectiveDiscountPct: number;
+  seatBenchmarkUsdPerUser: number;
+  equivalentSeatCostUsd: number | null;
+  paygVsSeatsSavingsUsd: number | null;
+  paygVsSeatsSavingsPct: number | null;
+  idleProvisionedUsersCount: number;
+  idleSeatWasteAvoidedUsd: number | null;
+  periodProrationFactor: number;
+}
+
+export interface ScopeBreadcrumbItem {
+  scopeType: ScopeType;
+  scopeId: string;
+  scopeName: string;
+}
+
 export interface TokenUsageAnalyticsResponse {
   generatedAt: string;
+  timezone?: string;
   source: 'bigquery' | 'sql';
   billingModel?: 'vertex_payg';
   activeSource?: TelemetrySourceId;
   sourceHealth?: TelemetrySourceHealth[];
   customVsLitellmDriftPct?: number | null;
   range: UsageTimeRange;
+  month?: string | null;
   sinceIso: string;
   scope: {
     scopeType: ScopeType;
@@ -1581,6 +1628,8 @@ export interface TokenUsageAnalyticsResponse {
     tpmLimit: number | null;
     rpmLimit: number | null;
     maxParallelRequests: number | null;
+    clamped?: boolean;
+    breadcrumbs?: ScopeBreadcrumbItem[];
   };
   filters: {
     provider: string;
@@ -1599,6 +1648,39 @@ export interface TokenUsageAnalyticsResponse {
     avgCostPerActiveUserUsd: number;
     frontierSharePct: number;
   };
+  roi?: RoiSummary;
+  adoption?: {
+    provisionedUsersCount: number;
+    activeUsersCount: number;
+    adoptionRatePct: number;
+    medianSpendPerActiveUserUsd: number;
+    avgSpendPerActiveUserUsd: number;
+    funnel: AdoptionFunnelStage[];
+    spendDistribution: SpendDistributionBucket[];
+  };
+  guardrails?: {
+    blockedCount: number;
+    downgradedCount: number;
+    nearCapCount: number;
+    pendingTopupsCount: number;
+  };
+  previousPeriod?: {
+    spendUsd: number;
+    requestCount: number;
+    cacheSavingsUsd: number;
+    activeUsers: number;
+    dailySeries: PreviousPeriodDailyPoint[];
+  };
+  pendingTopups?: TopUpRequest[];
+  recentAlerts?: BudgetAlertEvent[];
+  reconciliation?: {
+    status: ReconciliationStatus;
+    driftPct: number;
+    driftPctSigned: number | null;
+    error: string | null;
+    rows: BillingReconciliationRow[];
+  };
+  archivedTeamsSpendUsd?: number;
   forecast: SpendForecast;
   dailySeries: DailyUsagePoint[];
   byModel: ModelUsageRow[];

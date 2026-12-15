@@ -28,19 +28,14 @@ import { Sidebar, type AppMode, type PrimarySection } from './components/Sidebar
 import { AccessWorkspace, type AccessTab } from './pages/AccessWorkspace';
 import { AuthGatePage } from './pages/AuthGatePage';
 import { BudgetsWorkspace, type BudgetsTab } from './pages/BudgetsWorkspace';
+import { DashboardPage, type DashboardScopeSelection } from './pages/DashboardPage';
 import { DeveloperPortalPage } from './pages/DeveloperPortalPage';
 import { GatewayWorkspace, type GatewayTab } from './pages/GatewayWorkspace';
 import { OnboardingWizardPage } from './pages/OnboardingWizardPage';
-import { OverviewPage } from './pages/OverviewPage';
-import {
-  TokenAnalyticsPage,
-  type AnalyticsInitialScope,
-} from './pages/TokenAnalyticsPage';
 import { formatIdpProviderLabel } from './utils/format';
 
 const SECTION_TITLES: Record<PrimarySection, string> = {
-  overview: 'Overview',
-  usage: 'Usage',
+  dashboard: 'Dashboard',
   budgets: 'Budgets',
   gateway: 'Gateway',
   access: 'Access',
@@ -53,6 +48,7 @@ function readInitialRoute(): {
   gatewayTab: GatewayTab;
   accessTab: AccessTab;
   range: UsageTimeRange;
+  month: string | null;
   source: TelemetrySourceId;
   scopeType: ScopeType | null;
   scopeId: string | null;
@@ -76,6 +72,8 @@ function readInitialRoute(): {
     rawRange === 'last_month'
       ? rawRange
       : '14d';
+  const rawMonth = params.get('month') || '';
+  const month = /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : null;
   const rawSource = (params.get('source') || 'all').toLowerCase();
   const source: TelemetrySourceId =
     rawSource === 'all' ||
@@ -104,38 +102,38 @@ function readInitialRoute(): {
 
   const mode: AppMode = modeParam === 'portal' || rawTab === 'portal' ? 'portal' : 'admin';
 
-  // Support both new 5-tab URLs and legacy 9-tab bookmarks seamlessly
-  if (rawTab === 'usage' || rawTab === 'analytics') {
-    return { mode, section: 'usage', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
+  // Support both clean 4-tab URLs and legacy Overview/Usage/9-tab bookmarks seamlessly
+  if (rawTab === 'dashboard' || rawTab === 'overview' || rawTab === 'usage' || rawTab === 'analytics') {
+    return { mode, section: 'dashboard', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'budgets' || rawTab === 'hierarchy') {
     const bt: BudgetsTab = rawSub === 'people' || rawSub === 'approvals' ? rawSub : 'structure';
-    return { mode, section: 'budgets', budgetsTab: bt, gatewayTab: 'models', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'budgets', budgetsTab: bt, gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'people') {
-    return { mode, section: 'budgets', budgetsTab: 'people', gatewayTab: 'models', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'budgets', budgetsTab: 'people', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'topups' || rawTab === 'approvals') {
-    return { mode, section: 'budgets', budgetsTab: 'approvals', gatewayTab: 'models', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'budgets', budgetsTab: 'approvals', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'gateway' || rawTab === 'models') {
     const gt: GatewayTab = rawSub === 'console' || rawSub === 'ops' ? rawSub : 'models';
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: gt, accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: gt, accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'simulator' || rawTab === 'console') {
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'console', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'console', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'ops') {
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'ops', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'ops', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'access' || rawTab === 'identity') {
     const at: AccessTab = rawSub === 'audit' ? 'audit' : 'identity';
-    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: at, range, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: at, range, month, source, scopeType, scopeId, budgetsStatus };
   }
   if (rawTab === 'audit') {
-    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'audit', range, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'audit', range, month, source, scopeType, scopeId, budgetsStatus };
   }
-  return { mode, section: 'overview', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, source, scopeType, scopeId, budgetsStatus };
+  return { mode, section: 'dashboard', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
 }
 
 class WorkspaceErrorBoundary extends React.Component<
@@ -185,8 +183,9 @@ export function App() {
     'finops',
   );
   const [sharedRange, setSharedRange] = useState<UsageTimeRange>(initial.range);
+  const [sharedMonth, setSharedMonth] = useState<string | null>(initial.month);
   const [sharedSource, setSharedSource] = useState<TelemetrySourceId>(initial.source);
-  const [analyticsScope, setAnalyticsScope] = useState<AnalyticsInitialScope | null>(
+  const [dashboardScope, setDashboardScope] = useState<DashboardScopeSelection | null>(
     initial.scopeType && initial.scopeId
       ? { scopeType: initial.scopeType, scopeId: initial.scopeId }
       : null,
@@ -353,18 +352,24 @@ export function App() {
     url.searchParams.set('tab', effectiveMode === 'admin' ? activeSection : 'portal');
     url.searchParams.delete('view');
     if (effectiveMode === 'admin') {
-      if (activeSection === 'overview' || activeSection === 'usage') {
+      if (activeSection === 'dashboard') {
         url.searchParams.set('range', sharedRange);
         url.searchParams.set('source', sharedSource);
-        if (analyticsScope?.scopeType && analyticsScope?.scopeId) {
-          url.searchParams.set('scopeType', analyticsScope.scopeType);
-          url.searchParams.set('scopeId', analyticsScope.scopeId);
+        if (sharedMonth) {
+          url.searchParams.set('month', sharedMonth);
+        } else {
+          url.searchParams.delete('month');
+        }
+        if (dashboardScope?.scopeType && dashboardScope?.scopeId) {
+          url.searchParams.set('scopeType', dashboardScope.scopeType);
+          url.searchParams.set('scopeId', dashboardScope.scopeId);
         } else {
           url.searchParams.delete('scopeType');
           url.searchParams.delete('scopeId');
         }
       } else {
         url.searchParams.delete('range');
+        url.searchParams.delete('month');
         url.searchParams.delete('source');
         url.searchParams.delete('scopeType');
         url.searchParams.delete('scopeId');
@@ -397,8 +402,9 @@ export function App() {
     effectiveMode,
     activeSection,
     sharedRange,
+    sharedMonth,
     sharedSource,
-    analyticsScope,
+    dashboardScope,
     budgetsTab,
     budgetsStatusFilter,
     gatewayTab,
@@ -414,7 +420,7 @@ export function App() {
       setMode('portal');
     } else {
       setMode('admin');
-      setActiveSection('overview');
+      setActiveSection('dashboard');
     }
     await loadBootContext(false);
   }
@@ -437,7 +443,7 @@ export function App() {
     setOnboardingDismissed(false);
     setWizardForcedOpen(false);
     setMode('admin');
-    setActiveSection('overview');
+    setActiveSection('dashboard');
     await loadBootContext(false);
   }
 
@@ -445,7 +451,7 @@ export function App() {
     setOnboardingDismissed(true);
     setWizardForcedOpen(false);
     setMode('admin');
-    setActiveSection('overview');
+    setActiveSection('dashboard');
   }
 
   function handleOpenOnboarding() {
@@ -463,27 +469,25 @@ export function App() {
 
   function handleSelectSection(section: PrimarySection) {
     if (section !== 'budgets') setBudgetsStatusFilter('all');
-    if (section !== 'usage') setAnalyticsScope(null);
+    if (section !== 'dashboard') setDashboardScope(null);
     setMode('admin');
     setActiveSection(section);
   }
 
   function handleInspectScopeUsage(scopeType: ScopeType, scopeId: string) {
-    setAnalyticsScope({ scopeType, scopeId });
+    setDashboardScope({ scopeType, scopeId });
     setMode('admin');
-    setActiveSection('usage');
+    setActiveSection('dashboard');
   }
 
-  function handleOverviewNavigate(
-    section: 'usage' | 'budgets' | 'gateway' | 'access',
+  function handleDashboardNavigate(
+    section: 'budgets' | 'gateway' | 'access',
     opts?: {
       budgetsTab?: BudgetsTab;
       statusFilter?: 'all' | BudgetStatus;
       gatewayTab?: GatewayTab;
       accessTab?: AccessTab;
       auditPlane?: 'finops' | 'soc' | 'alerts' | 'admin';
-      scopeType?: ScopeType;
-      scopeId?: string;
     },
   ) {
     if (opts?.budgetsTab) setBudgetsTab(opts.budgetsTab);
@@ -491,9 +495,6 @@ export function App() {
     if (opts?.gatewayTab) setGatewayTab(opts.gatewayTab);
     if (opts?.accessTab) setAccessTab(opts.accessTab);
     if (opts?.auditPlane) setAuditInitialPlane(opts.auditPlane);
-    if (opts?.scopeType && opts?.scopeId) {
-      setAnalyticsScope({ scopeType: opts.scopeType, scopeId: opts.scopeId });
-    }
     setMode('admin');
     setActiveSection(section);
   }
@@ -635,33 +636,25 @@ export function App() {
                     initialWhoAmI={whoAmI}
                     onEnrolled={() => loadBootContext(false)}
                   />
-                ) : activeSection === 'overview' ? (
-                  <OverviewPage
+                ) : activeSection === 'dashboard' ? (
+                  <DashboardPage
                     capabilities={capabilities}
                     approverEmail={whoAmI?.user?.email}
                     userRole={userRole}
                     userTeamId={userTeamId}
                     isOrgAdmin={isOrgAdmin}
                     onboardingCompleted={onboardingCompleted}
+                    initialScope={dashboardScope}
+                    onScopeChange={setDashboardScope}
                     range={sharedRange}
                     onRangeChange={setSharedRange}
+                    month={sharedMonth}
+                    onMonthChange={setSharedMonth}
                     telemetrySource={sharedSource}
                     onTelemetrySourceChange={setSharedSource}
-                    onNavigate={handleOverviewNavigate}
-                    onOpenPortal={() => setMode('portal')}
+                    onNavigate={handleDashboardNavigate}
                     onOpenOnboarding={handleOpenOnboarding}
                     onPendingTopupsChange={setPendingTopupsCount}
-                  />
-                ) : activeSection === 'usage' ? (
-                  <TokenAnalyticsPage
-                    capabilities={capabilities}
-                    userRole={userRole}
-                    userTeamId={userTeamId}
-                    initialScope={analyticsScope}
-                    range={sharedRange}
-                    onRangeChange={setSharedRange}
-                    telemetrySource={sharedSource}
-                    onTelemetrySourceChange={setSharedSource}
                   />
                 ) : activeSection === 'budgets' ? (
                   <BudgetsWorkspace

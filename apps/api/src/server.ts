@@ -178,6 +178,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     (pathname === '/api/v1/overview' ||
       pathname === '/api/v1/hierarchy' ||
       pathname === '/api/v1/users' ||
+      pathname === '/api/v1/users/export.csv' ||
       pathname.startsWith('/api/v1/logs/finops') ||
       pathname.startsWith('/api/v1/logs/alerts') ||
       pathname.startsWith('/api/v1/logs/traces/'))
@@ -192,6 +193,7 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     pathname === '/api/v1/identity/config' ||
     pathname.startsWith('/api/v1/identity/mappings') ||
     pathname === '/api/v1/ops/settings' ||
+    pathname === '/api/v1/ops/test-webhook' ||
     pathname === '/api/v1/ops/revoke-phase1-keys' ||
     pathname.startsWith('/api/v1/hierarchy/orgs') ||
     pathname.startsWith('/api/v1/hierarchy/bus')
@@ -214,7 +216,10 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   ) {
     return ['org_admin', 'bu_admin', 'team_manager'];
   }
-  if (/^\/api\/v1\/logs\/alerts\/[^/]+\/ack$/.test(pathname)) {
+  if (
+    /^\/api\/v1\/logs\/alerts\/[^/]+\/ack$/.test(pathname) ||
+    pathname === '/api/v1/logs/alerts/ack-all'
+  ) {
     return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'];
   }
   return null;

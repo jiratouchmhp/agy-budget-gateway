@@ -11,7 +11,12 @@ import {
   type TraceSpan,
   type User,
 } from '@agy/shared';
-import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
+import {
+  getAuthenticatedUser,
+  parseOrReply,
+  recordAdminAudit,
+  type AppServices,
+} from './context.js';
 
 const AlertsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).default(50),
@@ -446,4 +451,34 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       return updated;
     },
   );
+
+  // Bulk-acknowledge all unacknowledged budget alerts visible to the caller's RBAC scope
+  app.post('/api/v1/logs/alerts/ack-all', async (req) => {
+    const authUser = getAuthenticatedUser(req);
+    const visible = await listMergedBudgetAlerts(services, {
+      limit: 500,
+      acknowledged: false,
+      authUser,
+    });
+    const alertIds = visible.alerts.map((a) => a.alertId);
+    if (alertIds.length === 0) {
+      return { acknowledgedCount: 0 };
+    }
+    const [sqlCount] = await Promise.all([
+      services.repo.acknowledgeBudgetAlertsByIds(alertIds),
+      Promise.all(alertIds.map((id) => services.budgetEngine.acknowledgeRedisAlert(id))),
+    ]);
+    await recordAdminAudit(services, req, {
+      action: 'alerts.ack_all',
+      targetType: 'budget_alerts',
+      targetId: authUser?.role === 'team_manager'
+        ? `team:${authUser.teamId}`
+        : authUser?.role === 'bu_admin'
+          ? `bu:${authUser.buId}`
+          : 'org',
+      summary: `Acknowledged ${alertIds.length} budget threshold alert(s)`,
+      after: { acknowledgedCount: Math.max(sqlCount, alertIds.length) },
+    });
+    return { acknowledgedCount: Math.max(sqlCount, alertIds.length) };
+  });
 }
