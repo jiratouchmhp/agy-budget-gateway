@@ -154,6 +154,44 @@ export interface UsageAnalyticsBucketRow {
   authMethod?: 'gateway_key' | 'cloud_identity' | 'wif';
 }
 
+export interface EfficiencySignalRow {
+  servedModel: string;
+  requestedModel: string;
+  requestCount: number;
+  over100kRequests: number;
+  over100kUsd: number;
+  over200kRequests: number;
+  over200kUsd: number;
+  over272kRequests: number;
+  over272kUsd: number;
+  status400Count: number;
+  status403Count: number;
+  status429Count: number;
+  status499Count: number;
+  status5xxCount: number;
+  totalInputTokens: number;
+}
+
+export interface RawRunawayBurstRow {
+  userId: string;
+  userEmail: string;
+  buId: string;
+  teamId: string;
+  hourIso: string;
+  requestCount: number;
+  spendUsd: number;
+  avgInputTokens: number;
+  errorCount: number;
+  topModel: string;
+  sampleTraceId: string | null;
+}
+
+export interface RunawayBurstThresholdOptions {
+  minHourlyUsd: number;
+  minHourlyRequests: number;
+  limit?: number;
+}
+
 export interface ControlPlaneRepository {
   readonly driver: 'sqlite' | 'postgres';
   init(): Promise<void>;
@@ -319,6 +357,11 @@ export interface ControlPlaneRepository {
   getModelSpendBreakdown(monthStartIso: string): Promise<ModelSpendAggregateRow[]>;
   getUsageAnalyticsBuckets(filter: UsageAnalyticsFilter): Promise<UsageAnalyticsBucketRow[]>;
   getHourlyDemandSeries(filter: UsageAnalyticsFilter): Promise<HourlyDemandPoint[]>;
+  getEfficiencyAndFrictionSignals(filter: UsageAnalyticsFilter): Promise<EfficiencySignalRow[]>;
+  getRunawayBurstOutliers(
+    filter: UsageAnalyticsFilter,
+    thresholds: RunawayBurstThresholdOptions,
+  ): Promise<RawRunawayBurstRow[]>;
 
   // Plane B SOC Audit Events
   insertSocAuditEvent(event: SocAuditEvent): Promise<void>;
@@ -583,6 +626,18 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.seat_benchmark_usd_per_user === undefined || r.seat_benchmark_usd_per_user === null
         ? 30
         : toNum(r.seat_benchmark_usd_per_user, 30),
+    cacheTargetPct:
+      r.cache_target_pct === undefined || r.cache_target_pct === null
+        ? 70
+        : Math.round(toNum(r.cache_target_pct, 70)),
+    runawayHourlyUsdThreshold:
+      r.runaway_hourly_usd === undefined || r.runaway_hourly_usd === null
+        ? 15
+        : toNum(r.runaway_hourly_usd, 15),
+    runawayHourlyReqThreshold:
+      r.runaway_hourly_req === undefined || r.runaway_hourly_req === null
+        ? 30
+        : Math.round(toNum(r.runaway_hourly_req, 30)),
     bqBillingExportTable: toNullStr(r.bq_billing_export_table),
     bqAgyVertexDirectTable: toNullStr(r.bq_agy_vertex_direct_table),
     bqAgyVertexAuditTable: toNullStr(r.bq_agy_vertex_audit_table),
@@ -1087,6 +1142,21 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!opsCols.some((c) => toStr(c.name) === 'seat_benchmark_usd_per_user')) {
       this.db.exec(
         'ALTER TABLE ops_settings ADD COLUMN seat_benchmark_usd_per_user REAL NOT NULL DEFAULT 30;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'cache_target_pct')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN cache_target_pct INTEGER NOT NULL DEFAULT 70;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'runaway_hourly_usd')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN runaway_hourly_usd REAL NOT NULL DEFAULT 15;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'runaway_hourly_req')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN runaway_hourly_req INTEGER NOT NULL DEFAULT 30;',
       );
     }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
@@ -1839,6 +1909,18 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.seatBenchmarkUsdPerUser !== undefined
           ? input.seatBenchmarkUsdPerUser
           : (current.seatBenchmarkUsdPerUser ?? 30),
+      cacheTargetPct:
+        input.cacheTargetPct !== undefined
+          ? input.cacheTargetPct
+          : (current.cacheTargetPct ?? 70),
+      runawayHourlyUsdThreshold:
+        input.runawayHourlyUsdThreshold !== undefined
+          ? input.runawayHourlyUsdThreshold
+          : (current.runawayHourlyUsdThreshold ?? 15),
+      runawayHourlyReqThreshold:
+        input.runawayHourlyReqThreshold !== undefined
+          ? input.runawayHourlyReqThreshold
+          : (current.runawayHourlyReqThreshold ?? 30),
       bqBillingExportTable:
         input.bqBillingExportTable !== undefined
           ? input.bqBillingExportTable
@@ -1863,9 +1945,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            default_reset_timezone, gateway_public_host, control_plane_host,
            prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
            default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
+           cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
            bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
            updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -1882,6 +1965,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            default_user_monthly_usd_limit = excluded.default_user_monthly_usd_limit,
            default_user_daily_usd_limit = excluded.default_user_daily_usd_limit,
            seat_benchmark_usd_per_user = excluded.seat_benchmark_usd_per_user,
+           cache_target_pct = excluded.cache_target_pct,
+           runaway_hourly_usd = excluded.runaway_hourly_usd,
+           runaway_hourly_req = excluded.runaway_hourly_req,
            bq_billing_export_table = excluded.bq_billing_export_table,
            bq_agy_vertex_direct_table = excluded.bq_agy_vertex_direct_table,
            bq_agy_vertex_audit_table = excluded.bq_agy_vertex_audit_table,
@@ -1904,6 +1990,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.defaultUserMonthlyUsdLimit ?? 100,
         next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
         next.seatBenchmarkUsdPerUser ?? 30,
+        next.cacheTargetPct ?? 70,
+        next.runawayHourlyUsdThreshold ?? 15,
+        next.runawayHourlyReqThreshold ?? 30,
         next.bqBillingExportTable,
         next.bqAgyVertexDirectTable ?? null,
         next.bqAgyVertexAuditTable ?? null,
@@ -2795,6 +2884,148 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       totalLatencyMs: toNum(r.total_latency_ms),
       telemetrySource: 'custom_logs' as const,
       authMethod: 'gateway_key' as const,
+    }));
+  }
+
+  public async getEfficiencyAndFrictionSignals(
+    filter: UsageAnalyticsFilter,
+  ): Promise<EfficiencySignalRow[]> {
+    const clauses: string[] = ['event_ts >= ?'];
+    const args: Array<string | number> = [filter.sinceIso];
+    if (filter.orgId) {
+      clauses.push('org_id = ?');
+      args.push(filter.orgId);
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = ?');
+      args.push(filter.buId);
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = ?');
+      args.push(filter.teamId);
+    }
+    if (filter.userId) {
+      clauses.push('user_id = ?');
+      args.push(filter.userId);
+    }
+    if (filter.modelId) {
+      clauses.push('(served_model = ? OR requested_model = ?)');
+      args.push(filter.modelId, filter.modelId);
+    }
+    if (filter.clientSurface) {
+      clauses.push('client_surface = ?');
+      args.push(filter.clientSurface);
+    }
+
+    const rows = this.conn()
+      .prepare(
+        `SELECT served_model, requested_model,
+                COUNT(*) AS req_count,
+                SUM(CASE WHEN COALESCE(input_tokens, 0) > 100000 THEN 1 ELSE 0 END) AS over_100k_reqs,
+                SUM(CASE WHEN COALESCE(input_tokens, 0) > 100000 THEN COALESCE(estimated_usd, 0) ELSE 0 END) AS over_100k_usd,
+                SUM(CASE WHEN COALESCE(input_tokens, 0) > 200000 THEN 1 ELSE 0 END) AS over_200k_reqs,
+                SUM(CASE WHEN COALESCE(input_tokens, 0) > 200000 THEN COALESCE(estimated_usd, 0) ELSE 0 END) AS over_200k_usd,
+                SUM(CASE WHEN COALESCE(input_tokens, 0) > 272000 THEN 1 ELSE 0 END) AS over_272k_reqs,
+                SUM(CASE WHEN COALESCE(input_tokens, 0) > 272000 THEN COALESCE(estimated_usd, 0) ELSE 0 END) AS over_272k_usd,
+                SUM(CASE WHEN COALESCE(http_status, 200) = 400 THEN 1 ELSE 0 END) AS s400,
+                SUM(CASE WHEN COALESCE(http_status, 200) = 403 THEN 1 ELSE 0 END) AS s403,
+                SUM(CASE WHEN COALESCE(http_status, 200) = 429 OR budget_action = 'BLOCK' THEN 1 ELSE 0 END) AS s429,
+                SUM(CASE WHEN COALESCE(http_status, 200) = 499 THEN 1 ELSE 0 END) AS s499,
+                SUM(CASE WHEN COALESCE(http_status, 200) >= 500 THEN 1 ELSE 0 END) AS s5xx,
+                COALESCE(SUM(input_tokens), 0) AS total_input_tokens
+         FROM finops_events
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY served_model, requested_model`,
+      )
+      .all(...args) as SqlRow[];
+
+    return rows.map((r) => ({
+      servedModel: toStr(r.served_model),
+      requestedModel: toStr(r.requested_model),
+      requestCount: Math.round(toNum(r.req_count)),
+      over100kRequests: Math.round(toNum(r.over_100k_reqs)),
+      over100kUsd: toNum(r.over_100k_usd),
+      over200kRequests: Math.round(toNum(r.over_200k_reqs)),
+      over200kUsd: toNum(r.over_200k_usd),
+      over272kRequests: Math.round(toNum(r.over_272k_reqs)),
+      over272kUsd: toNum(r.over_272k_usd),
+      status400Count: Math.round(toNum(r.s400)),
+      status403Count: Math.round(toNum(r.s403)),
+      status429Count: Math.round(toNum(r.s429)),
+      status499Count: Math.round(toNum(r.s499)),
+      status5xxCount: Math.round(toNum(r.s5xx)),
+      totalInputTokens: Math.round(toNum(r.total_input_tokens)),
+    }));
+  }
+
+  public async getRunawayBurstOutliers(
+    filter: UsageAnalyticsFilter,
+    thresholds: RunawayBurstThresholdOptions,
+  ): Promise<RawRunawayBurstRow[]> {
+    const clauses: string[] = ['event_ts >= ?'];
+    const args: Array<string | number> = [filter.sinceIso];
+    if (filter.orgId) {
+      clauses.push('org_id = ?');
+      args.push(filter.orgId);
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = ?');
+      args.push(filter.buId);
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = ?');
+      args.push(filter.teamId);
+    }
+    if (filter.userId) {
+      clauses.push('user_id = ?');
+      args.push(filter.userId);
+    }
+    if (filter.modelId) {
+      clauses.push('(served_model = ? OR requested_model = ?)');
+      args.push(filter.modelId, filter.modelId);
+    }
+    if (filter.clientSurface) {
+      clauses.push('client_surface = ?');
+      args.push(filter.clientSurface);
+    }
+
+    const limit = Math.max(1, Math.min(50, Math.floor(thresholds.limit ?? 20)));
+    args.push(thresholds.minHourlyUsd, thresholds.minHourlyRequests, limit);
+
+    const rows = this.conn()
+      .prepare(
+        `SELECT substr(event_ts, 1, 13) || ':00:00Z' AS hour_iso,
+                user_id, user_email, bu_id, team_id,
+                COUNT(*) AS req_count,
+                COALESCE(SUM(estimated_usd), 0) AS spend_usd,
+                COALESCE(AVG(input_tokens), 0) AS avg_input_tokens,
+                SUM(CASE WHEN COALESCE(http_status, 200) >= 400 THEN 1 ELSE 0 END) AS error_count,
+                MAX(served_model) AS top_model,
+                MAX(NULLIF(trace_id, '')) AS sample_trace_id
+         FROM finops_events
+         WHERE ${clauses.join(' AND ')}
+         GROUP BY 1, user_id, user_email, bu_id, team_id
+         HAVING COALESCE(SUM(estimated_usd), 0) >= ?
+             OR COUNT(*) >= ?
+             OR (COALESCE(AVG(input_tokens), 0) >= 120000 AND COUNT(*) >= 5)
+             OR SUM(CASE WHEN COALESCE(http_status, 200) >= 400 THEN 1 ELSE 0 END) >= 15
+         ORDER BY spend_usd DESC, req_count DESC
+         LIMIT ?`,
+      )
+      .all(...args) as SqlRow[];
+
+    return rows.map((r) => ({
+      userId: toStr(r.user_id),
+      userEmail: toStr(r.user_email),
+      buId: toStr(r.bu_id),
+      teamId: toStr(r.team_id),
+      hourIso: toStr(r.hour_iso),
+      requestCount: Math.round(toNum(r.req_count)),
+      spendUsd: Number(toNum(r.spend_usd).toFixed(4)),
+      avgInputTokens: Math.round(toNum(r.avg_input_tokens)),
+      errorCount: Math.round(toNum(r.error_count)),
+      topModel: toStr(r.top_model),
+      sampleTraceId: toNullStr(r.sample_trace_id),
     }));
   }
 

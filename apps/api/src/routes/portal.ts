@@ -5,6 +5,11 @@ import {
   IssueKeyInputSchema,
   SelfEnrollInputSchema,
   TokenExchangeInputSchema,
+  buildDeveloperCoachingSummary,
+  computeCostBreakdown,
+  getDefaultModelPricing,
+  resolveModelAlias,
+  type DeveloperCoachingSummary,
   type IssueKeyResponse,
   type PortalWhoAmIResponse,
   type ResolvedUserHierarchy,
@@ -12,6 +17,12 @@ import {
   type TokenExchangeResponse,
   type User,
 } from '@agy/shared';
+import {
+  getDateKeyInTz,
+  getMonthStartIsoInTz,
+  getUtcDateKey,
+  normalizeTimeZone,
+} from '../services/budgetEngine.js';
 import {
   buildHierarchyTree,
   getAuthenticatedSource,
@@ -328,14 +339,181 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         return reply.code(404).send({ error: 'Developer hierarchy scope not found', code: 'USER_NOT_FOUND' });
       }
 
-      const [userScopeSnaps, userPolicy, keys, recentTopups] = await Promise.all([
+      const [userScopeSnaps, userPolicy, keys, recentTopups, models] = await Promise.all([
         services.budgetEngine.getUserScopeSnapshots(targetUser),
         services.repo.getBudgetPolicy('user', targetUser.userId),
         services.repo.listIssuedKeys({ userId: targetUser.userId }),
         services.repo.listTopUpRequests({ requesterUserId: targetUser.userId }),
+        services.repo.listModels(),
       ]);
 
+      // Compute effective allowed models via strict intersection: Org ∩ BU ∩ Team ∩ User
+      const allowLists = [
+        orgNode.policy.allowedModelIds,
+        buNode.policy.allowedModelIds,
+        teamNode.policy.allowedModelIds,
+        userPolicy?.allowedModelIds,
+      ];
+      let effectiveAllowedSet: Set<string> | null = null;
+      for (const rawList of allowLists) {
+        if (!Array.isArray(rawList) || rawList.length === 0) continue;
+        const norm = new Set(rawList.map((id) => resolveModelAlias(id.trim())).filter(Boolean));
+        if (norm.size === 0) continue;
+        if (effectiveAllowedSet === null) {
+          effectiveAllowedSet = norm;
+        } else {
+          const prevSet: Set<string> = effectiveAllowedSet;
+          const next = new Set<string>();
+          for (const id of prevSet) {
+            if (norm.has(id)) next.add(id);
+          }
+          effectiveAllowedSet = next;
+        }
+      }
+      const effectiveAllowedModels = models
+        .filter(
+          (m) =>
+            m.enabled &&
+            (effectiveAllowedSet === null ||
+              effectiveAllowedSet.has(resolveModelAlias(m.modelId))),
+        )
+        .map((m) => ({
+          modelId: m.modelId,
+          displayName: m.displayName,
+          provider: m.provider,
+          tier: m.tier,
+        }));
+
       const now = new Date();
+      const tz = normalizeTimeZone(opsSettings.defaultResetTimezone);
+      const todayKey = getDateKeyInTz(now, tz);
+      const [ty, tm, td] = todayKey.split('-').map(Number);
+      const daysInMonth = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+      const monthStartIso = getMonthStartIsoInTz(now, tz);
+      const fourteenDaysAgoDate = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - 13)));
+      const fourteenDaysAgoIso = `${fourteenDaysAgoDate}T00:00:00.000Z`;
+      const coachingSinceIso = [monthStartIso, fourteenDaysAgoIso].sort()[0];
+      const useBq = services.bqTelemetry.isFinOpsEnabled;
+
+      const [userBuckets, teamBuckets, userSignals] = await Promise.all([
+        (useBq
+          ? services.bqTelemetry
+              .getUsageAnalyticsBuckets({ userId: targetUser.userId, sinceIso: coachingSinceIso }, tz)
+              .catch(() => [])
+          : services.repo.getUsageAnalyticsBuckets({
+              userId: targetUser.userId,
+              sinceIso: coachingSinceIso,
+            })),
+        (useBq
+          ? services.bqTelemetry
+              .getUsageAnalyticsBuckets({ teamId: targetUser.teamId, sinceIso: monthStartIso }, tz)
+              .catch(() => [])
+          : services.repo.getUsageAnalyticsBuckets({
+              teamId: targetUser.teamId,
+              sinceIso: monthStartIso,
+            })),
+        (useBq
+          ? services.bqTelemetry
+              .getEfficiencyAndFrictionSignals({ userId: targetUser.userId, sinceIso: monthStartIso })
+              .catch(() => [])
+          : services.repo.getEfficiencyAndFrictionSignals({
+              userId: targetUser.userId,
+              sinceIso: monthStartIso,
+            })),
+      ]);
+
+      const catalogById = new Map(models.map((m) => [resolveModelAlias(m.modelId), m]));
+      const monthStartDate = monthStartIso.slice(0, 10);
+      const burnDayKeys: string[] = [];
+      for (let i = 13; i >= 0; i -= 1) {
+        burnDayKeys.push(getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - i))));
+      }
+      const dailyBurnMap = new Map(burnDayKeys.map((dk) => [dk, { spendUsd: 0, requests: 0 }]));
+
+      let personalInputTok = 0;
+      let personalCachedTok = 0;
+      let personalOutputCostUsd = 0;
+      let personalThinkingCostUsd = 0;
+      let personalReqsMtd = 0;
+      let personalSpendMtd = 0;
+      const personalModelMap = new Map<string, { spendUsd: number; requests: number }>();
+
+      for (const b of userBuckets) {
+        const resolved = resolveModelAlias(b.servedModel);
+        const bd = computeCostBreakdown({
+          modelId: resolved,
+          inputTokens: b.inputTokens,
+          cachedTokens: b.cachedInputTokens,
+          outputTokens: b.outputTokens,
+          thinkingTokens: b.thinkingTokens,
+          pricingEntry: catalogById.get(resolved),
+        });
+        const usd = b.estimatedUsd > 0 ? b.estimatedUsd : bd.costUsd;
+
+        const dayCell = dailyBurnMap.get(b.usageDate);
+        if (dayCell) {
+          dayCell.spendUsd += usd;
+          dayCell.requests += b.requestCount;
+        }
+        if (b.usageDate >= monthStartDate) {
+          personalInputTok += bd.billableInputTokens + bd.cachedInputTokens;
+          personalCachedTok += bd.cachedInputTokens;
+          const scale = usd > 0 && bd.costUsd > 0 ? usd / bd.costUsd : 1;
+          personalOutputCostUsd += bd.outputCostUsd * scale;
+          personalThinkingCostUsd += bd.thinkingCostUsd * scale;
+          personalReqsMtd += b.requestCount;
+          personalSpendMtd += usd;
+          const mp = personalModelMap.get(resolved) ?? { spendUsd: 0, requests: 0 };
+          mp.spendUsd += usd;
+          mp.requests += b.requestCount;
+          personalModelMap.set(resolved, mp);
+        }
+      }
+
+      let teamIn = 0;
+      let teamCached = 0;
+      for (const tb of teamBuckets) {
+        teamIn += tb.inputTokens;
+        teamCached += tb.cachedInputTokens;
+      }
+      const teamAvgCacheHitPct = teamIn > 0 ? (teamCached / teamIn) * 100 : null;
+      const personalCacheHitRatePct =
+        personalInputTok > 0 ? (personalCachedTok / personalInputTok) * 100 : 0;
+      const personalOutThinkUsd = personalOutputCostUsd + personalThinkingCostUsd;
+      const thinkingCostSharePct =
+        personalOutThinkUsd > 0 ? (personalThinkingCostUsd / personalOutThinkUsd) * 100 : 0;
+
+      let longContextRequests = 0;
+      for (const sig of userSignals) {
+        const resolved = resolveModelAlias(sig.servedModel);
+        const pricing = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
+        if (pricing && pricing.longContextMultiplier > 1.0 && pricing.longContextThreshold > 0) {
+          longContextRequests +=
+            pricing.longContextThreshold <= 100_000
+              ? sig.over100kRequests
+              : pricing.longContextThreshold <= 200_000
+                ? sig.over200kRequests
+                : sig.over272kRequests;
+        }
+      }
+
+      const topModels = Array.from(personalModelMap.entries())
+        .sort((a, b) => b[1].spendUsd - a[1].spendUsd)
+        .slice(0, 3)
+        .map(([mId, v]) => {
+          const entry = catalogById.get(mId) ?? getDefaultModelPricing(mId);
+          return {
+            modelId: mId,
+            displayName: entry?.displayName ?? mId,
+            provider: entry?.provider ?? 'google',
+            spendUsd: Number(v.spendUsd.toFixed(4)),
+            spendSharePct:
+              personalSpendMtd > 0 ? Number(((v.spendUsd / personalSpendMtd) * 100).toFixed(1)) : 0,
+            requestSharePct:
+              personalReqsMtd > 0 ? Number(((v.requests / personalReqsMtd) * 100).toFixed(1)) : 0,
+            requests: v.requests,
+          };
+        });
       const userMonthlySnap = userScopeSnaps.find((s) => s.scope === 'user_monthly');
       const userDailySnap = userScopeSnaps.find((s) => s.scope === 'user_daily');
       const fallbackPolicy = {
@@ -395,6 +573,27 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       const gwHost = opsSettings.gatewayPublicHost;
       const cpHost = opsSettings.controlPlaneHost;
 
+      const coaching: DeveloperCoachingSummary = buildDeveloperCoachingSummary({
+        mtdSpendUsd: Math.max(monthlySpendUsd, personalSpendMtd),
+        effectiveLimitUsd,
+        monthlyUncapped: Boolean(effectivePol.monthlyUncapped),
+        downgradePct: effectivePol.downgradePct,
+        hardStopPct: effectivePol.hardStopPct,
+        daysElapsed: Math.max(0.5, (now.getTime() - Date.parse(monthStartIso)) / 86_400_000),
+        daysInMonth,
+        todayKey,
+        personalCacheHitRatePct,
+        teamAvgCacheHitPct,
+        thinkingCostSharePct,
+        longContextRequests,
+        totalRequests: personalReqsMtd,
+        dailyBurn14d: burnDayKeys.map((dk) => {
+          const c = dailyBurnMap.get(dk)!;
+          return { date: dk, spendUsd: Number(c.spendUsd.toFixed(4)), requests: c.requests };
+        }),
+        topModels,
+      });
+
       return {
         user: userNode,
         team: {
@@ -426,6 +625,8 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         controlPlaneHost: cpHost,
         allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
         mtlsEnabled: services.config.mtlsEnabled,
+        effectiveAllowedModels,
+        coaching,
         keys,
         recentTopups,
         setupSnippets: {

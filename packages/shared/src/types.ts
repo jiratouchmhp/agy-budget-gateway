@@ -466,6 +466,12 @@ export interface OpsSettings {
   defaultUserDailyUsdLimit?: number | null;
   /** Configurable fixed-seat benchmark (USD / user / month) for PAYG vs seat ROI calculation. Set 0 to disable. */
   seatBenchmarkUsdPerUser?: number;
+  /** Target prompt cache hit rate (%) used to quantify missed prompt cache savings in FinOps Efficiency diagnostics. */
+  cacheTargetPct?: number;
+  /** Hourly single-user USD threshold that flags a potential runaway agentic loop. */
+  runawayHourlyUsdThreshold?: number;
+  /** Hourly single-user request count threshold that flags a potential runaway agentic loop. */
+  runawayHourlyReqThreshold?: number;
   bqBillingExportTable: string | null;
   /** Primary Source 3 (Direct Vertex AI PAYG): Vertex AI Request-Response BigQuery logging table */
   bqAgyVertexDirectTable?: string | null;
@@ -491,6 +497,9 @@ export interface UpdateOpsSettingsInput {
   defaultUserMonthlyUsdLimit?: number;
   defaultUserDailyUsdLimit?: number | null;
   seatBenchmarkUsdPerUser?: number;
+  cacheTargetPct?: number;
+  runawayHourlyUsdThreshold?: number;
+  runawayHourlyReqThreshold?: number;
   bqBillingExportTable?: string | null;
   bqAgyVertexDirectTable?: string | null;
   bqAgyVertexAuditTable?: string | null;
@@ -1791,4 +1800,424 @@ export interface TokenUsageAnalyticsResponse {
   engagement?: ActivityEngagementSummary;
   dailyLedger?: DailyLedgerRow[];
   authMethodBreakdown?: AuthMethodBreakdownRow[];
+}
+
+// ---------------------------------------------------------------------------
+// (j) FinOps for AI Coding Tools: Efficiency, What-If, Chargeback & FOCUS 1.2
+// ---------------------------------------------------------------------------
+
+export type EffortTier = 'low' | 'medium' | 'high' | 'xhigh' | 'default';
+
+export interface EffortTierRow {
+  tier: EffortTier;
+  label: string;
+  requestCount: number;
+  totalTokens: number;
+  thinkingTokens: number;
+  totalUsd: number;
+  sharePct: number;
+}
+
+export interface ModelEfficiencyRow {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  requestCount: number;
+  requestSharePct: number;
+  totalUsd: number;
+  spendSharePct: number;
+  /** Spend share divided by request share (>2.0 highlights expensive frontier over-provisioning). */
+  spendToVolumeRatio: number;
+  totalTokens: number;
+  effectiveUsdPer1mTokens: number;
+  cacheHitRatePct: number;
+  missedCacheSavingsUsd: number;
+  thinkingTokens: number;
+  thinkingCostUsd: number;
+  thinkingCostSharePct: number;
+  thinkingToOutputRatio: number;
+  avgInputTokens: number;
+  longContextRequests: number;
+  longContextCostUsd: number;
+}
+
+export interface UnitEconomicsDailyPoint {
+  date: string;
+  usdPer1mTokens: number;
+  cacheHitRatePct: number;
+  thinkingCostSharePct: number;
+  usdPerActiveDev: number;
+  usdPerRequest: number;
+  activeUsers: number;
+  totalUsd: number;
+  totalTokens: number;
+  requests: number;
+}
+
+export interface ParetoCurvePoint {
+  userPct: number;
+  spendPct: number;
+}
+
+export interface SpendConcentrationSummary {
+  activeUsersCount: number;
+  top10PctUserCount: number;
+  top10PctSpendShare: number;
+  top20PctUserCount: number;
+  top20PctSpendShare: number;
+  giniCoefficient: number;
+  medianUserSpendUsd: number;
+  p90UserSpendUsd: number;
+  outlierThresholdUsd: number;
+  outlierUsersCount: number;
+  paretoCurve: ParetoCurvePoint[];
+}
+
+export type RunawayTriggerReason =
+  | 'hourly_spend'
+  | 'hourly_requests'
+  | 'context_bloat'
+  | 'retry_storm';
+
+export interface RunawayBurstEvent {
+  userId: string;
+  userEmail: string;
+  displayName: string;
+  buId: string;
+  buName: string;
+  teamId: string;
+  teamName: string;
+  hourIso: string;
+  requestCount: number;
+  spendUsd: number;
+  avgInputTokens: number;
+  errorCount: number;
+  topModel: string;
+  triggerReasons: RunawayTriggerReason[];
+  sampleTraceId: string | null;
+}
+
+export interface SpendDriverItem {
+  id: string;
+  label: string;
+  subtitle: string | null;
+  currentUsd: number;
+  previousUsd: number;
+  deltaUsd: number;
+  deltaPct: number | null;
+}
+
+export interface SpendVarianceAttribution {
+  currentPeriodUsd: number;
+  previousPeriodUsd: number;
+  totalDeltaUsd: number;
+  totalDeltaPct: number | null;
+  topScopeDrivers: SpendDriverItem[];
+  topModelDrivers: SpendDriverItem[];
+  topOutlierUsers: Array<{
+    userId: string;
+    displayName: string;
+    email: string;
+    teamName: string;
+    spendUsd: number;
+    multipleOfMedian: number;
+    topModel: string | null;
+  }>;
+}
+
+export type FinOpsRecommendationCategory =
+  | 'model_routing'
+  | 'prompt_cache'
+  | 'thinking_tax'
+  | 'long_context'
+  | 'budget_rightsize'
+  | 'chronic_topups'
+  | 'idle_keys';
+
+export type FinOpsActionTarget =
+  | 'policy_drawer'
+  | 'active_keys'
+  | 'audit_logs'
+  | 'simulator'
+  | 'topups';
+
+export interface FinOpsRecommendation {
+  id: string;
+  category: FinOpsRecommendationCategory;
+  severity: 'high' | 'medium' | 'info';
+  title: string;
+  detail: string;
+  estimatedMonthlySavingsUsd: number | null;
+  scopeType: ScopeType;
+  scopeId: string;
+  scopeName: string;
+  actionLabel: string;
+  actionTarget: FinOpsActionTarget;
+}
+
+export interface WhatIfModelBaseline {
+  modelId: string;
+  displayName: string;
+  tier: ModelTier;
+  requestCount: number;
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  inputCostUsd: number;
+  cachedInputCostUsd: number;
+  outputCostUsd: number;
+  thinkingCostUsd: number;
+  totalUsd: number;
+  inputUsdPer1m: number;
+  cachedInputUsdPer1m: number;
+  outputUsdPer1m: number;
+  thinkingOutputUsdPer1m: number;
+}
+
+export interface WhatIfBaseline {
+  periodDays: number;
+  monthlyMultiplier: number;
+  currentMonthlyRunRateUsd: number;
+  currentCacheHitRatePct: number;
+  currentThinkingCostUsd: number;
+  currentFrontierUsd: number;
+  activeUsersCount: number;
+  /** Monthly-projected spend per active user (sorted descending) for cap-sensitivity modeling. */
+  activeUserMonthlySpendsUsd: number[];
+  models: WhatIfModelBaseline[];
+  targetEconomyModels: Array<{
+    modelId: string;
+    displayName: string;
+    inputUsdPer1m: number;
+    cachedInputUsdPer1m: number;
+    outputUsdPer1m: number;
+    thinkingOutputUsdPer1m: number;
+  }>;
+}
+
+export interface WhatIfScenarioInput {
+  /** Percentage (0–80) of frontier & pro model traffic shifted to targetEconomyModelId. */
+  frontierShiftPct: number;
+  targetEconomyModelId: string;
+  /** Target prompt cache hit rate (0–90). Savings apply only if above baseline. */
+  targetCacheHitPct: number;
+  /** Percentage (0–60) reduction in reasoning/thinking token volume via medium effort discipline. */
+  thinkingReductionPct: number;
+  /** Simulated monthly per-user USD cap (null disables cap simulation). */
+  simulatedUserMonthlyCapUsd: number | null;
+  /** Auto-downgrade threshold % for cap-impact count (default 90). */
+  downgradePct?: number;
+}
+
+export interface WhatIfScenarioResult {
+  baselineMonthlyUsd: number;
+  simulatedMonthlyUsd: number;
+  monthlySavingsUsd: number;
+  annualizedSavingsUsd: number;
+  savingsPct: number;
+  savingsByLever: {
+    modelRoutingUsd: number;
+    promptCacheUsd: number;
+    thinkingDisciplineUsd: number;
+    userCapUsd: number;
+  };
+  capImpact: {
+    activeUsersCount: number;
+    usersHittingDowngradeCount: number;
+    usersHittingHardStopCount: number;
+    impactedUserPct: number;
+  };
+}
+
+export interface FinOpsEfficiencyResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  month: string | null;
+  scope: {
+    scopeType: ScopeType;
+    scopeId: string;
+    scopeName: string;
+    clamped?: boolean;
+  };
+  thresholds: {
+    cacheTargetPct: number;
+    runawayHourlyUsdThreshold: number;
+    runawayHourlyReqThreshold: number;
+  };
+  kpis: {
+    blendedUsdPer1mTokens: number;
+    previousBlendedUsdPer1mTokens: number | null;
+    thinkingTaxUsd: number;
+    thinkingCostSharePct: number;
+    thinkingToOutputRatio: number;
+    cacheHitRatePct: number;
+    missedCacheOpportunityUsd: number;
+    longContextCliffRequests: number;
+    longContextCliffUsd: number;
+    contextBloat100kRequests: number;
+    frictionEventsCount: number;
+    frictionBreakdown: {
+      modelArmor400: number;
+      policy403: number;
+      budget429: number;
+      disconnect499: number;
+      upstream5xx: number;
+    };
+  };
+  modelEfficiency: ModelEfficiencyRow[];
+  effortBreakdown: EffortTierRow[];
+  unitEconomicsDaily: UnitEconomicsDailyPoint[];
+  concentration: SpendConcentrationSummary;
+  runawayBursts: RunawayBurstEvent[];
+  varianceAttribution: SpendVarianceAttribution;
+  recommendations: FinOpsRecommendation[];
+  whatIfBaseline: WhatIfBaseline;
+}
+
+export type AllocationHealth = 'under_utilized' | 'balanced' | 'constrained';
+
+export interface CostCenterBvaRow {
+  costCenter: string;
+  buIds: string[];
+  buNames: string[];
+  provisionedUsers: number;
+  activeUsers: number;
+  allocatedBudgetUsd: number;
+  topUpsGrantedUsd: number;
+  effectiveBudgetUsd: number;
+  actualSpendUsd: number;
+  varianceUsd: number;
+  variancePct: number | null;
+  utilizationPct: number | null;
+  allocationHealth: AllocationHealth;
+  paygVsSeatsSavingsUsd: number | null;
+  cacheSavingsUsd: number;
+  downgradeSavingsUsd: number;
+}
+
+export interface Focus12Record {
+  BillingPeriodStart: string;
+  BillingPeriodEnd: string;
+  ChargePeriodStart: string;
+  ChargePeriodEnd: string;
+  ChargeCategory: 'Usage';
+  ChargeFrequency: 'Usage-Based';
+  BillingAccountId: string;
+  BillingAccountName: string;
+  SubAccountId: string;
+  SubAccountName: string;
+  ProviderName: string;
+  PublisherName: string;
+  ServiceCategory: 'AI and Machine Learning';
+  ServiceName: 'Vertex AI / Antigravity PAYG';
+  SkuId: string;
+  SkuPriceId: string;
+  PricingCategory: 'Standard';
+  PricingUnit: '1M Tokens';
+  PricingQuantity: number;
+  ListUnitPrice: number;
+  ListCost: number;
+  EffectiveCost: number;
+  BilledCost: number;
+  BillingCurrency: 'USD';
+  Tags: string;
+}
+
+export interface ChargebackReportResponse {
+  generatedAt: string;
+  timezone: string;
+  billingPeriodStart: string;
+  billingPeriodEnd: string;
+  range: UsageTimeRange;
+  month: string | null;
+  scope: {
+    scopeType: ScopeType;
+    scopeId: string;
+    scopeName: string;
+  };
+  summary: {
+    totalAllocatedBudgetUsd: number;
+    totalTopUpsGrantedUsd: number;
+    totalEffectiveBudgetUsd: number;
+    totalActualSpendUsd: number;
+    netVarianceUsd: number;
+    strandedBudgetUsd: number;
+    underUtilizedCount: number;
+    constrainedCount: number;
+    unallocatedDirectVertexUsd: number;
+    totalFocusRows: number;
+  };
+  costCenterRows: CostCenterBvaRow[];
+  focusPreview: Focus12Record[];
+}
+
+export interface FinOpsDigestPayload {
+  generatedAt: string;
+  periodLabel: string;
+  scopeName: string;
+  mtdSpendUsd: number;
+  effectiveBudgetUsd: number | null;
+  utilizationPct: number | null;
+  projectedEomUsd: number;
+  projectedEomPct: number | null;
+  cacheSavingsUsd: number;
+  downgradeSavingsUsd: number;
+  paygVsSeatsSavingsUsd: number | null;
+  activeUsersCount: number;
+  provisionedUsersCount: number;
+  pendingTopupsCount: number;
+  anomalyDetected: boolean;
+  anomalyRatio: number;
+  runawayBurstsCount: number;
+  topMovers: Array<{ label: string; spendUsd: number; deltaUsd: number }>;
+  topRecommendation: {
+    title: string;
+    estimatedMonthlySavingsUsd: number | null;
+  } | null;
+  slackConfigured: boolean;
+  teamsConfigured: boolean;
+}
+
+export interface SendDigestResponse {
+  ok: boolean;
+  sentAt: string;
+  deliveries: Array<{
+    channel: 'slack' | 'teams';
+    ok: boolean;
+    statusCode?: number;
+    message: string;
+  }>;
+  digest: FinOpsDigestPayload;
+}
+
+export interface DeveloperCoachingTip {
+  id: string;
+  severity: 'info' | 'warning';
+  title: string;
+  detail: string;
+}
+
+export interface DeveloperCoachingSummary {
+  projectedEomUsd: number;
+  projectedCrossingDate: string | null;
+  projectedCrossingKind: 'downgrade' | 'hard_stop' | null;
+  personalCacheHitRatePct: number;
+  teamAvgCacheHitPct: number | null;
+  thinkingCostSharePct: number;
+  longContextRequests: number;
+  dailyBurn14d: Array<{ date: string; spendUsd: number; requests: number }>;
+  topModels: Array<{
+    modelId: string;
+    displayName: string;
+    provider: ModelProvider;
+    spendUsd: number;
+    spendSharePct: number;
+    requestSharePct: number;
+    requests: number;
+  }>;
+  tips: DeveloperCoachingTip[];
 }

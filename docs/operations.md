@@ -79,9 +79,17 @@ When a scope reaches 100%, the Gateway returns HTTP 429 with a direct link to `<
     -d '{"scopeType":"team","scopeId":"<TEAM_ID>","amountUsd":500,"durationDays":3,"reason":"SEV-1 mitigation","operatorEmail":"oncall@company.com"}'
   ```
 
-### Alert webhooks and Pub/Sub DLQ
+### Alert webhooks, FinOps operating cadence, and Pub/Sub DLQ
 
-Configure Slack webhooks, Microsoft Teams webhooks (with live **Send Test** verification via `POST /api/v1/ops/test-webhook`), default new-user caps, fixed-seat ROI benchmark, org-wide budget reset timezone, and alert email metadata in **Gateway → Guardrails & Settings** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts individually (`POST /api/v1/logs/alerts/:alertId/ack`) or in bulk (`POST /api/v1/logs/alerts/ack-all`).
+Configure Slack webhooks, Microsoft Teams webhooks (with live **Send Test** verification via `POST /api/v1/ops/test-webhook`), default new-user caps, fixed-seat ROI benchmark, FinOps efficiency thresholds (`cacheTargetPct`, `runawayHourlyUsdThreshold`, `runawayHourlyReqThreshold`), org-wide budget reset timezone, and alert email metadata in **Gateway → Guardrails & Settings** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts individually (`POST /api/v1/logs/alerts/:alertId/ack`) or in bulk (`POST /api/v1/logs/alerts/ack-all`).
+
+Recommended FinOps operating cadence inside **Dashboard**:
+
+- **Monday Morning Briefing (`Dashboard → Chargeback & FOCUS`):** Review the **Executive FinOps Digest** preview and click **Send digest now** (`POST /api/v1/analytics/digest/send`), or set `enable_weekly_finops_digest = true` in Terraform to schedule an automated Monday 08:00 UTC Cloud Scheduler delivery to Slack/Teams.
+- **Mid-Month Spike & Runaway Loop Triage (`Dashboard → Overview` & `Efficiency & Waste`):** Use the **Burn-Up** and **Anatomy** hero views to check pacing against budget runway and isolate which token layer (uncached input, output, hidden thinking, or cache reads) drove a spike. Open **Efficiency & Waste** (`GET /api/v1/analytics/efficiency`) to inspect **Period spend drivers**, **Pareto spend concentration**, **Runaway agent burst watch**, and 1-click **Trace** / **Cap** actions.
+- **Policy Change Modeling (`Dashboard → What-If Simulator`):** Before changing per-scope model allowlists or tightening per-user caps, drag the 4 sliders against live historical traffic to quantify monthly/annualized savings and see exactly how many active engineers would hit 90% downgrade or 100% hard-stop.
+- **Month-End Finance Close (`Dashboard → Chargeback & FOCUS`):** Review Cost-Center Budget vs. Actuals (`GET /api/v1/analytics/chargeback`), rebalance stranded `<25%` pools toward constrained `>=90%` pools, and export a **FinOps Foundation FOCUS 1.2** CSV (`GET /api/v1/analytics/focus/export.csv`) with normalized `ListCost` vs. `EffectiveCost` per token SKU for ERP or Looker Studio ingestion.
+- **Developer Self-Service Coaching (`My Workspace`):** Developers see their 14-day spend sparkline, EOM projection, top cost-driving models, effective allowed models (`Org ∩ BU ∩ Team ∩ User`), and deterministic tips (such as cache hit trailing team average or high hidden thinking ratio) before hitting budget guardrails.
 
 Deduplicated 70%, 85%, 90%, and 100% events publish to Pub/Sub topic `agy-budget-alerts-<env>` and deliver to `agy-budget-alerts-sub-<env>` (7-day retention). Messages failing 5 delivery attempts route to dead-letter topic `agy-budget-alerts-dlq-<env>`.
 

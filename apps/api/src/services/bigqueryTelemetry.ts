@@ -20,7 +20,10 @@ import {
 import type { AppConfig } from '../config.js';
 import type {
   DailySpendAggregateRow,
+  EfficiencySignalRow,
   ModelSpendAggregateRow,
+  RawRunawayBurstRow,
+  RunawayBurstThresholdOptions,
   ScopeAggregate,
   ScopeSpendRollup,
   UsageAnalyticsBucketRow,
@@ -214,6 +217,14 @@ export class BigQueryTelemetryService {
     { expiresAtMs: number; value: DailySpendAggregateRow[] }
   >();
   private readonly dailySeriesInflight = new Map<string, Promise<DailySpendAggregateRow[]>>();
+  private readonly efficiencySignalCache = new Map<
+    string,
+    { expiresAtMs: number; value: EfficiencySignalRow[] }
+  >();
+  private readonly runawayBurstCache = new Map<
+    string,
+    { expiresAtMs: number; value: RawRunawayBurstRow[] }
+  >();
 
   constructor(
     private readonly config: Pick<
@@ -302,6 +313,8 @@ export class BigQueryTelemetryService {
   public invalidateQueryCaches(): void {
     this.scopeSummaryCache.clear();
     this.dailySeriesCache.clear();
+    this.efficiencySignalCache.clear();
+    this.runawayBurstCache.clear();
   }
 
   private async getAccessToken(): Promise<string> {
@@ -1935,6 +1948,221 @@ export class BigQueryTelemetryService {
       avgModelArmorMs: toOptNum(r.avg_model_armor_ms),
       authMethodCounts,
     };
+  }
+
+  /**
+   * Queries per-model long-context cliff exposure (>100k / >200k / >272k) and HTTP friction counts
+   * (`400`, `403`, `429`, `499`, `5xx`) directly from Plane A `ag_finops.inference_usage_events`.
+   */
+  public async getEfficiencyAndFrictionSignals(
+    filter: UsageAnalyticsFilter,
+  ): Promise<EfficiencySignalRow[]> {
+    if (!this.finopsTable) return [];
+    const cacheKey = JSON.stringify(filter);
+    const nowMs = this.now();
+    const cached = this.efficiencySignalCache.get(cacheKey);
+    if (cached && nowMs < cached.expiresAtMs) {
+      return cached.value;
+    }
+
+    const projectId = this.finopsTable.split('.')[0];
+    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const params: BqQueryParameter[] = [
+      {
+        name: 'sinceTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.sinceIso },
+      },
+    ];
+    if (filter.orgId) {
+      clauses.push('org_id = @orgId');
+      params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = @buId');
+      params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = @teamId');
+      params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
+    }
+    if (filter.userId) {
+      clauses.push('user_id = @userId');
+      params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
+    }
+    if (filter.modelId) {
+      clauses.push('(served_model = @modelId OR requested_model = @modelId)');
+      params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
+    }
+    if (filter.clientSurface) {
+      clauses.push('client_surface = @clientSurface');
+      params.push({
+        name: 'clientSurface',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: filter.clientSurface },
+      });
+    }
+
+    const sql = `
+      SELECT
+        served_model,
+        requested_model,
+        COUNT(*) AS req_count,
+        COUNTIF(COALESCE(input_tokens, 0) > 100000) AS over_100k_reqs,
+        SUM(IF(COALESCE(input_tokens, 0) > 100000, COALESCE(estimated_usd, 0), 0)) AS over_100k_usd,
+        COUNTIF(COALESCE(input_tokens, 0) > 200000) AS over_200k_reqs,
+        SUM(IF(COALESCE(input_tokens, 0) > 200000, COALESCE(estimated_usd, 0), 0)) AS over_200k_usd,
+        COUNTIF(COALESCE(input_tokens, 0) > 272000) AS over_272k_reqs,
+        SUM(IF(COALESCE(input_tokens, 0) > 272000, COALESCE(estimated_usd, 0), 0)) AS over_272k_usd,
+        COUNTIF(COALESCE(http_status, 200) = 400) AS s400,
+        COUNTIF(COALESCE(http_status, 200) = 403) AS s403,
+        COUNTIF(COALESCE(http_status, 200) = 429 OR budget_action = 'BLOCK') AS s429,
+        COUNTIF(COALESCE(http_status, 200) = 499) AS s499,
+        COUNTIF(COALESCE(http_status, 200) >= 500) AS s5xx,
+        SUM(COALESCE(input_tokens, 0)) AS total_input_tokens
+      FROM \`${this.finopsTable}\`
+      WHERE ${clauses.join(' AND ')}
+      GROUP BY 1, 2
+    `;
+
+    const rows = await this.runQuery(projectId, sql, params);
+    const result: EfficiencySignalRow[] = rows.map((r) => ({
+      servedModel: toStr(r.served_model),
+      requestedModel: toStr(r.requested_model),
+      requestCount: Math.round(toNum(r.req_count)),
+      over100kRequests: Math.round(toNum(r.over_100k_reqs)),
+      over100kUsd: toNum(r.over_100k_usd),
+      over200kRequests: Math.round(toNum(r.over_200k_reqs)),
+      over200kUsd: toNum(r.over_200k_usd),
+      over272kRequests: Math.round(toNum(r.over_272k_reqs)),
+      over272kUsd: toNum(r.over_272k_usd),
+      status400Count: Math.round(toNum(r.s400)),
+      status403Count: Math.round(toNum(r.s403)),
+      status429Count: Math.round(toNum(r.s429)),
+      status499Count: Math.round(toNum(r.s499)),
+      status5xxCount: Math.round(toNum(r.s5xx)),
+      totalInputTokens: Math.round(toNum(r.total_input_tokens)),
+    }));
+    this.efficiencySignalCache.set(cacheKey, {
+      expiresAtMs: this.now() + BQ_SUMMARY_CACHE_TTL_MS,
+      value: result,
+    });
+    return result;
+  }
+
+  /**
+   * Detects hourly runaway agentic loop bursts (high hourly spend, high request velocity,
+   * bloated >120k input context loops, or retry storms) directly from Plane A BigQuery FinOps.
+   */
+  public async getRunawayBurstOutliers(
+    filter: UsageAnalyticsFilter,
+    thresholds: RunawayBurstThresholdOptions,
+  ): Promise<RawRunawayBurstRow[]> {
+    if (!this.finopsTable) return [];
+    const cacheKey = JSON.stringify({ filter, thresholds });
+    const nowMs = this.now();
+    const cached = this.runawayBurstCache.get(cacheKey);
+    if (cached && nowMs < cached.expiresAtMs) {
+      return cached.value;
+    }
+
+    const projectId = this.finopsTable.split('.')[0];
+    const limit = Math.max(1, Math.min(50, Math.floor(thresholds.limit ?? 20)));
+    const clauses: string[] = ['event_ts >= @sinceTs'];
+    const params: BqQueryParameter[] = [
+      {
+        name: 'sinceTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.sinceIso },
+      },
+      {
+        name: 'minReq',
+        parameterType: { type: 'INT64' },
+        parameterValue: { value: String(Math.max(1, Math.floor(thresholds.minHourlyRequests))) },
+      },
+      {
+        name: 'minUsdMicro',
+        parameterType: { type: 'INT64' },
+        parameterValue: { value: String(Math.max(1, Math.round(thresholds.minHourlyUsd * 1_000_000))) },
+      },
+      {
+        name: 'rowLimit',
+        parameterType: { type: 'INT64' },
+        parameterValue: { value: String(limit) },
+      },
+    ];
+    if (filter.orgId) {
+      clauses.push('org_id = @orgId');
+      params.push({ name: 'orgId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.orgId } });
+    }
+    if (filter.buId) {
+      clauses.push('bu_id = @buId');
+      params.push({ name: 'buId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.buId } });
+    }
+    if (filter.teamId) {
+      clauses.push('team_id = @teamId');
+      params.push({ name: 'teamId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.teamId } });
+    }
+    if (filter.userId) {
+      clauses.push('user_id = @userId');
+      params.push({ name: 'userId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.userId } });
+    }
+    if (filter.modelId) {
+      clauses.push('(served_model = @modelId OR requested_model = @modelId)');
+      params.push({ name: 'modelId', parameterType: { type: 'STRING' }, parameterValue: { value: filter.modelId } });
+    }
+    if (filter.clientSurface) {
+      clauses.push('client_surface = @clientSurface');
+      params.push({
+        name: 'clientSurface',
+        parameterType: { type: 'STRING' },
+        parameterValue: { value: filter.clientSurface },
+      });
+    }
+
+    const sql = `
+      SELECT
+        FORMAT_TIMESTAMP('%Y-%m-%dT%H:00:00Z', TIMESTAMP_TRUNC(event_ts, HOUR, 'UTC'), 'UTC') AS hour_iso,
+        user_id,
+        user_email,
+        bu_id,
+        team_id,
+        COUNT(*) AS req_count,
+        ROUND(SUM(COALESCE(estimated_usd, 0)), 4) AS spend_usd,
+        ROUND(AVG(COALESCE(input_tokens, 0))) AS avg_input_tokens,
+        COUNTIF(COALESCE(http_status, 200) >= 400) AS error_count,
+        APPROX_TOP_COUNT(served_model, 1)[SAFE_OFFSET(0)].value AS top_model,
+        ANY_VALUE(NULLIF(trace_id, '')) AS sample_trace_id
+      FROM \`${this.finopsTable}\`
+      WHERE ${clauses.join(' AND ')}
+      GROUP BY 1, 2, 3, 4, 5
+      HAVING SUM(COALESCE(estimated_usd, 0)) * 1000000 >= @minUsdMicro
+          OR COUNT(*) >= @minReq
+          OR (AVG(COALESCE(input_tokens, 0)) >= 120000 AND COUNT(*) >= 5)
+          OR COUNTIF(COALESCE(http_status, 200) >= 400) >= 15
+      ORDER BY spend_usd DESC, req_count DESC
+      LIMIT @rowLimit
+    `;
+
+    const rows = await this.runQuery(projectId, sql, params);
+    const result: RawRunawayBurstRow[] = rows.map((r) => ({
+      userId: toStr(r.user_id),
+      userEmail: toStr(r.user_email),
+      buId: toStr(r.bu_id),
+      teamId: toStr(r.team_id),
+      hourIso: toStr(r.hour_iso),
+      requestCount: Math.round(toNum(r.req_count)),
+      spendUsd: Number(toNum(r.spend_usd).toFixed(4)),
+      avgInputTokens: Math.round(toNum(r.avg_input_tokens)),
+      errorCount: Math.round(toNum(r.error_count)),
+      topModel: toStr(r.top_model),
+      sampleTraceId: toNullStr(r.sample_trace_id),
+    }));
+    this.runawayBurstCache.set(cacheKey, {
+      expiresAtMs: this.now() + BQ_SUMMARY_CACHE_TTL_MS,
+      value: result,
+    });
+    return result;
   }
 
   /**

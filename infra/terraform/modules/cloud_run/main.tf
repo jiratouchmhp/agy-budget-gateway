@@ -1361,3 +1361,31 @@ resource "google_cloud_run_v2_job_iam_member" "bootstrap_reset_admin_invoker" {
   role     = "roles/run.invoker"
   member   = "user:${var.admin_user_email}"
 }
+
+# Optional Weekly Executive FinOps Digest (Slack / Teams webhook delivery via Control Plane)
+resource "google_cloud_scheduler_job" "weekly_finops_digest" {
+  count       = var.enable_weekly_finops_digest ? 1 : 0
+  project     = var.project_id
+  region      = var.region
+  name        = "agy-weekly-finops-digest-${var.environment}"
+  description = "Delivers weekly Executive FinOps Digest to configured Slack/Teams webhooks"
+  schedule    = var.weekly_finops_digest_schedule
+  time_zone   = "UTC"
+
+  http_target {
+    http_method = "POST"
+    uri         = "${google_cloud_run_v2_service.control_plane.uri}/api/v1/analytics/digest/send"
+    headers = {
+      "Content-Type" = "application/json"
+    }
+    body = base64encode(jsonencode({
+      target = "all"
+      range  = "7d"
+    }))
+
+    oidc_token {
+      service_account_email = var.idp_sync_sa_email
+      audience              = google_cloud_run_v2_service.control_plane.uri
+    }
+  }
+}

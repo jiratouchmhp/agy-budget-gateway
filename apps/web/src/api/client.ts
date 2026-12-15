@@ -17,6 +17,7 @@ import type {
   BulkApplyBudgetInput,
   BulkApplyBudgetResponse,
   BusinessUnit,
+  ChargebackReportResponse,
   CreateBUInput,
   CreateIdpGroupMappingInput,
   CreateModelCatalogInput,
@@ -25,10 +26,13 @@ import type {
   CreateTopUpInput,
   CreateUserInput,
   DecideTopUpInput,
+  DeveloperCoachingSummary,
   DiscoveredIdpGroup,
   EmergencyTopUpInput,
   EnforcementScope,
   ExecutionMode,
+  FinOpsDigestPayload,
+  FinOpsEfficiencyResponse,
   FinOpsEvent,
   FinOpsStatusClass,
   GatewaySimulateRequest,
@@ -70,6 +74,7 @@ import type {
   SeedMode,
   SelfEnrollInput,
   SelfEnrollResponse,
+  SendDigestResponse,
   SocAuditEvent,
   Team,
   TelemetrySourceId,
@@ -905,6 +910,13 @@ export interface PortalMeResponse {
   controlPlaneHost?: string;
   allowPhase1StaticKeys?: boolean;
   mtlsEnabled?: boolean;
+  effectiveAllowedModels?: Array<{
+    modelId: string;
+    displayName: string;
+    provider: ModelCatalogEntry['provider'];
+    tier: ModelCatalogEntry['tier'];
+  }>;
+  coaching?: DeveloperCoachingSummary;
   keys: IssuedKey[];
   recentTopups: TopUpRequest[];
   setupSnippets?: {
@@ -1701,4 +1713,104 @@ export async function streamGatewayRequest(
     alertsEmitted,
     spans,
   };
+}
+
+// ---------------------------------------------------------------------------
+// FinOps for AI Coding Tools: Efficiency, Chargeback, FOCUS 1.2 & Executive Digest
+// ---------------------------------------------------------------------------
+
+export interface FinOpsEfficiencyParams {
+  scopeType?: ScopeType;
+  scopeId?: string;
+  range?: UsageTimeRange;
+  month?: string;
+  source?: TelemetrySourceId;
+  provider?: string;
+  modelId?: string;
+  clientSurface?: string;
+}
+
+export async function getFinOpsEfficiency(
+  params: FinOpsEfficiencyParams = {},
+  options?: { signal?: AbortSignal },
+): Promise<FinOpsEfficiencyResponse> {
+  const qs = toQueryString({
+    scopeType: params.scopeType,
+    scopeId: params.scopeId,
+    range: params.range,
+    month: params.month,
+    source: params.source,
+    provider: params.provider,
+    modelId: params.modelId,
+    clientSurface: params.clientSurface,
+  });
+  return requestJson<FinOpsEfficiencyResponse>(`/api/v1/analytics/efficiency${qs}`, {
+    signal: options?.signal,
+  });
+}
+
+export interface ChargebackParams {
+  scopeType?: 'org' | 'bu';
+  scopeId?: string;
+  range?: UsageTimeRange;
+  month?: string;
+  source?: TelemetrySourceId;
+  provider?: string;
+}
+
+export async function getFinOpsChargeback(
+  params: ChargebackParams = {},
+  options?: { signal?: AbortSignal },
+): Promise<ChargebackReportResponse> {
+  const qs = toQueryString({
+    scopeType: params.scopeType,
+    scopeId: params.scopeId,
+    range: params.range,
+    month: params.month,
+    source: params.source,
+    provider: params.provider,
+  });
+  return requestJson<ChargebackReportResponse>(`/api/v1/analytics/chargeback${qs}`, {
+    signal: options?.signal,
+  });
+}
+
+export function buildFocusExportCsvUrl(params: ChargebackParams = {}): string {
+  const qs = toQueryString({
+    scopeType: params.scopeType,
+    scopeId: params.scopeId,
+    range: params.range,
+    month: params.month,
+    source: params.source,
+    provider: params.provider,
+  });
+  return `/api/v1/analytics/focus/export.csv${qs}`;
+}
+
+export async function getFinOpsDigestPreview(
+  params: ChargebackParams = {},
+  options?: { signal?: AbortSignal },
+): Promise<FinOpsDigestPayload> {
+  const qs = toQueryString({
+    scopeType: params.scopeType,
+    scopeId: params.scopeId,
+    range: params.range ?? '7d',
+    month: params.month,
+  });
+  return requestJson<FinOpsDigestPayload>(`/api/v1/analytics/digest/preview${qs}`, {
+    signal: options?.signal,
+  });
+}
+
+export async function sendFinOpsDigest(input: {
+  target?: 'slack' | 'teams' | 'all';
+  scopeType?: 'org' | 'bu';
+  scopeId?: string;
+  range?: UsageTimeRange;
+  month?: string;
+}): Promise<SendDigestResponse> {
+  return requestJson<SendDigestResponse>('/api/v1/analytics/digest/send', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
 }

@@ -1,0 +1,1909 @@
+import type { FastifyInstance } from 'fastify';
+import {
+  ChargebackQuerySchema,
+  EFFORT_TIER_LABELS,
+  FinOpsEfficiencyQuerySchema,
+  SendFinOpsDigestInputSchema,
+  buildFocus12Csv,
+  computeCostBreakdown,
+  computeDowngradeSavingsMicroUsd,
+  computeMissedCacheOpportunityUsd,
+  computeSpendConcentration,
+  computeSpendDrivers,
+  computeUtilizationPct,
+  extractEffortTier,
+  generateFinOpsRecommendations,
+  getDefaultModelPricing,
+  isSafeHttpsIssuerUrl,
+  microUsdToUsd,
+  resolveModelAlias,
+  type AllocationHealth,
+  type ChargebackReportResponse,
+  type CostCenterBvaRow,
+  type EffortTier,
+  type EffortTierRow,
+  type FinOpsDigestPayload,
+  type FinOpsEfficiencyResponse,
+  type Focus12Record,
+  type ModelCatalogEntry,
+  type ModelEfficiencyRow,
+  type ModelProvider,
+  type RunawayBurstEvent,
+  type RunawayTriggerReason,
+  type ScopeType,
+  type SendDigestResponse,
+  type UnitEconomicsDailyPoint,
+  type UsageTimeRange,
+  type WhatIfBaseline,
+  type WhatIfModelBaseline,
+} from '@agy/shared';
+import type { UsageAnalyticsBucketRow } from '../db/repository.js';
+import {
+  getBillingMonthInTz,
+  getDateKeyInTz,
+  getLocalMidnightIsoInTz,
+  getMonthStartIsoInTz,
+  getUtcDateKey,
+  normalizeTimeZone,
+} from '../services/budgetEngine.js';
+import { fetchUnifiedTelemetry } from '../services/telemetryAggregator.js';
+import {
+  buildHierarchyTree,
+  getAuthenticatedUser,
+  parseOrReply,
+  recordAdminAudit,
+  type AppServices,
+} from './context.js';
+
+function inferProvider(modelId: string, catalogById: Map<string, ModelCatalogEntry>): ModelProvider {
+  const resolved = resolveModelAlias(modelId);
+  const fromCatalog = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
+  if (fromCatalog) return fromCatalog.provider;
+  const lower = resolved.toLowerCase();
+  if (lower.includes('claude')) return 'anthropic';
+  if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3')) return 'openai';
+  if (lower.includes('grok')) return 'xai';
+  return 'google';
+}
+
+function publisherNameForProvider(provider: ModelProvider): string {
+  switch (provider) {
+    case 'google':
+      return 'Google';
+    case 'anthropic':
+      return 'Anthropic';
+    case 'openai':
+      return 'OpenAI';
+    case 'xai':
+      return 'xAI';
+    default:
+      return 'Vertex AI Model Garden';
+  }
+}
+
+function computeRangeWindow(
+  range: UsageTimeRange,
+  now: Date,
+  timeZone: string,
+  explicitMonth?: string,
+): {
+  sinceIso: string;
+  dayKeys: string[];
+  previousSinceIso: string;
+  previousKeys: string[];
+  billingPeriodStart: string;
+  billingPeriodEnd: string;
+} {
+  const todayKey = getDateKeyInTz(now, timeZone);
+  const [ty, tm, td] = todayKey.split('-').map(Number);
+  const todayUtc = new Date(Date.UTC(ty, tm - 1, td));
+  let startUtc: Date;
+  let endUtc: Date = todayUtc;
+
+  if (explicitMonth && /^\d{4}-\d{2}$/.test(explicitMonth)) {
+    const [ey, em] = explicitMonth.split('-').map(Number);
+    startUtc = new Date(Date.UTC(ey, em - 1, 1));
+    const lastOfMonth = new Date(Date.UTC(ey, em, 0));
+    endUtc = lastOfMonth.getTime() < todayUtc.getTime() ? lastOfMonth : todayUtc;
+  } else if (range === 'last_month') {
+    startUtc = new Date(Date.UTC(ty, tm - 2, 1));
+    endUtc = new Date(Date.UTC(ty, tm - 1, 0));
+  } else if (range === '1d') {
+    startUtc = todayUtc;
+  } else if (range === '7d') {
+    startUtc = new Date(Date.UTC(ty, tm - 1, td - 6));
+  } else if (range === '14d') {
+    startUtc = new Date(Date.UTC(ty, tm - 1, td - 13));
+  } else if (range === '30d') {
+    startUtc = new Date(Date.UTC(ty, tm - 1, td - 29));
+  } else {
+    startUtc = new Date(Date.UTC(ty, tm - 1, 1));
+  }
+
+  const dayKeys: string[] = [];
+  const cursor = new Date(startUtc.getTime());
+  while (cursor.getTime() <= endUtc.getTime()) {
+    dayKeys.push(getUtcDateKey(cursor));
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+
+  const spanDays = Math.max(1, dayKeys.length);
+  const prevStart = new Date(startUtc.getTime());
+  prevStart.setUTCDate(prevStart.getUTCDate() - spanDays);
+  const previousKeys: string[] = [];
+  const prevCursor = new Date(prevStart.getTime());
+  for (let i = 0; i < spanDays; i += 1) {
+    previousKeys.push(getUtcDateKey(prevCursor));
+    prevCursor.setUTCDate(prevCursor.getUTCDate() + 1);
+  }
+
+  const firstDay = dayKeys[0] ?? todayKey;
+  const lastDay = dayKeys[dayKeys.length - 1] ?? todayKey;
+  const nextAfterEnd = new Date(Date.parse(`${lastDay}T00:00:00Z`) + 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+
+  return {
+    sinceIso: getLocalMidnightIsoInTz(firstDay, timeZone),
+    dayKeys,
+    previousSinceIso: getLocalMidnightIsoInTz(previousKeys[0] ?? todayKey, timeZone),
+    previousKeys,
+    billingPeriodStart: `${firstDay}T00:00:00Z`,
+    billingPeriodEnd: `${nextAfterEnd}T00:00:00Z`,
+  };
+}
+
+function computeBucketUsdBreakdown(
+  bucket: UsageAnalyticsBucketRow,
+  catalogById: Map<string, ModelCatalogEntry>,
+) {
+  const resolvedServed = resolveModelAlias(bucket.servedModel);
+  const pricingEntry = catalogById.get(resolvedServed);
+  const bd = computeCostBreakdown({
+    modelId: resolvedServed,
+    inputTokens: bucket.inputTokens,
+    cachedTokens: bucket.cachedInputTokens,
+    outputTokens: bucket.outputTokens,
+    thinkingTokens: bucket.thinkingTokens,
+    pricingEntry,
+  });
+
+  const recordedUsd = Math.max(0, bucket.estimatedUsd);
+  let inputCostUsd = bd.inputCostUsd;
+  let cachedInputCostUsd = bd.cachedInputCostUsd;
+  let outputCostUsd = bd.outputCostUsd;
+  let thinkingCostUsd = bd.thinkingCostUsd;
+  let totalUsd = recordedUsd > 0 ? recordedUsd : bd.costUsd;
+
+  if (recordedUsd > 0 && bd.costUsd > 0 && Math.abs(recordedUsd - bd.costUsd) > 0.000001) {
+    const scale = recordedUsd / bd.costUsd;
+    inputCostUsd = bd.inputCostUsd * scale;
+    cachedInputCostUsd = bd.cachedInputCostUsd * scale;
+    outputCostUsd = bd.outputCostUsd * scale;
+    thinkingCostUsd = bd.thinkingCostUsd * scale;
+  } else if (recordedUsd === 0 && bd.costUsd === 0) {
+    totalUsd = 0;
+  }
+
+  const downgradeSavingsUsd =
+    bucket.budgetAction === 'DOWNGRADE'
+      ? microUsdToUsd(
+          computeDowngradeSavingsMicroUsd({
+            requestedModel: bucket.requestedModel,
+            servedModel: bucket.servedModel,
+            inputTokens: bucket.inputTokens,
+            cachedTokens: bucket.cachedInputTokens,
+            outputTokens: bucket.outputTokens,
+            thinkingTokens: bucket.thinkingTokens,
+            catalogById,
+          }),
+        )
+      : 0;
+
+  return {
+    resolvedServed,
+    uncachedInputTokens: bd.billableInputTokens,
+    cachedInputTokens: bd.cachedInputTokens,
+    totalInputTokens: bd.billableInputTokens + bd.cachedInputTokens,
+    outputTokens: bd.outputTokens,
+    thinkingTokens: bd.thinkingTokens,
+    totalTokens:
+      bd.billableInputTokens + bd.cachedInputTokens + bd.outputTokens + bd.thinkingTokens,
+    inputCostUsd,
+    cachedInputCostUsd,
+    outputCostUsd,
+    thinkingCostUsd,
+    totalUsd,
+    cacheSavingsUsd: bd.cacheSavingsUsd,
+    downgradeSavingsUsd,
+  };
+}
+
+function buildFocus12RecordsFromBuckets(params: {
+  buckets: readonly UsageAnalyticsBucketRow[];
+  rangeStartDate: string;
+  rangeEndDate: string;
+  billingPeriodStart: string;
+  billingPeriodEnd: string;
+  orgId: string;
+  orgName: string;
+  buById: Map<string, { name: string; costCenter: string | null }>;
+  teamById: Map<string, { name: string }>;
+  catalogById: Map<string, ModelCatalogEntry>;
+}): Focus12Record[] {
+  const {
+    buckets,
+    rangeStartDate,
+    rangeEndDate,
+    billingPeriodStart,
+    billingPeriodEnd,
+    orgId,
+    orgName,
+    buById,
+    teamById,
+    catalogById,
+  } = params;
+
+  const records: Focus12Record[] = [];
+  for (const b of buckets) {
+    if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
+    const calc = computeBucketUsdBreakdown(b, catalogById);
+    const pricing =
+      catalogById.get(calc.resolvedServed) ??
+      getDefaultModelPricing(calc.resolvedServed) ?? {
+        inputUsdPer1m: 2.0,
+        cachedInputUsdPer1m: 0.2,
+        outputUsdPer1m: 10.0,
+        thinkingOutputUsdPer1m: 10.0,
+      };
+    const provider = inferProvider(calc.resolvedServed, catalogById);
+    const buMeta = buById.get(b.buId);
+    const teamMeta = teamById.get(b.teamId);
+    const chargeStart = `${b.usageDate}T00:00:00Z`;
+    const chargeEnd = `${new Date(Date.parse(chargeStart) + 86_400_000).toISOString().slice(0, 10)}T00:00:00Z`;
+
+    const tags = JSON.stringify({
+      cost_center: buMeta?.costCenter ?? 'UNASSIGNED',
+      team_id: b.teamId,
+      team_name: teamMeta?.name ?? b.teamId,
+      user_email: b.userEmail,
+      client_surface: b.clientSurface || 'antigravity',
+      auth_method: b.authMethod ?? 'gateway_key',
+      budget_action: b.budgetAction,
+    });
+
+    const components: Array<{
+      skuPriceId: string;
+      tokens: number;
+      listUnitPrice: number;
+      listCost: number;
+      effectiveCost: number;
+    }> = [
+      {
+        skuPriceId: `${calc.resolvedServed}:input_uncached`,
+        tokens: calc.uncachedInputTokens,
+        listUnitPrice: pricing.inputUsdPer1m,
+        listCost: (calc.uncachedInputTokens * pricing.inputUsdPer1m) / 1_000_000,
+        effectiveCost: calc.inputCostUsd,
+      },
+      {
+        skuPriceId: `${calc.resolvedServed}:input_cached`,
+        tokens: calc.cachedInputTokens,
+        listUnitPrice: pricing.inputUsdPer1m, // List price before prompt cache discount
+        listCost: (calc.cachedInputTokens * pricing.inputUsdPer1m) / 1_000_000,
+        effectiveCost: calc.cachedInputCostUsd,
+      },
+      {
+        skuPriceId: `${calc.resolvedServed}:output_visible`,
+        tokens: calc.outputTokens,
+        listUnitPrice: pricing.outputUsdPer1m,
+        listCost: (calc.outputTokens * pricing.outputUsdPer1m) / 1_000_000,
+        effectiveCost: calc.outputCostUsd,
+      },
+      {
+        skuPriceId: `${calc.resolvedServed}:output_thinking`,
+        tokens: calc.thinkingTokens,
+        listUnitPrice:
+          pricing.thinkingOutputUsdPer1m > 0
+            ? pricing.thinkingOutputUsdPer1m
+            : pricing.outputUsdPer1m,
+        listCost:
+          (calc.thinkingTokens *
+            (pricing.thinkingOutputUsdPer1m > 0
+              ? pricing.thinkingOutputUsdPer1m
+              : pricing.outputUsdPer1m)) /
+          1_000_000,
+        effectiveCost: calc.thinkingCostUsd,
+      },
+    ];
+
+    for (const comp of components) {
+      if (comp.tokens <= 0 && comp.effectiveCost <= 0) continue;
+      const eff = Number(comp.effectiveCost.toFixed(6));
+      const list = Number(Math.max(eff, comp.listCost).toFixed(6));
+      records.push({
+        BillingPeriodStart: billingPeriodStart,
+        BillingPeriodEnd: billingPeriodEnd,
+        ChargePeriodStart: chargeStart,
+        ChargePeriodEnd: chargeEnd,
+        ChargeCategory: 'Usage',
+        ChargeFrequency: 'Usage-Based',
+        BillingAccountId: orgId,
+        BillingAccountName: orgName,
+        SubAccountId: b.buId,
+        SubAccountName: buMeta?.name ?? b.buId,
+        ProviderName: 'Google Cloud',
+        PublisherName: publisherNameForProvider(provider),
+        ServiceCategory: 'AI and Machine Learning',
+        ServiceName: 'Vertex AI / Antigravity PAYG',
+        SkuId: calc.resolvedServed,
+        SkuPriceId: comp.skuPriceId,
+        PricingCategory: 'Standard',
+        PricingUnit: '1M Tokens',
+        PricingQuantity: Number((comp.tokens / 1_000_000).toFixed(6)),
+        ListUnitPrice: Number(comp.listUnitPrice.toFixed(6)),
+        ListCost: list,
+        EffectiveCost: eff,
+        BilledCost: eff,
+        BillingCurrency: 'USD',
+        Tags: tags,
+      });
+    }
+  }
+
+  return records.sort(
+    (a, b) =>
+      b.ChargePeriodStart.localeCompare(a.ChargePeriodStart) ||
+      b.EffectiveCost - a.EffectiveCost,
+  );
+}
+
+export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices): void {
+  // -------------------------------------------------------------------------
+  // 1. GET /api/v1/analytics/efficiency — Waste, Unit Economics, Pareto, Runaway & What-If Baseline
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/analytics/efficiency', async (req, reply) => {
+    const query = parseOrReply(FinOpsEfficiencyQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+
+    const authUser = getAuthenticatedUser(req);
+    const now = new Date();
+    const opsSettings = await services.repo.getOpsSettings();
+    const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const cacheTargetPct = opsSettings.cacheTargetPct ?? 70;
+    const runawayUsdThreshold = opsSettings.runawayHourlyUsdThreshold ?? 15;
+    const runawayReqThreshold = opsSettings.runawayHourlyReqThreshold ?? 30;
+
+    const { sinceIso, dayKeys, previousSinceIso, previousKeys } = computeRangeWindow(
+      query.range,
+      now,
+      timeZone,
+      query.month,
+    );
+    const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
+    const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
+    const fetchSinceIso = [sinceIso, previousSinceIso].sort()[0];
+    const thirtyDaysAgoIso = new Date(now.getTime() - 30 * 86_400_000).toISOString();
+
+    const [tree, catalog, allActiveOrgUsers, approvedTopups30d, activePhase1Keys] =
+      await Promise.all([
+        buildHierarchyTree(services, { includeUsers: false, authUser }),
+        services.repo.listModels(),
+        services.repo.listUsers({ status: 'active' }),
+        services.repo.listTopUpRequests({ status: 'approved' }),
+        services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'phase1_portal' }),
+      ]);
+
+    const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
+    const primaryOrg = tree.organizations[0];
+    const orgById = new Map(tree.organizations.map((o) => [o.orgId, o]));
+    const buById = new Map(
+      tree.organizations.flatMap((o) => o.businessUnits.map((b) => [b.buId, b] as const)),
+    );
+    const teamById = new Map(
+      tree.organizations.flatMap((o) =>
+        o.businessUnits.flatMap((b) => b.teams.map((t) => [t.teamId, t] as const)),
+      ),
+    );
+    const userById = new Map(allActiveOrgUsers.map((u) => [u.userId, u] as const));
+
+    // Role-based scope isolation (identical to /api/v1/analytics/usage)
+    let scopeType: ScopeType = query.scopeType ?? 'org';
+    let scopeId: string = query.scopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
+    let clamped = false;
+
+    if (authUser?.role === 'team_manager') {
+      if (scopeType === 'org' || scopeType === 'bu') {
+        scopeType = 'team';
+        scopeId = authUser.teamId;
+        clamped = true;
+      } else if (scopeType === 'team' && scopeId !== authUser.teamId) {
+        return reply.code(403).send({
+          error: 'Team managers can only inspect efficiency analytics for their own team',
+          code: 'FORBIDDEN_TEAM_SCOPE',
+        });
+      } else if (scopeType === 'user') {
+        const target = userById.get(scopeId);
+        if (!target || target.teamId !== authUser.teamId) {
+          return reply.code(403).send({
+            error: 'Team managers can only inspect members of their own team',
+            code: 'FORBIDDEN_TEAM_SCOPE',
+          });
+        }
+      }
+    } else if (authUser?.role === 'bu_admin') {
+      if (scopeType === 'org') {
+        scopeType = 'bu';
+        scopeId = authUser.buId;
+        clamped = true;
+      } else if (scopeType === 'bu' && scopeId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only inspect efficiency analytics for their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      } else if (scopeType === 'team' && teamById.get(scopeId)?.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only inspect teams within their business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      } else if (scopeType === 'user' && userById.get(scopeId)?.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only inspect users within their business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+    } else if (!query.scopeId) {
+      if (scopeType === 'org') scopeId = primaryOrg?.orgId ?? 'org-enterprise';
+      else if (scopeType === 'bu') scopeId = primaryOrg?.businessUnits[0]?.buId ?? '';
+      else if (scopeType === 'team') scopeId = primaryOrg?.businessUnits[0]?.teams[0]?.teamId ?? '';
+    }
+
+    let scopeName = scopeId;
+    if (scopeType === 'org') {
+      const node = orgById.get(scopeId) ?? primaryOrg;
+      if (node) {
+        scopeId = node.orgId;
+        scopeName = node.name;
+      }
+    } else if (scopeType === 'bu') {
+      const node = buById.get(scopeId);
+      if (!node) return reply.code(404).send({ error: `Business unit '${scopeId}' not found`, code: 'NOT_FOUND' });
+      scopeName = node.name;
+    } else if (scopeType === 'team') {
+      const node = teamById.get(scopeId);
+      if (!node) return reply.code(404).send({ error: `Team '${scopeId}' not found`, code: 'NOT_FOUND' });
+      scopeName = node.name;
+    } else {
+      const node = userById.get(scopeId);
+      if (!node) return reply.code(404).send({ error: `User '${scopeId}' not found`, code: 'NOT_FOUND' });
+      scopeName = `${node.displayName} (${node.email})`;
+    }
+
+    const scopedActiveUsers = allActiveOrgUsers.filter((u) => {
+      if (scopeType === 'user') return u.userId === scopeId;
+      if (scopeType === 'team') return u.teamId === scopeId;
+      if (scopeType === 'bu') return u.buId === scopeId;
+      return true;
+    });
+
+    const bucketFilter = {
+      orgId: scopeType === 'org' ? scopeId : undefined,
+      buId: scopeType === 'bu' ? scopeId : undefined,
+      teamId: scopeType === 'team' ? scopeId : undefined,
+      userId: scopeType === 'user' ? scopeId : undefined,
+      modelId: query.modelId || undefined,
+      clientSurface: query.clientSurface || undefined,
+    };
+
+    const useBigQuery = services.bqTelemetry.isFinOpsEnabled;
+    const signalFilter = { ...bucketFilter, sinceIso };
+    const burstSinceIso = [sinceIso, new Date(now.getTime() - 14 * 86_400_000).toISOString()]
+      .sort()
+      .reverse()[0];
+    const burstFilter = { ...bucketFilter, sinceIso: burstSinceIso };
+
+    const [unified, signalRows, rawBursts] = await Promise.all([
+      fetchUnifiedTelemetry({
+        services,
+        opsSettings,
+        users: scopedActiveUsers,
+        catalog,
+        primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+        source: query.source,
+        windowKeys: dayKeys,
+        fetchSinceIso,
+        hourlySinceIso: sinceIso,
+        filter: bucketFilter,
+        providerFilter: query.provider,
+        allowOrgWideLitellm: false,
+        now,
+      }),
+      useBigQuery
+        ? services.bqTelemetry.getEfficiencyAndFrictionSignals(signalFilter).catch(() => [])
+        : services.repo.getEfficiencyAndFrictionSignals(signalFilter),
+      useBigQuery
+        ? services.bqTelemetry
+            .getRunawayBurstOutliers(burstFilter, {
+              minHourlyUsd: runawayUsdThreshold,
+              minHourlyRequests: runawayReqThreshold,
+              limit: 20,
+            })
+            .catch(() => [])
+        : services.repo.getRunawayBurstOutliers(burstFilter, {
+            minHourlyUsd: runawayUsdThreshold,
+            minHourlyRequests: runawayReqThreshold,
+            limit: 20,
+          }),
+    ]);
+
+    const prevKeySet = new Set(previousKeys);
+
+    // Aggregate model efficiency, effort tiers, daily unit economics, user spends & variance drivers
+    let totalUsd = 0;
+    let totalTokens = 0;
+    let totalRequests = 0;
+    let totalInputTokens = 0;
+    let totalCachedTokens = 0;
+    let totalOutputTokens = 0;
+    let totalThinkingTokens = 0;
+    let totalOutputCostUsd = 0;
+    let totalThinkingCostUsd = 0;
+    let prevTotalUsd = 0;
+    let prevTotalTokens = 0;
+
+    const modelAgg = new Map<
+      string,
+      {
+        requestCount: number;
+        uncachedInputTokens: number;
+        cachedInputTokens: number;
+        outputTokens: number;
+        thinkingTokens: number;
+        inputCostUsd: number;
+        cachedInputCostUsd: number;
+        outputCostUsd: number;
+        thinkingCostUsd: number;
+        totalUsd: number;
+      }
+    >();
+    const prevModelUsd = new Map<string, number>();
+
+    const effortAgg = new Map<
+      EffortTier,
+      { requestCount: number; totalTokens: number; thinkingTokens: number; totalUsd: number }
+    >();
+
+    const dailyAgg = new Map<
+      string,
+      {
+        totalUsd: number;
+        totalTokens: number;
+        totalInputTokens: number;
+        cachedTokens: number;
+        outputCostUsd: number;
+        thinkingCostUsd: number;
+        requests: number;
+        users: Set<string>;
+      }
+    >();
+    for (const dk of dayKeys) {
+      dailyAgg.set(dk, {
+        totalUsd: 0,
+        totalTokens: 0,
+        totalInputTokens: 0,
+        cachedTokens: 0,
+        outputCostUsd: 0,
+        thinkingCostUsd: 0,
+        requests: 0,
+        users: new Set(),
+      });
+    }
+
+    const userSpendMap = new Map<string, { usd: number; modelUsd: Map<string, number> }>();
+    const curScopeDriverMap = new Map<string, { label: string; subtitle?: string | null; usd: number }>();
+    const prevScopeDriverMap = new Map<string, number>();
+
+    const childScopeType: ScopeType =
+      scopeType === 'org' ? 'bu' : scopeType === 'bu' ? 'team' : 'user';
+
+    for (const b of unified.activeBuckets) {
+      const calc = computeBucketUsdBreakdown(b, catalogById);
+
+      const childKey =
+        childScopeType === 'bu' ? b.buId : childScopeType === 'team' ? b.teamId : b.userId;
+
+      if (prevKeySet.has(b.usageDate)) {
+        prevTotalUsd += calc.totalUsd;
+        prevTotalTokens += calc.totalTokens;
+        prevModelUsd.set(
+          calc.resolvedServed,
+          (prevModelUsd.get(calc.resolvedServed) ?? 0) + calc.totalUsd,
+        );
+        if (childKey) {
+          prevScopeDriverMap.set(childKey, (prevScopeDriverMap.get(childKey) ?? 0) + calc.totalUsd);
+        }
+      }
+
+      if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
+
+      totalUsd += calc.totalUsd;
+      totalTokens += calc.totalTokens;
+      totalRequests += b.requestCount;
+      totalInputTokens += calc.totalInputTokens;
+      totalCachedTokens += calc.cachedInputTokens;
+      totalOutputTokens += calc.outputTokens;
+      totalThinkingTokens += calc.thinkingTokens;
+      totalOutputCostUsd += calc.outputCostUsd;
+      totalThinkingCostUsd += calc.thinkingCostUsd;
+
+      const m = modelAgg.get(calc.resolvedServed) ?? {
+        requestCount: 0,
+        uncachedInputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        thinkingTokens: 0,
+        inputCostUsd: 0,
+        cachedInputCostUsd: 0,
+        outputCostUsd: 0,
+        thinkingCostUsd: 0,
+        totalUsd: 0,
+      };
+      m.requestCount += b.requestCount;
+      m.uncachedInputTokens += calc.uncachedInputTokens;
+      m.cachedInputTokens += calc.cachedInputTokens;
+      m.outputTokens += calc.outputTokens;
+      m.thinkingTokens += calc.thinkingTokens;
+      m.inputCostUsd += calc.inputCostUsd;
+      m.cachedInputCostUsd += calc.cachedInputCostUsd;
+      m.outputCostUsd += calc.outputCostUsd;
+      m.thinkingCostUsd += calc.thinkingCostUsd;
+      m.totalUsd += calc.totalUsd;
+      modelAgg.set(calc.resolvedServed, m);
+
+      const tier = extractEffortTier(b.requestedModel);
+      const ef = effortAgg.get(tier) ?? {
+        requestCount: 0,
+        totalTokens: 0,
+        thinkingTokens: 0,
+        totalUsd: 0,
+      };
+      ef.requestCount += b.requestCount;
+      ef.totalTokens += calc.totalTokens;
+      ef.thinkingTokens += calc.thinkingTokens;
+      ef.totalUsd += calc.totalUsd;
+      effortAgg.set(tier, ef);
+
+      const d = dailyAgg.get(b.usageDate);
+      if (d) {
+        d.totalUsd += calc.totalUsd;
+        d.totalTokens += calc.totalTokens;
+        d.totalInputTokens += calc.totalInputTokens;
+        d.cachedTokens += calc.cachedInputTokens;
+        d.outputCostUsd += calc.outputCostUsd;
+        d.thinkingCostUsd += calc.thinkingCostUsd;
+        d.requests += b.requestCount;
+        if (b.userId) d.users.add(b.userId);
+      }
+
+      if (b.userId) {
+        const uAgg = userSpendMap.get(b.userId) ?? { usd: 0, modelUsd: new Map() };
+        uAgg.usd += calc.totalUsd;
+        uAgg.modelUsd.set(
+          calc.resolvedServed,
+          (uAgg.modelUsd.get(calc.resolvedServed) ?? 0) + calc.totalUsd,
+        );
+        userSpendMap.set(b.userId, uAgg);
+      }
+
+      if (childKey) {
+        const existing = curScopeDriverMap.get(childKey);
+        if (existing) {
+          existing.usd += calc.totalUsd;
+        } else {
+          const label =
+            childScopeType === 'bu'
+              ? (buById.get(childKey)?.name ?? childKey)
+              : childScopeType === 'team'
+                ? (teamById.get(childKey)?.name ?? childKey)
+                : (userById.get(childKey)?.displayName ?? b.userEmail ?? childKey);
+          const subtitle =
+            childScopeType === 'user' ? (userById.get(childKey)?.email ?? b.userEmail) : null;
+          curScopeDriverMap.set(childKey, { label, subtitle, usd: calc.totalUsd });
+        }
+      }
+    }
+
+    // Map per-model long-context cliffs & HTTP friction signals
+    const cliffByModel = new Map<string, { reqs: number; usd: number }>();
+    let longContextCliffRequests = 0;
+    let longContextCliffUsd = 0;
+    let contextBloat100kRequests = 0;
+    const frictionBreakdown = {
+      modelArmor400: 0,
+      policy403: 0,
+      budget429: 0,
+      disconnect499: 0,
+      upstream5xx: 0,
+    };
+
+    for (const sig of signalRows) {
+      const resolved = resolveModelAlias(sig.servedModel);
+      const prov = inferProvider(resolved, catalogById);
+      if (query.provider !== 'all' && prov !== query.provider) continue;
+
+      contextBloat100kRequests += sig.over100kRequests;
+      frictionBreakdown.modelArmor400 += sig.status400Count;
+      frictionBreakdown.policy403 += sig.status403Count;
+      frictionBreakdown.budget429 += sig.status429Count;
+      frictionBreakdown.disconnect499 += sig.status499Count;
+      frictionBreakdown.upstream5xx += sig.status5xxCount;
+
+      const pricing = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
+      if (pricing && pricing.longContextMultiplier > 1.0 && pricing.longContextThreshold > 0) {
+        let cReqs = 0;
+        let cUsd = 0;
+        if (pricing.longContextThreshold <= 100_000) {
+          cReqs = sig.over100kRequests;
+          cUsd = sig.over100kUsd;
+        } else if (pricing.longContextThreshold <= 200_000) {
+          cReqs = sig.over200kRequests;
+          cUsd = sig.over200kUsd;
+        } else {
+          cReqs = sig.over272kRequests;
+          cUsd = sig.over272kUsd;
+        }
+        if (cReqs > 0) {
+          longContextCliffRequests += cReqs;
+          longContextCliffUsd += cUsd;
+          const prev = cliffByModel.get(resolved) ?? { reqs: 0, usd: 0 };
+          prev.reqs += cReqs;
+          prev.usd += cUsd;
+          cliffByModel.set(resolved, prev);
+        }
+      }
+    }
+
+    const frictionEventsCount =
+      frictionBreakdown.modelArmor400 +
+      frictionBreakdown.policy403 +
+      frictionBreakdown.budget429 +
+      frictionBreakdown.disconnect499 +
+      frictionBreakdown.upstream5xx;
+
+    // Build Model Efficiency Matrix + Missed Cache Opportunity
+    let totalMissedCacheUsd = 0;
+    const modelEfficiency: ModelEfficiencyRow[] = [];
+    const curModelDriverMap = new Map<string, { label: string; subtitle?: string | null; usd: number }>();
+    const whatIfModels: WhatIfModelBaseline[] = [];
+
+    for (const [modelId, m] of modelAgg.entries()) {
+      const entry = catalogById.get(modelId) ?? getDefaultModelPricing(modelId);
+      const provider = inferProvider(modelId, catalogById);
+      const totalModelInput = m.uncachedInputTokens + m.cachedInputTokens;
+      const totalModelTokens = totalModelInput + m.outputTokens + m.thinkingTokens;
+      const cacheHitRatePct =
+        totalModelInput > 0 ? Number(((m.cachedInputTokens / totalModelInput) * 100).toFixed(1)) : 0;
+      const missedCache = computeMissedCacheOpportunityUsd({
+        modelId,
+        uncachedInputTokens: m.uncachedInputTokens,
+        cachedInputTokens: m.cachedInputTokens,
+        cacheTargetPct,
+        pricingEntry: entry,
+      });
+      totalMissedCacheUsd += missedCache;
+
+      const requestSharePct =
+        totalRequests > 0 ? Number(((m.requestCount / totalRequests) * 100).toFixed(1)) : 0;
+      const spendSharePct =
+        totalUsd > 0 ? Number(((m.totalUsd / totalUsd) * 100).toFixed(1)) : 0;
+      const spendToVolumeRatio =
+        requestSharePct > 0 ? Number((spendSharePct / requestSharePct).toFixed(2)) : 0;
+      const outPlusThinkUsd = m.outputCostUsd + m.thinkingCostUsd;
+      const thinkingCostSharePct =
+        outPlusThinkUsd > 0 ? Number(((m.thinkingCostUsd / outPlusThinkUsd) * 100).toFixed(1)) : 0;
+      const thinkingToOutputRatio =
+        m.outputTokens > 0 ? Number((m.thinkingTokens / m.outputTokens).toFixed(2)) : 0;
+      const cliff = cliffByModel.get(modelId);
+
+      modelEfficiency.push({
+        modelId,
+        displayName: entry?.displayName ?? modelId,
+        provider,
+        tier: entry?.tier ?? 'pro',
+        requestCount: m.requestCount,
+        requestSharePct,
+        totalUsd: Number(m.totalUsd.toFixed(4)),
+        spendSharePct,
+        spendToVolumeRatio,
+        totalTokens: Math.round(totalModelTokens),
+        effectiveUsdPer1mTokens:
+          totalModelTokens > 0 ? Number(((m.totalUsd / totalModelTokens) * 1_000_000).toFixed(2)) : 0,
+        cacheHitRatePct,
+        missedCacheSavingsUsd: Number(missedCache.toFixed(4)),
+        thinkingTokens: Math.round(m.thinkingTokens),
+        thinkingCostUsd: Number(m.thinkingCostUsd.toFixed(4)),
+        thinkingCostSharePct,
+        thinkingToOutputRatio,
+        avgInputTokens: m.requestCount > 0 ? Math.round(totalModelInput / m.requestCount) : 0,
+        longContextRequests: cliff?.reqs ?? 0,
+        longContextCostUsd: Number((cliff?.usd ?? 0).toFixed(4)),
+      });
+
+      curModelDriverMap.set(modelId, {
+        label: entry?.displayName ?? modelId,
+        subtitle: provider,
+        usd: m.totalUsd,
+      });
+
+      whatIfModels.push({
+        modelId,
+        displayName: entry?.displayName ?? modelId,
+        tier: entry?.tier ?? 'pro',
+        requestCount: m.requestCount,
+        uncachedInputTokens: Math.round(m.uncachedInputTokens),
+        cachedInputTokens: Math.round(m.cachedInputTokens),
+        outputTokens: Math.round(m.outputTokens),
+        thinkingTokens: Math.round(m.thinkingTokens),
+        inputCostUsd: Number(m.inputCostUsd.toFixed(6)),
+        cachedInputCostUsd: Number(m.cachedInputCostUsd.toFixed(6)),
+        outputCostUsd: Number(m.outputCostUsd.toFixed(6)),
+        thinkingCostUsd: Number(m.thinkingCostUsd.toFixed(6)),
+        totalUsd: Number(m.totalUsd.toFixed(6)),
+        inputUsdPer1m: entry?.inputUsdPer1m ?? 2.0,
+        cachedInputUsdPer1m: entry?.cachedInputUsdPer1m ?? 0.2,
+        outputUsdPer1m: entry?.outputUsdPer1m ?? 10.0,
+        thinkingOutputUsdPer1m:
+          entry && entry.thinkingOutputUsdPer1m > 0
+            ? entry.thinkingOutputUsdPer1m
+            : (entry?.outputUsdPer1m ?? 10.0),
+      });
+    }
+    modelEfficiency.sort((a, b) => b.totalUsd - a.totalUsd || b.requestCount - a.requestCount);
+
+    const effortOrder: EffortTier[] = ['xhigh', 'high', 'medium', 'low', 'default'];
+    const effortBreakdown: EffortTierRow[] = effortOrder
+      .map((tier) => {
+        const ef = effortAgg.get(tier);
+        if (!ef || ef.requestCount === 0) return null;
+        return {
+          tier,
+          label: EFFORT_TIER_LABELS[tier],
+          requestCount: ef.requestCount,
+          totalTokens: Math.round(ef.totalTokens),
+          thinkingTokens: Math.round(ef.thinkingTokens),
+          totalUsd: Number(ef.totalUsd.toFixed(4)),
+          sharePct: totalUsd > 0 ? Number(((ef.totalUsd / totalUsd) * 100).toFixed(1)) : 0,
+        };
+      })
+      .filter((x): x is EffortTierRow => x !== null);
+
+    // Daily Unit Economics Series
+    const unitEconomicsDaily: UnitEconomicsDailyPoint[] = dayKeys.map((dk) => {
+      const d = dailyAgg.get(dk)!;
+      const outThink = d.outputCostUsd + d.thinkingCostUsd;
+      const activeU = d.users.size;
+      return {
+        date: dk,
+        usdPer1mTokens:
+          d.totalTokens > 0 ? Number(((d.totalUsd / d.totalTokens) * 1_000_000).toFixed(2)) : 0,
+        cacheHitRatePct:
+          d.totalInputTokens > 0
+            ? Number(((d.cachedTokens / d.totalInputTokens) * 100).toFixed(1))
+            : 0,
+        thinkingCostSharePct:
+          outThink > 0 ? Number(((d.thinkingCostUsd / outThink) * 100).toFixed(1)) : 0,
+        usdPerActiveDev: activeU > 0 ? Number((d.totalUsd / activeU).toFixed(2)) : 0,
+        usdPerRequest: d.requests > 0 ? Number((d.totalUsd / d.requests).toFixed(4)) : 0,
+        activeUsers: activeU,
+        totalUsd: Number(d.totalUsd.toFixed(4)),
+        totalTokens: Math.round(d.totalTokens),
+        requests: d.requests,
+      };
+    });
+
+    // Pareto Concentration & Top Outlier Users
+    const scopedActiveIds = new Set(scopedActiveUsers.map((u) => u.userId));
+    const activeUserSpends: number[] = [];
+    for (const [uid, uAgg] of userSpendMap.entries()) {
+      if (scopedActiveIds.has(uid) && uAgg.usd > 0) {
+        activeUserSpends.push(uAgg.usd);
+      }
+    }
+    const concentration = computeSpendConcentration(activeUserSpends);
+
+    const topOutlierUsers = Array.from(userSpendMap.entries())
+      .filter(([uid, uAgg]) => scopedActiveIds.has(uid) && uAgg.usd > 0)
+      .sort((a, b) => b[1].usd - a[1].usd)
+      .slice(0, 5)
+      .map(([uid, uAgg]) => {
+        const u = userById.get(uid);
+        let topModel: string | null = null;
+        let topUsd = -1;
+        for (const [mId, mUsd] of uAgg.modelUsd.entries()) {
+          if (mUsd > topUsd) {
+            topUsd = mUsd;
+            topModel = catalogById.get(mId)?.displayName ?? mId;
+          }
+        }
+        return {
+          userId: uid,
+          displayName: u?.displayName ?? uid,
+          email: u?.email ?? uid,
+          teamName: u ? (teamById.get(u.teamId)?.name ?? u.teamId) : '',
+          spendUsd: Number(uAgg.usd.toFixed(2)),
+          multipleOfMedian:
+            concentration.medianUserSpendUsd > 0
+              ? Number((uAgg.usd / concentration.medianUserSpendUsd).toFixed(1))
+              : 1,
+          topModel,
+        };
+      });
+
+    // Runaway Burst Events
+    const runawayBursts: RunawayBurstEvent[] = rawBursts.map((rb) => {
+      const reasons: RunawayTriggerReason[] = [];
+      if (rb.spendUsd >= runawayUsdThreshold) reasons.push('hourly_spend');
+      if (rb.requestCount >= runawayReqThreshold) reasons.push('hourly_requests');
+      if (rb.avgInputTokens >= 120_000 && rb.requestCount >= 5) reasons.push('context_bloat');
+      if (rb.errorCount >= 15) reasons.push('retry_storm');
+      const u = userById.get(rb.userId);
+      return {
+        userId: rb.userId,
+        userEmail: rb.userEmail || u?.email || rb.userId,
+        displayName: u?.displayName ?? rb.userEmail ?? rb.userId,
+        buId: rb.buId,
+        buName: buById.get(rb.buId)?.name ?? rb.buId,
+        teamId: rb.teamId,
+        teamName: teamById.get(rb.teamId)?.name ?? rb.teamId,
+        hourIso: rb.hourIso,
+        requestCount: rb.requestCount,
+        spendUsd: rb.spendUsd,
+        avgInputTokens: rb.avgInputTokens,
+        errorCount: rb.errorCount,
+        topModel: catalogById.get(resolveModelAlias(rb.topModel))?.displayName ?? rb.topModel,
+        triggerReasons: reasons.length > 0 ? reasons : ['hourly_spend'],
+        sampleTraceId: rb.sampleTraceId,
+      };
+    });
+
+    // Variance Attribution
+    const totalDeltaUsd = Number((totalUsd - prevTotalUsd).toFixed(4));
+    const totalDeltaPct =
+      prevTotalUsd > 0 ? Number(((totalDeltaUsd / prevTotalUsd) * 100).toFixed(1)) : null;
+    const varianceAttribution = {
+      currentPeriodUsd: Number(totalUsd.toFixed(4)),
+      previousPeriodUsd: Number(prevTotalUsd.toFixed(4)),
+      totalDeltaUsd,
+      totalDeltaPct,
+      topScopeDrivers: computeSpendDrivers(curScopeDriverMap, prevScopeDriverMap, 5),
+      topModelDrivers: computeSpendDrivers(curModelDriverMap, prevModelUsd, 5),
+      topOutlierUsers,
+    };
+
+    // Deterministic Optimization Recommendations (real under-utilized pools, chronic top-ups & idle keys)
+    const periodDays = Math.max(1, dayKeys.length);
+    const monthlyMultiplier =
+      query.month || query.range === 'last_month' || query.range === '30d'
+        ? 1
+        : Number((30 / periodDays).toFixed(3));
+
+    const underUtilizedScopes: Array<{
+      scopeType: ScopeType;
+      scopeId: string;
+      scopeName: string;
+      allocatedUsd: number;
+      utilizationPct: number;
+    }> = [];
+    if (scopeType === 'org' && primaryOrg) {
+      for (const bu of primaryOrg.businessUnits) {
+        if (!bu.policy.monthlyUncapped && bu.effectiveLimitUsd >= 100 && bu.utilizationPct < 25) {
+          underUtilizedScopes.push({
+            scopeType: 'bu',
+            scopeId: bu.buId,
+            scopeName: bu.name,
+            allocatedUsd: bu.effectiveLimitUsd,
+            utilizationPct: bu.utilizationPct,
+          });
+        }
+      }
+    } else if (scopeType === 'bu') {
+      const bu = buById.get(scopeId);
+      for (const tm of bu?.teams ?? []) {
+        if (!tm.policy.monthlyUncapped && tm.effectiveLimitUsd >= 50 && tm.utilizationPct < 25) {
+          underUtilizedScopes.push({
+            scopeType: 'team',
+            scopeId: tm.teamId,
+            scopeName: tm.name,
+            allocatedUsd: tm.effectiveLimitUsd,
+            utilizationPct: tm.utilizationPct,
+          });
+        }
+      }
+    }
+
+    const recentApprovedByScope = new Map<
+      string,
+      { scopeType: ScopeType; scopeId: string; scopeName: string; count: number; totalUsd: number }
+    >();
+    for (const t of approvedTopups30d) {
+      if (t.createdAt < thirtyDaysAgoIso) continue;
+      if (scopeType === 'bu' && t.scopeType === 'bu' && t.scopeId !== scopeId) continue;
+      if (scopeType === 'team' && t.scopeType === 'team' && t.scopeId !== scopeId) continue;
+      const key = `${t.scopeType}:${t.scopeId}`;
+      const prev = recentApprovedByScope.get(key) ?? {
+        scopeType: t.scopeType as ScopeType,
+        scopeId: t.scopeId,
+        scopeName: t.scopeName,
+        count: 0,
+        totalUsd: 0,
+      };
+      prev.count += 1;
+      prev.totalUsd += t.requestedUsd;
+      recentApprovedByScope.set(key, prev);
+    }
+    const chronicTopUpScopes = Array.from(recentApprovedByScope.values())
+      .filter((x) => x.count >= 2)
+      .sort((a, b) => b.count - a.count)
+      .map((x) => ({
+        scopeType: x.scopeType,
+        scopeId: x.scopeId,
+        scopeName: x.scopeName,
+        approvedCount: x.count,
+        avgRequestedUsd: Number((x.totalUsd / x.count).toFixed(2)),
+      }));
+
+    const idlePhase1KeysCount = activePhase1Keys.filter((k) => {
+      if (!scopedActiveIds.has(k.userId)) return false;
+      return (userSpendMap.get(k.userId)?.usd ?? 0) === 0;
+    }).length;
+
+    const cacheHitRatePct =
+      totalInputTokens > 0 ? Number(((totalCachedTokens / totalInputTokens) * 100).toFixed(1)) : 0;
+    const outPlusThinkTotalUsd = totalOutputCostUsd + totalThinkingCostUsd;
+    const thinkingCostSharePct =
+      outPlusThinkTotalUsd > 0
+        ? Number(((totalThinkingCostUsd / outPlusThinkTotalUsd) * 100).toFixed(1))
+        : 0;
+    const thinkingToOutputRatio =
+      totalOutputTokens > 0 ? Number((totalThinkingTokens / totalOutputTokens).toFixed(2)) : 0;
+
+    const recommendations = generateFinOpsRecommendations({
+      scopeType,
+      scopeId,
+      scopeName,
+      monthlyMultiplier,
+      cacheTargetPct,
+      totalUsd,
+      totalRequests,
+      cacheHitRatePct,
+      missedCacheOpportunityUsd: totalMissedCacheUsd,
+      thinkingTaxUsd: totalThinkingCostUsd,
+      thinkingCostSharePct,
+      longContextCliffRequests,
+      longContextCliffUsd,
+      modelEfficiency,
+      runawayBursts,
+      underUtilizedScopes,
+      chronicTopUpScopes,
+      idlePhase1KeysCount,
+    });
+
+    // What-If Simulator Real Baseline
+    const targetEconomyModels = catalog
+      .filter((m) => m.enabled && (m.tier === 'flash' || m.tier === 'flash_lite' || m.modelId === 'gemini-4-neon'))
+      .sort((a, b) => a.outputUsdPer1m - b.outputUsdPer1m)
+      .map((m) => ({
+        modelId: m.modelId,
+        displayName: m.displayName,
+        inputUsdPer1m: m.inputUsdPer1m,
+        cachedInputUsdPer1m: m.cachedInputUsdPer1m,
+        outputUsdPer1m: m.outputUsdPer1m,
+        thinkingOutputUsdPer1m:
+          m.thinkingOutputUsdPer1m > 0 ? m.thinkingOutputUsdPer1m : m.outputUsdPer1m,
+      }));
+
+    const whatIfBaseline: WhatIfBaseline = {
+      periodDays,
+      monthlyMultiplier,
+      currentMonthlyRunRateUsd: Number((totalUsd * monthlyMultiplier).toFixed(2)),
+      currentCacheHitRatePct: cacheHitRatePct,
+      currentThinkingCostUsd: Number((totalThinkingCostUsd * monthlyMultiplier).toFixed(2)),
+      currentFrontierUsd: Number(
+        (
+          modelEfficiency
+            .filter((m) => m.tier === 'frontier' || m.tier === 'pro')
+            .reduce((s, m) => s + m.totalUsd, 0) * monthlyMultiplier
+        ).toFixed(2),
+      ),
+      activeUsersCount: activeUserSpends.length,
+      activeUserMonthlySpendsUsd: activeUserSpends
+        .map((v) => Number((v * monthlyMultiplier).toFixed(2)))
+        .sort((a, b) => b - a),
+      models: whatIfModels,
+      targetEconomyModels,
+    };
+
+    const blendedUsdPer1mTokens =
+      totalTokens > 0 ? Number(((totalUsd / totalTokens) * 1_000_000).toFixed(2)) : 0;
+    const previousBlendedUsdPer1mTokens =
+      prevTotalTokens > 0 ? Number(((prevTotalUsd / prevTotalTokens) * 1_000_000).toFixed(2)) : null;
+
+    const response: FinOpsEfficiencyResponse = {
+      generatedAt: now.toISOString(),
+      timezone: timeZone,
+      source: useBigQuery ? 'bigquery' : 'sql',
+      range: query.range,
+      month: query.month ?? null,
+      scope: { scopeType, scopeId, scopeName, clamped },
+      thresholds: {
+        cacheTargetPct,
+        runawayHourlyUsdThreshold: runawayUsdThreshold,
+        runawayHourlyReqThreshold: runawayReqThreshold,
+      },
+      kpis: {
+        blendedUsdPer1mTokens,
+        previousBlendedUsdPer1mTokens,
+        thinkingTaxUsd: Number(totalThinkingCostUsd.toFixed(4)),
+        thinkingCostSharePct,
+        thinkingToOutputRatio,
+        cacheHitRatePct,
+        missedCacheOpportunityUsd: Number(totalMissedCacheUsd.toFixed(4)),
+        longContextCliffRequests,
+        longContextCliffUsd: Number(longContextCliffUsd.toFixed(4)),
+        contextBloat100kRequests,
+        frictionEventsCount,
+        frictionBreakdown,
+      },
+      modelEfficiency,
+      effortBreakdown,
+      unitEconomicsDaily,
+      concentration,
+      runawayBursts,
+      varianceAttribution,
+      recommendations,
+      whatIfBaseline,
+    };
+
+    return response;
+  });
+
+  // -------------------------------------------------------------------------
+  // 2. GET /api/v1/analytics/chargeback — Cost-Center BvA & FOCUS 1.2 Preview
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/analytics/chargeback', async (req, reply) => {
+    const query = parseOrReply(ChargebackQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+
+    const authUser = getAuthenticatedUser(req);
+    const now = new Date();
+    const opsSettings = await services.repo.getOpsSettings();
+    const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const { sinceIso, dayKeys, billingPeriodStart, billingPeriodEnd } = computeRangeWindow(
+      query.range,
+      now,
+      timeZone,
+      query.month,
+    );
+    const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
+    const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
+
+    const [tree, catalog, allActiveOrgUsers] = await Promise.all([
+      buildHierarchyTree(services, { includeUsers: false, authUser }),
+      services.repo.listModels(),
+      services.repo.listUsers({ status: 'active' }),
+    ]);
+
+    const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
+    const primaryOrg = tree.organizations[0];
+    const buById = new Map(
+      tree.organizations.flatMap((o) => o.businessUnits.map((b) => [b.buId, b] as const)),
+    );
+    const teamById = new Map(
+      tree.organizations.flatMap((o) =>
+        o.businessUnits.flatMap((b) => b.teams.map((t) => [t.teamId, t] as const)),
+      ),
+    );
+
+    let scopeType: 'org' | 'bu' = query.scopeType ?? 'org';
+    let scopeId = query.scopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
+    if (authUser?.role === 'bu_admin') {
+      scopeType = 'bu';
+      scopeId = authUser.buId;
+    } else if (authUser?.role === 'team_manager') {
+      scopeType = 'bu';
+      scopeId = authUser.buId;
+    }
+
+    const visibleBus =
+      scopeType === 'bu'
+        ? (primaryOrg?.businessUnits.filter((b) => b.buId === scopeId) ?? [])
+        : (primaryOrg?.businessUnits ?? []);
+
+    const scopedUsers = allActiveOrgUsers.filter((u) =>
+      scopeType === 'bu' ? u.buId === scopeId : true,
+    );
+
+    const unified = await fetchUnifiedTelemetry({
+      services,
+      opsSettings,
+      users: scopedUsers,
+      catalog,
+      primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+      source: query.source,
+      windowKeys: dayKeys,
+      fetchSinceIso: sinceIso,
+      hourlySinceIso: sinceIso,
+      filter: {
+        orgId: scopeType === 'org' ? scopeId : undefined,
+        buId: scopeType === 'bu' ? scopeId : undefined,
+      },
+      providerFilter: query.provider,
+      allowOrgWideLitellm: false,
+      now,
+    });
+
+    const buSpend = new Map<
+      string,
+      {
+        usd: number;
+        cacheSaved: number;
+        dgSaved: number;
+        activeUsers: Set<string>;
+      }
+    >();
+    let unallocatedDirectVertexUsd = 0;
+
+    for (const b of unified.activeBuckets) {
+      if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
+      const calc = computeBucketUsdBreakdown(b, catalogById);
+      if (!buById.has(b.buId)) {
+        unallocatedDirectVertexUsd += calc.totalUsd;
+        continue;
+      }
+      const prev = buSpend.get(b.buId) ?? {
+        usd: 0,
+        cacheSaved: 0,
+        dgSaved: 0,
+        activeUsers: new Set(),
+      };
+      prev.usd += calc.totalUsd;
+      prev.cacheSaved += calc.cacheSavingsUsd;
+      prev.dgSaved += calc.downgradeSavingsUsd;
+      if (b.userId) prev.activeUsers.add(b.userId);
+      buSpend.set(b.buId, prev);
+    }
+
+    const provByBu = new Map<string, Set<string>>();
+    for (const u of scopedUsers) {
+      let s = provByBu.get(u.buId);
+      if (!s) {
+        s = new Set();
+        provByBu.set(u.buId, s);
+      }
+      s.add(u.userId);
+    }
+
+    const daysInWindow = Math.max(1, dayKeys.length);
+    const proration =
+      query.month || query.range === 'last_month' || query.range === '30d'
+        ? 1
+        : Math.min(1, daysInWindow / 30);
+    const seatBenchmark = opsSettings.seatBenchmarkUsdPerUser ?? 30;
+
+    // Group BUs by Cost Center
+    const ccGroups = new Map<
+      string,
+      {
+        buIds: string[];
+        buNames: string[];
+        provisionedUsers: number;
+        activeUsers: number;
+        allocatedBudgetUsd: number;
+        topUpsGrantedUsd: number;
+        effectiveBudgetUsd: number;
+        actualSpendUsd: number;
+        cacheSavingsUsd: number;
+        downgradeSavingsUsd: number;
+        hasUncapped: boolean;
+      }
+    >();
+
+    for (const bu of visibleBus) {
+      const cc = (bu.costCenter ?? '').trim() || 'UNASSIGNED';
+      const provSet = provByBu.get(bu.buId) ?? new Set();
+      const sp = buSpend.get(bu.buId);
+      let actCount = 0;
+      if (sp) {
+        for (const uid of sp.activeUsers) {
+          if (provSet.has(uid)) actCount += 1;
+        }
+      }
+      const prev = ccGroups.get(cc) ?? {
+        buIds: [],
+        buNames: [],
+        provisionedUsers: 0,
+        activeUsers: 0,
+        allocatedBudgetUsd: 0,
+        topUpsGrantedUsd: 0,
+        effectiveBudgetUsd: 0,
+        actualSpendUsd: 0,
+        cacheSavingsUsd: 0,
+        downgradeSavingsUsd: 0,
+        hasUncapped: false,
+      };
+      prev.buIds.push(bu.buId);
+      prev.buNames.push(bu.name);
+      prev.provisionedUsers += provSet.size;
+      prev.activeUsers += actCount;
+      prev.allocatedBudgetUsd += bu.baseLimitUsd;
+      prev.topUpsGrantedUsd += bu.activeTopupUsd;
+      prev.effectiveBudgetUsd += bu.effectiveLimitUsd;
+      prev.actualSpendUsd += sp?.usd ?? 0;
+      prev.cacheSavingsUsd += sp?.cacheSaved ?? 0;
+      prev.downgradeSavingsUsd += sp?.dgSaved ?? 0;
+      if (bu.policy.monthlyUncapped) prev.hasUncapped = true;
+      ccGroups.set(cc, prev);
+    }
+
+    let totalAllocated = 0;
+    let totalTopups = 0;
+    let totalEffective = 0;
+    let totalActual = 0;
+    let strandedBudgetUsd = 0;
+    let underUtilizedCount = 0;
+    let constrainedCount = 0;
+
+    const costCenterRows: CostCenterBvaRow[] = Array.from(ccGroups.entries())
+      .map(([costCenter, g]) => {
+        totalAllocated += g.allocatedBudgetUsd;
+        totalTopups += g.topUpsGrantedUsd;
+        totalEffective += g.effectiveBudgetUsd;
+        totalActual += g.actualSpendUsd;
+
+        const utilizationPct =
+          !g.hasUncapped && g.effectiveBudgetUsd > 0
+            ? computeUtilizationPct(g.actualSpendUsd, g.effectiveBudgetUsd)
+            : null;
+        const varianceUsd = Number((g.actualSpendUsd - g.effectiveBudgetUsd).toFixed(2));
+        const variancePct =
+          g.effectiveBudgetUsd > 0
+            ? Number(((varianceUsd / g.effectiveBudgetUsd) * 100).toFixed(1))
+            : null;
+
+        let allocationHealth: AllocationHealth = 'balanced';
+        if (utilizationPct !== null && utilizationPct >= 90) {
+          allocationHealth = 'constrained';
+          constrainedCount += 1;
+        } else if (utilizationPct !== null && utilizationPct < 25 && g.effectiveBudgetUsd >= 50) {
+          allocationHealth = 'under_utilized';
+          underUtilizedCount += 1;
+          strandedBudgetUsd += Math.max(0, g.effectiveBudgetUsd - g.actualSpendUsd);
+        }
+
+        const paygVsSeatsSavingsUsd =
+          seatBenchmark > 0 && g.provisionedUsers > 0
+            ? Number((g.provisionedUsers * seatBenchmark * proration - g.actualSpendUsd).toFixed(2))
+            : null;
+
+        return {
+          costCenter,
+          buIds: g.buIds,
+          buNames: g.buNames,
+          provisionedUsers: g.provisionedUsers,
+          activeUsers: g.activeUsers,
+          allocatedBudgetUsd: Number(g.allocatedBudgetUsd.toFixed(2)),
+          topUpsGrantedUsd: Number(g.topUpsGrantedUsd.toFixed(2)),
+          effectiveBudgetUsd: Number(g.effectiveBudgetUsd.toFixed(2)),
+          actualSpendUsd: Number(g.actualSpendUsd.toFixed(2)),
+          varianceUsd,
+          variancePct,
+          utilizationPct,
+          allocationHealth,
+          paygVsSeatsSavingsUsd,
+          cacheSavingsUsd: Number(g.cacheSavingsUsd.toFixed(2)),
+          downgradeSavingsUsd: Number(g.downgradeSavingsUsd.toFixed(2)),
+        };
+      })
+      .sort((a, b) => b.actualSpendUsd - a.actualSpendUsd || b.effectiveBudgetUsd - a.effectiveBudgetUsd);
+
+    const buLookup = new Map(
+      Array.from(buById.entries()).map(([id, b]) => [id, { name: b.name, costCenter: b.costCenter }]),
+    );
+    const teamLookup = new Map(
+      Array.from(teamById.entries()).map(([id, t]) => [id, { name: t.name }]),
+    );
+    const allFocusRows = buildFocus12RecordsFromBuckets({
+      buckets: unified.activeBuckets,
+      rangeStartDate,
+      rangeEndDate,
+      billingPeriodStart,
+      billingPeriodEnd,
+      orgId: primaryOrg?.orgId ?? 'org-enterprise',
+      orgName: primaryOrg?.name ?? 'Enterprise Organization',
+      buById: buLookup,
+      teamById: teamLookup,
+      catalogById,
+    });
+
+    const response: ChargebackReportResponse = {
+      generatedAt: now.toISOString(),
+      timezone: timeZone,
+      billingPeriodStart,
+      billingPeriodEnd,
+      range: query.range,
+      month: query.month ?? null,
+      scope: {
+        scopeType,
+        scopeId,
+        scopeName:
+          scopeType === 'bu'
+            ? (buById.get(scopeId)?.name ?? scopeId)
+            : (primaryOrg?.name ?? 'Enterprise Organization'),
+      },
+      summary: {
+        totalAllocatedBudgetUsd: Number(totalAllocated.toFixed(2)),
+        totalTopUpsGrantedUsd: Number(totalTopups.toFixed(2)),
+        totalEffectiveBudgetUsd: Number(totalEffective.toFixed(2)),
+        totalActualSpendUsd: Number(totalActual.toFixed(2)),
+        netVarianceUsd: Number((totalActual - totalEffective).toFixed(2)),
+        strandedBudgetUsd: Number(strandedBudgetUsd.toFixed(2)),
+        underUtilizedCount,
+        constrainedCount,
+        unallocatedDirectVertexUsd: Number(unallocatedDirectVertexUsd.toFixed(2)),
+        totalFocusRows: allFocusRows.length,
+      },
+      costCenterRows,
+      focusPreview: allFocusRows.slice(0, 20),
+    };
+
+    return response;
+  });
+
+  // -------------------------------------------------------------------------
+  // 3. GET /api/v1/analytics/focus/export.csv — FinOps Foundation FOCUS 1.2 CSV
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/analytics/focus/export.csv', async (req, reply) => {
+    const query = parseOrReply(ChargebackQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+
+    const authUser = getAuthenticatedUser(req);
+    const now = new Date();
+    const opsSettings = await services.repo.getOpsSettings();
+    const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const { sinceIso, dayKeys, billingPeriodStart, billingPeriodEnd } = computeRangeWindow(
+      query.range,
+      now,
+      timeZone,
+      query.month,
+    );
+    const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
+    const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
+
+    const [tree, catalog, allUsers] = await Promise.all([
+      buildHierarchyTree(services, { includeUsers: false, authUser }),
+      services.repo.listModels(),
+      services.repo.listUsers({ status: 'active' }),
+    ]);
+    const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
+    const primaryOrg = tree.organizations[0];
+    const buLookup = new Map(
+      tree.organizations.flatMap((o) =>
+        o.businessUnits.map((b) => [b.buId, { name: b.name, costCenter: b.costCenter }] as const),
+      ),
+    );
+    const teamLookup = new Map(
+      tree.organizations.flatMap((o) =>
+        o.businessUnits.flatMap((b) => b.teams.map((t) => [t.teamId, { name: t.name }] as const)),
+      ),
+    );
+
+    let scopeType: 'org' | 'bu' = query.scopeType ?? 'org';
+    let scopeId = query.scopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
+    if (authUser?.role === 'bu_admin' || authUser?.role === 'team_manager') {
+      scopeType = 'bu';
+      scopeId = authUser.buId;
+    }
+
+    const unified = await fetchUnifiedTelemetry({
+      services,
+      opsSettings,
+      users: allUsers.filter((u) => (scopeType === 'bu' ? u.buId === scopeId : true)),
+      catalog,
+      primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+      source: query.source,
+      windowKeys: dayKeys,
+      fetchSinceIso: sinceIso,
+      hourlySinceIso: sinceIso,
+      filter: {
+        orgId: scopeType === 'org' ? scopeId : undefined,
+        buId: scopeType === 'bu' ? scopeId : undefined,
+      },
+      providerFilter: query.provider,
+      allowOrgWideLitellm: false,
+      now,
+    });
+
+    const records = buildFocus12RecordsFromBuckets({
+      buckets: unified.activeBuckets,
+      rangeStartDate,
+      rangeEndDate,
+      billingPeriodStart,
+      billingPeriodEnd,
+      orgId: primaryOrg?.orgId ?? 'org-enterprise',
+      orgName: primaryOrg?.name ?? 'Enterprise Organization',
+      buById: buLookup,
+      teamById: teamLookup,
+      catalogById,
+    });
+
+    const csv = buildFocus12Csv(records);
+    const periodSlug = query.month || query.range;
+    return reply
+      .header('Content-Type', 'text/csv; charset=utf-8')
+      .header(
+        'Content-Disposition',
+        `attachment; filename="agy-focus-1.2-${scopeType}-${periodSlug}.csv"`,
+      )
+      .send(csv);
+  });
+
+  // -------------------------------------------------------------------------
+  // 4. GET /api/v1/analytics/digest/preview & POST /api/v1/analytics/digest/send
+  // -------------------------------------------------------------------------
+  async function buildDigestPayload(params: {
+    authUser: ReturnType<typeof getAuthenticatedUser>;
+    scopeType?: 'org' | 'bu';
+    scopeId?: string;
+    range: UsageTimeRange;
+    month?: string;
+  }): Promise<FinOpsDigestPayload> {
+    const now = new Date();
+    const opsSettings = await services.repo.getOpsSettings();
+    const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+    const billingMonth = getBillingMonthInTz(now, timeZone);
+    const monthStartIso = getMonthStartIsoInTz(now, timeZone);
+    const { sinceIso, dayKeys, previousSinceIso, previousKeys } = computeRangeWindow(
+      params.range,
+      now,
+      timeZone,
+      params.month,
+    );
+    const fetchSinceIso = [sinceIso, previousSinceIso, monthStartIso].sort()[0];
+    const rangeStartDate = dayKeys[0] ?? getDateKeyInTz(now, timeZone);
+    const rangeEndDate = dayKeys[dayKeys.length - 1] ?? getDateKeyInTz(now, timeZone);
+    const todayDate = getDateKeyInTz(now, timeZone);
+    const [ty, tm, td] = todayDate.split('-').map(Number);
+    const daysInMonth = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+    const monthStartDate = `${billingMonth}-01`;
+
+    const [tree, catalog, allActiveUsers, pendingTopups] = await Promise.all([
+      buildHierarchyTree(services, { includeUsers: false, authUser: params.authUser }),
+      services.repo.listModels(),
+      services.repo.listUsers({ status: 'active' }),
+      services.repo.listTopUpRequests({ status: 'pending' }),
+    ]);
+
+    const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
+    const primaryOrg = tree.organizations[0];
+    const buById = new Map(
+      tree.organizations.flatMap((o) => o.businessUnits.map((b) => [b.buId, b] as const)),
+    );
+    const teamById = new Map(
+      tree.organizations.flatMap((o) =>
+        o.businessUnits.flatMap((b) => b.teams.map((t) => [t.teamId, t] as const)),
+      ),
+    );
+
+    let scopeType: 'org' | 'bu' = params.scopeType ?? 'org';
+    let scopeId = params.scopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
+    if (params.authUser?.role === 'bu_admin' || params.authUser?.role === 'team_manager') {
+      scopeType = 'bu';
+      scopeId = params.authUser.buId;
+    }
+
+    const scopeNode = scopeType === 'bu' ? buById.get(scopeId) : primaryOrg;
+    const scopeName = scopeNode?.name ?? scopeId;
+    const effectiveBudgetUsd =
+      scopeNode && !scopeNode.policy.monthlyUncapped ? scopeNode.effectiveLimitUsd : null;
+
+    const scopedUsers = allActiveUsers.filter((u) =>
+      scopeType === 'bu' ? u.buId === scopeId : true,
+    );
+    const scopedUserIds = new Set(scopedUsers.map((u) => u.userId));
+
+    const filter = {
+      orgId: scopeType === 'org' ? scopeId : undefined,
+      buId: scopeType === 'bu' ? scopeId : undefined,
+    };
+
+    const [unified, bursts] = await Promise.all([
+      fetchUnifiedTelemetry({
+        services,
+        opsSettings,
+        users: scopedUsers,
+        catalog,
+        primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
+        source: 'all',
+        windowKeys: dayKeys,
+        fetchSinceIso,
+        hourlySinceIso: sinceIso,
+        filter,
+        providerFilter: 'all',
+        allowOrgWideLitellm: false,
+        now,
+      }),
+      services.bqTelemetry.isFinOpsEnabled
+        ? services.bqTelemetry
+            .getRunawayBurstOutliers(
+              { ...filter, sinceIso },
+              {
+                minHourlyUsd: opsSettings.runawayHourlyUsdThreshold ?? 15,
+                minHourlyRequests: opsSettings.runawayHourlyReqThreshold ?? 30,
+                limit: 10,
+              },
+            )
+            .catch(() => [])
+        : services.repo.getRunawayBurstOutliers(
+            { ...filter, sinceIso },
+            {
+              minHourlyUsd: opsSettings.runawayHourlyUsdThreshold ?? 15,
+              minHourlyRequests: opsSettings.runawayHourlyReqThreshold ?? 30,
+              limit: 10,
+            },
+          ),
+    ]);
+
+    const prevKeySet = new Set(previousKeys);
+    let mtdSpendUsd = 0;
+    let windowSpendUsd = 0;
+    let cacheSavingsUsd = 0;
+    let downgradeSavingsUsd = 0;
+    let totalInput = 0;
+    let totalCached = 0;
+    const activeUserIds = new Set<string>();
+    const recentDays = new Map<string, number>();
+    const curMoverMap = new Map<string, { label: string; usd: number }>();
+    const prevMoverMap = new Map<string, number>();
+
+    for (const b of unified.activeBuckets) {
+      const calc = computeBucketUsdBreakdown(b, catalogById);
+      if (b.usageDate >= monthStartDate) mtdSpendUsd += calc.totalUsd;
+      recentDays.set(b.usageDate, (recentDays.get(b.usageDate) ?? 0) + calc.totalUsd);
+
+      const moverKey = scopeType === 'org' ? b.buId : b.teamId;
+      if (prevKeySet.has(b.usageDate) && moverKey) {
+        prevMoverMap.set(moverKey, (prevMoverMap.get(moverKey) ?? 0) + calc.totalUsd);
+      }
+      if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
+
+      windowSpendUsd += calc.totalUsd;
+      cacheSavingsUsd += calc.cacheSavingsUsd;
+      downgradeSavingsUsd += calc.downgradeSavingsUsd;
+      totalInput += calc.totalInputTokens;
+      totalCached += calc.cachedInputTokens;
+      if (b.userId && scopedUserIds.has(b.userId)) activeUserIds.add(b.userId);
+      if (moverKey) {
+        const label =
+          scopeType === 'org'
+            ? (buById.get(moverKey)?.name ?? moverKey)
+            : (teamById.get(moverKey)?.name ?? moverKey);
+        const cur = curMoverMap.get(moverKey);
+        if (cur) cur.usd += calc.totalUsd;
+        else curMoverMap.set(moverKey, { label, usd: calc.totalUsd });
+      }
+    }
+
+    const elapsedFrac = Math.max(0.5, (now.getTime() - Date.parse(monthStartIso)) / 86_400_000);
+    const projectedEomUsd = Number(((mtdSpendUsd / elapsedFrac) * daysInMonth).toFixed(2));
+    const utilizationPct =
+      effectiveBudgetUsd && effectiveBudgetUsd > 0
+        ? computeUtilizationPct(mtdSpendUsd, effectiveBudgetUsd)
+        : null;
+    const projectedEomPct =
+      effectiveBudgetUsd && effectiveBudgetUsd > 0
+        ? computeUtilizationPct(projectedEomUsd, effectiveBudgetUsd)
+        : null;
+
+    const todaySpend = recentDays.get(todayDate) ?? 0;
+    let prevSum = 0;
+    let prevCount = 0;
+    for (let i = 1; i <= 7; i += 1) {
+      const k = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - i)));
+      const v = recentDays.get(k) ?? 0;
+      if (v > 0) {
+        prevSum += v;
+        prevCount += 1;
+      }
+    }
+    const rolling7dAvg = prevCount > 0 ? prevSum / prevCount : 0;
+    const anomalyRatio = rolling7dAvg > 0 ? Number((todaySpend / rolling7dAvg).toFixed(2)) : 0;
+    const anomalyDetected = prevCount >= 3 && todaySpend >= 1 && anomalyRatio >= 2;
+
+    const seatBench = opsSettings.seatBenchmarkUsdPerUser ?? 30;
+    const proration = Math.min(1, Math.max(1 / 30, dayKeys.length / 30));
+    const paygVsSeatsSavingsUsd =
+      seatBench > 0 && scopedUsers.length > 0
+        ? Number((scopedUsers.length * seatBench * proration - windowSpendUsd).toFixed(2))
+        : null;
+
+    const topMovers = computeSpendDrivers(curMoverMap, prevMoverMap, 3).map((d) => ({
+      label: d.label,
+      spendUsd: Number(d.currentUsd.toFixed(2)),
+      deltaUsd: Number(d.deltaUsd.toFixed(2)),
+    }));
+
+    const cachePct = totalInput > 0 ? (totalCached / totalInput) * 100 : 0;
+    const cacheTarget = opsSettings.cacheTargetPct ?? 70;
+    const missedCacheEst =
+      totalInput > 0 && cachePct < cacheTarget
+        ? Number(
+            (
+              ((totalInput * ((cacheTarget - cachePct) / 100) * 1.8) / 1_000_000) *
+              (30 / Math.max(1, dayKeys.length))
+            ).toFixed(2),
+          )
+        : 0;
+
+    const topRecommendation =
+      bursts.length > 0
+        ? {
+            title: `Investigate ${bursts.length} runaway agent burst${bursts.length === 1 ? '' : 's'} (peak $${bursts[0].spendUsd.toFixed(2)}/hr)`,
+            estimatedMonthlySavingsUsd: null,
+          }
+        : missedCacheEst >= 5
+          ? {
+              title: `Improve prompt cache hit rate (${cachePct.toFixed(0)}% → ${cacheTarget}%)`,
+              estimatedMonthlySavingsUsd: missedCacheEst,
+            }
+          : null;
+
+    return {
+      generatedAt: now.toISOString(),
+      periodLabel: params.month ? `Billing ${params.month}` : `Last ${dayKeys.length}d (${rangeStartDate} – ${rangeEndDate})`,
+      scopeName,
+      mtdSpendUsd: Number(mtdSpendUsd.toFixed(2)),
+      effectiveBudgetUsd,
+      utilizationPct,
+      projectedEomUsd,
+      projectedEomPct,
+      cacheSavingsUsd: Number(cacheSavingsUsd.toFixed(2)),
+      downgradeSavingsUsd: Number(downgradeSavingsUsd.toFixed(2)),
+      paygVsSeatsSavingsUsd,
+      activeUsersCount: activeUserIds.size,
+      provisionedUsersCount: scopedUsers.length,
+      pendingTopupsCount: pendingTopups.length,
+      anomalyDetected,
+      anomalyRatio,
+      runawayBurstsCount: bursts.length,
+      topMovers,
+      topRecommendation,
+      slackConfigured: Boolean(opsSettings.slackWebhookUrl?.trim()),
+      teamsConfigured: Boolean(opsSettings.teamsWebhookUrl?.trim()),
+    };
+  }
+
+  app.get('/api/v1/analytics/digest/preview', async (req, reply) => {
+    const query = parseOrReply(ChargebackQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+    return buildDigestPayload({
+      authUser: getAuthenticatedUser(req),
+      scopeType: query.scopeType,
+      scopeId: query.scopeId,
+      range: query.range,
+      month: query.month,
+    });
+  });
+
+  app.post('/api/v1/analytics/digest/send', async (req, reply) => {
+    const input = parseOrReply(SendFinOpsDigestInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    const digest = await buildDigestPayload({
+      authUser: getAuthenticatedUser(req),
+      scopeType: input.scopeType,
+      scopeId: input.scopeId,
+      range: input.range,
+      month: input.month,
+    });
+
+    const targets: Array<{ channel: 'slack' | 'teams'; url: string }> = [];
+    if (
+      (input.target === 'slack' || input.target === 'all') &&
+      opsSettings.slackWebhookUrl?.trim()
+    ) {
+      targets.push({ channel: 'slack', url: opsSettings.slackWebhookUrl.trim() });
+    }
+    if (
+      (input.target === 'teams' || input.target === 'all') &&
+      opsSettings.teamsWebhookUrl?.trim()
+    ) {
+      targets.push({ channel: 'teams', url: opsSettings.teamsWebhookUrl.trim() });
+    }
+
+    if (targets.length === 0) {
+      return reply.code(400).send({
+        error: 'No Slack or Microsoft Teams webhook URL is configured in Guardrails & Settings.',
+        code: 'WEBHOOK_NOT_CONFIGURED',
+      });
+    }
+
+    for (const t of targets) {
+      if (!isSafeHttpsIssuerUrl(t.url)) {
+        return reply.code(400).send({
+          error: `Configured ${t.channel} webhook URL is not a safe public HTTPS endpoint`,
+          code: 'UNSAFE_WEBHOOK_URL',
+        });
+      }
+    }
+
+    const summaryLines = [
+      `*Antigravity FinOps Digest — ${digest.scopeName}* (${digest.periodLabel})`,
+      `• MTD Spend: *$${digest.mtdSpendUsd.toFixed(2)}*${digest.effectiveBudgetUsd ? ` / $${digest.effectiveBudgetUsd.toFixed(0)} (${digest.utilizationPct?.toFixed(0)}%)` : ''} · Projected EOM: *$${digest.projectedEomUsd.toFixed(0)}*`,
+      `• Savings: Cache *$${digest.cacheSavingsUsd.toFixed(2)}* + Auto-Downgrade *$${digest.downgradeSavingsUsd.toFixed(2)}*${digest.paygVsSeatsSavingsUsd !== null ? ` · PAYG vs Seats: *${digest.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}$${Math.abs(digest.paygVsSeatsSavingsUsd).toFixed(0)}*` : ''}`,
+      `• Adoption: *${digest.activeUsersCount}/${digest.provisionedUsersCount}* active devs · Pending top-ups: *${digest.pendingTopupsCount}* · Runaway bursts: *${digest.runawayBurstsCount}*`,
+    ];
+    if (digest.topMovers.length > 0) {
+      summaryLines.push(
+        `• Top spend drivers: ${digest.topMovers.map((m) => `${m.label} ($${m.spendUsd.toFixed(2)})`).join(', ')}`,
+      );
+    }
+    if (digest.topRecommendation) {
+      summaryLines.push(`• Recommended action: ${digest.topRecommendation.title}`);
+    }
+
+    const deliveries: SendDigestResponse['deliveries'] = [];
+    for (const t of targets) {
+      const payload =
+        t.channel === 'slack'
+          ? { text: summaryLines.join('\n') }
+          : {
+              '@type': 'MessageCard',
+              '@context': 'http://schema.org/extensions',
+              summary: `Antigravity FinOps Digest — ${digest.scopeName}`,
+              themeColor: digest.anomalyDetected || digest.runawayBurstsCount > 0 ? 'D97706' : '2E6FFF',
+              title: `Antigravity FinOps Digest — ${digest.scopeName} (${digest.periodLabel})`,
+              text: summaryLines.slice(1).join('\n\n'),
+            };
+      try {
+        const res = await fetch(t.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(8_000),
+        });
+        deliveries.push({
+          channel: t.channel,
+          ok: res.ok,
+          statusCode: res.status,
+          message: res.ok
+            ? `Delivered to ${t.channel} (HTTP ${res.status})`
+            : `Webhook returned HTTP ${res.status}`,
+        });
+      } catch (err) {
+        deliveries.push({
+          channel: t.channel,
+          ok: false,
+          message: err instanceof Error ? err.message : 'Network error',
+        });
+      }
+    }
+
+    const allOk = deliveries.every((d) => d.ok);
+    await recordAdminAudit(services, req, {
+      action: 'finops.digest_sent',
+      targetType: 'finops_digest',
+      targetId: digest.scopeName,
+      summary: `Sent Executive FinOps Digest (${digest.periodLabel}) to ${deliveries.map((d) => `${d.channel}:${d.ok ? 'ok' : 'fail'}`).join(', ')}`,
+      after: { scopeName: digest.scopeName, periodLabel: digest.periodLabel, deliveries },
+    });
+
+    const response: SendDigestResponse = {
+      ok: allOk,
+      sentAt: new Date().toISOString(),
+      deliveries,
+      digest,
+    };
+    return response;
+  });
+}

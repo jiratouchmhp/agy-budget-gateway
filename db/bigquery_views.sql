@@ -118,6 +118,35 @@ FROM gateway_daily g
 LEFT JOIN billing_daily b USING (usage_date);
 
 -- ==============================================================================
+-- FinOps Foundation FOCUS 1.2 Normalized Daily View (Looker Studio / BI Ready)
+-- ==============================================================================
+CREATE OR REPLACE VIEW `<PROJECT_ID>.ag_finops.v_finops_focus_daily` AS
+SELECT
+  FORMAT_TIMESTAMP('%Y-%m-01T00:00:00Z', event_ts, 'UTC') AS BillingPeriodStart,
+  FORMAT_TIMESTAMP('%Y-%m-%dT00:00:00Z', TIMESTAMP_TRUNC(event_ts, DAY, 'UTC'), 'UTC') AS ChargePeriodStart,
+  'Usage' AS ChargeCategory,
+  'Usage-Based' AS ChargeFrequency,
+  org_id AS BillingAccountId,
+  bu_id AS SubAccountId,
+  'Google Cloud' AS ProviderName,
+  'AI and Machine Learning' AS ServiceCategory,
+  'Vertex AI / Antigravity PAYG' AS ServiceName,
+  served_model AS SkuId,
+  team_id,
+  user_email,
+  COALESCE(client_surface, 'antigravity') AS client_surface,
+  COALESCE(NULLIF(auth_method, ''), 'virtual_key') AS auth_method,
+  COUNT(*) AS request_count,
+  SUM(GREATEST(COALESCE(input_tokens, 0) - COALESCE(cached_input_tokens, 0), 0)) AS uncached_input_tokens,
+  SUM(COALESCE(cached_input_tokens, 0)) AS cached_input_tokens,
+  SUM(COALESCE(output_tokens, 0)) AS output_tokens,
+  SUM(COALESCE(thinking_tokens, 0)) AS thinking_tokens,
+  ROUND(SUM(COALESCE(estimated_usd, 0)), 6) AS EffectiveCost,
+  'USD' AS BillingCurrency
+FROM `<PROJECT_ID>.ag_finops.inference_usage_events`
+GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14;
+
+-- ==============================================================================
 -- Example Row-Level Security (RLS) Policy for BU Managers on FinOps Table
 -- ==============================================================================
 -- CREATE OR REPLACE ROW ACCESS POLICY rls_bu_engineering

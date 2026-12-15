@@ -98,6 +98,9 @@ export function OpsSettingsPage({
   const [defaultUserMonthlyUsd, setDefaultUserMonthlyUsd] = useState('200');
   const [defaultUserDailyUsd, setDefaultUserDailyUsd] = useState('25');
   const [seatBenchmarkUsd, setSeatBenchmarkUsd] = useState('30');
+  const [cacheTargetPct, setCacheTargetPct] = useState('70');
+  const [runawayHourlyUsd, setRunawayHourlyUsd] = useState('15');
+  const [runawayHourlyReq, setRunawayHourlyReq] = useState('30');
   const [settingsSubTab, setSettingsSubTab] = useState<SettingsSubTab>('guardrails');
   const [testingWebhook, setTestingWebhook] = useState<'slack' | 'teams' | null>(null);
   const [webhookTestMsg, setWebhookTestMsg] = useState<
@@ -251,6 +254,9 @@ export function OpsSettingsPage({
           : '',
       );
       setSeatBenchmarkUsd(String(s.seatBenchmarkUsdPerUser ?? 30));
+      setCacheTargetPct(String(s.cacheTargetPct ?? 70));
+      setRunawayHourlyUsd(String(s.runawayHourlyUsdThreshold ?? 15));
+      setRunawayHourlyReq(String(s.runawayHourlyReqThreshold ?? 30));
       setSlackWebhookUrl(s.slackWebhookUrl ?? '');
       setTeamsWebhookUrl(s.teamsWebhookUrl ?? '');
       setAlertEmailsRaw(s.alertEmailRecipients.join(', '));
@@ -302,6 +308,9 @@ export function OpsSettingsPage({
       const parsedDefaultDaily =
         defaultUserDailyUsd.trim() !== '' ? Number(defaultUserDailyUsd) : null;
       const parsedSeatBenchmark = Number(seatBenchmarkUsd);
+      const parsedCacheTarget = Number(cacheTargetPct);
+      const parsedRunawayUsd = Number(runawayHourlyUsd);
+      const parsedRunawayReq = Number(runawayHourlyReq);
 
       const updated = await updateOpsSettings({
         modelArmorMode,
@@ -322,6 +331,18 @@ export function OpsSettingsPage({
         seatBenchmarkUsdPerUser:
           Number.isFinite(parsedSeatBenchmark) && parsedSeatBenchmark >= 0
             ? Math.min(1000, parsedSeatBenchmark)
+            : 30,
+        cacheTargetPct:
+          Number.isFinite(parsedCacheTarget)
+            ? Math.max(10, Math.min(95, Math.round(parsedCacheTarget)))
+            : 70,
+        runawayHourlyUsdThreshold:
+          Number.isFinite(parsedRunawayUsd)
+            ? Math.max(1, Math.min(1000, parsedRunawayUsd))
+            : 15,
+        runawayHourlyReqThreshold:
+          Number.isFinite(parsedRunawayReq)
+            ? Math.max(5, Math.min(1000, Math.round(parsedRunawayReq)))
             : 30,
         slackWebhookUrl: slackWebhookUrl.trim() || null,
         teamsWebhookUrl: teamsWebhookUrl.trim() || null,
@@ -548,6 +569,9 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
             ? String(settings.defaultUserDailyUsdLimit)
             : '') ||
         seatBenchmarkUsd !== String(settings.seatBenchmarkUsdPerUser ?? 30) ||
+        cacheTargetPct !== String(settings.cacheTargetPct ?? 70) ||
+        runawayHourlyUsd !== String(settings.runawayHourlyUsdThreshold ?? 15) ||
+        runawayHourlyReq !== String(settings.runawayHourlyReqThreshold ?? 30) ||
         slackWebhookUrl.trim() !== (settings.slackWebhookUrl ?? '') ||
         teamsWebhookUrl.trim() !== (settings.teamsWebhookUrl ?? '') ||
         alertEmailsRaw.trim() !== settings.alertEmailRecipients.join(', ') ||
@@ -1019,6 +1043,66 @@ sudo bash client/setup/setup_laptop_unix.sh --mode mtls \\
               />
               <p className="ledger-hint">
                 Compares PAYG spend against flat per-seat licenses on Dashboard. Set to 0 to hide.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 items-start gap-x-5 gap-y-4 md:grid-cols-3">
+            <div>
+              <label htmlFor="ops-cache-target" className="ledger-label">
+                Prompt Cache Target (%)
+              </label>
+              <input
+                id="ops-cache-target"
+                data-testid="ops-cache-target"
+                type="number"
+                min="10"
+                max="95"
+                step="5"
+                value={cacheTargetPct}
+                onChange={(e) => setCacheTargetPct(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                Target hit rate used to quantify recoverable prompt cache savings in FinOps Efficiency.
+              </p>
+            </div>
+            <div>
+              <label htmlFor="ops-runaway-usd" className="ledger-label">
+                Runaway Burst Hourly USD ($)
+              </label>
+              <input
+                id="ops-runaway-usd"
+                data-testid="ops-runaway-usd"
+                type="number"
+                min="1"
+                max="1000"
+                step="1"
+                value={runawayHourlyUsd}
+                onChange={(e) => setRunawayHourlyUsd(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                Flags a single engineer spending above this amount in a 1-hour window.
+              </p>
+            </div>
+            <div>
+              <label htmlFor="ops-runaway-req" className="ledger-label">
+                Runaway Burst Hourly Requests
+              </label>
+              <input
+                id="ops-runaway-req"
+                data-testid="ops-runaway-req"
+                type="number"
+                min="5"
+                max="1000"
+                step="5"
+                value={runawayHourlyReq}
+                onChange={(e) => setRunawayHourlyReq(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                Flags single-user request velocity bursts indicative of an unattended agent loop.
               </p>
             </div>
           </div>

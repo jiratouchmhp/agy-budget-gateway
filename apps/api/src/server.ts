@@ -38,6 +38,7 @@ import {
 } from './routes/context.js';
 import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerFinOpsRoutes } from './routes/finops.js';
 import { registerHierarchyRoutes } from './routes/hierarchy.js';
 import { registerIdentityRoutes } from './routes/identity.js';
 import { registerLiveGatewayRoutes } from './routes/liveGateway.js';
@@ -253,6 +254,10 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
       pathname === '/api/v1/hierarchy' ||
       pathname === '/api/v1/users' ||
       pathname === '/api/v1/users/export.csv' ||
+      pathname === '/api/v1/analytics/efficiency' ||
+      pathname === '/api/v1/analytics/chargeback' ||
+      pathname === '/api/v1/analytics/focus/export.csv' ||
+      pathname === '/api/v1/analytics/digest/preview' ||
       pathname.startsWith('/api/v1/logs/finops') ||
       pathname.startsWith('/api/v1/logs/alerts') ||
       pathname.startsWith('/api/v1/logs/traces/'))
@@ -279,7 +284,8 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     pathname.startsWith('/api/v1/models') ||
     pathname.startsWith('/api/v1/ops') ||
     pathname.startsWith('/api/v1/identity') ||
-    pathname === '/api/v1/topups/emergency'
+    pathname === '/api/v1/topups/emergency' ||
+    pathname === '/api/v1/analytics/digest/send'
   ) {
     return ['org_admin', 'bu_admin'];
   }
@@ -863,6 +869,7 @@ export async function buildApp(
   registerOnboardingRoutes(app, services);
   registerOverviewRoutes(app, services);
   registerAnalyticsRoutes(app, services);
+  registerFinOpsRoutes(app, services);
   registerHierarchyRoutes(app, services);
   registerModelAndOpsRoutes(app, services);
   registerTopUpRoutes(app, services);

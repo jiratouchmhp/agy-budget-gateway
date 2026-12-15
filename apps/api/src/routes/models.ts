@@ -858,6 +858,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         defaultResetTimezone: before.defaultResetTimezone,
         defaultUserMonthlyUsdLimit: before.defaultUserMonthlyUsdLimit,
         seatBenchmarkUsdPerUser: before.seatBenchmarkUsdPerUser,
+        cacheTargetPct: before.cacheTargetPct,
+        runawayHourlyUsdThreshold: before.runawayHourlyUsdThreshold,
+        runawayHourlyReqThreshold: before.runawayHourlyReqThreshold,
       },
       after: {
         modelArmorMode: updated.modelArmorMode,
@@ -868,6 +871,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         defaultResetTimezone: updated.defaultResetTimezone,
         defaultUserMonthlyUsdLimit: updated.defaultUserMonthlyUsdLimit,
         seatBenchmarkUsdPerUser: updated.seatBenchmarkUsdPerUser,
+        cacheTargetPct: updated.cacheTargetPct,
+        runawayHourlyUsdThreshold: updated.runawayHourlyUsdThreshold,
+        runawayHourlyReqThreshold: updated.runawayHourlyReqThreshold,
       },
     });
     return updated;

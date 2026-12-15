@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BudgetStatus,
+  ChargebackReportResponse,
+  FinOpsDigestPayload,
+  FinOpsEfficiencyResponse,
   HierarchyTreeResponse,
   ModelCatalogEntry,
   OpsCapabilities,
@@ -30,6 +33,9 @@ import {
   acknowledgeBudgetAlert,
   buildUsageExportCsvUrl,
   decideTopUp,
+  getFinOpsChargeback,
+  getFinOpsDigestPreview,
+  getFinOpsEfficiency,
   getHierarchy,
   getModels,
   getUsageAnalytics,
@@ -48,6 +54,9 @@ import {
   LiveVelocityCard,
   TelemetryHealthPopover,
 } from '../components/charts/TokenMonitorWidgets';
+import { ChargebackFocusTab } from '../components/finops/ChargebackFocusTab';
+import { FinOpsEfficiencyTab } from '../components/finops/FinOpsEfficiencyTab';
+import { WhatIfSimulatorTab } from '../components/finops/WhatIfSimulatorTab';
 import { ModelVendorIcon } from '../components/icons/BrandIcons';
 import { DownloadIcon, RefreshCwIcon } from '../components/icons/ShadcnIcons';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
@@ -70,6 +79,7 @@ type ChildSort = 'spend_desc' | 'tokens_desc' | 'requests_desc' | 'name_asc';
 type BreakdownTab = 'scope' | 'model' | 'daily';
 type GovernanceCardTab = 'approvals' | 'alerts';
 type AdoptionCardTab = 'funnel' | 'distribution';
+type DashboardViewTab = 'overview' | 'efficiency' | 'simulator' | 'chargeback';
 
 const DEEP_TELEMETRY_STORAGE_KEY = 'agy.dashboard.deepOpen';
 
@@ -120,7 +130,7 @@ interface DashboardPageProps {
       budgetsTab?: 'structure' | 'people' | 'approvals';
       statusFilter?: 'all' | BudgetStatus;
       gatewayTab?: 'models' | 'console' | 'ops';
-      accessTab?: 'identity' | 'audit';
+      accessTab?: 'identity' | 'keys' | 'audit';
       auditPlane?: 'finops' | 'soc' | 'alerts' | 'admin';
     },
   ) => void;
@@ -187,9 +197,21 @@ export function DashboardPage({
   };
 
   const [provider, setProvider] = useState<ProviderFilter>('all');
+  const [dashTab, setDashTab] = useState<DashboardViewTab>(() => {
+    if (typeof window === 'undefined') return 'overview';
+    const raw = new URLSearchParams(window.location.search).get('dashTab');
+    return raw === 'efficiency' || raw === 'simulator' || raw === 'chargeback' ? raw : 'overview';
+  });
   const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>('scope');
   const [adoptionTab, setAdoptionTab] = useState<AdoptionCardTab>('funnel');
   const [governanceTab, setGovernanceTab] = useState<GovernanceCardTab>('approvals');
+  const [efficiencyData, setEfficiencyData] = useState<FinOpsEfficiencyResponse | null>(null);
+  const [loadingEfficiency, setLoadingEfficiency] = useState(false);
+  const [efficiencyError, setEfficiencyError] = useState<string | null>(null);
+  const [chargebackData, setChargebackData] = useState<ChargebackReportResponse | null>(null);
+  const [digestPreview, setDigestPreview] = useState<FinOpsDigestPayload | null>(null);
+  const [loadingChargeback, setLoadingChargeback] = useState(false);
+  const [chargebackError, setChargebackError] = useState<string | null>(null);
   const [deepOpen, setDeepOpen] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(DEEP_TELEMETRY_STORAGE_KEY) === '1';
@@ -330,6 +352,126 @@ export function DashboardPage({
       abortRef.current?.abort();
     };
   }, [loadDashboard]);
+
+  // Sync dashTab to URL query parameter
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (dashTab === 'overview') params.delete('dashTab');
+    else params.set('dashTab', dashTab);
+    const qs = params.toString();
+    const nextUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', nextUrl);
+  }, [dashTab]);
+
+  const loadEfficiency = useCallback(async () => {
+    setLoadingEfficiency(true);
+    setEfficiencyError(null);
+    try {
+      const res = await getFinOpsEfficiency({
+        scopeType: scopeId ? scopeType : undefined,
+        scopeId: scopeId || undefined,
+        range,
+        month: month || undefined,
+        source,
+        provider,
+      });
+      setEfficiencyData(res);
+    } catch (err) {
+      setEfficiencyError(err instanceof Error ? err.message : 'Failed to load FinOps efficiency telemetry');
+    } finally {
+      setLoadingEfficiency(false);
+    }
+  }, [scopeType, scopeId, range, month, source, provider]);
+
+  const loadChargeback = useCallback(async () => {
+    setLoadingChargeback(true);
+    setChargebackError(null);
+    try {
+      const cbScopeType: 'org' | 'bu' = scopeType === 'bu' ? 'bu' : 'org';
+      const cbScopeId = cbScopeType === 'bu' ? scopeId : undefined;
+      const [cb, dg] = await Promise.all([
+        getFinOpsChargeback({
+          scopeType: cbScopeType,
+          scopeId: cbScopeId,
+          range,
+          month: month || undefined,
+          source,
+          provider,
+        }),
+        getFinOpsDigestPreview({
+          scopeType: cbScopeType,
+          scopeId: cbScopeId,
+          range,
+          month: month || undefined,
+        }).catch(() => null),
+      ]);
+      setChargebackData(cb);
+      setDigestPreview(dg);
+    } catch (err) {
+      setChargebackError(err instanceof Error ? err.message : 'Failed to load chargeback report');
+    } finally {
+      setLoadingChargeback(false);
+    }
+  }, [scopeType, scopeId, range, month, source, provider]);
+
+  useEffect(() => {
+    if (dashTab === 'efficiency' || dashTab === 'simulator') {
+      void loadEfficiency();
+    } else if (dashTab === 'chargeback') {
+      void loadChargeback();
+    }
+  }, [dashTab, loadEfficiency, loadChargeback]);
+
+  function openPolicyByScope(targetType: ScopeType, targetId: string) {
+    if (!tree) return;
+    const primaryOrg = tree.organizations[0];
+    if (!primaryOrg) return;
+    if (targetType === 'org') {
+      setPolicyTarget({
+        scopeType: 'org',
+        scopeId: primaryOrg.orgId,
+        scopeName: primaryOrg.name,
+        policy: primaryOrg.policy,
+        monthlySpendUsd: primaryOrg.monthlySpendUsd,
+        activeTopupUsd: primaryOrg.activeTopupUsd,
+        parentLimitUsd: null,
+      });
+      return;
+    }
+    if (targetType === 'bu') {
+      const bu = primaryOrg.businessUnits.find((b) => b.buId === targetId);
+      if (!bu) return;
+      setPolicyTarget({
+        scopeType: 'bu',
+        scopeId: bu.buId,
+        scopeName: bu.name,
+        policy: bu.policy,
+        monthlySpendUsd: bu.monthlySpendUsd,
+        activeTopupUsd: bu.activeTopupUsd,
+        parentLimitUsd: primaryOrg.policy.monthlyUncapped ? null : primaryOrg.effectiveLimitUsd,
+      });
+      return;
+    }
+    if (targetType === 'team') {
+      for (const bu of primaryOrg.businessUnits) {
+        const tm = bu.teams.find((t) => t.teamId === targetId);
+        if (tm) {
+          setPolicyTarget({
+            scopeType: 'team',
+            scopeId: tm.teamId,
+            scopeName: tm.name,
+            policy: tm.policy,
+            monthlySpendUsd: tm.monthlySpendUsd,
+            activeTopupUsd: tm.activeTopupUsd,
+            parentLimitUsd: bu.policy.monthlyUncapped ? null : bu.effectiveLimitUsd,
+          });
+          return;
+        }
+      }
+    }
+    onNavigate('budgets', { budgetsTab: 'people' });
+  }
 
   function applyScope(nextType: ScopeType, nextId: string, nextLabel?: string) {
     if (isTeamManager && (nextType === 'org' || nextType === 'bu')) return;
@@ -561,6 +703,39 @@ export function DashboardPage({
               Dashboard
             </h1>
 
+            <div
+              role="tablist"
+              aria-label="FinOps dashboard section"
+              className="inline-flex rounded-lg bg-well p-0.5 text-[12.5px]"
+            >
+              {(
+                [
+                  ['overview', 'Overview'],
+                  ['efficiency', 'Efficiency & Waste'],
+                  ['simulator', 'What-If Simulator'],
+                  ['chargeback', 'Chargeback & FOCUS'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  id={`dashboard-subtab-${id}`}
+                  data-testid={`dashboard-subtab-${id}`}
+                  role="tab"
+                  aria-selected={dashTab === id}
+                  onClick={() => setDashTab(id)}
+                  className={cn(
+                    'rounded-md px-2.5 py-1 font-medium transition-colors',
+                    dashTab === id
+                      ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                      : 'text-mid hover:text-ink',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
             <AsyncScopePicker
               tree={tree}
               value={{
@@ -684,12 +859,19 @@ export function DashboardPage({
             <button
               type="button"
               id="dashboard-refresh-btn"
-              onClick={() => void loadDashboard(true)}
-              disabled={refreshing}
+              onClick={() => {
+                void loadDashboard(true);
+                if (dashTab === 'efficiency' || dashTab === 'simulator') void loadEfficiency();
+                if (dashTab === 'chargeback') void loadChargeback();
+              }}
+              disabled={refreshing || loadingEfficiency || loadingChargeback}
               aria-label="Refresh dashboard"
               className="grid size-9 place-items-center rounded-lg border border-line bg-card text-mid transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
             >
-              <RefreshCwIcon size={15} spinning={refreshing} />
+              <RefreshCwIcon
+                size={15}
+                spinning={refreshing || loadingEfficiency || loadingChargeback}
+              />
             </button>
           </div>
         </div>
@@ -754,7 +936,18 @@ export function DashboardPage({
             is <strong className="font-mono-tabular">{forecast.anomalyRatio.toFixed(1)}×</strong>{' '}
             the 7-day rolling average ({formatCurrency(forecast.rolling7dAvgUsd, 2)}/day).
           </span>
-          <span className="font-mono-tabular text-[12px] text-mid">{scope.scopeName}</span>
+          <div className="flex items-center gap-3">
+            <span className="font-mono-tabular text-[12px] text-mid">{scope.scopeName}</span>
+            {dashTab === 'overview' ? (
+              <button
+                type="button"
+                onClick={() => setDashTab('efficiency')}
+                className="font-semibold underline hover:opacity-80"
+              >
+                Inspect spike drivers →
+              </button>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
@@ -782,6 +975,53 @@ export function DashboardPage({
         </div>
       ) : null}
 
+      {dashTab === 'efficiency' ? (
+        loadingEfficiency && !efficiencyData ? (
+          <LoadingLedger rows={5} />
+        ) : efficiencyError && !efficiencyData ? (
+          <ErrorBanner message={efficiencyError} onRetry={() => void loadEfficiency()} />
+        ) : efficiencyData ? (
+          <FinOpsEfficiencyTab
+            data={efficiencyData}
+            canEditPolicy={canEditPolicy}
+            onJumpToSimulator={() => setDashTab('simulator')}
+            onOpenScopePolicy={openPolicyByScope}
+            onNavigate={onNavigate}
+          />
+        ) : null
+      ) : dashTab === 'simulator' ? (
+        loadingEfficiency && !efficiencyData ? (
+          <LoadingLedger rows={4} />
+        ) : efficiencyError && !efficiencyData ? (
+          <ErrorBanner message={efficiencyError} onRetry={() => void loadEfficiency()} />
+        ) : efficiencyData ? (
+          <WhatIfSimulatorTab
+            baseline={efficiencyData.whatIfBaseline}
+            scopeName={scope.scopeName}
+            onApplyInBudgets={() => onNavigate('budgets', { budgetsTab: 'structure' })}
+          />
+        ) : null
+      ) : dashTab === 'chargeback' ? (
+        loadingChargeback && !chargebackData ? (
+          <LoadingLedger rows={4} />
+        ) : chargebackError && !chargebackData ? (
+          <ErrorBanner message={chargebackError} onRetry={() => void loadChargeback()} />
+        ) : chargebackData ? (
+          <ChargebackFocusTab
+            report={chargebackData}
+            digest={digestPreview}
+            range={range}
+            month={month}
+            source={source}
+            provider={provider}
+            canSendDigest={isOrgAdmin || isBuAdmin}
+            canEditPolicy={canEditPolicy}
+            onOpenScopePolicy={openPolicyByScope}
+            onOpenSettings={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+          />
+        ) : null
+      ) : (
+      <>
       {/* Band 1: 4 Executive & Manager Decision KPI Cards */}
       <section
         aria-label="Executive ROI and budget KPIs"
@@ -1068,13 +1308,14 @@ export function DashboardPage({
         </article>
       </section>
 
-      {/* Band 2: Full-Width Unified Trend Hero (Spend / Savings & ROI / Tokens / Requests) */}
+      {/* Band 2: Full-Width Unified Trend Hero (Spend / Burn-Up / Anatomy / Savings / Tokens / Requests) */}
       <SpendTrendHeroPanel
         dailySeries={data.dailySeries}
         previousDailySeries={previousPeriod?.dailySeries}
         previousSpendUsd={previousPeriod?.spendUsd}
         previousRequests={previousPeriod?.requestCount}
         previousCacheSavingsUsd={previousPeriod?.cacheSavingsUsd}
+        effectiveBudgetUsd={scope.effectiveLimitUsd}
         subtitle={`${scope.scopeName} · ${summary.requestCount.toLocaleString('en-US')} requests · ${formatTokens(summary.totalTokens)} tokens`}
       />
 
@@ -1860,6 +2101,8 @@ export function DashboardPage({
           </div>
         ) : null}
       </section>
+      </>
+      )}
 
       <PolicyDrawer
         target={policyTarget}

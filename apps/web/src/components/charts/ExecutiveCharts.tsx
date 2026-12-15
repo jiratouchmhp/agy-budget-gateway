@@ -81,7 +81,7 @@ function DeltaPill({
  * 1. Full-Width Hero Trend Panel (Pocket Studio ReplyTrendPanel geometry)
  * -------------------------------------------------------------------------*/
 
-type HeroMetric = 'spend' | 'savings' | 'tokens' | 'requests';
+type HeroMetric = 'spend' | 'burnup' | 'anatomy' | 'savings' | 'tokens' | 'requests';
 
 export interface UnifiedTrendPoint {
   date: string;
@@ -90,6 +90,10 @@ export interface UnifiedTrendPoint {
   cacheSavingsUsd: number;
   downgradeSavingsUsd?: number;
   totalTokens?: number;
+  inputCostUsd?: number;
+  cachedInputCostUsd?: number;
+  outputCostUsd?: number;
+  thinkingCostUsd?: number;
   firstPartyUsd?: number;
   thirdPartyUsd?: number;
 }
@@ -124,6 +128,9 @@ interface SpendTrendHeroPanelProps {
   previousSpendUsd?: number;
   previousRequests?: number;
   previousCacheSavingsUsd?: number;
+  effectiveBudgetUsd?: number | null;
+  downgradePct?: number;
+  hardStopPct?: number;
   subtitle: string;
 }
 
@@ -133,6 +140,9 @@ export function SpendTrendHeroPanel({
   previousSpendUsd = 0,
   previousRequests = 0,
   previousCacheSavingsUsd = 0,
+  effectiveBudgetUsd = null,
+  downgradePct = 90,
+  hardStopPct = 100,
   subtitle,
 }: SpendTrendHeroPanelProps) {
   const [metric, setMetric] = useState<HeroMetric>('spend');
@@ -141,60 +151,111 @@ export function SpendTrendHeroPanel({
   const chartW = 1200;
   const chartH = 152;
 
-  const { currentValues, previousValues, headline, previousLabel, currentTotal, previousTotal } =
-    useMemo(() => {
-      const curVals = dailySeries.map((d) =>
-        metric === 'spend'
-          ? d.totalUsd
+  const hasBudgetRunway = effectiveBudgetUsd !== null && effectiveBudgetUsd > 0;
+  const hasAnatomyBreakdown = dailySeries.some(
+    (d) =>
+      (d.inputCostUsd ?? 0) > 0 ||
+      (d.outputCostUsd ?? 0) > 0 ||
+      (d.thinkingCostUsd ?? 0) > 0 ||
+      (d.cachedInputCostUsd ?? 0) > 0,
+  );
+
+  const {
+    currentValues,
+    previousValues,
+    budgetRunwayValues,
+    headline,
+    previousLabel,
+    currentTotal,
+    previousTotal,
+  } = useMemo(() => {
+    const cumulative: number[] = [];
+    let acc = 0;
+    for (const d of dailySeries) {
+      acc += d.totalUsd;
+      cumulative.push(acc);
+    }
+    const runway =
+      hasBudgetRunway && dailySeries.length > 0
+        ? dailySeries.map((_, idx) =>
+            ((idx + 1) / Math.max(1, dailySeries.length)) * (effectiveBudgetUsd ?? 0),
+          )
+        : [];
+
+    const curVals =
+      metric === 'burnup'
+        ? cumulative
+        : dailySeries.map((d) =>
+            metric === 'spend' || metric === 'anatomy'
+              ? d.totalUsd
+              : metric === 'savings'
+                ? d.cacheSavingsUsd + (d.downgradeSavingsUsd ?? 0)
+                : metric === 'tokens'
+                  ? (d.totalTokens ?? 0)
+                  : d.requestCount,
+          );
+    const prevVals = dailySeries.map((_, idx) => {
+      const p = previousDailySeries[idx];
+      if (!p) return 0;
+      if (metric === 'spend') return p.totalUsd;
+      if (metric === 'requests') return p.requestCount;
+      return 0;
+    });
+    const sumCur =
+      metric === 'burnup'
+        ? (cumulative[cumulative.length - 1] ?? 0)
+        : curVals.reduce((a, b) => a + b, 0);
+    const sumPrev =
+      metric === 'spend' || metric === 'anatomy'
+        ? previousSpendUsd
+        : metric === 'requests'
+          ? previousRequests
           : metric === 'savings'
-            ? d.cacheSavingsUsd + (d.downgradeSavingsUsd ?? 0)
-            : metric === 'tokens'
-              ? (d.totalTokens ?? 0)
-              : d.requestCount,
-      );
-      const prevVals = dailySeries.map((_, idx) => {
-        const p = previousDailySeries[idx];
-        if (!p) return 0;
-        if (metric === 'spend') return p.totalUsd;
-        if (metric === 'requests') return p.requestCount;
-        return 0;
-      });
-      const sumCur = curVals.reduce((a, b) => a + b, 0);
-      const sumPrev =
-        metric === 'spend'
-          ? previousSpendUsd
-          : metric === 'requests'
-            ? previousRequests
-            : metric === 'savings'
-              ? previousCacheSavingsUsd
-              : 0;
+            ? previousCacheSavingsUsd
+            : 0;
 
-      const fmtVal = (v: number) =>
-        metric === 'requests'
-          ? Math.round(v).toLocaleString('en-US')
+    const fmtVal = (v: number) =>
+      metric === 'requests'
+        ? Math.round(v).toLocaleString('en-US')
+        : metric === 'tokens'
+          ? formatTokens(v)
+          : formatCurrency(v, v < 10 ? 2 : 0);
+
+    return {
+      currentValues: curVals,
+      previousValues: prevVals,
+      budgetRunwayValues: runway,
+      headline: fmtVal(sumCur),
+      previousLabel:
+        metric === 'burnup' && hasBudgetRunway
+          ? `${formatCurrency(effectiveBudgetUsd ?? 0, 0)} scope budget cap`
           : metric === 'tokens'
-            ? formatTokens(v)
-            : formatCurrency(v, v < 10 ? 2 : 0);
-
-      return {
-        currentValues: curVals,
-        previousValues: prevVals,
-        headline: fmtVal(sumCur),
-        previousLabel:
-          metric === 'tokens'
             ? `${dailySeries.length}-day total tokens`
             : `${fmtVal(sumPrev)} previous period`,
-        currentTotal: sumCur,
-        previousTotal: sumPrev,
-      };
-    }, [dailySeries, previousDailySeries, metric, previousSpendUsd, previousRequests, previousCacheSavingsUsd]);
+      currentTotal: sumCur,
+      previousTotal: sumPrev,
+    };
+  }, [
+    dailySeries,
+    previousDailySeries,
+    metric,
+    previousSpendUsd,
+    previousRequests,
+    previousCacheSavingsUsd,
+    effectiveBudgetUsd,
+    hasBudgetRunway,
+  ]);
 
-  const maxVal = Math.max(1, ...currentValues, ...previousValues) * 1.12;
+  const budgetCeilingRef =
+    metric === 'burnup' && hasBudgetRunway ? (effectiveBudgetUsd ?? 0) : 0;
+  const maxVal = Math.max(1, ...currentValues, ...previousValues, budgetCeilingRef) * 1.12;
   const currentPath = buildSmoothBezierPath(currentValues, chartW, chartH, maxVal);
   const previousPath =
     (metric === 'spend' || metric === 'requests') && previousValues.some((v) => v > 0)
       ? buildSmoothBezierPath(previousValues, chartW, chartH, maxVal)
-      : '';
+      : metric === 'burnup' && budgetRunwayValues.length > 0
+        ? buildSmoothBezierPath(budgetRunwayValues, chartW, chartH, maxVal)
+        : '';
 
   const padTop = 14;
   const padBottom = 10;
@@ -225,10 +286,30 @@ export function SpendTrendHeroPanel({
 
   const titles: Record<HeroMetric, string> = {
     spend: 'Inference spend',
+    burnup: 'Cumulative burn-up vs. budget',
+    anatomy: 'Daily token cost anatomy',
     savings: 'Optimization savings',
     tokens: 'Token volume',
     requests: 'Request volume',
   };
+
+  const tabOptions: Array<readonly [HeroMetric, string]> = [
+    ['spend', 'Spend'],
+    ['burnup', 'Burn-Up'],
+    ...(hasAnatomyBreakdown ? ([['anatomy', 'Anatomy']] as const) : []),
+    ['savings', 'Savings & ROI'],
+    ['tokens', 'Tokens'],
+    ['requests', 'Requests'],
+  ];
+
+  const capLineY =
+    metric === 'burnup' && hasBudgetRunway
+      ? yOf(((effectiveBudgetUsd ?? 0) * hardStopPct) / 100)
+      : null;
+  const dgLineY =
+    metric === 'burnup' && hasBudgetRunway
+      ? yOf(((effectiveBudgetUsd ?? 0) * downgradePct) / 100)
+      : null;
 
   return (
     <article className="ledger-surface flex min-h-[296px] flex-col p-6">
@@ -242,16 +323,9 @@ export function SpendTrendHeroPanel({
             <div
               role="tablist"
               aria-label="Trend metric"
-              className="inline-flex rounded-lg bg-well p-0.5 text-[12px]"
+              className="inline-flex flex-wrap rounded-lg bg-well p-0.5 text-[12px]"
             >
-              {(
-                [
-                  ['spend', 'Spend'],
-                  ['savings', 'Savings & ROI'],
-                  ['tokens', 'Tokens'],
-                  ['requests', 'Requests'],
-                ] as const
-              ).map(([id, label]) => (
+              {tabOptions.map(([id, label]) => (
                 <button
                   key={id}
                   type="button"
@@ -273,16 +347,52 @@ export function SpendTrendHeroPanel({
 
           <p className="mt-1.5 flex flex-wrap items-center gap-4 text-[13px] leading-5 text-mid">
             <span>{subtitle}</span>
-            <span className="flex items-center gap-1.5">
-              <span className="size-2 rounded-full bg-blue-4" />
-              This period
-            </span>
-            {metric === 'spend' || metric === 'requests' ? (
-              <span className="flex items-center gap-1.5">
-                <span className="size-2 rounded-full bg-previous" />
-                Previous period
-              </span>
-            ) : null}
+            {metric === 'anatomy' ? (
+              <>
+                <span className="flex items-center gap-1.5 text-[12px]">
+                  <span className="size-2 rounded-[2px] bg-blue-5" />
+                  Uncached In
+                </span>
+                <span className="flex items-center gap-1.5 text-[12px]">
+                  <span className="size-2 rounded-[2px] bg-blue-4" />
+                  Output
+                </span>
+                <span className="flex items-center gap-1.5 text-[12px]">
+                  <span className="size-2 rounded-[2px] bg-blue-3" />
+                  Thinking
+                </span>
+                <span className="flex items-center gap-1.5 text-[12px]">
+                  <span className="size-2 rounded-[2px] bg-blue-2" />
+                  Cached In
+                </span>
+              </>
+            ) : metric === 'burnup' ? (
+              <>
+                <span className="flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-blue-4" />
+                  Cumulative spend
+                </span>
+                {hasBudgetRunway ? (
+                  <span className="flex items-center gap-1.5">
+                    <span className="size-2 rounded-full bg-previous" />
+                    Linear budget runway
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <span className="flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-blue-4" />
+                  This period
+                </span>
+                {metric === 'spend' || metric === 'requests' ? (
+                  <span className="flex items-center gap-1.5">
+                    <span className="size-2 rounded-full bg-previous" />
+                    Previous period
+                  </span>
+                ) : null}
+              </>
+            )}
           </p>
         </div>
 
@@ -291,17 +401,24 @@ export function SpendTrendHeroPanel({
             <span className="text-[30px] leading-9 font-bold tracking-[-0.02em] text-ink tabular-nums">
               {headline}
             </span>
-            <DeltaPill
-              current={currentTotal}
-              previous={previousTotal}
-              invertGood={metric === 'spend'}
-            />
+            {metric === 'burnup' && hasBudgetRunway ? (
+              <DeltaPill
+                current={currentTotal}
+                customLabel={`${Math.round((currentTotal / Math.max(effectiveBudgetUsd ?? 1, 0.01)) * 100)}% of cap`}
+              />
+            ) : (
+              <DeltaPill
+                current={currentTotal}
+                previous={previousTotal}
+                invertGood={metric === 'spend' || metric === 'anatomy'}
+              />
+            )}
           </p>
           <p className="mt-1 text-[13px] leading-5 text-mid tabular-nums">{previousLabel}</p>
         </div>
       </div>
 
-      {/* Native Smooth Bezier SVG Area Chart with Interactive Scrubber */}
+      {/* Native Smooth Bezier SVG Area Chart or Stacked Daily Cost Anatomy */}
       <div
         className="relative mt-auto pt-4"
         data-testid="spend-area-chart"
@@ -314,72 +431,137 @@ export function SpendTrendHeroPanel({
           setHoverIdx(idx);
         }}
       >
-        <svg
-          viewBox={`0 0 ${chartW} ${chartH}`}
-          preserveAspectRatio="none"
-          className="block h-[152px] w-full overflow-visible"
-        >
-          <defs>
-            <linearGradient id="pocket-trend-fade" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0" stopColor="var(--blue-4)" stopOpacity="0.18" />
-              <stop offset="1" stopColor="var(--blue-4)" stopOpacity="0" />
-            </linearGradient>
-          </defs>
-          {[0.25, 0.5, 0.75].map((f) => (
-            <line
-              key={f}
-              x1="0"
-              x2={chartW}
-              y1={chartH * f}
-              y2={chartH * f}
-              stroke="var(--line)"
-              vectorEffect="non-scaling-stroke"
-            />
-          ))}
-          {previousPath ? (
-            <path
-              d={previousPath}
-              fill="none"
-              stroke="var(--previous)"
-              strokeWidth="1.5"
-              strokeDasharray="4 4"
-              vectorEffect="non-scaling-stroke"
-            />
-          ) : null}
-          {currentPath ? (
-            <>
-              <path d={`${currentPath} V${chartH} H0 Z`} fill="url(#pocket-trend-fade)" />
-              <path
-                d={currentPath}
-                fill="none"
-                stroke="var(--blue-4)"
-                strokeWidth="2"
-                vectorEffect="non-scaling-stroke"
-              />
-            </>
-          ) : null}
-          {hoverIdx !== null ? (
-            <line
-              x1={activeX}
-              x2={activeX}
-              y1={0}
-              y2={chartH}
-              stroke="var(--blue-2)"
-              strokeWidth="1"
-              strokeDasharray="3 3"
-              vectorEffect="non-scaling-stroke"
-            />
-          ) : null}
-        </svg>
+        {metric === 'anatomy' ? (
+          <div className="flex h-[152px] items-end gap-1.5 pt-2">
+            {dailySeries.map((pt, idx) => {
+              const barH = Math.max(
+                pt.totalUsd > 0 ? 4 : 0,
+                Math.round((pt.totalUsd / maxVal) * 140),
+              );
+              const denom = Math.max(pt.totalUsd, 1e-9);
+              const inPct = ((pt.inputCostUsd ?? 0) / denom) * 100;
+              const outPct = ((pt.outputCostUsd ?? 0) / denom) * 100;
+              const thinkPct = ((pt.thinkingCostUsd ?? 0) / denom) * 100;
+              const cachePct = ((pt.cachedInputCostUsd ?? 0) / denom) * 100;
+              return (
+                <div
+                  key={pt.date}
+                  className={cn(
+                    'flex h-full flex-1 flex-col justify-end rounded-t-md bg-well/40 transition-opacity',
+                    hoverIdx !== null && hoverIdx !== idx && 'opacity-55',
+                  )}
+                >
+                  {barH > 0 ? (
+                    <div
+                      style={{ height: `${barH}px` }}
+                      className="flex w-full flex-col-reverse overflow-hidden rounded-t-md"
+                    >
+                      {inPct > 0 ? <span style={{ height: `${inPct}%` }} className="w-full bg-blue-5" /> : null}
+                      {outPct > 0 ? <span style={{ height: `${outPct}%` }} className="w-full bg-blue-4" /> : null}
+                      {thinkPct > 0 ? <span style={{ height: `${thinkPct}%` }} className="w-full bg-blue-3" /> : null}
+                      {cachePct > 0 ? <span style={{ height: `${cachePct}%` }} className="w-full bg-blue-2" /> : null}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <>
+            <svg
+              viewBox={`0 0 ${chartW} ${chartH}`}
+              preserveAspectRatio="none"
+              className="block h-[152px] w-full overflow-visible"
+            >
+              <defs>
+                <linearGradient id="pocket-trend-fade" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0" stopColor="var(--blue-4)" stopOpacity="0.18" />
+                  <stop offset="1" stopColor="var(--blue-4)" stopOpacity="0" />
+                </linearGradient>
+              </defs>
+              {[0.25, 0.5, 0.75].map((f) => (
+                <line
+                  key={f}
+                  x1="0"
+                  x2={chartW}
+                  y1={chartH * f}
+                  y2={chartH * f}
+                  stroke="var(--line)"
+                  vectorEffect="non-scaling-stroke"
+                />
+              ))}
+              {dgLineY !== null ? (
+                <line
+                  x1="0"
+                  x2={chartW}
+                  y1={dgLineY}
+                  y2={dgLineY}
+                  stroke="#d97706"
+                  strokeOpacity="0.5"
+                  strokeWidth="1"
+                  strokeDasharray="4 4"
+                  vectorEffect="non-scaling-stroke"
+                />
+              ) : null}
+              {capLineY !== null ? (
+                <line
+                  x1="0"
+                  x2={chartW}
+                  y1={capLineY}
+                  y2={capLineY}
+                  stroke="#dc2626"
+                  strokeOpacity="0.55"
+                  strokeWidth="1.25"
+                  strokeDasharray="4 3"
+                  vectorEffect="non-scaling-stroke"
+                />
+              ) : null}
+              {previousPath ? (
+                <path
+                  d={previousPath}
+                  fill="none"
+                  stroke="var(--previous)"
+                  strokeWidth="1.5"
+                  strokeDasharray="4 4"
+                  vectorEffect="non-scaling-stroke"
+                />
+              ) : null}
+              {currentPath ? (
+                <>
+                  <path d={`${currentPath} V${chartH} H0 Z`} fill="url(#pocket-trend-fade)" />
+                  <path
+                    d={currentPath}
+                    fill="none"
+                    stroke="var(--blue-4)"
+                    strokeWidth="2"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                </>
+              ) : null}
+              {hoverIdx !== null ? (
+                <line
+                  x1={activeX}
+                  x2={activeX}
+                  y1={0}
+                  y2={chartH}
+                  stroke="var(--blue-2)"
+                  strokeWidth="1"
+                  strokeDasharray="3 3"
+                  vectorEffect="non-scaling-stroke"
+                />
+              ) : null}
+            </svg>
 
-        {/* Crisp non-distorted endpoint / active hover marker */}
-        <span
-          style={{
-            left: `${(activeX / chartW) * 100}%`,
-            top: `calc(1rem + ${(activeY / chartH) * 152}px)`,
-          }}
-          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 size-2.5 rounded-full bg-blue-4 ring-2 ring-card"
-        />
+            {/* Crisp non-distorted endpoint / active hover marker */}
+            <span
+              style={{
+                left: `${(activeX / chartW) * 100}%`,
+                top: `calc(1rem + ${(activeY / chartH) * 152}px)`,
+              }}
+              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 size-2.5 rounded-full bg-blue-4 ring-2 ring-card"
+            />
+          </>
+        )}
 
         {/* Floating Interactive Tooltip */}
         {activePoint && hoverIdx !== null ? (
@@ -391,48 +573,94 @@ export function SpendTrendHeroPanel({
           >
             <p className="font-semibold text-ink">{formatShortDate(activePoint.date)}</p>
             <div className="mt-1 space-y-0.5 font-mono-tabular text-mid">
-              <div className="flex items-center justify-between gap-4">
-                <span>Spend</span>
-                <strong className="text-ink">{formatCurrency(activePoint.totalUsd, 2)}</strong>
-              </div>
-              {activePoint.totalTokens !== undefined ? (
-                <div className="flex items-center justify-between gap-4">
-                  <span>Tokens</span>
-                  <span>{formatTokens(activePoint.totalTokens)}</span>
-                </div>
-              ) : activePoint.firstPartyUsd !== undefined ? (
-                <div className="flex items-center justify-between gap-4">
-                  <span>1P / 3P</span>
-                  <span>
-                    {formatCurrency(activePoint.firstPartyUsd, 2)} /{' '}
-                    {formatCurrency(activePoint.thirdPartyUsd ?? 0, 2)}
-                  </span>
-                </div>
-              ) : null}
-              <div className="flex items-center justify-between gap-4">
-                <span>Requests</span>
-                <span>{activePoint.requestCount.toLocaleString('en-US')}</span>
-              </div>
-              <div className="flex items-center justify-between gap-4">
-                <span>Cache saved</span>
-                <span className="text-positive">
-                  {formatCurrency(activePoint.cacheSavingsUsd, 2)}
-                </span>
-              </div>
-              {(activePoint.downgradeSavingsUsd ?? 0) > 0 ? (
-                <div className="flex items-center justify-between gap-4">
-                  <span>Downgrade saved</span>
-                  <span className="text-positive">
-                    {formatCurrency(activePoint.downgradeSavingsUsd ?? 0, 2)}
-                  </span>
-                </div>
-              ) : null}
-              {activePrev ? (
-                <div className="flex items-center justify-between gap-4 border-t border-line pt-0.5 text-muted">
-                  <span>Prior ({formatShortDate(activePrev.date)})</span>
-                  <span>{formatCurrency(activePrev.totalUsd, 2)}</span>
-                </div>
-              ) : null}
+              {metric === 'burnup' ? (
+                <>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Cumulative</span>
+                    <strong className="text-ink">
+                      {formatCurrency(currentValues[hoverIdx] ?? 0, 2)}
+                    </strong>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Day spend</span>
+                    <span>{formatCurrency(activePoint.totalUsd, 2)}</span>
+                  </div>
+                  {budgetRunwayValues[hoverIdx] !== undefined ? (
+                    <div className="flex items-center justify-between gap-4 text-muted">
+                      <span>Linear pace</span>
+                      <span>{formatCurrency(budgetRunwayValues[hoverIdx], 2)}</span>
+                    </div>
+                  ) : null}
+                </>
+              ) : metric === 'anatomy' ? (
+                <>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Total</span>
+                    <strong className="text-ink">{formatCurrency(activePoint.totalUsd, 3)}</strong>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Uncached In</span>
+                    <span>{formatCurrency(activePoint.inputCostUsd ?? 0, 3)}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Output</span>
+                    <span>{formatCurrency(activePoint.outputCostUsd ?? 0, 3)}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Thinking</span>
+                    <span>{formatCurrency(activePoint.thinkingCostUsd ?? 0, 3)}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Cached In</span>
+                    <span>{formatCurrency(activePoint.cachedInputCostUsd ?? 0, 3)}</span>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Spend</span>
+                    <strong className="text-ink">{formatCurrency(activePoint.totalUsd, 2)}</strong>
+                  </div>
+                  {activePoint.totalTokens !== undefined ? (
+                    <div className="flex items-center justify-between gap-4">
+                      <span>Tokens</span>
+                      <span>{formatTokens(activePoint.totalTokens)}</span>
+                    </div>
+                  ) : activePoint.firstPartyUsd !== undefined ? (
+                    <div className="flex items-center justify-between gap-4">
+                      <span>1P / 3P</span>
+                      <span>
+                        {formatCurrency(activePoint.firstPartyUsd, 2)} /{' '}
+                        {formatCurrency(activePoint.thirdPartyUsd ?? 0, 2)}
+                      </span>
+                    </div>
+                  ) : null}
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Requests</span>
+                    <span>{activePoint.requestCount.toLocaleString('en-US')}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-4">
+                    <span>Cache saved</span>
+                    <span className="text-positive">
+                      {formatCurrency(activePoint.cacheSavingsUsd, 2)}
+                    </span>
+                  </div>
+                  {(activePoint.downgradeSavingsUsd ?? 0) > 0 ? (
+                    <div className="flex items-center justify-between gap-4">
+                      <span>Downgrade saved</span>
+                      <span className="text-positive">
+                        {formatCurrency(activePoint.downgradeSavingsUsd ?? 0, 2)}
+                      </span>
+                    </div>
+                  ) : null}
+                  {activePrev ? (
+                    <div className="flex items-center justify-between gap-4 border-t border-line pt-0.5 text-muted">
+                      <span>Prior ({formatShortDate(activePrev.date)})</span>
+                      <span>{formatCurrency(activePrev.totalUsd, 2)}</span>
+                    </div>
+                  ) : null}
+                </>
+              )}
             </div>
           </div>
         ) : null}

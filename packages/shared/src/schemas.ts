@@ -615,6 +615,9 @@ export const OpsSettingsSchema = z.object({
   defaultUserMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   defaultUserDailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
   seatBenchmarkUsdPerUser: z.number().min(0).max(1_000).optional(),
+  cacheTargetPct: z.number().int().min(10).max(95).optional(),
+  runawayHourlyUsdThreshold: z.number().min(1).max(1_000).optional(),
+  runawayHourlyReqThreshold: z.number().int().min(5).max(1_000).optional(),
   bqBillingExportTable: z.string().nullable().default(null),
   bqAgyVertexDirectTable: z.string().nullable().optional().default(null),
   bqAgyVertexAuditTable: z.string().nullable().optional().default(null),
@@ -638,6 +641,9 @@ export const UpdateOpsSettingsInputSchema = z.object({
   defaultUserMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   defaultUserDailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
   seatBenchmarkUsdPerUser: z.number().min(0).max(1_000).optional(),
+  cacheTargetPct: z.number().int().min(10).max(95).optional(),
+  runawayHourlyUsdThreshold: z.number().min(1).max(1_000).optional(),
+  runawayHourlyReqThreshold: z.number().int().min(5).max(1_000).optional(),
   bqBillingExportTable: OptionalNullableBigQueryTableSchema.optional(),
   bqAgyVertexDirectTable: OptionalNullableBigQueryTableSchema.optional(),
   bqAgyVertexAuditTable: OptionalNullableBigQueryTableSchema.optional(),
@@ -1485,4 +1491,36 @@ export const OnboardingUserItemSchema = z.object({
 
 export const OnboardingSaveUsersInputSchema = z.object({
   users: z.array(OnboardingUserItemSchema).max(100),
+});
+
+// ---------------------------------------------------------------------------
+// (j) FinOps Efficiency, Chargeback, FOCUS 1.2 & Executive Digest Schemas
+// ---------------------------------------------------------------------------
+
+export const FinOpsEfficiencyQuerySchema = z.object({
+  scopeType: ScopeTypeSchema.optional(),
+  scopeId: z.string().trim().min(1).max(128).optional(),
+  range: UsageTimeRangeSchema.default('14d'),
+  month: BillingMonthParamSchema,
+  source: TelemetrySourceIdSchema.default('all'),
+  provider: z.enum(['all', 'google', 'anthropic', 'openai', 'xai']).default('all'),
+  modelId: z.string().trim().max(128).optional(),
+  clientSurface: z.string().trim().max(64).optional(),
+});
+
+export const ChargebackQuerySchema = z.object({
+  scopeType: z.enum(['org', 'bu']).optional(),
+  scopeId: z.string().trim().min(1).max(128).optional(),
+  range: UsageTimeRangeSchema.default('mtd'),
+  month: BillingMonthParamSchema,
+  source: TelemetrySourceIdSchema.default('all'),
+  provider: z.enum(['all', 'google', 'anthropic', 'openai', 'xai']).default('all'),
+});
+
+export const SendFinOpsDigestInputSchema = z.object({
+  target: z.enum(['slack', 'teams', 'all']).default('all'),
+  scopeType: z.enum(['org', 'bu']).optional(),
+  scopeId: z.string().trim().min(1).max(128).optional(),
+  range: UsageTimeRangeSchema.default('7d'),
+  month: BillingMonthParamSchema,
 });

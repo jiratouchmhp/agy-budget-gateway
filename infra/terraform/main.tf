@@ -195,6 +195,8 @@ module "cloud_run" {
   mtls_edge_secret                = module.networking.mtls_edge_secret
   allow_phase1_static_keys        = local.effective_allow_phase1_keys
   gateway_otel_traces_sampler     = var.gateway_otel_traces_sampler
+  enable_weekly_finops_digest     = var.enable_weekly_finops_digest
+  weekly_finops_digest_schedule   = var.weekly_finops_digest_schedule
 }
 
 # 6. Optional Private IAP-Accessible Antigravity CLI Test VM (Zero Public IP)

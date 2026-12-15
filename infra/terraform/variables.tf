@@ -388,3 +388,15 @@ variable "gateway_otel_traces_sampler" {
   type        = string
   default     = "always_on"
 }
+
+variable "enable_weekly_finops_digest" {
+  description = "When true, provisions a Cloud Scheduler job that posts the weekly Executive FinOps Digest via POST /api/v1/analytics/digest/send to configured Slack/Teams webhooks."
+  type        = bool
+  default     = false
+}
+
+variable "weekly_finops_digest_schedule" {
+  description = "Cron schedule for the optional weekly Executive FinOps Digest (default: Mondays at 08:00 UTC)."
+  type        = string
+  default     = "0 8 * * 1"
+}

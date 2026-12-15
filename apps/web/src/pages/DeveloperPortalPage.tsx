@@ -11,6 +11,7 @@ import type {
   UserNode,
 } from '@agy/shared';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -21,6 +22,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Terminal,
+  TrendingUp,
   UserPlus,
 } from 'lucide-react';
 import {
@@ -942,6 +944,150 @@ AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
           </section>
         );
       })()}
+
+      {/* Personal Spend Pace, Allowed Models & Deterministic Cost Coaching */}
+      {portalMe?.coaching ? (
+        <section
+          aria-label="Personal spend pace and cost coaching"
+          data-testid="portal-cost-coaching"
+          className="ledger-surface space-y-4 p-5"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="flex items-center gap-1.5 text-[14px] font-semibold text-ink">
+                <TrendingUp className="size-4 text-plot" strokeWidth={1.75} />
+                My Spend Pace &amp; Cost Coaching
+              </h2>
+              <p className="mt-0.5 text-[12px] text-muted">
+                14-day burn trajectory, effective allowed models, and quota-stretching tips based on
+                your live telemetry.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-[12px]">
+              <span className="rounded-md bg-well px-2 py-0.5 text-ink">
+                Est. EOM <strong>{formatCurrency(portalMe.coaching.projectedEomUsd, 2)}</strong>
+              </span>
+              {portalMe.coaching.projectedCrossingDate ? (
+                <span className="rounded-md bg-status-alert-bg px-2 py-0.5 font-semibold text-status-alert">
+                  {portalMe.coaching.projectedCrossingKind === 'hard_stop'
+                    ? `100% cap projected ${portalMe.coaching.projectedCrossingDate}`
+                    : `90% downgrade projected ${portalMe.coaching.projectedCrossingDate}`}
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            {/* 14-day Personal Burn Sparkline */}
+            <div className="rounded-xl border border-line bg-paper p-4 lg:col-span-5">
+              <div className="flex items-center justify-between text-[11.5px] text-mid">
+                <span className="font-medium text-ink">14-day daily spend</span>
+                <span className="font-mono-tabular text-muted">
+                  Cache {formatPercent(portalMe.coaching.personalCacheHitRatePct)}
+                  {portalMe.coaching.teamAvgCacheHitPct !== null
+                    ? ` (Team ${formatPercent(portalMe.coaching.teamAvgCacheHitPct)})`
+                    : ''}
+                </span>
+              </div>
+              {(() => {
+                const bars = portalMe.coaching.dailyBurn14d;
+                const maxUsd = Math.max(0.01, ...bars.map((b) => b.spendUsd));
+                return (
+                  <div className="mt-3 flex h-16 items-end gap-1">
+                    {bars.map((b) => {
+                      const pct =
+                        b.spendUsd > 0 ? Math.max(8, Math.round((b.spendUsd / maxUsd) * 100)) : 4;
+                      return (
+                        <div
+                          key={b.date}
+                          title={`${b.date}: ${formatCurrency(b.spendUsd, 3)} (${b.requests} req)`}
+                          className="flex h-full flex-1 items-end rounded-sm bg-well/60"
+                        >
+                          <span
+                            style={{ height: `${pct}%` }}
+                            className={`w-full rounded-sm ${b.spendUsd > 0 ? 'bg-blue-4' : 'bg-line'}`}
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+              <div className="mt-1.5 flex justify-between font-mono-tabular text-[10.5px] text-muted">
+                <span>{portalMe.coaching.dailyBurn14d[0]?.date.slice(5) ?? ''}</span>
+                <span>Today</span>
+              </div>
+            </div>
+
+            {/* Top Cost-Driving Models + Effective Allowed Models */}
+            <div className="space-y-3 rounded-xl border border-line bg-paper p-4 lg:col-span-7">
+              <div>
+                <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
+                  My top cost-driving models (MTD)
+                </h3>
+                {portalMe.coaching.topModels.length === 0 ? (
+                  <p className="mt-1.5 text-[12px] text-muted">
+                    No personal inference requests recorded this billing cycle yet.
+                  </p>
+                ) : (
+                  <ul className="mt-2 space-y-1.5 text-[12px]">
+                    {portalMe.coaching.topModels.map((m) => (
+                      <li key={m.modelId} className="flex items-center justify-between gap-2">
+                        <span className="font-medium text-ink">{m.displayName}</span>
+                        <span className="font-mono-tabular text-mid">
+                          <strong className="text-ink">{formatCurrency(m.spendUsd, 3)}</strong> (
+                          {m.spendSharePct.toFixed(0)}% spend · {m.requestSharePct.toFixed(0)}% reqs)
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              {portalMe.effectiveAllowedModels && portalMe.effectiveAllowedModels.length > 0 ? (
+                <div className="border-t border-line pt-2.5">
+                  <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
+                    Effective allowed models ({portalMe.effectiveAllowedModels.length})
+                  </h3>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {portalMe.effectiveAllowedModels.map((m) => (
+                      <span
+                        key={m.modelId}
+                        className="rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-ink"
+                      >
+                        {m.modelId}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          {portalMe.coaching.tips.length > 0 ? (
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+              {portalMe.coaching.tips.map((tip) => (
+                <div
+                  key={tip.id}
+                  className={`rounded-lg border px-3.5 py-2.5 text-[12px] ${
+                    tip.severity === 'warning'
+                      ? 'border-status-alert-border bg-status-alert-bg/45 text-ink'
+                      : 'border-line bg-paper text-ink'
+                  }`}
+                >
+                  <p className="flex items-center gap-1.5 font-semibold text-ink">
+                    {tip.severity === 'warning' ? (
+                      <AlertTriangle className="size-3.5 shrink-0 text-status-alert" />
+                    ) : null}
+                    <span>{tip.title}</span>
+                  </p>
+                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-mid">{tip.detail}</p>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
 
       {/* Governed Pay-As-You-Go & Zero-Sign-In Guidance Banner */}
       <section

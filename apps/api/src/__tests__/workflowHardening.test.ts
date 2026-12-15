@@ -1303,5 +1303,130 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
         await app.close();
       }
     });
+
+    it('serves FinOps Efficiency, Cost-Center BvA Chargeback, FOCUS 1.2 CSV, Digest & Developer Coaching with RBAC isolation', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+      const { app } = await buildApp({ sqlitePath: makeTempDb('agy-wh-finops-product-') });
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+        const devHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:hannah.brooks@acme-fin.internal',
+        };
+        const tmHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:david.chen@acme-fin.internal',
+        };
+
+        // 1. Efficiency endpoint returns KPIs, Pareto concentration, What-If baseline & blocks developer role
+        const effAdmin = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/efficiency?range=30d',
+          headers: adminHeaders,
+        });
+        expect(effAdmin.statusCode).toBe(200);
+        const eff = effAdmin.json();
+        expect(typeof eff.kpis.blendedUsdPer1mTokens).toBe('number');
+        expect(typeof eff.kpis.thinkingCostSharePct).toBe('number');
+        expect(typeof eff.kpis.missedCacheOpportunityUsd).toBe('number');
+        expect(Array.isArray(eff.modelEfficiency)).toBe(true);
+        expect(Array.isArray(eff.unitEconomicsDaily)).toBe(true);
+        expect(Array.isArray(eff.concentration.paretoCurve)).toBe(true);
+        expect(eff.whatIfBaseline).toBeTruthy();
+        expect(Array.isArray(eff.whatIfBaseline.models)).toBe(true);
+
+        const effDev = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/efficiency?range=30d',
+          headers: devHeaders,
+        });
+        expect(effDev.statusCode).toBe(403);
+
+        // Team manager is automatically clamped to own team
+        const effTm = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/efficiency?range=30d',
+          headers: tmHeaders,
+        });
+        expect(effTm.statusCode).toBe(200);
+        expect(effTm.json().scope.scopeType).toBe('team');
+        expect(effTm.json().scope.clamped).toBe(true);
+
+        // 2. Cost-Center Chargeback & FOCUS 1.2 CSV export
+        const cbRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/chargeback?range=mtd',
+          headers: adminHeaders,
+        });
+        expect(cbRes.statusCode).toBe(200);
+        const cb = cbRes.json();
+        expect(Array.isArray(cb.costCenterRows)).toBe(true);
+        expect(cb.costCenterRows.length).toBeGreaterThan(0);
+        expect(typeof cb.summary.totalEffectiveBudgetUsd).toBe('number');
+
+        const focusRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/focus/export.csv?range=30d',
+          headers: adminHeaders,
+        });
+        expect(focusRes.statusCode).toBe(200);
+        expect(focusRes.headers['content-type']).toContain('text/csv');
+        const focusLines = focusRes.body.trim().split('\n');
+        expect(focusLines[0]).toContain('BillingPeriodStart,BillingPeriodEnd');
+        expect(focusLines[0]).toContain('SkuPriceId,PricingCategory,PricingUnit');
+        expect(focusLines[0]).toContain('ListCost,EffectiveCost,BilledCost');
+
+        // 3. Digest preview & RBAC on digest send (team_manager blocked with 403; unconfigured webhook returns 400)
+        const digestPrev = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/digest/preview?range=7d',
+          headers: adminHeaders,
+        });
+        expect(digestPrev.statusCode).toBe(200);
+        expect(typeof digestPrev.json().projectedEomUsd).toBe('number');
+
+        const digestTmSend = await app.inject({
+          method: 'POST',
+          url: '/api/v1/analytics/digest/send',
+          headers: tmHeaders,
+          payload: { target: 'all', range: '7d' },
+        });
+        expect(digestTmSend.statusCode).toBe(403);
+
+        // 4. Configurable FinOps thresholds persist in ops_settings
+        const updateOps = await app.inject({
+          method: 'PUT',
+          url: '/api/v1/ops/settings',
+          headers: adminHeaders,
+          payload: {
+            cacheTargetPct: 75,
+            runawayHourlyUsdThreshold: 20,
+            runawayHourlyReqThreshold: 40,
+          },
+        });
+        expect(updateOps.statusCode).toBe(200);
+        expect(updateOps.json().cacheTargetPct).toBe(75);
+        expect(updateOps.json().runawayHourlyUsdThreshold).toBe(20);
+        expect(updateOps.json().runawayHourlyReqThreshold).toBe(40);
+
+        // 5. Developer Portal returns effectiveAllowedModels & personal coaching summary
+        const portalRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/portal/me',
+          headers: devHeaders,
+        });
+        expect(portalRes.statusCode).toBe(200);
+        const portal = portalRes.json();
+        expect(Array.isArray(portal.effectiveAllowedModels)).toBe(true);
+        expect(portal.effectiveAllowedModels.length).toBeGreaterThan(0);
+        expect(portal.coaching).toBeTruthy();
+        expect(Array.isArray(portal.coaching.dailyBurn14d)).toBe(true);
+        expect(portal.coaching.dailyBurn14d.length).toBe(14);
+      } finally {
+        await app.close();
+      }
+    });
   });
 });

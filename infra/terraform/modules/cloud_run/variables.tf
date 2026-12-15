@@ -322,3 +322,15 @@ variable "allow_phase1_static_keys" {
   type        = bool
   default     = true
 }
+
+variable "enable_weekly_finops_digest" {
+  description = "When true, provisions a Cloud Scheduler job posting POST /api/v1/analytics/digest/send weekly."
+  type        = bool
+  default     = false
+}
+
+variable "weekly_finops_digest_schedule" {
+  description = "Cron schedule for the weekly Executive FinOps Digest."
+  type        = string
+  default     = "0 8 * * 1"
+}
