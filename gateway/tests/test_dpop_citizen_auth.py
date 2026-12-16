@@ -1,0 +1,885 @@
+"""Unit tests for Track 2B: Zero-Exposure ES256 + RFC 9449 DPoP Auth, OTLP citizen_dpop,
+callbacks.py kill-switch bypass, and /agy-broker/* IAP Relay.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import sys
+import time
+import unittest
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
+from unittest import mock
+
+GATEWAY_DIR = Path(__file__).resolve().parents[1]
+if str(GATEWAY_DIR) not in sys.path:
+    sys.path.insert(0, str(GATEWAY_DIR))
+
+# Reuse dependency stubs installed by test_callbacks when running outside LiteLLM container
+from tests import test_callbacks as _cb_tests  # noqa: E402
+
+_cb_tests._install_dependency_stubs()
+
+import callbacks  # noqa: E402
+import custom_auth  # noqa: E402
+import otel_ingest  # noqa: E402
+
+try:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, utils as asym_utils
+
+    HAS_CRYPTOGRAPHY = True
+except ImportError:
+    HAS_CRYPTOGRAPHY = False
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _generate_p256_keypair(kid: Optional[str] = None) -> Tuple[Any, Dict[str, Any]]:
+    priv = ec.generate_private_key(ec.SECP256R1())
+    nums = priv.public_key().public_numbers()
+    jwk: Dict[str, Any] = {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": _b64url(nums.x.to_bytes(32, "big")),
+        "y": _b64url(nums.y.to_bytes(32, "big")),
+    }
+    if kid is not None:
+        jwk["kid"] = kid
+        jwk["use"] = "sig"
+        jwk["alg"] = "ES256"
+    return priv, jwk
+
+
+def _sign_es256_jwt(priv_key: Any, header: Dict[str, Any], payload: Dict[str, Any]) -> str:
+    h_b64 = _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    p_b64 = _b64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{h_b64}.{p_b64}".encode("ascii")
+    der_sig = priv_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    r, s = asym_utils.decode_dss_signature(der_sig)
+    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    return f"{h_b64}.{p_b64}.{_b64url(raw_sig)}"
+
+
+def _compute_ath(token: str) -> str:
+    return _b64url(hashlib.sha256(token.encode("utf-8")).digest())
+
+
+class FakeAsyncRedis:
+    """In-memory async Redis double supporting GET, SET NX EX, HGET, HGETALL, Lua stubs."""
+
+    def __init__(
+        self,
+        initial: Optional[Dict[str, str]] = None,
+        hashes_map: Optional[Dict[str, Dict[str, str]]] = None,
+    ) -> None:
+        self.kv: Dict[str, str] = dict(initial or {})
+        self.ttls: Dict[str, int] = {}
+        self.hashes: Dict[str, Dict[str, str]] = {
+            k: dict(v) for k, v in (hashes_map or {}).items()
+        }
+        self.get_calls: List[str] = []
+
+    async def get(self, key: str) -> Optional[str]:
+        self.get_calls.append(key)
+        return self.kv.get(key)
+
+    async def set(
+        self,
+        key: str,
+        value: str,
+        ex: Optional[int] = None,
+        nx: bool = False,
+    ) -> bool:
+        if nx and key in self.kv:
+            return False
+        self.kv[key] = value
+        if ex is not None:
+            self.ttls[key] = ex
+        return True
+
+    async def hgetall(self, key: str) -> Dict[str, str]:
+        return dict(self.hashes.get(key, {}))
+
+    async def hget(self, key: str, field: str) -> Optional[str]:
+        return self.hashes.get(key, {}).get(field)
+
+    async def script_load(self, _src: str) -> str:
+        return "fake-sha-1"
+
+    async def evalsha(self, _sha: str, _numkeys: int, *args: Any) -> List[Any]:
+        return ["ALLOW", "", 10, ""]
+
+
+class _FakeRequest:
+    def __init__(
+        self,
+        *,
+        method: str = "POST",
+        url: str = "https://gw.example.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+        headers: Optional[Dict[str, str]] = None,
+        body: bytes = b"",
+        query_params: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self.method = method
+        self.url = url
+        self.headers = dict(headers or {})
+        self._body = body
+        self.query_params = query_params
+
+    async def body(self) -> bytes:
+        return self._body
+
+
+class _FakeBqClient:
+    def __init__(self) -> None:
+        self.inserted: List[Tuple[str, List[Dict[str, Any]]]] = []
+
+    def insert_rows_json(self, table: str, rows: List[Dict[str, Any]]) -> List[Any]:
+        self.inserted.append((table, list(rows)))
+        return []
+
+
+class _FakeAsyncHttpClient:
+    def __init__(self, responder: Any) -> None:
+        self.calls: List[Dict[str, Any]] = []
+        self._responder = responder
+        self.is_closed = False
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        content: Optional[bytes] = None,
+    ) -> Any:
+        call = {
+            "method": method,
+            "url": url,
+            "headers": dict(headers or {}),
+            "content": content,
+        }
+        self.calls.append(call)
+        return self._responder(call)
+
+
+@unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography package not installed")
+class DpopCitizenAuthTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.broker_kid = "agy-bk-testkey01"
+        self.broker_priv, self.broker_jwk = _generate_p256_keypair(kid=self.broker_kid)
+        self.device_priv, self.device_jwk = _generate_p256_keypair()
+        self.device_jkt = custom_auth.compute_jwk_thumbprint(self.device_jwk)
+        self.device_id = "dev-a1b2c3d4e5f67890abcd"
+
+        self.user_record = {
+            "org_id": "org-citizen",
+            "bu_id": "bu-digital",
+            "team_id": "team-cohort-2026",
+            "user_id": "user-citizen-001",
+            "user_email": "somchai@citizen.example.org",
+            "status": "active",
+            "tpm_limit": 180000,
+            "rpm_limit": 45,
+            "max_parallel_requests": 3,
+        }
+        self.fake_redis = FakeAsyncRedis(
+            initial={
+                "agy:broker:jwks": json.dumps({"keys": [self.broker_jwk]}),
+                "agy:user_id:user-citizen-001": json.dumps(self.user_record),
+            }
+        )
+        custom_auth._reset_caches_for_tests(self.fake_redis)
+
+    def tearDown(self) -> None:
+        custom_auth._reset_caches_for_tests(None)
+
+    def _mint_access_token(
+        self,
+        *,
+        priv: Any = None,
+        kid: Optional[str] = None,
+        jkt: Optional[str] = None,
+        iat: Optional[int] = None,
+        exp: Optional[int] = None,
+        cohort_exp: Optional[int] = None,
+        extra_claims: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        now = int(time.time())
+        t_iat = now if iat is None else iat
+        t_exp = t_iat + 900 if exp is None else exp
+        payload: Dict[str, Any] = {
+            "iss": "agy-control-plane",
+            "aud": "agy-gateway",
+            "sub": "user-citizen-001",
+            "email": "somchai@citizen.example.org",
+            "org_id": "org-citizen",
+            "bu_id": "bu-digital",
+            "team_id": "team-cohort-2026",
+            "did": self.device_id,
+            "jti": str(uuid.uuid4()),
+            "cnf": {"jkt": jkt or self.device_jkt},
+            "iat": t_iat,
+            "exp": t_exp,
+        }
+        if cohort_exp is not None:
+            payload["cohort_exp"] = cohort_exp
+        if extra_claims:
+            payload.update(extra_claims)
+        compact = _sign_es256_jwt(
+            priv or self.broker_priv,
+            {"alg": "ES256", "typ": "at+jwt", "kid": kid or self.broker_kid},
+            payload,
+        )
+        return f"agy_bt_{compact}"
+
+    def _mint_dpop(
+        self,
+        token: str,
+        *,
+        priv: Any = None,
+        jwk: Optional[Dict[str, Any]] = None,
+        htm: str = "POST",
+        htu: str = "https://gw.example.com/v1beta/models/gemini-4-neon:streamGenerateContent",
+        iat: Optional[int] = None,
+        jti: Optional[str] = None,
+        ath: Optional[str] = None,
+        omit_ath: bool = False,
+        typ: str = "dpop+jwt",
+    ) -> str:
+        payload: Dict[str, Any] = {
+            "jti": jti or f"dpop-{uuid.uuid4().hex}",
+            "htm": htm,
+            "htu": htu,
+            "iat": int(time.time()) if iat is None else iat,
+        }
+        if not omit_ath:
+            payload["ath"] = _compute_ath(token) if ath is None else ath
+        return _sign_es256_jwt(
+            priv or self.device_priv,
+            {"typ": typ, "alg": "ES256", "jwk": jwk or self.device_jwk},
+            payload,
+        )
+
+    async def test_rfc7638_thumbprint_and_rfc7515_es256_vector(self) -> None:
+        canonical = json.dumps(
+            {
+                "crv": "P-256",
+                "kty": "EC",
+                "x": self.device_jwk["x"],
+                "y": self.device_jwk["y"],
+            },
+            separators=(",", ":"),
+        )
+        expected = _b64url(hashlib.sha256(canonical.encode("utf-8")).digest())
+        self.assertEqual(custom_auth.compute_jwk_thumbprint(self.device_jwk), expected)
+
+        # Official RFC 7515 Appendix A.3.1 ES256 JWS + RFC 7638 thumbprint vector
+        rfc_jwk = {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+            "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0",
+        }
+        rfc_jws = (
+            "eyJhbGciOiJFUzI1NiJ9."
+            "eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFt"
+            "cGxlLmNvbS9pc19yb290Ijp0cnVlfQ."
+            "DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSA"
+            "pmWQxfKTUJqPP3-Kg6NU1Q"
+        )
+        _, rfc_pub = custom_auth.validate_p256_public_jwk(rfc_jwk)
+        hdr, payload = custom_auth.verify_es256_jws(rfc_jws, rfc_pub)
+        self.assertEqual(hdr["alg"], "ES256")
+        self.assertEqual(payload["iss"], "joe")
+        self.assertEqual(
+            custom_auth.compute_jwk_thumbprint(rfc_jwk),
+            "oKIywvGUpTVTyxMQ3bwIIeQUudfr_CkLMjCE19ECD-U",
+        )
+
+    async def test_expired_and_oversized_lifetime_and_unknown_kid_tokens_rejected_401(self) -> None:
+        now = int(time.time())
+
+        # Expired token beyond 10s skew
+        tok_expired = self._mint_access_token(iat=now - 1000, exp=now - 30)
+        with self.assertRaises(custom_auth.ProxyException) as ctx1:
+            await custom_auth.user_api_key_auth(
+                _FakeRequest(headers={"DPoP": self._mint_dpop(tok_expired)}), tok_expired
+            )
+        self.assertEqual(ctx1.exception.code, 401)
+        self.assertIn("expired", ctx1.exception.message.lower())
+
+        # Excessively long-lived token (exp - iat > 3660)
+        tok_long = self._mint_access_token(iat=now, exp=now + 7200)
+        with self.assertRaises(custom_auth.ProxyException) as ctx2:
+            await custom_auth.user_api_key_auth(
+                _FakeRequest(headers={"DPoP": self._mint_dpop(tok_long)}), tok_long
+            )
+        self.assertEqual(ctx2.exception.code, 401)
+
+        # Unknown signing kid
+        tok_unknown_kid = self._mint_access_token(kid="agy-bk-nonexistent")
+        with self.assertRaises(custom_auth.ProxyException) as ctx3:
+            await custom_auth.user_api_key_auth(
+                _FakeRequest(headers={"DPoP": self._mint_dpop(tok_unknown_kid)}), tok_unknown_kid
+            )
+        self.assertEqual(ctx3.exception.code, 401)
+
+    async def test_valid_dpop_auth_hydrates_identity_and_velocity_limits(self) -> None:
+        token = self._mint_access_token()
+        # Simulate TLS termination: client signed https://public-gw/... while gateway sees http://127.0.0.1:8080/...?alt=sse
+        dpop = self._mint_dpop(
+            token,
+            htm="POST",
+            htu="https://public-gw.example.org/v1beta/models/gemini-4-neon:streamGenerateContent",
+        )
+        req = _FakeRequest(
+            method="POST",
+            url="http://127.0.0.1:8080/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "DPoP": dpop,
+                "User-Agent": "antigravity-cli/1.6.0",
+            },
+        )
+        auth = await custom_auth.user_api_key_auth(req, token)
+        self.assertEqual(auth.api_key, f"dpop:{self.device_id[:16]}")
+        self.assertEqual(auth.user_id, "user-citizen-001")
+        self.assertEqual(auth.team_id, "team-cohort-2026")
+        self.assertEqual(getattr(auth, "tpm_limit", None), 180000)
+        self.assertEqual(getattr(auth, "rpm_limit", None), 45)
+        self.assertEqual(getattr(auth, "max_parallel_requests", None), 3)
+        self.assertEqual(auth.metadata["org_id"], "org-citizen")
+        self.assertEqual(auth.metadata["bu_id"], "bu-digital")
+        self.assertEqual(auth.metadata["team_id"], "team-cohort-2026")
+        self.assertEqual(auth.metadata["user_id"], "user-citizen-001")
+        self.assertEqual(auth.metadata["user_email"], "somchai@citizen.example.org")
+        self.assertEqual(auth.metadata["auth_phase"], "citizen_dpop")
+        self.assertEqual(auth.metadata["device_id"], self.device_id)
+
+    async def test_jwks_cache_miss_triggers_instant_reload_on_key_rotation(self) -> None:
+        # Warm cache with key 1
+        token1 = self._mint_access_token()
+        req1 = _FakeRequest(headers={"DPoP": self._mint_dpop(token1)})
+        await custom_auth.user_api_key_auth(req1, token1)
+
+        # Rotate to key 2 in Redis
+        priv2, jwk2 = _generate_p256_keypair(kid="agy-bk-rotated02")
+        self.fake_redis.kv["agy:broker:jwks"] = json.dumps({"keys": [self.broker_jwk, jwk2]})
+        token2 = self._mint_access_token(priv=priv2, kid="agy-bk-rotated02")
+        req2 = _FakeRequest(headers={"DPoP": self._mint_dpop(token2)})
+        auth2 = await custom_auth.user_api_key_auth(req2, token2)
+        self.assertEqual(auth2.metadata["auth_phase"], "citizen_dpop")
+
+    async def test_broker_jwks_env_fallback_when_redis_jwks_absent(self) -> None:
+        del self.fake_redis.kv["agy:broker:jwks"]
+        token = self._mint_access_token()
+        req = _FakeRequest(headers={"DPoP": self._mint_dpop(token)})
+        with mock.patch.dict(
+            os.environ,
+            {"BROKER_JWKS_JSON": json.dumps({"keys": [self.broker_jwk]})},
+            clear=False,
+        ):
+            auth = await custom_auth.user_api_key_auth(req, token)
+        self.assertEqual(auth.metadata["auth_phase"], "citizen_dpop")
+
+    async def test_missing_dpop_header_rejected_401(self) -> None:
+        token = self._mint_access_token()
+        req = _FakeRequest(headers={"Authorization": f"Bearer {token}"})
+        with self.assertRaises(custom_auth.ProxyException) as ctx:
+            await custom_auth.user_api_key_auth(req, token)
+        self.assertEqual(ctx.exception.code, 401)
+        self.assertIn("DPoP", ctx.exception.message)
+
+    async def test_wrong_key_cnf_jkt_mismatch_rejected_401(self) -> None:
+        other_priv, other_jwk = _generate_p256_keypair()
+        token = self._mint_access_token()  # bound to self.device_jkt
+        dpop = self._mint_dpop(token, priv=other_priv, jwk=other_jwk)
+        req = _FakeRequest(headers={"DPoP": dpop})
+        with self.assertRaises(custom_auth.ProxyException) as ctx:
+            await custom_auth.user_api_key_auth(req, token)
+        self.assertEqual(ctx.exception.code, 401)
+        self.assertIn("jkt", ctx.exception.message)
+
+    async def test_dpop_forged_signature_with_bound_jwk_rejected_401(self) -> None:
+        other_priv, _ = _generate_p256_keypair()
+        token = self._mint_access_token()
+        # Header advertises bound device_jwk, but signed with attacker's other_priv
+        dpop = self._mint_dpop(token, priv=other_priv, jwk=self.device_jwk)
+        req = _FakeRequest(headers={"DPoP": dpop})
+        with self.assertRaises(custom_auth.ProxyException) as ctx:
+            await custom_auth.user_api_key_auth(req, token)
+        self.assertEqual(ctx.exception.code, 401)
+        self.assertIn("signature", ctx.exception.message.lower())
+
+    async def test_dpop_private_key_d_in_jwk_rejected_401(self) -> None:
+        token = self._mint_access_token()
+        leaky_jwk = dict(self.device_jwk, d="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        dpop = self._mint_dpop(token, jwk=leaky_jwk)
+        req = _FakeRequest(headers={"DPoP": dpop})
+        with self.assertRaises(custom_auth.ProxyException) as ctx:
+            await custom_auth.user_api_key_auth(req, token)
+        self.assertEqual(ctx.exception.code, 401)
+
+    async def test_wrong_ath_htm_htu_and_stale_iat_rejected_401(self) -> None:
+        token = self._mint_access_token()
+
+        # Wrong ath
+        dpop_bad_ath = self._mint_dpop(token, ath=_compute_ath("agy_bt_other_token"))
+        with self.assertRaises(custom_auth.ProxyException) as ctx1:
+            await custom_auth.user_api_key_auth(_FakeRequest(headers={"DPoP": dpop_bad_ath}), token)
+        self.assertEqual(ctx1.exception.code, 401)
+        self.assertIn("ath", ctx1.exception.message)
+
+        # Missing ath
+        dpop_no_ath = self._mint_dpop(token, omit_ath=True)
+        with self.assertRaises(custom_auth.ProxyException) as ctx_no_ath:
+            await custom_auth.user_api_key_auth(_FakeRequest(headers={"DPoP": dpop_no_ath}), token)
+        self.assertEqual(ctx_no_ath.exception.code, 401)
+
+        # Wrong htm (GET vs POST)
+        dpop_bad_htm = self._mint_dpop(token, htm="GET")
+        with self.assertRaises(custom_auth.ProxyException) as ctx2:
+            await custom_auth.user_api_key_auth(
+                _FakeRequest(method="POST", headers={"DPoP": dpop_bad_htm}), token
+            )
+        self.assertEqual(ctx2.exception.code, 401)
+        self.assertIn("htm", ctx2.exception.message)
+
+        # Wrong htu path
+        dpop_bad_htu = self._mint_dpop(
+            token, htu="https://gw.example.com/v1beta/models/gemini-4-hydrogen:generateContent"
+        )
+        with self.assertRaises(custom_auth.ProxyException) as ctx3:
+            await custom_auth.user_api_key_auth(
+                _FakeRequest(
+                    url="https://gw.example.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+                    headers={"DPoP": dpop_bad_htu},
+                ),
+                token,
+            )
+        self.assertEqual(ctx3.exception.code, 401)
+        self.assertIn("htu", ctx3.exception.message)
+
+        # Stale DPoP iat (> 120s old)
+        dpop_stale = self._mint_dpop(token, iat=int(time.time()) - 300)
+        with self.assertRaises(custom_auth.ProxyException) as ctx4:
+            await custom_auth.user_api_key_auth(_FakeRequest(headers={"DPoP": dpop_stale}), token)
+        self.assertEqual(ctx4.exception.code, 401)
+        self.assertIn("iat", ctx4.exception.message)
+
+    async def test_replayed_dpop_jti_rejected_401(self) -> None:
+        token = self._mint_access_token()
+        fixed_jti = "unique-replay-jti-12345"
+        dpop = self._mint_dpop(token, jti=fixed_jti)
+        req = _FakeRequest(headers={"DPoP": dpop})
+
+        # First call succeeds and records agy:dpop:jti:<sha256hex> with TTL 180
+        auth = await custom_auth.user_api_key_auth(req, token)
+        self.assertEqual(auth.user_id, "user-citizen-001")
+        expected_key = f"agy:dpop:jti:{hashlib.sha256(fixed_jti.encode('utf-8')).hexdigest()}"
+        self.assertEqual(self.fake_redis.kv.get(expected_key), "1")
+        self.assertEqual(self.fake_redis.ttls.get(expected_key), 180)
+
+        # Immediate replay of exact same DPoP proof fails closed with 401
+        with self.assertRaises(custom_auth.ProxyException) as ctx:
+            await custom_auth.user_api_key_auth(req, token)
+        self.assertEqual(ctx.exception.code, 401)
+        self.assertIn("replay", ctx.exception.message.lower())
+
+    async def test_instant_redis_device_revocation_rejected_401(self) -> None:
+        self.fake_redis.kv[f"agy:revoked:device:{self.device_id}"] = "1"
+        token = self._mint_access_token()
+        req = _FakeRequest(headers={"DPoP": self._mint_dpop(token)})
+        with self.assertRaises(custom_auth.ProxyException) as ctx:
+            await custom_auth.user_api_key_auth(req, token)
+        self.assertEqual(ctx.exception.code, 401)
+        self.assertIn("DEVICE_REVOKED", ctx.exception.message)
+
+    async def test_expired_cohort_exp_and_suspended_user_rejected_403(self) -> None:
+        # 1. cohort_exp claim in JWT expired
+        token_expired_cohort = self._mint_access_token(cohort_exp=int(time.time()) - 60)
+        req1 = _FakeRequest(headers={"DPoP": self._mint_dpop(token_expired_cohort)})
+        with self.assertRaises(custom_auth.ProxyException) as ctx1:
+            await custom_auth.user_api_key_auth(req1, token_expired_cohort)
+        self.assertEqual(ctx1.exception.code, 403)
+        self.assertIn("COHORT_EXPIRED", ctx1.exception.message)
+
+        # 2. cohort_expires_at in Redis user record expired
+        custom_auth._reset_caches_for_tests(self.fake_redis)
+        self.fake_redis.kv["agy:user_id:user-citizen-001"] = json.dumps(
+            {**self.user_record, "cohort_expires_at": "2020-01-01T00:00:00Z"}
+        )
+        token_ok = self._mint_access_token()
+        req2 = _FakeRequest(headers={"DPoP": self._mint_dpop(token_ok)})
+        with self.assertRaises(custom_auth.ProxyException) as ctx2:
+            await custom_auth.user_api_key_auth(req2, token_ok)
+        self.assertEqual(ctx2.exception.code, 403)
+        self.assertIn("COHORT_EXPIRED", ctx2.exception.message)
+
+        # 3. Suspended user status in Redis
+        custom_auth._reset_caches_for_tests(self.fake_redis)
+        self.fake_redis.kv["agy:user_id:user-citizen-001"] = json.dumps(
+            {**self.user_record, "status": "suspended"}
+        )
+        req3 = _FakeRequest(headers={"DPoP": self._mint_dpop(token_ok)})
+        with self.assertRaises(custom_auth.ProxyException) as ctx3:
+            await custom_auth.user_api_key_auth(req3, token_ok)
+        self.assertEqual(ctx3.exception.code, 403)
+        self.assertIn("suspended", ctx3.exception.message)
+
+    async def test_enforce_antigravity_client_only_blocks_non_agy_and_allows_agy(self) -> None:
+        self.fake_redis.hashes["agy:ops:settings"] = {
+            "enforce_antigravity_client_only": "true",
+        }
+        token = self._mint_access_token()
+
+        # Non-Antigravity client hitting OpenAI endpoint -> 403
+        dpop_openai = self._mint_dpop(token, htu="https://gw.example.com/v1/chat/completions")
+        req_blocked_path = _FakeRequest(
+            url="https://gw.example.com/v1/chat/completions",
+            headers={
+                "DPoP": dpop_openai,
+                "User-Agent": "python-requests/2.32",
+            },
+        )
+        with self.assertRaises(custom_auth.ProxyException) as ctx1:
+            await custom_auth.user_api_key_auth(req_blocked_path, token)
+        self.assertEqual(ctx1.exception.code, 403)
+        self.assertIn("NON_ANTIGRAVITY_CLIENT_BLOCKED", ctx1.exception.message)
+
+        # Non-Antigravity User-Agent hitting /v1beta/ -> 403
+        dpop_curl = self._mint_dpop(
+            token, htu="https://gw.example.com/v1beta/models/gemini-4-neon:generateContent"
+        )
+        req_blocked_ua = _FakeRequest(
+            url="https://gw.example.com/v1beta/models/gemini-4-neon:generateContent",
+            headers={
+                "DPoP": dpop_curl,
+                "User-Agent": "curl/8.7.1",
+            },
+        )
+        with self.assertRaises(custom_auth.ProxyException) as ctx2:
+            await custom_auth.user_api_key_auth(req_blocked_ua, token)
+        self.assertEqual(ctx2.exception.code, 403)
+        self.assertIn("NON_ANTIGRAVITY_CLIENT_BLOCKED", ctx2.exception.message)
+
+        # Official Antigravity client (via User-Agent) -> ALLOWED
+        dpop_agy = self._mint_dpop(
+            token, htu="https://gw.example.com/v1beta/models/gemini-4-neon:streamGenerateContent"
+        )
+        req_allowed_ua = _FakeRequest(
+            url="https://gw.example.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+            headers={
+                "DPoP": dpop_agy,
+                "User-Agent": "antigravity-desktop/1.6.2",
+            },
+        )
+        auth_ok = await custom_auth.user_api_key_auth(req_allowed_ua, token)
+        self.assertEqual(auth_ok.metadata["auth_phase"], "citizen_dpop")
+
+        # Official GenAI SDK client (via X-Goog-Api-Client) -> ALLOWED
+        dpop_sdk = self._mint_dpop(token, htu="https://gw.example.com/agy-otel/v1/logs")
+        req_allowed_sdk = _FakeRequest(
+            url="https://gw.example.com/agy-otel/v1/logs",
+            headers={
+                "DPoP": dpop_sdk,
+                "X-Goog-Api-Client": "gl-go/1.24.0 google-genai/1.2.0",
+            },
+        )
+        auth_ok2 = await custom_auth.user_api_key_auth(req_allowed_sdk, token)
+        self.assertEqual(auth_ok2.metadata["auth_phase"], "citizen_dpop")
+
+    async def test_otlp_logs_with_dpop_sets_auth_method_citizen_dpop(self) -> None:
+        token = self._mint_access_token()
+        dpop = self._mint_dpop(
+            token,
+            htm="POST",
+            htu="https://gw.example.com/agy-otel/v1/logs",
+        )
+        payload = {
+            "resourceLogs": [
+                {
+                    "resource": {
+                        "attributes": [
+                            {"key": "service.name", "value": {"stringValue": "antigravity"}},
+                            {"key": "antigravity.surface", "value": {"stringValue": "cli"}},
+                        ]
+                    },
+                    "scopeLogs": [
+                        {
+                            "logRecords": [
+                                {
+                                    "timeUnixNano": "1765790000000000000",
+                                    "severityNumber": 9,
+                                    "severityText": "INFO",
+                                    "body": {"stringValue": "antigravity.tool.execution"},
+                                    "attributes": [
+                                        {
+                                            "key": "event.name",
+                                            "value": {"stringValue": "antigravity.tool.execution"},
+                                        },
+                                        {
+                                            "key": "gen_ai.tool.name",
+                                            "value": {"stringValue": "read_file"},
+                                        },
+                                        {
+                                            "key": "antigravity.step.status",
+                                            "value": {"stringValue": "DONE"},
+                                        },
+                                    ],
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ]
+        }
+        req = _FakeRequest(
+            method="POST",
+            url="https://gw.example.com/agy-otel/v1/logs",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "DPoP": dpop,
+                "Content-Type": "application/json",
+            },
+            body=json.dumps(payload).encode("utf-8"),
+        )
+        fake_bq = _FakeBqClient()
+        sink = otel_ingest.OtlpToolIngestSink(
+            bq_client=fake_bq,
+            table_fqn="proj.ag_finops.tool_usage_events",
+        )
+        router = otel_ingest.build_otel_router(sink=sink)
+        logs_handler = [r.endpoint for r in router.routes if r.path == "/agy-otel/v1/logs"][0]
+        res = await logs_handler(req)
+        self.assertEqual(res["acceptedRecords"], 1)
+        self.assertEqual(res["persistedRows"], 1)
+        rows = fake_bq.inserted[0][1]
+        self.assertEqual(rows[0]["auth_method"], "citizen_dpop")
+        self.assertEqual(rows[0]["user_email"], "somchai@citizen.example.org")
+        self.assertEqual(rows[0]["team_id"], "team-cohort-2026")
+
+    async def test_callbacks_recognizes_citizen_dpop_and_never_blocks_under_phase1_kill_switch(
+        self,
+    ) -> None:
+        dpop_user = SimpleNamespace(
+            api_key=f"dpop:{self.device_id[:16]}",
+            user_id="user-citizen-001",
+            team_id="team-cohort-2026",
+            metadata={
+                "org_id": "org-citizen",
+                "bu_id": "bu-digital",
+                "team_id": "team-cohort-2026",
+                "user_id": "user-citizen-001",
+                "user_email": "somchai@citizen.example.org",
+                "auth_phase": "citizen_dpop",
+                "device_id": self.device_id,
+            },
+        )
+        self.assertEqual(callbacks._extract_auth_method(dpop_user), "citizen_dpop")
+        self.assertEqual(
+            callbacks._extract_auth_method(SimpleNamespace(api_key="dpop:abcdef0123456789", metadata={})),
+            "citizen_dpop",
+        )
+
+        cb = callbacks.HierarchicalBudgetCallback()
+        cb._redis = FakeAsyncRedis(
+            hashes_map={
+                "agy:ops:settings": {
+                    "allow_phase1_static_keys": "false",
+                    "auto_downgrade_enabled": "true",
+                    "fail_closed_on_redis_error": "true",
+                }
+            }
+        )
+        cb._lua_sha = "fake-sha-1"
+
+        res = await cb.async_pre_call_hook(
+            dpop_user,
+            None,
+            {"model": "gemini-4-hydrogen", "metadata": {}},
+            "completion",
+        )
+        self.assertEqual(res["model"], "gemini-4-hydrogen")
+        self.assertEqual(res["metadata"]["_agy_ctx"]["auth_method"], "citizen_dpop")
+
+
+class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_relay_forwards_all_allowlisted_routes_with_cached_id_token(self) -> None:
+        metadata_calls = 0
+
+        def _responder(call: Dict[str, Any]) -> Any:
+            nonlocal metadata_calls
+            if call["url"].startswith(otel_ingest.GCE_METADATA_IDENTITY_URL):
+                metadata_calls += 1
+                self.assertEqual(call["headers"].get("Metadata-Flavor"), "Google")
+                self.assertIn("audience=https%3A%2F%2Fcontrol-plane.internal", call["url"])
+                self.assertIn("format=full", call["url"])
+                return SimpleNamespace(
+                    status_code=200,
+                    content=b"fake-cloud-run-id-token",
+                    headers={"Content-Type": "text/plain"},
+                )
+            if "/setup/install.sh" in call["url"]:
+                return SimpleNamespace(
+                    status_code=200,
+                    content=b"#!/bin/sh\necho ok\n",
+                    headers={"Content-Type": "text/x-shellscript; charset=utf-8"},
+                )
+            if "/setup/binary/" in call["url"]:
+                return SimpleNamespace(
+                    status_code=200,
+                    content=b"\x7fELFbinary",
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Disposition": 'attachment; filename="agy-broker"',
+                    },
+                )
+            return SimpleNamespace(
+                status_code=200,
+                content=json.dumps({"ok": True, "url": call["url"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json; charset=utf-8"},
+            )
+
+        fake_http = _FakeAsyncHttpClient(_responder)
+        proxy = otel_ingest.BrokerRelayProxy(
+            http_client=fake_http,
+            base_url="https://control-plane.internal",
+            iam_audience="https://control-plane.internal",
+        )
+        router = otel_ingest.build_broker_relay_router(proxy=proxy)
+        route_map = {(r.path, next(iter(r.methods))): r.endpoint for r in router.routes}
+
+        expected_mappings = [
+            ("/agy-broker/setup/install.sh", "GET", "/api/v1/setup/install.sh"),
+            ("/agy-broker/setup/install.ps1", "GET", "/api/v1/setup/install.ps1"),
+            ("/agy-broker/setup/uninstall.sh", "GET", "/api/v1/setup/uninstall.sh"),
+            ("/agy-broker/setup/uninstall.ps1", "GET", "/api/v1/setup/uninstall.ps1"),
+            ("/agy-broker/setup/checksums.txt", "GET", "/api/v1/setup/checksums.txt"),
+            ("/agy-broker/jwks.json", "GET", "/api/v1/broker/.well-known/jwks.json"),
+            ("/agy-broker/device/start", "POST", "/api/v1/broker/device/start"),
+            ("/agy-broker/device/poll", "GET", "/api/v1/broker/device/poll"),
+            ("/agy-broker/device/complete", "POST", "/api/v1/broker/device/complete"),
+            (
+                "/agy-broker/device/complete-bootstrap",
+                "POST",
+                "/api/v1/broker/device/complete-bootstrap",
+            ),
+            ("/agy-broker/token", "POST", "/api/v1/broker/token"),
+            ("/agy-broker/revoke", "POST", "/api/v1/broker/revoke"),
+        ]
+        self.assertIn(("/agy-broker/setup/binary/{os_name}/{arch}", "GET"), route_map)
+
+        for public_path, method, upstream_path in expected_mappings:
+            self.assertIn((public_path, method), route_map)
+            handler = route_map[(public_path, method)]
+            qparams = {"enrollmentId": "enr-123"} if public_path.endswith("/poll") else None
+            headers = {
+                "DPoP": "hdr.pay.sig",
+                "Content-Type": "application/json",
+                "Cookie": "must-not-forward=secret",
+            }
+            req = _FakeRequest(
+                method=method,
+                url=f"https://gw.example.com{public_path}",
+                headers=headers,
+                body=b'{"deviceId":"d1"}' if method == "POST" else b"",
+                query_params=qparams,
+            )
+            resp = await handler(req)
+            self.assertEqual(resp.status_code, 200)
+            last_call = fake_http.calls[-1]
+            self.assertEqual(last_call["method"], method)
+            expected_url = f"https://control-plane.internal{upstream_path}"
+            if qparams:
+                expected_url += "?enrollmentId=enr-123"
+            self.assertEqual(last_call["url"], expected_url)
+            self.assertEqual(last_call["headers"]["Authorization"], "Bearer fake-cloud-run-id-token")
+            self.assertEqual(last_call["headers"]["DPoP"], "hdr.pay.sig")
+            self.assertNotIn("Cookie", last_call["headers"])
+            self.assertNotIn("cookie", last_call["headers"])
+
+        # Binary route with valid os/arch
+        bin_handler = route_map[("/agy-broker/setup/binary/{os_name}/{arch}", "GET")]
+        bin_resp = await bin_handler(
+            "darwin", "arm64", _FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/binary/darwin/arm64")
+        )
+        self.assertEqual(bin_resp.status_code, 200)
+        self.assertEqual(bin_resp.media_type, "application/octet-stream")
+        self.assertEqual(bin_resp.content, b"\x7fELFbinary")
+        self.assertEqual(
+            fake_http.calls[-1]["url"],
+            "https://control-plane.internal/api/v1/setup/binary/darwin/arm64",
+        )
+
+        # Metadata ID token MUST be cached across all 13 relayed requests!
+        self.assertEqual(metadata_calls, 1)
+
+    async def test_relay_rejects_invalid_binary_params_and_oversized_body(self) -> None:
+        fake_http = _FakeAsyncHttpClient(
+            lambda _call: SimpleNamespace(status_code=200, content=b"ok", headers={})
+        )
+        proxy = otel_ingest.BrokerRelayProxy(
+            http_client=fake_http,
+            base_url="https://control-plane.internal",
+            iam_audience="",
+        )
+        router = otel_ingest.build_broker_relay_router(proxy=proxy)
+        route_map = {(r.path, next(iter(r.methods))): r.endpoint for r in router.routes}
+
+        # Strict regex rejects traversal / unknown os / unknown arch
+        bin_handler = route_map[("/agy-broker/setup/binary/{os_name}/{arch}", "GET")]
+        for bad_os, bad_arch in (("../etc", "amd64"), ("freebsd", "amd64"), ("linux", "mips"), ("darwin\n", "arm64")):
+            with self.assertRaises(otel_ingest.HTTPException) as ctx:
+                await bin_handler(bad_os, bad_arch, _FakeRequest(method="GET"))
+            self.assertEqual(ctx.exception.status_code, 400)
+
+        # 2 MiB body cap enforced on POST relay routes
+        token_handler = route_map[("/agy-broker/token", "POST")]
+        oversized = b"x" * (otel_ingest.MAX_BROKER_RELAY_BODY_BYTES + 1)
+        with self.assertRaises(otel_ingest.HTTPException) as ctx_big:
+            await token_handler(_FakeRequest(method="POST", body=oversized))
+        self.assertEqual(ctx_big.exception.status_code, 413)
+        self.assertEqual(len(fake_http.calls), 0)
+
+    async def test_try_register_routes_mounts_both_otel_and_broker_routers(self) -> None:
+        included: List[Any] = []
+
+        class _FakeApp:
+            routes: List[Any] = []
+
+            def include_router(self, router: Any) -> None:
+                included.append(router)
+                self.routes.extend(router.routes)
+
+        fake_app = _FakeApp()
+        fake_proxy_server = SimpleNamespace(app=fake_app)
+        prev_registered = otel_ingest._routes_registered
+        otel_ingest._routes_registered = False
+        try:
+            with mock.patch.dict(sys.modules, {"litellm.proxy.proxy_server": fake_proxy_server}):
+                ok = otel_ingest.try_register_routes()
+            self.assertTrue(ok)
+            prefixes = [r.prefix for r in included]
+            self.assertIn("/agy-otel", prefixes)
+            self.assertIn("/agy-broker", prefixes)
+            paths = {r.path for r in fake_app.routes}
+            self.assertIn("/agy-otel/v1/logs", paths)
+            self.assertIn("/agy-broker/jwks.json", paths)
+            self.assertIn("/agy-broker/device/complete-bootstrap", paths)
+        finally:
+            otel_ingest._routes_registered = prev_registered
+
+
+if __name__ == "__main__":
+    unittest.main()

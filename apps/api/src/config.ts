@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -97,6 +98,18 @@ export interface AppConfig {
   bqAgyVertexDirectTable: string;
   /** Optional Source 3B: Vertex AI PAYG Data Access Cloud Audit Log BigQuery sink (`project.dataset.table`) */
   bqAgyVertexAuditTable: string;
+  /** ES256 P-256 private key PEM for signing Zero-Key-Exposure broker tokens (`BROKER_SIGNING_PRIVATE_KEY_PEM`) */
+  brokerSigningPrivateKeyPem: string;
+  /** Secret pepper for HMAC-SHA256 citizen national ID hashing (`CITIZEN_ID_PEPPER`; dev/test fallback derived from sessionSecret) */
+  citizenIdPepper: string;
+  /** Directory containing cross-OS `agy-connect` binaries and checksums (`CLIENT_DOWNLOADS_DIR`) */
+  clientDownloadsDir: string;
+  /** Optional JSON map of partner HMAC secrets (`PARTNER_HMAC_SECRETS_JSON`) so HS256 secrets stay out of DB */
+  partnerHmacSecretsJson: string;
+  /** Optional GCP project ID for reCAPTCHA Enterprise assessment (`RECAPTCHA_PROJECT_ID`) */
+  recaptchaProjectId: string;
+  /** Optional reCAPTCHA Enterprise site key (`RECAPTCHA_ENTERPRISE_SITE_KEY`) */
+  recaptchaSiteKey: string;
   /** Log level for Fastify */
   logLevel: string;
 }
@@ -215,10 +228,16 @@ function buildRedisUrlFromEnv(env: NodeJS.ProcessEnv): string {
   return '';
 }
 
+function normalizeMultilinePem(raw: string | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return '';
+  return trimmed.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n');
+}
+
 function loadRedisCaCertFromEnv(env: NodeJS.ProcessEnv): string {
-  const inline = env.REDIS_CA_CERT?.trim();
+  const inline = normalizeMultilinePem(env.REDIS_CA_CERT);
   if (inline) {
-    return inline.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n');
+    return inline;
   }
   const certPath = env.REDIS_CA_CERT_PATH?.trim();
   if (certPath && fs.existsSync(certPath)) {
@@ -254,6 +273,23 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const seedMode: SeedMode =
     explicitSeedMode ??
     (!seedIfEmpty ? 'none' : nodeEnv === 'production' ? 'bootstrap' : 'demo');
+
+  const sessionSecret = overrides.sessionSecret ?? env.SESSION_SECRET?.trim() ?? '';
+  const rawCitizenIdPepper = env.CITIZEN_ID_PEPPER?.trim() ?? '';
+  const citizenIdPepper =
+    rawCitizenIdPepper ||
+    (nodeEnv !== 'production'
+      ? crypto
+          .createHash('sha256')
+          .update(`agy-citizen-id-pepper:${sessionSecret || 'dev-local-session-secret'}`)
+          .digest('hex')
+      : '');
+  const defaultContainerDownloadsDir = '/app/client-downloads';
+  const clientDownloadsDir =
+    env.CLIENT_DOWNLOADS_DIR?.trim() ||
+    (fs.existsSync(defaultContainerDownloadsDir)
+      ? defaultContainerDownloadsDir
+      : path.join(repoRoot, 'client-downloads'));
 
   const base: AppConfig = {
     nodeEnv,
@@ -312,7 +348,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     bootstrapConfigJson: env.BOOTSTRAP_CONFIG_JSON?.trim() ?? '',
     bootstrapAdminEmail: env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase() ?? '',
     bootstrapAdminPassword: env.BOOTSTRAP_ADMIN_PASSWORD?.trim() ?? '',
-    sessionSecret: env.SESSION_SECRET?.trim() ?? '',
+    sessionSecret,
     selfServeAllowedDomains: parseCsvList(env.SELF_SERVE_ALLOWED_DOMAINS).map((d) =>
       d.toLowerCase().replace(/^@/, ''),
     ),
@@ -329,6 +365,14 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     bqBillingExportTable: env.BQ_BILLING_EXPORT_TABLE?.trim() ?? '',
     bqAgyVertexDirectTable: env.BQ_AGY_VERTEX_DIRECT_TABLE?.trim() ?? '',
     bqAgyVertexAuditTable: env.BQ_AGY_VERTEX_AUDIT_TABLE?.trim() ?? '',
+    brokerSigningPrivateKeyPem: normalizeMultilinePem(env.BROKER_SIGNING_PRIVATE_KEY_PEM),
+    citizenIdPepper,
+    clientDownloadsDir,
+    partnerHmacSecretsJson: env.PARTNER_HMAC_SECRETS_JSON?.trim() ?? '',
+    recaptchaProjectId:
+      env.RECAPTCHA_PROJECT_ID?.trim() || env.RECAPTCHA_ENTERPRISE_PROJECT_ID?.trim() || '',
+    recaptchaSiteKey:
+      env.RECAPTCHA_ENTERPRISE_SITE_KEY?.trim() || env.RECAPTCHA_SITE_KEY?.trim() || '',
     logLevel: env.LOG_LEVEL?.trim() || (nodeEnv === 'test' ? 'silent' : 'info'),
   };
 

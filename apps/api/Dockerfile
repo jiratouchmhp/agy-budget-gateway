@@ -1,6 +1,35 @@
 # Multi-stage nonroot Cloud Run Dockerfile for Antigravity Control Plane & Admin UI
 # Build from monorepo root: docker build -f apps/api/Dockerfile -t agy-control-plane .
 
+# -----------------------------------------------------------------------------
+# Stage 1: Cross-compile Zero-Dependency Pure-Go `agy-connect` CLI (6 targets)
+# -----------------------------------------------------------------------------
+FROM golang:1.24-alpine AS agy-connect-builder
+WORKDIR /src/client/agy-connect
+
+COPY client/agy-connect/ ./
+
+RUN set -eux; \
+    mkdir -p /out; \
+    LDFLAGS="-s -w -X main.Version=1.0.0"; \
+    CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-darwin-arm64 .; \
+    CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-darwin-amd64 .; \
+    CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-linux-amd64 .; \
+    CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-linux-arm64 .; \
+    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-windows-amd64.exe .; \
+    CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-windows-arm64.exe .; \
+    cd /out && sha256sum \
+      agy-connect-darwin-arm64 \
+      agy-connect-darwin-amd64 \
+      agy-connect-linux-amd64 \
+      agy-connect-linux-arm64 \
+      agy-connect-windows-amd64.exe \
+      agy-connect-windows-arm64.exe \
+      > /out/SHA256SUMS
+
+# -----------------------------------------------------------------------------
+# Stage 2: Build Node/TypeScript Control Plane API & Web Admin UI
+# -----------------------------------------------------------------------------
 FROM node:24-slim AS builder
 WORKDIR /workspace
 
@@ -43,7 +72,10 @@ ENV NODE_ENV=production \
     WEB_DIST_DIR=/app/apps/web/dist \
     BOOTSTRAP_CONFIG_PATH=/app/config/starter-bootstrap.json \
     REDIS_LUA_PATH=/app/gateway/redis_budget.lua \
-    SQLITE_PATH=/tmp/agy-control-plane.db
+    SQLITE_PATH=/tmp/agy-control-plane.db \
+    CLIENT_DOWNLOADS_DIR=/app/client-downloads
+
+COPY --from=agy-connect-builder --chown=node:node /out ./client-downloads
 
 COPY --from=builder --chown=node:node /workspace/package.json /workspace/pnpm-workspace.yaml ./
 COPY --from=builder --chown=node:node /workspace/node_modules ./node_modules

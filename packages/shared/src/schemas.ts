@@ -73,7 +73,14 @@ export const ModelArmorVerdictSchema = z.enum(['PASS', 'MASKED', 'BLOCKED']);
 
 export const TopUpStatusSchema = z.enum(['pending', 'approved', 'rejected', 'expired']);
 
-export const AuthPhaseSchema = z.enum(['phase1_portal', 'phase2_broker', 'mtls_cert']);
+export const DeploymentProfileSchema = z.enum(['enterprise', 'government_citizen']);
+
+export const AuthPhaseSchema = z.enum([
+  'phase1_portal',
+  'phase2_broker',
+  'mtls_cert',
+  'citizen_dpop',
+]);
 
 export const PortalAuthSourceSchema = z.enum(['iap', 'oidc', 'session', 'none']);
 
@@ -268,6 +275,7 @@ export const TeamSchema = z.object({
   managerEmail: z.string().email(),
   litellmTeamId: z.string().nullable(),
   active: z.boolean(),
+  expiresAt: z.string().nullable().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -283,6 +291,7 @@ export const UserSchema = z.object({
   teamId: z.string().min(1),
   role: UserRoleSchema,
   status: UserStatusSchema,
+  citizenIdHash: z.string().nullable().optional(),
   lastIdpSyncAt: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -325,6 +334,7 @@ export const CreateTeamInputSchema = z.object({
   managerEmail: z.string().trim().email(),
   litellmTeamId: z.string().trim().max(128).nullable().optional(),
   monthlyUsdLimit: z.number().min(0).max(1_000_000).optional(),
+  expiresAt: OptionalNullableIsoDatetimeSchema.optional(),
 });
 
 export const UpdateTeamInputSchema = z.object({
@@ -333,6 +343,7 @@ export const UpdateTeamInputSchema = z.object({
   managerEmail: z.string().trim().email().optional(),
   litellmTeamId: z.string().trim().max(128).nullable().optional(),
   active: z.boolean().optional(),
+  expiresAt: OptionalNullableIsoDatetimeSchema.optional(),
 });
 
 export const CreateUserInputSchema = z.object({
@@ -345,6 +356,7 @@ export const CreateUserInputSchema = z.object({
   status: UserStatusSchema.default('active'),
   idpProvider: IdpProviderSchema.default('entra_id'),
   idpSubject: z.string().trim().min(1).max(200).optional(),
+  citizenIdHash: z.string().trim().max(128).nullable().optional(),
   monthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   dailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
 });
@@ -355,6 +367,7 @@ export const UpdateUserInputSchema = z.object({
   teamId: z.string().trim().min(1).optional(),
   role: UserRoleSchema.optional(),
   status: UserStatusSchema.optional(),
+  citizenIdHash: z.string().trim().max(128).nullable().optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -621,6 +634,13 @@ export const OpsSettingsSchema = z.object({
   bqBillingExportTable: z.string().nullable().default(null),
   bqAgyVertexDirectTable: z.string().nullable().optional().default(null),
   bqAgyVertexAuditTable: z.string().nullable().optional().default(null),
+  deploymentProfile: DeploymentProfileSchema.optional().default('enterprise'),
+  zeroExposureBrokerEnabled: z.boolean().optional().default(true),
+  brokerAccessTokenTtlSeconds: z.number().int().min(300).max(3600).optional().default(900),
+  brokerRefreshTokenTtlDays: z.number().int().min(1).max(90).optional().default(30),
+  maxDevicesPerUser: z.number().int().min(1).max(10).optional().default(2),
+  enforceAntigravityClientOnly: z.boolean().optional().default(false),
+  requireCitizenIdDedup: z.boolean().optional().default(false),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -647,6 +667,13 @@ export const UpdateOpsSettingsInputSchema = z.object({
   bqBillingExportTable: OptionalNullableBigQueryTableSchema.optional(),
   bqAgyVertexDirectTable: OptionalNullableBigQueryTableSchema.optional(),
   bqAgyVertexAuditTable: OptionalNullableBigQueryTableSchema.optional(),
+  deploymentProfile: DeploymentProfileSchema.optional(),
+  zeroExposureBrokerEnabled: z.boolean().optional(),
+  brokerAccessTokenTtlSeconds: z.number().int().min(300).max(3600).optional(),
+  brokerRefreshTokenTtlDays: z.number().int().min(1).max(90).optional(),
+  maxDevicesPerUser: z.number().int().min(1).max(10).optional(),
+  enforceAntigravityClientOnly: z.boolean().optional(),
+  requireCitizenIdDedup: z.boolean().optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });
 
@@ -760,6 +787,9 @@ export const IdpConfigSchema = z.object({
   oidcIssuerUrl: z.string().default(''),
   oidcClientId: z.string().default(''),
   oidcGroupsClaim: z.string().default('groups'),
+  oidcScopes: z.string().optional().default(''),
+  oidcAcrValues: z.string().optional().default(''),
+  oidcCitizenIdClaim: z.string().optional().default(''),
   unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
   defaultTeamId: z.string().nullable().default(null),
   allowLocalSelfRegistration: z.boolean().default(false),
@@ -781,6 +811,9 @@ export const UpdateIdpConfigInputSchema = z.object({
   oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
   oidcClientId: z.string().trim().max(256).optional(),
   oidcGroupsClaim: z.string().trim().min(1).max(64).optional(),
+  oidcScopes: z.string().trim().max(512).optional(),
+  oidcAcrValues: z.string().trim().max(256).optional(),
+  oidcCitizenIdClaim: z.string().trim().max(64).optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
@@ -1144,7 +1177,9 @@ export const FinOpsLogsQuerySchema = z.object({
 
 export const AdminKeysQuerySchema = z.object({
   status: z.enum(['all', 'active', 'expiring_soon', 'expired', 'revoked']).default('active'),
-  authPhase: z.enum(['all', 'phase1_portal', 'phase2_broker', 'mtls_cert']).default('all'),
+  authPhase: z
+    .enum(['all', 'phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop'])
+    .default('all'),
   buId: z.string().trim().max(128).optional(),
   teamId: z.string().trim().max(128).optional(),
   search: z.string().trim().max(120).optional(),
@@ -1235,6 +1270,9 @@ export const BootstrapIdpConfigSchema = z.object({
   oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
   oidcClientId: z.string().trim().max(256).optional(),
   oidcGroupsClaim: z.string().trim().min(1).max(64).optional(),
+  oidcScopes: z.string().trim().max(512).optional(),
+  oidcAcrValues: z.string().trim().max(256).optional(),
+  oidcCitizenIdClaim: z.string().trim().max(64).optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
@@ -1295,6 +1333,13 @@ export const OpsCapabilitiesSchema = z.object({
   allowPhase1StaticKeys: z.boolean().optional(),
   mtlsEnabled: z.boolean().optional(),
   activePhase1KeyCount: z.number().int().min(0).optional(),
+  deploymentProfile: DeploymentProfileSchema.optional(),
+  zeroExposureBrokerEnabled: z.boolean().optional(),
+  brokerPublicUrl: z.string().optional(),
+  setupBaseUrl: z.string().optional(),
+  maxDevicesPerUser: z.number().int().min(1).max(10).optional(),
+  brokerAccessTokenTtlSeconds: z.number().int().min(300).max(3600).optional(),
+  agyConnectBinariesAvailable: z.boolean().optional(),
 });
 
 export const MdmConfigProfileSchema = z.enum(['mtls', 'phase1', 'phase2', 'direct_paygo']);
@@ -1378,6 +1423,9 @@ export const OnboardingSaveIdpInputSchema = z.object({
   oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
   oidcClientId: z.string().trim().max(256).optional(),
   oidcGroupsClaim: z.string().trim().min(1).max(64).optional(),
+  oidcScopes: z.string().trim().max(512).optional(),
+  oidcAcrValues: z.string().trim().max(256).optional(),
+  oidcCitizenIdClaim: z.string().trim().max(64).optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
@@ -1585,4 +1633,246 @@ export const ToolLogsQuerySchema = z.object({
   userId: z.string().trim().max(128).optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(200).default(50),
+});
+
+// ---------------------------------------------------------------------------
+// (l) Zero-Key-Exposure Broker, Devices, Partner Federation & MDM Schemas
+// ---------------------------------------------------------------------------
+
+export const EcP256PublicJwkSchema = z.object({
+  kty: z.literal('EC'),
+  crv: z.literal('P-256'),
+  x: z
+    .string()
+    .trim()
+    .min(42)
+    .max(46)
+    .regex(/^[A-Za-z0-9_-]+$/, 'P-256 JWK x coordinate must be unpadded base64url'),
+  y: z
+    .string()
+    .trim()
+    .min(42)
+    .max(46)
+    .regex(/^[A-Za-z0-9_-]+$/, 'P-256 JWK y coordinate must be unpadded base64url'),
+});
+
+export const EnrolledDeviceStatusSchema = z.enum(['active', 'revoked']);
+
+export const EnrolledDeviceSchema = z.object({
+  deviceId: z.string().min(1),
+  userId: z.string().min(1),
+  userEmail: z.string().email(),
+  userDisplayName: z.string().optional(),
+  buId: z.string().optional(),
+  teamId: z.string().optional(),
+  deviceName: z.string().min(1),
+  os: z.string().min(1),
+  arch: z.string().min(1),
+  clientVersion: z.string(),
+  jwkThumbprint: z.string().min(1),
+  status: EnrolledDeviceStatusSchema,
+  createdAt: z.string(),
+  lastSeenAt: z.string(),
+  revokedAt: z.string().nullable(),
+  revokeReason: z.string().nullable(),
+});
+
+export const PaginatedDevicesResponseSchema = z.object({
+  generatedAt: z.string(),
+  items: z.array(EnrolledDeviceSchema),
+  total: z.number().int().min(0),
+  page: z.number().int().min(1),
+  pageSize: z.number().int().min(1),
+  totalPages: z.number().int().min(1),
+});
+
+export const BrokerDeviceStartInputSchema = z.object({
+  deviceName: z.string().trim().min(1).max(128),
+  os: z.string().trim().min(1).max(32),
+  arch: z.string().trim().min(1).max(32),
+  clientVersion: z.string().trim().min(1).max(64).default('unknown'),
+  publicJwk: EcP256PublicJwkSchema,
+  codeChallenge: z
+    .string()
+    .trim()
+    .min(43)
+    .max(128)
+    .regex(/^[A-Za-z0-9_-]+$/, 'PKCE S256 codeChallenge must be base64url encoded'),
+});
+
+export const BrokerDeviceApproveInputSchema = z
+  .object({
+    enrollmentId: z.string().trim().min(1).max(128).optional(),
+    userCode: z.string().trim().min(4).max(32).optional(),
+  })
+  .refine((val) => Boolean(val.enrollmentId || val.userCode), {
+    message: 'Either enrollmentId or userCode is required',
+  });
+
+export const BrokerDeviceCompleteInputSchema = z.object({
+  enrollmentId: z.string().trim().min(1).max(128),
+  exchangeCode: z.string().trim().min(8).max(256),
+  codeVerifier: z
+    .string()
+    .trim()
+    .min(43)
+    .max(128)
+    .regex(/^[A-Za-z0-9._~-]+$/, 'PKCE codeVerifier contains invalid characters'),
+});
+
+export const BrokerBootstrapCompleteInputSchema = z.object({
+  bootstrapCode: z.string().trim().min(8).max(256),
+  deviceName: z.string().trim().min(1).max(128),
+  os: z.string().trim().min(1).max(32),
+  arch: z.string().trim().min(1).max(32),
+  clientVersion: z.string().trim().min(1).max(64).default('unknown'),
+  publicJwk: EcP256PublicJwkSchema,
+});
+
+export const BrokerTokenRefreshInputSchema = z.object({
+  deviceId: z.string().trim().min(1).max(128),
+  refreshToken: z.string().trim().min(8).max(512),
+});
+
+export const BrokerRevokeInputSchema = z.object({
+  deviceId: z.string().trim().min(1).max(128),
+  refreshToken: z.string().trim().min(1).max(512).optional(),
+  reason: z.string().trim().max(200).optional(),
+});
+
+export const PartnerVerificationMethodSchema = z.enum([
+  'jwks_url',
+  'public_key_pem',
+  'hmac_secret',
+]);
+
+const OptionalNullableSafeHttpsUrlSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .url()
+      .refine(
+        isSafeHttpsIssuerUrl,
+        'JWKS URL must be an https:// URL targeting a non-private, non-metadata host',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullablePemSchema = z
+  .union([z.literal(''), z.null(), z.string().trim().min(32).max(8192)])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableSecretEnvVarSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .min(2)
+      .max(128)
+      .regex(/^[A-Za-z0-9._-]+$/, 'Secret reference must contain only alphanumeric, ".", "_", or "-"'),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+export const PartnerFederationConfigSchema = z.object({
+  partnerId: z.string().min(1),
+  name: z.string().min(1),
+  enabled: z.boolean(),
+  issuer: z.string().min(1),
+  audience: z.string().min(1),
+  verificationMethod: PartnerVerificationMethodSchema,
+  jwksUrl: z.string().nullable(),
+  publicKeyPem: z.string().nullable(),
+  secretEnvVar: z.string().nullable(),
+  citizenIdClaim: z.string().min(1),
+  emailDomainFallback: z.string().min(1),
+  defaultTeamId: z.string().nullable(),
+  allowAutoProvision: z.boolean(),
+  defaultMonthlyUsdLimit: z.number().min(0),
+  defaultDailyUsdLimit: z.number().min(0),
+  maxParallelRequests: z.number().int().min(1),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const CreatePartnerFederationInputSchema = z
+  .object({
+    partnerId: SlugIdSchema.optional(),
+    name: z.string().trim().min(2).max(120),
+    enabled: z.boolean().default(true),
+    issuer: z.string().trim().min(2).max(512),
+    audience: z.string().trim().min(1).max(256),
+    verificationMethod: PartnerVerificationMethodSchema,
+    jwksUrl: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
+    publicKeyPem: OptionalNullablePemSchema.optional().default(null),
+    secretEnvVar: OptionalNullableSecretEnvVarSchema.optional().default(null),
+    citizenIdClaim: z.string().trim().min(1).max(64).default('pid'),
+    emailDomainFallback: z.string().trim().min(2).max(128).default('citizen.gov.local'),
+    defaultTeamId: OptionalNullableTeamIdSchema.optional().default(null),
+    allowAutoProvision: z.boolean().default(true),
+    defaultMonthlyUsdLimit: z.number().min(0).max(500_000).default(10),
+    defaultDailyUsdLimit: z.number().min(0).max(100_000).default(2),
+    maxParallelRequests: z.number().int().min(1).max(1000).default(2),
+  })
+  .superRefine((val, ctx) => {
+    if (val.verificationMethod === 'jwks_url' && !val.jwksUrl) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['jwksUrl'],
+        message: 'jwksUrl is required when verificationMethod is jwks_url',
+      });
+    }
+    if (val.verificationMethod === 'public_key_pem' && !val.publicKeyPem) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['publicKeyPem'],
+        message: 'publicKeyPem is required when verificationMethod is public_key_pem',
+      });
+    }
+    if (val.verificationMethod === 'hmac_secret' && !val.secretEnvVar) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['secretEnvVar'],
+        message: 'secretEnvVar is required when verificationMethod is hmac_secret',
+      });
+    }
+  });
+
+export const UpdatePartnerFederationInputSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  enabled: z.boolean().optional(),
+  issuer: z.string().trim().min(2).max(512).optional(),
+  audience: z.string().trim().min(1).max(256).optional(),
+  verificationMethod: PartnerVerificationMethodSchema.optional(),
+  jwksUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  publicKeyPem: OptionalNullablePemSchema.optional(),
+  secretEnvVar: OptionalNullableSecretEnvVarSchema.optional(),
+  citizenIdClaim: z.string().trim().min(1).max(64).optional(),
+  emailDomainFallback: z.string().trim().min(2).max(128).optional(),
+  defaultTeamId: OptionalNullableTeamIdSchema.optional(),
+  allowAutoProvision: z.boolean().optional(),
+  defaultMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
+  defaultDailyUsdLimit: z.number().min(0).max(100_000).optional(),
+  maxParallelRequests: z.number().int().min(1).max(1000).optional(),
+});
+
+export const PartnerHandoffInputSchema = z.object({
+  assertion: z.string().trim().min(10).max(16_384),
+  partnerId: SlugIdSchema.optional(),
+  teamId: z.string().trim().min(1).max(64).optional(),
+  recaptchaToken: z.string().trim().min(1).max(4096).optional(),
+});
+
+export const DevicesQuerySchema = z.object({
+  status: z.enum(['all', 'active', 'revoked']).default('all'),
+  buId: z.string().trim().max(128).optional(),
+  teamId: z.string().trim().max(128).optional(),
+  userId: z.string().trim().max(128).optional(),
+  search: z.string().trim().max(120).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).default(25),
 });

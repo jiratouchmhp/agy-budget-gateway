@@ -17,9 +17,13 @@ import {
   type CreateIdpGroupMappingInput,
   type CreateModelCatalogInput,
   type CreateOrgInput,
+  type CreatePartnerFederationInput,
   type CreateTeamInput,
   type CreateUserInput,
+  type DeploymentProfile,
   type EnforcementScope,
+  type EnrolledDevice,
+  type EnrolledDeviceStatus,
   type FinOpsEvent,
   type FinOpsStatusClass,
   type HourlyDemandPoint,
@@ -33,6 +37,8 @@ import {
   type OnboardingState,
   type OpsSettings,
   type Organization,
+  type PartnerFederationConfig,
+  type PartnerVerificationMethod,
   type ScopeType,
   type SocAuditEvent,
   type Team,
@@ -52,6 +58,7 @@ import {
   type UpdateModelCatalogInput,
   type UpdateOpsSettingsInput,
   type UpdateOrgInput,
+  type UpdatePartnerFederationInput,
   type UpdateTeamInput,
   type UpdateUserInput,
   type UnmappedUserPolicy,
@@ -221,6 +228,101 @@ export interface InferenceToolTokenSummary {
   totalEstimatedUsd: number;
 }
 
+export interface EnrolledDeviceRecord extends EnrolledDevice {
+  publicJwkJson: string;
+  refreshTokenHash: string;
+  prevRefreshTokenHash: string | null;
+  refreshFamilyId: string;
+  refreshExpiresAt: string;
+}
+
+export interface CreateEnrolledDeviceInput {
+  deviceId?: string;
+  userId: string;
+  deviceName: string;
+  os: string;
+  arch: string;
+  clientVersion: string;
+  publicJwkJson: string;
+  jwkThumbprint: string;
+  refreshTokenHash: string;
+  refreshFamilyId?: string;
+  refreshExpiresAt: string;
+  createdAt?: string;
+  lastSeenAt?: string;
+}
+
+export interface ListEnrolledDevicesFilter {
+  status?: 'all' | EnrolledDeviceStatus;
+  buId?: string;
+  teamId?: string;
+  userId?: string;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface ListEnrolledDevicesResult {
+  items: EnrolledDevice[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface RotateDeviceRefreshTokenInput {
+  expectedRefreshTokenHash?: string;
+  newRefreshTokenHash: string;
+  newRefreshExpiresAt: string;
+  lastSeenAt?: string;
+}
+
+export type BrokerEnrollmentStatus = 'pending' | 'approved' | 'consumed' | 'expired';
+
+export interface BrokerEnrollmentRecord {
+  enrollmentId: string;
+  userCode: string | null;
+  deviceName: string;
+  os: string;
+  arch: string;
+  clientVersion: string;
+  publicJwkJson: string;
+  jwkThumbprint: string;
+  codeChallenge: string;
+  status: BrokerEnrollmentStatus;
+  approvedUserId: string | null;
+  exchangeCode: string | null;
+  bootstrapCodeHash: string | null;
+  bootstrapTeamId: string | null;
+  expiresAt: string;
+  consumedAt: string | null;
+  createdAt: string;
+}
+
+export interface CreateBrokerEnrollmentInput {
+  enrollmentId?: string;
+  userCode?: string | null;
+  deviceName?: string;
+  os?: string;
+  arch?: string;
+  clientVersion?: string;
+  publicJwkJson?: string;
+  jwkThumbprint?: string;
+  codeChallenge?: string;
+  status?: BrokerEnrollmentStatus;
+  approvedUserId?: string | null;
+  exchangeCode?: string | null;
+  bootstrapCodeHash?: string | null;
+  bootstrapTeamId?: string | null;
+  expiresAt: string;
+  createdAt?: string;
+}
+
+export interface ApproveBrokerEnrollmentInput {
+  approvedUserId: string;
+  exchangeCode: string;
+}
+
 export interface ControlPlaneRepository {
   readonly driver: 'sqlite' | 'postgres';
   init(): Promise<void>;
@@ -259,6 +361,7 @@ export interface ControlPlaneRepository {
   getUser(userId: string): Promise<User | null>;
   getUserByEmail(email: string): Promise<User | null>;
   getUserByIdpSubject(provider: IdpProvider, subject: string): Promise<User | null>;
+  getUserByCitizenIdHash(citizenIdHash: string): Promise<User | null>;
   createUser(
     input: CreateUserInput & { userId?: string; lastIdpSyncAt?: string },
   ): Promise<User>;
@@ -453,6 +556,63 @@ export interface ControlPlaneRepository {
   }): Promise<{ alerts: BudgetAlertEvent[]; total: number }>;
   acknowledgeBudgetAlert(alertId: string): Promise<BudgetAlertEvent | null>;
   acknowledgeBudgetAlertsByIds(alertIds: string[]): Promise<number>;
+
+  // Zero-Key-Exposure Broker Enrolled Devices
+  createEnrolledDevice(input: CreateEnrolledDeviceInput): Promise<EnrolledDeviceRecord>;
+  getEnrolledDevice(deviceId: string): Promise<EnrolledDeviceRecord | null>;
+  listEnrolledDevices(filter?: ListEnrolledDevicesFilter): Promise<ListEnrolledDevicesResult>;
+  listActiveDevicesForUser(userId: string): Promise<EnrolledDeviceRecord[]>;
+  rotateDeviceRefreshToken(
+    deviceId: string,
+    input: RotateDeviceRefreshTokenInput,
+  ): Promise<EnrolledDeviceRecord | null>;
+  revokeEnrolledDevice(
+    deviceId: string,
+    reason: string,
+    revokedAt?: string,
+  ): Promise<EnrolledDeviceRecord | null>;
+  revokeAllDevicesForUser(
+    userId: string,
+    reason: string,
+    revokedAt?: string,
+  ): Promise<EnrolledDeviceRecord[]>;
+  revokeDeviceFamily(
+    refreshFamilyId: string,
+    reason: string,
+    revokedAt?: string,
+  ): Promise<EnrolledDeviceRecord[]>;
+
+  // Zero-Key-Exposure Broker Enrollments & Bootstrap Sessions
+  createBrokerEnrollment(input: CreateBrokerEnrollmentInput): Promise<BrokerEnrollmentRecord>;
+  getBrokerEnrollment(enrollmentId: string): Promise<BrokerEnrollmentRecord | null>;
+  getBrokerEnrollmentByUserCode(userCode: string): Promise<BrokerEnrollmentRecord | null>;
+  getBrokerEnrollmentByBootstrapHash(
+    bootstrapCodeHash: string,
+  ): Promise<BrokerEnrollmentRecord | null>;
+  approveBrokerEnrollment(
+    enrollmentId: string,
+    input: ApproveBrokerEnrollmentInput,
+  ): Promise<BrokerEnrollmentRecord | null>;
+  consumeBrokerEnrollment(
+    enrollmentId: string,
+    consumedAt?: string,
+  ): Promise<BrokerEnrollmentRecord | null>;
+
+  // Partner Federation Configs & Assertion Replay Guard
+  listPartnerConfigs(): Promise<PartnerFederationConfig[]>;
+  getPartnerConfig(partnerId: string): Promise<PartnerFederationConfig | null>;
+  getPartnerConfigByIssuer(issuer: string): Promise<PartnerFederationConfig | null>;
+  createPartnerConfig(input: CreatePartnerFederationInput): Promise<PartnerFederationConfig>;
+  updatePartnerConfig(
+    partnerId: string,
+    input: UpdatePartnerFederationInput,
+  ): Promise<PartnerFederationConfig | null>;
+  deletePartnerConfig(partnerId: string): Promise<boolean>;
+  recordPartnerJtiIfUnused(
+    partnerId: string,
+    jti: string,
+    expiresAt: string,
+  ): Promise<boolean>;
 }
 
 export function slugify(prefix: string, name: string): string {
@@ -477,6 +637,9 @@ export function makeDefaultIdpConfig(nowIso: string): IdpConfig {
     oidcIssuerUrl: '',
     oidcClientId: '',
     oidcGroupsClaim: 'groups',
+    oidcScopes: '',
+    oidcAcrValues: '',
+    oidcCitizenIdClaim: '',
     unmappedUserPolicy: 'deny',
     defaultTeamId: null,
     allowLocalSelfRegistration: false,
@@ -561,6 +724,7 @@ function mapTeamRow(r: SqlRow): Team {
     managerEmail: toStr(r.manager_email),
     litellmTeamId: toNullStr(r.litellm_team_id),
     active: toBool(r.active),
+    expiresAt: toNullStr(r.expires_at),
     createdAt: toStr(r.created_at),
     updatedAt: toStr(r.updated_at),
   };
@@ -578,6 +742,7 @@ function mapUserRow(r: SqlRow): User {
     teamId: toStr(r.team_id),
     role: toStr(r.role) as UserRole,
     status: toStr(r.status) as UserStatus,
+    citizenIdHash: toNullStr(r.citizen_id_hash),
     lastIdpSyncAt: toStr(r.last_idp_sync_at),
     createdAt: toStr(r.created_at),
     updatedAt: toStr(r.updated_at),
@@ -685,6 +850,34 @@ function mapOpsRow(r: SqlRow): OpsSettings {
     bqBillingExportTable: toNullStr(r.bq_billing_export_table),
     bqAgyVertexDirectTable: toNullStr(r.bq_agy_vertex_direct_table),
     bqAgyVertexAuditTable: toNullStr(r.bq_agy_vertex_audit_table),
+    deploymentProfile:
+      toStr(r.deployment_profile) === 'government_citizen'
+        ? ('government_citizen' as DeploymentProfile)
+        : ('enterprise' as DeploymentProfile),
+    zeroExposureBrokerEnabled:
+      r.zero_exposure_broker_enabled === undefined || r.zero_exposure_broker_enabled === null
+        ? true
+        : toBool(r.zero_exposure_broker_enabled),
+    brokerAccessTokenTtlSeconds:
+      r.broker_access_token_ttl_seconds === undefined || r.broker_access_token_ttl_seconds === null
+        ? 900
+        : Math.round(toNum(r.broker_access_token_ttl_seconds, 900)),
+    brokerRefreshTokenTtlDays:
+      r.broker_refresh_token_ttl_days === undefined || r.broker_refresh_token_ttl_days === null
+        ? 30
+        : Math.round(toNum(r.broker_refresh_token_ttl_days, 30)),
+    maxDevicesPerUser:
+      r.max_devices_per_user === undefined || r.max_devices_per_user === null
+        ? 2
+        : Math.round(toNum(r.max_devices_per_user, 2)),
+    enforceAntigravityClientOnly:
+      r.enforce_antigravity_client_only === undefined || r.enforce_antigravity_client_only === null
+        ? false
+        : toBool(r.enforce_antigravity_client_only),
+    requireCitizenIdDedup:
+      r.require_citizen_id_dedup === undefined || r.require_citizen_id_dedup === null
+        ? false
+        : toBool(r.require_citizen_id_dedup),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -716,6 +909,12 @@ function mapIdpConfigRow(r: SqlRow): IdpConfig {
     oidcIssuerUrl: toStr(r.oidc_issuer_url),
     oidcClientId: toStr(r.oidc_client_id),
     oidcGroupsClaim: toStr(r.oidc_groups_claim, 'groups') || 'groups',
+    oidcScopes:
+      r.oidc_scopes === undefined || r.oidc_scopes === null
+        ? ''
+        : toStr(r.oidc_scopes),
+    oidcAcrValues: toStr(r.oidc_acr_values, ''),
+    oidcCitizenIdClaim: toStr(r.oidc_citizen_id_claim, ''),
     unmappedUserPolicy,
     defaultTeamId: toNullStr(r.default_team_id),
     allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
@@ -903,6 +1102,98 @@ function mapAlertRow(r: SqlRow): BudgetAlertEvent {
   };
 }
 
+function mapEnrolledDeviceRecordRow(r: SqlRow): EnrolledDeviceRecord {
+  return {
+    deviceId: toStr(r.device_id),
+    userId: toStr(r.user_id),
+    userEmail: toStr(r.user_email, ''),
+    ...(r.user_display_name ? { userDisplayName: toStr(r.user_display_name) } : {}),
+    ...(r.bu_id ? { buId: toStr(r.bu_id) } : {}),
+    ...(r.team_id ? { teamId: toStr(r.team_id) } : {}),
+    deviceName: toStr(r.device_name),
+    os: toStr(r.os),
+    arch: toStr(r.arch),
+    clientVersion: toStr(r.client_version),
+    publicJwkJson: toStr(r.public_jwk_json),
+    jwkThumbprint: toStr(r.jwk_thumbprint),
+    refreshTokenHash: toStr(r.refresh_token_hash),
+    prevRefreshTokenHash: toNullStr(r.prev_refresh_token_hash),
+    refreshFamilyId: toStr(r.refresh_family_id),
+    refreshExpiresAt: toStr(r.refresh_expires_at),
+    status: (toStr(r.status, 'active') === 'revoked' ? 'revoked' : 'active') as EnrolledDeviceStatus,
+    createdAt: toStr(r.created_at),
+    lastSeenAt: toStr(r.last_seen_at),
+    revokedAt: toNullStr(r.revoked_at),
+    revokeReason: toNullStr(r.revoke_reason),
+  };
+}
+
+function toPublicEnrolledDevice(rec: EnrolledDeviceRecord): EnrolledDevice {
+  return {
+    deviceId: rec.deviceId,
+    userId: rec.userId,
+    userEmail: rec.userEmail,
+    ...(rec.userDisplayName !== undefined ? { userDisplayName: rec.userDisplayName } : {}),
+    ...(rec.buId !== undefined ? { buId: rec.buId } : {}),
+    ...(rec.teamId !== undefined ? { teamId: rec.teamId } : {}),
+    deviceName: rec.deviceName,
+    os: rec.os,
+    arch: rec.arch,
+    clientVersion: rec.clientVersion,
+    jwkThumbprint: rec.jwkThumbprint,
+    status: rec.status,
+    createdAt: rec.createdAt,
+    lastSeenAt: rec.lastSeenAt,
+    revokedAt: rec.revokedAt,
+    revokeReason: rec.revokeReason,
+  };
+}
+
+function mapBrokerEnrollmentRow(r: SqlRow): BrokerEnrollmentRecord {
+  return {
+    enrollmentId: toStr(r.enrollment_id),
+    userCode: toNullStr(r.user_code),
+    deviceName: toStr(r.device_name),
+    os: toStr(r.os),
+    arch: toStr(r.arch),
+    clientVersion: toStr(r.client_version),
+    publicJwkJson: toStr(r.public_jwk_json, '{}'),
+    jwkThumbprint: toStr(r.jwk_thumbprint),
+    codeChallenge: toStr(r.code_challenge),
+    status: toStr(r.status, 'pending') as BrokerEnrollmentStatus,
+    approvedUserId: toNullStr(r.approved_user_id),
+    exchangeCode: toNullStr(r.exchange_code),
+    bootstrapCodeHash: toNullStr(r.bootstrap_code_hash),
+    bootstrapTeamId: toNullStr(r.bootstrap_team_id),
+    expiresAt: toStr(r.expires_at),
+    consumedAt: toNullStr(r.consumed_at),
+    createdAt: toStr(r.created_at),
+  };
+}
+
+function mapPartnerConfigRow(r: SqlRow): PartnerFederationConfig {
+  return {
+    partnerId: toStr(r.partner_id),
+    name: toStr(r.name),
+    enabled: toBool(r.enabled),
+    issuer: toStr(r.issuer),
+    audience: toStr(r.audience),
+    verificationMethod: toStr(r.verification_method) as PartnerVerificationMethod,
+    jwksUrl: toNullStr(r.jwks_url),
+    publicKeyPem: toNullStr(r.public_key_pem),
+    secretEnvVar: toNullStr(r.secret_env_var),
+    citizenIdClaim: toStr(r.citizen_id_claim, 'pid'),
+    emailDomainFallback: toStr(r.email_domain_fallback, 'citizen.gov.local'),
+    defaultTeamId: toNullStr(r.default_team_id),
+    allowAutoProvision: toBool(r.allow_auto_provision),
+    defaultMonthlyUsdLimit: toNum(r.default_monthly_usd_limit, 10),
+    defaultDailyUsdLimit: toNum(r.default_daily_usd_limit, 2),
+    maxParallelRequests: Math.round(toNum(r.max_parallel_requests, 2)),
+    createdAt: toStr(r.created_at),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
 /**
  * Local persistent repository backed by Node 24's built-in `node:sqlite` (`DatabaseSync`).
  * Zero native compilation required; provides 100% real SQL persistence across restarts.
@@ -961,6 +1252,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         manager_email    TEXT NOT NULL,
         litellm_team_id  TEXT UNIQUE,
         active           INTEGER NOT NULL DEFAULT 1,
+        expires_at       TEXT,
         created_at       TEXT NOT NULL,
         updated_at       TEXT NOT NULL
       );
@@ -972,6 +1264,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         email             TEXT NOT NULL UNIQUE,
         display_name      TEXT NOT NULL,
         password_hash     TEXT,
+        citizen_id_hash   TEXT,
         org_id            TEXT NOT NULL REFERENCES organizations(org_id),
         bu_id             TEXT NOT NULL REFERENCES business_units(bu_id),
         team_id           TEXT NOT NULL REFERENCES teams(team_id),
@@ -995,6 +1288,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         oidc_issuer_url                TEXT NOT NULL DEFAULT '',
         oidc_client_id                 TEXT NOT NULL DEFAULT '',
         oidc_groups_claim              TEXT NOT NULL DEFAULT 'groups',
+        oidc_scopes                    TEXT NOT NULL DEFAULT '',
+        oidc_acr_values                TEXT NOT NULL DEFAULT '',
+        oidc_citizen_id_claim          TEXT NOT NULL DEFAULT '',
         unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
         default_team_id                TEXT,
         allow_local_self_registration  INTEGER NOT NULL DEFAULT 0,
@@ -1058,24 +1354,31 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       );
 
       CREATE TABLE IF NOT EXISTS ops_settings (
-        id                           TEXT PRIMARY KEY,
-        model_armor_mode             TEXT NOT NULL,
-        model_armor_template_id      TEXT NOT NULL,
-        fail_closed_on_redis_error   INTEGER NOT NULL DEFAULT 1,
-        slack_webhook_url            TEXT,
-        teams_webhook_url            TEXT,
-        alert_email_recipients_json  TEXT NOT NULL,
-        default_reset_timezone       TEXT NOT NULL DEFAULT 'UTC',
-        gateway_public_host          TEXT NOT NULL,
-        control_plane_host           TEXT NOT NULL,
-        prompt_audit_retention_days  INTEGER NOT NULL DEFAULT 90,
-        auto_downgrade_enabled       INTEGER NOT NULL DEFAULT 1,
-        allow_phase1_static_keys     INTEGER NOT NULL DEFAULT 1,
-        bq_billing_export_table      TEXT,
-        bq_agy_vertex_direct_table   TEXT,
-        bq_agy_vertex_audit_table    TEXT,
-        updated_by                   TEXT,
-        updated_at                   TEXT NOT NULL
+        id                              TEXT PRIMARY KEY,
+        model_armor_mode                TEXT NOT NULL,
+        model_armor_template_id         TEXT NOT NULL,
+        fail_closed_on_redis_error      INTEGER NOT NULL DEFAULT 1,
+        slack_webhook_url               TEXT,
+        teams_webhook_url               TEXT,
+        alert_email_recipients_json     TEXT NOT NULL,
+        default_reset_timezone          TEXT NOT NULL DEFAULT 'UTC',
+        gateway_public_host             TEXT NOT NULL,
+        control_plane_host              TEXT NOT NULL,
+        prompt_audit_retention_days     INTEGER NOT NULL DEFAULT 90,
+        auto_downgrade_enabled          INTEGER NOT NULL DEFAULT 1,
+        allow_phase1_static_keys        INTEGER NOT NULL DEFAULT 1,
+        bq_billing_export_table         TEXT,
+        bq_agy_vertex_direct_table      TEXT,
+        bq_agy_vertex_audit_table       TEXT,
+        deployment_profile              TEXT NOT NULL DEFAULT 'enterprise',
+        zero_exposure_broker_enabled    INTEGER NOT NULL DEFAULT 1,
+        broker_access_token_ttl_seconds INTEGER NOT NULL DEFAULT 900,
+        broker_refresh_token_ttl_days   INTEGER NOT NULL DEFAULT 30,
+        max_devices_per_user            INTEGER NOT NULL DEFAULT 2,
+        enforce_antigravity_client_only INTEGER NOT NULL DEFAULT 0,
+        require_citizen_id_dedup        INTEGER NOT NULL DEFAULT 0,
+        updated_by                      TEXT,
+        updated_at                      TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
@@ -1099,6 +1402,75 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         revoked_at        TEXT,
         revoked_reason    TEXT,
         created_at        TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS enrolled_devices (
+        device_id               TEXT PRIMARY KEY,
+        user_id                 TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        device_name             TEXT NOT NULL,
+        os                      TEXT NOT NULL,
+        arch                    TEXT NOT NULL,
+        client_version          TEXT NOT NULL DEFAULT '',
+        public_jwk_json         TEXT NOT NULL,
+        jwk_thumbprint          TEXT NOT NULL,
+        refresh_token_hash      TEXT NOT NULL,
+        prev_refresh_token_hash TEXT,
+        refresh_family_id       TEXT NOT NULL,
+        refresh_expires_at      TEXT NOT NULL,
+        status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+        created_at              TEXT NOT NULL,
+        last_seen_at            TEXT NOT NULL,
+        revoked_at              TEXT,
+        revoke_reason           TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS broker_enrollments (
+        enrollment_id       TEXT PRIMARY KEY,
+        user_code           TEXT UNIQUE,
+        device_name         TEXT NOT NULL DEFAULT '',
+        os                  TEXT NOT NULL DEFAULT '',
+        arch                TEXT NOT NULL DEFAULT '',
+        client_version      TEXT NOT NULL DEFAULT '',
+        public_jwk_json     TEXT NOT NULL DEFAULT '{}',
+        jwk_thumbprint      TEXT NOT NULL DEFAULT '',
+        code_challenge      TEXT NOT NULL DEFAULT '',
+        status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'consumed', 'expired')),
+        approved_user_id    TEXT REFERENCES users(user_id) ON DELETE CASCADE,
+        exchange_code       TEXT,
+        bootstrap_code_hash TEXT UNIQUE,
+        bootstrap_team_id   TEXT,
+        expires_at          TEXT NOT NULL,
+        consumed_at         TEXT,
+        created_at          TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS partner_federation_configs (
+        partner_id                TEXT PRIMARY KEY,
+        name                      TEXT NOT NULL,
+        enabled                   INTEGER NOT NULL DEFAULT 1,
+        issuer                    TEXT NOT NULL UNIQUE,
+        audience                  TEXT NOT NULL,
+        verification_method       TEXT NOT NULL CHECK (verification_method IN ('jwks_url', 'public_key_pem', 'hmac_secret')),
+        jwks_url                  TEXT,
+        public_key_pem            TEXT,
+        secret_env_var            TEXT,
+        citizen_id_claim          TEXT NOT NULL DEFAULT 'pid',
+        email_domain_fallback     TEXT NOT NULL DEFAULT 'citizen.gov.local',
+        default_team_id           TEXT,
+        allow_auto_provision      INTEGER NOT NULL DEFAULT 1,
+        default_monthly_usd_limit REAL NOT NULL DEFAULT 10,
+        default_daily_usd_limit   REAL NOT NULL DEFAULT 2,
+        max_parallel_requests     INTEGER NOT NULL DEFAULT 2,
+        created_at                TEXT NOT NULL,
+        updated_at                TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS partner_assertion_jtis (
+        jti         TEXT NOT NULL,
+        partner_id  TEXT NOT NULL,
+        expires_at  TEXT NOT NULL,
+        created_at  TEXT NOT NULL,
+        PRIMARY KEY (partner_id, jti)
       );
 
       CREATE TABLE IF NOT EXISTS topup_requests (
@@ -1256,13 +1628,30 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_alerts_ts ON budget_alerts (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_admin_audit_ts ON admin_audit_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_keys_user ON issued_keys (user_id);
+      CREATE INDEX IF NOT EXISTS idx_enrolled_devices_user_status ON enrolled_devices (user_id, status);
+      CREATE INDEX IF NOT EXISTS idx_enrolled_devices_jkt ON enrolled_devices (jwk_thumbprint);
+      CREATE INDEX IF NOT EXISTS idx_enrolled_devices_family ON enrolled_devices (refresh_family_id);
+      CREATE INDEX IF NOT EXISTS idx_broker_enrollments_user_code ON broker_enrollments (user_code);
+      CREATE INDEX IF NOT EXISTS idx_broker_enrollments_bootstrap ON broker_enrollments (bootstrap_code_hash);
+      CREATE INDEX IF NOT EXISTS idx_broker_enrollments_expires ON broker_enrollments (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
     `);
 
     // Idempotent column migrations for existing local SQLite databases
+    const teamCols = this.db.prepare('PRAGMA table_info(teams)').all() as SqlRow[];
+    if (!teamCols.some((c) => toStr(c.name) === 'expires_at')) {
+      this.db.exec('ALTER TABLE teams ADD COLUMN expires_at TEXT;');
+    }
     const userCols = this.db.prepare('PRAGMA table_info(users)').all() as SqlRow[];
     if (!userCols.some((c) => toStr(c.name) === 'password_hash')) {
       this.db.exec('ALTER TABLE users ADD COLUMN password_hash TEXT;');
     }
+    if (!userCols.some((c) => toStr(c.name) === 'citizen_id_hash')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN citizen_id_hash TEXT;');
+    }
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_citizen_id_hash ON users (citizen_id_hash) WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';",
+    );
     const opsCols = this.db.prepare('PRAGMA table_info(ops_settings)').all() as SqlRow[];
     if (!opsCols.some((c) => toStr(c.name) === 'bq_billing_export_table')) {
       this.db.exec('ALTER TABLE ops_settings ADD COLUMN bq_billing_export_table TEXT;');
@@ -1308,6 +1697,41 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'ALTER TABLE ops_settings ADD COLUMN runaway_hourly_req INTEGER NOT NULL DEFAULT 30;',
       );
     }
+    if (!opsCols.some((c) => toStr(c.name) === 'deployment_profile')) {
+      this.db.exec(
+        "ALTER TABLE ops_settings ADD COLUMN deployment_profile TEXT NOT NULL DEFAULT 'enterprise';",
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'zero_exposure_broker_enabled')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN zero_exposure_broker_enabled INTEGER NOT NULL DEFAULT 1;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'broker_access_token_ttl_seconds')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN broker_access_token_ttl_seconds INTEGER NOT NULL DEFAULT 900;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'broker_refresh_token_ttl_days')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN broker_refresh_token_ttl_days INTEGER NOT NULL DEFAULT 30;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'max_devices_per_user')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN max_devices_per_user INTEGER NOT NULL DEFAULT 2;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'enforce_antigravity_client_only')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN enforce_antigravity_client_only INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'require_citizen_id_dedup')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN require_citizen_id_dedup INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
     const idpColNames = new Set(idpCols.map((c) => toStr(c.name)));
     const idpMigrations: Array<[string, string]> = [
@@ -1315,6 +1739,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ['oidc_issuer_url', "ALTER TABLE idp_config ADD COLUMN oidc_issuer_url TEXT NOT NULL DEFAULT '';"],
       ['oidc_client_id', "ALTER TABLE idp_config ADD COLUMN oidc_client_id TEXT NOT NULL DEFAULT '';"],
       ['oidc_groups_claim', "ALTER TABLE idp_config ADD COLUMN oidc_groups_claim TEXT NOT NULL DEFAULT 'groups';"],
+      ['oidc_scopes', "ALTER TABLE idp_config ADD COLUMN oidc_scopes TEXT NOT NULL DEFAULT '';"],
+      ['oidc_acr_values', "ALTER TABLE idp_config ADD COLUMN oidc_acr_values TEXT NOT NULL DEFAULT '';"],
+      ['oidc_citizen_id_claim', "ALTER TABLE idp_config ADD COLUMN oidc_citizen_id_claim TEXT NOT NULL DEFAULT '';"],
       ['unmapped_user_policy', "ALTER TABLE idp_config ADD COLUMN unmapped_user_policy TEXT NOT NULL DEFAULT 'deny';"],
       ['default_team_id', 'ALTER TABLE idp_config ADD COLUMN default_team_id TEXT;'],
       ['allow_local_self_registration', 'ALTER TABLE idp_config ADD COLUMN allow_local_self_registration INTEGER NOT NULL DEFAULT 0;'],
@@ -1415,6 +1842,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'tool_usage_events',
         'finops_events',
         'topup_requests',
+        'partner_assertion_jtis',
+        'partner_federation_configs',
+        'broker_enrollments',
+        'enrolled_devices',
         'issued_keys',
         'budget_policies',
         'idp_group_mappings',
@@ -1579,8 +2010,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const teamId = input.teamId?.trim() || slugify('team', input.name);
     this.conn()
       .prepare(
-        `INSERT INTO teams (team_id, bu_id, org_id, name, manager_email, litellm_team_id, active, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        `INSERT INTO teams (team_id, bu_id, org_id, name, manager_email, litellm_team_id, active, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
       )
       .run(
         teamId,
@@ -1589,6 +2020,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.name,
         input.managerEmail,
         input.litellmTeamId ?? `lt-${teamId}`,
+        input.expiresAt ?? null,
         now,
         now,
       );
@@ -1603,7 +2035,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     this.conn()
       .prepare(
         `UPDATE teams
-         SET bu_id = ?, name = ?, manager_email = ?, litellm_team_id = ?, active = ?, updated_at = ?
+         SET bu_id = ?, name = ?, manager_email = ?, litellm_team_id = ?, active = ?, expires_at = ?, updated_at = ?
          WHERE team_id = ?`,
       )
       .run(
@@ -1612,6 +2044,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.managerEmail ?? existing.managerEmail,
         input.litellmTeamId !== undefined ? input.litellmTeamId : existing.litellmTeamId,
         (input.active ?? existing.active) ? 1 : 0,
+        input.expiresAt !== undefined ? input.expiresAt : (existing.expiresAt ?? null),
         now,
         teamId,
       );
@@ -1682,6 +2115,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return row ? mapUserRow(row) : null;
   }
 
+  public async getUserByCitizenIdHash(citizenIdHash: string): Promise<User | null> {
+    const trimmed = citizenIdHash.trim();
+    if (!trimmed) return null;
+    const row = this.conn()
+      .prepare('SELECT * FROM users WHERE citizen_id_hash = ?')
+      .get(trimmed) as SqlRow | undefined;
+    return row ? mapUserRow(row) : null;
+  }
+
   public async createUser(
     input: CreateUserInput & { userId?: string; lastIdpSyncAt?: string },
   ): Promise<User> {
@@ -1689,12 +2131,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const userId = input.userId ?? crypto.randomUUID();
     const provider: IdpProvider = input.idpProvider ?? 'entra_id';
     const subject = input.idpSubject?.trim() || `${provider}:${crypto.randomUUID()}`;
+    const citizenIdHash = input.citizenIdHash?.trim() || null;
     this.conn()
       .prepare(
         `INSERT INTO users (
-           user_id, idp_provider, idp_subject, email, display_name,
+           user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
            org_id, bu_id, team_id, role, status, last_idp_sync_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         userId,
@@ -1702,6 +2145,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         subject,
         input.email.toLowerCase(),
         input.displayName,
+        citizenIdHash,
         input.orgId,
         input.buId,
         input.teamId,
@@ -1721,10 +2165,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const existing = await this.getUser(userId);
     if (!existing) return null;
     const now = new Date().toISOString();
+    const nextCitizenIdHash =
+      input.citizenIdHash !== undefined
+        ? (input.citizenIdHash?.trim() || null)
+        : (existing.citizenIdHash ?? null);
     this.conn()
       .prepare(
         `UPDATE users
-         SET display_name = ?, bu_id = ?, team_id = ?, role = ?, status = ?, last_idp_sync_at = ?, updated_at = ?
+         SET display_name = ?, bu_id = ?, team_id = ?, role = ?, status = ?, citizen_id_hash = ?, last_idp_sync_at = ?, updated_at = ?
          WHERE user_id = ?`,
       )
       .run(
@@ -1733,6 +2181,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.teamId ?? existing.teamId,
         input.role ?? existing.role,
         input.status ?? existing.status,
+        nextCitizenIdHash,
         input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
         now,
         userId,
@@ -2096,6 +2545,20 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.bqAgyVertexAuditTable !== undefined
           ? input.bqAgyVertexAuditTable
           : (current.bqAgyVertexAuditTable ?? null),
+      deploymentProfile:
+        input.deploymentProfile ?? current.deploymentProfile ?? 'enterprise',
+      zeroExposureBrokerEnabled:
+        input.zeroExposureBrokerEnabled ?? current.zeroExposureBrokerEnabled ?? true,
+      brokerAccessTokenTtlSeconds:
+        input.brokerAccessTokenTtlSeconds ?? current.brokerAccessTokenTtlSeconds ?? 900,
+      brokerRefreshTokenTtlDays:
+        input.brokerRefreshTokenTtlDays ?? current.brokerRefreshTokenTtlDays ?? 30,
+      maxDevicesPerUser:
+        input.maxDevicesPerUser ?? current.maxDevicesPerUser ?? 2,
+      enforceAntigravityClientOnly:
+        input.enforceAntigravityClientOnly ?? current.enforceAntigravityClientOnly ?? false,
+      requireCitizenIdDedup:
+        input.requireCitizenIdDedup ?? current.requireCitizenIdDedup ?? false,
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -2110,8 +2573,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
            cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
            bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
-           updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           deployment_profile, zero_exposure_broker_enabled, broker_access_token_ttl_seconds,
+           broker_refresh_token_ttl_days, max_devices_per_user, enforce_antigravity_client_only,
+           require_citizen_id_dedup, updated_by, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -2134,6 +2599,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            bq_billing_export_table = excluded.bq_billing_export_table,
            bq_agy_vertex_direct_table = excluded.bq_agy_vertex_direct_table,
            bq_agy_vertex_audit_table = excluded.bq_agy_vertex_audit_table,
+           deployment_profile = excluded.deployment_profile,
+           zero_exposure_broker_enabled = excluded.zero_exposure_broker_enabled,
+           broker_access_token_ttl_seconds = excluded.broker_access_token_ttl_seconds,
+           broker_refresh_token_ttl_days = excluded.broker_refresh_token_ttl_days,
+           max_devices_per_user = excluded.max_devices_per_user,
+           enforce_antigravity_client_only = excluded.enforce_antigravity_client_only,
+           require_citizen_id_dedup = excluded.require_citizen_id_dedup,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -2159,6 +2631,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.bqBillingExportTable,
         next.bqAgyVertexDirectTable ?? null,
         next.bqAgyVertexAuditTable ?? null,
+        next.deploymentProfile ?? 'enterprise',
+        (next.zeroExposureBrokerEnabled ?? true) ? 1 : 0,
+        next.brokerAccessTokenTtlSeconds ?? 900,
+        next.brokerRefreshTokenTtlDays ?? 30,
+        next.maxDevicesPerUser ?? 2,
+        (next.enforceAntigravityClientOnly ?? false) ? 1 : 0,
+        (next.requireCitizenIdDedup ?? false) ? 1 : 0,
         next.updatedBy ?? null,
         next.updatedAt,
       );
@@ -2456,6 +2935,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       oidcIssuerUrl: input.oidcIssuerUrl ?? current.oidcIssuerUrl,
       oidcClientId: input.oidcClientId ?? current.oidcClientId,
       oidcGroupsClaim: input.oidcGroupsClaim ?? current.oidcGroupsClaim,
+      oidcScopes: input.oidcScopes ?? current.oidcScopes ?? '',
+      oidcAcrValues: input.oidcAcrValues ?? current.oidcAcrValues ?? '',
+      oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? current.oidcCitizenIdClaim ?? '',
       unmappedUserPolicy: input.unmappedUserPolicy ?? current.unmappedUserPolicy,
       defaultTeamId:
         input.defaultTeamId !== undefined ? input.defaultTeamId : current.defaultTeamId,
@@ -2473,10 +2955,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         `INSERT INTO idp_config (
            id, active_provider, entra_tenant_id, entra_client_id, entra_issuer_url,
            gcp_client_id, gcp_domain, gcp_customer_id, oidc_issuer_url, oidc_client_id,
-           oidc_groups_claim, unmapped_user_policy, default_team_id,
+           oidc_groups_claim, oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
+           unmapped_user_policy, default_team_id,
            allow_local_self_registration, bootstrap_admin_retired,
            sync_interval_minutes, last_sync_at, auto_offboard_enabled, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            active_provider = excluded.active_provider,
            entra_tenant_id = excluded.entra_tenant_id,
@@ -2488,6 +2971,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            oidc_issuer_url = excluded.oidc_issuer_url,
            oidc_client_id = excluded.oidc_client_id,
            oidc_groups_claim = excluded.oidc_groups_claim,
+           oidc_scopes = excluded.oidc_scopes,
+           oidc_acr_values = excluded.oidc_acr_values,
+           oidc_citizen_id_claim = excluded.oidc_citizen_id_claim,
            unmapped_user_policy = excluded.unmapped_user_policy,
            default_team_id = excluded.default_team_id,
            allow_local_self_registration = excluded.allow_local_self_registration,
@@ -2508,6 +2994,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.oidcIssuerUrl,
         next.oidcClientId,
         next.oidcGroupsClaim,
+        next.oidcScopes ?? '',
+        next.oidcAcrValues ?? '',
+        next.oidcCitizenIdClaim ?? '',
         next.unmappedUserPolicy,
         next.defaultTeamId,
         next.allowLocalSelfRegistration ? 1 : 0,
@@ -3750,5 +4239,469 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       totalSchemaEstTokens: toNum(row?.total_schema_est_tokens),
       totalEstimatedUsd: toNum(row?.total_estimated_usd),
     };
+  }
+
+  // -------------------------------------------------------------------------
+  // Zero-Key-Exposure Broker: Enrolled Devices
+  // -------------------------------------------------------------------------
+
+  public async createEnrolledDevice(
+    input: CreateEnrolledDeviceInput,
+  ): Promise<EnrolledDeviceRecord> {
+    const now = new Date().toISOString();
+    const deviceId = input.deviceId?.trim() || `dev-${crypto.randomUUID()}`;
+    const refreshFamilyId = input.refreshFamilyId?.trim() || `fam-${crypto.randomUUID()}`;
+    const createdAt = input.createdAt ?? now;
+    const lastSeenAt = input.lastSeenAt ?? createdAt;
+
+    this.conn()
+      .prepare(
+        `INSERT INTO enrolled_devices (
+           device_id, user_id, device_name, os, arch, client_version,
+           public_jwk_json, jwk_thumbprint, refresh_token_hash, prev_refresh_token_hash,
+           refresh_family_id, refresh_expires_at, status, created_at, last_seen_at,
+           revoked_at, revoke_reason
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'active', ?, ?, NULL, NULL)`,
+      )
+      .run(
+        deviceId,
+        input.userId,
+        input.deviceName,
+        input.os,
+        input.arch,
+        input.clientVersion,
+        input.publicJwkJson,
+        input.jwkThumbprint,
+        input.refreshTokenHash,
+        refreshFamilyId,
+        input.refreshExpiresAt,
+        createdAt,
+        lastSeenAt,
+      );
+    return (await this.getEnrolledDevice(deviceId))!;
+  }
+
+  public async getEnrolledDevice(deviceId: string): Promise<EnrolledDeviceRecord | null> {
+    const row = this.conn()
+      .prepare(
+        `SELECT d.*, u.email AS user_email, u.display_name AS user_display_name,
+                u.bu_id AS bu_id, u.team_id AS team_id
+         FROM enrolled_devices d
+         LEFT JOIN users u ON u.user_id = d.user_id
+         WHERE d.device_id = ?`,
+      )
+      .get(deviceId) as SqlRow | undefined;
+    return row ? mapEnrolledDeviceRecordRow(row) : null;
+  }
+
+  public async listEnrolledDevices(
+    filter?: ListEnrolledDevicesFilter,
+  ): Promise<ListEnrolledDevicesResult> {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter?.status && filter.status !== 'all') {
+      clauses.push('d.status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.buId) {
+      clauses.push('u.bu_id = ?');
+      params.push(filter.buId);
+    }
+    if (filter?.teamId) {
+      clauses.push('u.team_id = ?');
+      params.push(filter.teamId);
+    }
+    if (filter?.userId) {
+      clauses.push('d.user_id = ?');
+      params.push(filter.userId);
+    }
+    if (filter?.search) {
+      const q = `%${filter.search.trim().toLowerCase()}%`;
+      clauses.push(
+        '(LOWER(d.device_name) LIKE ? OR LOWER(d.device_id) LIKE ? OR LOWER(d.os) LIKE ? OR LOWER(d.arch) LIKE ? OR LOWER(d.jwk_thumbprint) LIKE ? OR LOWER(COALESCE(u.email, "")) LIKE ? OR LOWER(COALESCE(u.display_name, "")) LIKE ?)',
+      );
+      params.push(q, q, q, q, q, q, q);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRow = this.conn()
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM enrolled_devices d
+         LEFT JOIN users u ON u.user_id = d.user_id
+         ${where}`,
+      )
+      .get(...params) as SqlRow;
+    const total = toNum(countRow?.cnt, 0);
+    const pageSize = Math.min(100, Math.max(1, Math.floor(filter?.pageSize ?? 25)));
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Math.floor(filter?.page ?? 1)));
+    const offset = (page - 1) * pageSize;
+
+    const rows = this.conn()
+      .prepare(
+        `SELECT d.*, u.email AS user_email, u.display_name AS user_display_name,
+                u.bu_id AS bu_id, u.team_id AS team_id
+         FROM enrolled_devices d
+         LEFT JOIN users u ON u.user_id = d.user_id
+         ${where}
+         ORDER BY d.last_seen_at DESC, d.created_at DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, pageSize, offset) as SqlRow[];
+
+    return {
+      items: rows.map((r) => toPublicEnrolledDevice(mapEnrolledDeviceRecordRow(r))),
+      total,
+      page,
+      pageSize,
+      totalPages,
+    };
+  }
+
+  public async listActiveDevicesForUser(userId: string): Promise<EnrolledDeviceRecord[]> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT d.*, u.email AS user_email, u.display_name AS user_display_name,
+                u.bu_id AS bu_id, u.team_id AS team_id
+         FROM enrolled_devices d
+         LEFT JOIN users u ON u.user_id = d.user_id
+         WHERE d.user_id = ? AND d.status = 'active'
+         ORDER BY d.created_at ASC`,
+      )
+      .all(userId) as SqlRow[];
+    return rows.map(mapEnrolledDeviceRecordRow);
+  }
+
+  public async rotateDeviceRefreshToken(
+    deviceId: string,
+    input: RotateDeviceRefreshTokenInput,
+  ): Promise<EnrolledDeviceRecord | null> {
+    const lastSeenAt = input.lastSeenAt ?? new Date().toISOString();
+    const clauses = ["device_id = ?", "status = 'active'"];
+    const params: Array<string> = [
+      input.newRefreshTokenHash,
+      input.newRefreshExpiresAt,
+      lastSeenAt,
+      deviceId,
+    ];
+    if (input.expectedRefreshTokenHash !== undefined) {
+      clauses.push('refresh_token_hash = ?');
+      params.push(input.expectedRefreshTokenHash);
+    }
+    const result = this.conn()
+      .prepare(
+        `UPDATE enrolled_devices
+         SET prev_refresh_token_hash = refresh_token_hash,
+             refresh_token_hash = ?,
+             refresh_expires_at = ?,
+             last_seen_at = ?
+         WHERE ${clauses.join(' AND ')}`,
+      )
+      .run(...params);
+    if (Number(result.changes) === 0) return null;
+    return this.getEnrolledDevice(deviceId);
+  }
+
+  public async revokeEnrolledDevice(
+    deviceId: string,
+    reason: string,
+    revokedAt = new Date().toISOString(),
+  ): Promise<EnrolledDeviceRecord | null> {
+    const existing = await this.getEnrolledDevice(deviceId);
+    if (!existing) return null;
+    this.conn()
+      .prepare(
+        `UPDATE enrolled_devices
+         SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?), revoke_reason = COALESCE(revoke_reason, ?)
+         WHERE device_id = ?`,
+      )
+      .run(revokedAt, reason, deviceId);
+    return this.getEnrolledDevice(deviceId);
+  }
+
+  public async revokeAllDevicesForUser(
+    userId: string,
+    reason: string,
+    revokedAt = new Date().toISOString(),
+  ): Promise<EnrolledDeviceRecord[]> {
+    const active = await this.listActiveDevicesForUser(userId);
+    if (active.length === 0) return [];
+    this.conn()
+      .prepare(
+        `UPDATE enrolled_devices
+         SET status = 'revoked', revoked_at = ?, revoke_reason = ?
+         WHERE user_id = ? AND status = 'active'`,
+      )
+      .run(revokedAt, reason, userId);
+    return active.map((d) => ({
+      ...d,
+      status: 'revoked',
+      revokedAt,
+      revokeReason: reason,
+    }));
+  }
+
+  public async revokeDeviceFamily(
+    refreshFamilyId: string,
+    reason: string,
+    revokedAt = new Date().toISOString(),
+  ): Promise<EnrolledDeviceRecord[]> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT d.*, u.email AS user_email, u.display_name AS user_display_name,
+                u.bu_id AS bu_id, u.team_id AS team_id
+         FROM enrolled_devices d
+         LEFT JOIN users u ON u.user_id = d.user_id
+         WHERE d.refresh_family_id = ? AND d.status = 'active'`,
+      )
+      .all(refreshFamilyId) as SqlRow[];
+    if (rows.length === 0) return [];
+    this.conn()
+      .prepare(
+        `UPDATE enrolled_devices
+         SET status = 'revoked', revoked_at = ?, revoke_reason = ?
+         WHERE refresh_family_id = ? AND status = 'active'`,
+      )
+      .run(revokedAt, reason, refreshFamilyId);
+    return rows.map((r) => ({
+      ...mapEnrolledDeviceRecordRow(r),
+      status: 'revoked',
+      revokedAt,
+      revokeReason: reason,
+    }));
+  }
+
+  // -------------------------------------------------------------------------
+  // Zero-Key-Exposure Broker: Device Enrollments & Bootstrap Sessions
+  // -------------------------------------------------------------------------
+
+  public async createBrokerEnrollment(
+    input: CreateBrokerEnrollmentInput,
+  ): Promise<BrokerEnrollmentRecord> {
+    const now = input.createdAt ?? new Date().toISOString();
+    const enrollmentId = input.enrollmentId?.trim() || `enr-${crypto.randomUUID()}`;
+    this.conn()
+      .prepare(
+        `INSERT INTO broker_enrollments (
+           enrollment_id, user_code, device_name, os, arch, client_version,
+           public_jwk_json, jwk_thumbprint, code_challenge, status,
+           approved_user_id, exchange_code, bootstrap_code_hash, bootstrap_team_id,
+           expires_at, consumed_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+      )
+      .run(
+        enrollmentId,
+        input.userCode ?? null,
+        input.deviceName ?? '',
+        input.os ?? '',
+        input.arch ?? '',
+        input.clientVersion ?? '',
+        input.publicJwkJson ?? '{}',
+        input.jwkThumbprint ?? '',
+        input.codeChallenge ?? '',
+        input.status ?? 'pending',
+        input.approvedUserId ?? null,
+        input.exchangeCode ?? null,
+        input.bootstrapCodeHash ?? null,
+        input.bootstrapTeamId ?? null,
+        input.expiresAt,
+        now,
+      );
+    return (await this.getBrokerEnrollment(enrollmentId))!;
+  }
+
+  public async getBrokerEnrollment(
+    enrollmentId: string,
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM broker_enrollments WHERE enrollment_id = ?')
+      .get(enrollmentId) as SqlRow | undefined;
+    return row ? mapBrokerEnrollmentRow(row) : null;
+  }
+
+  public async getBrokerEnrollmentByUserCode(
+    userCode: string,
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const normalized = userCode.trim().toUpperCase();
+    if (!normalized) return null;
+    const row = this.conn()
+      .prepare('SELECT * FROM broker_enrollments WHERE UPPER(user_code) = ?')
+      .get(normalized) as SqlRow | undefined;
+    return row ? mapBrokerEnrollmentRow(row) : null;
+  }
+
+  public async getBrokerEnrollmentByBootstrapHash(
+    bootstrapCodeHash: string,
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const trimmed = bootstrapCodeHash.trim();
+    if (!trimmed) return null;
+    const row = this.conn()
+      .prepare('SELECT * FROM broker_enrollments WHERE bootstrap_code_hash = ?')
+      .get(trimmed) as SqlRow | undefined;
+    return row ? mapBrokerEnrollmentRow(row) : null;
+  }
+
+  public async approveBrokerEnrollment(
+    enrollmentId: string,
+    input: ApproveBrokerEnrollmentInput,
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const nowIso = new Date().toISOString();
+    const result = this.conn()
+      .prepare(
+        `UPDATE broker_enrollments
+         SET status = 'approved', approved_user_id = ?, exchange_code = ?
+         WHERE enrollment_id = ? AND status = 'pending' AND expires_at > ?`,
+      )
+      .run(input.approvedUserId, input.exchangeCode, enrollmentId, nowIso);
+    if (Number(result.changes) === 0) return null;
+    return this.getBrokerEnrollment(enrollmentId);
+  }
+
+  public async consumeBrokerEnrollment(
+    enrollmentId: string,
+    consumedAt = new Date().toISOString(),
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const result = this.conn()
+      .prepare(
+        `UPDATE broker_enrollments
+         SET status = 'consumed', consumed_at = ?
+         WHERE enrollment_id = ? AND status = 'approved' AND consumed_at IS NULL AND expires_at > ?`,
+      )
+      .run(consumedAt, enrollmentId, consumedAt);
+    if (Number(result.changes) === 0) return null;
+    return this.getBrokerEnrollment(enrollmentId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Partner Federation Configs & Assertion Replay Guard
+  // -------------------------------------------------------------------------
+
+  public async listPartnerConfigs(): Promise<PartnerFederationConfig[]> {
+    const rows = this.conn()
+      .prepare('SELECT * FROM partner_federation_configs ORDER BY name ASC, created_at ASC')
+      .all() as SqlRow[];
+    return rows.map(mapPartnerConfigRow);
+  }
+
+  public async getPartnerConfig(partnerId: string): Promise<PartnerFederationConfig | null> {
+    const row = this.conn()
+      .prepare('SELECT * FROM partner_federation_configs WHERE partner_id = ?')
+      .get(partnerId) as SqlRow | undefined;
+    return row ? mapPartnerConfigRow(row) : null;
+  }
+
+  public async getPartnerConfigByIssuer(
+    issuer: string,
+  ): Promise<PartnerFederationConfig | null> {
+    const trimmed = issuer.trim();
+    if (!trimmed) return null;
+    const row = this.conn()
+      .prepare('SELECT * FROM partner_federation_configs WHERE issuer = ?')
+      .get(trimmed) as SqlRow | undefined;
+    return row ? mapPartnerConfigRow(row) : null;
+  }
+
+  public async createPartnerConfig(
+    input: CreatePartnerFederationInput,
+  ): Promise<PartnerFederationConfig> {
+    const now = new Date().toISOString();
+    const partnerId = input.partnerId?.trim() || slugify('partner', input.name);
+    this.conn()
+      .prepare(
+        `INSERT INTO partner_federation_configs (
+           partner_id, name, enabled, issuer, audience, verification_method,
+           jwks_url, public_key_pem, secret_env_var, citizen_id_claim,
+           email_domain_fallback, default_team_id, allow_auto_provision,
+           default_monthly_usd_limit, default_daily_usd_limit, max_parallel_requests,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        partnerId,
+        input.name,
+        (input.enabled ?? true) ? 1 : 0,
+        input.issuer.trim(),
+        input.audience.trim(),
+        input.verificationMethod,
+        input.jwksUrl ?? null,
+        input.publicKeyPem ?? null,
+        input.secretEnvVar ?? null,
+        input.citizenIdClaim ?? 'pid',
+        input.emailDomainFallback ?? 'citizen.gov.local',
+        input.defaultTeamId ?? null,
+        (input.allowAutoProvision ?? true) ? 1 : 0,
+        input.defaultMonthlyUsdLimit ?? 10,
+        input.defaultDailyUsdLimit ?? 2,
+        input.maxParallelRequests ?? 2,
+        now,
+        now,
+      );
+    return (await this.getPartnerConfig(partnerId))!;
+  }
+
+  public async updatePartnerConfig(
+    partnerId: string,
+    input: UpdatePartnerFederationInput,
+  ): Promise<PartnerFederationConfig | null> {
+    const existing = await this.getPartnerConfig(partnerId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        `UPDATE partner_federation_configs
+         SET name = ?, enabled = ?, issuer = ?, audience = ?, verification_method = ?,
+             jwks_url = ?, public_key_pem = ?, secret_env_var = ?, citizen_id_claim = ?,
+             email_domain_fallback = ?, default_team_id = ?, allow_auto_provision = ?,
+             default_monthly_usd_limit = ?, default_daily_usd_limit = ?,
+             max_parallel_requests = ?, updated_at = ?
+         WHERE partner_id = ?`,
+      )
+      .run(
+        input.name ?? existing.name,
+        (input.enabled ?? existing.enabled) ? 1 : 0,
+        input.issuer !== undefined ? input.issuer.trim() : existing.issuer,
+        input.audience !== undefined ? input.audience.trim() : existing.audience,
+        input.verificationMethod ?? existing.verificationMethod,
+        input.jwksUrl !== undefined ? input.jwksUrl : existing.jwksUrl,
+        input.publicKeyPem !== undefined ? input.publicKeyPem : existing.publicKeyPem,
+        input.secretEnvVar !== undefined ? input.secretEnvVar : existing.secretEnvVar,
+        input.citizenIdClaim ?? existing.citizenIdClaim,
+        input.emailDomainFallback ?? existing.emailDomainFallback,
+        input.defaultTeamId !== undefined ? input.defaultTeamId : existing.defaultTeamId,
+        (input.allowAutoProvision ?? existing.allowAutoProvision) ? 1 : 0,
+        input.defaultMonthlyUsdLimit ?? existing.defaultMonthlyUsdLimit,
+        input.defaultDailyUsdLimit ?? existing.defaultDailyUsdLimit,
+        input.maxParallelRequests ?? existing.maxParallelRequests,
+        now,
+        partnerId,
+      );
+    return this.getPartnerConfig(partnerId);
+  }
+
+  public async deletePartnerConfig(partnerId: string): Promise<boolean> {
+    const result = this.conn()
+      .prepare('DELETE FROM partner_federation_configs WHERE partner_id = ?')
+      .run(partnerId);
+    return Number(result.changes) > 0;
+  }
+
+  public async recordPartnerJtiIfUnused(
+    partnerId: string,
+    jti: string,
+    expiresAt: string,
+  ): Promise<boolean> {
+    const nowIso = new Date().toISOString();
+    this.conn()
+      .prepare('DELETE FROM partner_assertion_jtis WHERE expires_at <= ?')
+      .run(nowIso);
+    const result = this.conn()
+      .prepare(
+        `INSERT OR IGNORE INTO partner_assertion_jtis (jti, partner_id, expires_at, created_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(jti, partnerId, expiresAt, nowIso);
+    return Number(result.changes) > 0;
   }
 }

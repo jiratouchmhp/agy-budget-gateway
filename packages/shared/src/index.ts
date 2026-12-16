@@ -1,5 +1,54 @@
+import { DEFAULT_OPS_SETTINGS as BASE_DEFAULT_OPS_SETTINGS } from './pricing.js';
+import type { DeploymentProfile, OpsSettings } from './types.js';
+
 export * from './types.js';
-export * from './pricing.js';
+export {
+  MICRO_USD,
+  DEFAULT_BUDGET_THRESHOLDS,
+  DEFAULT_DOWNGRADE_MAP,
+  DEPRECATED_LEGACY_MODEL_IDS,
+  MODEL_ALIAS_MAP,
+  DEFAULT_MODEL_CATALOG,
+  DEFAULT_MODEL_PRICING_MAP,
+  usdToMicroUsd,
+  microUsdToUsd,
+  resolveModelAlias,
+  isCatalogModelPriced,
+  getDefaultModelPricing,
+  isFirstPartyModel,
+  resolveDowngradeModel,
+  computeCostBreakdown,
+  computeDowngradeSavingsMicroUsd,
+  computeCostMicroUsd,
+  computeActiveTopupUsd,
+  computeEffectiveLimitUsd,
+  computeUtilizationPct,
+  computeBudgetStatus,
+  formatUsd,
+  computeThroughputRates,
+  computeActivityHeatmapAndStreaks,
+  computeOhlcCandles,
+  parseWifOrCloudIdentityPrincipal,
+} from './pricing.js';
 export * from './schemas.js';
 export * from './finopsEngine.js';
 export * from './toolAnalyticsEngine.js';
+
+export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
+  deploymentProfile: DeploymentProfile;
+  zeroExposureBrokerEnabled: boolean;
+  brokerAccessTokenTtlSeconds: number;
+  brokerRefreshTokenTtlDays: number;
+  maxDevicesPerUser: number;
+  enforceAntigravityClientOnly: boolean;
+  requireCitizenIdDedup: boolean;
+} = {
+  ...BASE_DEFAULT_OPS_SETTINGS,
+  deploymentProfile: 'enterprise',
+  zeroExposureBrokerEnabled: true,
+  brokerAccessTokenTtlSeconds: 900,
+  brokerRefreshTokenTtlDays: 30,
+  maxDevicesPerUser: 2,
+  enforceAntigravityClientOnly: false,
+  requireCitizenIdDedup: false,
+};

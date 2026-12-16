@@ -22,7 +22,7 @@ import {
   createSessionToken,
   parseCookieHeader,
 } from '../services/sessionAuth.js';
-import type { AppServices } from './context.js';
+import { isCohortExpired, type AppServices } from './context.js';
 
 export const OIDC_STATE_COOKIE_NAME = 'agy_oidc_state';
 const OIDC_STATE_TTL_SECONDS = 10 * 60; // 10 minutes
@@ -292,12 +292,17 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
     authUrl.searchParams.set('response_type', 'code');
     authUrl.searchParams.set('client_id', resolved.clientId);
     authUrl.searchParams.set('redirect_uri', redirectUri);
-    authUrl.searchParams.set(
-      'scope',
-      resolved.provider === 'generic_oidc'
+    const configuredScopes = (idpConfig.oidcScopes ?? '').trim();
+    const effectiveScopes =
+      configuredScopes ||
+      (resolved.provider === 'generic_oidc'
         ? 'openid email profile groups'
-        : 'openid email profile',
-    );
+        : 'openid email profile');
+    authUrl.searchParams.set('scope', effectiveScopes);
+    const configuredAcrValues = (idpConfig.oidcAcrValues ?? '').trim();
+    if (configuredAcrValues) {
+      authUrl.searchParams.set('acr_values', configuredAcrValues);
+    }
     authUrl.searchParams.set('code_challenge', codeChallenge);
     authUrl.searchParams.set('code_challenge_method', 'S256');
     authUrl.searchParams.set('state', state);
@@ -444,17 +449,85 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
     }
 
     const subject = String(verifiedPayload.oid ?? verifiedPayload.sub ?? '').trim();
+    if (!subject) {
+      return redirectWithError(reply, 'missing_email', clearStateCookie);
+    }
+
+    const [idpConfig, opsSettings] = await Promise.all([
+      services.repo.getIdpConfig(),
+      services.repo.getOpsSettings(),
+    ]);
+
+    const groupsClaim = idpConfig.oidcGroupsClaim || 'groups';
+    let groups = extractGroupsFromClaims(verifiedPayload, groupsClaim);
+    const citizenIdClaim = (idpConfig.oidcCitizenIdClaim ?? '').trim();
+
+    const extractClaimStr = (
+      obj: Record<string, unknown> | null,
+      claimName: string,
+    ): string => {
+      if (!obj || !claimName) return '';
+      const v = obj[claimName];
+      if (typeof v === 'string') return v.trim();
+      if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+      return '';
+    };
+
+    let rawCitizenId = extractClaimStr(verifiedPayload, citizenIdClaim);
+
+    // Fallback 1: query OIDC userinfo_endpoint when ID token omits groups or citizen ID claim
+    let userInfoDoc: Record<string, unknown> | null = null;
+    const needsUserInfo =
+      (groups.length === 0 || (Boolean(citizenIdClaim) && !rawCitizenId)) &&
+      Boolean(accessToken) &&
+      Boolean(doc.userinfo_endpoint) &&
+      isSafeHttpsIssuerUrl(doc.userinfo_endpoint ?? '');
+
+    if (needsUserInfo && doc.userinfo_endpoint) {
+      try {
+        const uiRes = await fetchImpl(doc.userinfo_endpoint, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
+        });
+        if (uiRes.ok) {
+          userInfoDoc = (await uiRes.json()) as Record<string, unknown>;
+          if (groups.length === 0) {
+            groups = extractGroupsFromClaims(userInfoDoc, groupsClaim);
+          }
+          if (citizenIdClaim && !rawCitizenId) {
+            rawCitizenId = extractClaimStr(userInfoDoc, citizenIdClaim);
+          }
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+
+    let citizenIdHash: string | null = null;
+    if (citizenIdClaim && rawCitizenId) {
+      try {
+        citizenIdHash = services.brokerCrypto.hashCitizenId(rawCitizenId);
+      } catch {
+        return redirectWithError(reply, 'invalid_citizen_id', clearStateCookie);
+      }
+    } else if (opsSettings.requireCitizenIdDedup && citizenIdClaim) {
+      return redirectWithError(reply, 'missing_citizen_id', clearStateCookie);
+    }
+
     const rawEmail =
       verifiedPayload.email ??
       verifiedPayload.preferred_username ??
       verifiedPayload.upn ??
+      userInfoDoc?.email ??
       '';
-    const email = String(rawEmail).trim().toLowerCase();
-    if (!subject || !email || !email.includes('@')) {
+    let email = String(rawEmail).trim().toLowerCase();
+    if ((!email || !email.includes('@')) && citizenIdHash) {
+      email = `citizen-${citizenIdHash.slice(0, 16)}@citizen.gov.local`;
+    }
+    if (!email || !email.includes('@')) {
       return redirectWithError(reply, 'missing_email', clearStateCookie);
     }
-
-    const idpConfig = await services.repo.getIdpConfig();
 
     if (verifiedPayload.email_verified === false) {
       return redirectWithError(reply, 'email_unverified', clearStateCookie);
@@ -477,31 +550,6 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       }
     }
 
-    const groupsClaim = idpConfig.oidcGroupsClaim || 'groups';
-    let groups = extractGroupsFromClaims(verifiedPayload, groupsClaim);
-
-    // Fallback 1: query OIDC userinfo_endpoint when ID token omits groups
-    if (
-      groups.length === 0 &&
-      accessToken &&
-      doc.userinfo_endpoint &&
-      isSafeHttpsIssuerUrl(doc.userinfo_endpoint)
-    ) {
-      try {
-        const uiRes = await fetchImpl(doc.userinfo_endpoint, {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${accessToken}` },
-          signal: AbortSignal.timeout(OIDC_FETCH_TIMEOUT_MS),
-        });
-        if (uiRes.ok) {
-          const uiDoc = (await uiRes.json()) as Record<string, unknown>;
-          groups = extractGroupsFromClaims(uiDoc, groupsClaim);
-        }
-      } catch {
-        // Non-fatal fallback
-      }
-    }
-
     // Fallback 2: Google Cloud Identity live group lookup
     if (groups.length === 0 && stateData.provider === 'gcp_cloud_identity') {
       const lookup = await services.idpDirectorySync.lookupUserGroups(idpConfig, email);
@@ -519,6 +567,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
 
     const displayName =
       (typeof verifiedPayload.name === 'string' && verifiedPayload.name.trim()) ||
+      (typeof userInfoDoc?.name === 'string' && userInfoDoc.name.trim()) ||
       deriveDisplayName(email);
     const nowIso = new Date().toISOString();
 
@@ -536,40 +585,72 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       // Fallback to built-in default user policy
     }
 
-    let user: User | null = await services.repo.getUserByIdpSubject(
-      stateData.provider,
-      subject,
-    );
+    // Strict 1-Citizen = 1-Grant lookup: match citizenIdHash first when present
+    let user: User | null = null;
+    if (citizenIdHash) {
+      const existingByCitizen = await services.repo.getUserByCitizenIdHash(citizenIdHash);
+      if (existingByCitizen) {
+        if (
+          opsSettings.requireCitizenIdDedup &&
+          existingByCitizen.idpSubject !== subject &&
+          existingByCitizen.email.toLowerCase() !== email
+        ) {
+          return redirectWithError(reply, 'duplicate_citizen', clearStateCookie);
+        }
+        user = existingByCitizen;
+      }
+    }
+    if (!user) {
+      user = await services.repo.getUserByIdpSubject(stateData.provider, subject);
+    }
     if (!user) {
       user = await services.repo.getUserByEmail(email);
+    }
+    if (user && citizenIdHash && user.citizenIdHash && user.citizenIdHash !== citizenIdHash) {
+      return redirectWithError(reply, 'citizen_id_conflict', clearStateCookie);
     }
 
     if (user) {
       if (user.status !== 'active') {
         return redirectWithError(reply, 'account_inactive', clearStateCookie);
       }
+      const existingTeam = await services.repo.getTeam(user.teamId);
+      if (existingTeam && isCohortExpired(existingTeam.expiresAt)) {
+        return redirectWithError(reply, 'cohort_expired', clearStateCookie);
+      }
+      const citizenPatch =
+        citizenIdHash && !user.citizenIdHash ? { citizenIdHash } : {};
       if (matchedMapping) {
         const targetTeam = await services.repo.getTeam(matchedMapping.teamId);
         if (targetTeam) {
+          if (isCohortExpired(targetTeam.expiresAt)) {
+            return redirectWithError(reply, 'cohort_expired', clearStateCookie);
+          }
           user =
             (await services.repo.updateUser(user.userId, {
               displayName,
               buId: targetTeam.buId,
               teamId: targetTeam.teamId,
               role: matchedMapping.assignedRole,
+              ...citizenPatch,
               lastIdpSyncAt: nowIso,
             })) ?? user;
         }
       } else {
         user =
           (await services.repo.updateUser(user.userId, {
+            ...citizenPatch,
             lastIdpSyncAt: nowIso,
           })) ?? user;
       }
+      await services.budgetEngine.syncUserIdentityToRedis(user);
     } else if (matchedMapping) {
       const targetTeam = await services.repo.getTeam(matchedMapping.teamId);
       if (!targetTeam || !targetTeam.active) {
         return redirectWithError(reply, 'team_unavailable', clearStateCookie);
+      }
+      if (isCohortExpired(targetTeam.expiresAt)) {
+        return redirectWithError(reply, 'cohort_expired', clearStateCookie);
       }
       try {
         user = await services.repo.createUser({
@@ -582,10 +663,22 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
           status: 'active',
           idpProvider: stateData.provider,
           idpSubject: subject,
+          ...(citizenIdHash ? { citizenIdHash } : {}),
           lastIdpSyncAt: nowIso,
         });
       } catch {
-        const raced = await services.repo.getUserByEmail(email);
+        const racedByHash = citizenIdHash
+          ? await services.repo.getUserByCitizenIdHash(citizenIdHash)
+          : null;
+        if (
+          racedByHash &&
+          opsSettings.requireCitizenIdDedup &&
+          racedByHash.idpSubject !== subject &&
+          racedByHash.email.toLowerCase() !== email
+        ) {
+          return redirectWithError(reply, 'duplicate_citizen', clearStateCookie);
+        }
+        const raced = racedByHash ?? (await services.repo.getUserByEmail(email));
         if (!raced) {
           return redirectWithError(reply, 'provisioning_failed', clearStateCookie);
         }
@@ -604,6 +697,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         });
         await services.budgetEngine.syncPolicyToRedis(policy);
       }
+      await services.budgetEngine.syncUserIdentityToRedis(user);
     } else if (idpConfig.unmappedUserPolicy === 'jit_default_team') {
       const teams = await services.repo.listTeams();
       const targetTeam =
@@ -616,6 +710,9 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       if (!targetTeam) {
         return redirectWithError(reply, 'team_unavailable', clearStateCookie);
       }
+      if (isCohortExpired(targetTeam.expiresAt)) {
+        return redirectWithError(reply, 'cohort_expired', clearStateCookie);
+      }
       try {
         user = await services.repo.createUser({
           email,
@@ -627,10 +724,22 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
           status: 'active',
           idpProvider: stateData.provider,
           idpSubject: subject,
+          ...(citizenIdHash ? { citizenIdHash } : {}),
           lastIdpSyncAt: nowIso,
         });
       } catch {
-        const raced = await services.repo.getUserByEmail(email);
+        const racedByHash = citizenIdHash
+          ? await services.repo.getUserByCitizenIdHash(citizenIdHash)
+          : null;
+        if (
+          racedByHash &&
+          opsSettings.requireCitizenIdDedup &&
+          racedByHash.idpSubject !== subject &&
+          racedByHash.email.toLowerCase() !== email
+        ) {
+          return redirectWithError(reply, 'duplicate_citizen', clearStateCookie);
+        }
+        const raced = racedByHash ?? (await services.repo.getUserByEmail(email));
         if (!raced) {
           return redirectWithError(reply, 'provisioning_failed', clearStateCookie);
         }
@@ -649,6 +758,7 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         });
         await services.budgetEngine.syncPolicyToRedis(policy);
       }
+      await services.budgetEngine.syncUserIdentityToRedis(user);
     } else {
       return redirectWithError(reply, 'unmapped_group', clearStateCookie, { email });
     }

@@ -400,3 +400,18 @@ variable "weekly_finops_digest_schedule" {
   type        = string
   default     = "0 8 * * 1"
 }
+
+# ------------------------------------------------------------------------------
+# Zero-Key-Exposure ES256 Token Broker & Citizen Deduplication Secrets
+# ------------------------------------------------------------------------------
+variable "broker_signing_key_secret_id" {
+  description = "Optional custom Secret Manager secret resource ID override for BROKER_SIGNING_PRIVATE_KEY_PEM (leave empty to use the Terraform-managed agy-broker-signing-key-<environment> secret)."
+  type        = string
+  default     = ""
+}
+
+variable "citizen_id_pepper_secret_id" {
+  description = "Optional custom Secret Manager secret resource ID override for CITIZEN_ID_PEPPER (leave empty to use the Terraform-managed agy-citizen-id-pepper-<environment> secret)."
+  type        = string
+  default     = ""
+}

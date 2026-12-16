@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import type { FinOpsStatusClass, OpsCapabilities, UserRole } from '@agy/shared';
+import { EnrolledDevicesPanel } from '../components/EnrolledDevicesPanel';
 import { cn } from '../utils/cn';
 import { ActiveKeysPage } from './ActiveKeysPage';
 import { AuditLogsPage } from './AuditLogsPage';
 import { IdentityPage } from './IdentityPage';
 
 export type AccessTab = 'identity' | 'keys' | 'audit';
+type KeysSubView = 'devices' | 'keys';
 
 interface AccessWorkspaceProps {
   initialTab?: AccessTab;
@@ -40,6 +42,9 @@ export function AccessWorkspace({
   };
 
   const [activeTab, setActiveTab] = useState<AccessTab>(resolveValidTab(initialTab));
+  const [keysSubView, setKeysSubView] = useState<KeysSubView>(
+    capabilities?.deploymentProfile === 'government_citizen' ? 'devices' : 'keys',
+  );
 
   useEffect(() => {
     setActiveTab(resolveValidTab(initialTab));
@@ -93,7 +98,7 @@ export function AccessWorkspace({
                       : 'text-mid hover:text-ink',
                   )}
                 >
-                  Active Keys
+                  Keys &amp; Devices
                 </button>
               ) : null}
               <button
@@ -117,9 +122,65 @@ export function AccessWorkspace({
       </div>
 
       {activeTab === 'identity' && canViewIdentity ? (
-        <IdentityPage onOpenPeople={onOpenPeople} />
+        <IdentityPage
+          onOpenPeople={onOpenPeople}
+          userRole={userRole}
+          capabilities={capabilities}
+        />
       ) : activeTab === 'keys' && canViewKeys ? (
-        <ActiveKeysPage />
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="tablist"
+              aria-label="Keys and enrolled devices view"
+              className="inline-flex rounded-lg border border-line bg-well p-0.5 text-[12.5px]"
+            >
+              <button
+                type="button"
+                id="keys-subview-devices"
+                data-testid="keys-subview-devices"
+                role="tab"
+                aria-selected={keysSubView === 'devices'}
+                onClick={() => setKeysSubView('devices')}
+                className={cn(
+                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  keysSubView === 'devices'
+                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                    : 'text-mid hover:text-ink',
+                )}
+              >
+                Devices (DPoP)
+              </button>
+              <button
+                type="button"
+                id="keys-subview-keys"
+                data-testid="keys-subview-keys"
+                role="tab"
+                aria-selected={keysSubView === 'keys'}
+                onClick={() => setKeysSubView('keys')}
+                className={cn(
+                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  keysSubView === 'keys'
+                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                    : 'text-mid hover:text-ink',
+                )}
+              >
+                Virtual Keys
+              </button>
+            </div>
+            <p className="text-xs text-muted">
+              {keysSubView === 'devices'
+                ? 'Hardware-bound RFC 9449 DPoP devices enrolled via agy-connect or ThaID handoff.'
+                : 'Legacy Phase 1 static virtual keys and Phase 2 loopback ephemeral keys.'}
+            </p>
+          </div>
+
+          {keysSubView === 'devices' ? (
+            <EnrolledDevicesPanel mode="admin" userRole={userRole} />
+          ) : (
+            <ActiveKeysPage />
+          )}
+        </div>
       ) : (
         <AuditLogsPage
           capabilities={capabilities}

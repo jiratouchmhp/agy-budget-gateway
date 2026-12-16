@@ -15,6 +15,7 @@ import {
 } from './db/repository.js';
 import { seedIfEmpty } from './db/seed.js';
 import { BigQueryTelemetryService } from './services/bigqueryTelemetry.js';
+import { BrokerCryptoService } from './services/brokerCrypto.js';
 import { BudgetEngine, BudgetServiceUnavailableError } from './services/budgetEngine.js';
 import { CloudTraceClient } from './services/cloudTraceClient.js';
 import { IdpAdapter, type VerifiedOidcClaims } from './services/idpAdapter.js';
@@ -38,6 +39,7 @@ import {
 } from './routes/context.js';
 import { registerAnalyticsRoutes } from './routes/analytics.js';
 import { registerAuthRoutes } from './routes/auth.js';
+import { registerBrokerRoutes } from './routes/broker.js';
 import { registerFinOpsRoutes } from './routes/finops.js';
 import { registerHierarchyRoutes } from './routes/hierarchy.js';
 import { registerIdentityRoutes } from './routes/identity.js';
@@ -47,7 +49,9 @@ import { registerModelAndOpsRoutes } from './routes/models.js';
 import { registerOidcSsoRoutes } from './routes/oidcSso.js';
 import { registerOnboardingRoutes } from './routes/onboarding.js';
 import { registerOverviewRoutes } from './routes/overview.js';
+import { registerPartnerAuthRoutes } from './routes/partnerAuth.js';
 import { registerPortalRoutes } from './routes/portal.js';
+import { registerSetupRoutes } from './routes/setup.js';
 import { registerToolRoutes } from './routes/tools.js';
 import { registerTopUpRoutes } from './routes/topups.js';
 
@@ -58,6 +62,7 @@ export interface BuiltApp {
 
 export interface BuildAppServiceOverrides {
   bqTelemetry?: BigQueryTelemetryService;
+  brokerCrypto?: BrokerCryptoService;
   cloudTraceClient?: CloudTraceClient;
   idpDirectorySync?: IdpDirectorySyncService;
   litellmClient?: LiteLlmClient;
@@ -152,8 +157,39 @@ const PUBLIC_API_PATHS = new Set([
   '/api/v1/auth/exchange',
   '/api/v1/auth/oidc/start',
   '/api/v1/auth/oidc/callback',
+  '/api/v1/auth/partner/handoff',
+  '/api/v1/auth/partner/sso',
+  '/api/v1/broker/.well-known/jwks.json',
+  '/api/v1/broker/device/start',
+  '/api/v1/broker/device/poll',
+  '/api/v1/broker/device/complete',
+  '/api/v1/broker/device/complete-bootstrap',
+  '/api/v1/broker/token',
+  '/api/v1/broker/revoke',
   '/api/v1/portal/whoami',
 ]);
+
+const PUBLIC_OIDC_ENFORCE_PATHS = new Set([
+  '/api/v1/auth/exchange',
+  '/api/v1/health',
+  '/api/v1/auth/partner/handoff',
+  '/api/v1/auth/partner/sso',
+  '/api/v1/broker/.well-known/jwks.json',
+  '/api/v1/broker/device/start',
+  '/api/v1/broker/device/poll',
+  '/api/v1/broker/device/complete',
+  '/api/v1/broker/device/complete-bootstrap',
+  '/api/v1/broker/token',
+  '/api/v1/broker/revoke',
+]);
+
+function isPublicSetupPath(pathname: string): boolean {
+  return pathname.startsWith('/api/v1/setup/');
+}
+
+function isPublicApiPath(pathname: string): boolean {
+  return PUBLIC_API_PATHS.has(pathname) || isPublicSetupPath(pathname);
+}
 
 function normalizeOrigin(raw: string): string | null {
   try {
@@ -240,6 +276,10 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' && pathname === '/api/v1/ops/health-summary') {
     return ['org_admin', 'bu_admin', 'finops_viewer'];
   }
+  // Turnkey MDM Bundle Generator (route enforces BU/Team scoping for bu_admin/team_manager)
+  if (m === 'GET' && pathname.startsWith('/api/v1/ops/mdm-bundle/')) {
+    return ['org_admin', 'bu_admin', 'team_manager'];
+  }
   // Org-Wide Active Virtual Key Inventory & Single-Key Revocation (route enforces BU/Team scope)
   if ((m === 'GET' || m === 'DELETE') && (pathname === '/api/v1/keys' || pathname.startsWith('/api/v1/keys/'))) {
     return ['org_admin', 'bu_admin', 'team_manager'];
@@ -271,10 +311,11 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' || m === 'HEAD') {
     return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
   }
-  // Platform-wide Identity provider config/mappings, Ops guardrail settings, and Phase 1 kill-switch are strictly org_admin
+  // Platform-wide Identity provider config/mappings, Partner Federation writes, Ops guardrail settings, and Phase 1 kill-switch are strictly org_admin
   if (
     pathname === '/api/v1/identity/config' ||
     pathname.startsWith('/api/v1/identity/mappings') ||
+    pathname.startsWith('/api/v1/identity/partners') ||
     pathname === '/api/v1/ops/settings' ||
     pathname === '/api/v1/ops/test-webhook' ||
     pathname === '/api/v1/ops/revoke-phase1-keys' ||
@@ -434,6 +475,9 @@ export async function buildApp(
   const budgetEngine = new BudgetEngine(repo, config, serviceOverrides.redisClient);
   await budgetEngine.init();
 
+  const brokerCrypto = serviceOverrides.brokerCrypto ?? new BrokerCryptoService(config);
+  await budgetEngine.syncBrokerJwksToRedis(brokerCrypto.getPublicJwks());
+
   const idpAdapter = new IdpAdapter(config);
   const idpDirectorySync =
     serviceOverrides.idpDirectorySync ?? new IdpDirectorySyncService(config);
@@ -450,6 +494,7 @@ export async function buildApp(
     config,
     repo,
     budgetEngine,
+    brokerCrypto,
     idpAdapter,
     idpDirectorySync,
     litellmClient,
@@ -587,7 +632,7 @@ export async function buildApp(
 
       // 1. Strict OIDC_ENFORCE mode (preserves mandatory OIDC Bearer check including on /portal/whoami)
       if (config.oidcEnforce) {
-        if (pathname === '/api/v1/auth/exchange' || pathname === '/api/v1/health') {
+        if (PUBLIC_OIDC_ENFORCE_PATHS.has(pathname) || isPublicSetupPath(pathname)) {
           return;
         }
         const bearerToken = extractBearerToken(req);
@@ -616,7 +661,7 @@ export async function buildApp(
       }
 
       // Public endpoints exempt in oidc_sso, local_pilot/self_serve & gcp_identity modes
-      if (PUBLIC_API_PATHS.has(pathname)) {
+      if (isPublicApiPath(pathname)) {
         return;
       }
 
@@ -870,6 +915,9 @@ export async function buildApp(
   // Register Control Plane REST API + Live Gateway Routes
   registerAuthRoutes(app, services);
   registerOidcSsoRoutes(app, services);
+  registerBrokerRoutes(app, services);
+  registerPartnerAuthRoutes(app, services);
+  registerSetupRoutes(app, services);
   registerOnboardingRoutes(app, services);
   registerOverviewRoutes(app, services);
   registerAnalyticsRoutes(app, services);

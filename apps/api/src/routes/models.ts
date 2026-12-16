@@ -31,9 +31,11 @@ import {
 } from '@agy/shared';
 import {
   getAuthenticatedUser,
+  hasAgyConnectBinaries,
   parseOrReply,
   recordAdminAudit,
   resolveActorEmail,
+  resolvePublicEndpoints,
   type AppServices,
 } from './context.js';
 import { resolveOidcClientConfig } from './oidcSso.js';
@@ -95,6 +97,8 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
       oidcCfg.issuer.length > 0 &&
       isSafeHttpsIssuerUrl(oidcCfg.issuer),
   );
+  const endpoints = resolvePublicEndpoints(opsSettings, services.config);
+  const agyConnectBinariesAvailable = hasAgyConnectBinaries(services.config.clientDownloadsDir);
   return {
     authMode: services.config.authMode,
     seedMode: services.config.seedMode,
@@ -119,6 +123,13 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
     mtlsEnabled: services.config.mtlsEnabled,
     activePhase1KeyCount: activePhase1Keys.length,
+    deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
+    zeroExposureBrokerEnabled: opsSettings.zeroExposureBrokerEnabled ?? true,
+    brokerPublicUrl: endpoints.brokerPublicUrl,
+    setupBaseUrl: endpoints.setupBaseUrl,
+    maxDevicesPerUser: opsSettings.maxDevicesPerUser ?? 2,
+    brokerAccessTokenTtlSeconds: opsSettings.brokerAccessTokenTtlSeconds ?? 900,
+    agyConnectBinariesAvailable,
   };
 }
 
@@ -848,7 +859,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       action: 'ops.settings_update',
       targetType: 'ops_settings',
       targetId: 'global',
-      summary: `Updated Ops guardrails (modelArmor=${updated.modelArmorMode}, phase1=${updated.allowPhase1StaticKeys}, tz=${updated.defaultResetTimezone})`,
+      summary: `Updated Ops guardrails (profile=${updated.deploymentProfile ?? 'enterprise'}, broker=${updated.zeroExposureBrokerEnabled ?? true}, modelArmor=${updated.modelArmorMode}, phase1=${updated.allowPhase1StaticKeys}, tz=${updated.defaultResetTimezone})`,
       before: {
         modelArmorMode: before.modelArmorMode,
         modelArmorTemplateId: before.modelArmorTemplateId,
@@ -861,6 +872,13 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         cacheTargetPct: before.cacheTargetPct,
         runawayHourlyUsdThreshold: before.runawayHourlyUsdThreshold,
         runawayHourlyReqThreshold: before.runawayHourlyReqThreshold,
+        deploymentProfile: before.deploymentProfile,
+        zeroExposureBrokerEnabled: before.zeroExposureBrokerEnabled,
+        brokerAccessTokenTtlSeconds: before.brokerAccessTokenTtlSeconds,
+        brokerRefreshTokenTtlDays: before.brokerRefreshTokenTtlDays,
+        maxDevicesPerUser: before.maxDevicesPerUser,
+        enforceAntigravityClientOnly: before.enforceAntigravityClientOnly,
+        requireCitizenIdDedup: before.requireCitizenIdDedup,
       },
       after: {
         modelArmorMode: updated.modelArmorMode,
@@ -874,6 +892,13 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         cacheTargetPct: updated.cacheTargetPct,
         runawayHourlyUsdThreshold: updated.runawayHourlyUsdThreshold,
         runawayHourlyReqThreshold: updated.runawayHourlyReqThreshold,
+        deploymentProfile: updated.deploymentProfile,
+        zeroExposureBrokerEnabled: updated.zeroExposureBrokerEnabled,
+        brokerAccessTokenTtlSeconds: updated.brokerAccessTokenTtlSeconds,
+        brokerRefreshTokenTtlDays: updated.brokerRefreshTokenTtlDays,
+        maxDevicesPerUser: updated.maxDevicesPerUser,
+        enforceAntigravityClientOnly: updated.enforceAntigravityClientOnly,
+        requireCitizenIdDedup: updated.requireCitizenIdDedup,
       },
     });
     return updated;

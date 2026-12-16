@@ -1,20 +1,20 @@
 # Day-2 Operations and Runbook
 
-Operational procedures for Platform Ops, FinOps, and SecOps teams running Antigravity Enterprise Budget Gateway in production.
+Operational procedures for Platform Ops, FinOps, and SecOps teams running Antigravity Enterprise Budget Gateway in production (both corporate enterprise fleets and Government-to-Citizen / G2C deployments).
 
 ## 1. Budget Tuning, Rate Limits, Top-Ups, and Alerts
 
 Governance operates across two complementary axes so you do not have to choose between financial spend caps and real-time burst protection:
 
 - **Financial spend caps (Redis Lua atomic engine):** Enforces micro-USD monthly caps across `org`, `bu`, `team`, and `user`, plus a personal **Daily Loop Cap** (`user_daily`) on `user` policies to halt runaway coding loops. Supports progressive thresholds (`70%` / `85%` alerts, `90%` auto-downgrade to `gemini-4-hydrogen`, `100%` fail-closed HTTP 429).
-- **Per-scope model allowlists (`allowedModelIds`):** Optional compliance allowlists on `org`, `bu`, `team`, and `user` policies sync to Redis (`allowed_models_json`) and enforce **strict intersection** (`Org ∩ BU ∩ Team ∩ User` — child scopes can only narrow parent allowlists). Disallowed requests fail closed at the Gateway with HTTP `403` (`MODEL_NOT_ALLOWED_FOR_SCOPE`), 90% auto-downgrade respects the effective intersection, and **Gateway → Guardrails & Settings → Workstation Auth & MDM** exports BU- or Team-scoped `admin_settings.json` (`GET /api/v1/ops/mdm-config/:phase?buId=...&teamId=...`) matching the same allowlist.
-- **Throughput & burst guardrails (LiteLLM OSS native):** Optional `tpmLimit` (tokens/min), `rpmLimit` (requests/min), and `maxParallelRequests` on `team` and `user` policies sync directly into LiteLLM OSS native Teams (`/team/new`, `/team/update`) and Virtual Keys (`/key/generate`, `/key/update`), where LiteLLM enforces Redis-backed rate limits natively.
+- **Per-scope model allowlists (`allowedModelIds`):** Optional compliance allowlists on `org`, `bu`, `team`, and `user` policies sync to Redis (`allowed_models_json`) and enforce **strict intersection** (`Org ∩ BU ∩ Team ∩ User` — child scopes can only narrow parent allowlists). Disallowed requests fail closed at the Gateway with HTTP `403` (`MODEL_NOT_ALLOWED_FOR_SCOPE`), 90% auto-downgrade respects the effective intersection, and **Gateway → Guardrails & Settings → Workstation Auth & MDM** exports BU- or Team-scoped MDM bundles (`GET /api/v1/ops/mdm-bundle/:os?mode=broker|mtls&buId=...&teamId=...`) matching the same allowlist.
+- **Throughput & burst guardrails (LiteLLM OSS native & DPoP/mTLS Redis limits):** Optional `tpmLimit` (tokens/min), `rpmLimit` (requests/min), and `maxParallelRequests` on `team` and `user` policies sync directly into LiteLLM OSS native Teams (`/team/new`, `/team/update`), Virtual Keys (`/key/generate`, `/key/update`), and Redis user identity records (`agy:user_id:<id>` / `agy:user_email:<email>` for DPoP and mTLS callers).
 
 All policy rules persist in PostgreSQL (`agy_control_plane.budget_policies`), push immediately to Memorystore Redis (`agy:policy:*`), and synchronize team/key limits to LiteLLM OSS.
 
 ### Updating policies and hierarchy
 
-Open **Budgets → Structure** (for Org, Business Unit, and Team caps) or **Budgets → People** (for individual engineers) in the Admin Console to inspect live spend (reconciled across PostgreSQL, BigQuery `ag_finops`, and Redis spend plus inflight reservations) and edit any scope (`org`, `bu`, `team`, or `user`). Use the 1-click Governance Presets (`Enterprise Strict`, `Early Downgrade`, `Alerts + Hard Cap`), **Bulk Apply Cap** for team- or BU-wide updates, or optional LiteLLM native TPM/RPM/Concurrency limits on `team` and `user` scopes. Setting a scope cap to `$0` enforces an immediate hard-stop freeze; enable **Uncapped** when a level should inherit parent caps without imposing its own ceiling.
+Open **Budgets → Structure** (for Org, Business Unit, and Team/Cohort caps) or **Budgets → People** (for individual engineers/citizens) in the Admin Console to inspect live spend (reconciled across PostgreSQL, BigQuery `ag_finops`, and Redis spend plus inflight reservations) and edit any scope (`org`, `bu`, `team`, or `user`). Use the 1-click Governance Presets (`Enterprise Strict`, `Early Downgrade`, `Alerts + Hard Cap`), **Bulk Apply Cap** for team- or BU-wide updates, or optional TPM/RPM/Concurrency limits on `team` and `user` scopes. Setting a scope cap to `$0` enforces an immediate hard-stop freeze; enable **Uncapped** when a level should inherit parent caps without imposing its own ceiling.
 
 For scripted updates, call the Control Plane API (replace `-H "Authorization: Bearer <TOKEN>"` with `-b cookies.txt` when using `oidc_sso` or `local_pilot` session cookies):
 
@@ -190,20 +190,20 @@ gcloud logging read \
 
 #### Closing Phase 1 static keys for production cutover
 
-Once corporate mTLS workstation certificates are deployed, close Phase 1 ("Testing / POC Only") in **Gateway → Guardrails & Settings → Workstation Auth & MDM** by toggling **Allow Phase 1 Static Virtual Keys** OFF and clicking **Close Phase 1 & Revoke Keys**, or call the API directly:
+Once `agy-connect` DPoP broker or corporate mTLS workstation certificates are deployed, close Phase 1 ("Testing / POC Only") in **Gateway → Guardrails & Settings → Workstation Auth & MDM** by toggling **Allow Phase 1 Static Virtual Keys** OFF and clicking **Close Phase 1 & Revoke Keys**, or call the API directly:
 
 ```bash
 curl -X POST "${CONTROL_PLANE_URL}/api/v1/ops/revoke-phase1-keys" \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
-  -d '{"disablePhase1":true,"reason":"production_mtls_cutover"}'
+  -d '{"disablePhase1":true,"reason":"production_zero_key_cutover"}'
 ```
 
-This sets `allow_phase1_static_keys = false` in PostgreSQL and Redis `agy:ops:settings` (blocking new Portal key minting with HTTP 403 `PHASE1_STATIC_KEYS_DISABLED` and immediately blocking live `phase1_portal` traffic at the Gateway), and deletes all active `phase1_portal` keys in LiteLLM while leaving `mtls_cert`, `phase2_broker`, and Admin model probes untouched.
+This sets `allow_phase1_static_keys = false` in PostgreSQL and Redis `agy:ops:settings` (blocking new Portal key minting with HTTP 403 `PHASE1_STATIC_KEYS_DISABLED` and immediately blocking live `phase1_portal` traffic at the Gateway), and deletes all active `phase1_portal` keys in LiteLLM while leaving `citizen_dpop`, `mtls_cert`, `phase2_broker`, and Admin model probes untouched.
 
-#### Instant user offboarding (keys + mTLS workstations)
+#### Instant user offboarding (keys, DPoP devices, & mTLS workstations)
 
-Do not wait for the 15-minute schedule or PKI CRL propagation during an immediate termination or lost-laptop incident. When you click **Offboard & Revoke All Keys** in **Access** (or call `/api/v1/identity/users/:userId/revoke`), the Control Plane immediately marks the user `offboarded` in PostgreSQL, updates Redis `agy:user_email:<email>` (causing `gateway/custom_auth.py` to reject their mTLS workstation certificate within 5 seconds with HTTP 403), and deletes all LiteLLM virtual keys:
+Do not wait for the 15-minute schedule or PKI CRL propagation during an immediate termination or lost-laptop incident. When you click **Offboard & Revoke All Keys** in **Access** (or call `/api/v1/identity/users/:userId/revoke`), the Control Plane immediately marks the user `offboarded` in PostgreSQL, updates both Redis `agy:user_email:<email>` and `agy:user_id:<userId>` (causing `gateway/custom_auth.py` to reject their mTLS workstation certificate and `agy_bt_` DPoP tokens within 5 seconds with HTTP 403), and deletes all LiteLLM virtual keys:
 
 ```bash
 curl -X POST "${CONTROL_PLANE_URL}/api/v1/identity/users/<USER_UUID>/revoke" \
@@ -212,11 +212,11 @@ curl -X POST "${CONTROL_PLANE_URL}/api/v1/identity/users/<USER_UUID>/revoke" \
   -d '{"reason":"Immediate offboarding","offboard":true}'
 ```
 
-Set `"offboard": false` to suspend the user instead. All active Phase 1 (30d) and Phase 2 (4h) keys are deleted in LiteLLM immediately, and active `agy_session` cookies fail with HTTP 403 (`USER_INACTIVE`).
+Set `"offboard": false` to suspend the user instead. All active Phase 1 (30d) and Phase 2 (4h) keys are deleted in LiteLLM immediately, and active `agy_session` cookies fail with HTTP 403 (`USER_INACTIVE`). For `<1s` cut-off on a specific `agy-connect` laptop (without suspending the user's other devices), revoke the device directly via `DELETE /api/v1/broker/devices/:deviceId` (see Section 4).
 
-### Rotating secrets
+### Rotating standard platform secrets
 
-Add a new Secret Manager version, then roll a fresh Cloud Run revision (for example, re-run `deploy.sh --skip-build` or update a label with `gcloud run services update`) so Cloud Run mounts `latest`:
+Add a new Secret Manager version, then roll a fresh Cloud Run revision (for example, re-run `deploy.sh --skip-build` or update a revision label with `gcloud run services update`) so Cloud Run mounts `latest`:
 
 ```bash
 printf '%s' '<NEW_SECRET_VALUE>' | \
@@ -226,10 +226,11 @@ printf '%s' '<NEW_SECRET_VALUE>' | \
     --quiet
 ```
 
-- `agy-oidc-client-secret-<env>`: Rotate before Entra ID or OIDC client secret expiry.
+- `agy-oidc-client-secret-<env>`: Rotate before Entra ID, Okta, or ThaID OIDC client secret expiry.
 - `agy-session-secret-<env>`: Rotating invalidates all active browser sessions (`agy_session` and `agy_oidc_state`).
 - `agy-self-serve-invite-code-<env>`: Changes the required registration invite code in `local_pilot` mode.
 - `agy-bootstrap-admin-password-<env>`: Applies on bootstrap when the admin has no password hash yet.
+- For **`agy-broker-signing-key-<env>`** and **`agy-citizen-id-pepper-<env>`**, follow the dedicated procedures and safety constraints in [Section 4](#rotating-agy-broker-signing-key-env-and-agy-citizen-id-pepper-env).
 
 ### Re-opening the wizard vs. clean staging DB reset
 
@@ -262,7 +263,141 @@ You can add custom InfoTypes to `agy-sdp-inspect-<env>` in Cloud DLP without red
 - **Tuning PI confidence:** The baseline template enforces `pi_and_jailbreak` at `medium-and-above`. If synthetic test prompts (such as `"Reply with exactly <ALL_CAPS>"`) trigger false positives in your workloads, update `--pi-and-jailbreak-filter-settings-confidence-level=high` on the Model Armor template without redeploying Cloud Run.
 - **SDP smoke testing:** Use a synthetic non-placeholder pattern such as `123-45-6780` because Cloud DLP skips `123-45-6789`.
 
-## 4. Observability Queries, Cloud Logging, and Cloud Trace
+---
+
+## 4. Zero-Key-Exposure Broker, Citizen Cohorts, and IAP Relay Operations
+
+### Instant device revocation (`<1s` Redis kill-switch)
+
+Enrolled `agy-connect` devices are tracked in PostgreSQL (`enrolled_devices`) and exposed via a server-paginated, RBAC-scoped API (`org_admin`/`finops_viewer` see all scopes; `bu_admin` sees own BU; `team_manager` sees own team; `developer` sees own devices):
+
+```bash
+# 1. List active enrolled devices (filter by status, buId, teamId, userId, or search):
+curl -fsS "${CONTROL_PLANE_URL}/api/v1/broker/devices?status=active&search=alice&page=1&pageSize=25" \
+  -H "Authorization: Bearer <TOKEN>"
+
+# 2. Revoke a specific lost or compromised device (<1s Redis kill-switch):
+curl -X DELETE "${CONTROL_PLANE_URL}/api/v1/broker/devices/<DEVICE_ID>?reason=lost_laptop" \
+  -H "Authorization: Bearer <TOKEN>"
+```
+
+**What happens on revocation:**
+1. The Control Plane updates `enrolled_devices.status = 'revoked'` in PostgreSQL, records an append-only admin audit event (`action: "device.revoke"`), and immediately executes `SET agy:revoked:device:<DEVICE_ID> "1" EX 3600` in Memorystore Redis (TTL covers the maximum allowed broker access token lifetime).
+2. `gateway/custom_auth.py` queries `agy:revoked:device:<did>` **live (uncached)** on every DPoP request. Even an already-minted 15-minute `agy_bt_<jwt>` token fails within milliseconds with `HTTP 401` (`DEVICE_REVOKED`).
+3. Any subsequent `POST /api/v1/broker/token` refresh attempt for that device returns `HTTP 401` (`DEVICE_REVOKED`).
+
+**Automatic containment triggers:**
+- **Refresh-token reuse detection:** If an attacker replays a previously rotated refresh token (`prev_refresh_token_hash`), `POST /api/v1/broker/token` returns `HTTP 401` (`TOKEN_REUSE_DETECTED`) and revokes **all devices in that `refresh_family_id`** in both PostgreSQL and Redis immediately.
+- **Per-user device cap (`maxDevicesPerUser`):** Default `2` (configurable `1–10` via `PUT /api/v1/ops/settings`). Enrolling a 3rd device automatically evicts the oldest active device in PostgreSQL and writes `agy:revoked:device:<oldId>` to Redis.
+- **Emergency broker kill-switch & client guard:** Set `zeroExposureBrokerEnabled: false` via `PUT /api/v1/ops/settings` to halt all new enrollments and token refreshes immediately (`HTTP 403` `BROKER_DISABLED`), or toggle `enforceAntigravityClientOnly: true` to restrict DPoP traffic to Antigravity paths and headers (propagates to Gateway workers within 15 seconds via `agy:ops:settings`).
+
+### Rotating `agy-broker-signing-key-<env>` and `agy-citizen-id-pepper-<env>`
+
+#### Rotating `agy-broker-signing-key-<env>` (ES256 P-256 token signing key)
+
+Rotate periodically (for example every 90–180 days) or immediately if Control Plane secret compromise is suspected. Pipe the new key straight into Secret Manager so plaintext key material never hits local disk:
+
+```bash
+# 1. Generate a fresh EC P-256 (prime256v1) key and upload a new Secret Manager version:
+openssl ecparam -name prime256v1 -genkey -noout | \
+  gcloud secrets versions add "agy-broker-signing-key-<ENV>" \
+    --data-file=- \
+    --project="my-gcp-project" \
+    --quiet
+
+# 2. Roll a fresh Control Plane revision so Cloud Run mounts `latest` and publishes the new JWKS to Redis:
+gcloud run services update "agy-control-plane-<ENV>" \
+  --region="<REGION>" \
+  --project="my-gcp-project" \
+  --update-labels="broker-key-rotated=$(date +%Y%m%d%H%M)"
+
+# 3. Verify the new `kid` is live via JWKS (direct or IAP relay):
+curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"
+```
+
+**Expected behavior during rotation (zero user re-login):**
+- On startup, the new Control Plane revision computes `kid = "agy-bk-<thumbprint[:16]>"` and publishes the public JWK to `agy:broker:jwks` in Redis and `/api/v1/broker/.well-known/jwks.json`.
+- `gateway/custom_auth.py` caches `agy:broker:jwks` for 60 seconds and performs an instant 1x cache-miss reload whenever it encounters an unknown `kid`.
+- Because the single-key broker publishes only the active key in `agy:broker:jwks`, any in-flight 15-minute `agy_bt_<jwt>` tokens signed by the old key will receive a single `HTTP 401` on the Gateway. `agy-connect` automatically invalidates its RAM token on HTTP 401 and transparently mints a new token signed by the new key using its OS Keychain refresh token on the next request — **users do not need to re-enroll or sign in again**.
+- Disable the superseded Secret Manager version after confirming the new revision serves 100% of traffic (`gcloud secrets versions disable <OLD_VER> --secret="agy-broker-signing-key-<ENV>"`). If Redis is ever flushed cold during an incident, setting `BROKER_JWKS_JSON` on the Gateway provides a static JWKS fallback until the Control Plane repopulates `agy:broker:jwks`.
+
+#### Rotating `agy-citizen-id-pepper-<env>` (PDPA National ID HMAC pepper)
+
+> **Warning — Never rotate `agy-citizen-id-pepper-<env>` mid-cohort.**
+> `citizen_id_hash = HMAC-SHA256(CITIZEN_ID_PEPPER, normalized_pid)` is a deterministic deduplication key stored in PostgreSQL `users.citizen_id_hash` (raw National IDs are never stored, so existing hashes cannot be recomputed from the database). Rotating the pepper while a cohort is active causes returning citizens to hash to brand-new values, defeating **1 Citizen = 1 Grant** deduplication (or causing `HTTP 409` `CITIZEN_ID_CONFLICT` on matching emails).
+
+Treat `agy-citizen-id-pepper-<env>` as a **program-epoch secret**:
+
+1. Rotate only **between independent grant programs** (after the previous cohort's `expiresAt` has elapsed and old citizen records are archived/purged, or before launching a fresh deployment).
+2. Add a new 256-bit hex secret version without trailing newlines and roll the Control Plane revision:
+   ```bash
+   openssl rand -hex 32 | tr -d '\n' | \
+     gcloud secrets versions add "agy-citizen-id-pepper-<ENV>" \
+       --data-file=- \
+       --project="my-gcp-project" \
+       --quiet
+
+   gcloud run services update "agy-control-plane-<ENV>" \
+     --region="<REGION>" \
+     --project="my-gcp-project" \
+     --update-labels="citizen-pepper-rotated=$(date +%Y%m%d%H%M)"
+   ```
+
+### Managing citizen cohort expirations (`team.expiresAt`)
+
+Any team can act as a time-boxed citizen or pilot cohort by setting an ISO-8601 UTC `expiresAt` timestamp (or `null` for no expiration):
+
+```bash
+# Create a time-boxed citizen cohort team:
+curl -X POST "${CONTROL_PLANE_URL}/api/v1/hierarchy/teams" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "buId": "bu-citizen-programs",
+    "teamId": "team-cohort-2026-q4",
+    "name": "2026 Q4 Citizen Cohort",
+    "monthlyUsdLimit": 10000,
+    "expiresAt": "2027-01-31T16:59:59Z"
+  }'
+
+# Extend (or shorten / remove) a cohort's expiration date:
+curl -X PATCH "${CONTROL_PLANE_URL}/api/v1/hierarchy/teams/team-cohort-2026-q4" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"expiresAt": "2027-03-31T16:59:59Z"}'
+```
+
+**How expiration is enforced across the stack:**
+- **Immediate PostgreSQL gate:** OIDC login (`?auth_error=cohort_expired`), Partner handoff & SSO (`HTTP 403` `COHORT_EXPIRED`), and broker enrollment/refresh (`POST /device/approve`, `/complete`, `/complete-bootstrap`, `/token` -> `HTTP 403` `COHORT_EXPIRED`) check `team.expiresAt` directly against PostgreSQL.
+- **Gateway inference gate:** Every minted `agy_bt_<jwt>` embeds `cohort_exp` (Unix epoch), and Redis `agy:user_id:<userId>` mirrors `cohort_expires_at`. `gateway/custom_auth.py` enforces both on every request (`HTTP 403` `COHORT_EXPIRED`).
+- **Operational note when changing `expiresAt` retroactively:** Updating `team.expiresAt` takes effect immediately for all new logins, partner handoffs, and token refreshes (<= 15 minutes). Because `PATCH /api/v1/hierarchy/teams/:teamId` does not fan out across every user's Redis key immediately, **roll a Control Plane revision** (which runs `syncAllUserIdentitiesToRedis()` on boot) whenever you need an extended cohort's existing Redis `agy:user_id:*` entries updated right away, or when shortening a cohort retroactively alongside revoking active devices.
+
+### Operating and verifying the IAP `/agy-broker/*` relay
+
+When Cloud Run IAP protects `agy-control-plane-<env>` (`auth_mode = "gcp_identity"` / `enable_control_plane_iap = true`), unauthenticated CLI installers and headless `agy-connect` DPoP refreshes traverse `https://<GATEWAY_URL>/agy-broker/*` (see [Infrastructure and Security](infrastructure.md#iap-agy-broker-relay-architecture) for the full 13-route allowlist).
+
+**Smoke-test the relay after deploy or IAM changes:**
+
+```bash
+# 1. Verify Gateway -> Control Plane IAM ID token relay across IAP:
+curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"
+
+# 2. Verify cross-OS agy-connect binaries & SHA-256 checksums are served via relay:
+curl -fsS "${GATEWAY_URL}/agy-broker/setup/checksums.txt"
+
+# 3. Verify hosted installer renders with the expected relay URLs (do not pipe to bash when inspecting):
+curl -fsS "${GATEWAY_URL}/agy-broker/setup/install.sh" | head -n 20
+```
+
+**Checklist if `/agy-broker/*` returns `HTTP 502` or `HTTP 503`:**
+1. Confirm `CONTROL_PLANE_INTERNAL_URL` and `CONTROL_PLANE_IAM_AUDIENCE` are set on `agy-litellm-gateway-<env>` (automatically wired by Terraform `modules/cloud_run`).
+2. Confirm `agy-gateway-sa-<env>` holds both `roles/run.invoker` and (when IAP is enabled) `roles/iap.httpsResourceAccessor` on `agy-control-plane-<env>`.
+3. Confirm `agy-control-plane-<env>` has `/app/client-downloads` populated (built by Stage 1 of `apps/api/Dockerfile`) if `/agy-broker/setup/checksums.txt` or `/binary/*` returns `HTTP 404`.
+4. Confirm you are **not** calling `/agy-broker/device/approve` or admin endpoints — those are intentionally excluded from the relay allowlist and must be reached directly on `${CONTROL_PLANE_URL}` with an authenticated IAP/OIDC browser session.
+
+---
+
+## 5. Observability Queries, Cloud Logging, and Cloud Trace
 
 ### BigQuery FinOps chargeback (`ag_finops`, metadata only)
 
@@ -370,31 +505,32 @@ Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes 
 1. **Layer 1 — Zero-Touch Gateway Wire Extraction (`gateway/callbacks.py`, Always On):**
    Automatically inspects GenAI (`functionCall` / `functionResponse`, including SSE streams) and OpenAI (`tool_calls` / `role: "tool"`) frames plus declared `tools` schemas to log tool names, categories, MCP server names, argument/result byte sizes, tool-schema token overhead, and attributed LLM spend. Zero workstation configuration is needed, and no shell commands, file paths, tool arguments, or stdout are ever logged.
 2. **Layer 2 — Antigravity Built-In Client OTLP/HTTP Exporter (`gateway/otel_ingest.py`):**
-   Antigravity (`agy >= 1.5.31`, Desktop Hub, VS Code) includes an enterprise OTLP/HTTP exporter (`ANTIGRAVITY_OTEL_EXPORTER_OTLP_*`) that posts operational tool duration (`duration_ms`), terminal outcomes (`DONE` / `ERROR` / `CANCELED` / `DENIED`), agentic turn loop depth, lifecycle hook blocks, and client fleet versions directly to `POST https://<GATEWAY_URL>/agy-otel/v1/logs` and `/v1/traces` (supporting both `http/protobuf` and `http/json` with `gzip`, authenticated by the developer's existing virtual key or mTLS client certificate).
+   Antigravity (`agy >= 1.5.31`, Desktop Hub, VS Code) includes an enterprise OTLP/HTTP exporter (`ANTIGRAVITY_OTEL_EXPORTER_OTLP_*`) that posts operational tool duration (`duration_ms`), terminal outcomes (`DONE` / `ERROR` / `CANCELED` / `DENIED`), agentic turn loop depth, lifecycle hook blocks, and client fleet versions to `POST /agy-otel/v1/logs` and `/v1/traces` (supporting both `http/protobuf` and `http/json` with `gzip`). In `agy-connect` broker mode, `ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT` points to `http://127.0.0.1:8787/agy-otel` so `agy-connect` injects the RAM-only `agy_bt_<jwt>` + DPoP proof automatically (zero static keys); in mTLS or Phase 1 modes it posts directly to `<GATEWAY_URL>/agy-otel`.
 3. **Zero Double-Counting & Visualization:**
    Both `ag_finops.v_tool_usage_unified` and `GET /api/v1/analytics/tools` coalesce overlapping Layer 1 and Layer 2 records by `tool_call_id` (preferring Client OTLP latency/status while preserving Gateway Wire cost and schema-token metrics). Inspect org/BU/team/user trends in **Dashboard → Tools & Agent**, raw events in **Access → Audit & Traces → Tools**, and correlated `execute_tool` spans in the **Trace Waterfall Drawer**.
 
 *Legacy fallback (`agy < 1.5.31`):* Workstations on older builds that lack `ANTIGRAVITY_OTEL_*` still get full Layer 1 Gateway Wire coverage automatically; if local execution latency is needed before upgrading, teams can optionally add a lightweight `PostToolUse` command hook in `~/.gemini/config/hooks.json` that forwards metadata-only OTLP JSON to `POST https://<GATEWAY_URL>/agy-otel/v1/logs`.
 
-## 5. Role Permission Matrix (RBAC)
+## 6. Role Permission Matrix (RBAC)
 
 | Capability | `org_admin` | `bu_admin` | `team_manager` | `finops_viewer` | `developer` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Dashboard (ROI & Usage Analytics) | All org | Own BU | Own team | All org (read-only) | Own user only |
-| Edit Org / BU / IdP / Guardrails & Settings | Yes | No | No | No | No |
-| Edit Teams, Users & Policies | All org | Own BU (no `org_admin` escalation) | Own team & members (caps only) | No | No |
+| Edit Org / BU / IdP / Partner Federations / Guardrails | Yes | No | No | No | No |
+| Edit Teams (incl. Cohort `expiresAt`), Users & Policies | All org | Own BU (no `org_admin` escalation) | Own team & members (caps only) | No | No |
+| View & Revoke Enrolled Broker Devices (`/broker/devices`) | All org | Own BU (no `org_admin`) | Own team (no admins) | Read-only (all org) | Own devices only |
 | Approve Top-Ups & Emergency Overrides | All org | Own BU | Own team & members (approve only) | No | Request own top-up |
 | Model Catalog & Live Probes | Yes | Yes | View only | View only | No |
 | Plane A FinOps Ledger & CSV Export | All org | Own BU | Own team | All org | Own user only |
 | Plane B SOC Prompt Audit | All org | Own BU | No (`403`) | No (`403`) | No (`403`) |
 | Admin Change Audit Trail (`/logs/admin`) | All org | Read-only | No (`403`) | No (`403`) | No (`403`) |
 
-## 6. Upgrades, Backups, and Recovery
+## 7. Upgrades, Backups, and Recovery
 
 ### Upgrading container images (zero downtime)
 
 1. Pull the target release tag from Git and run `make test` locally or in CI.
-2. Deploy with `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env` (Cloud Build publishes immutable `@sha256` digests and Cloud Run rolls traffic only after `/api/v1/health` and `/health/readiness` pass).
+2. Deploy with `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env` (Cloud Build compiles all 6 `agy-connect` Go binaries into the Control Plane image, publishes immutable `@sha256` digests, and rolls traffic only after `/api/v1/health` and `/health/readiness` pass).
 3. Database schema migrations in `apps/api/src/db/pgRepository.ts` are idempotent (`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`) and execute automatically on Control Plane startup.
 4. Run `make verify ENV=<env>` to confirm all 8 live gates pass.
 
@@ -405,26 +541,33 @@ Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes 
   ```bash
   gcloud sql backups create --instance="agy-budget-pg-<ENV>" --project="my-gcp-project" --description="pre-upgrade-$(date +%Y%m%d)"
   ```
-- Memorystore Redis is ephemeral cache + active-month counters; if Redis restarts cold, the Control Plane resynchronizes all policies (`POST /api/v1/budgets/...` or restart) and BigQuery `ag_finops` remains the durable spend ledger.
+- Memorystore Redis is ephemeral cache + active-month counters; if Redis restarts cold, the Control Plane resynchronizes all policies, user identities, and `agy:broker:jwks` automatically on boot (or on `POST /api/v1/budgets/...`), while BigQuery `ag_finops` remains the durable spend ledger.
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 | Symptom | Likely cause | Fix |
 | :--- | :--- | :--- |
-| Gateway returns `HTTP 401` | Missing `Authorization: Bearer sk-...` header, expired key, Phase 1 keys closed, or revoked user key | Check user status in **Access → Identity & SSO** and Phase 1 toggle in **Gateway → Guardrails & Settings → Workstation Auth & MDM**; mint a new key in **My Workspace** or push mTLS certs |
+| Gateway returns `HTTP 401` (`DEVICE_REVOKED` or `TOKEN_REUSE_DETECTED`) | Enrolled device was revoked by admin/user, evicted by `maxDevicesPerUser`, or an older rotated refresh token was replayed | Inspect device status via `GET /api/v1/broker/devices`; re-enroll workstation with `agy-connect login --gateway-url <URL>` (if `TOKEN_REUSE_DETECTED`, investigate potential credential theft first) |
+| Gateway returns `HTTP 401` (`DPOP_IAT_OUT_OF_RANGE` or `DPOP_REPLAY`) | Workstation clock drifted more than `±120s` from UTC, or a DPoP proof `jti` was replayed within 180s | Sync workstation NTP time (`sntp` / `w32tm /resync` / `timedatectl`); retry request |
+| Gateway returns `HTTP 401` (virtual key) | Missing `Authorization: Bearer sk-...` header, expired key, Phase 1 keys closed, or revoked user key | Check user status in **Access → Identity & SSO** and Phase 1 toggle in **Gateway → Guardrails & Settings → Workstation Auth & MDM**; switch to `agy-connect` broker or mTLS |
+| Gateway or Control Plane returns `HTTP 403` (`COHORT_EXPIRED`) | Assigned team's `expiresAt` timestamp has elapsed | Check `GET /api/v1/hierarchy` for the cohort's `expiresAt`; extend via `PATCH /api/v1/hierarchy/teams/:teamId` and roll Control Plane if immediate Redis `agy:user_id:*` refresh is needed |
+| Gateway returns `HTTP 403` (`NON_ANTIGRAVITY_CLIENT_BLOCKED`) | `enforceAntigravityClientOnly` is enabled and caller hit a non-Antigravity path or omitted Antigravity client headers | Route traffic through Antigravity App / `agy` CLI / VS Code via `agy-connect`, or disable `enforceAntigravityClientOnly` in `PUT /api/v1/ops/settings` if third-party clients are intended |
+| Partner handoff returns `HTTP 401` (`ASSERTION_REPLAYED` / `ASSERTION_TTL_EXCEEDED`) | Reused `jti`, or assertion JWT `exp - iat > 300s` | Generate a fresh UUID `jti` per handoff/SSO call and keep assertion TTL `<= 300` seconds |
+| `/agy-broker/*` returns `HTTP 502` or `HTTP 503` | `CONTROL_PLANE_INTERNAL_URL` missing on Gateway, or `agy-gateway-sa-<env>` lacks `roles/run.invoker` / `roles/iap.httpsResourceAccessor` on Control Plane | Verify Gateway env vars and Control Plane IAM / IAP bindings in Terraform `modules/cloud_run`, then test `curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"` |
 | Control Plane API returns `HTTP 401` | Expired `agy_session` cookie, missing Bearer JWT under `OIDC_ENFORCE=true`, or missing IAP headers | Sign in again via SSO or `/api/v1/auth/login`; confirm `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, or `TRUST_IAP_HEADERS=true` |
 | Admin Console returns `HTTP 302` or `HTTP 403` | Principal missing from `iap_access_members`, unmapped IdP group under `deny` (`UNMAPPED_IDP_GROUP`), retired bootstrap password (`BOOTSTRAP_ADMIN_RETIRED`), insufficient role (`FORBIDDEN_ROLE`), or inactive account (`USER_INACTIVE`) | Add principal to `iap_access_members` and redeploy with `--skip-build`; add user to a mapped IdP group; use Enterprise SSO once bootstrap admin is retired; check role and status |
 | Directory sync reports `jit_claims_only` or 0 groups | Missing Google Admin **Groups Reader** on `agy-control-plane-sa-<env>`, unset `gcpCustomerId`, missing Entra Graph consent (`GroupMember.Read.All` / `User.Read.All`), placeholder `agy-oidc-client-secret-<env>`, or `generic_oidc` active | Call `GET /api/v1/identity/discover-groups` and read `warning` and `actionRequired`; grant **Groups Reader** or Entra Graph consent and upload the real client secret |
-| OIDC callback fails with `?auth_error=...` | `invalid_state` (10m cookie expired or origin mismatch), `token_exchange_failed` (wrong Redirect URI or stale secret), `invalid_id_token` (issuer/client mismatch or NAT egress blocked), or `unmapped_group` | Verify `https://<HOST>/api/v1/auth/oidc/callback`, update `agy-oidc-client-secret-<env>`, confirm Cloud NAT reaches `jwks_uri`, and check group mappings |
+| OIDC callback fails with `?auth_error=...` | `invalid_state` (10m cookie expired or origin mismatch), `token_exchange_failed` (wrong Redirect URI or stale secret), `invalid_id_token`, `unmapped_group`, `duplicate_citizen` (National ID already claimed under `requireCitizenIdDedup`), or `cohort_expired` | Verify `https://<HOST>/api/v1/auth/oidc/callback`, update `agy-oidc-client-secret-<env>`, confirm Cloud NAT reaches `jwks_uri`, and inspect citizen deduplication / cohort expiry state |
+| `export_windows_scep_cert.ps1` fails with "private key is marked non-exportable" | Intune SCEP profile enrolled the key into TPM KSP or disabled "Key exportable" | Update the Intune SCEP profile to use **Software KSP** with **Key exportable** enabled, re-issue the cert, and re-run the Proactive Remediation |
 | Gateway returns `HTTP 400` | Model Armor blocked the prompt or response, or a 3P partner model is not enabled in Model Garden | Inspect `ag_audit_prompts.prompt_audit_events` for `BLOCKED` verdicts; confirm 3P publisher model enablement in Vertex AI Model Garden |
 | Gateway returns `HTTP 429` | One of the 5 budget scopes hit 100%, or Vertex AI upstream quota is exhausted | Read `triggered_scope` in the response; approve a top-up (`POST /api/v1/topups/:id/decide`) or issue an emergency override; check Vertex AI quotas if budgets have headroom |
 | Gateway or `/api/v1/health` returns `HTTP 503` | Fail-closed breaker tripped: Memorystore unreachable (`BUDGET_FAIL_OPEN=false`), policies unsynced, Cloud SQL unreachable, or Model Armor timeout (`MODEL_ARMOR_FAIL_ON_ERROR=true`) | Check `GET /api/v1/health` (`dbConnected`, `redisConnected`, `policiesSynced`); verify Memorystore health, PSA peering, `agy-redis-auth-<env>`, and Model Armor SA DLP roles |
 | Dashboard shows `NOT_CONFIGURED` or empty charts | `BQ_BILLING_EXPORT_TABLE` unset, BigQuery streaming buffer lag (5 to 30s), or missing `roles/bigquery.dataViewer` on cross-project billing dataset | Check `GET /api/v1/ops/capabilities`; set the billing table in Step 2 or **Gateway → Guardrails & Settings → Telemetry & Alerts** and grant `roles/bigquery.dataViewer` to `agy-control-plane-sa-<env>` |
-| `admin_settings.json` ignored or `agy` opens Google login | File mode `0600` (from `sudo cp`) instead of `0644`, missing Windows `Users:(R)` ACL, nonexistent `caCertPath` on `*.run.app`, or missing JetBrains/Zed IDE env vars | Reinstall with `sudo install -m 0644` (Unix) or `icacls` (Windows); drop `caCertPath` for public Cloud Run URLs; set `AGY_LLM_GATEWAY_*` inside JetBrains/Zed Agent Server settings |
+| `admin_settings.json` ignored or `agy` opens Google login | File mode `0600` (from `sudo cp`) instead of `0644`, missing Windows `Users:(R)` ACL, nonexistent `caCertPath` on `*.run.app`, `agy-connect` service stopped, or missing JetBrains/Zed IDE env vars | Check `agy-connect status`; reinstall with `sudo install -m 0644` (Unix) or `icacls` (Windows); drop `caCertPath` for public Cloud Run URLs; set `AGY_LLM_GATEWAY_*` inside JetBrains/Zed Agent Server settings |
 | SSE streams disconnect mid-turn | Corporate egress proxy buffering or timeout shorter than `3600s` | Confirm `timeout = 3600s` on `agy-litellm-gateway-<env>` and disable response buffering on corporate egress proxies; stale inflight ZSET reservations expire after 3600s |
 
 ## Related Guides
 
 - [Customer Handoff and APAC Replication](customer-handoff.md): APAC residency matrix, monthly GCP cost estimate, and IT/InfoSec pre-flight checklist.
-- [Infrastructure and Security](infrastructure.md): Terraform modules, Redis Lua engine, and IAM architecture.
-- [Admin and Developer Onboarding](onboarding.md): Day-1 IdP setup, Setup Wizard, and client rollout.
+- [Infrastructure and Security](infrastructure.md): G2C zero-key-exposure architecture, honest 5-layer threat model, IAP `/agy-broker/*` relay, Terraform modules, and Redis Lua engine.
+- [Admin and Developer Onboarding](onboarding.md): Day-1 IdP setup, ThaID & Partner Portal federation, Setup Wizard, cross-OS setup & revert, and MDM kits.

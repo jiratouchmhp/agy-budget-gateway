@@ -487,15 +487,24 @@ def _extract_auth_method(user_api_key_dict: Any) -> str:
     if isinstance(user_api_key_dict, dict):
         meta = user_api_key_dict.get("metadata") or {}
     auth_phase = str(meta.get("auth_phase") or meta.get("auth_method") or "").strip().lower()
-    if auth_phase in ("mtls_cert", "phase1_portal", "phase2_broker", "phase2_loopback"):
+    if auth_phase in (
+        "mtls_cert",
+        "citizen_dpop",
+        "phase1_portal",
+        "phase2_broker",
+        "phase2_loopback",
+    ):
         return auth_phase
     api_key = (
         user_api_key_dict.get("api_key", "")
         if isinstance(user_api_key_dict, dict)
         else getattr(user_api_key_dict, "api_key", "")
     )
-    if str(api_key or "").startswith("mtls:"):
+    api_key_str = str(api_key or "")
+    if api_key_str.startswith("mtls:"):
         return "mtls_cert"
+    if api_key_str.startswith("dpop:"):
+        return "citizen_dpop"
     if auth_phase:
         return auth_phase
     return "virtual_key"
@@ -2836,7 +2845,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             # 2. Live Redis Ops guardrail settings (15s TTL cached)
             ops_cfg = await self._get_ops_settings()
             # Real-time Phase 1 ("Testing / POC Only") kill-switch: blocks static Phase 1 keys
-            # immediately while leaving mTLS workstation certs, Phase 2 loopback keys, and ops probes untouched.
+            # immediately while leaving mTLS workstation certs, Citizen DPoP broker tokens,
+            # Phase 2 loopback keys, and ops probes untouched.
             allow_phase1_static_keys = (
                 str(ops_cfg.get("allow_phase1_static_keys", "true")).strip().lower() != "false"
             )

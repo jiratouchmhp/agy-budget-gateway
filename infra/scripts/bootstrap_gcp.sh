@@ -355,6 +355,21 @@ seed_secret "agy-session-secret-${ENV_NAME}" "$(openssl rand -hex 32)"
 seed_secret "agy-bootstrap-admin-password-${ENV_NAME}" "$(openssl rand -base64 24 | tr -d '\n' | tr '+/' '-_')"
 seed_secret "agy-self-serve-invite-code-${ENV_NAME}" "${SELF_SERVE_INVITE_CODE_INITIAL:-agy-invite-$(openssl rand -hex 12)}"
 
+# Seed Zero-Key-Exposure ES256 P-256 broker signing key and HMAC-SHA256 citizen ID pepper
+# idempotently (only creates an initial version when no ENABLED version exists).
+BROKER_KEY_SECRET="agy-broker-signing-key-${ENV_NAME}"
+if ! gcloud secrets describe "${BROKER_KEY_SECRET}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
+  gcloud secrets create "${BROKER_KEY_SECRET}" --replication-policy="automatic" --project="${PROJECT_ID}" --quiet
+fi
+if ! gcloud secrets versions list "${BROKER_KEY_SECRET}" --project="${PROJECT_ID}" --filter="state=ENABLED" --format="value(name)" --quiet | grep -q .; then
+  openssl ecparam -name prime256v1 -genkey -noout 2>/dev/null \
+    | gcloud secrets versions add "${BROKER_KEY_SECRET}" --data-file=- --project="${PROJECT_ID}" --quiet >/dev/null
+  echo "  Seeded initial ES256 P-256 signing key version for ${BROKER_KEY_SECRET}"
+else
+  echo "  Secret ${BROKER_KEY_SECRET} already has an enabled version; skipping."
+fi
+seed_secret "agy-citizen-id-pepper-${ENV_NAME}" "$(openssl rand -hex 32)"
+
 GW_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-litellm-gateway:${GW_IMAGE_TAG}"
 CP_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-control-plane:${CP_IMAGE_TAG}"
 
@@ -398,7 +413,7 @@ cd infra/terraform
 cp terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars (project_id, gateway_image, control_plane_image, IAM groups, OIDC)
 terraform init
-for s in agy-pg-password agy-litellm-master-key agy-litellm-salt-key agy-oidc-client-secret agy-session-secret agy-bootstrap-admin-password agy-self-serve-invite-code; do
+for s in agy-pg-password agy-litellm-master-key agy-litellm-salt-key agy-oidc-client-secret agy-session-secret agy-bootstrap-admin-password agy-self-serve-invite-code agy-broker-signing-key agy-citizen-id-pepper; do
   terraform import "module.security.google_secret_manager_secret.secrets[\"\${s}\"]" "projects/${PROJECT_ID}/secrets/\${s}-${ENV_NAME}" || true
 done
 

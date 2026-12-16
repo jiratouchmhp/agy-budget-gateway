@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { ZodType, ZodTypeDef } from 'zod';
 import {
@@ -14,6 +16,7 @@ import {
   type HierarchyTreeResponse,
   type HierarchyTreeTotals,
   type IdpProvider,
+  type OpsSettings,
   type OrgNode,
   type PaginatedUsersFacets,
   type PaginatedUsersResponse,
@@ -34,6 +37,7 @@ import type {
   ScopeSpendRollup,
 } from '../db/repository.js';
 import type { BigQueryTelemetryService } from '../services/bigqueryTelemetry.js';
+import type { BrokerCryptoService } from '../services/brokerCrypto.js';
 import type { CloudTraceClient } from '../services/cloudTraceClient.js';
 import {
   getUtcBillingMonth,
@@ -49,6 +53,7 @@ export interface AppServices {
   config: AppConfig;
   repo: ControlPlaneRepository;
   budgetEngine: BudgetEngine;
+  brokerCrypto: BrokerCryptoService;
   idpAdapter: IdpAdapter;
   idpDirectorySync: IdpDirectorySyncService;
   litellmClient: LiteLlmClient;
@@ -56,6 +61,83 @@ export interface AppServices {
   cloudTraceClient: CloudTraceClient;
   sessionSecret: string;
   oidcFetchImpl?: FetchImpl;
+}
+
+export interface ResolvedPublicEndpoints {
+  controlPlaneHost: string;
+  gatewayPublicHost: string;
+  brokerPublicUrl: string;
+  setupBaseUrl: string;
+  otlpEndpoint: string;
+}
+
+const KNOWN_AGY_CONNECT_BINARIES = [
+  'agy-connect-darwin-arm64',
+  'agy-connect-darwin-amd64',
+  'agy-connect-linux-amd64',
+  'agy-connect-linux-arm64',
+  'agy-connect-windows-amd64.exe',
+  'agy-connect-windows-arm64.exe',
+];
+
+/**
+ * Returns true when a team/cohort `expiresAt` timestamp is present and in the past.
+ */
+export function isCohortExpired(
+  expiresAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!expiresAt) return false;
+  const parsed = Date.parse(expiresAt);
+  return Number.isFinite(parsed) && parsed <= nowMs;
+}
+
+/**
+ * Resolves public Control Plane, Gateway, Broker, Setup, and OTLP URLs.
+ * When Cloud Run IAP sits in front of the Control Plane (`trustIapHeaders` or `authMode=gcp_identity`),
+ * unauthenticated CLI/installer traffic routes through the Gateway's allowlisted `/agy-broker` relay.
+ */
+export function resolvePublicEndpoints(
+  opsSettings: Pick<OpsSettings, 'controlPlaneHost' | 'gatewayPublicHost'>,
+  config: Pick<AppConfig, 'controlPlaneHost' | 'gatewayPublicHost' | 'trustIapHeaders' | 'authMode'>,
+  forceRelay = false,
+): ResolvedPublicEndpoints {
+  const controlPlaneHost = (opsSettings.controlPlaneHost || config.controlPlaneHost || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const gatewayPublicHost = (opsSettings.gatewayPublicHost || config.gatewayPublicHost || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const useGatewayRelay =
+    forceRelay || config.trustIapHeaders || config.authMode === 'gcp_identity';
+  const brokerPublicUrl = useGatewayRelay
+    ? `${gatewayPublicHost}/agy-broker`
+    : `${controlPlaneHost}/api/v1/broker`;
+  const setupBaseUrl = useGatewayRelay
+    ? `${gatewayPublicHost}/agy-broker/setup`
+    : `${controlPlaneHost}/api/v1/setup`;
+  const otlpEndpoint = `${gatewayPublicHost}/agy-otel`;
+  return {
+    controlPlaneHost,
+    gatewayPublicHost,
+    brokerPublicUrl,
+    setupBaseUrl,
+    otlpEndpoint,
+  };
+}
+
+/**
+ * Returns true when at least one prebuilt `agy-connect` client binary exists in `clientDownloadsDir`.
+ */
+export function hasAgyConnectBinaries(clientDownloadsDir: string): boolean {
+  const dir = clientDownloadsDir.trim();
+  if (!dir) return false;
+  try {
+    if (!fs.existsSync(dir)) return false;
+    return KNOWN_AGY_CONNECT_BINARIES.some((name) => fs.existsSync(path.join(dir, name)));
+  } catch {
+    return false;
+  }
 }
 
 function deriveDisplayNameFromEmail(email: string): string {

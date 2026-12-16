@@ -7,14 +7,26 @@
     VS Code, and Visual Studio directly to the Cloud Run LiteLLM Enterprise Gateway
     over HTTPS (100% Vertex AI Pay-As-You-Go — no Gemini Enterprise seat license and
     no Antigravity Google Cloud / WIF sign-in required):
-      - `env` mode (default, zero admin elevation): Safely merges `gateway` + `models`
-        into `%USERPROFILE%\.gemini\config\config.json` (locked to current user + SYSTEM)
-        AND persists User-scoped AGY_LLM_GATEWAY_* environment variables.
+      - Automatic pre-install backup: Snapshots `%USERPROFILE%\.gemini\config\config.json`
+        into `%LOCALAPPDATA%\Antigravity\backups\original-config.json` (owner-only ACL,
+        never overwritten on repeated runs) before making any changes.
+      - `broker` mode (Zero-Key-Exposure ES256 + RFC 9449 DPoP, zero Admin elevation):
+        Downloads and SHA-256 verifies `agy-connect.exe` from `<GatewayUrl>/agy-broker/setup/`,
+        installs into `%LOCALAPPDATA%\Antigravity\bin\agy-connect.exe`, runs
+        `agy-connect.exe login` (supports `-Code` for seamless Partner Portal / ThaID
+        bootstrap enrollment), and starts the `AntigravityConnect` user logon task.
+      - `env` mode (default, zero Admin elevation, Testing / POC): Safely merges
+        `gateway` + `models` into `%USERPROFILE%\.gemini\config\config.json` (locked
+        to current user + SYSTEM) AND persists User-scoped AGY_LLM_GATEWAY_* env vars.
       - `mdm` mode: Writes `%ProgramData%\Antigravity\admin_settings.json` (omitting
         caCertPath for public Cloud Run HTTPS endpoints unless -CaCertPath is supplied)
         and enforces strict NTFS ACLs (`SYSTEM:(F)`, `Administrators:(F)`, `Users:(R)`).
-      - `-Reset`: Removes gateway/models entries from `%USERPROFILE%\.gemini\config\config.json`
-        and clears User-scoped AGY_LLM_GATEWAY_* environment variables.
+      - `mtls` mode: Installs corporate workstation X.509 client cert/key and locks
+        `%ProgramData%\Antigravity\admin_settings.json` (zero static API key, zero login).
+      - `-Reset`: Cleanly stops and removes the `AntigravityConnect` Scheduled Task (if
+        present), revokes local `agy-connect` credentials, clears User AGY_LLM_GATEWAY_*
+        env vars, and restores the exact pre-install backup from
+        `%LOCALAPPDATA%\Antigravity\backups\original-config.json`.
 
 .PARAMETER GatewayUrl
     HTTPS URL of the Antigravity Enterprise Gateway (required unless -Reset is specified).
@@ -23,20 +35,45 @@
     Personal LiteLLM virtual API key minted from the Developer Portal (required in `env` mode).
 
 .PARAMETER Mode
-    Configuration mode: `env` (default) or `mdm`.
+    Configuration mode: `env` (default), `broker`, `mdm`, or `mtls`.
+
+.PARAMETER Code
+    Optional 5-minute Partner Portal / ThaID bootstrap code for 1-step `-Mode broker` enrollment.
+
+.PARAMETER BrokerUrl
+    Optional Broker API base URL override for `-Mode broker` (defaults to `<GatewayUrl>/agy-broker`).
+
+.PARAMETER ControlPlaneUrl
+    Optional Control Plane base URL passed to `agy-connect login`.
+
+.PARAMETER Port
+    Local loopback proxy port for `-Mode broker` (default: 8787).
+
+.PARAMETER NoBrowser
+    Do not open the OS browser automatically during `-Mode broker` login.
+
+.PARAMETER NoService
+    Do not install or start the `AntigravityConnect` Scheduled Task in `-Mode broker`.
 
 .PARAMETER CaCertPath
-    Optional custom CA certificate path to include in `mdm` admin_settings.json. Omit for public HTTPS URLs.
+    Optional custom CA certificate path to include in `mdm` / `mtls` admin_settings.json.
 
 .PARAMETER SkipTest
     Skip `agy models` and live inference verification after configuration.
 
 .PARAMETER Reset
-    Remove gateway settings from `%USERPROFILE%\.gemini\config\config.json` and clear User AGY_LLM_GATEWAY_* env vars.
+    Stop `AntigravityConnect` scheduled task, clear User gateway env vars, and restore
+    `%LOCALAPPDATA%\Antigravity\backups\original-config.json` cleanly.
 
 .EXAMPLE
     .\client\setup\setup_laptop_windows.ps1 `
-      -GatewayUrl "https://agy-litellm-gateway-pilot-<PROJECT_NUMBER>.asia-southeast1.run.app" `
+      -Mode broker `
+      -GatewayUrl "https://agy-gateway.company.com" `
+      -Code "<BOOTSTRAP_CODE>"
+
+.EXAMPLE
+    .\client\setup\setup_laptop_windows.ps1 `
+      -GatewayUrl "https://agy-gateway.company.com" `
       -ApiKey "sk-..."
 
 .EXAMPLE
@@ -48,10 +85,23 @@ param(
     [string]$GatewayUrl = "",
 
     [Parameter(Mandatory = $false)]
+    [string]$BrokerUrl = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$ControlPlaneUrl = "",
+
+    [Parameter(Mandatory = $false)]
+    [string]$Code = "",
+
+    [Parameter(Mandatory = $false)]
+    [ValidateRange(1, 65535)]
+    [int]$Port = 8787,
+
+    [Parameter(Mandatory = $false)]
     [string]$ApiKey = "",
 
     [Parameter(Mandatory = $false)]
-    [ValidateSet("env", "mdm", "mtls")]
+    [ValidateSet("env", "broker", "mdm", "mtls")]
     [string]$Mode = "env",
 
     [Parameter(Mandatory = $false)]
@@ -70,18 +120,36 @@ param(
     [switch]$NoOtel,
 
     [Parameter(Mandatory = $false)]
+    [switch]$NoBrowser,
+
+    [Parameter(Mandatory = $false)]
+    [switch]$NoService,
+
+    [Parameter(Mandatory = $false)]
     [switch]$Reset
 )
 
 $ErrorActionPreference = "Stop"
 
-$UserConfigDir  = Join-Path (Join-Path $env:USERPROFILE ".gemini") "config"
-$UserConfigPath = Join-Path $UserConfigDir "config.json"
+$UserConfigDir      = Join-Path (Join-Path $env:USERPROFILE ".gemini") "config"
+$UserConfigPath     = Join-Path $UserConfigDir "config.json"
+$LocalAppBase       = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
+$LocalAgyDir        = Join-Path $LocalAppBase "Antigravity"
+$LocalBinDir        = Join-Path $LocalAgyDir "bin"
+$BackupDir          = Join-Path $LocalAgyDir "backups"
+$BackupConfigPath   = Join-Path $BackupDir "original-config.json"
+$BackupMetaPath     = Join-Path $BackupDir "metadata.json"
+$BackupAbsentPath   = Join-Path $BackupDir "original-config.absent"
+$AltAgyBackupConfig = Join-Path (Join-Path (Join-Path $env:USERPROFILE ".config") "antigravity") "backups\original-config.json"
+$AltAgyBackupMeta   = Join-Path (Join-Path (Join-Path $env:USERPROFILE ".config") "antigravity") "backups\metadata.json"
+$UserGatewayEnvFile = Join-Path (Join-Path (Join-Path $env:USERPROFILE ".config") "antigravity") "gateway.env"
+$DpapiCredFile      = Join-Path (Join-Path $LocalAgyDir "agy-connect") "credentials.dpapi"
 
 $AllGatewayEnvNames = @(
     "AGY_LLM_GATEWAY_URL",
     "AGY_LLM_GATEWAY_API_KEY",
     "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+    "AGY_LLM_GATEWAY_HEADERS",
     "AGY_LLM_GATEWAY_MODELS",
     "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
     "AGY_LLM_GATEWAY_TIER_FLASH",
@@ -111,40 +179,295 @@ function Set-OwnerOnlyUserAcl {
     & icacls $FilePath /inheritance:r /grant:r "SYSTEM:(F)" "${currentUser}:(F)" | Out-Null
 }
 
+function Backup-OriginalUserConfig {
+    if (-not (Test-Path -LiteralPath $BackupDir)) {
+        New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
+    }
+    if ((Test-Path -LiteralPath $BackupConfigPath) -or (Test-Path -LiteralPath $BackupMetaPath) -or (Test-Path -LiteralPath $BackupAbsentPath)) {
+        Write-Host "[OK] Existing pre-install backup preserved in $BackupDir" -ForegroundColor Green
+        return
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $meta = [ordered]@{
+        version       = 1
+        backedUpAt    = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        existedBefore = $false
+    }
+
+    if (Test-Path -LiteralPath $UserConfigPath) {
+        Copy-Item -LiteralPath $UserConfigPath -Destination $BackupConfigPath -Force
+        Set-OwnerOnlyUserAcl -FilePath $BackupConfigPath
+        $hash = (Get-FileHash -LiteralPath $BackupConfigPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $meta["existedBefore"] = $true
+        $meta["originalConfigSha256"] = $hash
+        Write-Host "[OK] Backed up original Antigravity config to $BackupConfigPath (owner-only ACL)" -ForegroundColor Green
+    }
+    else {
+        [System.IO.File]::WriteAllText($BackupAbsentPath, "", $utf8NoBom)
+        Set-OwnerOnlyUserAcl -FilePath $BackupAbsentPath
+        Write-Host "[OK] Recorded pre-install baseline (no existing $UserConfigPath) in $BackupDir" -ForegroundColor Green
+    }
+
+    [System.IO.File]::WriteAllText($BackupMetaPath, (($meta | ConvertTo-Json -Depth 5) + "`n"), $utf8NoBom)
+    Set-OwnerOnlyUserAcl -FilePath $BackupMetaPath
+}
+
+function Stop-AntigravityConnectIfPresent {
+    $candidates = @(
+        (Join-Path $LocalBinDir "agy-connect.exe"),
+        (Join-Path (Join-Path $env:ProgramFiles "Antigravity") "agy-connect.exe")
+    )
+    $cmdFound = Get-Command "agy-connect.exe" -ErrorAction SilentlyContinue
+    if ($cmdFound) {
+        $candidates = @($cmdFound.Source) + $candidates
+    }
+    foreach ($bin in ($candidates | Select-Object -Unique)) {
+        if (-not [string]::IsNullOrWhiteSpace($bin) -and (Test-Path -LiteralPath $bin)) {
+            Write-Host "==> Revoking local agy-connect broker session..." -ForegroundColor Cyan
+            try {
+                & $bin logout 2>$null | Out-Null
+            }
+            catch {
+                # Non-fatal if device was never enrolled
+            }
+            break
+        }
+    }
+
+    # Stop & remove AntigravityConnect Scheduled Task if present
+    $taskRemoved = $false
+    if (Get-Command "Get-ScheduledTask" -ErrorAction SilentlyContinue) {
+        $task = Get-ScheduledTask -TaskName "AntigravityConnect" -ErrorAction SilentlyContinue
+        if ($null -ne $task) {
+            try { Stop-ScheduledTask -TaskName "AntigravityConnect" -ErrorAction SilentlyContinue } catch {}
+            try {
+                Unregister-ScheduledTask -TaskName "AntigravityConnect" -Confirm:$false -ErrorAction Stop
+                $taskRemoved = $true
+            }
+            catch {
+                # Fall back to schtasks below
+            }
+        }
+    }
+    if (-not $taskRemoved) {
+        & schtasks.exe /End /TN "AntigravityConnect" 2>$null | Out-Null
+        $delOut = & schtasks.exe /Delete /TN "AntigravityConnect" /F 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            $taskRemoved = $true
+        }
+    }
+    if ($taskRemoved) {
+        Write-Host "[OK] Stopped and removed Scheduled Task 'AntigravityConnect'." -ForegroundColor Green
+    }
+
+    # Stop any running agy-connect processes
+    $procs = Get-Process -Name "agy-connect" -ErrorAction SilentlyContinue
+    if ($procs) {
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Stopped running agy-connect background process." -ForegroundColor Green
+    }
+
+    if (Test-Path -LiteralPath $DpapiCredFile) {
+        Remove-Item -LiteralPath $DpapiCredFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Strip-GatewayKeysFromConfig {
+    param([bool]$RemoveIfEmpty = $false)
+    if (-not (Test-Path -LiteralPath $UserConfigPath)) { return }
+    try {
+        $raw = Get-Content -LiteralPath $UserConfigPath -Raw -Encoding UTF8
+        $obj = if ([string]::IsNullOrWhiteSpace($raw)) { [ordered]@{} } else { Convert-ToOrderedHashtable ($raw | ConvertFrom-Json) }
+        $changed = $false
+        foreach ($k in @("gateway", "models")) {
+            if ($obj.Contains($k)) {
+                $obj.Remove($k)
+                $changed = $true
+            }
+        }
+        if ($RemoveIfEmpty -and $obj.Count -eq 0) {
+            Remove-Item -LiteralPath $UserConfigPath -Force
+            Write-Host "[OK] Removed $UserConfigPath (did not exist prior to gateway setup)." -ForegroundColor Green
+        }
+        elseif ($changed) {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($UserConfigPath, (($obj | ConvertTo-Json -Depth 10) + "`n"), $utf8NoBom)
+            Set-OwnerOnlyUserAcl -FilePath $UserConfigPath
+            Write-Host "[OK] Removed gateway/models keys from $UserConfigPath (other user settings preserved)." -ForegroundColor Green
+        }
+        else {
+            Write-Host "[OK] No gateway/models keys present in $UserConfigPath." -ForegroundColor Green
+        }
+    }
+    catch {
+        Write-Warning "Could not parse $UserConfigPath; remove 'gateway' and 'models' keys manually if present."
+    }
+}
+
+function Add-DirectoryToUserPath {
+    param([string]$DirPath)
+    $currentPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $segments = if ([string]::IsNullOrWhiteSpace($currentPath)) { @() } else { $currentPath.Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } }
+    $alreadyPresent = $false
+    foreach ($seg in $segments) {
+        if ($seg.Trim().TrimEnd("\").Equals($DirPath.Trim().TrimEnd("\"), [System.StringComparison]::OrdinalIgnoreCase)) {
+            $alreadyPresent = $true
+            break
+        }
+    }
+    if (-not $alreadyPresent) {
+        $newPath = if ([string]::IsNullOrWhiteSpace($currentPath)) { $DirPath } else { "$currentPath;$DirPath" }
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    }
+    if (-not ($env:Path.Split(";") | Where-Object { $_.Trim().TrimEnd("\").Equals($DirPath.Trim().TrimEnd("\"), [System.StringComparison]::OrdinalIgnoreCase) })) {
+        $env:Path = "$DirPath;$env:Path"
+    }
+}
+
+function Get-WindowsBinaryArch {
+    $arch = $env:PROCESSOR_ARCHITECTURE
+    if ($env:PROCESSOR_ARCHITEW6432) {
+        $arch = $env:PROCESSOR_ARCHITEW6432
+    }
+    switch ($arch.ToUpperInvariant()) {
+        "AMD64" { return "amd64" }
+        "ARM64" { return "arm64" }
+        default { throw "Unsupported Windows architecture '$arch' for agy-connect (supported: amd64, arm64)." }
+    }
+}
+
+function Install-VerifiedAgyConnect {
+    param(
+        [string]$SetupBaseUrl,
+        [string]$DestPath
+    )
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $binArch = Get-WindowsBinaryArch
+    $checksumsUrl = "$SetupBaseUrl/checksums.txt"
+    $binaryUrl    = "$SetupBaseUrl/binary/windows/$binArch"
+
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-connect-setup-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    try {
+        $checksumsFile = Join-Path $tempDir "checksums.txt"
+        $binaryTmp     = Join-Path $tempDir "agy-connect.exe"
+
+        Write-Host "==> Downloading agy-connect checksums ($checksumsUrl)..." -ForegroundColor Cyan
+        Invoke-WebRequest -Uri $checksumsUrl -OutFile $checksumsFile -UseBasicParsing -TimeoutSec 30
+
+        Write-Host "==> Downloading agy-connect (windows/$binArch) from $binaryUrl..." -ForegroundColor Cyan
+        Invoke-WebRequest -Uri $binaryUrl -OutFile $binaryTmp -UseBasicParsing -TimeoutSec 120
+
+        $expectedSha = ""
+        foreach ($line in (Get-Content -LiteralPath $checksumsFile -Encoding UTF8)) {
+            $trimmed = $line.Trim()
+            if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+            $parts = $trimmed -split "\s+"
+            if ($parts.Count -lt 2) { continue }
+            $hashCandidate = $parts[0].ToLowerInvariant()
+            $fileCandidate = $parts[1].TrimStart("*")
+            if ($hashCandidate -match "^[0-9a-f]{64}$" -and (
+                $fileCandidate -eq "agy-connect-windows-$binArch.exe" -or
+                $fileCandidate -eq "agy-connect_windows_${binArch}.exe" -or
+                $fileCandidate -eq "agy-connect-windows-$binArch" -or
+                $fileCandidate -eq "windows/$binArch" -or
+                $fileCandidate -eq "binary/windows/$binArch" -or
+                $fileCandidate -match "agy-connect[-_]windows[-_]$binArch(\.exe)?$"
+            )) {
+                $expectedSha = $hashCandidate
+                break
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($expectedSha)) {
+            throw "No SHA-256 checksum entry for 'windows/$binArch' found in $checksumsUrl."
+        }
+
+        $actualSha = (Get-FileHash -LiteralPath $binaryTmp -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualSha -ne $expectedSha) {
+            throw "SHA-256 checksum mismatch for agy-connect (windows/$binArch)! Expected: $expectedSha, Actual: $actualSha"
+        }
+        Write-Host "[OK] Verified agy-connect.exe SHA-256 ($actualSha)" -ForegroundColor Green
+
+        $destDir = Split-Path -Path $DestPath -Parent
+        if (-not (Test-Path -LiteralPath $destDir)) {
+            New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+        }
+        # Stop any running process before replacing binary
+        Get-Process -Name "agy-connect" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $binaryTmp -Destination $DestPath -Force
+        Write-Host "[OK] Installed agy-connect.exe to $DestPath" -ForegroundColor Green
+    }
+    finally {
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 if ($Reset) {
-    Write-Host "==> Removing Antigravity Enterprise Gateway user configuration..." -ForegroundColor Cyan
+    Write-Host "==> Reverting Antigravity Enterprise Gateway user configuration..." -ForegroundColor Cyan
+
+    # 1. Stop AntigravityConnect Scheduled Task & agy-connect daemon if present
+    Stop-AntigravityConnectIfPresent
+
+    # 2. Clear User-scoped gateway & OTLP environment variables
     foreach ($name in $AllGatewayEnvNames) {
         [Environment]::SetEnvironmentVariable($name, $null, "User")
         Remove-Item -Path ("Env:" + $name) -ErrorAction SilentlyContinue
     }
-    if (Test-Path -LiteralPath $UserConfigPath) {
-        try {
-            $raw = Get-Content -LiteralPath $UserConfigPath -Raw -Encoding UTF8
-            $obj = if ([string]::IsNullOrWhiteSpace($raw)) { [ordered]@{} } else { Convert-ToOrderedHashtable ($raw | ConvertFrom-Json) }
-            $changed = $false
-            foreach ($k in @("gateway", "models")) {
-                if ($obj.Contains($k)) {
-                    $obj.Remove($k)
-                    $changed = $true
-                }
+    if (Test-Path -LiteralPath $UserGatewayEnvFile) {
+        Remove-Item -LiteralPath $UserGatewayEnvFile -Force -ErrorAction SilentlyContinue
+    }
+
+    # 3. Restore original backup cleanly from %LOCALAPPDATA%\Antigravity\backups\original-config.json
+    $restoredFromBackup = $false
+    foreach ($candidateBackup in @($BackupConfigPath, $AltAgyBackupConfig)) {
+        if (Test-Path -LiteralPath $candidateBackup) {
+            if (-not (Test-Path -LiteralPath $UserConfigDir)) {
+                New-Item -ItemType Directory -Path $UserConfigDir -Force | Out-Null
             }
-            if ($changed) {
-                $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-                [System.IO.File]::WriteAllText($UserConfigPath, (($obj | ConvertTo-Json -Depth 10) + "`n"), $utf8NoBom)
-                Set-OwnerOnlyUserAcl -FilePath $UserConfigPath
-                Write-Host "[OK] Removed gateway/models keys from $UserConfigPath (other user settings preserved)." -ForegroundColor Green
-            }
-        }
-        catch {
-            Write-Warning "Could not parse $UserConfigPath; remove 'gateway' and 'models' keys manually if present."
+            Copy-Item -LiteralPath $candidateBackup -Destination $UserConfigPath -Force
+            Set-OwnerOnlyUserAcl -FilePath $UserConfigPath
+            Write-Host "[OK] Restored exact pre-install backup from $candidateBackup to $UserConfigPath (owner-only ACL)." -ForegroundColor Green
+            Remove-Item -LiteralPath $candidateBackup -Force -ErrorAction SilentlyContinue
+            $restoredFromBackup = $true
+            break
         }
     }
+
+    if (-not $restoredFromBackup) {
+        $wasAbsent = Test-Path -LiteralPath $BackupAbsentPath
+        if (-not $wasAbsent -and (Test-Path -LiteralPath $BackupMetaPath)) {
+            try {
+                $m = Get-Content -LiteralPath $BackupMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($null -ne $m -and $m.existedBefore -eq $false) { $wasAbsent = $true }
+            }
+            catch {}
+        }
+        if (-not $wasAbsent -and (Test-Path -LiteralPath $AltAgyBackupMeta)) {
+            try {
+                $m2 = Get-Content -LiteralPath $AltAgyBackupMeta -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($null -ne $m2 -and $m2.existedBefore -eq $false) { $wasAbsent = $true }
+            }
+            catch {}
+        }
+        Strip-GatewayKeysFromConfig -RemoveIfEmpty $wasAbsent
+    }
+
+    foreach ($stale in @($BackupMetaPath, $BackupAbsentPath, $AltAgyBackupMeta)) {
+        if (Test-Path -LiteralPath $stale) {
+            Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     Write-Host "Reset complete. Restart Antigravity App / CLI to sign in normally." -ForegroundColor Green
     exit 0
 }
 
 # Normalize and validate Gateway URL
-$GatewayUrl = $GatewayUrl.Trim().TrimEnd("/")
+$GatewayUrl      = $GatewayUrl.Trim().TrimEnd("/")
+$BrokerUrl       = $BrokerUrl.Trim().TrimEnd("/")
+$ControlPlaneUrl = $ControlPlaneUrl.Trim().TrimEnd("/")
 if ([string]::IsNullOrWhiteSpace($GatewayUrl) -or $GatewayUrl -notmatch "^https?://") {
     throw "-GatewayUrl is required and must start with https:// or http:// (got '$GatewayUrl')."
 }
@@ -221,7 +544,58 @@ function Test-IsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-if ($Mode -eq "mtls") {
+if ($Mode -eq "broker") {
+    # Back up pre-install config into %LOCALAPPDATA%\Antigravity\backups\original-config.json FIRST
+    Backup-OriginalUserConfig
+
+    $effectiveBrokerUrl = if (-not [string]::IsNullOrWhiteSpace($BrokerUrl)) { $BrokerUrl } else { "$GatewayUrl/agy-broker" }
+    $setupBaseUrl       = "$GatewayUrl/agy-broker/setup"
+    $agyConnectExe      = Join-Path $LocalBinDir "agy-connect.exe"
+
+    Install-VerifiedAgyConnect -SetupBaseUrl $setupBaseUrl -DestPath $agyConnectExe
+    Add-DirectoryToUserPath -DirPath $LocalBinDir
+
+    $loginArgs = @(
+        "login",
+        "--gateway-url", $GatewayUrl,
+        "--broker-url", $effectiveBrokerUrl,
+        "--port", "$Port"
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ControlPlaneUrl)) {
+        $loginArgs += @("--control-plane", $ControlPlaneUrl)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Code)) {
+        $loginArgs += @("--code", $Code)
+    }
+    if ($NoBrowser) {
+        $loginArgs += "--no-browser"
+    }
+    if ($NoService) {
+        $loginArgs += "--no-service"
+    }
+    if ($NoOtel) {
+        $loginArgs += "--no-otel"
+    }
+
+    Write-Host "==> Running agy-connect.exe login (Zero-Key-Exposure ES256 + RFC 9449 DPoP)..." -ForegroundColor Cyan
+    & $agyConnectExe @loginArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "agy-connect.exe login failed with exit code $LASTEXITCODE."
+    }
+
+    # Reload User env vars into current process for immediate smoke testing
+    foreach ($name in $AllGatewayEnvNames) {
+        $val = [Environment]::GetEnvironmentVariable($name, "User")
+        if (-not [string]::IsNullOrWhiteSpace($val)) {
+            Set-Item -Path ("Env:" + $name) -Value $val
+        }
+    }
+
+    Write-Host "`n[OK] Zero-Key-Exposure broker mode is active on http://127.0.0.1:$Port." -ForegroundColor Green
+    Write-Host "     To restore your original pre-install configuration cleanly at any time, run:" -ForegroundColor Green
+    Write-Host "       .\client\setup\setup_laptop_windows.ps1 -Reset"
+}
+elseif ($Mode -eq "mtls") {
     if (-not (Test-IsAdministrator)) {
         throw "mTLS mode requires an elevated Administrator PowerShell prompt to install certs and %ProgramData%\Antigravity\admin_settings.json."
     }
@@ -234,6 +608,8 @@ if ($Mode -eq "mtls") {
     if (-not (Test-Path -LiteralPath $ClientKeyPath)) {
         throw "Client private key file not found: $ClientKeyPath"
     }
+
+    Backup-OriginalUserConfig
 
     $mdmDir = Join-Path $env:ProgramData "Antigravity"
     $certDir = Join-Path $mdmDir "certs"
@@ -305,6 +681,8 @@ if ($Mode -eq "mtls") {
     Write-Host "     Launch Antigravity App, VS Code, or 'agy' directly — zero API key and zero login required."
 }
 elseif ($Mode -eq "env") {
+    Backup-OriginalUserConfig
+
     Write-Host "==> Configuring unified Antigravity user config & User-scoped AGY_LLM_GATEWAY_* environment variables..." -ForegroundColor Cyan
     Write-UnifiedUserConfig -Url $GatewayUrl -Key $ApiKey -KeyOnly $false
 
@@ -412,6 +790,7 @@ else {
     Write-Host "[OK] Installed and locked $settingsPath (personal API key is NEVER written to admin_settings.json)." -ForegroundColor Green
 
     if (-not [string]::IsNullOrWhiteSpace($ApiKey)) {
+        Backup-OriginalUserConfig
         Write-UnifiedUserConfig -Url $GatewayUrl -Key $ApiKey -KeyOnly $true
         [Environment]::SetEnvironmentVariable("AGY_LLM_GATEWAY_API_KEY", $ApiKey, "User")
         $env:AGY_LLM_GATEWAY_API_KEY = $ApiKey
@@ -425,6 +804,24 @@ else {
 if ($SkipTest) {
     Write-Host "`n[INFO] -SkipTest specified; skipping live agy CLI connectivity check." -ForegroundColor Yellow
     exit 0
+}
+
+if ($Mode -eq "broker") {
+    if ($NoService) {
+        Write-Host "`n[INFO] -NoService specified; start 'agy-connect.exe serve --port $Port' and verify with 'agy models'." -ForegroundColor Yellow
+        exit 0
+    }
+    $healthUrl = "http://127.0.0.1:$Port/_agy_connect/health"
+    try {
+        $healthResp = Invoke-WebRequest -Uri $healthUrl -UseBasicParsing -TimeoutSec 5
+        if ($healthResp.StatusCode -eq 200) {
+            Write-Host "[PASS] Local agy-connect DPoP proxy is healthy ($healthUrl)." -ForegroundColor Green
+        }
+    }
+    catch {
+        Write-Warning "Local agy-connect proxy did not respond yet at $healthUrl; run 'agy-connect.exe status' to inspect."
+        exit 0
+    }
 }
 
 $agyCmd = Get-Command agy -ErrorAction SilentlyContinue

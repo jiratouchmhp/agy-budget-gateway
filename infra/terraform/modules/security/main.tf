@@ -80,6 +80,8 @@ locals {
     "agy-session-secret",
     "agy-bootstrap-admin-password",
     "agy-self-serve-invite-code",
+    "agy-broker-signing-key",
+    "agy-citizen-id-pepper",
   ]
 
   gateway_secret_names = [
@@ -95,6 +97,8 @@ locals {
     "agy-session-secret",
     "agy-bootstrap-admin-password",
     "agy-self-serve-invite-code",
+    "agy-broker-signing-key",
+    "agy-citizen-id-pepper",
   ]
 }
 

@@ -22,14 +22,17 @@ import type {
   CreateIdpGroupMappingInput,
   CreateModelCatalogInput,
   CreateOrgInput,
+  CreatePartnerFederationInput,
   CreateTeamInput,
   CreateTopUpInput,
   CreateUserInput,
   DecideTopUpInput,
+  DeploymentProfile,
   DeveloperCoachingSummary,
   DiscoveredIdpGroup,
   EmergencyTopUpInput,
   EnforcementScope,
+  EnrolledDevice,
   ExecutionMode,
   FinOpsDigestPayload,
   FinOpsEfficiencyResponse,
@@ -46,6 +49,7 @@ import type {
   IssueKeyInput,
   IssueKeyResponse,
   IssuedKey,
+  MdmBundleResponse,
   MdmConfigProfile,
   ModelArmorVerdict,
   ModelCatalogEntry,
@@ -62,9 +66,11 @@ import type {
   OpsSettings,
   Organization,
   OverviewStats,
+  PaginatedDevicesResponse,
   PaginatedKeysResponse,
   PaginatedToolLogsResponse,
   PaginatedUsersResponse,
+  PartnerFederationConfig,
   PortalWhoAmIResponse,
   PublicTeamOption,
   RevokePhase1KeysResponse,
@@ -103,6 +109,7 @@ import type {
   UpdateIdpGroupMappingInput,
   UpdateModelCatalogInput,
   UpdateOpsSettingsInput,
+  UpdatePartnerFederationInput,
   UpdateTeamInput,
   UpdateUserInput,
   UpsertBudgetPolicyInput,
@@ -909,11 +916,21 @@ export interface PortalScopeSummary {
 
 export interface PortalMeResponse {
   user: UserNode;
-  team: PortalScopeSummary & { teamId: string; managerEmail: string };
+  team: PortalScopeSummary & {
+    teamId: string;
+    managerEmail: string;
+    expiresAt?: string | null;
+  };
   bu: PortalScopeSummary & { buId: string };
   org: PortalScopeSummary & { orgId: string };
   gatewayPublicHost?: string;
   controlPlaneHost?: string;
+  brokerPublicUrl?: string;
+  setupBaseUrl?: string;
+  deploymentProfile?: DeploymentProfile;
+  zeroExposureBrokerEnabled?: boolean;
+  maxDevicesPerUser?: number;
+  enrolledDevices?: EnrolledDevice[];
   allowPhase1StaticKeys?: boolean;
   mtlsEnabled?: boolean;
   effectiveAllowedModels?: Array<{
@@ -1907,4 +1924,144 @@ export async function getToolLogsPage(
     pageSize: params.pageSize,
   });
   return requestJson<PaginatedToolLogsResponse>(`/api/v1/logs/tools${qs}`);
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Key-Exposure Broker (DPoP Enrolled Devices), Turnkey MDM Kits & Partner Federation
+// ---------------------------------------------------------------------------
+
+export interface BrokerDevicesParams {
+  status?: 'all' | 'active' | 'revoked';
+  buId?: string;
+  teamId?: string;
+  userId?: string;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+}
+
+export async function getBrokerDevices(
+  params: BrokerDevicesParams = {},
+  options?: { signal?: AbortSignal },
+): Promise<PaginatedDevicesResponse> {
+  const qs = toQueryString({
+    status: params.status,
+    buId: params.buId,
+    teamId: params.teamId,
+    userId: params.userId,
+    search: params.search,
+    page: params.page,
+    pageSize: params.pageSize,
+  });
+  return requestJson<PaginatedDevicesResponse>(`/api/v1/broker/devices${qs}`, {
+    signal: options?.signal,
+  });
+}
+
+export async function revokeBrokerDevice(
+  deviceId: string,
+  reason?: string,
+): Promise<{ revoked: boolean; deviceId: string; revokedAt: string }> {
+  const qs = toQueryString({ reason: reason?.trim() || undefined });
+  return requestJson<{ revoked: boolean; deviceId: string; revokedAt: string }>(
+    `/api/v1/broker/devices/${encodeURIComponent(deviceId)}${qs}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+export interface ApproveBrokerDeviceInput {
+  enrollmentId?: string;
+  userCode?: string;
+}
+
+export interface ApproveBrokerDeviceResponse {
+  approved: boolean;
+  enrollmentId: string;
+  deviceName: string;
+  os: string;
+  arch: string;
+}
+
+export async function approveBrokerDevice(
+  input: ApproveBrokerDeviceInput,
+): Promise<ApproveBrokerDeviceResponse> {
+  return requestJson<ApproveBrokerDeviceResponse>('/api/v1/broker/device/approve', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export interface MdmBundleParams {
+  mode?: 'mtls' | 'broker' | 'direct_paygo';
+  buId?: string;
+  teamId?: string;
+  gcpProjectId?: string;
+  gcpLocation?: 'global' | 'us' | 'eu';
+  wifProvider?: string;
+  certPath?: string;
+  keyPath?: string;
+  caCertPath?: string;
+  routeWebFetch?: boolean;
+}
+
+export async function getMdmBundle(
+  os: WorkstationOs,
+  params: MdmBundleParams = {},
+): Promise<MdmBundleResponse> {
+  const qs = toQueryString({
+    mode: params.mode,
+    buId: params.buId?.trim() || undefined,
+    teamId: params.teamId?.trim() || undefined,
+    gcpProjectId: params.gcpProjectId?.trim() || undefined,
+    gcpLocation: params.gcpLocation || undefined,
+    wifProvider: params.wifProvider?.trim() || undefined,
+    certPath: params.certPath?.trim() || undefined,
+    keyPath: params.keyPath?.trim() || undefined,
+    caCertPath: params.caCertPath?.trim() || undefined,
+    routeWebFetch:
+      params.routeWebFetch === undefined ? undefined : params.routeWebFetch ? 'true' : 'false',
+  });
+  return requestJson<MdmBundleResponse>(`/api/v1/ops/mdm-bundle/${encodeURIComponent(os)}${qs}`);
+}
+
+export async function getPartnerConfigs(): Promise<PartnerFederationConfig[]> {
+  const data = await requestJson<{ partners?: PartnerFederationConfig[] }>(
+    '/api/v1/identity/partners',
+  );
+  return unwrapArray<PartnerFederationConfig>(data, ['partners', 'items', 'data']);
+}
+
+export async function createPartnerConfig(
+  input: CreatePartnerFederationInput,
+): Promise<PartnerFederationConfig> {
+  return requestJson<PartnerFederationConfig>('/api/v1/identity/partners', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updatePartnerConfig(
+  partnerId: string,
+  input: UpdatePartnerFederationInput,
+): Promise<PartnerFederationConfig> {
+  return requestJson<PartnerFederationConfig>(
+    `/api/v1/identity/partners/${encodeURIComponent(partnerId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    },
+  );
+}
+
+export async function deletePartnerConfig(
+  partnerId: string,
+): Promise<{ deleted: boolean; partnerId: string }> {
+  return requestJson<{ deleted: boolean; partnerId: string }>(
+    `/api/v1/identity/partners/${encodeURIComponent(partnerId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
 }

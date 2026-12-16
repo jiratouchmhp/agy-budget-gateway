@@ -1,0 +1,967 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import {
+  BrokerBootstrapCompleteInputSchema,
+  BrokerDeviceApproveInputSchema,
+  BrokerDeviceCompleteInputSchema,
+  BrokerDeviceStartInputSchema,
+  BrokerRevokeInputSchema,
+  BrokerTokenRefreshInputSchema,
+  DevicesQuerySchema,
+  type OpsSettings,
+  type PaginatedDevicesResponse,
+  type Team,
+  type User,
+} from '@agy/shared';
+import type { EnrolledDeviceRecord } from '../db/repository.js';
+import {
+  BrokerCryptoError,
+  generateOpaqueToken,
+  generateUserCode,
+} from '../services/brokerCrypto.js';
+import {
+  getAuthenticatedUser,
+  getIapIdentity,
+  isCohortExpired,
+  parseOrReply,
+  recordAdminAudit,
+  resolveAllowlistedServiceAccountUser,
+  resolvePublicEndpoints,
+  type AppServices,
+} from './context.js';
+
+const DEVICE_ENROLLMENT_TTL_MS = 10 * 60 * 1000; // 10 minutes
+
+function extractDpopHeader(req: FastifyRequest): string {
+  const raw = req.headers.dpop;
+  return (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
+}
+
+function extractBearerToken(req: FastifyRequest): string {
+  const raw = req.headers.authorization;
+  const header = (Array.isArray(raw) ? raw[0] : raw)?.trim() ?? '';
+  return header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
+}
+
+function isRelayRequest(req: FastifyRequest): boolean {
+  const raw = req.headers['x-agy-broker-relay'];
+  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase();
+  return val === '1' || val === 'true';
+}
+
+function normalizeUserCode(raw: string): string {
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (cleaned.length === 8) {
+    return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
+  }
+  return raw.trim().toUpperCase();
+}
+
+function replyBrokerCryptoError(reply: FastifyReply, err: unknown): FastifyReply {
+  if (err instanceof BrokerCryptoError) {
+    return reply.code(err.statusCode).send({
+      error: err.message,
+      code: err.code,
+    });
+  }
+  throw err;
+}
+
+/**
+ * Resolves a verified authenticated user from session cookie, OIDC Bearer token, or IAP headers.
+ * Never falls back to an unauthenticated/default user even when `AUTH_MODE=dev_open`.
+ */
+async function resolveRequestAuthenticatedUser(
+  req: FastifyRequest,
+  services: AppServices,
+): Promise<User | null> {
+  const existing = getAuthenticatedUser(req);
+  if (existing) {
+    return existing;
+  }
+
+  const bearer = extractBearerToken(req);
+  if (bearer && !bearer.startsWith('agy_bt_')) {
+    try {
+      const idpConfig = await services.repo.getIdpConfig();
+      const claims = await services.idpAdapter.verifyOidcToken(bearer, idpConfig);
+      const sa = resolveAllowlistedServiceAccountUser(services, {
+        email: claims.email,
+        subject: claims.subject,
+        provider: claims.provider,
+        displayName: claims.displayName,
+      });
+      if (sa) return sa;
+      const bySub = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
+      if (bySub) return bySub;
+      if (claims.email) {
+        const byEmail = await services.repo.getUserByEmail(claims.email);
+        if (byEmail) return byEmail;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  const iap = getIapIdentity(req);
+  if (iap) {
+    const byEmail = await services.repo.getUserByEmail(iap.email);
+    if (byEmail) return byEmail;
+    const sa = resolveAllowlistedServiceAccountUser(services, {
+      email: iap.email,
+      subject: iap.subject,
+      provider: 'gcp_cloud_identity',
+    });
+    if (sa) return sa;
+  }
+
+  return null;
+}
+
+async function checkDeviceManageAuthorization(
+  authUser: User,
+  device: EnrolledDeviceRecord,
+  services: AppServices,
+): Promise<{ allowed: true } | { allowed: false; code: string; error: string }> {
+  if (device.userId === authUser.userId) {
+    return { allowed: true };
+  }
+  if (authUser.role === 'org_admin') {
+    return { allowed: true };
+  }
+
+  const targetUser = await services.repo.getUser(device.userId);
+  if (authUser.role === 'bu_admin') {
+    const targetBuId = device.buId ?? targetUser?.buId;
+    if (targetBuId !== authUser.buId) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_BU_SCOPE',
+        error: 'BU admins can only manage devices within their own business unit',
+      };
+    }
+    if (targetUser?.role === 'org_admin') {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_ROLE_ESCALATION',
+        error: 'BU admins cannot revoke devices belonging to an organization administrator',
+      };
+    }
+    return { allowed: true };
+  }
+
+  if (authUser.role === 'team_manager') {
+    const targetTeamId = device.teamId ?? targetUser?.teamId;
+    if (targetTeamId !== authUser.teamId) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_TEAM_SCOPE',
+        error: 'Team managers can only manage devices within their own team',
+      };
+    }
+    if (targetUser && (targetUser.role === 'org_admin' || targetUser.role === 'bu_admin')) {
+      return {
+        allowed: false,
+        code: 'FORBIDDEN_ROLE_ESCALATION',
+        error: 'Team managers cannot revoke devices belonging to organization or BU administrators',
+      };
+    }
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    code: 'FORBIDDEN_DEVICE_SCOPE',
+    error: 'You can only revoke your own enrolled devices',
+  };
+}
+
+async function validateActiveUserAndCohort(
+  user: User | null,
+  services: AppServices,
+  reply: FastifyReply,
+): Promise<{ user: User; team: Team } | null> {
+  if (!user) {
+    reply.code(404).send({
+      error: 'Approved user account not found',
+      code: 'USER_NOT_FOUND',
+    });
+    return null;
+  }
+  if (user.status !== 'active') {
+    reply.code(403).send({
+      error: `Access denied: user account is '${user.status}'`,
+      code: 'USER_INACTIVE',
+    });
+    return null;
+  }
+  const team = await services.repo.getTeam(user.teamId);
+  if (!team || !team.active) {
+    reply.code(403).send({
+      error: 'Assigned team or program cohort is inactive',
+      code: 'TEAM_INACTIVE',
+    });
+    return null;
+  }
+  if (isCohortExpired(team.expiresAt)) {
+    reply.code(403).send({
+      error: 'Program cohort grant has expired',
+      code: 'COHORT_EXPIRED',
+    });
+    return null;
+  }
+  return { user, team };
+}
+
+async function enrollDeviceAndMintTokens(params: {
+  req: FastifyRequest;
+  services: AppServices;
+  opsSettings: OpsSettings;
+  user: User;
+  team: Team;
+  deviceName: string;
+  os: string;
+  arch: string;
+  clientVersion: string;
+  publicJwkJson: string;
+  jwkThumbprint: string;
+}) {
+  const { req, services, opsSettings, user, team } = params;
+  const maxDevices = Math.min(10, Math.max(1, opsSettings.maxDevicesPerUser ?? 2));
+  const activeDevices = await services.repo.listActiveDevicesForUser(user.userId);
+  if (activeDevices.length >= maxDevices) {
+    const evictCount = activeDevices.length - maxDevices + 1;
+    const toEvict = activeDevices.slice(0, evictCount);
+    const evictedAt = new Date().toISOString();
+    for (const oldDevice of toEvict) {
+      await services.repo.revokeEnrolledDevice(
+        oldDevice.deviceId,
+        'max_devices_exceeded',
+        evictedAt,
+      );
+      await services.budgetEngine.revokeDeviceInRedis(oldDevice.deviceId);
+    }
+  }
+
+  const refreshToken = `rt_${generateOpaqueToken(36)}`;
+  const refreshTokenHash = services.brokerCrypto.hashOpaqueToken(refreshToken);
+  const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 30));
+  const refreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
+
+  const device = await services.repo.createEnrolledDevice({
+    userId: user.userId,
+    deviceName: params.deviceName,
+    os: params.os,
+    arch: params.arch,
+    clientVersion: params.clientVersion,
+    publicJwkJson: params.publicJwkJson,
+    jwkThumbprint: params.jwkThumbprint,
+    refreshTokenHash,
+    refreshExpiresAt,
+  });
+
+  await services.budgetEngine.syncUserIdentityToRedis(user);
+
+  const ttlSeconds = Math.min(3600, Math.max(300, opsSettings.brokerAccessTokenTtlSeconds ?? 900));
+  const accessToken = await services.brokerCrypto.signBrokerAccessToken({
+    user,
+    deviceId: device.deviceId,
+    jwkThumbprint: params.jwkThumbprint,
+    ttlSeconds,
+    cohortExpiresAt: team.expiresAt ?? null,
+  });
+
+  const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+  return {
+    deviceId: device.deviceId,
+    accessToken,
+    refreshToken,
+    expiresIn: ttlSeconds,
+    gatewayUrl: endpoints.gatewayPublicHost,
+    otlpEndpoint: endpoints.otlpEndpoint,
+    brokerUrl: endpoints.brokerPublicUrl,
+    userEmail: user.email,
+    displayName: user.displayName,
+    teamName: team.name,
+    cohortExpiresAt: team.expiresAt ?? null,
+  };
+}
+
+export function registerBrokerRoutes(app: FastifyInstance, services: AppServices): void {
+  // 1. Public ES256 JWKS endpoint for Gateway & verifiers
+  app.get('/api/v1/broker/.well-known/jwks.json', async (_req, reply) => {
+    reply.header('Cache-Control', 'public, max-age=300');
+    return services.brokerCrypto.getPublicJwks();
+  });
+
+  // 2. Start PKCE + DPoP Device Enrollment (public)
+  app.post('/api/v1/broker/device/start', async (req, reply) => {
+    const input = parseOrReply(BrokerDeviceStartInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    if (opsSettings.zeroExposureBrokerEnabled === false) {
+      return reply.code(403).send({
+        error: 'Zero-key-exposure token broker is disabled by organization policy',
+        code: 'BROKER_DISABLED',
+      });
+    }
+
+    let jwkThumbprint: string;
+    try {
+      jwkThumbprint = services.brokerCrypto.computeJwkThumbprint(input.publicJwk);
+    } catch (err) {
+      return replyBrokerCryptoError(reply, err);
+    }
+
+    const expiresAt = new Date(Date.now() + DEVICE_ENROLLMENT_TTL_MS).toISOString();
+    let enrollment = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const userCode = generateUserCode();
+      try {
+        enrollment = await services.repo.createBrokerEnrollment({
+          userCode,
+          deviceName: input.deviceName,
+          os: input.os,
+          arch: input.arch,
+          clientVersion: input.clientVersion,
+          publicJwkJson: JSON.stringify(input.publicJwk),
+          jwkThumbprint,
+          codeChallenge: input.codeChallenge,
+          status: 'pending',
+          expiresAt,
+        });
+        break;
+      } catch (err) {
+        if (attempt === 2) throw err;
+      }
+    }
+
+    if (!enrollment) {
+      return reply.code(500).send({
+        error: 'Failed to create broker device enrollment',
+        code: 'ENROLLMENT_CREATE_FAILED',
+      });
+    }
+
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const verificationUrl = `${endpoints.controlPlaneHost}/?mode=approve-device&enrollmentId=${encodeURIComponent(enrollment.enrollmentId)}`;
+
+    return {
+      enrollmentId: enrollment.enrollmentId,
+      userCode: enrollment.userCode,
+      verificationUrl,
+      expiresAt: enrollment.expiresAt,
+    };
+  });
+
+  // 3. Poll Device Enrollment Status (public)
+  app.get<{ Querystring: { enrollmentId?: string } }>(
+    '/api/v1/broker/device/poll',
+    async (req, reply) => {
+      const enrollmentId = req.query.enrollmentId?.trim() ?? '';
+      if (!enrollmentId) {
+        return reply.code(400).send({
+          error: 'enrollmentId query parameter is required',
+          code: 'MISSING_ENROLLMENT_ID',
+        });
+      }
+
+      const enrollment = await services.repo.getBrokerEnrollment(enrollmentId);
+      if (!enrollment) {
+        return reply.code(404).send({
+          error: 'Device enrollment session not found',
+          code: 'ENROLLMENT_NOT_FOUND',
+        });
+      }
+
+      const isExpired = Date.parse(enrollment.expiresAt) <= Date.now();
+      if (isExpired || enrollment.status === 'expired' || enrollment.status === 'consumed') {
+        return { status: 'expired' as const };
+      }
+      if (enrollment.status === 'approved' && enrollment.exchangeCode) {
+        return {
+          status: 'approved' as const,
+          exchangeCode: enrollment.exchangeCode,
+        };
+      }
+      return { status: 'pending' as const };
+    },
+  );
+
+  // 4. Approve Device Enrollment from Authenticated Browser Session / OIDC / IAP (NEVER unauthenticated)
+  app.post('/api/v1/broker/device/approve', async (req, reply) => {
+    const input = parseOrReply(BrokerDeviceApproveInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    if (opsSettings.zeroExposureBrokerEnabled === false) {
+      return reply.code(403).send({
+        error: 'Zero-key-exposure token broker is disabled by organization policy',
+        code: 'BROKER_DISABLED',
+      });
+    }
+
+    const authUser = await resolveRequestAuthenticatedUser(req, services);
+    if (!authUser) {
+      return reply.code(401).send({
+        error: 'Authenticated session, OIDC Bearer token, or IAP identity is required to approve a device',
+        code: 'UNAUTHENTICATED',
+      });
+    }
+
+    const freshUser = authUser.userId.startsWith('sa:')
+      ? authUser
+      : await services.repo.getUser(authUser.userId);
+    const validated = await validateActiveUserAndCohort(freshUser, services, reply);
+    if (!validated) return;
+
+    const enrollment = input.enrollmentId
+      ? await services.repo.getBrokerEnrollment(input.enrollmentId)
+      : input.userCode
+        ? await services.repo.getBrokerEnrollmentByUserCode(normalizeUserCode(input.userCode))
+        : null;
+
+    if (!enrollment) {
+      return reply.code(404).send({
+        error: 'Device enrollment request not found',
+        code: 'ENROLLMENT_NOT_FOUND',
+      });
+    }
+    if (Date.parse(enrollment.expiresAt) <= Date.now()) {
+      return reply.code(410).send({
+        error: 'Device enrollment request has expired',
+        code: 'ENROLLMENT_EXPIRED',
+      });
+    }
+    if (enrollment.status !== 'pending') {
+      return reply.code(409).send({
+        error: 'Device enrollment request has already been processed',
+        code: 'ENROLLMENT_ALREADY_PROCESSED',
+      });
+    }
+
+    const exchangeCode = `exc_${generateOpaqueToken(32)}`;
+    const approved = await services.repo.approveBrokerEnrollment(enrollment.enrollmentId, {
+      approvedUserId: validated.user.userId,
+      exchangeCode,
+    });
+    if (!approved) {
+      return reply.code(409).send({
+        error: 'Device enrollment could not be approved (expired or already approved)',
+        code: 'ENROLLMENT_CONFLICT',
+      });
+    }
+
+    return {
+      approved: true,
+      enrollmentId: approved.enrollmentId,
+      deviceName: approved.deviceName,
+      os: approved.os,
+      arch: approved.arch,
+    };
+  });
+
+  // 5. Complete Device Enrollment (public, requires DPoP proof + PKCE S256 codeVerifier)
+  app.post('/api/v1/broker/device/complete', async (req, reply) => {
+    const input = parseOrReply(BrokerDeviceCompleteInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    if (opsSettings.zeroExposureBrokerEnabled === false) {
+      return reply.code(403).send({
+        error: 'Zero-key-exposure token broker is disabled by organization policy',
+        code: 'BROKER_DISABLED',
+      });
+    }
+
+    const dpopHeader = extractDpopHeader(req);
+    if (!dpopHeader) {
+      return reply.code(401).send({
+        error: 'DPoP proof header is required',
+        code: 'MISSING_DPOP_HEADER',
+      });
+    }
+
+    const enrollment = await services.repo.getBrokerEnrollment(input.enrollmentId);
+    if (!enrollment) {
+      return reply.code(404).send({
+        error: 'Device enrollment session not found',
+        code: 'ENROLLMENT_NOT_FOUND',
+      });
+    }
+    if (enrollment.status === 'consumed' || enrollment.consumedAt !== null) {
+      return reply.code(409).send({
+        error: 'Device enrollment session has already been consumed',
+        code: 'ENROLLMENT_ALREADY_CONSUMED',
+      });
+    }
+    if (Date.parse(enrollment.expiresAt) <= Date.now()) {
+      return reply.code(410).send({
+        error: 'Device enrollment session has expired',
+        code: 'ENROLLMENT_EXPIRED',
+      });
+    }
+    if (enrollment.status !== 'approved' || !enrollment.approvedUserId || !enrollment.exchangeCode) {
+      return reply.code(409).send({
+        error: 'Device enrollment has not been approved yet',
+        code: 'ENROLLMENT_NOT_APPROVED',
+      });
+    }
+
+    if (!services.brokerCrypto.timingSafeEqual(input.exchangeCode, enrollment.exchangeCode)) {
+      return reply.code(401).send({
+        error: 'Invalid enrollment exchange code',
+        code: 'INVALID_EXCHANGE_CODE',
+      });
+    }
+    if (!services.brokerCrypto.verifyPkceS256(input.codeVerifier, enrollment.codeChallenge)) {
+      return reply.code(401).send({
+        error: 'PKCE codeVerifier does not match codeChallenge',
+        code: 'INVALID_PKCE_VERIFIER',
+      });
+    }
+
+    try {
+      await services.brokerCrypto.verifyDpopProof({
+        dpopHeader,
+        expectedMethod: 'POST',
+        expectedUrl: '/api/v1/broker/device/complete',
+        expectedJwkThumbprint: enrollment.jwkThumbprint,
+        replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
+      });
+    } catch (err) {
+      return replyBrokerCryptoError(reply, err);
+    }
+
+    const user = await services.repo.getUser(enrollment.approvedUserId);
+    const validated = await validateActiveUserAndCohort(user, services, reply);
+    if (!validated) return;
+
+    const consumed = await services.repo.consumeBrokerEnrollment(enrollment.enrollmentId);
+    if (!consumed) {
+      return reply.code(409).send({
+        error: 'Device enrollment session has already been consumed or expired',
+        code: 'ENROLLMENT_ALREADY_CONSUMED',
+      });
+    }
+
+    return enrollDeviceAndMintTokens({
+      req,
+      services,
+      opsSettings,
+      user: validated.user,
+      team: validated.team,
+      deviceName: enrollment.deviceName || 'Workstation',
+      os: enrollment.os || 'unknown',
+      arch: enrollment.arch || 'unknown',
+      clientVersion: enrollment.clientVersion || 'unknown',
+      publicJwkJson: enrollment.publicJwkJson,
+      jwkThumbprint: enrollment.jwkThumbprint,
+    });
+  });
+
+  // 6. Complete Seamless 1-Command Partner Bootstrap Enrollment (public, DPoP + 5m single-use bootstrapCode)
+  app.post('/api/v1/broker/device/complete-bootstrap', async (req, reply) => {
+    const input = parseOrReply(BrokerBootstrapCompleteInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    if (opsSettings.zeroExposureBrokerEnabled === false) {
+      return reply.code(403).send({
+        error: 'Zero-key-exposure token broker is disabled by organization policy',
+        code: 'BROKER_DISABLED',
+      });
+    }
+
+    const dpopHeader = extractDpopHeader(req);
+    if (!dpopHeader) {
+      return reply.code(401).send({
+        error: 'DPoP proof header is required',
+        code: 'MISSING_DPOP_HEADER',
+      });
+    }
+
+    let jwkThumbprint: string;
+    try {
+      jwkThumbprint = services.brokerCrypto.computeJwkThumbprint(input.publicJwk);
+      await services.brokerCrypto.verifyDpopProof({
+        dpopHeader,
+        expectedMethod: 'POST',
+        expectedUrl: '/api/v1/broker/device/complete-bootstrap',
+        expectedJwkThumbprint: jwkThumbprint,
+        replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
+      });
+    } catch (err) {
+      return replyBrokerCryptoError(reply, err);
+    }
+
+    const bootstrapHash = services.brokerCrypto.hashOpaqueToken(input.bootstrapCode);
+    const enrollment = await services.repo.getBrokerEnrollmentByBootstrapHash(bootstrapHash);
+    if (!enrollment) {
+      return reply.code(401).send({
+        error: 'Invalid or unknown bootstrap code',
+        code: 'INVALID_BOOTSTRAP_CODE',
+      });
+    }
+    if (enrollment.status === 'consumed' || enrollment.consumedAt !== null) {
+      return reply.code(409).send({
+        error: 'Bootstrap code has already been used',
+        code: 'BOOTSTRAP_CODE_CONSUMED',
+      });
+    }
+    if (Date.parse(enrollment.expiresAt) <= Date.now()) {
+      return reply.code(410).send({
+        error: 'Bootstrap code has expired',
+        code: 'BOOTSTRAP_CODE_EXPIRED',
+      });
+    }
+    if (enrollment.status !== 'approved' || !enrollment.approvedUserId) {
+      return reply.code(409).send({
+        error: 'Bootstrap session is not approved',
+        code: 'BOOTSTRAP_NOT_APPROVED',
+      });
+    }
+
+    const user = await services.repo.getUser(enrollment.approvedUserId);
+    const validated = await validateActiveUserAndCohort(user, services, reply);
+    if (!validated) return;
+
+    const consumed = await services.repo.consumeBrokerEnrollment(enrollment.enrollmentId);
+    if (!consumed) {
+      return reply.code(409).send({
+        error: 'Bootstrap code has already been used or expired',
+        code: 'BOOTSTRAP_CODE_CONSUMED',
+      });
+    }
+
+    return enrollDeviceAndMintTokens({
+      req,
+      services,
+      opsSettings,
+      user: validated.user,
+      team: validated.team,
+      deviceName: input.deviceName,
+      os: input.os,
+      arch: input.arch,
+      clientVersion: input.clientVersion,
+      publicJwkJson: JSON.stringify(input.publicJwk),
+      jwkThumbprint,
+    });
+  });
+
+  // 7. Refresh Short-Lived ES256 Broker Token with Rotating Refresh Token & Reuse Family Detection
+  app.post('/api/v1/broker/token', async (req, reply) => {
+    const input = parseOrReply(BrokerTokenRefreshInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    if (opsSettings.zeroExposureBrokerEnabled === false) {
+      return reply.code(403).send({
+        error: 'Zero-key-exposure token broker is disabled by organization policy',
+        code: 'BROKER_DISABLED',
+      });
+    }
+
+    const dpopHeader = extractDpopHeader(req);
+    if (!dpopHeader) {
+      return reply.code(401).send({
+        error: 'DPoP proof header is required',
+        code: 'MISSING_DPOP_HEADER',
+      });
+    }
+
+    const device = await services.repo.getEnrolledDevice(input.deviceId);
+    if (!device) {
+      return reply.code(401).send({
+        error: 'Enrolled device not found',
+        code: 'DEVICE_NOT_FOUND',
+      });
+    }
+
+    try {
+      await services.brokerCrypto.verifyDpopProof({
+        dpopHeader,
+        expectedMethod: 'POST',
+        expectedUrl: '/api/v1/broker/token',
+        expectedJwkThumbprint: device.jwkThumbprint,
+        replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
+      });
+    } catch (err) {
+      return replyBrokerCryptoError(reply, err);
+    }
+
+    if (device.status !== 'active' || Date.parse(device.refreshExpiresAt) <= Date.now()) {
+      return reply.code(401).send({
+        error: 'Device enrollment has been revoked or expired. Re-authenticate with agy-connect login.',
+        code: 'DEVICE_REVOKED',
+      });
+    }
+
+    const presentedHash = services.brokerCrypto.hashOpaqueToken(input.refreshToken);
+
+    // Refresh Token Reuse Detection: replay of the previously rotated refresh token revokes the entire family!
+    if (
+      device.prevRefreshTokenHash &&
+      services.brokerCrypto.timingSafeEqual(presentedHash, device.prevRefreshTokenHash)
+    ) {
+      const revokedAt = new Date().toISOString();
+      const revokedFamily = await services.repo.revokeDeviceFamily(
+        device.refreshFamilyId,
+        'refresh_token_reuse_detected',
+        revokedAt,
+      );
+      await services.budgetEngine.revokeDeviceInRedis(device.deviceId);
+      for (const revokedDev of revokedFamily) {
+        if (revokedDev.deviceId !== device.deviceId) {
+          await services.budgetEngine.revokeDeviceInRedis(revokedDev.deviceId);
+        }
+      }
+      return reply.code(401).send({
+        error: 'Refresh token reuse detected. Entire device session family has been revoked.',
+        code: 'TOKEN_REUSE_DETECTED',
+      });
+    }
+
+    if (!services.brokerCrypto.timingSafeEqual(presentedHash, device.refreshTokenHash)) {
+      return reply.code(401).send({
+        error: 'Invalid refresh token',
+        code: 'INVALID_REFRESH_TOKEN',
+      });
+    }
+
+    const user = await services.repo.getUser(device.userId);
+    const validated = await validateActiveUserAndCohort(user, services, reply);
+    if (!validated) return;
+
+    const newRefreshToken = `rt_${generateOpaqueToken(36)}`;
+    const newRefreshTokenHash = services.brokerCrypto.hashOpaqueToken(newRefreshToken);
+    const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 30));
+    const newRefreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
+
+    const rotated = await services.repo.rotateDeviceRefreshToken(device.deviceId, {
+      expectedRefreshTokenHash: presentedHash,
+      newRefreshTokenHash,
+      newRefreshExpiresAt,
+    });
+    if (!rotated) {
+      // Handle concurrent reuse race cleanly
+      const latest = await services.repo.getEnrolledDevice(device.deviceId);
+      if (
+        latest?.prevRefreshTokenHash &&
+        services.brokerCrypto.timingSafeEqual(presentedHash, latest.prevRefreshTokenHash)
+      ) {
+        const revokedFamily = await services.repo.revokeDeviceFamily(
+          latest.refreshFamilyId,
+          'refresh_token_reuse_detected',
+        );
+        await services.budgetEngine.revokeDeviceInRedis(latest.deviceId);
+        for (const revokedDev of revokedFamily) {
+          if (revokedDev.deviceId !== latest.deviceId) {
+            await services.budgetEngine.revokeDeviceInRedis(revokedDev.deviceId);
+          }
+        }
+        return reply.code(401).send({
+          error: 'Refresh token reuse detected. Entire device session family has been revoked.',
+          code: 'TOKEN_REUSE_DETECTED',
+        });
+      }
+      return reply.code(401).send({
+        error: 'Device enrollment has been revoked or rotated concurrently',
+        code: 'DEVICE_REVOKED',
+      });
+    }
+
+    const ttlSeconds = Math.min(3600, Math.max(300, opsSettings.brokerAccessTokenTtlSeconds ?? 900));
+    const accessToken = await services.brokerCrypto.signBrokerAccessToken({
+      user: validated.user,
+      deviceId: device.deviceId,
+      jwkThumbprint: device.jwkThumbprint,
+      ttlSeconds,
+      cohortExpiresAt: validated.team.expiresAt ?? null,
+    });
+
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    return {
+      deviceId: device.deviceId,
+      accessToken,
+      refreshToken: newRefreshToken,
+      expiresIn: ttlSeconds,
+      gatewayUrl: endpoints.gatewayPublicHost,
+      otlpEndpoint: endpoints.otlpEndpoint,
+    };
+  });
+
+  // 8. Revoke Device via DPoP Proof OR Authenticated Session (public route with self-enforced auth)
+  app.post('/api/v1/broker/revoke', async (req, reply) => {
+    const input = parseOrReply(BrokerRevokeInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const device = await services.repo.getEnrolledDevice(input.deviceId);
+    if (!device) {
+      return reply.code(404).send({
+        error: 'Enrolled device not found',
+        code: 'DEVICE_NOT_FOUND',
+      });
+    }
+
+    const dpopHeader = extractDpopHeader(req);
+    if (dpopHeader) {
+      try {
+        await services.brokerCrypto.verifyDpopProof({
+          dpopHeader,
+          expectedMethod: 'POST',
+          expectedUrl: '/api/v1/broker/revoke',
+          expectedJwkThumbprint: device.jwkThumbprint,
+          replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
+        });
+      } catch (err) {
+        return replyBrokerCryptoError(reply, err);
+      }
+
+      if (input.refreshToken && device.status === 'active') {
+        const presentedHash = services.brokerCrypto.hashOpaqueToken(input.refreshToken);
+        const matchesCurrent = services.brokerCrypto.timingSafeEqual(
+          presentedHash,
+          device.refreshTokenHash,
+        );
+        const matchesPrev =
+          device.prevRefreshTokenHash !== null &&
+          services.brokerCrypto.timingSafeEqual(presentedHash, device.prevRefreshTokenHash);
+        if (!matchesCurrent && !matchesPrev) {
+          return reply.code(401).send({
+            error: 'Presented refresh token does not match enrolled device',
+            code: 'INVALID_REFRESH_TOKEN',
+          });
+        }
+      }
+    } else {
+      const authUser = await resolveRequestAuthenticatedUser(req, services);
+      if (!authUser) {
+        return reply.code(401).send({
+          error: 'DPoP proof header or authenticated session is required to revoke a device',
+          code: 'UNAUTHENTICATED',
+        });
+      }
+      const authz = await checkDeviceManageAuthorization(authUser, device, services);
+      if (!authz.allowed) {
+        return reply.code(403).send({
+          error: authz.error,
+          code: authz.code,
+        });
+      }
+    }
+
+    const reason = input.reason?.trim() || (dpopHeader ? 'client_revoked' : 'user_revoked');
+    await services.repo.revokeEnrolledDevice(device.deviceId, reason);
+    await services.budgetEngine.revokeDeviceInRedis(device.deviceId);
+
+    return {
+      revoked: true,
+      deviceId: device.deviceId,
+    };
+  });
+
+  // 9. Server-Paginated Enrolled Device Inventory (strictly RBAC-scoped)
+  app.get('/api/v1/broker/devices', async (req, reply) => {
+    const query = parseOrReply(DevicesQuerySchema, req.query ?? {}, reply);
+    if (!query) return;
+
+    const authUser = getAuthenticatedUser(req);
+    let effectiveBuId = query.buId || undefined;
+    let effectiveTeamId = query.teamId || undefined;
+    let effectiveUserId = query.userId || undefined;
+
+    if (authUser) {
+      if (authUser.role === 'developer') {
+        effectiveBuId = undefined;
+        effectiveTeamId = undefined;
+        effectiveUserId = authUser.userId;
+      } else if (authUser.role === 'team_manager') {
+        effectiveBuId = undefined;
+        effectiveTeamId = authUser.teamId;
+      } else if (authUser.role === 'bu_admin') {
+        effectiveBuId = authUser.buId;
+      }
+      // org_admin and finops_viewer can view across all BUs/teams/users
+    }
+
+    const result = await services.repo.listEnrolledDevices({
+      status: query.status,
+      buId: effectiveBuId,
+      teamId: effectiveTeamId,
+      userId: effectiveUserId,
+      search: query.search,
+      page: query.page,
+      pageSize: query.pageSize,
+    });
+
+    const response: PaginatedDevicesResponse = {
+      generatedAt: new Date().toISOString(),
+      ...result,
+    };
+    return response;
+  });
+
+  // 10. Revoke Single Enrolled Device (strict RBAC anti-escalation + Redis instant block + audit log)
+  app.delete<{
+    Params: { deviceId: string };
+    Querystring: { reason?: string };
+  }>('/api/v1/broker/devices/:deviceId', async (req, reply) => {
+    const device = await services.repo.getEnrolledDevice(req.params.deviceId);
+    if (!device) {
+      return reply.code(404).send({
+        error: 'Enrolled device not found',
+        code: 'DEVICE_NOT_FOUND',
+      });
+    }
+
+    const authUser = getAuthenticatedUser(req);
+    if (authUser) {
+      const authz = await checkDeviceManageAuthorization(authUser, device, services);
+      if (!authz.allowed) {
+        return reply.code(403).send({
+          error: authz.error,
+          code: authz.code,
+        });
+      }
+    }
+
+    const bodyReason =
+      req.body && typeof req.body === 'object' && 'reason' in req.body
+        ? String((req.body as { reason?: unknown }).reason ?? '').trim()
+        : '';
+    const queryReason = req.query.reason?.trim() ?? '';
+    const reason =
+      queryReason ||
+      bodyReason ||
+      (authUser && authUser.userId === device.userId ? 'user_revoked' : 'admin_revoked');
+
+    const revokedAt = new Date().toISOString();
+    const updated = await services.repo.revokeEnrolledDevice(device.deviceId, reason, revokedAt);
+    await services.budgetEngine.revokeDeviceInRedis(device.deviceId);
+
+    await recordAdminAudit(services, req, {
+      action: 'device.revoke',
+      targetType: 'enrolled_device',
+      targetId: device.deviceId,
+      summary: `Revoked enrolled device '${device.deviceName}' (${device.os}/${device.arch}) for '${device.userEmail}' (${reason})`,
+      before: {
+        status: device.status,
+        userId: device.userId,
+        userEmail: device.userEmail,
+        deviceName: device.deviceName,
+      },
+      after: {
+        status: updated?.status ?? 'revoked',
+        revokedAt: updated?.revokedAt ?? revokedAt,
+        revokeReason: updated?.revokeReason ?? reason,
+      },
+    });
+
+    return {
+      revoked: true,
+      deviceId: device.deviceId,
+      revokedAt: updated?.revokedAt ?? revokedAt,
+    };
+  });
+}

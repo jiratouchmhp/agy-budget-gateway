@@ -62,7 +62,9 @@ export type ModelArmorVerdict = 'PASS' | 'MASKED' | 'BLOCKED';
 
 export type TopUpStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 
-export type AuthPhase = 'phase1_portal' | 'phase2_broker' | 'mtls_cert';
+export type DeploymentProfile = 'enterprise' | 'government_citizen';
+
+export type AuthPhase = 'phase1_portal' | 'phase2_broker' | 'mtls_cert' | 'citizen_dpop';
 
 export type PortalAuthSource = 'iap' | 'oidc' | 'session' | 'none';
 
@@ -118,6 +120,7 @@ export interface Team {
   managerEmail: string;
   litellmTeamId: string | null;
   active: boolean;
+  expiresAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -133,6 +136,7 @@ export interface User {
   teamId: string;
   role: UserRole;
   status: UserStatus;
+  citizenIdHash?: string | null;
   lastIdpSyncAt: string;
   createdAt: string;
   updatedAt: string;
@@ -175,6 +179,7 @@ export interface CreateTeamInput {
   managerEmail: string;
   litellmTeamId?: string | null;
   monthlyUsdLimit?: number;
+  expiresAt?: string | null;
 }
 
 export interface UpdateTeamInput {
@@ -183,6 +188,7 @@ export interface UpdateTeamInput {
   managerEmail?: string;
   litellmTeamId?: string | null;
   active?: boolean;
+  expiresAt?: string | null;
 }
 
 export interface CreateUserInput {
@@ -195,6 +201,7 @@ export interface CreateUserInput {
   status?: UserStatus;
   idpProvider?: IdpProvider;
   idpSubject?: string;
+  citizenIdHash?: string | null;
   monthlyUsdLimit?: number;
   dailyUsdLimit?: number | null;
 }
@@ -205,6 +212,7 @@ export interface UpdateUserInput {
   teamId?: string;
   role?: UserRole;
   status?: UserStatus;
+  citizenIdHash?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -477,6 +485,20 @@ export interface OpsSettings {
   bqAgyVertexDirectTable?: string | null;
   /** Secondary Source 3 (Direct Vertex AI PAYG): Cloud Audit Logs BigQuery sink for aiplatform.googleapis.com (WIF & Cloud Identity attribution) */
   bqAgyVertexAuditTable?: string | null;
+  /** Deployment operating profile (`enterprise` vs `government_citizen`). */
+  deploymentProfile?: DeploymentProfile;
+  /** Enables Zero-Key-Exposure ES256 + RFC 9449 DPoP broker token issuance (`agy_bt_...`). */
+  zeroExposureBrokerEnabled?: boolean;
+  /** Short-lived broker access token TTL in seconds (default 900, range 300–3600). */
+  brokerAccessTokenTtlSeconds?: number;
+  /** Rotating device refresh token TTL in days (default 30, range 1–90). */
+  brokerRefreshTokenTtlDays?: number;
+  /** Maximum active enrolled devices allowed per user/citizen (default 2, range 1–10). */
+  maxDevicesPerUser?: number;
+  /** Restricts gateway requests to Antigravity / agy-connect clients only when true. */
+  enforceAntigravityClientOnly?: boolean;
+  /** Enforces HMAC-hashed citizen national ID deduplication on provisioning/handoff. */
+  requireCitizenIdDedup?: boolean;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -503,6 +525,13 @@ export interface UpdateOpsSettingsInput {
   bqBillingExportTable?: string | null;
   bqAgyVertexDirectTable?: string | null;
   bqAgyVertexAuditTable?: string | null;
+  deploymentProfile?: DeploymentProfile;
+  zeroExposureBrokerEnabled?: boolean;
+  brokerAccessTokenTtlSeconds?: number;
+  brokerRefreshTokenTtlDays?: number;
+  maxDevicesPerUser?: number;
+  enforceAntigravityClientOnly?: boolean;
+  requireCitizenIdDedup?: boolean;
   updatedBy?: string;
 }
 
@@ -582,6 +611,9 @@ export interface IdpConfig {
   oidcIssuerUrl: string;
   oidcClientId: string;
   oidcGroupsClaim: string;
+  oidcScopes?: string;
+  oidcAcrValues?: string;
+  oidcCitizenIdClaim?: string;
   unmappedUserPolicy: UnmappedUserPolicy;
   defaultTeamId: string | null;
   allowLocalSelfRegistration: boolean;
@@ -603,6 +635,9 @@ export interface UpdateIdpConfigInput {
   oidcIssuerUrl?: string;
   oidcClientId?: string;
   oidcGroupsClaim?: string;
+  oidcScopes?: string;
+  oidcAcrValues?: string;
+  oidcCitizenIdClaim?: string;
   unmappedUserPolicy?: UnmappedUserPolicy;
   defaultTeamId?: string | null;
   allowLocalSelfRegistration?: boolean;
@@ -1264,6 +1299,9 @@ export interface BootstrapIdpConfig {
   oidcIssuerUrl?: string;
   oidcClientId?: string;
   oidcGroupsClaim?: string;
+  oidcScopes?: string;
+  oidcAcrValues?: string;
+  oidcCitizenIdClaim?: string;
   unmappedUserPolicy?: UnmappedUserPolicy;
   defaultTeamId?: string | null;
   allowLocalSelfRegistration?: boolean;
@@ -1323,6 +1361,20 @@ export interface OpsCapabilities {
   mtlsEnabled?: boolean;
   /** Number of currently active (non-revoked, non-expired) Phase 1 static keys across the org. */
   activePhase1KeyCount?: number;
+  /** Active deployment profile (`enterprise` | `government_citizen`). */
+  deploymentProfile?: DeploymentProfile;
+  /** True when the Zero-Key-Exposure ES256 + DPoP broker is enabled. */
+  zeroExposureBrokerEnabled?: boolean;
+  /** Public base URL for broker endpoints (Gateway IAP relay or Control Plane). */
+  brokerPublicUrl?: string;
+  /** Public base URL for cross-OS setup scripts and agy-connect downloads. */
+  setupBaseUrl?: string;
+  /** Maximum active enrolled devices permitted per user. */
+  maxDevicesPerUser?: number;
+  /** Default broker access token TTL in seconds. */
+  brokerAccessTokenTtlSeconds?: number;
+  /** True when prebuilt `agy-connect` client binaries are present in clientDownloadsDir. */
+  agyConnectBinariesAvailable?: boolean;
 }
 
 export interface RevokePhase1KeysResponse {
@@ -2451,4 +2503,134 @@ export interface PaginatedToolLogsResponse {
   page: number;
   pageSize: number;
   totalPages: number;
+}
+
+// ---------------------------------------------------------------------------
+// (l) Zero-Key-Exposure Broker, Enrolled Devices, Partner Federation & MDM
+// ---------------------------------------------------------------------------
+
+export interface EcP256PublicJwk {
+  kty: 'EC';
+  crv: 'P-256';
+  x: string;
+  y: string;
+}
+
+export type EnrolledDeviceStatus = 'active' | 'revoked';
+
+export interface EnrolledDevice {
+  deviceId: string;
+  userId: string;
+  userEmail: string;
+  userDisplayName?: string;
+  buId?: string;
+  teamId?: string;
+  deviceName: string;
+  os: string;
+  arch: string;
+  clientVersion: string;
+  jwkThumbprint: string;
+  status: EnrolledDeviceStatus;
+  createdAt: string;
+  lastSeenAt: string;
+  revokedAt: string | null;
+  revokeReason: string | null;
+}
+
+export interface PaginatedDevicesResponse {
+  generatedAt: string;
+  items: EnrolledDevice[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export type PartnerVerificationMethod = 'jwks_url' | 'public_key_pem' | 'hmac_secret';
+
+export interface PartnerFederationConfig {
+  partnerId: string;
+  name: string;
+  enabled: boolean;
+  issuer: string;
+  audience: string;
+  verificationMethod: PartnerVerificationMethod;
+  jwksUrl: string | null;
+  publicKeyPem: string | null;
+  secretEnvVar: string | null;
+  citizenIdClaim: string;
+  emailDomainFallback: string;
+  defaultTeamId: string | null;
+  allowAutoProvision: boolean;
+  defaultMonthlyUsdLimit: number;
+  defaultDailyUsdLimit: number;
+  maxParallelRequests: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreatePartnerFederationInput {
+  partnerId?: string;
+  name: string;
+  enabled?: boolean;
+  issuer: string;
+  audience: string;
+  verificationMethod: PartnerVerificationMethod;
+  jwksUrl?: string | null;
+  publicKeyPem?: string | null;
+  secretEnvVar?: string | null;
+  citizenIdClaim?: string;
+  emailDomainFallback?: string;
+  defaultTeamId?: string | null;
+  allowAutoProvision?: boolean;
+  defaultMonthlyUsdLimit?: number;
+  defaultDailyUsdLimit?: number;
+  maxParallelRequests?: number;
+}
+
+export interface UpdatePartnerFederationInput {
+  name?: string;
+  enabled?: boolean;
+  issuer?: string;
+  audience?: string;
+  verificationMethod?: PartnerVerificationMethod;
+  jwksUrl?: string | null;
+  publicKeyPem?: string | null;
+  secretEnvVar?: string | null;
+  citizenIdClaim?: string;
+  emailDomainFallback?: string;
+  defaultTeamId?: string | null;
+  allowAutoProvision?: boolean;
+  defaultMonthlyUsdLimit?: number;
+  defaultDailyUsdLimit?: number;
+  maxParallelRequests?: number;
+}
+
+export interface PartnerHandoffResponse {
+  bootstrapCode: string;
+  expiresAt: string;
+  userId: string;
+  userEmail: string;
+  teamId: string;
+  teamName: string;
+  isNewCitizen: boolean;
+  ssoLaunchUrl: string;
+  installCommands: {
+    unix: string;
+    windows: string;
+    revertUnix: string;
+    revertWindows: string;
+  };
+}
+
+export interface MdmBundleResponse {
+  os: 'macos' | 'windows' | 'linux';
+  mode: 'mtls' | 'broker' | 'direct_paygo';
+  generatedAt: string;
+  adminSettingsJson: string;
+  installScriptFilename: string;
+  installScriptContent: string;
+  detectOrServiceFilename?: string;
+  detectOrServiceContent?: string;
+  notes: string[];
 }

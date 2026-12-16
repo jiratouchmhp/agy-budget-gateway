@@ -1,0 +1,1210 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
+import {
+  DirectPaygoMdmQuerySchema,
+  MtlsMdmQuerySchema,
+  WorkstationOsSchema,
+  resolveModelAlias,
+  type MdmBundleResponse,
+  type ModelCatalogEntry,
+  type WorkstationOs,
+} from '@agy/shared';
+import {
+  getAuthenticatedUser,
+  parseOrReply,
+  resolvePublicEndpoints,
+  type AppServices,
+} from './context.js';
+
+const BOOTSTRAP_CODE_REGEX = /^[A-Za-z0-9_-]{12,128}$/;
+
+const BINARY_ALLOWLIST: Record<string, string> = {
+  'darwin:arm64': 'agy-connect-darwin-arm64',
+  'darwin:amd64': 'agy-connect-darwin-amd64',
+  'linux:amd64': 'agy-connect-linux-amd64',
+  'linux:arm64': 'agy-connect-linux-arm64',
+  'windows:amd64': 'agy-connect-windows-amd64.exe',
+  'windows:arm64': 'agy-connect-windows-arm64.exe',
+};
+
+const MTLS_DEFAULT_PATHS: Record<
+  WorkstationOs,
+  { certPath: string; keyPath: string; caCertPath: string; adminSettingsPath: string }
+> = {
+  macos: {
+    certPath: '/Library/Application Support/Antigravity/certs/client.pem',
+    keyPath: '/Library/Application Support/Antigravity/certs/client.key',
+    caCertPath: '/Library/Application Support/Antigravity/certs/corp-ca.pem',
+    adminSettingsPath: '/Library/Application Support/Antigravity/admin_settings.json',
+  },
+  linux: {
+    certPath: '/etc/antigravity/certs/client.pem',
+    keyPath: '/etc/antigravity/certs/client.key',
+    caCertPath: '/etc/antigravity/certs/corp-ca.pem',
+    adminSettingsPath: '/etc/antigravity/admin_settings.json',
+  },
+  windows: {
+    certPath: 'C:\\ProgramData\\Antigravity\\certs\\client.pem',
+    keyPath: 'C:\\ProgramData\\Antigravity\\certs\\client.key',
+    caCertPath: 'C:\\ProgramData\\Antigravity\\certs\\corp-ca.pem',
+    adminSettingsPath: 'C:\\ProgramData\\Antigravity\\admin_settings.json',
+  },
+};
+
+function isRelayRequest(req: FastifyRequest): boolean {
+  const raw = req.headers['x-agy-broker-relay'];
+  const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase();
+  return val === '1' || val === 'true';
+}
+
+function sanitizeSafeUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('URL must use http or https');
+  }
+  const normalized = parsed.toString().replace(/\/+$/, '');
+  if (/['"`$\r\n;&|<>\\]/.test(normalized)) {
+    throw new Error('URL contains forbidden shell characters');
+  }
+  return normalized;
+}
+
+function mapMdmProvider(provider: ModelCatalogEntry['provider']): string {
+  if (provider === 'xai') return 'openai';
+  return provider;
+}
+
+function computeEffectiveAllowedModelSet(
+  lists: Array<string[] | null | undefined>,
+): Set<string> | null {
+  let effective: Set<string> | null = null;
+  for (const rawList of lists) {
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    const normalized = new Set(
+      rawList
+        .map((id) => resolveModelAlias(id.trim()))
+        .filter((id) => id.length > 0),
+    );
+    if (normalized.size === 0) continue;
+    if (effective === null) {
+      effective = normalized;
+    } else {
+      const prev: Set<string> = effective;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (normalized.has(id)) next.add(id);
+      }
+      effective = next;
+    }
+  }
+  return effective;
+}
+
+function resolveDeploymentGcpProjectId(services: AppServices): string {
+  const candidates = [
+    process.env.GCP_PROJECT_ID,
+    process.env.GOOGLE_CLOUD_PROJECT,
+    services.config.bqFinopsTable ? services.config.bqFinopsTable.split('.')[0] : '',
+  ];
+  for (const raw of candidates) {
+    const trimmed = (raw ?? '').trim();
+    if (trimmed) return trimmed;
+  }
+  return '';
+}
+
+function renderInstallSh(params: {
+  controlPlaneUrl: string;
+  gatewayUrl: string;
+  brokerUrl: string;
+  setupBaseUrl: string;
+  bootstrapCode: string;
+}): string {
+  return `#!/usr/bin/env bash
+# Antigravity Enterprise & Citizen Zero-Key-Exposure Installer (macOS / Linux)
+# Bash 3.2 portable — automatically backs up existing ~/.gemini/config/config.json.
+set -euo pipefail
+
+CONTROL_PLANE_URL='${params.controlPlaneUrl}'
+GATEWAY_URL='${params.gatewayUrl}'
+BROKER_URL='${params.brokerUrl}'
+SETUP_BASE_URL='${params.setupBaseUrl}'
+BOOTSTRAP_CODE='${params.bootstrapCode}'
+
+UNAME_S="$(uname -s)"
+case "\${UNAME_S}" in
+  Darwin) OS_NAME="darwin" ;;
+  Linux)  OS_NAME="linux" ;;
+  *)
+    echo "ERROR: Unsupported operating system: \${UNAME_S}" >&2
+    exit 1
+    ;;
+esac
+
+UNAME_M="$(uname -m)"
+case "\${UNAME_M}" in
+  arm64|aarch64) ARCH_NAME="arm64" ;;
+  x86_64|amd64)  ARCH_NAME="amd64" ;;
+  *)
+    echo "ERROR: Unsupported CPU architecture: \${UNAME_M}" >&2
+    exit 1
+    ;;
+esac
+
+BIN_FILENAME="agy-connect-\${OS_NAME}-\${ARCH_NAME}"
+INSTALL_DIR="\${HOME}/.local/bin"
+INSTALL_PATH="\${INSTALL_DIR}/agy-connect"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "\${TMP_DIR}"' EXIT
+
+echo "==> Downloading \${BIN_FILENAME}..."
+curl -fsSL "\${SETUP_BASE_URL}/binary/\${OS_NAME}/\${ARCH_NAME}" -o "\${TMP_DIR}/\${BIN_FILENAME}"
+curl -fsSL "\${SETUP_BASE_URL}/checksums.txt" -o "\${TMP_DIR}/checksums.txt"
+
+EXPECTED_SHA="$(awk -v f="\${BIN_FILENAME}" '$2 == f || $2 == ("*" f) { print $1; exit }' "\${TMP_DIR}/checksums.txt")"
+if [ -z "\${EXPECTED_SHA}" ]; then
+  echo "ERROR: Could not find SHA-256 entry for \${BIN_FILENAME} in checksums.txt" >&2
+  exit 1
+fi
+
+if command -v shasum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(shasum -a 256 "\${TMP_DIR}/\${BIN_FILENAME}" | awk '{ print $1 }')"
+elif command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(sha256sum "\${TMP_DIR}/\${BIN_FILENAME}" | awk '{ print $1 }')"
+else
+  echo "ERROR: Neither shasum nor sha256sum is available to verify binary integrity" >&2
+  exit 1
+fi
+
+if [ "\${ACTUAL_SHA}" != "\${EXPECTED_SHA}" ]; then
+  echo "ERROR: SHA-256 verification failed for \${BIN_FILENAME}" >&2
+  echo "  Expected: \${EXPECTED_SHA}" >&2
+  echo "  Actual:   \${ACTUAL_SHA}" >&2
+  exit 1
+fi
+
+mkdir -p "\${INSTALL_DIR}"
+install -m 0755 "\${TMP_DIR}/\${BIN_FILENAME}" "\${INSTALL_PATH}"
+export PATH="\${INSTALL_DIR}:\${PATH}"
+echo "[OK] Verified and installed agy-connect to \${INSTALL_PATH}"
+
+if ! command -v agy >/dev/null 2>&1; then
+  if command -v npm >/dev/null 2>&1; then
+    echo "==> Installing Antigravity CLI (agy)..."
+    npm install -g @google/antigravity || echo "[WARN] Could not auto-install agy CLI via npm; install it manually if needed." >&2
+  else
+    echo "[INFO] 'agy' CLI not detected in PATH. Install Antigravity App or CLI to start coding."
+  fi
+fi
+
+echo "==> Starting zero-key-exposure device enrollment..."
+if [ -n "\${BOOTSTRAP_CODE}" ]; then
+  "\${INSTALL_PATH}" login \\
+    --control-plane "\${CONTROL_PLANE_URL}" \\
+    --broker-url "\${BROKER_URL}" \\
+    --gateway-url "\${GATEWAY_URL}" \\
+    --code "\${BOOTSTRAP_CODE}"
+else
+  "\${INSTALL_PATH}" login \\
+    --control-plane "\${CONTROL_PLANE_URL}" \\
+    --broker-url "\${BROKER_URL}" \\
+    --gateway-url "\${GATEWAY_URL}"
+fi
+`;
+}
+
+function renderInstallPs1(params: {
+  controlPlaneUrl: string;
+  gatewayUrl: string;
+  brokerUrl: string;
+  setupBaseUrl: string;
+  bootstrapCode: string;
+}): string {
+  return `# Antigravity Enterprise & Citizen Zero-Key-Exposure Installer (Windows PowerShell)
+$ErrorActionPreference = 'Stop'
+
+$ControlPlaneUrl = '${params.controlPlaneUrl}'
+$GatewayUrl      = '${params.gatewayUrl}'
+$BrokerUrl       = '${params.brokerUrl}'
+$SetupBaseUrl    = '${params.setupBaseUrl}'
+$BootstrapCode   = '${params.bootstrapCode}'
+
+$RawArch = $env:PROCESSOR_ARCHITECTURE
+if ($RawArch -eq 'ARM64') {
+    $ArchName = 'arm64'
+} else {
+    $ArchName = 'amd64'
+}
+
+$BinFilename = "agy-connect-windows-$ArchName.exe"
+$InstallDir  = Join-Path $env:LOCALAPPDATA 'Antigravity\\bin'
+$InstallPath = Join-Path $InstallDir 'agy-connect.exe'
+$TempDir     = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-install-" + [System.Guid]::NewGuid().ToString('N'))
+
+New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+try {
+    $TempBin  = Join-Path $TempDir $BinFilename
+    $TempSums = Join-Path $TempDir 'checksums.txt'
+
+    Write-Host "==> Downloading $BinFilename..." -ForegroundColor Cyan
+    Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/binary/windows/$ArchName" -OutFile $TempBin
+    Invoke-WebRequest -UseBasicParsing -Uri "$SetupBaseUrl/checksums.txt" -OutFile $TempSums
+
+    $ExpectedHash = $null
+    foreach ($line in (Get-Content -LiteralPath $TempSums)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^([0-9a-fA-F]{64})\\s+\\*?(.+)$') {
+            if ($Matches[2].Trim() -eq $BinFilename) {
+                $ExpectedHash = $Matches[1].ToLowerInvariant()
+                break
+            }
+        }
+    }
+    if (-not $ExpectedHash) {
+        throw "SHA-256 entry for $BinFilename not found in checksums.txt"
+    }
+
+    $ActualHash = (Get-FileHash -LiteralPath $TempBin -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ActualHash -ne $ExpectedHash) {
+        throw "SHA-256 verification failed for $BinFilename (expected $ExpectedHash, got $ActualHash)"
+    }
+
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    Copy-Item -LiteralPath $TempBin -Destination $InstallPath -Force
+
+    $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ([string]::IsNullOrWhiteSpace($UserPath)) {
+        [Environment]::SetEnvironmentVariable('Path', $InstallDir, 'User')
+    } elseif ($UserPath.Split(';') -notcontains $InstallDir) {
+        [Environment]::SetEnvironmentVariable('Path', "$UserPath;$InstallDir", 'User')
+    }
+    if ($env:Path.Split(';') -notcontains $InstallDir) {
+        $env:Path = "$InstallDir;$env:Path"
+    }
+    Write-Host "[OK] Verified and installed agy-connect.exe to $InstallPath" -ForegroundColor Green
+
+    $LoginArgs = @(
+        'login',
+        '--control-plane', $ControlPlaneUrl,
+        '--broker-url', $BrokerUrl,
+        '--gateway-url', $GatewayUrl
+    )
+    if (-not [string]::IsNullOrWhiteSpace($BootstrapCode)) {
+        $LoginArgs += @('--code', $BootstrapCode)
+    }
+
+    Write-Host "==> Starting zero-key-exposure device enrollment..." -ForegroundColor Cyan
+    & $InstallPath @LoginArgs
+}
+finally {
+    Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+`;
+}
+
+function renderUninstallSh(): string {
+  return `#!/usr/bin/env bash
+# Antigravity Enterprise & Citizen 1-Command Clean Revert (macOS / Linux)
+# Bash 3.2 portable — restores backed-up ~/.gemini/config/config.json even if agy-connect was deleted.
+set -euo pipefail
+
+AGY_CONNECT_BIN=""
+if command -v agy-connect >/dev/null 2>&1; then
+  AGY_CONNECT_BIN="$(command -v agy-connect)"
+elif [ -x "\${HOME}/.local/bin/agy-connect" ]; then
+  AGY_CONNECT_BIN="\${HOME}/.local/bin/agy-connect"
+fi
+
+if [ -n "\${AGY_CONNECT_BIN}" ]; then
+  echo "==> Running agy-connect revert --yes..."
+  "\${AGY_CONNECT_BIN}" revert --yes || true
+fi
+
+# Stop and remove background LaunchAgent (macOS) or systemd user unit (Linux)
+PLIST_PATH="\${HOME}/Library/LaunchAgents/com.antigravity.connect.plist"
+if [ -f "\${PLIST_PATH}" ]; then
+  if command -v launchctl >/dev/null 2>&1; then
+    launchctl unload "\${PLIST_PATH}" >/dev/null 2>&1 || true
+  fi
+  rm -f "\${PLIST_PATH}"
+  echo "[OK] Removed macOS LaunchAgent \${PLIST_PATH}"
+fi
+
+SYSTEMD_UNIT="\${HOME}/.config/systemd/user/agy-connect.service"
+if [ -f "\${SYSTEMD_UNIT}" ]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now agy-connect.service >/dev/null 2>&1 || true
+  fi
+  rm -f "\${SYSTEMD_UNIT}"
+  echo "[OK] Removed systemd user unit \${SYSTEMD_UNIT}"
+fi
+
+# Restore latest backup of ~/.gemini/config/config.json or strip gateway/models cleanly
+BACKUP_DIR="\${HOME}/.config/antigravity/backups"
+USER_CONFIG="\${HOME}/.gemini/config/config.json"
+RESTORED="false"
+
+if [ -d "\${BACKUP_DIR}" ]; then
+  LATEST_BACKUP="$(ls -1t "\${BACKUP_DIR}"/config.json.* 2>/dev/null | head -n 1 || true)"
+  if [ -n "\${LATEST_BACKUP}" ] && [ -f "\${LATEST_BACKUP}" ]; then
+    mkdir -p "\${HOME}/.gemini/config"
+    cp "\${LATEST_BACKUP}" "\${USER_CONFIG}"
+    chmod 600 "\${USER_CONFIG}"
+    RESTORED="true"
+    echo "[OK] Restored previous Antigravity config from \${LATEST_BACKUP}"
+  fi
+fi
+
+if [ "\${RESTORED}" != "true" ] && [ -f "\${USER_CONFIG}" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "\${USER_CONFIG}" <<'PYEOF'
+import json, os, sys
+p = sys.argv[1]
+try:
+    with open(p, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        data = {}
+except Exception:
+    data = {}
+changed = False
+for k in ("gateway", "models"):
+    if k in data:
+        del data[k]
+        changed = True
+if changed:
+    with open(p, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\\n")
+    os.chmod(p, 0o600)
+    print("[OK] Cleaned gateway/models entries from " + p)
+PYEOF
+  fi
+fi
+
+rm -f "\${HOME}/.config/antigravity/gateway.env" "\${HOME}/.config/antigravity/device.json" "\${HOME}/.local/bin/agy-connect"
+echo "[OK] Antigravity Enterprise Gateway configuration reverted cleanly."
+`;
+}
+
+function renderUninstallPs1(): string {
+  return `# Antigravity Enterprise & Citizen 1-Command Clean Revert (Windows PowerShell)
+$ErrorActionPreference = 'Stop'
+
+$BinCmd = Get-Command agy-connect.exe -ErrorAction SilentlyContinue
+$LocalBin = Join-Path (Join-Path $env:LOCALAPPDATA 'Antigravity\\bin') 'agy-connect.exe'
+$BinPath = if ($BinCmd) { $BinCmd.Source } elseif (Test-Path -LiteralPath $LocalBin) { $LocalBin } else { $null }
+
+if ($BinPath) {
+    Write-Host "==> Running agy-connect.exe revert --yes..." -ForegroundColor Cyan
+    try { & $BinPath revert --yes } catch { }
+}
+
+Get-Process -Name 'agy-connect' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+try {
+    Unregister-ScheduledTask -TaskName 'AntigravityConnect' -Confirm:$false -ErrorAction SilentlyContinue
+} catch { }
+
+$BackupDir  = Join-Path (Join-Path $env:USERPROFILE '.config\\antigravity') 'backups'
+$UserConfig = Join-Path (Join-Path $env:USERPROFILE '.gemini\\config') 'config.json'
+$Restored   = $false
+
+if (Test-Path -LiteralPath $BackupDir) {
+    $Latest = Get-ChildItem -LiteralPath $BackupDir -Filter 'config.json.*' -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+    if ($Latest) {
+        $CfgDir = Split-Path -Parent $UserConfig
+        New-Item -ItemType Directory -Path $CfgDir -Force | Out-Null
+        Copy-Item -LiteralPath $Latest.FullName -Destination $UserConfig -Force
+        $Restored = $true
+        Write-Host "[OK] Restored previous Antigravity config from $($Latest.FullName)" -ForegroundColor Green
+    }
+}
+
+if (-not $Restored -and (Test-Path -LiteralPath $UserConfig)) {
+    try {
+        $raw = Get-Content -LiteralPath $UserConfig -Raw -Encoding UTF8
+        if (-not [string]::IsNullOrWhiteSpace($raw)) {
+            $parsed = $raw | ConvertFrom-Json
+            $ht = [ordered]@{}
+            foreach ($prop in $parsed.PSObject.Properties) {
+                if ($prop.Name -ne 'gateway' -and $prop.Name -ne 'models') {
+                    $ht[$prop.Name] = $prop.Value
+                }
+            }
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($UserConfig, (($ht | ConvertTo-Json -Depth 10) + "\`n"), $utf8NoBom)
+            Write-Host "[OK] Cleaned gateway/models entries from $UserConfig" -ForegroundColor Green
+        }
+    } catch { }
+}
+
+$EnvNames = @(
+    'AGY_LLM_GATEWAY_URL',
+    'AGY_LLM_GATEWAY_API_KEY',
+    'AGY_LLM_GATEWAY_WIRE_PROTOCOL',
+    'AGY_LLM_GATEWAY_MODELS',
+    'AGY_LLM_GATEWAY_TIER_FLASH_LITE',
+    'AGY_LLM_GATEWAY_TIER_FLASH',
+    'AGY_LLM_GATEWAY_TIER_PRO',
+    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT',
+    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL',
+    'ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS'
+)
+foreach ($name in $EnvNames) {
+    [Environment]::SetEnvironmentVariable($name, $null, 'User')
+    Remove-Item -Path ("Env:" + $name) -ErrorAction SilentlyContinue
+}
+
+Remove-Item -LiteralPath (Join-Path (Join-Path $env:USERPROFILE '.config\\antigravity') 'device.json') -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $LocalBin -Force -ErrorAction SilentlyContinue
+Write-Host "[OK] Antigravity Enterprise Gateway configuration reverted cleanly." -ForegroundColor Green
+`;
+}
+
+function renderMacosMdmBundle(params: {
+  mode: 'mtls' | 'broker' | 'direct_paygo';
+  adminSettingsJson: string;
+  brokerUrl: string;
+  gatewayUrl: string;
+  setupBaseUrl: string;
+}): Omit<MdmBundleResponse, 'generatedAt'> {
+  const adminJsonSingleLineB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
+  const targetPath = MTLS_DEFAULT_PATHS.macos.adminSettingsPath;
+
+  const installScriptContent = `#!/usr/bin/env bash
+# Jamf Pro .pkg postinstall script — Antigravity MDM (${params.mode} mode, macOS)
+# Bash 3.2 portable. Writes root-owned 0644 admin_settings.json via install(1).
+set -euo pipefail
+
+TARGET_DIR="/Library/Application Support/Antigravity"
+TARGET_FILE="${targetPath}"
+TMP_FILE="$(mktemp)"
+trap 'rm -f "\${TMP_FILE}"' EXIT
+
+mkdir -p "\${TARGET_DIR}"
+printf '%s' '${adminJsonSingleLineB64}' | base64 -D > "\${TMP_FILE}"
+install -o root -g wheel -m 0644 "\${TMP_FILE}" "\${TARGET_FILE}"
+${
+  params.mode === 'mtls'
+    ? `
+mkdir -p "\${TARGET_DIR}/certs"
+chmod 0755 "\${TARGET_DIR}/certs"
+echo "[INFO] Deploy SCEP/Jamf client cert/key (0600) to \${TARGET_DIR}/certs/client.pem and client.key."
+`
+    : params.mode === 'broker'
+      ? `
+UNAME_M="$(uname -m)"
+case "\${UNAME_M}" in
+  arm64|aarch64) ARCH_NAME="arm64" ;;
+  *)             ARCH_NAME="amd64" ;;
+esac
+mkdir -p /usr/local/bin
+curl -fsSL "${params.setupBaseUrl}/binary/darwin/\${ARCH_NAME}" -o /usr/local/bin/agy-connect
+chmod 0755 /usr/local/bin/agy-connect
+echo "[OK] Installed /usr/local/bin/agy-connect for zero-key-exposure DPoP broker mode."
+`
+      : ''
+}
+echo "[OK] Deployed \${TARGET_FILE} (${params.mode})"
+`;
+
+  if (params.mode === 'broker') {
+    const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.antigravity.connect</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/agy-connect</string>
+    <string>serve</string>
+    <string>--port</string>
+    <string>8787</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+`;
+    return {
+      os: 'macos',
+      mode: params.mode,
+      adminSettingsJson: params.adminSettingsJson,
+      installScriptFilename: 'jamf_postinstall_antigravity_broker.sh',
+      installScriptContent,
+      detectOrServiceFilename: 'com.antigravity.connect.plist',
+      detectOrServiceContent: plist,
+      notes: [
+        'Deploy admin_settings.json to /Library/Application Support/Antigravity/admin_settings.json (root:wheel 0644).',
+        'Deploy com.antigravity.connect.plist to /Library/LaunchAgents/com.antigravity.connect.plist so agy-connect starts on user sign-in.',
+        `Users enroll once with \`agy-connect login --broker-url ${params.brokerUrl} --gateway-url ${params.gatewayUrl}\` to bind their macOS Keychain P-256 key; zero static API keys touch disk.`,
+      ],
+    };
+  }
+
+  const detectScript = `#!/usr/bin/env bash
+# Jamf Extension Attribute / Compliance Check — Antigravity (${params.mode})
+set -euo pipefail
+TARGET_FILE="${targetPath}"
+if [ -f "\${TARGET_FILE}" ]; then
+  echo "<result>Installed:${params.mode}</result>"
+else
+  echo "<result>Missing</result>"
+fi
+`;
+
+  return {
+    os: 'macos',
+    mode: params.mode,
+    adminSettingsJson: params.adminSettingsJson,
+    installScriptFilename: `jamf_postinstall_antigravity_${params.mode}.sh`,
+    installScriptContent,
+    detectOrServiceFilename: `jamf_detect_antigravity_${params.mode}.sh`,
+    detectOrServiceContent: detectScript,
+    notes:
+      params.mode === 'mtls'
+        ? [
+            'Package the postinstall script in a Jamf .pkg alongside your SCEP/ACME client certificate profile.',
+            'Antigravity reads /Library/Application Support/Antigravity/admin_settings.json (root-owned 0644) and presents the workstation certificate automatically.',
+            'Zero personal API keys are provisioned or stored on the Mac.',
+          ]
+        : [
+            'Deploys Direct Vertex AI PAYG admin_settings.json pinning gcpProjectId, gcpLocation, and licenseType=paygo.',
+            'Consumer personal Google login is disabled via authControls.disableConsumerLogin=true.',
+          ],
+  };
+}
+
+function renderWindowsMdmBundle(params: {
+  mode: 'mtls' | 'broker' | 'direct_paygo';
+  adminSettingsJson: string;
+  brokerUrl: string;
+  gatewayUrl: string;
+  setupBaseUrl: string;
+}): Omit<MdmBundleResponse, 'generatedAt'> {
+  const adminJsonB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
+  const targetPath = MTLS_DEFAULT_PATHS.windows.adminSettingsPath;
+
+  const installScriptContent = `# Microsoft Intune Win32 Install Script — Antigravity MDM (${params.mode} mode, Windows)
+$ErrorActionPreference = 'Stop'
+
+$TargetDir  = 'C:\\ProgramData\\Antigravity'
+$TargetFile = '${targetPath}'
+New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+
+$JsonBytes = [System.Convert]::FromBase64String('${adminJsonB64}')
+[System.IO.File]::WriteAllBytes($TargetFile, $JsonBytes)
+& icacls $TargetFile /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(R)' | Out-Null
+${
+  params.mode === 'mtls'
+    ? `
+$CertDir = Join-Path $TargetDir 'certs'
+New-Item -ItemType Directory -Path $CertDir -Force | Out-Null
+& icacls $CertDir /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(RX)' | Out-Null
+# SCEP Helper: deploy workstation client.pem + client.key via Intune SCEP/PKCS certificate profile into $CertDir.
+`
+    : params.mode === 'broker'
+      ? `
+$ArchName = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
+$BinDir   = Join-Path $TargetDir 'bin'
+$BinPath  = Join-Path $BinDir 'agy-connect.exe'
+New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+Invoke-WebRequest -UseBasicParsing -Uri ('${params.setupBaseUrl}/binary/windows/' + $ArchName) -OutFile $BinPath
+& icacls $BinPath /inheritance:r /grant:r 'SYSTEM:(F)' 'Administrators:(F)' 'Users:(RX)' | Out-Null
+`
+      : ''
+}
+Write-Host "[OK] Deployed $TargetFile (${params.mode})"
+`;
+
+  const detectScript = `# Microsoft Intune Win32 Detection Script — Antigravity (${params.mode})
+$TargetFile = '${targetPath}'
+if (Test-Path -LiteralPath $TargetFile) {
+    Write-Output "Detected: $TargetFile"
+    exit 0
+}
+exit 1
+`;
+
+  return {
+    os: 'windows',
+    mode: params.mode,
+    adminSettingsJson: params.adminSettingsJson,
+    installScriptFilename: `intune_install_antigravity_${params.mode}.ps1`,
+    installScriptContent,
+    detectOrServiceFilename: `intune_detect_antigravity_${params.mode}.ps1`,
+    detectOrServiceContent: detectScript,
+    notes:
+      params.mode === 'mtls'
+        ? [
+            'Package intune_install_antigravity_mtls.ps1 as an Intune Win32 (.intunewin) app running in SYSTEM context.',
+            'Enforces strict NTFS ACLs (SYSTEM:F, Administrators:F, Users:R) on C:\\ProgramData\\Antigravity\\admin_settings.json.',
+            'Pair with an Intune SCEP/PKCS device certificate profile exporting client.pem and client.key to C:\\ProgramData\\Antigravity\\certs.',
+          ]
+        : params.mode === 'broker'
+          ? [
+              'Deploys C:\\ProgramData\\Antigravity\\admin_settings.json pointing Antigravity to the local agy-connect DPoP broker at 127.0.0.1:8787.',
+              `Installs agy-connect.exe to C:\\ProgramData\\Antigravity\\bin\\agy-connect.exe; users enroll once via \`agy-connect.exe login --broker-url ${params.brokerUrl} --gateway-url ${params.gatewayUrl}\`.`,
+            ]
+          : [
+              'Deploys Direct Vertex AI PAYG admin_settings.json with strict NTFS ACLs and consumer login disabled.',
+            ],
+  };
+}
+
+function renderLinuxMdmBundle(params: {
+  mode: 'mtls' | 'broker' | 'direct_paygo';
+  adminSettingsJson: string;
+  brokerUrl: string;
+  gatewayUrl: string;
+  setupBaseUrl: string;
+}): Omit<MdmBundleResponse, 'generatedAt'> {
+  const adminJsonB64 = Buffer.from(params.adminSettingsJson, 'utf8').toString('base64');
+  const targetPath = MTLS_DEFAULT_PATHS.linux.adminSettingsPath;
+
+  const installScriptContent = `#!/usr/bin/env bash
+# Linux Enterprise MDM / Ansible Install Script — Antigravity (${params.mode} mode)
+# Bash 3.2 portable. Writes root-owned 0644 /etc/antigravity/admin_settings.json via install(1).
+set -euo pipefail
+
+TARGET_DIR="/etc/antigravity"
+TARGET_FILE="${targetPath}"
+TMP_FILE="$(mktemp)"
+trap 'rm -f "\${TMP_FILE}"' EXIT
+
+mkdir -p "\${TARGET_DIR}"
+printf '%s' '${adminJsonB64}' | base64 -d > "\${TMP_FILE}"
+install -o root -g root -m 0644 "\${TMP_FILE}" "\${TARGET_FILE}"
+${
+  params.mode === 'mtls'
+    ? `
+mkdir -p "\${TARGET_DIR}/certs"
+chmod 0755 "\${TARGET_DIR}/certs"
+echo "[INFO] Place workstation certificate/key in \${TARGET_DIR}/certs/client.pem and client.key."
+`
+    : params.mode === 'broker'
+      ? `
+UNAME_M="$(uname -m)"
+case "\${UNAME_M}" in
+  arm64|aarch64) ARCH_NAME="arm64" ;;
+  *)             ARCH_NAME="amd64" ;;
+esac
+curl -fsSL "${params.setupBaseUrl}/binary/linux/\${ARCH_NAME}" -o /usr/local/bin/agy-connect
+chmod 0755 /usr/local/bin/agy-connect
+echo "[OK] Installed /usr/local/bin/agy-connect"
+`
+      : ''
+}
+echo "[OK] Deployed \${TARGET_FILE} (${params.mode})"
+`;
+
+  if (params.mode === 'broker') {
+    const systemdUnit = `[Unit]
+Description=Antigravity Zero-Key-Exposure Local DPoP Broker (agy-connect)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/agy-connect serve --port 8787
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+`;
+    return {
+      os: 'linux',
+      mode: params.mode,
+      adminSettingsJson: params.adminSettingsJson,
+      installScriptFilename: 'install_antigravity_broker_linux.sh',
+      installScriptContent,
+      detectOrServiceFilename: 'agy-connect.service',
+      detectOrServiceContent: systemdUnit,
+      notes: [
+        'Run install_antigravity_broker_linux.sh as root (or via Ansible/Puppet/Chef) to install /etc/antigravity/admin_settings.json and /usr/local/bin/agy-connect.',
+        `Install agy-connect.service to /etc/systemd/user/agy-connect.service; users enroll once via \`agy-connect login --broker-url ${params.brokerUrl} --gateway-url ${params.gatewayUrl}\`.`,
+      ],
+    };
+  }
+
+  const verifyScript = `#!/usr/bin/env bash
+# Linux Compliance Verification Script — Antigravity (${params.mode})
+set -euo pipefail
+test -f "${targetPath}"
+echo "OK: ${targetPath} present (${params.mode})"
+`;
+
+  return {
+    os: 'linux',
+    mode: params.mode,
+    adminSettingsJson: params.adminSettingsJson,
+    installScriptFilename: `install_antigravity_${params.mode}_linux.sh`,
+    installScriptContent,
+    detectOrServiceFilename: `verify_antigravity_${params.mode}_linux.sh`,
+    detectOrServiceContent: verifyScript,
+    notes:
+      params.mode === 'mtls'
+        ? [
+            'Deploys /etc/antigravity/admin_settings.json (root:root 0644) configured for mTLS workstation certificate authentication.',
+            'Provision workstation client.pem and client.key to /etc/antigravity/certs via your Linux PKI/Vault agent.',
+          ]
+        : [
+            'Deploys Direct Vertex AI PAYG /etc/antigravity/admin_settings.json (root:root 0644) with consumer login disabled.',
+          ],
+  };
+}
+
+export function registerSetupRoutes(app: FastifyInstance, services: AppServices): void {
+  // 1. Hosted macOS / Linux 1-line installer (Bash 3.2 portable, strict ?code= injection guard)
+  app.get<{ Querystring: { code?: string } }>('/api/v1/setup/install.sh', async (req, reply) => {
+    const rawCode = req.query.code?.trim() ?? '';
+    if (rawCode && !BOOTSTRAP_CODE_REGEX.test(rawCode)) {
+      return reply.code(400).send({
+        error: 'Invalid bootstrap code format',
+        code: 'INVALID_BOOTSTRAP_CODE',
+      });
+    }
+
+    const opsSettings = await services.repo.getOpsSettings();
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    let script: string;
+    try {
+      script = renderInstallSh({
+        controlPlaneUrl: sanitizeSafeUrl(endpoints.controlPlaneHost),
+        gatewayUrl: sanitizeSafeUrl(endpoints.gatewayPublicHost),
+        brokerUrl: sanitizeSafeUrl(endpoints.brokerPublicUrl),
+        setupBaseUrl: sanitizeSafeUrl(endpoints.setupBaseUrl),
+        bootstrapCode: rawCode,
+      });
+    } catch (err) {
+      return reply.code(500).send({
+        error: `Configured host URL failed shell safety validation: ${err instanceof Error ? err.message : String(err)}`,
+        code: 'INVALID_HOST_URL',
+      });
+    }
+
+    reply.header('Cache-Control', 'no-store');
+    reply.type('text/x-shellscript; charset=utf-8');
+    return script;
+  });
+
+  // 2. Hosted Windows PowerShell 1-line installer (strict ?code= injection guard)
+  app.get<{ Querystring: { code?: string } }>('/api/v1/setup/install.ps1', async (req, reply) => {
+    const rawCode = req.query.code?.trim() ?? '';
+    if (rawCode && !BOOTSTRAP_CODE_REGEX.test(rawCode)) {
+      return reply.code(400).send({
+        error: 'Invalid bootstrap code format',
+        code: 'INVALID_BOOTSTRAP_CODE',
+      });
+    }
+
+    const opsSettings = await services.repo.getOpsSettings();
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    let script: string;
+    try {
+      script = renderInstallPs1({
+        controlPlaneUrl: sanitizeSafeUrl(endpoints.controlPlaneHost),
+        gatewayUrl: sanitizeSafeUrl(endpoints.gatewayPublicHost),
+        brokerUrl: sanitizeSafeUrl(endpoints.brokerPublicUrl),
+        setupBaseUrl: sanitizeSafeUrl(endpoints.setupBaseUrl),
+        bootstrapCode: rawCode,
+      });
+    } catch (err) {
+      return reply.code(500).send({
+        error: `Configured host URL failed script safety validation: ${err instanceof Error ? err.message : String(err)}`,
+        code: 'INVALID_HOST_URL',
+      });
+    }
+
+    reply.header('Cache-Control', 'no-store');
+    reply.type('text/plain; charset=utf-8');
+    return script;
+  });
+
+  // 3. Hosted 1-command clean revert script (macOS / Linux)
+  app.get('/api/v1/setup/uninstall.sh', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    reply.type('text/x-shellscript; charset=utf-8');
+    return renderUninstallSh();
+  });
+
+  // 4. Hosted 1-command clean revert script (Windows PowerShell)
+  app.get('/api/v1/setup/uninstall.ps1', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    reply.type('text/plain; charset=utf-8');
+    return renderUninstallPs1();
+  });
+
+  // 5. SHA-256 Checksums for agy-connect binaries
+  app.get('/api/v1/setup/checksums.txt', async (_req, reply) => {
+    const downloadsDir = path.resolve(services.config.clientDownloadsDir);
+    for (const candidate of ['checksums.txt', 'SHA256SUMS']) {
+      const candidatePath = path.resolve(downloadsDir, candidate);
+      if (
+        candidatePath.startsWith(downloadsDir + path.sep) &&
+        fs.existsSync(candidatePath) &&
+        fs.statSync(candidatePath).isFile()
+      ) {
+        reply.header('Cache-Control', 'public, max-age=60');
+        reply.type('text/plain; charset=utf-8');
+        return fs.readFileSync(candidatePath, 'utf8');
+      }
+    }
+
+    // Fallback: compute SHA-256 dynamically for any allowlisted binaries present on disk
+    const lines: string[] = [];
+    for (const filename of Object.values(BINARY_ALLOWLIST)) {
+      const binPath = path.resolve(downloadsDir, filename);
+      if (
+        binPath.startsWith(downloadsDir + path.sep) &&
+        fs.existsSync(binPath) &&
+        fs.statSync(binPath).isFile()
+      ) {
+        const digest = crypto
+          .createHash('sha256')
+          .update(fs.readFileSync(binPath))
+          .digest('hex');
+        lines.push(`${digest}  ${filename}`);
+      }
+    }
+    if (lines.length === 0) {
+      return reply.code(404).send({
+        error: 'Client binary checksums are not available on this server',
+        code: 'CHECKSUMS_NOT_FOUND',
+      });
+    }
+
+    reply.header('Cache-Control', 'public, max-age=60');
+    reply.type('text/plain; charset=utf-8');
+    return `${lines.join('\n')}\n`;
+  });
+
+  // 6. Cross-OS agy-connect binary download (strict allowlist + path containment)
+  app.get<{ Params: { os: string; arch: string } }>(
+    '/api/v1/setup/binary/:os/:arch',
+    async (req, reply) => {
+      const osKey = req.params.os.trim().toLowerCase();
+      const archKey = req.params.arch.trim().toLowerCase();
+      const filename = BINARY_ALLOWLIST[`${osKey}:${archKey}`];
+      if (!filename) {
+        return reply.code(400).send({
+          error: `Unsupported platform '${osKey}/${archKey}'. Allowed: darwin/linux/windows on arm64/amd64.`,
+          code: 'UNSUPPORTED_PLATFORM',
+        });
+      }
+
+      const downloadsDir = path.resolve(services.config.clientDownloadsDir);
+      const filePath = path.resolve(downloadsDir, filename);
+      if (!filePath.startsWith(downloadsDir + path.sep)) {
+        return reply.code(400).send({
+          error: 'Invalid download path',
+          code: 'INVALID_PATH',
+        });
+      }
+
+      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        return reply.code(404).send({
+          error: `Prebuilt binary '${filename}' is not installed on this server`,
+          code: 'BINARY_NOT_FOUND',
+        });
+      }
+
+      reply.header('Content-Disposition', `attachment; filename="${filename}"`);
+      reply.header('Cache-Control', 'public, max-age=300');
+      reply.type('application/octet-stream');
+      return reply.send(fs.createReadStream(filePath));
+    },
+  );
+
+  // 7. Turnkey MDM Bundle Generator (macOS Jamf / Windows Intune / Linux systemd)
+  app.get<{
+    Params: { os: string };
+    Querystring: {
+      mode?: string;
+      buId?: string;
+      teamId?: string;
+      gcpProjectId?: string;
+      gcpLocation?: string;
+      wifProvider?: string;
+      certPath?: string;
+      keyPath?: string;
+      caCertPath?: string;
+      routeWebFetch?: string;
+    };
+  }>('/api/v1/ops/mdm-bundle/:os', async (req, reply) => {
+    const parsedOs = WorkstationOsSchema.safeParse(req.params.os.trim().toLowerCase());
+    if (!parsedOs.success) {
+      return reply.code(400).send({
+        error: "OS must be 'macos', 'windows', or 'linux'",
+        code: 'INVALID_OS',
+      });
+    }
+    const os: WorkstationOs = parsedOs.data;
+
+    const rawMode = (req.query.mode ?? 'mtls').trim().toLowerCase();
+    if (rawMode !== 'mtls' && rawMode !== 'broker' && rawMode !== 'direct_paygo') {
+      return reply.code(400).send({
+        error: "Mode must be 'mtls', 'broker', or 'direct_paygo'",
+        code: 'INVALID_MODE',
+      });
+    }
+    const mode: 'mtls' | 'broker' | 'direct_paygo' = rawMode;
+
+    const [opsSettings, models, orgs] = await Promise.all([
+      services.repo.getOpsSettings(),
+      services.repo.listModels(),
+      services.repo.listOrganizations(),
+    ]);
+
+    const authUser = getAuthenticatedUser(req);
+    let reqTeamId = req.query.teamId?.trim() || '';
+    let reqBuId = req.query.buId?.trim() || '';
+
+    // Enforce RBAC scope isolation for team_manager and bu_admin
+    if (authUser?.role === 'team_manager') {
+      reqTeamId = authUser.teamId;
+      reqBuId = authUser.buId;
+    } else if (authUser?.role === 'bu_admin') {
+      if (reqBuId && reqBuId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only generate MDM bundles scoped to their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      reqBuId = authUser.buId;
+    }
+
+    const scopedTeam = reqTeamId ? await services.repo.getTeam(reqTeamId) : null;
+    if (reqTeamId && !scopedTeam) {
+      return reply.code(404).send({
+        error: `Team '${reqTeamId}' not found`,
+        code: 'TEAM_NOT_FOUND',
+      });
+    }
+    if (authUser?.role === 'bu_admin' && scopedTeam && scopedTeam.buId !== authUser.buId) {
+      return reply.code(403).send({
+        error: 'BU admins can only scope MDM bundles to teams within their own business unit',
+        code: 'FORBIDDEN_BU_SCOPE',
+      });
+    }
+
+    const resolvedBuId = scopedTeam?.buId ?? reqBuId;
+    const scopedBu = resolvedBuId ? await services.repo.getBusinessUnit(resolvedBuId) : null;
+    if (reqBuId && !scopedBu) {
+      return reply.code(404).send({
+        error: `Business unit '${reqBuId}' not found`,
+        code: 'BU_NOT_FOUND',
+      });
+    }
+    const resolvedOrgId = scopedTeam?.orgId ?? scopedBu?.orgId ?? orgs[0]?.orgId ?? '';
+
+    let adminSettingsObj: Record<string, unknown>;
+    if (mode === 'direct_paygo') {
+      const parsedPaygo = parseOrReply(DirectPaygoMdmQuerySchema, req.query ?? {}, reply);
+      if (!parsedPaygo) return;
+      const resolvedProject =
+        parsedPaygo.gcpProjectId?.trim() || resolveDeploymentGcpProjectId(services);
+      if (!resolvedProject) {
+        return reply.code(400).send({
+          error:
+            'gcpProjectId is required for direct_paygo MDM bundles (Antigravity pins gcpProjectId, gcpLocation, and licenseType together).',
+          code: 'MISSING_GCP_PROJECT_ID',
+        });
+      }
+      const wifProvider = parsedPaygo.wifProvider?.trim() || '';
+      adminSettingsObj = {
+        gateway: { enabled: false },
+        authControls: {
+          disableConsumerLogin: true,
+          ...(wifProvider ? { wifProvider } : {}),
+          gcpProjectId: resolvedProject,
+          gcpLocation: parsedPaygo.gcpLocation,
+          licenseType: 'paygo',
+        },
+      };
+    } else {
+      const [orgPolicy, buPolicy, teamPolicy] = await Promise.all([
+        resolvedOrgId ? services.repo.getBudgetPolicy('org', resolvedOrgId) : Promise.resolve(null),
+        scopedBu ? services.repo.getBudgetPolicy('bu', scopedBu.buId) : Promise.resolve(null),
+        scopedTeam ? services.repo.getBudgetPolicy('team', scopedTeam.teamId) : Promise.resolve(null),
+      ]);
+
+      const effectiveAllowed = computeEffectiveAllowedModelSet([
+        orgPolicy?.allowedModelIds,
+        buPolicy?.allowedModelIds,
+        teamPolicy?.allowedModelIds,
+      ]);
+
+      const enabledModels = models.filter(
+        (m) =>
+          m.enabled &&
+          (effectiveAllowed === null || effectiveAllowed.has(resolveModelAlias(m.modelId))),
+      );
+      const defaultFlash =
+        enabledModels.find((m) => m.modelId === 'gemini-4-hydrogen') ??
+        enabledModels.find((m) => m.tier === 'flash') ??
+        enabledModels[0];
+
+      const flashTier = enabledModels.filter((m) => m.tier === 'flash').map((m) => m.modelId);
+      const explicitFlashLite = enabledModels
+        .filter((m) => m.tier === 'flash_lite')
+        .map((m) => m.modelId);
+      const flashLiteTier =
+        explicitFlashLite.length > 0
+          ? explicitFlashLite
+          : enabledModels.some((m) => m.modelId === 'gemini-4-hydrogen')
+            ? ['gemini-4-hydrogen']
+            : flashTier.slice(0, 1);
+      const proTier = enabledModels
+        .filter((m) => m.tier === 'pro' || m.tier === 'frontier')
+        .map((m) => m.modelId);
+
+      const modelList = enabledModels.map((m) => {
+        const item: Record<string, unknown> = {
+          modelId: m.modelId,
+          displayName: m.displayName,
+          provider: mapMdmProvider(m.provider),
+        };
+        if (m.tier !== 'flash_lite') {
+          item.supportsThinking = true;
+        }
+        if (m.provider === 'anthropic') {
+          item.supportsThoughtCirculation = true;
+        }
+        return item;
+      });
+
+      const routeWebFetchParam = req.query.routeWebFetch?.trim().toLowerCase();
+      const explicitRouteWebFetch =
+        routeWebFetchParam === 'true' ? true : routeWebFetchParam === 'false' ? false : undefined;
+      const scopeHeader = scopedTeam
+        ? `team:${scopedTeam.teamId}`
+        : scopedBu
+          ? `bu:${scopedBu.buId}`
+          : null;
+
+      let gatewayConfig: Record<string, unknown>;
+      let resolvedCaCertPath = services.config.corpCaCertPath.trim();
+
+      if (mode === 'mtls') {
+        const mtlsQuery = parseOrReply(
+          MtlsMdmQuerySchema,
+          { ...req.query, os },
+          reply,
+        );
+        if (!mtlsQuery) return;
+        const defaults = MTLS_DEFAULT_PATHS[os];
+        const certPath = mtlsQuery.certPath?.trim() || defaults.certPath;
+        const keyPath = mtlsQuery.keyPath?.trim() || defaults.keyPath;
+        const isDefaultLinuxCa = resolvedCaCertPath === '/etc/antigravity/corp-ca.pem';
+        resolvedCaCertPath =
+          mtlsQuery.caCertPath !== undefined
+            ? mtlsQuery.caCertPath.trim()
+            : !resolvedCaCertPath
+              ? ''
+              : isDefaultLinuxCa && os !== 'linux'
+                ? defaults.caCertPath
+                : resolvedCaCertPath;
+
+        gatewayConfig = {
+          enabled: true,
+          url: opsSettings.gatewayPublicHost,
+          wireProtocol: 'genai',
+          apiKey: 'mtls-workstation-managed',
+          clientCertPath: certPath,
+          clientKeyPath: keyPath,
+          routeWebFetch: explicitRouteWebFetch ?? true,
+          customHeaders: {
+            'X-Enterprise-Deployment': 'mtls-workstation-cert',
+            ...(scopeHeader ? { 'X-Enterprise-Scope': scopeHeader } : {}),
+          },
+        };
+      } else {
+        resolvedCaCertPath = '';
+        gatewayConfig = {
+          enabled: true,
+          url: 'http://127.0.0.1:8787',
+          wireProtocol: 'genai',
+          apiKey: 'agy-connect-local-broker',
+          routeWebFetch: explicitRouteWebFetch ?? false,
+          customHeaders: {
+            'X-Enterprise-Deployment': 'zero-exposure-dpop-broker',
+            ...(scopeHeader ? { 'X-Enterprise-Scope': scopeHeader } : {}),
+          },
+        };
+      }
+
+      adminSettingsObj = {
+        ...(resolvedCaCertPath ? { caCertPath: resolvedCaCertPath } : {}),
+        gateway: gatewayConfig,
+        models: {
+          defaultModelId: defaultFlash?.modelId ?? 'gemini-4-hydrogen',
+          list: modelList,
+          tiers: {
+            flashLite: flashLiteTier,
+            flash: flashTier,
+            pro: proTier,
+          },
+        },
+        authControls: {
+          disableConsumerLogin: true,
+        },
+      };
+    }
+
+    const adminSettingsJson = `${JSON.stringify(adminSettingsObj, null, 2)}\n`;
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    let safeBrokerUrl: string;
+    let safeGatewayUrl: string;
+    let safeSetupBaseUrl: string;
+    try {
+      safeBrokerUrl = sanitizeSafeUrl(endpoints.brokerPublicUrl);
+      safeGatewayUrl = sanitizeSafeUrl(endpoints.gatewayPublicHost);
+      safeSetupBaseUrl = sanitizeSafeUrl(endpoints.setupBaseUrl);
+    } catch (err) {
+      return reply.code(500).send({
+        error: `Configured host URL failed safety validation: ${err instanceof Error ? err.message : String(err)}`,
+        code: 'INVALID_HOST_URL',
+      });
+    }
+
+    const bundleCore =
+      os === 'macos'
+        ? renderMacosMdmBundle({
+            mode,
+            adminSettingsJson,
+            brokerUrl: safeBrokerUrl,
+            gatewayUrl: safeGatewayUrl,
+            setupBaseUrl: safeSetupBaseUrl,
+          })
+        : os === 'windows'
+          ? renderWindowsMdmBundle({
+              mode,
+              adminSettingsJson,
+              brokerUrl: safeBrokerUrl,
+              gatewayUrl: safeGatewayUrl,
+              setupBaseUrl: safeSetupBaseUrl,
+            })
+          : renderLinuxMdmBundle({
+              mode,
+              adminSettingsJson,
+              brokerUrl: safeBrokerUrl,
+              gatewayUrl: safeGatewayUrl,
+              setupBaseUrl: safeSetupBaseUrl,
+            });
+
+    const response: MdmBundleResponse = {
+      ...bundleCore,
+      generatedAt: new Date().toISOString(),
+    };
+    return response;
+  });
+}

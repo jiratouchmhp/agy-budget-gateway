@@ -1,5 +1,6 @@
 """
-LiteLLM OSS Custom Auth Handler for Enterprise Workstation mTLS Certificates.
+LiteLLM OSS Custom Auth Handler for Enterprise Workstation mTLS Certificates
+and Zero-Exposure ES256 + RFC 9449 DPoP Broker Access Tokens (`agy_bt_...`).
 
 Wired in `gateway/config.yaml` via:
   general_settings:
@@ -8,26 +9,21 @@ Wired in `gateway/config.yaml` via:
       mode: "auto"
 
 How it works (zero static API keys, zero Google login on developer laptops):
-1. Corporate MDM pushes a device-bound X.509 client certificate + private key and
-   Antigravity `admin_settings.json` with `clientCertPath`, `clientKeyPath`, and
-   non-secret sentinel `apiKey: "mtls-workstation-managed"`.
-2. GCP Application Load Balancer (External or Internal) terminates mTLS against
-   Certificate Manager `TrustConfig` (`REJECT_INVALID`), strips any client-supplied
-   spoof headers (`replace = true`), and injects:
-     - X-Client-Cert-Present
-     - X-Client-Cert-Chain-Verified
-     - X-Client-Cert-Leaf (RFC 9440 `:base64-der:`)
-     - X-Client-Cert-Subject-DN
-     - X-Client-Cert-URI-SANs
-     - X-Client-Cert-SHA256-Fingerprint
-     - X-AGY-LB-Edge-Secret (shared secret from Secret Manager)
-3. This module validates `MTLS_TRUST_PROXY_HEADERS=true` + constant-time
-   `X-AGY-LB-Edge-Secret`, extracts the corporate email from the verified leaf
-   certificate SAN (`rfc822Name` -> `URI mailto:` -> `Subject emailAddress/CN`),
-   resolves `{org_id, bu_id, team_id, user_id, status}` from Redis
-   `agy:user_email:<email>`, and returns `UserAPIKeyAuth` so `callbacks.py`
-   enforces all 5 hierarchical budget scopes + 90% auto-downgrade + Model Armor.
-4. Standard LiteLLM virtual keys (`sk-...`, e.g., Phase 1 testing when enabled,
+1. Corporate MDM Workstation mTLS (`mtls-workstation-managed`):
+   GCP Application Load Balancer terminates mTLS against Certificate Manager
+   `TrustConfig` (`REJECT_INVALID`), strips spoof headers, and injects
+   `X-Client-Cert-*` + `X-AGY-LB-Edge-Secret`. This handler validates the edge
+   secret and verified leaf SAN/DN email against Redis `agy:user_email:<email>`.
+2. Zero-Exposure Broker / Citizen DPoP Auth (`agy_bt_<es256-jwt>` + `DPoP` header):
+   Verifies short-lived ES256 device-bound access tokens against Control Plane
+   JWKS (`agy:broker:jwks`, 60s cache + 1x cache-miss reload + optional
+   `BROKER_JWKS_JSON` fallback), validates per-request RFC 9449 ES256 DPoP
+   proof (`typ=dpop+jwt`, `cnf.jkt` RFC 7638 thumbprint match, `htm`, `htu` path,
+   `ath`, `iat` +-120s, Redis `SET NX EX 180` anti-replay), checks instant Redis
+   device revocation (`agy:revoked:device:<did>`), live user status/cohort expiry/
+   velocity limits (`agy:user_id:<sub>`), and optional strict Antigravity client
+   enforcement (`agy:ops:settings.enforce_antigravity_client_only`).
+3. Standard LiteLLM virtual keys (`sk-...`, e.g., Phase 1 testing when enabled,
    Phase 2 loopback keys, or Control Plane model probes) raise `ValueError`,
    telling LiteLLM `mode: "auto"` to fall back cleanly to built-in virtual key auth.
 """
@@ -36,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import datetime as dt
 import hashlib
 import hmac
 import json
@@ -45,6 +42,7 @@ import re
 import tempfile
 import time
 from typing import Any, Dict, Mapping, Optional, Tuple
+from urllib.parse import urlparse
 
 logger = logging.getLogger("agy.gateway.custom_auth")
 
@@ -55,11 +53,16 @@ except ImportError:  # pragma: no cover
 
 try:
     from cryptography import x509
+    from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, utils as asym_utils
     from cryptography.x509.oid import ExtensionOID, NameOID
 except ImportError:  # pragma: no cover
     x509 = None  # type: ignore[assignment]
+    InvalidSignature = Exception  # type: ignore[assignment,misc]
     hashes = None  # type: ignore[assignment]
+    ec = None  # type: ignore[assignment]
+    asym_utils = None  # type: ignore[assignment]
     ExtensionOID = None  # type: ignore[assignment]
     NameOID = None  # type: ignore[assignment]
 
@@ -99,6 +102,31 @@ except ImportError:  # pragma: no cover - local unit-test fallback outside LiteL
 
 
 MTLS_SENTINEL_API_KEY = "mtls-workstation-managed"
+BROKER_TOKEN_PREFIX = "agy_bt_"
+BROKER_TOKEN_ISSUER = "agy-control-plane"
+BROKER_TOKEN_AUDIENCE = "agy-gateway"
+BROKER_JWKS_REDIS_KEY = "agy:broker:jwks"
+
+DPOP_HEADER = "dpop"
+DPOP_CLOCK_SKEW_SEC = 120
+DPOP_JTI_TTL_SEC = 180
+TOKEN_EXP_CLOCK_SKEW_SEC = 10
+MAX_TOKEN_LIFETIME_SEC = 3660
+
+ANTIGRAVITY_ALLOWED_PATH_PREFIXES: Tuple[str, ...] = (
+    "/v1beta/",
+    "/v1beta1/",
+    "/v1internal:",
+    "/agy-otel/",
+    "/models",
+)
+ANTIGRAVITY_CLIENT_INDICATORS: Tuple[str, ...] = (
+    "antigravity",
+    "agy",
+    "jetski",
+    "google-genai",
+    "gl-go",
+)
 
 EDGE_SECRET_HEADER = "x-agy-lb-edge-secret"
 CERT_PRESENT_HEADER = "x-client-cert-present"
@@ -108,15 +136,21 @@ CERT_SUBJECT_DN_HEADER = "x-client-cert-subject-dn"
 CERT_URI_SANS_HEADER = "x-client-cert-uri-sans"
 CERT_FINGERPRINT_HEADER = "x-client-cert-sha256-fingerprint"
 
+_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _EMAIL_RE = re.compile(r"^[^\s@,;\"'<>]+@[^\s@,;\"'<>]+\.[^\s@,;\"'<>]+$")
 _DN_ATTR_RE = re.compile(
     r"(?:^|[,/])\s*(emailAddress|E|CN)\s*=\s*([^,/]+)",
     re.IGNORECASE,
 )
 
-# Short in-process cache for Redis `agy:user_email:<email>` lookups (5s TTL)
+# Short in-process caches
 _IDENTITY_CACHE_TTL_SEC = float(os.getenv("MTLS_IDENTITY_CACHE_TTL_SEC", "5"))
+_JWKS_CACHE_TTL_SEC = float(os.getenv("BROKER_JWKS_CACHE_TTL_SEC", "60"))
+_OPS_SETTINGS_CACHE_TTL_SEC = float(os.getenv("BROKER_OPS_SETTINGS_CACHE_TTL_SEC", "15"))
+
 _identity_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
+_jwks_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+_enforce_client_cache: Optional[Tuple[float, bool]] = None
 _redis_client: Any = None
 _redis_lock = asyncio.Lock()
 _temp_ca_path: Optional[str] = None
@@ -124,8 +158,10 @@ _temp_ca_path: Optional[str] = None
 
 def _reset_caches_for_tests(redis_override: Any = None) -> None:
     """Reset module caches (and optionally inject a mock async Redis client) for unit tests."""
-    global _redis_client
+    global _redis_client, _jwks_cache, _enforce_client_cache
     _identity_cache.clear()
+    _jwks_cache = None
+    _enforce_client_cache = None
     _redis_client = redis_override
 
 
@@ -290,14 +326,14 @@ async def _get_redis() -> Any:
         return _redis_client
 
 
-async def _lookup_user_by_email(email: str) -> Optional[Dict[str, Any]]:
+async def _lookup_redis_user_json(redis_key: str) -> Optional[Dict[str, Any]]:
     now = time.monotonic()
-    cached = _identity_cache.get(email)
+    cached = _identity_cache.get(redis_key)
     if cached is not None and (now - cached[0]) < _IDENTITY_CACHE_TTL_SEC:
         return cached[1]
 
     r = await _get_redis()
-    raw = await r.get(f"agy:user_email:{email}")
+    raw = await r.get(redis_key)
     record: Optional[Dict[str, Any]] = None
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8", errors="replace")
@@ -308,19 +344,705 @@ async def _lookup_user_by_email(email: str) -> Optional[Dict[str, Any]]:
     elif isinstance(raw, dict):
         record = raw
 
-    _identity_cache[email] = (now, record)
+    _identity_cache[redis_key] = (now, record)
     return record
+
+
+async def _lookup_user_by_email(email: str) -> Optional[Dict[str, Any]]:
+    return await _lookup_redis_user_json(f"agy:user_email:{email}")
+
+
+async def _lookup_user_by_id(user_id: str) -> Optional[Dict[str, Any]]:
+    return await _lookup_redis_user_json(f"agy:user_id:{user_id}")
+
+
+def _opt_positive_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        n = int(val)
+        return n if n > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_numeric_timestamp(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _parse_cohort_expiry_epoch(raw: Any) -> Optional[float]:
+    """Parse unix seconds, unix ms, or ISO-8601 string into unix epoch seconds."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        v = float(raw)
+        if v <= 0:
+            return None
+        return v / 1000.0 if v > 1e12 else v
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        v = float(s)
+        if v <= 0:
+            return None
+        return v / 1000.0 if v > 1e12 else v
+    except ValueError:
+        pass
+    try:
+        parsed_dt = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
+        return parsed_dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(segment: str) -> bytes:
+    if not isinstance(segment, str) or not segment or not _BASE64URL_RE.match(segment):
+        raise ValueError("Invalid base64url segment")
+    pad = (-len(segment)) % 4
+    return base64.urlsafe_b64decode(segment + ("=" * pad))
+
+
+def validate_p256_public_jwk(raw: Any) -> Tuple[Dict[str, str], Any]:
+    """
+    Validate an EC P-256 public JWK (strictly rejecting private parameter `d`)
+    and construct its `cryptography` `EllipticCurvePublicKey`.
+    """
+    if ec is None or hashes is None or asym_utils is None:
+        raise RuntimeError("cryptography package is required for ES256 DPoP verification")
+    if not isinstance(raw, Mapping):
+        raise ValueError("JWK must be a JSON object")
+    if "d" in raw and raw.get("d") is not None:
+        raise ValueError("Private key parameter 'd' is forbidden in public JWK")
+    if raw.get("kty") != "EC" or raw.get("crv") != "P-256":
+        raise ValueError("JWK must use kty='EC' and crv='P-256'")
+    x = raw.get("x")
+    y = raw.get("y")
+    if not isinstance(x, str) or not isinstance(y, str):
+        raise ValueError("JWK x and y coordinates must be base64url strings")
+    x_bytes = _b64url_decode(x)
+    y_bytes = _b64url_decode(y)
+    if len(x_bytes) != 32 or len(y_bytes) != 32:
+        raise ValueError("P-256 JWK x and y coordinates must decode to exactly 32 bytes")
+    x_int = int.from_bytes(x_bytes, "big")
+    y_int = int.from_bytes(y_bytes, "big")
+    pub_key = ec.EllipticCurvePublicNumbers(x_int, y_int, ec.SECP256R1()).public_key()
+    return {"kty": "EC", "crv": "P-256", "x": x, "y": y}, pub_key
+
+
+def compute_jwk_thumbprint(jwk: Mapping[str, Any]) -> str:
+    """
+    Compute RFC 7638 SHA-256 JWK thumbprint for a P-256 EC public key:
+      base64url(SHA-256('{"crv":"P-256","kty":"EC","x":"<x>","y":"<y>"}'))
+    """
+    normalized, _ = validate_p256_public_jwk(jwk)
+    canonical = json.dumps(
+        {
+            "crv": normalized["crv"],
+            "kty": normalized["kty"],
+            "x": normalized["x"],
+            "y": normalized["y"],
+        },
+        separators=(",", ":"),
+    )
+    return _b64url_encode(hashlib.sha256(canonical.encode("utf-8")).digest())
+
+
+def _parse_jws_parts(compact_jws: str) -> Tuple[str, str, bytes, Dict[str, Any], Dict[str, Any]]:
+    if not isinstance(compact_jws, str) or not compact_jws.strip():
+        raise ValueError("Empty JWS")
+    parts = compact_jws.strip().split(".")
+    if len(parts) != 3 or any(not p for p in parts):
+        raise ValueError("JWS must have exactly 3 dot-separated segments")
+    header_b64, payload_b64, sig_b64 = parts
+    header_bytes = _b64url_decode(header_b64)
+    payload_bytes = _b64url_decode(payload_b64)
+    sig_bytes = _b64url_decode(sig_b64)
+    header = json.loads(header_bytes.decode("utf-8"))
+    payload = json.loads(payload_bytes.decode("utf-8"))
+    if not isinstance(header, dict) or not isinstance(payload, dict):
+        raise ValueError("JWS header and payload must be JSON objects")
+    return header_b64, payload_b64, sig_bytes, header, payload
+
+
+def verify_es256_jws(compact_jws: str, public_key: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Verify an ES256 compact JWS using pure `cryptography` (converting IEEE P1363
+    64-byte `r || s` signature to ASN.1 DER via `encode_dss_signature`).
+    """
+    if ec is None or hashes is None or asym_utils is None:
+        raise RuntimeError("cryptography package is required for ES256 JWS verification")
+    header_b64, payload_b64, sig_bytes, header, payload = _parse_jws_parts(compact_jws)
+    if header.get("alg") != "ES256":
+        raise ValueError("JWS alg must be ES256")
+    if len(sig_bytes) != 64:
+        raise ValueError("ES256 signature must be exactly 64 bytes (IEEE P1363 r||s)")
+    r = int.from_bytes(sig_bytes[:32], "big")
+    s = int.from_bytes(sig_bytes[32:], "big")
+    if r <= 0 or s <= 0:
+        raise ValueError("Invalid ES256 signature components")
+    der_sig = asym_utils.encode_dss_signature(r, s)
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    try:
+        public_key.verify(der_sig, signing_input, ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature as exc:
+        raise ValueError("ES256 signature verification failed") from exc
+    return header, payload
+
+
+def _parse_jwks_payload(raw_jwks: Any) -> Dict[str, Any]:
+    if isinstance(raw_jwks, bytes):
+        raw_jwks = raw_jwks.decode("utf-8", errors="replace")
+    if isinstance(raw_jwks, str):
+        parsed = json.loads(raw_jwks)
+    elif isinstance(raw_jwks, Mapping):
+        parsed = dict(raw_jwks)
+    else:
+        return {}
+
+    keys_list = parsed.get("keys") if isinstance(parsed, Mapping) else None
+    if not isinstance(keys_list, list):
+        return {}
+
+    keys_by_kid: Dict[str, Any] = {}
+    for entry in keys_list:
+        if not isinstance(entry, Mapping):
+            continue
+        kid = entry.get("kid")
+        if not isinstance(kid, str) or not kid.strip():
+            continue
+        alg = entry.get("alg")
+        if alg is not None and alg != "" and alg != "ES256":
+            continue
+        use = entry.get("use")
+        if use is not None and use != "" and use != "sig":
+            continue
+        try:
+            _, pub_key = validate_p256_public_jwk(entry)
+            keys_by_kid[kid.strip()] = pub_key
+        except Exception as exc:
+            logger.warning("Skipping invalid JWKS entry for kid '%s': %s", kid, exc)
+    return keys_by_kid
+
+
+async def _load_broker_jwks(*, force_refresh: bool = False) -> Dict[str, Any]:
+    """Fetch and cache Control Plane ES256 public JWKS from Redis (60s TTL) or `BROKER_JWKS_JSON`."""
+    global _jwks_cache
+    now_mono = time.monotonic()
+    if (
+        not force_refresh
+        and _jwks_cache is not None
+        and (now_mono - _jwks_cache[0]) < _JWKS_CACHE_TTL_SEC
+    ):
+        return _jwks_cache[1]
+
+    env_jwks = (os.getenv("BROKER_JWKS_JSON") or "").strip()
+    raw_jwks: Any = None
+    redis_err: Optional[Exception] = None
+    try:
+        r = await _get_redis()
+        raw_jwks = await r.get(BROKER_JWKS_REDIS_KEY)
+    except Exception as exc:
+        redis_err = exc
+
+    if raw_jwks is None or (isinstance(raw_jwks, (str, bytes)) and not raw_jwks.strip()):
+        if env_jwks:
+            raw_jwks = env_jwks
+        elif redis_err is not None:
+            logger.exception("Redis JWKS lookup failed (%s): %s", BROKER_JWKS_REDIS_KEY, redis_err)
+            raise ProxyException(
+                message="Broker JWKS store is temporarily unavailable (fail-closed).",
+                type="service_unavailable",
+                code=503,
+            ) from redis_err
+
+    keys_by_kid: Dict[str, Any] = {}
+    if raw_jwks is not None:
+        try:
+            keys_by_kid = _parse_jwks_payload(raw_jwks)
+        except Exception as exc:
+            logger.warning("Failed to parse broker JWKS payload: %s", exc)
+            keys_by_kid = {}
+
+    _jwks_cache = (now_mono, keys_by_kid)
+    return keys_by_kid
+
+
+async def _get_broker_signing_key(kid: str) -> Any:
+    """Resolve ES256 public key for `kid`, with instant 1x cache-miss reload on unknown `kid`."""
+    keys_by_kid = await _load_broker_jwks(force_refresh=False)
+    pub_key = keys_by_kid.get(kid)
+    if pub_key is not None:
+        return pub_key
+    # Instant 1x cache-miss reload for seamless Control Plane key rotation
+    keys_by_kid = await _load_broker_jwks(force_refresh=True)
+    return keys_by_kid.get(kid)
+
+
+def _normalize_url_path(path: str) -> str:
+    cleaned = (path or "").strip()
+    if not cleaned:
+        return "/"
+    if not cleaned.startswith("/"):
+        cleaned = "/" + cleaned
+    return cleaned.rstrip("/") if len(cleaned) > 1 else cleaned
+
+
+def _extract_request_path(request: Any) -> Optional[str]:
+    raw_url = getattr(request, "url", None)
+    if raw_url is not None:
+        path_attr = getattr(raw_url, "path", None)
+        if isinstance(path_attr, str) and path_attr.strip():
+            return _normalize_url_path(path_attr)
+        raw_str = str(raw_url).strip()
+        if raw_str:
+            return _normalize_url_path(urlparse(raw_str).path)
+    raw_path = getattr(request, "path", None)
+    if isinstance(raw_path, str) and raw_path.strip():
+        return _normalize_url_path(urlparse(raw_path.strip()).path)
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, Mapping):
+        scope_path = scope.get("path")
+        if isinstance(scope_path, str) and scope_path.strip():
+            return _normalize_url_path(scope_path)
+    return None
+
+
+async def _is_strict_antigravity_client_enforced(r: Any) -> bool:
+    """Read `agy:ops:settings.enforce_antigravity_client_only` from Redis (15s TTL cache)."""
+    global _enforce_client_cache
+    now_mono = time.monotonic()
+    if (
+        _enforce_client_cache is not None
+        and (now_mono - _enforce_client_cache[0]) < _OPS_SETTINGS_CACHE_TTL_SEC
+    ):
+        return _enforce_client_cache[1]
+
+    enforced = False
+    if hasattr(r, "hget"):
+        try:
+            raw_val = await r.hget("agy:ops:settings", "enforce_antigravity_client_only")
+            if isinstance(raw_val, bytes):
+                raw_val = raw_val.decode("utf-8", errors="replace")
+            enforced = str(raw_val or "").strip().lower() == "true"
+        except Exception as exc:
+            logger.warning("Failed to read agy:ops:settings.enforce_antigravity_client_only: %s", exc)
+            enforced = False
+
+    _enforce_client_cache = (now_mono, enforced)
+    return enforced
+
+
+async def _authenticate_dpop_broker_token(
+    request: Any,
+    headers: Dict[str, str],
+    token: str,
+) -> UserAPIKeyAuth:
+    """
+    Authenticate a Zero-Exposure ES256 Broker Access Token (`agy_bt_<jwt>`) paired
+    with a mandatory per-request RFC 9449 DPoP proof header (`DPoP: <jwt>`).
+    """
+    if ec is None or hashes is None or asym_utils is None:
+        raise ProxyException(
+            message="Gateway cryptographic runtime unavailable for DPoP authentication.",
+            type="service_unavailable",
+            code=503,
+        )
+
+    compact_jwt = token[len(BROKER_TOKEN_PREFIX) :]
+    try:
+        _, _, _, tok_hdr, _ = _parse_jws_parts(compact_jwt)
+    except Exception as exc:
+        raise ProxyException(
+            message=f"Malformed broker access token: {exc}",
+            type="auth_error",
+            code=401,
+        ) from exc
+
+    if tok_hdr.get("alg") != "ES256" or str(tok_hdr.get("typ") or "").lower() != "at+jwt":
+        raise ProxyException(
+            message="Invalid broker access token header (alg/typ).",
+            type="auth_error",
+            code=401,
+        )
+    kid = tok_hdr.get("kid")
+    if not isinstance(kid, str) or not kid.strip():
+        raise ProxyException(
+            message="Broker access token missing signing key identifier (kid).",
+            type="auth_error",
+            code=401,
+        )
+
+    signing_key = await _get_broker_signing_key(kid.strip())
+    if signing_key is None:
+        raise ProxyException(
+            message=f"Unknown broker signing key '{kid.strip()}'.",
+            type="auth_error",
+            code=401,
+        )
+
+    try:
+        _, tok_payload = verify_es256_jws(compact_jwt, signing_key)
+    except Exception as exc:
+        raise ProxyException(
+            message="Invalid broker access token signature.",
+            type="auth_error",
+            code=401,
+        ) from exc
+
+    if tok_payload.get("iss") != BROKER_TOKEN_ISSUER:
+        raise ProxyException(
+            message="Invalid broker access token issuer.",
+            type="auth_error",
+            code=401,
+        )
+    aud = tok_payload.get("aud")
+    valid_aud = aud == BROKER_TOKEN_AUDIENCE or (
+        isinstance(aud, list) and BROKER_TOKEN_AUDIENCE in aud
+    )
+    if not valid_aud:
+        raise ProxyException(
+            message="Invalid broker access token audience.",
+            type="auth_error",
+            code=401,
+        )
+
+    iat = tok_payload.get("iat")
+    exp = tok_payload.get("exp")
+    if not _is_numeric_timestamp(iat) or not _is_numeric_timestamp(exp):
+        raise ProxyException(
+            message="Broker access token missing valid iat/exp timestamps.",
+            type="auth_error",
+            code=401,
+        )
+    now = time.time()
+    if now > float(exp) + TOKEN_EXP_CLOCK_SKEW_SEC:
+        raise ProxyException(
+            message="Broker access token has expired.",
+            type="auth_error",
+            code=401,
+        )
+    if float(exp) <= float(iat) or (float(exp) - float(iat)) > MAX_TOKEN_LIFETIME_SEC:
+        raise ProxyException(
+            message="Broker access token lifetime exceeds maximum allowed duration.",
+            type="auth_error",
+            code=401,
+        )
+
+    sub = str(tok_payload.get("sub") or "").strip()
+    did = str(tok_payload.get("did") or "").strip()
+    email = str(tok_payload.get("email") or "").strip().lower()
+    org_id = str(tok_payload.get("org_id") or "").strip()
+    bu_id = str(tok_payload.get("bu_id") or "").strip()
+    team_id = str(tok_payload.get("team_id") or "").strip()
+    cnf = tok_payload.get("cnf")
+    expected_jkt = str(cnf.get("jkt") or "").strip() if isinstance(cnf, Mapping) else ""
+    if not all((sub, did, email, org_id, bu_id, team_id, expected_jkt)):
+        raise ProxyException(
+            message="Broker access token is missing required identity or confirmation claims.",
+            type="auth_error",
+            code=401,
+        )
+
+    # Check token-embedded cohort expiration before continuing
+    raw_cohort_exp = tok_payload.get("cohort_exp")
+    if raw_cohort_exp is not None:
+        parsed_cohort_exp = _parse_cohort_expiry_epoch(raw_cohort_exp)
+        if parsed_cohort_exp is None or now > parsed_cohort_exp:
+            raise ProxyException(
+                message="COHORT_EXPIRED: Your cohort access period has expired.",
+                type="auth_error",
+                code=403,
+            )
+
+    # Mandatory RFC 9449 DPoP proof verification
+    dpop_raw = headers.get(DPOP_HEADER, "").strip()
+    if not dpop_raw:
+        raise ProxyException(
+            message="Missing required DPoP proof header for agy_bt_ broker token.",
+            type="auth_error",
+            code=401,
+        )
+
+    try:
+        _, _, _, dpop_hdr, _ = _parse_jws_parts(dpop_raw)
+    except Exception as exc:
+        raise ProxyException(
+            message=f"Malformed DPoP proof header: {exc}",
+            type="auth_error",
+            code=401,
+        ) from exc
+
+    if str(dpop_hdr.get("typ") or "").lower() != "dpop+jwt":
+        raise ProxyException(
+            message='DPoP header typ must be "dpop+jwt".',
+            type="auth_error",
+            code=401,
+        )
+    if dpop_hdr.get("alg") != "ES256":
+        raise ProxyException(
+            message='DPoP header alg must be "ES256".',
+            type="auth_error",
+            code=401,
+        )
+
+    try:
+        dpop_jwk, dpop_pub_key = validate_p256_public_jwk(dpop_hdr.get("jwk"))
+        dpop_jkt = compute_jwk_thumbprint(dpop_jwk)
+    except Exception as exc:
+        raise ProxyException(
+            message=f"Invalid DPoP embedded P-256 public JWK: {exc}",
+            type="auth_error",
+            code=401,
+        ) from exc
+
+    if not hmac.compare_digest(dpop_jkt, expected_jkt):
+        raise ProxyException(
+            message="DPoP proof JWK thumbprint does not match access token cnf.jkt.",
+            type="auth_error",
+            code=401,
+        )
+
+    try:
+        _, dpop_payload = verify_es256_jws(dpop_raw, dpop_pub_key)
+    except Exception as exc:
+        raise ProxyException(
+            message="Invalid DPoP proof signature.",
+            type="auth_error",
+            code=401,
+        ) from exc
+
+    dpop_jti = dpop_payload.get("jti")
+    if not isinstance(dpop_jti, str) or not dpop_jti.strip() or len(dpop_jti.strip()) > 256:
+        raise ProxyException(
+            message="DPoP proof is missing a valid jti claim.",
+            type="auth_error",
+            code=401,
+        )
+    dpop_jti = dpop_jti.strip()
+
+    dpop_htm = str(dpop_payload.get("htm") or "").strip().upper()
+    if not dpop_htm:
+        raise ProxyException(
+            message="DPoP proof is missing htm claim.",
+            type="auth_error",
+            code=401,
+        )
+    req_method = getattr(request, "method", None)
+    if req_method is not None and str(req_method).strip():
+        if dpop_htm != str(req_method).strip().upper():
+            raise ProxyException(
+                message="DPoP htm does not match request HTTP method.",
+                type="auth_error",
+                code=401,
+            )
+
+    dpop_htu = str(dpop_payload.get("htu") or "").strip()
+    if not dpop_htu:
+        raise ProxyException(
+            message="DPoP proof is missing htu claim.",
+            type="auth_error",
+            code=401,
+        )
+    parsed_htu = urlparse(dpop_htu)
+    if parsed_htu.scheme.lower() not in ("http", "https") or not parsed_htu.netloc:
+        raise ProxyException(
+            message="DPoP htu must be a valid HTTP(S) URL.",
+            type="auth_error",
+            code=401,
+        )
+    htu_path = _normalize_url_path(parsed_htu.path)
+    req_path = _extract_request_path(request)
+    if req_path is not None and htu_path != req_path:
+        raise ProxyException(
+            message="DPoP htu path does not match request path.",
+            type="auth_error",
+            code=401,
+        )
+
+    dpop_ath = dpop_payload.get("ath")
+    expected_ath = _b64url_encode(hashlib.sha256(token.encode("utf-8")).digest())
+    if not isinstance(dpop_ath, str) or not dpop_ath.strip() or not hmac.compare_digest(
+        dpop_ath.strip(), expected_ath
+    ):
+        raise ProxyException(
+            message="DPoP ath claim is missing or does not match the bearer access token.",
+            type="auth_error",
+            code=401,
+        )
+
+    dpop_iat = dpop_payload.get("iat")
+    if not _is_numeric_timestamp(dpop_iat) or abs(now - float(dpop_iat)) > DPOP_CLOCK_SKEW_SEC:
+        raise ProxyException(
+            message=f"DPoP proof iat is outside the allowed +-{DPOP_CLOCK_SKEW_SEC}s window.",
+            type="auth_error",
+            code=401,
+        )
+
+    # Redis-backed instant device revocation, DPoP anti-replay, live user status, and client guard
+    try:
+        r = await _get_redis()
+    except Exception as exc:
+        logger.exception("Redis connection unavailable during DPoP auth for user '%s': %s", sub, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            code=503,
+        ) from exc
+
+    # 1. Instant device revocation check
+    try:
+        revoked_val = await r.get(f"agy:revoked:device:{did}")
+    except Exception as exc:
+        logger.exception("Redis device revocation lookup failed for device '%s': %s", did, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            code=503,
+        ) from exc
+    if isinstance(revoked_val, bytes):
+        revoked_val = revoked_val.decode("utf-8", errors="replace")
+    if revoked_val is not None and str(revoked_val).strip().lower() not in ("", "0", "false"):
+        raise ProxyException(
+            message="DEVICE_REVOKED: This enrolled device has been revoked.",
+            type="auth_error",
+            code=401,
+        )
+
+    # 2. Anti-replay via atomic Redis SET NX EX 180
+    jti_sha256 = hashlib.sha256(dpop_jti.encode("utf-8")).hexdigest()
+    replay_key = f"agy:dpop:jti:{jti_sha256}"
+    try:
+        replay_ok = await r.set(replay_key, "1", ex=DPOP_JTI_TTL_SEC, nx=True)
+    except Exception as exc:
+        logger.exception("Redis DPoP replay check failed for user '%s': %s", sub, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            code=503,
+        ) from exc
+    if not replay_ok:
+        raise ProxyException(
+            message="DPoP proof replay detected.",
+            type="auth_error",
+            code=401,
+        )
+
+    # 3. Live user status, cohort expiration & velocity limits from Redis
+    try:
+        record = await _lookup_user_by_id(sub)
+        if record is None:
+            record = await _lookup_user_by_email(email)
+    except Exception as exc:
+        logger.exception("Redis live user status lookup failed for user '%s': %s", sub, exc)
+        raise ProxyException(
+            message="Enterprise identity directory is temporarily unavailable (fail-closed).",
+            type="service_unavailable",
+            code=503,
+        ) from exc
+
+    tpm_limit: Optional[int] = None
+    rpm_limit: Optional[int] = None
+    max_parallel_requests: Optional[int] = None
+    effective_org_id = org_id
+    effective_bu_id = bu_id
+    effective_team_id = team_id
+    effective_email = email
+
+    if record is not None:
+        user_status = str(record.get("status") or "active").strip().lower()
+        if user_status != "active":
+            raise ProxyException(
+                message=f"Access denied: user '{effective_email}' is '{user_status}'.",
+                type="auth_error",
+                code=403,
+            )
+        rec_cohort_exp = record.get("cohort_expires_at")
+        if rec_cohort_exp is not None and str(rec_cohort_exp).strip() != "":
+            parsed_rec_exp = _parse_cohort_expiry_epoch(rec_cohort_exp)
+            if parsed_rec_exp is None or now > parsed_rec_exp:
+                raise ProxyException(
+                    message="COHORT_EXPIRED: Your cohort access period has expired.",
+                    type="auth_error",
+                    code=403,
+                )
+        tpm_limit = _opt_positive_int(record.get("tpm_limit"))
+        rpm_limit = _opt_positive_int(record.get("rpm_limit"))
+        max_parallel_requests = _opt_positive_int(record.get("max_parallel_requests"))
+        effective_org_id = str(record.get("org_id") or effective_org_id)
+        effective_bu_id = str(record.get("bu_id") or effective_bu_id)
+        effective_team_id = str(record.get("team_id") or effective_team_id)
+        if record.get("user_email"):
+            effective_email = str(record["user_email"]).strip().lower()
+
+    # 4. Optional strict Antigravity client enforcement
+    if await _is_strict_antigravity_client_enforced(r):
+        effective_path = req_path if req_path is not None else htu_path
+        path_allowed = any(
+            effective_path.startswith(prefix) for prefix in ANTIGRAVITY_ALLOWED_PATH_PREFIXES
+        )
+        client_signal = (
+            f"{headers.get('user-agent', '')} {headers.get('x-goog-api-client', '')}"
+        ).lower()
+        client_allowed = any(ind in client_signal for ind in ANTIGRAVITY_CLIENT_INDICATORS)
+        if not path_allowed or not client_allowed:
+            raise ProxyException(
+                message="NON_ANTIGRAVITY_CLIENT_BLOCKED: Direct API access is restricted to Antigravity clients.",
+                type="auth_error",
+                code=403,
+            )
+
+    return UserAPIKeyAuth(
+        api_key=f"dpop:{did[:16]}",
+        user_id=sub,
+        team_id=effective_team_id,
+        tpm_limit=tpm_limit,
+        rpm_limit=rpm_limit,
+        max_parallel_requests=max_parallel_requests,
+        metadata={
+            "org_id": effective_org_id,
+            "bu_id": effective_bu_id,
+            "team_id": effective_team_id,
+            "user_id": sub,
+            "user_email": effective_email,
+            "auth_phase": "citizen_dpop",
+            "device_id": did,
+        },
+    )
 
 
 async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> UserAPIKeyAuth:
     """
     LiteLLM `general_settings.custom_auth` handler (with `custom_auth_settings.mode = "auto"`).
+    - Authenticates Zero-Exposure Broker ES256 + RFC 9449 DPoP tokens (`agy_bt_...`).
     - Authenticates verified GCP ALB mTLS workstation certificates via Redis `agy:user_email:<email>`.
-    - Hard-rejects (`ProxyException`) spoofed/untrusted mTLS sentinel calls or revoked users.
+    - Hard-rejects (`ProxyException`) spoofed/untrusted mTLS sentinel calls or revoked users/devices.
     - Delegates standard LiteLLM virtual keys (`sk-...`) by raising `ValueError`.
     """
     headers = _normalize_headers(request)
     token = (api_key or "").strip()
+    if not token:
+        auth_hdr = headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            candidate = auth_hdr[7:].strip()
+            if candidate.startswith(BROKER_TOKEN_PREFIX):
+                token = candidate
+        if not token:
+            for alt_hdr in ("x-goog-api-key", "x-api-key", "api-key"):
+                candidate = headers.get(alt_hdr, "").strip()
+                if candidate.startswith(BROKER_TOKEN_PREFIX):
+                    token = candidate
+                    break
+
+    # Zero-Exposure DPoP Citizen/Broker authentication path (`agy_bt_<es256-jwt>`)
+    if token.startswith(BROKER_TOKEN_PREFIX):
+        return await _authenticate_dpop_broker_token(request, headers, token)
 
     is_mtls_sentinel = token == MTLS_SENTINEL_API_KEY
     cert_present = headers.get(CERT_PRESENT_HEADER, "").lower() == "true"
@@ -416,15 +1138,6 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
             type="auth_error",
             code=403,
         )
-
-    def _opt_positive_int(val: Any) -> Optional[int]:
-        if val is None or isinstance(val, bool):
-            return None
-        try:
-            n = int(val)
-            return n if n > 0 else None
-        except (TypeError, ValueError):
-            return None
 
     tpm_limit = _opt_positive_int(record.get("tpm_limit"))
     rpm_limit = _opt_positive_int(record.get("rpm_limit"))

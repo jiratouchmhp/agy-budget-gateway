@@ -30,15 +30,21 @@ import logging
 import os
 import re
 import sys
+import time
 import uuid
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from urllib.parse import quote, urlencode, urlparse
 
 from fastapi import HTTPException, Request
 
 try:
-    from fastapi import APIRouter, Response
+    from fastapi import Response
 except ImportError:  # pragma: no cover - lightweight unit-test stub fallback
     Response = None  # type: ignore[assignment,misc]
+
+try:
+    from fastapi import APIRouter
+except ImportError:  # pragma: no cover - lightweight unit-test stub fallback
 
     class APIRouter:  # type: ignore[no-redef]
         def __init__(self, prefix: str = "", tags: Optional[List[str]] = None) -> None:
@@ -46,16 +52,22 @@ except ImportError:  # pragma: no cover - lightweight unit-test stub fallback
             self.tags = tags or []
             self.routes: List[Any] = []
 
-        def post(self, path: str, **kwargs: Any):
+        def _add_route(self, method: str, path: str) -> Any:
             full_path = f"{self.prefix}{path}"
 
             def decorator(fn: Any) -> Any:
                 from types import SimpleNamespace
 
-                self.routes.append(SimpleNamespace(path=full_path, methods={"POST"}, endpoint=fn))
+                self.routes.append(SimpleNamespace(path=full_path, methods={method}, endpoint=fn))
                 return fn
 
             return decorator
+
+        def get(self, path: str, **kwargs: Any):
+            return self._add_route("GET", path)
+
+        def post(self, path: str, **kwargs: Any):
+            return self._add_route("POST", path)
 
 try:
     import httpx
@@ -625,7 +637,7 @@ async def _authenticate_otel_request(request: Request) -> Tuple[Dict[str, str], 
     """
     token = _extract_bearer_token(request)
 
-    # 1. Try mTLS workstation auth first (identical to gateway inference auth)
+    # 1. Try custom auth first (mTLS workstation cert or Zero-Exposure DPoP broker token)
     try:
         import custom_auth  # type: ignore[import-not-found]
     except Exception:
@@ -633,16 +645,26 @@ async def _authenticate_otel_request(request: Request) -> Tuple[Dict[str, str], 
 
     if custom_auth is not None:
         try:
-            mtls_auth = await custom_auth.user_api_key_auth(request, api_key=token)
-            meta = getattr(mtls_auth, "metadata", None) or {}
+            custom_auth_res = await custom_auth.user_api_key_auth(request, api_key=token)
+            meta = getattr(custom_auth_res, "metadata", None) or {}
             hierarchy = {
                 "org_id": str(meta.get("org_id", "org-default")),
                 "bu_id": str(meta.get("bu_id", "bu-unassigned")),
-                "team_id": str(meta.get("team_id", getattr(mtls_auth, "team_id", "team-unassigned") or "team-unassigned")),
-                "user_id": str(meta.get("user_id", getattr(mtls_auth, "user_id", "anonymous") or "anonymous")),
+                "team_id": str(
+                    meta.get(
+                        "team_id",
+                        getattr(custom_auth_res, "team_id", "team-unassigned") or "team-unassigned",
+                    )
+                ),
+                "user_id": str(
+                    meta.get(
+                        "user_id",
+                        getattr(custom_auth_res, "user_id", "anonymous") or "anonymous",
+                    )
+                ),
                 "user_email": str(meta.get("user_email", "unknown@corp.internal")),
             }
-            return hierarchy, "mtls_cert"
+            return hierarchy, str(meta.get("auth_phase") or "mtls_cert")
         except ValueError:
             pass  # Delegate to standard LiteLLM virtual key auth
         except Exception as exc:
@@ -900,8 +922,382 @@ def build_otel_router(
     return router
 
 
+MAX_BROKER_RELAY_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB cap for relayed broker requests
+BROKER_ID_TOKEN_TTL_SEC = 45 * 60  # 45 minutes cache for GCE metadata Cloud Run ID tokens
+GCE_METADATA_IDENTITY_URL = (
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
+)
+GCE_METADATA_EMAIL_URL = (
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email"
+)
+GCE_METADATA_TOKEN_URL = (
+    "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+)
+BROKER_SIGNED_JWT_TTL_SEC = 12 * 60  # 12 minutes cache for 15-min signed SA JWTs (Cloud Run IAP)
+_BROKER_BINARY_OS_RE = re.compile(r"\A(?:darwin|linux|windows)\Z")
+_BROKER_BINARY_ARCH_RE = re.compile(r"\A(?:amd64|arm64)\Z")
+_SAFE_RELAY_RESPONSE_HEADERS = (
+    "cache-control",
+    "content-disposition",
+    "etag",
+    "x-content-type-options",
+)
+
+
+def _extract_query_string(request: Any) -> str:
+    """Extract raw URL-encoded query string from FastAPI Request or test double."""
+    qparams = getattr(request, "query_params", None)
+    if qparams is not None:
+        if isinstance(qparams, str):
+            return qparams.lstrip("?")
+        multi_items = getattr(qparams, "multi_items", None)
+        if callable(multi_items):
+            items = list(multi_items())
+            return urlencode(items) if items else ""
+        if isinstance(qparams, Mapping):
+            return urlencode(list(qparams.items())) if qparams else ""
+        text = str(qparams).lstrip("?")
+        if text:
+            return text
+    raw_url = getattr(request, "url", None)
+    if raw_url is not None:
+        url_query = getattr(raw_url, "query", None)
+        if isinstance(url_query, str) and url_query:
+            return url_query.lstrip("?")
+        raw_str = str(raw_url)
+        if "?" in raw_str:
+            return urlparse(raw_str).query
+    return ""
+
+
+class BrokerRelayProxy:
+    """Allowlisted IAP / Cloud Run IAM relay for public `/agy-broker/*` setup and token routes."""
+
+    def __init__(
+        self,
+        *,
+        http_client: Any = None,
+        base_url: Optional[str] = None,
+        iam_audience: Optional[str] = None,
+    ) -> None:
+        self._http_client = http_client
+        self._base_url = base_url
+        self._iam_audience = iam_audience
+        self._id_token_cache: Dict[str, Tuple[float, str]] = {}
+
+    def _get_http_client(self) -> Any:
+        if self._http_client is not None and not getattr(self._http_client, "is_closed", False):
+            return self._http_client
+        if httpx is None:
+            raise HTTPException(
+                status_code=503,
+                detail="HTTP client unavailable for Control Plane broker relay.",
+            )
+        self._http_client = httpx.AsyncClient(timeout=60.0, follow_redirects=False)
+        return self._http_client
+
+    async def get_id_token(self, audience: str) -> str:
+        """Fetch and cache (45m TTL) a GCE metadata ID token for Cloud Run IAM upstream auth."""
+        now_mono = time.monotonic()
+        cached = self._id_token_cache.get(audience)
+        if cached is not None and (now_mono - cached[0]) < BROKER_ID_TOKEN_TTL_SEC:
+            return cached[1]
+
+        client = self._get_http_client()
+        meta_url = f"{GCE_METADATA_IDENTITY_URL}?audience={quote(audience, safe='')}&format=full"
+        try:
+            resp = await client.request(
+                "GET",
+                meta_url,
+                headers={"Metadata-Flavor": "Google"},
+            )
+        except Exception as exc:
+            logger.warning("Failed to fetch GCE metadata ID token for broker relay: %s", exc)
+            raise HTTPException(
+                status_code=502,
+                detail="Failed to obtain upstream Control Plane IAM ID token.",
+            ) from exc
+
+        status_code = int(getattr(resp, "status_code", 0) or 0)
+        raw_content = getattr(resp, "content", None)
+        if isinstance(raw_content, (bytes, bytearray)):
+            token_text = raw_content.decode("utf-8", errors="replace").strip()
+        else:
+            token_text = str(getattr(resp, "text", "") or "").strip()
+
+        if status_code != 200 or not token_text:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Metadata server returned HTTP {status_code} while minting IAM ID token.",
+            )
+
+        self._id_token_cache[audience] = (now_mono, token_text)
+        return token_text
+
+    async def get_signed_iap_jwt(self, base_url: str) -> str:
+        """Mint and cache (12m TTL) a self-signed SA JWT (`aud=<url>/*`) accepted by Cloud Run IAP."""
+        aud = f"{base_url.rstrip('/')}/*"
+        cache_key = f"signed_jwt:{aud}"
+        now_mono = time.monotonic()
+        cached = self._id_token_cache.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < BROKER_SIGNED_JWT_TTL_SEC:
+            return cached[1]
+
+        client = self._get_http_client()
+        try:
+            email_resp = await client.request(
+                "GET", GCE_METADATA_EMAIL_URL, headers={"Metadata-Flavor": "Google"}
+            )
+            tok_resp = await client.request(
+                "GET", GCE_METADATA_TOKEN_URL, headers={"Metadata-Flavor": "Google"}
+            )
+            sa_email = (
+                email_resp.content.decode("utf-8", errors="replace").strip()
+                if isinstance(getattr(email_resp, "content", None), (bytes, bytearray))
+                else str(getattr(email_resp, "text", "") or "").strip()
+            )
+            tok_raw = (
+                tok_resp.content.decode("utf-8", errors="replace")
+                if isinstance(getattr(tok_resp, "content", None), (bytes, bytearray))
+                else str(getattr(tok_resp, "text", "") or "")
+            )
+            access_token = json.loads(tok_raw).get("access_token", "")
+            if not sa_email or not access_token:
+                raise RuntimeError("Missing SA email or metadata access_token")
+
+            now_s = int(time.time())
+            claim = json.dumps({
+                "iss": sa_email,
+                "sub": sa_email,
+                "aud": aud,
+                "iat": now_s,
+                "exp": now_s + 900,
+            })
+            sign_url = (
+                f"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+                f"{quote(sa_email, safe='')}:signJwt"
+            )
+            sign_resp = await client.request(
+                "POST",
+                sign_url,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                },
+                content=json.dumps({"payload": claim}).encode("utf-8"),
+            )
+            sign_raw = (
+                sign_resp.content.decode("utf-8", errors="replace")
+                if isinstance(getattr(sign_resp, "content", None), (bytes, bytearray))
+                else str(getattr(sign_resp, "text", "") or "")
+            )
+            signed_jwt = str(json.loads(sign_raw).get("signedJwt") or "").strip()
+            if int(getattr(sign_resp, "status_code", 0) or 0) != 200 or not signed_jwt:
+                raise RuntimeError(f"signJwt HTTP {getattr(sign_resp, 'status_code', 0)}: {sign_raw[:200]}")
+        except Exception as exc:
+            logger.warning("Failed to mint Cloud Run IAP signed SA JWT for broker relay: %s", exc)
+            raise HTTPException(
+                status_code=502,
+                detail="Failed to mint upstream Control Plane IAP JWT.",
+            ) from exc
+
+        self._id_token_cache[cache_key] = (now_mono, signed_jwt)
+        return signed_jwt
+
+    async def forward(
+        self,
+        request: Any,
+        *,
+        method: str,
+        upstream_path: str,
+    ) -> Any:
+        base_url = (
+            self._base_url
+            if self._base_url is not None
+            else (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "")
+        ).strip().rstrip("/")
+        if not base_url:
+            raise HTTPException(
+                status_code=503,
+                detail="Control Plane broker relay is not configured (CONTROL_PLANE_INTERNAL_URL missing).",
+            )
+
+        iam_audience = (
+            self._iam_audience
+            if self._iam_audience is not None
+            else (os.getenv("CONTROL_PLANE_IAM_AUDIENCE") or "")
+        ).strip()
+        use_iap_signed_jwt = (
+            (os.getenv("CONTROL_PLANE_IAP_SIGNED_JWT") or "").strip().lower() == "true"
+            or iam_audience.endswith("/*")
+        )
+
+        raw_body: Optional[bytes] = None
+        if method.upper() != "GET":
+            body_fn = getattr(request, "body", None)
+            raw_body = await body_fn() if callable(body_fn) else b""
+            if len(raw_body) > MAX_BROKER_RELAY_BODY_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Broker relay payload exceeds {MAX_BROKER_RELAY_BODY_BYTES} bytes limit.",
+                )
+
+        req_headers_raw = getattr(request, "headers", None) or {}
+        req_headers = {str(k).strip().lower(): str(v).strip() for k, v in req_headers_raw.items()}
+        upstream_headers: Dict[str, str] = {}
+        if req_headers.get("dpop"):
+            upstream_headers["DPoP"] = req_headers["dpop"]
+        if req_headers.get("content-type"):
+            upstream_headers["Content-Type"] = req_headers["content-type"]
+        if req_headers.get("accept"):
+            upstream_headers["Accept"] = req_headers["accept"]
+        if req_headers.get("user-agent"):
+            upstream_headers["User-Agent"] = req_headers["user-agent"]
+
+        if use_iap_signed_jwt:
+            signed_jwt = await self.get_signed_iap_jwt(base_url)
+            upstream_headers["Authorization"] = f"Bearer {signed_jwt}"
+        elif iam_audience:
+            id_token = await self.get_id_token(iam_audience)
+            upstream_headers["Authorization"] = f"Bearer {id_token}"
+
+        qs = _extract_query_string(request)
+        target_url = f"{base_url}{upstream_path}" + (f"?{qs}" if qs else "")
+
+        client = self._get_http_client()
+        try:
+            resp = await client.request(
+                method.upper(),
+                target_url,
+                headers=upstream_headers,
+                content=raw_body,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Broker relay upstream %s %s failed: %s", method, upstream_path, exc)
+            raise HTTPException(
+                status_code=502,
+                detail="Control Plane broker upstream is temporarily unreachable.",
+            ) from exc
+
+        resp_headers_raw = getattr(resp, "headers", None) or {}
+        resp_headers_lower = {
+            str(k).strip().lower(): str(v).strip() for k, v in resp_headers_raw.items()
+        }
+        raw_ct = resp_headers_lower.get("content-type", "")
+        media_type = raw_ct.split(";", 1)[0].strip() if raw_ct else None
+        out_headers: Dict[str, str] = {}
+        for hdr_key in _SAFE_RELAY_RESPONSE_HEADERS:
+            if resp_headers_lower.get(hdr_key):
+                out_headers[hdr_key] = resp_headers_lower[hdr_key]
+
+        raw_resp_content = getattr(resp, "content", None)
+        if isinstance(raw_resp_content, (bytes, bytearray)):
+            content_bytes = bytes(raw_resp_content)
+        else:
+            content_bytes = str(getattr(resp, "text", "") or "").encode("utf-8")
+
+        status_code = int(getattr(resp, "status_code", 200) or 200)
+        if Response is not None:
+            return Response(
+                content=content_bytes,
+                status_code=status_code,
+                media_type=media_type,
+                headers=out_headers,
+            )
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            content=content_bytes,
+            status_code=status_code,
+            media_type=media_type,
+            headers=out_headers,
+        )
+
+
+_default_broker_relay = BrokerRelayProxy()
+
+
+def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> APIRouter:
+    """Create the allowlisted `/agy-broker/*` IAP relay router for setup & DPoP broker routes."""
+    router = APIRouter(prefix="/agy-broker", tags=["Antigravity Broker Relay"])
+    active_proxy = proxy or _default_broker_relay
+
+    @router.get("/setup/install.sh")
+    async def relay_setup_install_sh(request: Request) -> Any:
+        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/install.sh")
+
+    @router.get("/setup/install.ps1")
+    async def relay_setup_install_ps1(request: Request) -> Any:
+        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/install.ps1")
+
+    @router.get("/setup/uninstall.sh")
+    async def relay_setup_uninstall_sh(request: Request) -> Any:
+        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/uninstall.sh")
+
+    @router.get("/setup/uninstall.ps1")
+    async def relay_setup_uninstall_ps1(request: Request) -> Any:
+        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/uninstall.ps1")
+
+    @router.get("/setup/checksums.txt")
+    async def relay_setup_checksums_txt(request: Request) -> Any:
+        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/checksums.txt")
+
+    @router.get("/setup/binary/{os_name}/{arch}")
+    async def relay_setup_binary(os_name: str, arch: str, request: Request) -> Any:
+        if not _BROKER_BINARY_OS_RE.match(os_name or "") or not _BROKER_BINARY_ARCH_RE.match(
+            arch or ""
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported binary os or architecture.",
+            )
+        return await active_proxy.forward(
+            request,
+            method="GET",
+            upstream_path=f"/api/v1/setup/binary/{os_name}/{arch}",
+        )
+
+    @router.get("/jwks.json")
+    async def relay_broker_jwks(request: Request) -> Any:
+        return await active_proxy.forward(
+            request, method="GET", upstream_path="/api/v1/broker/.well-known/jwks.json"
+        )
+
+    @router.post("/device/start")
+    async def relay_broker_device_start(request: Request) -> Any:
+        return await active_proxy.forward(request, method="POST", upstream_path="/api/v1/broker/device/start")
+
+    @router.get("/device/poll")
+    async def relay_broker_device_poll(request: Request) -> Any:
+        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/broker/device/poll")
+
+    @router.post("/device/complete")
+    async def relay_broker_device_complete(request: Request) -> Any:
+        return await active_proxy.forward(
+            request, method="POST", upstream_path="/api/v1/broker/device/complete"
+        )
+
+    @router.post("/device/complete-bootstrap")
+    async def relay_broker_device_complete_bootstrap(request: Request) -> Any:
+        return await active_proxy.forward(
+            request, method="POST", upstream_path="/api/v1/broker/device/complete-bootstrap"
+        )
+
+    @router.post("/token")
+    async def relay_broker_token(request: Request) -> Any:
+        return await active_proxy.forward(request, method="POST", upstream_path="/api/v1/broker/token")
+
+    @router.post("/revoke")
+    async def relay_broker_revoke(request: Request) -> Any:
+        return await active_proxy.forward(request, method="POST", upstream_path="/api/v1/broker/revoke")
+
+    return router
+
+
 def try_register_routes() -> bool:
-    """Idempotently mount `/agy-otel/*` onto LiteLLM Proxy's FastAPI app when running in server mode."""
+    """Idempotently mount `/agy-otel/*` and `/agy-broker/*` onto LiteLLM Proxy's FastAPI app."""
     global _routes_registered
     if _routes_registered:
         return True
@@ -910,10 +1306,13 @@ def try_register_routes() -> bool:
     if app is None or not callable(getattr(app, "include_router", None)):
         return False
     existing_paths = {getattr(r, "path", "") for r in getattr(app, "routes", [])}
-    if "/agy-otel/v1/logs" in existing_paths:
-        _routes_registered = True
-        return True
-    app.include_router(build_otel_router())
+    if "/agy-otel/v1/logs" not in existing_paths:
+        app.include_router(build_otel_router())
+        logger.info(
+            "Registered Antigravity OTLP telemetry routes: POST /agy-otel/v1/logs, POST /agy-otel/v1/traces"
+        )
+    if "/agy-broker/jwks.json" not in existing_paths:
+        app.include_router(build_broker_relay_router())
+        logger.info("Registered Antigravity IAP Broker Relay routes under /agy-broker/*")
     _routes_registered = True
-    logger.info("Registered Antigravity OTLP telemetry routes: POST /agy-otel/v1/logs, POST /agy-otel/v1/traces")
     return True

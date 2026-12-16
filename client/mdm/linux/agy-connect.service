@@ -1,0 +1,18 @@
+[Unit]
+Description=Antigravity Connect Zero-Key-Exposure Local DPoP Proxy
+Documentation=https://antigravity.google/docs/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/agy-connect serve --port 8787
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=yes
+MemoryMax=128M
+TasksMax=64
+
+[Install]
+WantedBy=default.target

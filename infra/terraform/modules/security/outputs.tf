@@ -62,6 +62,22 @@ output "control_plane_secret_ids" {
   ]
 }
 
+output "broker_signing_key_secret_id" {
+  description = "Canonical Secret Manager secret resource ID for the Zero-Key-Exposure ES256 P-256 broker signing key (exported after control_plane_sa secretAccessor binding completes)."
+  value       = "projects/${var.project_id}/secrets/${google_secret_manager_secret.secrets["agy-broker-signing-key"].secret_id}"
+  depends_on = [
+    google_secret_manager_secret_iam_member.control_plane_secret_access,
+  ]
+}
+
+output "citizen_id_pepper_secret_id" {
+  description = "Canonical Secret Manager secret resource ID for the HMAC-SHA256 citizen national ID pepper (exported after control_plane_sa secretAccessor binding completes)."
+  value       = "projects/${var.project_id}/secrets/${google_secret_manager_secret.secrets["agy-citizen-id-pepper"].secret_id}"
+  depends_on = [
+    google_secret_manager_secret_iam_member.control_plane_secret_access,
+  ]
+}
+
 output "test_vm_sa_email" {
   description = "Email of the optional private Antigravity CLI test VM service account (empty when enable_test_vm is false)."
   value       = var.enable_test_vm ? google_service_account.test_vm_sa[0].email : ""

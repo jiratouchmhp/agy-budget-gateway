@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS teams (
     manager_email     TEXT NOT NULL,
     litellm_team_id   TEXT UNIQUE,
     active            BOOLEAN NOT NULL DEFAULT TRUE,
+    expires_at        TIMESTAMPTZ,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS users (
     email             TEXT NOT NULL UNIQUE,
     display_name      TEXT,
     password_hash     TEXT,          -- Optional scrypt password hash for Day-0 bootstrap or local_pilot (never returned in DTOs)
+    citizen_id_hash   TEXT,          -- Optional HMAC-SHA256 hashed national/citizen ID for government cohort dedup
     org_id            TEXT NOT NULL REFERENCES organizations(org_id),
     bu_id             TEXT NOT NULL REFERENCES business_units(bu_id),
     team_id           TEXT NOT NULL REFERENCES teams(team_id),
@@ -70,6 +72,9 @@ CREATE TABLE IF NOT EXISTS idp_config (
     oidc_issuer_url                TEXT NOT NULL DEFAULT '',
     oidc_client_id                 TEXT NOT NULL DEFAULT '',
     oidc_groups_claim              TEXT NOT NULL DEFAULT 'groups',
+    oidc_scopes                    TEXT NOT NULL DEFAULT '',
+    oidc_acr_values                TEXT NOT NULL DEFAULT '',
+    oidc_citizen_id_claim          TEXT NOT NULL DEFAULT '',
     unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
     default_team_id                TEXT,
     allow_local_self_registration  BOOLEAN NOT NULL DEFAULT FALSE,
@@ -169,10 +174,17 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     runaway_hourly_usd              NUMERIC(10, 2) NOT NULL DEFAULT 15,
     runaway_hourly_req              INT NOT NULL DEFAULT 30,
     bq_billing_export_table         TEXT,
-    bq_agy_vertex_direct_table   TEXT,
-    bq_agy_vertex_audit_table    TEXT,
-    updated_by                   TEXT,
-    updated_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    bq_agy_vertex_direct_table      TEXT,
+    bq_agy_vertex_audit_table       TEXT,
+    deployment_profile              TEXT NOT NULL DEFAULT 'enterprise',
+    zero_exposure_broker_enabled    BOOLEAN NOT NULL DEFAULT TRUE,
+    broker_access_token_ttl_seconds INT NOT NULL DEFAULT 900,
+    broker_refresh_token_ttl_days   INT NOT NULL DEFAULT 30,
+    max_devices_per_user            INT NOT NULL DEFAULT 2,
+    enforce_antigravity_client_only BOOLEAN NOT NULL DEFAULT FALSE,
+    require_citizen_id_dedup        BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_by                      TEXT,
+    updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- 5b. First-Time Admin Onboarding Wizard State
@@ -186,18 +198,91 @@ CREATE TABLE IF NOT EXISTS onboarding_state (
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 6. Issued Gateway Virtual Keys Registry (Tracks Phase 1 30d keys & Phase 2 4h ephemeral keys)
+-- 6. Issued Gateway Virtual Keys Registry (Tracks Phase 1 30d keys, Phase 2 4h ephemeral keys, mTLS & citizen DPoP)
 CREATE TABLE IF NOT EXISTS issued_keys (
     key_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id             UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
     key_prefix          TEXT NOT NULL DEFAULT 'sk-agy-****',
     litellm_key_hash    TEXT NOT NULL UNIQUE,
     key_alias           TEXT NOT NULL,
-    auth_phase          TEXT NOT NULL CHECK (auth_phase IN ('phase1_portal', 'phase2_broker')),
+    auth_phase          TEXT NOT NULL CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop')),
     expires_at          TIMESTAMPTZ NOT NULL,
     revoked_at          TIMESTAMPTZ,
     revoked_reason      TEXT,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 6b. Zero-Key-Exposure Broker Enrolled Devices (ES256 DPoP hardware/software bound devices)
+CREATE TABLE IF NOT EXISTS enrolled_devices (
+    device_id               TEXT PRIMARY KEY,
+    user_id                 UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    device_name             TEXT NOT NULL,
+    os                      TEXT NOT NULL,
+    arch                    TEXT NOT NULL,
+    client_version          TEXT NOT NULL DEFAULT '',
+    public_jwk_json         TEXT NOT NULL,
+    jwk_thumbprint          TEXT NOT NULL,
+    refresh_token_hash      TEXT NOT NULL,
+    prev_refresh_token_hash TEXT,
+    refresh_family_id       TEXT NOT NULL,
+    refresh_expires_at      TIMESTAMPTZ NOT NULL,
+    status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    revoked_at              TIMESTAMPTZ,
+    revoke_reason           TEXT
+);
+
+-- 6c. Zero-Key-Exposure Broker Device Enrollment & Partner Bootstrap Sessions
+CREATE TABLE IF NOT EXISTS broker_enrollments (
+    enrollment_id       TEXT PRIMARY KEY,
+    user_code           TEXT UNIQUE,
+    device_name         TEXT NOT NULL DEFAULT '',
+    os                  TEXT NOT NULL DEFAULT '',
+    arch                TEXT NOT NULL DEFAULT '',
+    client_version      TEXT NOT NULL DEFAULT '',
+    public_jwk_json     TEXT NOT NULL DEFAULT '{}',
+    jwk_thumbprint      TEXT NOT NULL DEFAULT '',
+    code_challenge      TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'consumed', 'expired')),
+    approved_user_id    UUID REFERENCES users(user_id) ON DELETE CASCADE,
+    exchange_code       TEXT,
+    bootstrap_code_hash TEXT UNIQUE,
+    bootstrap_team_id   TEXT,
+    expires_at          TIMESTAMPTZ NOT NULL,
+    consumed_at         TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 6d. Partner Portal / Government Citizen Identity Federation Configs (e.g. ThaID)
+CREATE TABLE IF NOT EXISTS partner_federation_configs (
+    partner_id                TEXT PRIMARY KEY,
+    name                      TEXT NOT NULL,
+    enabled                   BOOLEAN NOT NULL DEFAULT TRUE,
+    issuer                    TEXT NOT NULL UNIQUE,
+    audience                  TEXT NOT NULL,
+    verification_method       TEXT NOT NULL CHECK (verification_method IN ('jwks_url', 'public_key_pem', 'hmac_secret')),
+    jwks_url                  TEXT,
+    public_key_pem            TEXT,
+    secret_env_var            TEXT,
+    citizen_id_claim          TEXT NOT NULL DEFAULT 'pid',
+    email_domain_fallback     TEXT NOT NULL DEFAULT 'citizen.gov.local',
+    default_team_id           TEXT,
+    allow_auto_provision      BOOLEAN NOT NULL DEFAULT TRUE,
+    default_monthly_usd_limit NUMERIC(12, 4) NOT NULL DEFAULT 10,
+    default_daily_usd_limit   NUMERIC(12, 4) NOT NULL DEFAULT 2,
+    max_parallel_requests     INT NOT NULL DEFAULT 2,
+    created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 6e. Partner Signed Assertion JTI Replay Guard
+CREATE TABLE IF NOT EXISTS partner_assertion_jtis (
+    jti         TEXT NOT NULL,
+    partner_id  TEXT NOT NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (partner_id, jti)
 );
 
 -- 7. Self-Service Manager Top-Up Approval Workflow
@@ -367,3 +452,11 @@ CREATE INDEX IF NOT EXISTS idx_pg_spans_trace ON trace_spans (trace_id, start_of
 CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_ts ON admin_audit_events (event_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_issued_keys_active ON issued_keys (user_id) WHERE revoked_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_users_citizen_id_hash ON users (citizen_id_hash) WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';
+CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_user_status ON enrolled_devices (user_id, status);
+CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_jkt ON enrolled_devices (jwk_thumbprint);
+CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_family ON enrolled_devices (refresh_family_id);
+CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_user_code ON broker_enrollments (user_code);
+CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_bootstrap ON broker_enrollments (bootstrap_code_hash);
+CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_expires ON broker_enrollments (expires_at);
+CREATE INDEX IF NOT EXISTS idx_pg_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);

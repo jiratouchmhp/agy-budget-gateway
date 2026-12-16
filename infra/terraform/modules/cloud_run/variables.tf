@@ -174,6 +174,18 @@ variable "control_plane_secret_ids" {
   type        = map(string)
 }
 
+variable "broker_signing_key_secret_id" {
+  description = "Canonical Secret Manager secret resource ID for the ES256 P-256 broker signing key mounted as BROKER_SIGNING_PRIVATE_KEY_PEM on Control Plane (falls back to control_plane_secret_ids[\"agy-broker-signing-key\"] when empty)."
+  type        = string
+  default     = ""
+}
+
+variable "citizen_id_pepper_secret_id" {
+  description = "Canonical Secret Manager secret resource ID for the HMAC-SHA256 citizen national ID pepper mounted as CITIZEN_ID_PEPPER on Control Plane (falls back to control_plane_secret_ids[\"agy-citizen-id-pepper\"] when empty)."
+  type        = string
+  default     = ""
+}
+
 variable "cloud_sql_private_ip" {
   description = "Private IPv4 address of the Cloud SQL PostgreSQL 16 instance."
   type        = string

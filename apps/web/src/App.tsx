@@ -22,6 +22,7 @@ import {
   type HealthResponse,
 } from './api/client';
 import { CommandSearchModal } from './components/CommandSearchModal';
+import { DeviceApprovalCard } from './components/DeviceApprovalCard';
 import { ErrorBanner, LoadingLedger } from './components/PageState';
 import { StatusTag } from './components/StatusTag';
 import { ToastProvider } from './components/ToastProvider';
@@ -42,6 +43,58 @@ const SECTION_TITLES: Record<PrimarySection, string> = {
   access: 'Access',
 };
 
+const PENDING_DEVICE_APPROVAL_KEY = 'agy.pendingDeviceApproval';
+const PENDING_DEVICE_APPROVAL_TTL_MS = 15 * 60 * 1000;
+
+interface DeviceApprovalIntent {
+  enrollmentId: string | null;
+  userCode: string | null;
+}
+
+function savePendingDeviceApproval(intent: DeviceApprovalIntent): void {
+  try {
+    window.sessionStorage.setItem(
+      PENDING_DEVICE_APPROVAL_KEY,
+      JSON.stringify({ ...intent, ts: Date.now() }),
+    );
+  } catch {
+    // ignore storage errors in restricted browsers
+  }
+}
+
+function readPendingDeviceApprovalFromStorage(): DeviceApprovalIntent | null {
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_DEVICE_APPROVAL_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      enrollmentId?: unknown;
+      userCode?: unknown;
+      ts?: unknown;
+    };
+    if (
+      typeof parsed.ts !== 'number' ||
+      Date.now() - parsed.ts > PENDING_DEVICE_APPROVAL_TTL_MS
+    ) {
+      window.sessionStorage.removeItem(PENDING_DEVICE_APPROVAL_KEY);
+      return null;
+    }
+    return {
+      enrollmentId: typeof parsed.enrollmentId === 'string' && parsed.enrollmentId ? parsed.enrollmentId : null,
+      userCode: typeof parsed.userCode === 'string' && parsed.userCode ? parsed.userCode : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearPendingDeviceApproval(): void {
+  try {
+    window.sessionStorage.removeItem(PENDING_DEVICE_APPROVAL_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function readInitialRoute(): {
   mode: AppMode;
   section: PrimarySection;
@@ -54,9 +107,19 @@ function readInitialRoute(): {
   scopeType: ScopeType | null;
   scopeId: string | null;
   budgetsStatus: 'all' | BudgetStatus;
+  deviceApproval: DeviceApprovalIntent | null;
 } {
   const params = new URLSearchParams(window.location.search);
   const modeParam = params.get('mode')?.toLowerCase();
+  const rawEnrollmentId = params.get('enrollmentId')?.trim() || null;
+  const rawUserCode = params.get('userCode')?.trim() || null;
+  let deviceApproval: DeviceApprovalIntent | null = null;
+  if (modeParam === 'approve-device') {
+    deviceApproval = { enrollmentId: rawEnrollmentId, userCode: rawUserCode };
+    savePendingDeviceApproval(deviceApproval);
+  } else if (!modeParam && !params.get('tab') && !params.get('view') && !params.get('auth_error')) {
+    deviceApproval = readPendingDeviceApprovalFromStorage();
+  }
   const rawTab = (
     params.get('tab') ||
     params.get('view') ||
@@ -101,42 +164,45 @@ function readInitialRoute(): {
       ? rawStatus
       : 'all';
 
-  const mode: AppMode = modeParam === 'portal' || rawTab === 'portal' ? 'portal' : 'admin';
+  const mode: AppMode =
+    modeParam === 'portal' || modeParam === 'approve-device' || rawTab === 'portal'
+      ? 'portal'
+      : 'admin';
 
   // Support both clean 4-tab URLs and legacy Overview/Usage/9-tab bookmarks seamlessly
   if (rawTab === 'dashboard' || rawTab === 'overview' || rawTab === 'usage' || rawTab === 'analytics') {
-    return { mode, section: 'dashboard', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'dashboard', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
   }
   if (rawTab === 'budgets' || rawTab === 'hierarchy') {
     const bt: BudgetsTab = rawSub === 'people' || rawSub === 'approvals' ? rawSub : 'structure';
-    return { mode, section: 'budgets', budgetsTab: bt, gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'budgets', budgetsTab: bt, gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
   }
   if (rawTab === 'people') {
-    return { mode, section: 'budgets', budgetsTab: 'people', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'budgets', budgetsTab: 'people', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
   }
   if (rawTab === 'topups' || rawTab === 'approvals') {
-    return { mode, section: 'budgets', budgetsTab: 'approvals', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'budgets', budgetsTab: 'approvals', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
   }
   if (rawTab === 'gateway' || rawTab === 'models') {
     const gt: GatewayTab =
       rawSub === 'console' || rawSub === 'health' || rawSub === 'ops' ? rawSub : 'models';
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: gt, accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: gt, accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
   }
   if (rawTab === 'simulator' || rawTab === 'console') {
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'console', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'console', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
   }
   if (rawTab === 'ops') {
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'ops', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'ops', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
   }
   if (rawTab === 'access' || rawTab === 'identity') {
     const at: AccessTab =
       rawSub === 'audit' || rawSub === 'keys' ? rawSub : 'identity';
-    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: at, range, month, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: at, range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
   }
   if (rawTab === 'audit') {
-    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'audit', range, month, source, scopeType, scopeId, budgetsStatus };
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'audit', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
   }
-  return { mode, section: 'dashboard', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus };
+  return { mode, section: 'dashboard', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
 }
 
 class WorkspaceErrorBoundary extends React.Component<
@@ -210,6 +276,9 @@ export function App() {
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [wizardForcedOpen, setWizardForcedOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [deviceApprovalIntent, setDeviceApprovalIntent] = useState<DeviceApprovalIntent | null>(
+    initial.deviceApproval,
+  );
 
   const loadBootContext = useCallback(async (showSpinner = false) => {
     if (showSpinner) setBooting(true);
@@ -296,10 +365,19 @@ export function App() {
     capabilities?.authMode === 'self_serve';
   const requiresAuthGate = isAuthGateMode && !isAuthenticated;
   const requiresGcpIapAuth = capabilities?.authMode === 'gcp_identity' && !isAuthenticated;
+  const showDeviceApproval = Boolean(
+    deviceApprovalIntent &&
+      isAuthenticated &&
+      !requiresAuthGate &&
+      !requiresGcpIapAuth &&
+      !isIapAccessPending &&
+      !isUnenrolledIap,
+  );
   const showOnboardingWizard =
     !requiresAuthGate &&
     !requiresGcpIapAuth &&
     !isIapAccessPending &&
+    !showDeviceApproval &&
     (wizardForcedOpen || (isOrgAdmin && !onboardingCompleted && !onboardingDismissed));
 
   const effectiveMode: AppMode = canAccessOpsConsole ? mode : 'portal';
@@ -310,6 +388,7 @@ export function App() {
       requiresAuthGate ||
       requiresGcpIapAuth ||
       isIapAccessPending ||
+      showDeviceApproval ||
       showOnboardingWizard ||
       !canAccessOpsConsole
     ) {
@@ -329,6 +408,7 @@ export function App() {
     requiresAuthGate,
     requiresGcpIapAuth,
     isIapAccessPending,
+    showDeviceApproval,
     showOnboardingWizard,
     canAccessOpsConsole,
     effectiveMode,
@@ -337,12 +417,17 @@ export function App() {
 
   // Synchronize browser title & clean URL params
   useEffect(() => {
+    if (showDeviceApproval) {
+      document.title = 'Approve Device — Antigravity FinOps';
+      return;
+    }
     if (
       booting ||
       requiresAuthGate ||
       requiresGcpIapAuth ||
       isIapAccessPending ||
-      showOnboardingWizard
+      showOnboardingWizard ||
+      deviceApprovalIntent !== null
     ) {
       return;
     }
@@ -404,6 +489,8 @@ export function App() {
     requiresAuthGate,
     requiresGcpIapAuth,
     isIapAccessPending,
+    showDeviceApproval,
+    deviceApprovalIntent,
     showOnboardingWizard,
     effectiveMode,
     activeSection,
@@ -416,6 +503,18 @@ export function App() {
     gatewayTab,
     accessTab,
   ]);
+
+  function handleCompleteDeviceApproval() {
+    clearPendingDeviceApproval();
+    setDeviceApprovalIntent(null);
+    setMode('portal');
+    const url = new URL(window.location.href);
+    url.searchParams.delete('enrollmentId');
+    url.searchParams.delete('userCode');
+    url.searchParams.set('mode', 'portal');
+    url.searchParams.set('tab', 'portal');
+    window.history.replaceState({}, '', url.toString());
+  }
 
   async function handleAuthenticated(session: AuthSessionResponse) {
     setOnboardingDismissed(false);
@@ -606,6 +705,15 @@ export function App() {
             </div>
           </div>
         </div>
+      ) : showDeviceApproval && deviceApprovalIntent ? (
+        <DeviceApprovalCard
+          initialEnrollmentId={deviceApprovalIntent.enrollmentId}
+          initialUserCode={deviceApprovalIntent.userCode}
+          userEmail={whoAmI?.user?.email ?? whoAmI?.email ?? ''}
+          userDisplayName={whoAmI?.user?.displayName ?? null}
+          deploymentProfile={capabilities?.deploymentProfile ?? 'enterprise'}
+          onDone={handleCompleteDeviceApproval}
+        />
       ) : showOnboardingWizard ? (
         <OnboardingWizardPage
           adminEmail={whoAmI?.user?.email ?? whoAmI?.email}

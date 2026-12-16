@@ -32,6 +32,7 @@ import {
   getIapIdentity,
   parseOrReply,
   resolveAllowlistedServiceAccountUser,
+  resolvePublicEndpoints,
   syncTeamToLiteLlm,
   tryAutoProvisionIapUser,
   type AppServices,
@@ -341,13 +342,19 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         return reply.code(404).send({ error: 'Developer hierarchy scope not found', code: 'USER_NOT_FOUND' });
       }
 
-      const [userScopeSnaps, userPolicy, keys, recentTopups, models] = await Promise.all([
-        services.budgetEngine.getUserScopeSnapshots(targetUser),
-        services.repo.getBudgetPolicy('user', targetUser.userId),
-        services.repo.listIssuedKeys({ userId: targetUser.userId }),
-        services.repo.listTopUpRequests({ requesterUserId: targetUser.userId }),
-        services.repo.listModels(),
-      ]);
+      const [userScopeSnaps, userPolicy, keys, recentTopups, models, enrolledDevicesPage] =
+        await Promise.all([
+          services.budgetEngine.getUserScopeSnapshots(targetUser),
+          services.repo.getBudgetPolicy('user', targetUser.userId),
+          services.repo.listIssuedKeys({ userId: targetUser.userId }),
+          services.repo.listTopUpRequests({ requesterUserId: targetUser.userId }),
+          services.repo.listModels(),
+          services.repo.listEnrolledDevices({
+            userId: targetUser.userId,
+            page: 1,
+            pageSize: 50,
+          }),
+        ]);
 
       // Compute effective allowed models via strict intersection: Org ∩ BU ∩ Team ∩ User
       const allowLists = [
@@ -626,6 +633,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
 
       const gwHost = opsSettings.gatewayPublicHost;
       const cpHost = opsSettings.controlPlaneHost;
+      const publicEndpoints = resolvePublicEndpoints(opsSettings, services.config);
 
       const coaching: DeveloperCoachingSummary = buildDeveloperCoachingSummary({
         mtdSpendUsd: Math.max(monthlySpendUsd, personalSpendMtd),
@@ -655,6 +663,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           teamId: teamNode.teamId,
           name: teamNode.name,
           managerEmail: teamNode.managerEmail,
+          expiresAt: teamNode.expiresAt ?? null,
           monthlySpendUsd: teamNode.monthlySpendUsd,
           effectiveLimitUsd: teamNode.effectiveLimitUsd,
           utilizationPct: teamNode.utilizationPct,
@@ -678,6 +687,12 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         },
         gatewayPublicHost: gwHost,
         controlPlaneHost: cpHost,
+        brokerPublicUrl: publicEndpoints.brokerPublicUrl,
+        setupBaseUrl: publicEndpoints.setupBaseUrl,
+        deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
+        zeroExposureBrokerEnabled: opsSettings.zeroExposureBrokerEnabled ?? true,
+        maxDevicesPerUser: opsSettings.maxDevicesPerUser ?? 2,
+        enrolledDevices: enrolledDevicesPage.items,
         allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
         mtlsEnabled: services.config.mtlsEnabled,
         effectiveAllowedModels,

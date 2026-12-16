@@ -18,8 +18,10 @@ import {
   Copy,
   Download,
   KeyRound,
+  Laptop,
   PlusCircle,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Terminal,
   TrendingUp,
@@ -42,6 +44,7 @@ import {
   type PortalScopeSummary,
 } from '../api/client';
 import { BudgetBar } from '../components/BudgetBar';
+import { EnrolledDevicesPanel } from '../components/EnrolledDevicesPanel';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { BudgetStatusTag, StatusTag, TopUpStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
@@ -59,7 +62,7 @@ type SetupOsTab = 'unix' | 'windows' | 'jetbrains';
 
 interface FlattenedUser {
   user: UserNode;
-  team: PortalScopeSummary & { teamId: string; managerEmail?: string };
+  team: PortalScopeSummary & { teamId: string; managerEmail?: string; expiresAt?: string | null };
   bu: PortalScopeSummary & { buId: string };
   org: PortalScopeSummary & { orgId: string };
 }
@@ -98,6 +101,12 @@ export function DeveloperPortalPage({
   const [setupOs, setSetupOs] = useState<SetupOsTab>('unix');
   const [copiedKey, setCopiedKey] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+
+  // Zero-Key-Exposure 1-Command Connect My Laptop
+  const [connectOs, setConnectOs] = useState<SetupOsTab>('unix');
+  const [copiedConnectCmd, setCopiedConnectCmd] = useState(false);
+  const [revertOpen, setRevertOpen] = useState(false);
+  const [copiedRevertKey, setCopiedRevertKey] = useState<string | null>(null);
 
   // Phase 2 Loopback Token Broker (tucked under Advanced disclosure by default)
   const [phase2Open, setPhase2Open] = useState(false);
@@ -473,6 +482,45 @@ export function DeveloperPortalPage({
   const controlPlaneUrl =
     portalMe?.controlPlaneHost ??
     (typeof window !== 'undefined' ? window.location.origin : 'https://ai-portal.corp.internal');
+  const normalizedControlPlaneUrl = controlPlaneUrl.replace(/\/+$/, '');
+  const setupBaseUrl = (
+    portalMe?.setupBaseUrl ??
+    capabilities?.setupBaseUrl ??
+    `${normalizedControlPlaneUrl}/api/v1/setup`
+  ).replace(/\/+$/, '');
+  const deploymentProfile =
+    portalMe?.deploymentProfile ?? capabilities?.deploymentProfile ?? 'enterprise';
+  const isGovCitizenProfile = deploymentProfile === 'government_citizen';
+  const zeroExposureEnabled =
+    portalMe?.zeroExposureBrokerEnabled ?? capabilities?.zeroExposureBrokerEnabled ?? true;
+  const maxDevicesPerUser =
+    portalMe?.maxDevicesPerUser ?? capabilities?.maxDevicesPerUser ?? 2;
+  const allowPhase1KeyMinting =
+    (portalMe?.allowPhase1StaticKeys ?? capabilities?.allowPhase1StaticKeys ?? true) &&
+    !isGovCitizenProfile;
+
+  const zeroExposureCommands: Record<SetupOsTab, { label: string; note: string; code: string }> = {
+    unix: {
+      label: 'macOS / Linux',
+      note: 'Downloads SHA-256 verified agy-connect, signs in once in your browser to bind a Keychain P-256 DPoP key, backs up ~/.gemini/config/config.json, and connects Antigravity App, VS Code & CLI. Zero git clone, zero static API key.',
+      code: `curl -fsSL "${setupBaseUrl}/install.sh" | bash`,
+    },
+    windows: {
+      label: 'Windows',
+      note: 'Installs verified agy-connect.exe to %LOCALAPPDATA%\\Antigravity\\bin (no admin rights required), signs in once via browser SSO, binds a Windows Credential Manager key, and backs up your existing config automatically.',
+      code: `irm "${setupBaseUrl}/install.ps1" | iex`,
+    },
+    jetbrains: {
+      label: 'JetBrains / Zed',
+      note: 'First run the 1-line macOS/Linux or Windows installer so agy-connect runs locally at 127.0.0.1:8787, then add these Agent Server environment variables in JetBrains (Settings → Tools → AI / ACP Agents) or Zed:',
+      code: `AGY_LLM_GATEWAY_URL=http://127.0.0.1:8787
+AGY_LLM_GATEWAY_API_KEY=agy-connect-local-broker
+AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai`,
+    },
+  };
+  const revertCliCmd = 'agy-connect revert';
+  const revertUnixCmd = `curl -fsSL "${setupBaseUrl}/uninstall.sh" | bash`;
+  const revertWindowsCmd = `irm "${setupBaseUrl}/uninstall.ps1" | iex`;
   const activeKeyToken = issuedResult?.apiKey ?? 'sk-agy-xxxxxxxxxxxxxxxxxxxxxxxx';
   const phase2LaunchCommand = [
     `AGY_CONTROL_PLANE_URL="${controlPlaneUrl}" \\`,
@@ -660,6 +708,9 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
             <p className="font-mono-tabular text-[11.5px] text-ink-muted">
               {currentCtx.user.email} · {currentCtx.bu.name} / {currentCtx.team.name} ·{' '}
               {formatRoleLabel(currentCtx.user.role)}
+              {currentCtx.team.expiresAt
+                ? ` · Grant ends ${formatDateTime(currentCtx.team.expiresAt)}`
+                : ''}
             </p>
           </div>
         </div>
@@ -687,6 +738,184 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
           ) : null}
         </div>
       </section>
+
+      {/* 1-Command Connect My Laptop (Zero-Key-Exposure) */}
+      {zeroExposureEnabled ? (
+        <section
+          data-testid="portal-zero-exposure-connect"
+          className="ledger-surface space-y-5 p-5"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-3.5">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Laptop className="h-4 w-4 text-plot" strokeWidth={1.75} />
+                <h2 className="text-[15px] font-semibold text-ink">
+                  Connect My Laptop (Zero-Key-Exposure)
+                </h2>
+              </div>
+              <p className="mt-0.5 text-xs text-mid">
+                Paste one command to connect Antigravity App, VS Code, or CLI with hardware-bound
+                DPoP authentication — no repository clone and no static API keys stored on disk.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <StatusTag label="ZERO STATIC KEY" tone="healthy" mono />
+              {isGovCitizenProfile ? (
+                <StatusTag label="CITIZEN PROFILE" tone="cobalt" mono />
+              ) : null}
+            </div>
+          </div>
+
+          <div className="overflow-hidden rounded-lg border border-line">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-well/60 px-3.5 py-2">
+              <div
+                role="tablist"
+                aria-label="Workstation OS installer"
+                className="inline-flex rounded-md border border-line bg-paper p-0.5"
+              >
+                {(['unix', 'windows', 'jetbrains'] as SetupOsTab[]).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    id={`portal-connect-${tab}`}
+                    data-testid={`portal-connect-${tab}`}
+                    role="tab"
+                    aria-selected={connectOs === tab}
+                    onClick={() => setConnectOs(tab)}
+                    className={`rounded px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                      connectOs === tab
+                        ? 'bg-card text-ink shadow-xs'
+                        : 'text-mid hover:text-ink'
+                    }`}
+                  >
+                    {zeroExposureCommands[tab].label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                id="btn-copy-connect-cmd"
+                data-testid="btn-copy-connect-cmd"
+                onClick={() => {
+                  void navigator.clipboard.writeText(zeroExposureCommands[connectOs].code);
+                  setCopiedConnectCmd(true);
+                  window.setTimeout(() => setCopiedConnectCmd(false), 1800);
+                }}
+                className="ledger-btn-primary px-2.5 py-1 text-[11.5px]"
+              >
+                {copiedConnectCmd ? (
+                  <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+                {copiedConnectCmd ? 'Copied' : 'Copy 1-Line Command'}
+              </button>
+            </div>
+
+            <div className="bg-paper p-4">
+              <p className="mb-2.5 text-[11.5px] leading-relaxed text-mid">
+                {zeroExposureCommands[connectOs].note}
+              </p>
+              <pre
+                data-testid="portal-connect-command"
+                className="overflow-x-auto rounded-lg border border-line bg-card px-3.5 py-3 font-mono-tabular text-[12px] leading-relaxed text-ink"
+              >
+                {zeroExposureCommands[connectOs].code}
+              </pre>
+            </div>
+          </div>
+
+          {/* Inline 1-Command Clean Revert Disclosure */}
+          <div className="rounded-lg border border-line bg-paper/75">
+            <button
+              type="button"
+              id="portal-revert-toggle"
+              data-testid="portal-revert-toggle"
+              aria-expanded={revertOpen}
+              onClick={() => setRevertOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-mid transition-colors hover:text-ink"
+            >
+              <span className="inline-flex items-center gap-2">
+                <RotateCcw className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
+                <span>Need to switch back? View 1-command Revert</span>
+              </span>
+              {revertOpen ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} />
+              )}
+            </button>
+
+            {revertOpen ? (
+              <div
+                data-testid="portal-revert-panel"
+                className="space-y-3 border-t border-line bg-card px-4 py-3.5 text-xs"
+              >
+                <p className="leading-relaxed text-mid">
+                  Your original{' '}
+                  <code className="font-mono-tabular text-ink">~/.gemini/config/config.json</code>{' '}
+                  (or{' '}
+                  <code className="font-mono-tabular text-ink">
+                    %USERPROFILE%\.gemini\config\config.json
+                  </code>{' '}
+                  on Windows) is backed up automatically before enrollment. Reverting stops the
+                  local broker service, clears gateway environment variables, and restores your
+                  previous personal configuration cleanly.
+                </p>
+
+                <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-3">
+                  {[
+                    { key: 'cli', label: 'Via Installed CLI', cmd: revertCliCmd },
+                    { key: 'unix', label: 'macOS / Linux (1-line)', cmd: revertUnixCmd },
+                    { key: 'win', label: 'Windows PowerShell (1-line)', cmd: revertWindowsCmd },
+                  ].map((item) => (
+                    <div
+                      key={item.key}
+                      className="rounded-lg border border-line bg-paper p-2.5"
+                    >
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-mid">{item.label}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(item.cmd);
+                            setCopiedRevertKey(item.key);
+                            window.setTimeout(() => setCopiedRevertKey(null), 1800);
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-line bg-card px-1.5 py-0.5 text-[10.5px] font-medium text-mid hover:text-ink"
+                        >
+                          {copiedRevertKey === item.key ? (
+                            <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                          ) : (
+                            <Copy className="h-3 w-3" strokeWidth={1.75} />
+                          )}
+                          {copiedRevertKey === item.key ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                      <code className="block overflow-x-auto font-mono-tabular text-[11px] text-ink">
+                        {item.cmd}
+                      </code>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Embedded Self-Service Enrolled Laptops Panel */}
+          <div className="border-t border-line pt-4">
+            <EnrolledDevicesPanel
+              mode="self"
+              userId={currentCtx.user.userId}
+              userRole={currentCtx.user.role}
+              maxDevicesPerUser={maxDevicesPerUser}
+              initialDevices={portalMe?.enrolledDevices}
+              onDeviceRevoked={() => void loadHierarchy(true)}
+            />
+          </div>
+        </section>
+      ) : null}
 
       {/* Personal & Inherited Quota Strip */}
       <section
@@ -1147,9 +1376,10 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
 
       {/* Primary Workstation Access + My Top-Up Requests */}
       <div className="space-y-6">
-        {/* WORKSTATION ACCESS: Managed mTLS (Production) or Phase 1 Static Key (Testing Only) */}
+        {/* WORKSTATION ACCESS: Managed mTLS (Enterprise Production) or Legacy Phase 1 Static Key (Hidden for Citizen Profile or when closed) */}
+        {!isGovCitizenProfile ? (
         <section className="ledger-surface space-y-4 p-5" data-testid="portal-phase1">
-          {(portalMe?.allowPhase1StaticKeys ?? capabilities?.allowPhase1StaticKeys ?? true) ? (
+          {allowPhase1KeyMinting ? (
             <>
               <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
                 <div>
@@ -1460,6 +1690,7 @@ agy --model gemini-4-hydrogen -p "Reply OK"`}
             </div>
           )}
         </section>
+        ) : null}
 
         {/* My Top-Up Requests History */}
         <section className="ledger-surface overflow-hidden" data-testid="portal-topups-history">
@@ -1525,7 +1756,8 @@ agy --model gemini-4-hydrogen -p "Reply OK"`}
           )}
         </section>
 
-        {/* PHASE 2: Collapsible Alternative Local Loopback SSO Token Broker */}
+        {/* PHASE 2: Collapsible Alternative Local Loopback SSO Token Broker (Enterprise only) */}
+        {!isGovCitizenProfile ? (
         <section className="ledger-surface overflow-hidden" data-testid="portal-phase2">
           <button
             type="button"
@@ -1720,6 +1952,7 @@ agy --model gemini-4-hydrogen -p "Reply OK"`}
             </div>
           ) : null}
         </section>
+        ) : null}
       </div>
 
       <TopUpDrawer

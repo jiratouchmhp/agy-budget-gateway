@@ -167,6 +167,8 @@ module "cloud_run" {
   idp_sync_sa_email               = module.security.idp_sync_sa_email
   gateway_secret_ids              = module.security.gateway_secret_ids
   control_plane_secret_ids        = module.security.control_plane_secret_ids
+  broker_signing_key_secret_id    = var.broker_signing_key_secret_id != "" ? var.broker_signing_key_secret_id : module.security.broker_signing_key_secret_id
+  citizen_id_pepper_secret_id     = var.citizen_id_pepper_secret_id != "" ? var.citizen_id_pepper_secret_id : module.security.citizen_id_pepper_secret_id
   cloud_sql_private_ip            = module.data.cloud_sql_private_ip
   litellm_db_name                 = module.data.litellm_db_name
   control_plane_db_name           = module.data.control_plane_db_name

@@ -22,6 +22,15 @@ locals {
   # oidc_sso, and local_pilot/self_serve cookie auth) or whenever Control Plane IAP is enabled.
   use_idp_sync_job = var.access_mode == "multi_device" || var.enable_control_plane_iap
 
+  # Deterministic Cloud Run v2 HTTPS URL for Control Plane so Gateway's `/agy-broker/*`
+  # IAP relay can call Control Plane without introducing a Terraform resource cycle
+  # (Control Plane already references `litellm_gateway.uri`).
+  control_plane_internal_url = var.project_number != "" ? "https://${var.control_plane_service_name}-${var.project_number}.${var.region}.run.app" : var.control_plane_public_url
+  control_plane_iam_audience = (var.enable_control_plane_iap || (var.access_mode != "multi_device" && var.argolis_require_invoker_iam)) ? local.control_plane_internal_url : ""
+
+  effective_broker_signing_key_secret_id = var.broker_signing_key_secret_id != "" ? var.broker_signing_key_secret_id : lookup(var.control_plane_secret_ids, "agy-broker-signing-key", "")
+  effective_citizen_id_pepper_secret_id  = var.citizen_id_pepper_secret_id != "" ? var.citizen_id_pepper_secret_id : lookup(var.control_plane_secret_ids, "agy-citizen-id-pepper", "")
+
   # Plan-time-known IAP principals (humans, groups, domains).
   # Note: idp_sync_sa_email is bound in a dedicated `count` resource below so fresh
   # customer deployments never hit "Invalid for_each argument" when the SA is newly created.
@@ -191,7 +200,7 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         network    = var.vpc_name
         subnetwork = var.subnet_name
       }
-      egress = "PRIVATE_RANGES_ONLY"
+      egress = var.access_mode == "internal_vpc" ? "ALL_TRAFFIC" : "PRIVATE_RANGES_ONLY"
     }
 
     volumes {
@@ -337,6 +346,18 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
       env {
         name  = "CONTROL_PLANE_PORTAL_URL"
         value = var.control_plane_public_url
+      }
+      env {
+        name  = "CONTROL_PLANE_INTERNAL_URL"
+        value = local.control_plane_internal_url
+      }
+      env {
+        name  = "CONTROL_PLANE_IAM_AUDIENCE"
+        value = local.control_plane_iam_audience
+      }
+      env {
+        name  = "CONTROL_PLANE_IAP_SIGNED_JWT"
+        value = var.enable_control_plane_iap ? "true" : "false"
       }
       env {
         name  = "BUDGET_FAIL_OPEN"
@@ -495,7 +516,7 @@ resource "google_cloud_run_v2_service" "control_plane" {
   ingress              = var.access_mode == "multi_device" ? "INGRESS_TRAFFIC_ALL" : "INGRESS_TRAFFIC_INTERNAL_ONLY"
   iap_enabled          = var.enable_control_plane_iap
   invoker_iam_disabled = var.enable_control_plane_iap ? false : (var.access_mode == "multi_device" ? true : !var.argolis_require_invoker_iam)
-  custom_audiences     = compact([var.control_plane_public_url])
+  custom_audiences     = distinct(compact([var.control_plane_public_url, local.control_plane_internal_url]))
 
   template {
     service_account = var.control_plane_sa_email
@@ -795,6 +816,30 @@ resource "google_cloud_run_v2_service" "control_plane" {
           }
         }
       }
+      dynamic "env" {
+        for_each = local.effective_broker_signing_key_secret_id != "" ? [1] : []
+        content {
+          name = "BROKER_SIGNING_PRIVATE_KEY_PEM"
+          value_source {
+            secret_key_ref {
+              secret  = local.effective_broker_signing_key_secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
+      dynamic "env" {
+        for_each = local.effective_citizen_id_pepper_secret_id != "" ? [1] : []
+        content {
+          name = "CITIZEN_ID_PEPPER"
+          value_source {
+            secret_key_ref {
+              secret  = local.effective_citizen_id_pepper_secret_id
+              version = "latest"
+            }
+          }
+        }
+      }
     }
   }
 
@@ -837,6 +882,17 @@ resource "google_iap_web_cloud_run_service_iam_member" "control_plane_iap_idp_sy
   member                 = "serviceAccount:${var.idp_sync_sa_email}"
 }
 
+# Grant roles/iap.httpsResourceAccessor to the LiteLLM Gateway SA when IAP is enabled
+# so allowlisted `/agy-broker/*` relay routes can authenticate across Cloud Run IAP.
+resource "google_iap_web_cloud_run_service_iam_member" "control_plane_iap_gateway_accessor" {
+  count                  = var.enable_control_plane_iap ? 1 : 0
+  project                = var.project_id
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.control_plane.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = "serviceAccount:${var.gateway_sa_email}"
+}
+
 # Explicit least-privilege Cloud Run invoker bindings for the Control Plane.
 resource "google_cloud_run_v2_service_iam_member" "control_plane_idp_sync_invoker" {
   project  = var.project_id
@@ -844,6 +900,15 @@ resource "google_cloud_run_v2_service_iam_member" "control_plane_idp_sync_invoke
   name     = google_cloud_run_v2_service.control_plane.name
   role     = "roles/run.invoker"
   member   = "serviceAccount:${var.idp_sync_sa_email}"
+}
+
+# Grant LiteLLM Gateway SA roles/run.invoker on Control Plane for allowlisted `/agy-broker/*` IAP relay.
+resource "google_cloud_run_v2_service_iam_member" "control_plane_gateway_invoker" {
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.control_plane.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.gateway_sa_email}"
 }
 
 resource "google_cloud_run_v2_service_iam_member" "control_plane_test_vm_invoker" {
@@ -862,6 +927,13 @@ resource "google_cloud_run_v2_service_iam_member" "control_plane_admin_invoker" 
   name     = google_cloud_run_v2_service.control_plane.name
   role     = "roles/run.invoker"
   member   = "user:${var.admin_user_email}"
+}
+
+resource "google_service_account_iam_member" "gateway_sa_self_token_creator" {
+  count              = var.enable_control_plane_iap ? 1 : 0
+  service_account_id = "projects/${var.project_id}/serviceAccounts/${var.gateway_sa_email}"
+  role               = "roles/iam.serviceAccountTokenCreator"
+  member             = "serviceAccount:${var.gateway_sa_email}"
 }
 
 # ------------------------------------------------------------------------------

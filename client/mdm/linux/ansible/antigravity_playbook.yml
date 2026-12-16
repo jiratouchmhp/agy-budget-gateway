@@ -1,0 +1,266 @@
+---
+# Antigravity Enterprise Budget Gateway — Linux Fleet Ansible Playbook
+#
+# Supports two enterprise auth modes via `agy_mode`:
+#   - `broker` (default): Zero-Key-Exposure ES256 + RFC 9449 DPoP (`agy-connect` +
+#     global systemd user unit + `/etc/antigravity/admin_settings.json`)
+#   - `mtls`: Corporate X.509 client certificate (`/etc/antigravity/certs/` +
+#     `/etc/antigravity/admin_settings.json`)
+#
+# Example:
+#   ansible-playbook -i inventory.ini client/mdm/linux/ansible/antigravity_playbook.yml \
+#     -e agy_mode=broker \
+#     -e agy_gateway_url="https://agy-gateway.company.com"
+
+- name: Configure Antigravity Enterprise Budget Gateway on Linux workstations
+  hosts: all
+  become: true
+
+  vars:
+    agy_mode: broker # broker | mtls
+    agy_gateway_url: "https://agy-gateway.company.com"
+    agy_broker_port: 8787
+    agy_disable_consumer_login: true
+    agy_mdm_dir: /etc/antigravity
+    agy_cert_dir: /etc/antigravity/certs
+    agy_ca_cert_src: "" # Optional local path on Ansible controller to corporate Root CA PEM
+    agy_mtls_client_cert_src: "" # Required in mtls mode unless certs are provisioned by SCEP/Vault
+    agy_mtls_client_key_src: ""
+    agy_mtls_key_owner: root
+    agy_mtls_key_group: root
+    agy_mtls_key_mode: "0600"
+    agy_arch_map:
+      x86_64: amd64
+      amd64: amd64
+      aarch64: arm64
+      arm64: arm64
+
+  pre_tasks:
+    - name: Validate agy_mode and agy_gateway_url
+      ansible.builtin.assert:
+        that:
+          - agy_mode in ['broker', 'mtls']
+          - agy_gateway_url is match('^https?://')
+          - agy_broker_port | int >= 1
+          - agy_broker_port | int <= 65535
+        fail_msg: "Invalid agy_mode ({{ agy_mode }}), agy_gateway_url ({{ agy_gateway_url }}), or agy_broker_port."
+
+    - name: Resolve normalized Linux binary architecture
+      ansible.builtin.set_fact:
+        agy_bin_arch: "{{ agy_arch_map[ansible_architecture] | default('') }}"
+        agy_gateway_url_clean: "{{ agy_gateway_url | regex_replace('/+$', '') }}"
+
+    - name: Ensure CPU architecture is supported by agy-connect
+      when: agy_mode == 'broker'
+      ansible.builtin.assert:
+        that:
+          - agy_bin_arch in ['amd64', 'arm64']
+        fail_msg: "Unsupported architecture {{ ansible_architecture }} for agy-connect."
+
+  tasks:
+    - name: Create /etc/antigravity directory
+      ansible.builtin.file:
+        path: "{{ agy_mdm_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create /etc/antigravity/certs directory when needed
+      when: agy_ca_cert_src | length > 0 or agy_mode == 'mtls'
+      ansible.builtin.file:
+        path: "{{ agy_cert_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install optional corporate Root CA certificate
+      when: agy_ca_cert_src | length > 0
+      ansible.builtin.copy:
+        src: "{{ agy_ca_cert_src }}"
+        dest: "{{ agy_cert_dir }}/corp-ca.pem"
+        owner: root
+        group: root
+        mode: "0644"
+
+    # --------------------------------------------------------------------------
+    # Broker Mode: SHA-256 verified agy-connect + global systemd user service
+    # --------------------------------------------------------------------------
+    - name: Fetch agy-connect SHA-256 checksums manifest from Gateway IAP relay
+      when: agy_mode == 'broker'
+      ansible.builtin.uri:
+        url: "{{ agy_gateway_url_clean }}/agy-broker/setup/checksums.txt"
+        return_content: true
+        status_code: 200
+        timeout: 30
+      register: agy_checksums_resp
+
+    - name: Extract expected SHA-256 digest for linux/{{ agy_bin_arch }}
+      when: agy_mode == 'broker'
+      ansible.builtin.set_fact:
+        agy_expected_sha256: >-
+          {{
+            (agy_checksums_resp.content.splitlines()
+            | map('trim')
+            | select('match', '^[0-9a-fA-F]{64}\\s+\\*?.*(agy-connect[-_]linux[-_]' ~ agy_bin_arch ~ '|linux/' ~ agy_bin_arch ~ ')$')
+            | list
+            | first
+            | default(''))
+            .split()[0] | default('') | lower
+          }}
+
+    - name: Assert SHA-256 digest was found in checksums.txt
+      when: agy_mode == 'broker'
+      ansible.builtin.assert:
+        that:
+          - agy_expected_sha256 is match('^[0-9a-f]{64}$')
+        fail_msg: "No valid SHA-256 entry for linux/{{ agy_bin_arch }} in {{ agy_gateway_url_clean }}/agy-broker/setup/checksums.txt."
+
+    - name: Download and verify agy-connect binary into /usr/local/bin/agy-connect
+      when: agy_mode == 'broker'
+      ansible.builtin.get_url:
+        url: "{{ agy_gateway_url_clean }}/agy-broker/setup/binary/linux/{{ agy_bin_arch }}"
+        dest: /usr/local/bin/agy-connect
+        checksum: "sha256:{{ agy_expected_sha256 }}"
+        owner: root
+        group: root
+        mode: "0755"
+        timeout: 120
+
+    - name: Ensure /etc/systemd/user directory exists
+      when: agy_mode == 'broker'
+      ansible.builtin.file:
+        path: /etc/systemd/user
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install global systemd user unit /etc/systemd/user/agy-connect.service
+      when: agy_mode == 'broker'
+      ansible.builtin.copy:
+        dest: /etc/systemd/user/agy-connect.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Antigravity Connect Zero-Key-Exposure Local DPoP Proxy
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/local/bin/agy-connect serve --port {{ agy_broker_port }}
+          Restart=on-failure
+          RestartSec=15
+          UMask=0077
+          NoNewPrivileges=yes
+          MemoryMax=128M
+          TasksMax=64
+
+          [Install]
+          WantedBy=default.target
+
+    - name: Enable agy-connect.service globally for all systemd user sessions
+      when: agy_mode == 'broker'
+      ansible.builtin.file:
+        path: /etc/systemd/user/default.target.wants
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Symlink agy-connect.service into default.target.wants
+      when: agy_mode == 'broker'
+      ansible.builtin.file:
+        src: /etc/systemd/user/agy-connect.service
+        dest: /etc/systemd/user/default.target.wants/agy-connect.service
+        state: link
+
+    # --------------------------------------------------------------------------
+    # mTLS Mode: Workstation X.509 Client Certificate & Key
+    # --------------------------------------------------------------------------
+    - name: Install mTLS workstation client certificate (when supplied)
+      when: agy_mode == 'mtls' and agy_mtls_client_cert_src | length > 0
+      ansible.builtin.copy:
+        src: "{{ agy_mtls_client_cert_src }}"
+        dest: "{{ agy_cert_dir }}/client.pem"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install mTLS workstation private key (when supplied)
+      when: agy_mode == 'mtls' and agy_mtls_client_key_src | length > 0
+      ansible.builtin.copy:
+        src: "{{ agy_mtls_client_key_src }}"
+        dest: "{{ agy_cert_dir }}/client.key"
+        owner: "{{ agy_mtls_key_owner }}"
+        group: "{{ agy_mtls_key_group }}"
+        mode: "{{ agy_mtls_key_mode }}"
+      no_log: true
+
+    # --------------------------------------------------------------------------
+    # Managed admin_settings.json (root:root 0644, zero static API keys)
+    # --------------------------------------------------------------------------
+    - name: Build managed admin_settings.json structure
+      ansible.builtin.set_fact:
+        agy_admin_settings_obj: >-
+          {{
+            ({ 'caCertPath': agy_cert_dir ~ '/corp-ca.pem' } if (agy_ca_cert_src | length > 0) else {})
+            | combine({
+              'gateway': (
+                {
+                  'enabled': true,
+                  'url': 'http://127.0.0.1:' ~ (agy_broker_port | string),
+                  'wireProtocol': 'genai',
+                  'apiKey': 'local-broker-managed',
+                  'routeWebFetch': false
+                }
+                if agy_mode == 'broker' else
+                {
+                  'enabled': true,
+                  'url': agy_gateway_url_clean,
+                  'wireProtocol': 'genai',
+                  'apiKey': 'mtls-workstation-managed',
+                  'clientCertPath': agy_cert_dir ~ '/client.pem',
+                  'clientKeyPath': agy_cert_dir ~ '/client.key',
+                  'routeWebFetch': true,
+                  'customHeaders': {
+                    'X-Enterprise-Deployment': 'mtls-workstation-cert'
+                  }
+                }
+              ),
+              'models': {
+                'defaultModelId': 'gemini-4-hydrogen',
+                'list': [
+                  {'modelId': 'gemini-4-hydrogen', 'displayName': 'Gemini 4 Hydrogen (Workhorse)', 'provider': 'google', 'supportsThinking': true},
+                  {'modelId': 'gemini-4-neon', 'displayName': 'Gemini 4 Neon (Balanced Pro)', 'provider': 'google', 'supportsThinking': true},
+                  {'modelId': 'gemini-4-carbon', 'displayName': 'Gemini 4 Carbon (Frontier Reasoning)', 'provider': 'google', 'supportsThinking': true},
+                  {'modelId': 'gemini-4-argon', 'displayName': 'Gemini 4 Argon (Frontier Reasoning)', 'provider': 'google', 'supportsThinking': true}
+                ],
+                'tiers': {
+                  'flashLite': ['gemini-4-hydrogen'],
+                  'flash': ['gemini-4-hydrogen'],
+                  'pro': ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon']
+                }
+              },
+              'authControls': {
+                'disableConsumerLogin': agy_disable_consumer_login | bool
+              }
+            })
+          }}
+
+    - name: Write /etc/antigravity/admin_settings.json (0644, root:root)
+      ansible.builtin.copy:
+        dest: "{{ agy_mdm_dir }}/admin_settings.json"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ agy_admin_settings_obj | to_nice_json(indent=2) }}\n"
+
+    - name: Verify /etc/antigravity/admin_settings.json is valid JSON
+      ansible.builtin.command:
+        cmd: python3 -m json.tool "{{ agy_mdm_dir }}/admin_settings.json"
+      changed_when: false

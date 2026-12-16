@@ -15,9 +15,13 @@ import {
   type CreateIdpGroupMappingInput,
   type CreateModelCatalogInput,
   type CreateOrgInput,
+  type CreatePartnerFederationInput,
   type CreateTeamInput,
   type CreateUserInput,
+  type DeploymentProfile,
   type EnforcementScope,
+  type EnrolledDevice,
+  type EnrolledDeviceStatus,
   type FinOpsEvent,
   type FinOpsStatusClass,
   type HourlyDemandPoint,
@@ -31,6 +35,8 @@ import {
   type OnboardingState,
   type OpsSettings,
   type Organization,
+  type PartnerFederationConfig,
+  type PartnerVerificationMethod,
   type ScopeType,
   type SocAuditEvent,
   type Team,
@@ -50,6 +56,7 @@ import {
   type UpdateModelCatalogInput,
   type UpdateOpsSettingsInput,
   type UpdateOrgInput,
+  type UpdatePartnerFederationInput,
   type UpdateTeamInput,
   type UpdateUserInput,
   type UnmappedUserPolicy,
@@ -62,18 +69,27 @@ import {
   makeDefaultIdpConfig,
   makeDefaultOpsSettings,
   slugify,
+  type ApproveBrokerEnrollmentInput,
+  type BrokerEnrollmentRecord,
+  type BrokerEnrollmentStatus,
   type ControlPlaneRepository,
-  type InferenceToolTokenSummary,
-  type ToolUsageQueryFilter,
+  type CreateBrokerEnrollmentInput,
+  type CreateEnrolledDeviceInput,
   type CreateIssuedKeyRecordInput,
   type CreateTopUpRecordInput,
   type DailySpendAggregateRow,
   type EfficiencySignalRow,
+  type EnrolledDeviceRecord,
+  type InferenceToolTokenSummary,
+  type ListEnrolledDevicesFilter,
+  type ListEnrolledDevicesResult,
   type ModelSpendAggregateRow,
   type RawRunawayBurstRow,
+  type RotateDeviceRefreshTokenInput,
   type RunawayBurstThresholdOptions,
   type ScopeAggregate,
   type ScopeSpendRollup,
+  type ToolUsageQueryFilter,
   type UsageAnalyticsBucketRow,
   type UsageAnalyticsFilter,
 } from './repository.js';
@@ -150,6 +166,7 @@ function mapTeamRow(r: PgRow): Team {
     managerEmail: String(r.manager_email),
     litellmTeamId: toNullStr(r.litellm_team_id),
     active: toBool(r.active),
+    expiresAt: toNullIso(r.expires_at),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
   };
@@ -167,6 +184,7 @@ function mapUserRow(r: PgRow): User {
     teamId: String(r.team_id),
     role: String(r.role) as UserRole,
     status: String(r.status) as UserStatus,
+    citizenIdHash: toNullStr(r.citizen_id_hash),
     lastIdpSyncAt: toIso(r.last_idp_sync_at),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
@@ -279,6 +297,34 @@ function mapOpsRow(r: PgRow): OpsSettings {
     bqBillingExportTable: toNullStr(r.bq_billing_export_table),
     bqAgyVertexDirectTable: toNullStr(r.bq_agy_vertex_direct_table),
     bqAgyVertexAuditTable: toNullStr(r.bq_agy_vertex_audit_table),
+    deploymentProfile:
+      String(r.deployment_profile ?? 'enterprise') === 'government_citizen'
+        ? ('government_citizen' as DeploymentProfile)
+        : ('enterprise' as DeploymentProfile),
+    zeroExposureBrokerEnabled:
+      r.zero_exposure_broker_enabled === undefined || r.zero_exposure_broker_enabled === null
+        ? true
+        : toBool(r.zero_exposure_broker_enabled),
+    brokerAccessTokenTtlSeconds:
+      r.broker_access_token_ttl_seconds === undefined || r.broker_access_token_ttl_seconds === null
+        ? 900
+        : Math.round(toNum(r.broker_access_token_ttl_seconds, 900)),
+    brokerRefreshTokenTtlDays:
+      r.broker_refresh_token_ttl_days === undefined || r.broker_refresh_token_ttl_days === null
+        ? 30
+        : Math.round(toNum(r.broker_refresh_token_ttl_days, 30)),
+    maxDevicesPerUser:
+      r.max_devices_per_user === undefined || r.max_devices_per_user === null
+        ? 2
+        : Math.round(toNum(r.max_devices_per_user, 2)),
+    enforceAntigravityClientOnly:
+      r.enforce_antigravity_client_only === undefined || r.enforce_antigravity_client_only === null
+        ? false
+        : toBool(r.enforce_antigravity_client_only),
+    requireCitizenIdDedup:
+      r.require_citizen_id_dedup === undefined || r.require_citizen_id_dedup === null
+        ? false
+        : toBool(r.require_citizen_id_dedup),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -310,6 +356,12 @@ function mapIdpConfigRow(r: PgRow): IdpConfig {
     oidcIssuerUrl: String(r.oidc_issuer_url ?? ''),
     oidcClientId: String(r.oidc_client_id ?? ''),
     oidcGroupsClaim: String(r.oidc_groups_claim ?? 'groups') || 'groups',
+    oidcScopes:
+      r.oidc_scopes === undefined || r.oidc_scopes === null
+        ? ''
+        : String(r.oidc_scopes),
+    oidcAcrValues: String(r.oidc_acr_values ?? ''),
+    oidcCitizenIdClaim: String(r.oidc_citizen_id_claim ?? ''),
     unmappedUserPolicy,
     defaultTeamId: toNullStr(r.default_team_id),
     allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
@@ -497,6 +549,106 @@ function mapAlertRow(r: PgRow): BudgetAlertEvent {
   };
 }
 
+function mapEnrolledDeviceRecordRow(r: PgRow): EnrolledDeviceRecord {
+  return {
+    deviceId: String(r.device_id),
+    userId: String(r.user_id),
+    userEmail: String(r.user_email ?? ''),
+    ...(r.user_display_name ? { userDisplayName: String(r.user_display_name) } : {}),
+    ...(r.bu_id ? { buId: String(r.bu_id) } : {}),
+    ...(r.team_id ? { teamId: String(r.team_id) } : {}),
+    deviceName: String(r.device_name),
+    os: String(r.os),
+    arch: String(r.arch),
+    clientVersion: String(r.client_version ?? ''),
+    publicJwkJson:
+      typeof r.public_jwk_json === 'string'
+        ? r.public_jwk_json
+        : JSON.stringify(r.public_jwk_json ?? {}),
+    jwkThumbprint: String(r.jwk_thumbprint),
+    refreshTokenHash: String(r.refresh_token_hash),
+    prevRefreshTokenHash: toNullStr(r.prev_refresh_token_hash),
+    refreshFamilyId: String(r.refresh_family_id),
+    refreshExpiresAt: toIso(r.refresh_expires_at),
+    status: (String(r.status ?? 'active') === 'revoked'
+      ? 'revoked'
+      : 'active') as EnrolledDeviceStatus,
+    createdAt: toIso(r.created_at),
+    lastSeenAt: toIso(r.last_seen_at),
+    revokedAt: toNullIso(r.revoked_at),
+    revokeReason: toNullStr(r.revoke_reason),
+  };
+}
+
+function toPublicEnrolledDevice(rec: EnrolledDeviceRecord): EnrolledDevice {
+  return {
+    deviceId: rec.deviceId,
+    userId: rec.userId,
+    userEmail: rec.userEmail,
+    ...(rec.userDisplayName !== undefined ? { userDisplayName: rec.userDisplayName } : {}),
+    ...(rec.buId !== undefined ? { buId: rec.buId } : {}),
+    ...(rec.teamId !== undefined ? { teamId: rec.teamId } : {}),
+    deviceName: rec.deviceName,
+    os: rec.os,
+    arch: rec.arch,
+    clientVersion: rec.clientVersion,
+    jwkThumbprint: rec.jwkThumbprint,
+    status: rec.status,
+    createdAt: rec.createdAt,
+    lastSeenAt: rec.lastSeenAt,
+    revokedAt: rec.revokedAt,
+    revokeReason: rec.revokeReason,
+  };
+}
+
+function mapBrokerEnrollmentRow(r: PgRow): BrokerEnrollmentRecord {
+  return {
+    enrollmentId: String(r.enrollment_id),
+    userCode: toNullStr(r.user_code),
+    deviceName: String(r.device_name ?? ''),
+    os: String(r.os ?? ''),
+    arch: String(r.arch ?? ''),
+    clientVersion: String(r.client_version ?? ''),
+    publicJwkJson:
+      typeof r.public_jwk_json === 'string'
+        ? r.public_jwk_json
+        : JSON.stringify(r.public_jwk_json ?? {}),
+    jwkThumbprint: String(r.jwk_thumbprint ?? ''),
+    codeChallenge: String(r.code_challenge ?? ''),
+    status: String(r.status ?? 'pending') as BrokerEnrollmentStatus,
+    approvedUserId: toNullStr(r.approved_user_id),
+    exchangeCode: toNullStr(r.exchange_code),
+    bootstrapCodeHash: toNullStr(r.bootstrap_code_hash),
+    bootstrapTeamId: toNullStr(r.bootstrap_team_id),
+    expiresAt: toIso(r.expires_at),
+    consumedAt: toNullIso(r.consumed_at),
+    createdAt: toIso(r.created_at),
+  };
+}
+
+function mapPartnerConfigRow(r: PgRow): PartnerFederationConfig {
+  return {
+    partnerId: String(r.partner_id),
+    name: String(r.name),
+    enabled: toBool(r.enabled),
+    issuer: String(r.issuer),
+    audience: String(r.audience),
+    verificationMethod: String(r.verification_method) as PartnerVerificationMethod,
+    jwksUrl: toNullStr(r.jwks_url),
+    publicKeyPem: toNullStr(r.public_key_pem),
+    secretEnvVar: toNullStr(r.secret_env_var),
+    citizenIdClaim: String(r.citizen_id_claim ?? 'pid'),
+    emailDomainFallback: String(r.email_domain_fallback ?? 'citizen.gov.local'),
+    defaultTeamId: toNullStr(r.default_team_id),
+    allowAutoProvision: toBool(r.allow_auto_provision),
+    defaultMonthlyUsdLimit: toNum(r.default_monthly_usd_limit, 10),
+    defaultDailyUsdLimit: toNum(r.default_daily_usd_limit, 2),
+    maxParallelRequests: Math.round(toNum(r.max_parallel_requests, 2)),
+    createdAt: toIso(r.created_at),
+    updatedAt: toIso(r.updated_at),
+  };
+}
+
 export interface PgPoolOptions {
   sslRequire?: boolean;
 }
@@ -672,9 +824,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         manager_email    TEXT NOT NULL,
         litellm_team_id  TEXT UNIQUE,
         active           BOOLEAN NOT NULL DEFAULT TRUE,
+        expires_at       TIMESTAMPTZ,
         created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE teams ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS users (
         user_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -683,6 +837,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         email             TEXT NOT NULL UNIQUE,
         display_name      TEXT,
         password_hash     TEXT,
+        citizen_id_hash   TEXT,
         org_id            TEXT NOT NULL REFERENCES organizations(org_id),
         bu_id             TEXT NOT NULL REFERENCES business_units(bu_id),
         team_id           TEXT NOT NULL REFERENCES teams(team_id),
@@ -694,6 +849,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         UNIQUE (idp_provider, idp_subject)
       );
       ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS citizen_id_hash TEXT;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_users_citizen_id_hash
+        ON users (citizen_id_hash)
+        WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';
       DO $$
       DECLARE c_name TEXT;
       BEGIN
@@ -721,6 +880,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         oidc_issuer_url                TEXT NOT NULL DEFAULT '',
         oidc_client_id                 TEXT NOT NULL DEFAULT '',
         oidc_groups_claim              TEXT NOT NULL DEFAULT 'groups',
+        oidc_scopes                    TEXT NOT NULL DEFAULT '',
+        oidc_acr_values                TEXT NOT NULL DEFAULT '',
+        oidc_citizen_id_claim          TEXT NOT NULL DEFAULT '',
         unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
         default_team_id                TEXT,
         allow_local_self_registration  BOOLEAN NOT NULL DEFAULT FALSE,
@@ -734,6 +896,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_issuer_url TEXT NOT NULL DEFAULT '';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_client_id TEXT NOT NULL DEFAULT '';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_groups_claim TEXT NOT NULL DEFAULT 'groups';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_scopes TEXT NOT NULL DEFAULT '';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_acr_values TEXT NOT NULL DEFAULT '';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS oidc_citizen_id_claim TEXT NOT NULL DEFAULT '';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS unmapped_user_policy TEXT NOT NULL DEFAULT 'deny';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS default_team_id TEXT;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS allow_local_self_registration BOOLEAN NOT NULL DEFAULT FALSE;
@@ -861,6 +1026,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS cache_target_pct INT NOT NULL DEFAULT 70;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS runaway_hourly_usd NUMERIC(10, 2) NOT NULL DEFAULT 15;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS runaway_hourly_req INT NOT NULL DEFAULT 30;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS deployment_profile TEXT NOT NULL DEFAULT 'enterprise';
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS zero_exposure_broker_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS broker_access_token_ttl_seconds INT NOT NULL DEFAULT 900;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS broker_refresh_token_ttl_days INT NOT NULL DEFAULT 30;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS max_devices_per_user INT NOT NULL DEFAULT 2;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS enforce_antigravity_client_only BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS require_citizen_id_dedup BOOLEAN NOT NULL DEFAULT FALSE;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -885,6 +1057,89 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
       ALTER TABLE issued_keys ADD COLUMN IF NOT EXISTS key_prefix TEXT NOT NULL DEFAULT 'sk-agy-****';
+      DO $$
+      DECLARE c_name TEXT;
+      BEGIN
+        FOR c_name IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'issued_keys'::regclass
+            AND contype = 'c'
+            AND pg_get_constraintdef(oid) LIKE '%auth_phase%'
+        LOOP
+          EXECUTE format('ALTER TABLE issued_keys DROP CONSTRAINT IF EXISTS %I', c_name);
+        END LOOP;
+      END $$;
+      ALTER TABLE issued_keys ADD CONSTRAINT issued_keys_auth_phase_check
+        CHECK (auth_phase IN ('phase1_portal', 'phase2_broker', 'mtls_cert', 'citizen_dpop'));
+
+      CREATE TABLE IF NOT EXISTS enrolled_devices (
+        device_id               TEXT PRIMARY KEY,
+        user_id                 UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        device_name             TEXT NOT NULL,
+        os                      TEXT NOT NULL,
+        arch                    TEXT NOT NULL,
+        client_version          TEXT NOT NULL DEFAULT '',
+        public_jwk_json         TEXT NOT NULL,
+        jwk_thumbprint          TEXT NOT NULL,
+        refresh_token_hash      TEXT NOT NULL,
+        prev_refresh_token_hash TEXT,
+        refresh_family_id       TEXT NOT NULL,
+        refresh_expires_at      TIMESTAMPTZ NOT NULL,
+        status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+        created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_seen_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        revoked_at              TIMESTAMPTZ,
+        revoke_reason           TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS broker_enrollments (
+        enrollment_id       TEXT PRIMARY KEY,
+        user_code           TEXT UNIQUE,
+        device_name         TEXT NOT NULL DEFAULT '',
+        os                  TEXT NOT NULL DEFAULT '',
+        arch                TEXT NOT NULL DEFAULT '',
+        client_version      TEXT NOT NULL DEFAULT '',
+        public_jwk_json     TEXT NOT NULL DEFAULT '{}',
+        jwk_thumbprint      TEXT NOT NULL DEFAULT '',
+        code_challenge      TEXT NOT NULL DEFAULT '',
+        status              TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'consumed', 'expired')),
+        approved_user_id    UUID REFERENCES users(user_id) ON DELETE CASCADE,
+        exchange_code       TEXT,
+        bootstrap_code_hash TEXT UNIQUE,
+        bootstrap_team_id   TEXT,
+        expires_at          TIMESTAMPTZ NOT NULL,
+        consumed_at         TIMESTAMPTZ,
+        created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS partner_federation_configs (
+        partner_id                TEXT PRIMARY KEY,
+        name                      TEXT NOT NULL,
+        enabled                   BOOLEAN NOT NULL DEFAULT TRUE,
+        issuer                    TEXT NOT NULL UNIQUE,
+        audience                  TEXT NOT NULL,
+        verification_method       TEXT NOT NULL CHECK (verification_method IN ('jwks_url', 'public_key_pem', 'hmac_secret')),
+        jwks_url                  TEXT,
+        public_key_pem            TEXT,
+        secret_env_var            TEXT,
+        citizen_id_claim          TEXT NOT NULL DEFAULT 'pid',
+        email_domain_fallback     TEXT NOT NULL DEFAULT 'citizen.gov.local',
+        default_team_id           TEXT,
+        allow_auto_provision      BOOLEAN NOT NULL DEFAULT TRUE,
+        default_monthly_usd_limit NUMERIC(12, 4) NOT NULL DEFAULT 10,
+        default_daily_usd_limit   NUMERIC(12, 4) NOT NULL DEFAULT 2,
+        max_parallel_requests     INT NOT NULL DEFAULT 2,
+        created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS partner_assertion_jtis (
+        jti         TEXT NOT NULL,
+        partner_id  TEXT NOT NULL,
+        expires_at  TIMESTAMPTZ NOT NULL,
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (partner_id, jti)
+      );
 
       CREATE TABLE IF NOT EXISTS topup_requests (
         request_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1051,6 +1306,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_alerts_ts ON budget_alerts (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_pg_admin_audit_ts ON admin_audit_events (event_ts DESC);
       CREATE INDEX IF NOT EXISTS idx_issued_keys_active ON issued_keys (user_id) WHERE revoked_at IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_user_status ON enrolled_devices (user_id, status);
+      CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_jkt ON enrolled_devices (jwk_thumbprint);
+      CREATE INDEX IF NOT EXISTS idx_pg_enrolled_devices_family ON enrolled_devices (refresh_family_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_user_code ON broker_enrollments (user_code);
+      CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_bootstrap ON broker_enrollments (bootstrap_code_hash);
+      CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_expires ON broker_enrollments (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
     `;
       const lockClient = this.bootstrapLockClient.getStore();
       if (lockClient) {
@@ -1081,6 +1343,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           tool_usage_events,
           finops_events,
           topup_requests,
+          partner_assertion_jtis,
+          partner_federation_configs,
+          broker_enrollments,
+          enrolled_devices,
           issued_keys,
           budget_policies,
           idp_group_mappings,
@@ -1203,8 +1469,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async createTeam(input: CreateTeamInput): Promise<Team> {
     const teamId = input.teamId?.trim() || slugify('team', input.name);
     const res = await this.query(
-      `INSERT INTO teams (team_id, bu_id, org_id, name, manager_email, litellm_team_id, active)
-       VALUES ($1, $2, $3, $4, $5, $6, TRUE) RETURNING *`,
+      `INSERT INTO teams (team_id, bu_id, org_id, name, manager_email, litellm_team_id, active, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7::timestamptz) RETURNING *`,
       [
         teamId,
         input.buId,
@@ -1212,6 +1478,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.name,
         input.managerEmail,
         input.litellmTeamId ?? `lt-${teamId}`,
+        input.expiresAt ?? null,
       ],
     );
     return mapTeamRow(res.rows[0]);
@@ -1223,14 +1490,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const nextBuId = input.buId ?? existing.buId;
     const res = await this.query(
       `UPDATE teams
-       SET bu_id = $1, name = $2, manager_email = $3, litellm_team_id = $4, active = $5, updated_at = NOW()
-       WHERE team_id = $6 RETURNING *`,
+       SET bu_id = $1, name = $2, manager_email = $3, litellm_team_id = $4, active = $5,
+           expires_at = $6::timestamptz, updated_at = NOW()
+       WHERE team_id = $7 RETURNING *`,
       [
         nextBuId,
         input.name ?? existing.name,
         input.managerEmail ?? existing.managerEmail,
         input.litellmTeamId !== undefined ? input.litellmTeamId : existing.litellmTeamId,
         input.active ?? existing.active,
+        input.expiresAt !== undefined ? input.expiresAt : (existing.expiresAt ?? null),
         teamId,
       ],
     );
@@ -1299,17 +1568,25 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows[0] ? mapUserRow(res.rows[0]) : null;
   }
 
+  public async getUserByCitizenIdHash(citizenIdHash: string): Promise<User | null> {
+    const trimmed = citizenIdHash.trim();
+    if (!trimmed) return null;
+    const res = await this.query('SELECT * FROM users WHERE citizen_id_hash = $1', [trimmed]);
+    return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+  }
+
   public async createUser(
     input: CreateUserInput & { userId?: string; lastIdpSyncAt?: string },
   ): Promise<User> {
     const userId = input.userId ?? crypto.randomUUID();
     const provider: IdpProvider = input.idpProvider ?? 'entra_id';
     const subject = input.idpSubject?.trim() || `${provider}:${crypto.randomUUID()}`;
+    const citizenIdHash = input.citizenIdHash?.trim() || null;
     const res = await this.query(
       `INSERT INTO users (
-         user_id, idp_provider, idp_subject, email, display_name,
+         user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
          org_id, bu_id, team_id, role, status, last_idp_sync_at
-       ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11::timestamptz, NOW()))
+       ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::timestamptz, NOW()))
        RETURNING *`,
       [
         userId,
@@ -1317,6 +1594,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         subject,
         input.email.toLowerCase(),
         input.displayName,
+        citizenIdHash,
         input.orgId,
         input.buId,
         input.teamId,
@@ -1334,17 +1612,22 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<User | null> {
     const existing = await this.getUser(userId);
     if (!existing) return null;
+    const nextCitizenIdHash =
+      input.citizenIdHash !== undefined
+        ? (input.citizenIdHash?.trim() || null)
+        : (existing.citizenIdHash ?? null);
     const res = await this.query(
       `UPDATE users
        SET display_name = $1, bu_id = $2, team_id = $3, role = $4, status = $5,
-           last_idp_sync_at = $6::timestamptz, updated_at = NOW()
-       WHERE user_id::text = $7 RETURNING *`,
+           citizen_id_hash = $6, last_idp_sync_at = $7::timestamptz, updated_at = NOW()
+       WHERE user_id::text = $8 RETURNING *`,
       [
         input.displayName ?? existing.displayName,
         input.buId ?? existing.buId,
         input.teamId ?? existing.teamId,
         input.role ?? existing.role,
         input.status ?? existing.status,
+        nextCitizenIdHash,
         input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
         userId,
       ],
@@ -1670,6 +1953,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.bqAgyVertexAuditTable !== undefined
           ? input.bqAgyVertexAuditTable
           : (current.bqAgyVertexAuditTable ?? null),
+      deploymentProfile:
+        input.deploymentProfile ?? current.deploymentProfile ?? 'enterprise',
+      zeroExposureBrokerEnabled:
+        input.zeroExposureBrokerEnabled ?? current.zeroExposureBrokerEnabled ?? true,
+      brokerAccessTokenTtlSeconds:
+        input.brokerAccessTokenTtlSeconds ?? current.brokerAccessTokenTtlSeconds ?? 900,
+      brokerRefreshTokenTtlDays:
+        input.brokerRefreshTokenTtlDays ?? current.brokerRefreshTokenTtlDays ?? 30,
+      maxDevicesPerUser:
+        input.maxDevicesPerUser ?? current.maxDevicesPerUser ?? 2,
+      enforceAntigravityClientOnly:
+        input.enforceAntigravityClientOnly ?? current.enforceAntigravityClientOnly ?? false,
+      requireCitizenIdDedup:
+        input.requireCitizenIdDedup ?? current.requireCitizenIdDedup ?? false,
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -1683,8 +1980,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
          cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
          bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
-         updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, NOW())
+         deployment_profile, zero_exposure_broker_enabled, broker_access_token_ttl_seconds,
+         broker_refresh_token_ttl_days, max_devices_per_user, enforce_antigravity_client_only,
+         require_citizen_id_dedup, updated_by, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -1707,6 +2006,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          bq_billing_export_table = EXCLUDED.bq_billing_export_table,
          bq_agy_vertex_direct_table = EXCLUDED.bq_agy_vertex_direct_table,
          bq_agy_vertex_audit_table = EXCLUDED.bq_agy_vertex_audit_table,
+         deployment_profile = EXCLUDED.deployment_profile,
+         zero_exposure_broker_enabled = EXCLUDED.zero_exposure_broker_enabled,
+         broker_access_token_ttl_seconds = EXCLUDED.broker_access_token_ttl_seconds,
+         broker_refresh_token_ttl_days = EXCLUDED.broker_refresh_token_ttl_days,
+         max_devices_per_user = EXCLUDED.max_devices_per_user,
+         enforce_antigravity_client_only = EXCLUDED.enforce_antigravity_client_only,
+         require_citizen_id_dedup = EXCLUDED.require_citizen_id_dedup,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -1732,6 +2038,13 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.bqBillingExportTable,
         next.bqAgyVertexDirectTable ?? null,
         next.bqAgyVertexAuditTable ?? null,
+        next.deploymentProfile ?? 'enterprise',
+        next.zeroExposureBrokerEnabled ?? true,
+        next.brokerAccessTokenTtlSeconds ?? 900,
+        next.brokerRefreshTokenTtlDays ?? 30,
+        next.maxDevicesPerUser ?? 2,
+        next.enforceAntigravityClientOnly ?? false,
+        next.requireCitizenIdDedup ?? false,
         next.updatedBy ?? null,
       ],
     );
@@ -2004,6 +2317,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       oidcIssuerUrl: input.oidcIssuerUrl ?? current.oidcIssuerUrl,
       oidcClientId: input.oidcClientId ?? current.oidcClientId,
       oidcGroupsClaim: input.oidcGroupsClaim ?? current.oidcGroupsClaim,
+      oidcScopes: input.oidcScopes ?? current.oidcScopes ?? '',
+      oidcAcrValues: input.oidcAcrValues ?? current.oidcAcrValues ?? '',
+      oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? current.oidcCitizenIdClaim ?? '',
       unmappedUserPolicy: input.unmappedUserPolicy ?? current.unmappedUserPolicy,
       defaultTeamId:
         input.defaultTeamId !== undefined ? input.defaultTeamId : current.defaultTeamId,
@@ -2019,10 +2335,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       `INSERT INTO idp_config (
          id, active_provider, entra_tenant_id, entra_client_id, entra_issuer_url,
          gcp_client_id, gcp_domain, gcp_customer_id, oidc_issuer_url, oidc_client_id,
-         oidc_groups_claim, unmapped_user_policy, default_team_id,
+         oidc_groups_claim, oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
+         unmapped_user_policy, default_team_id,
          allow_local_self_registration, bootstrap_admin_retired,
          sync_interval_minutes, last_sync_at, auto_offboard_enabled, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::timestamptz, $17, NOW())
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::timestamptz, $20, NOW())
        ON CONFLICT (id) DO UPDATE SET
          active_provider = EXCLUDED.active_provider,
          entra_tenant_id = EXCLUDED.entra_tenant_id,
@@ -2034,6 +2351,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          oidc_issuer_url = EXCLUDED.oidc_issuer_url,
          oidc_client_id = EXCLUDED.oidc_client_id,
          oidc_groups_claim = EXCLUDED.oidc_groups_claim,
+         oidc_scopes = EXCLUDED.oidc_scopes,
+         oidc_acr_values = EXCLUDED.oidc_acr_values,
+         oidc_citizen_id_claim = EXCLUDED.oidc_citizen_id_claim,
          unmapped_user_policy = EXCLUDED.unmapped_user_policy,
          default_team_id = EXCLUDED.default_team_id,
          allow_local_self_registration = EXCLUDED.allow_local_self_registration,
@@ -2054,6 +2374,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.oidcIssuerUrl,
         next.oidcClientId,
         next.oidcGroupsClaim,
+        next.oidcScopes ?? '',
+        next.oidcAcrValues ?? '',
+        next.oidcCitizenIdClaim ?? '',
         next.unmappedUserPolicy,
         next.defaultTeamId,
         next.allowLocalSelfRegistration,
@@ -3219,5 +3542,446 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       totalSchemaEstTokens: toNum(r.total_schema_est_tokens),
       totalEstimatedUsd: toNum(r.total_estimated_usd),
     };
+  }
+
+  // Zero-Key-Exposure Broker: Enrolled Devices
+  public async createEnrolledDevice(
+    input: CreateEnrolledDeviceInput,
+  ): Promise<EnrolledDeviceRecord> {
+    const now = new Date().toISOString();
+    const deviceId = input.deviceId?.trim() || `dev-${crypto.randomUUID()}`;
+    const refreshFamilyId = input.refreshFamilyId?.trim() || `fam-${crypto.randomUUID()}`;
+    const createdAt = input.createdAt ?? now;
+    const lastSeenAt = input.lastSeenAt ?? createdAt;
+
+    await this.query(
+      `INSERT INTO enrolled_devices (
+         device_id, user_id, device_name, os, arch, client_version,
+         public_jwk_json, jwk_thumbprint, refresh_token_hash, prev_refresh_token_hash,
+         refresh_family_id, refresh_expires_at, status, created_at, last_seen_at,
+         revoked_at, revoke_reason
+       ) VALUES (
+         $1, $2::uuid, $3, $4, $5, $6,
+         $7, $8, $9, NULL,
+         $10, $11::timestamptz, 'active', $12::timestamptz, $13::timestamptz,
+         NULL, NULL
+       )`,
+      [
+        deviceId,
+        input.userId,
+        input.deviceName,
+        input.os,
+        input.arch,
+        input.clientVersion,
+        input.publicJwkJson,
+        input.jwkThumbprint,
+        input.refreshTokenHash,
+        refreshFamilyId,
+        input.refreshExpiresAt,
+        createdAt,
+        lastSeenAt,
+      ],
+    );
+    return (await this.getEnrolledDevice(deviceId))!;
+  }
+
+  public async getEnrolledDevice(deviceId: string): Promise<EnrolledDeviceRecord | null> {
+    const res = await this.query(
+      `SELECT d.*, u.email AS user_email, u.display_name AS user_display_name,
+              u.bu_id AS bu_id, u.team_id AS team_id
+       FROM enrolled_devices d
+       LEFT JOIN users u ON u.user_id = d.user_id
+       WHERE d.device_id = $1`,
+      [deviceId],
+    );
+    return res.rows[0] ? mapEnrolledDeviceRecordRow(res.rows[0]) : null;
+  }
+
+  public async listEnrolledDevices(
+    filter?: ListEnrolledDevicesFilter,
+  ): Promise<ListEnrolledDevicesResult> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (filter?.status && filter.status !== 'all') {
+      params.push(filter.status);
+      clauses.push(`d.status = $${params.length}`);
+    }
+    if (filter?.buId) {
+      params.push(filter.buId);
+      clauses.push(`u.bu_id = $${params.length}`);
+    }
+    if (filter?.teamId) {
+      params.push(filter.teamId);
+      clauses.push(`u.team_id = $${params.length}`);
+    }
+    if (filter?.userId) {
+      params.push(filter.userId);
+      clauses.push(`d.user_id::text = $${params.length}`);
+    }
+    if (filter?.search) {
+      params.push(`%${filter.search.trim().toLowerCase()}%`);
+      const p = `$${params.length}`;
+      clauses.push(
+        `(LOWER(d.device_name) LIKE ${p} OR LOWER(d.device_id) LIKE ${p} OR LOWER(d.os) LIKE ${p} OR LOWER(d.arch) LIKE ${p} OR LOWER(d.jwk_thumbprint) LIKE ${p} OR LOWER(COALESCE(u.email, '')) LIKE ${p} OR LOWER(COALESCE(u.display_name, '')) LIKE ${p})`,
+      );
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const countRes = await this.query(
+      `SELECT COUNT(*)::int AS cnt
+       FROM enrolled_devices d
+       LEFT JOIN users u ON u.user_id = d.user_id
+       ${where}`,
+      params,
+    );
+    const total = toNum(countRes.rows[0]?.cnt, 0);
+    const pageSize = Math.min(100, Math.max(1, Math.floor(filter?.pageSize ?? 25)));
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Math.floor(filter?.page ?? 1)));
+    const offset = (page - 1) * pageSize;
+
+    const rowsRes = await this.query(
+      `SELECT d.*, u.email AS user_email, u.display_name AS user_display_name,
+              u.bu_id AS bu_id, u.team_id AS team_id
+       FROM enrolled_devices d
+       LEFT JOIN users u ON u.user_id = d.user_id
+       ${where}
+       ORDER BY d.last_seen_at DESC, d.created_at DESC
+       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      [...params, pageSize, offset],
+    );
+
+    return {
+      items: rowsRes.rows.map((r) => toPublicEnrolledDevice(mapEnrolledDeviceRecordRow(r))),
+      total,
+      page,
+      pageSize,
+      totalPages,
+    };
+  }
+
+  public async listActiveDevicesForUser(userId: string): Promise<EnrolledDeviceRecord[]> {
+    const res = await this.query(
+      `SELECT d.*, u.email AS user_email, u.display_name AS user_display_name,
+              u.bu_id AS bu_id, u.team_id AS team_id
+       FROM enrolled_devices d
+       LEFT JOIN users u ON u.user_id = d.user_id
+       WHERE d.user_id::text = $1 AND d.status = 'active'
+       ORDER BY d.created_at ASC`,
+      [userId],
+    );
+    return res.rows.map(mapEnrolledDeviceRecordRow);
+  }
+
+  public async rotateDeviceRefreshToken(
+    deviceId: string,
+    input: RotateDeviceRefreshTokenInput,
+  ): Promise<EnrolledDeviceRecord | null> {
+    const lastSeenAt = input.lastSeenAt ?? new Date().toISOString();
+    const params: unknown[] = [
+      input.newRefreshTokenHash,
+      input.newRefreshExpiresAt,
+      lastSeenAt,
+      deviceId,
+    ];
+    let extraClause = '';
+    if (input.expectedRefreshTokenHash !== undefined) {
+      params.push(input.expectedRefreshTokenHash);
+      extraClause = ` AND refresh_token_hash = $${params.length}`;
+    }
+    const res = await this.query(
+      `UPDATE enrolled_devices
+       SET prev_refresh_token_hash = refresh_token_hash,
+           refresh_token_hash = $1,
+           refresh_expires_at = $2::timestamptz,
+           last_seen_at = $3::timestamptz
+       WHERE device_id = $4 AND status = 'active'${extraClause}
+       RETURNING device_id`,
+      params,
+    );
+    if (!res.rowCount) return null;
+    return this.getEnrolledDevice(deviceId);
+  }
+
+  public async revokeEnrolledDevice(
+    deviceId: string,
+    reason: string,
+    revokedAt = new Date().toISOString(),
+  ): Promise<EnrolledDeviceRecord | null> {
+    const res = await this.query(
+      `UPDATE enrolled_devices
+       SET status = 'revoked',
+           revoked_at = COALESCE(revoked_at, $1::timestamptz),
+           revoke_reason = COALESCE(revoke_reason, $2)
+       WHERE device_id = $3
+       RETURNING device_id`,
+      [revokedAt, reason, deviceId],
+    );
+    if (!res.rowCount) return null;
+    return this.getEnrolledDevice(deviceId);
+  }
+
+  public async revokeAllDevicesForUser(
+    userId: string,
+    reason: string,
+    revokedAt = new Date().toISOString(),
+  ): Promise<EnrolledDeviceRecord[]> {
+    const res = await this.query(
+      `UPDATE enrolled_devices d
+       SET status = 'revoked', revoked_at = $1::timestamptz, revoke_reason = $2
+       FROM users u
+       WHERE d.user_id = u.user_id AND d.user_id::text = $3 AND d.status = 'active'
+       RETURNING d.*, u.email AS user_email, u.display_name AS user_display_name,
+                 u.bu_id AS bu_id, u.team_id AS team_id`,
+      [revokedAt, reason, userId],
+    );
+    return res.rows.map(mapEnrolledDeviceRecordRow);
+  }
+
+  public async revokeDeviceFamily(
+    refreshFamilyId: string,
+    reason: string,
+    revokedAt = new Date().toISOString(),
+  ): Promise<EnrolledDeviceRecord[]> {
+    const res = await this.query(
+      `UPDATE enrolled_devices d
+       SET status = 'revoked', revoked_at = $1::timestamptz, revoke_reason = $2
+       FROM users u
+       WHERE d.user_id = u.user_id AND d.refresh_family_id = $3 AND d.status = 'active'
+       RETURNING d.*, u.email AS user_email, u.display_name AS user_display_name,
+                 u.bu_id AS bu_id, u.team_id AS team_id`,
+      [revokedAt, reason, refreshFamilyId],
+    );
+    return res.rows.map(mapEnrolledDeviceRecordRow);
+  }
+
+  // Zero-Key-Exposure Broker: Device Enrollments & Bootstrap Sessions
+  public async createBrokerEnrollment(
+    input: CreateBrokerEnrollmentInput,
+  ): Promise<BrokerEnrollmentRecord> {
+    const enrollmentId = input.enrollmentId?.trim() || `enr-${crypto.randomUUID()}`;
+    const res = await this.query(
+      `INSERT INTO broker_enrollments (
+         enrollment_id, user_code, device_name, os, arch, client_version,
+         public_jwk_json, jwk_thumbprint, code_challenge, status,
+         approved_user_id, exchange_code, bootstrap_code_hash, bootstrap_team_id,
+         expires_at, consumed_at, created_at
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6,
+         $7, $8, $9, $10,
+         $11::uuid, $12, $13, $14,
+         $15::timestamptz, NULL, COALESCE($16::timestamptz, NOW())
+       ) RETURNING *`,
+      [
+        enrollmentId,
+        input.userCode ?? null,
+        input.deviceName ?? '',
+        input.os ?? '',
+        input.arch ?? '',
+        input.clientVersion ?? '',
+        input.publicJwkJson ?? '{}',
+        input.jwkThumbprint ?? '',
+        input.codeChallenge ?? '',
+        input.status ?? 'pending',
+        input.approvedUserId ?? null,
+        input.exchangeCode ?? null,
+        input.bootstrapCodeHash ?? null,
+        input.bootstrapTeamId ?? null,
+        input.expiresAt,
+        input.createdAt ?? null,
+      ],
+    );
+    return mapBrokerEnrollmentRow(res.rows[0]);
+  }
+
+  public async getBrokerEnrollment(
+    enrollmentId: string,
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const res = await this.query(
+      'SELECT * FROM broker_enrollments WHERE enrollment_id = $1',
+      [enrollmentId],
+    );
+    return res.rows[0] ? mapBrokerEnrollmentRow(res.rows[0]) : null;
+  }
+
+  public async getBrokerEnrollmentByUserCode(
+    userCode: string,
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const normalized = userCode.trim().toUpperCase();
+    if (!normalized) return null;
+    const res = await this.query(
+      'SELECT * FROM broker_enrollments WHERE UPPER(user_code) = $1',
+      [normalized],
+    );
+    return res.rows[0] ? mapBrokerEnrollmentRow(res.rows[0]) : null;
+  }
+
+  public async getBrokerEnrollmentByBootstrapHash(
+    bootstrapCodeHash: string,
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const trimmed = bootstrapCodeHash.trim();
+    if (!trimmed) return null;
+    const res = await this.query(
+      'SELECT * FROM broker_enrollments WHERE bootstrap_code_hash = $1',
+      [trimmed],
+    );
+    return res.rows[0] ? mapBrokerEnrollmentRow(res.rows[0]) : null;
+  }
+
+  public async approveBrokerEnrollment(
+    enrollmentId: string,
+    input: ApproveBrokerEnrollmentInput,
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const res = await this.query(
+      `UPDATE broker_enrollments
+       SET status = 'approved', approved_user_id = $1::uuid, exchange_code = $2
+       WHERE enrollment_id = $3 AND status = 'pending' AND expires_at > NOW()
+       RETURNING *`,
+      [input.approvedUserId, input.exchangeCode, enrollmentId],
+    );
+    return res.rows[0] ? mapBrokerEnrollmentRow(res.rows[0]) : null;
+  }
+
+  public async consumeBrokerEnrollment(
+    enrollmentId: string,
+    consumedAt = new Date().toISOString(),
+  ): Promise<BrokerEnrollmentRecord | null> {
+    const res = await this.query(
+      `UPDATE broker_enrollments
+       SET status = 'consumed', consumed_at = $1::timestamptz
+       WHERE enrollment_id = $2 AND status = 'approved' AND consumed_at IS NULL AND expires_at > $1::timestamptz
+       RETURNING *`,
+      [consumedAt, enrollmentId],
+    );
+    return res.rows[0] ? mapBrokerEnrollmentRow(res.rows[0]) : null;
+  }
+
+  // Partner Federation Configs & Assertion Replay Guard
+  public async listPartnerConfigs(): Promise<PartnerFederationConfig[]> {
+    const res = await this.query(
+      'SELECT * FROM partner_federation_configs ORDER BY name ASC, created_at ASC',
+    );
+    return res.rows.map(mapPartnerConfigRow);
+  }
+
+  public async getPartnerConfig(partnerId: string): Promise<PartnerFederationConfig | null> {
+    const res = await this.query(
+      'SELECT * FROM partner_federation_configs WHERE partner_id = $1',
+      [partnerId],
+    );
+    return res.rows[0] ? mapPartnerConfigRow(res.rows[0]) : null;
+  }
+
+  public async getPartnerConfigByIssuer(
+    issuer: string,
+  ): Promise<PartnerFederationConfig | null> {
+    const trimmed = issuer.trim();
+    if (!trimmed) return null;
+    const res = await this.query(
+      'SELECT * FROM partner_federation_configs WHERE issuer = $1',
+      [trimmed],
+    );
+    return res.rows[0] ? mapPartnerConfigRow(res.rows[0]) : null;
+  }
+
+  public async createPartnerConfig(
+    input: CreatePartnerFederationInput,
+  ): Promise<PartnerFederationConfig> {
+    const partnerId = input.partnerId?.trim() || slugify('partner', input.name);
+    const res = await this.query(
+      `INSERT INTO partner_federation_configs (
+         partner_id, name, enabled, issuer, audience, verification_method,
+         jwks_url, public_key_pem, secret_env_var, citizen_id_claim,
+         email_domain_fallback, default_team_id, allow_auto_provision,
+         default_monthly_usd_limit, default_daily_usd_limit, max_parallel_requests,
+         created_at, updated_at
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6,
+         $7, $8, $9, $10,
+         $11, $12, $13,
+         $14, $15, $16,
+         NOW(), NOW()
+       ) RETURNING *`,
+      [
+        partnerId,
+        input.name,
+        input.enabled ?? true,
+        input.issuer.trim(),
+        input.audience.trim(),
+        input.verificationMethod,
+        input.jwksUrl ?? null,
+        input.publicKeyPem ?? null,
+        input.secretEnvVar ?? null,
+        input.citizenIdClaim ?? 'pid',
+        input.emailDomainFallback ?? 'citizen.gov.local',
+        input.defaultTeamId ?? null,
+        input.allowAutoProvision ?? true,
+        input.defaultMonthlyUsdLimit ?? 10,
+        input.defaultDailyUsdLimit ?? 2,
+        input.maxParallelRequests ?? 2,
+      ],
+    );
+    return mapPartnerConfigRow(res.rows[0]);
+  }
+
+  public async updatePartnerConfig(
+    partnerId: string,
+    input: UpdatePartnerFederationInput,
+  ): Promise<PartnerFederationConfig | null> {
+    const existing = await this.getPartnerConfig(partnerId);
+    if (!existing) return null;
+    const res = await this.query(
+      `UPDATE partner_federation_configs
+       SET name = $1, enabled = $2, issuer = $3, audience = $4, verification_method = $5,
+           jwks_url = $6, public_key_pem = $7, secret_env_var = $8, citizen_id_claim = $9,
+           email_domain_fallback = $10, default_team_id = $11, allow_auto_provision = $12,
+           default_monthly_usd_limit = $13, default_daily_usd_limit = $14,
+           max_parallel_requests = $15, updated_at = NOW()
+       WHERE partner_id = $16 RETURNING *`,
+      [
+        input.name ?? existing.name,
+        input.enabled ?? existing.enabled,
+        input.issuer !== undefined ? input.issuer.trim() : existing.issuer,
+        input.audience !== undefined ? input.audience.trim() : existing.audience,
+        input.verificationMethod ?? existing.verificationMethod,
+        input.jwksUrl !== undefined ? input.jwksUrl : existing.jwksUrl,
+        input.publicKeyPem !== undefined ? input.publicKeyPem : existing.publicKeyPem,
+        input.secretEnvVar !== undefined ? input.secretEnvVar : existing.secretEnvVar,
+        input.citizenIdClaim ?? existing.citizenIdClaim,
+        input.emailDomainFallback ?? existing.emailDomainFallback,
+        input.defaultTeamId !== undefined ? input.defaultTeamId : existing.defaultTeamId,
+        input.allowAutoProvision ?? existing.allowAutoProvision,
+        input.defaultMonthlyUsdLimit ?? existing.defaultMonthlyUsdLimit,
+        input.defaultDailyUsdLimit ?? existing.defaultDailyUsdLimit,
+        input.maxParallelRequests ?? existing.maxParallelRequests,
+        partnerId,
+      ],
+    );
+    return res.rows[0] ? mapPartnerConfigRow(res.rows[0]) : null;
+  }
+
+  public async deletePartnerConfig(partnerId: string): Promise<boolean> {
+    const res = await this.query(
+      'DELETE FROM partner_federation_configs WHERE partner_id = $1',
+      [partnerId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  public async recordPartnerJtiIfUnused(
+    partnerId: string,
+    jti: string,
+    expiresAt: string,
+  ): Promise<boolean> {
+    await this.query('DELETE FROM partner_assertion_jtis WHERE expires_at <= NOW()');
+    const res = await this.query(
+      `INSERT INTO partner_assertion_jtis (jti, partner_id, expires_at, created_at)
+       VALUES ($1, $2, $3::timestamptz, NOW())
+       ON CONFLICT (partner_id, jti) DO NOTHING
+       RETURNING jti`,
+      [jti, partnerId, expiresAt],
+    );
+    return (res.rowCount ?? 0) > 0;
   }
 }

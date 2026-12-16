@@ -25,6 +25,7 @@ import {
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 import type { ControlPlaneRepository } from '../db/repository.js';
+import type { BrokerJwks } from './brokerCrypto.js';
 
 export class BudgetServiceUnavailableError extends Error {
   public readonly statusCode = 503;
@@ -308,6 +309,9 @@ export class BudgetEngine {
   private luaSha: string | null = null;
   private readonly luaSource: string;
   private readonly localInflight = new Map<string, number>();
+  private readonly localDpopJtis = new Map<string, number>();
+  private readonly localRevokedDevices = new Map<string, number>();
+  private cachedBrokerJwks: BrokerJwks | null = null;
   private lockChain: Promise<void> = Promise.resolve();
   private _redisConnected = false;
   private _policiesSynced = false;
@@ -409,6 +413,9 @@ export class BudgetEngine {
         await this.syncAllModelsToRedisInternal();
         await this.syncOpsSettingsToRedisInternal();
         await this.syncAllUserIdentitiesToRedisInternal();
+        if (this.cachedBrokerJwks) {
+          await this.redis.set('agy:broker:jwks', JSON.stringify(this.cachedBrokerJwks));
+        }
         await this.warmRedisSpendFromSql();
         this._redisConnected = true;
         this._policiesSynced = true;
@@ -717,6 +724,11 @@ export class BudgetEngine {
       fail_closed_on_redis_error: settings.failClosedOnRedisError ? 'true' : 'false',
       slack_webhook_url: settings.slackWebhookUrl ?? '',
       teams_webhook_url: settings.teamsWebhookUrl ?? '',
+      deployment_profile: settings.deploymentProfile ?? 'enterprise',
+      zero_exposure_broker_enabled:
+        (settings.zeroExposureBrokerEnabled ?? true) ? 'true' : 'false',
+      enforce_antigravity_client_only:
+        (settings.enforceAntigravityClientOnly ?? false) ? 'true' : 'false',
     });
   }
 
@@ -732,12 +744,92 @@ export class BudgetEngine {
     }
   }
 
-  private static serializeUserIdentityForRedis(user: User, policy?: BudgetPolicy | null): string {
+  /**
+   * Publishes the broker's ES256 public JWKS to Redis (`agy:broker:jwks`) so LiteLLM Gateway
+   * verifies `agy_bt_...` device-bound tokens with zero Control Plane round-trips.
+   */
+  public async syncBrokerJwksToRedis(jwks: BrokerJwks): Promise<void> {
+    this.cachedBrokerJwks = jwks;
+    if (!this.redis) return;
+    try {
+      await this.redis.set('agy:broker:jwks', JSON.stringify(jwks));
+    } catch (err) {
+      console.error(
+        '[BudgetEngine] syncBrokerJwksToRedis failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  /**
+   * Immediately flags a revoked device ID in Redis (`agy:revoked:device:<deviceId>` TTL 3600s)
+   * so already-minted short-lived broker access tokens are rejected instantly on the Gateway.
+   */
+  public async revokeDeviceInRedis(deviceId: string, ttlSeconds = 3600): Promise<void> {
+    const trimmed = deviceId.trim();
+    if (!trimmed) return;
+    const ttl = Math.max(60, Math.floor(ttlSeconds));
+    this.localRevokedDevices.set(trimmed, Date.now() + ttl * 1000);
+    if (!this.redis) return;
+    try {
+      await this.redis.set(`agy:revoked:device:${trimmed}`, '1', 'EX', ttl);
+    } catch (err) {
+      console.error(
+        `[BudgetEngine] revokeDeviceInRedis failed for device '${trimmed}':`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  /**
+   * Checks whether a DPoP proof `jti` is fresh and atomically records it for 180s
+   * (`SET agy:dpop:jti:<sha256hex(jti)> 1 EX 180 NX`), falling back to an in-memory
+   * TTL map when Redis is absent. Returns `true` if fresh (unused), `false` if replayed.
+   */
+  public async checkAndStoreDpopJti(jti: string, ttlSeconds = 180): Promise<boolean> {
+    const trimmed = jti.trim();
+    if (!trimmed) return false;
+    const ttl = Math.max(30, Math.floor(ttlSeconds));
+    const digest = crypto.createHash('sha256').update(trimmed, 'utf8').digest('hex');
+
+    if (this.redis) {
+      try {
+        const res = await this.redis.set(`agy:dpop:jti:${digest}`, '1', 'EX', ttl, 'NX');
+        return res === 'OK';
+      } catch (err) {
+        console.error(
+          '[BudgetEngine] checkAndStoreDpopJti Redis error (falling back to local store):',
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+
+    const nowMs = Date.now();
+    if (this.localDpopJtis.size > 1000) {
+      for (const [k, expMs] of this.localDpopJtis.entries()) {
+        if (expMs <= nowMs) {
+          this.localDpopJtis.delete(k);
+        }
+      }
+    }
+    const existingExp = this.localDpopJtis.get(digest);
+    if (existingExp !== undefined && existingExp > nowMs) {
+      return false;
+    }
+    this.localDpopJtis.set(digest, nowMs + ttl * 1000);
+    return true;
+  }
+
+  private static serializeUserIdentityForRedis(
+    user: User,
+    policy?: BudgetPolicy | null,
+    cohortExpiresAt?: string | null,
+  ): string {
     return JSON.stringify({
-      user_id: user.userId,
       org_id: user.orgId,
       bu_id: user.buId,
       team_id: user.teamId,
+      user_id: user.userId,
       user_email: user.email.toLowerCase(),
       display_name: user.displayName,
       role: user.role,
@@ -745,20 +837,40 @@ export class BudgetEngine {
       tpm_limit: policy?.tpmLimit ?? null,
       rpm_limit: policy?.rpmLimit ?? null,
       max_parallel_requests: policy?.maxParallelRequests ?? null,
+      cohort_expires_at: cohortExpiresAt ?? null,
     });
   }
 
   /**
-   * Mirrors a user's email -> hierarchy/status/velocity-limits record into Redis (`agy:user_email:<email>`)
-   * so LiteLLM Gateway `custom_auth.py` resolves mTLS workstation certificates in <1 ms,
-   * enforces TPM/RPM/Concurrency caps identically to virtual keys, and immediately blocks suspended/offboarded accounts.
+   * Mirrors a user's hierarchy/status/velocity-limits/cohort-expiry record into Redis under both
+   * `agy:user_email:<email>` (for mTLS cert resolution) and `agy:user_id:<userId>` (for ES256+DPoP
+   * broker tokens) so LiteLLM Gateway `custom_auth.py` resolves identities in <1 ms and immediately
+   * blocks suspended/offboarded accounts or expired cohorts.
    */
   public async syncUserIdentityToRedis(user: User): Promise<void> {
     if (!this.redis) return;
     try {
-      const policy = await this.repo.getBudgetPolicy('user', user.userId);
+      const [policy, team] = await Promise.all([
+        this.repo.getBudgetPolicy('user', user.userId),
+        this.repo.getTeam(user.teamId),
+      ]);
+      const serialized = BudgetEngine.serializeUserIdentityForRedis(
+        user,
+        policy,
+        team?.expiresAt ?? null,
+      );
       const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
-      await this.redis.set(emailKey, BudgetEngine.serializeUserIdentityForRedis(user, policy));
+      const userIdKey = `agy:user_id:${user.userId}`;
+      const pipe = this.redis.pipeline();
+      pipe.set(emailKey, serialized);
+      pipe.set(userIdKey, serialized);
+      const results = await pipe.exec();
+      if (!results) {
+        throw new Error('Redis pipeline returned null while syncing user identity');
+      }
+      for (const [cmdErr] of results) {
+        if (cmdErr) throw cmdErr;
+      }
     } catch (err) {
       console.error(
         `[BudgetEngine] Failed to sync user identity '${user.email}' to Redis:`,
@@ -769,21 +881,27 @@ export class BudgetEngine {
 
   private async syncAllUserIdentitiesToRedisInternal(): Promise<void> {
     if (!this.redis) return;
-    const [users, policies] = await Promise.all([
+    const [users, policies, teams] = await Promise.all([
       this.repo.listUsers(),
       this.repo.listBudgetPolicies(),
+      this.repo.listTeams(),
     ]);
     if (users.length === 0) return;
     const userPolicyById = new Map(
       policies.filter((p) => p.scopeType === 'user').map((p) => [p.scopeId, p]),
     );
+    const teamById = new Map(teams.map((t) => [t.teamId, t]));
     const pipe = this.redis.pipeline();
     for (const user of users) {
       const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
-      pipe.set(
-        emailKey,
-        BudgetEngine.serializeUserIdentityForRedis(user, userPolicyById.get(user.userId)),
+      const userIdKey = `agy:user_id:${user.userId}`;
+      const serialized = BudgetEngine.serializeUserIdentityForRedis(
+        user,
+        userPolicyById.get(user.userId),
+        teamById.get(user.teamId)?.expiresAt ?? null,
       );
+      pipe.set(emailKey, serialized);
+      pipe.set(userIdKey, serialized);
     }
     const results = await pipe.exec();
     if (!results) {

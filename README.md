@@ -1,30 +1,31 @@
 # Antigravity Enterprise Budget Gateway
 
-Antigravity Enterprise Budget Gateway sits between Google Antigravity clients and Vertex AI Model Garden on a **100% Pay-As-You-Go (PAYG)** billing model (no Gemini Enterprise seat licenses required). It enforces hierarchical USD spend caps and native LiteLLM rate limits across users, teams, business units, and organizations without patching IDE binaries, ties developer keys to corporate SSO (Google Cloud Identity, Microsoft Entra ID, or Okta — no GCP WIF pools needed in gateway mode), and scrubs sensitive data from prompts and responses inline with Google Cloud Model Armor.
+Antigravity Enterprise Budget Gateway sits between Google Antigravity clients and Vertex AI Model Garden on a **100% Pay-As-You-Go (PAYG)** billing model (no Gemini Enterprise seat licenses required). It enforces hierarchical USD spend caps and native LiteLLM rate limits across users, teams/cohorts, business units, and organizations without patching IDE binaries, eliminates exposed static API keys through either a zero-key-exposure DPoP device broker (`agy-connect`) or corporate mTLS certificates, and scrubs sensitive data from prompts and responses inline with Google Cloud Model Armor.
 
-- **Zero-key enterprise workstation auth (mTLS) + Phase 1 testing toggle:** Supports two clear rollout stages — fast **Phase 1 static keys (Testing / POC Only)** for Day-0 pilot laptops, and **Enterprise mTLS Workstation Certificates** (Antigravity `clientCertPath` / `clientKeyPath` verified by GCP ALB `ServerTlsPolicy` + `gateway/custom_auth.py`) with a 1-click admin kill-switch (`allowPhase1StaticKeys`) to close Phase 1 and revoke all pilot keys before production GA.
-- **2-axis budget & velocity governance:** Enforces hierarchical micro-USD caps in Memorystore Redis (`org`, `bu`, `team`, `user`, plus `user_daily` loop guardrails) with 70% and 85% alerts, 90% auto-downgrade to `gemini-4-hydrogen`, and 100% fail-closed HTTP 429 hard stops, while syncing optional TPM, RPM, and concurrency limits natively into LiteLLM OSS Teams and Virtual Keys.
-- **FinOps for AI Coding Tools & FOCUS 1.2:** Breaks down every scope (`Org -> BU -> Team -> Engineer`) across four unified Dashboard tabs — **Overview** (Burn-Up Runway & 4-way Token Cost Anatomy), **Efficiency & Waste** (blended `$/1M` tokens, hidden thinking tax, missed prompt cache opportunity, long-context cliffs, Pareto concentration, runaway agent burst watch, and deterministic optimization playbook), **What-If Simulator** (live policy & routing scenario modeling), and **Chargeback & FOCUS** (Cost-Center BvA ledger, FinOps Foundation FOCUS 1.2 CSV exports, and Slack/Teams Executive Digests) — plus personal burn pacing and cost coaching in **My Workspace**.
-- **Corporate identity and offboarding:** Connects to Google Cloud Identity, Microsoft Entra ID, generic OIDC providers, or standalone local accounts. Revokes virtual keys automatically on offboarding.
-- **Inline Model Armor SDP:** Scans native Google GenAI prompts and SSE streams regionally using Cloud DLP inspect and de-identify templates.
-- **Split-plane BigQuery telemetry:** Separates metadata-only FinOps usage (`ag_finops`) from CMEK-encrypted, redacted SOC prompt audits (`ag_audit_prompts`).
+- **Zero-key-exposure workstation auth (`agy-connect` + RFC 9449 DPoP & corporate mTLS):** Supports three clear rollout profiles — **`agy-connect` DPoP Broker** (pure Go CLI, OS Keychain/DPAPI/libsecret P-256 device key, 15-minute RAM-only `agy_bt_<jwt>`, zero static keys on disk — ideal for both managed enterprises and unmanaged citizen/BYOD programs), **Corporate mTLS Workstation Certificates** (GCP ALB `ServerTlsPolicy` + Jamf/Intune/Linux PKI including a Windows SCEP PEM bridge), and **Phase 1 Static Keys (Testing / POC Only)** with a 1-click admin kill-switch (`allowPhase1StaticKeys`) before GA.
+- **Turnkey cross-OS setup, automatic backups & MDM kits:** Self-serve 1-command installers (`install.sh` / `install.ps1`) and repo scripts automatically back up `~/.gemini/config/config.json` before modifying anything and restore it cleanly in one command (`agy-connect revert --yes`, `uninstall.sh`, `uninstall.ps1`, or `--reset`). Enterprise endpoint teams get turnkey Jamf Pro (`.pkg`), Microsoft Intune (Win32 + SCEP PEM bridge), and Linux (`systemd` + Ansible) deployment kits.
+- **Government-to-Citizen (G2C) & ThaID / Partner Portal federation:** Supports direct National Digital ID / ThaID OIDC (`pid` claim hashed via peppered HMAC-SHA256 into `citizen_id_hash` — raw 13-digit National IDs are never stored) and zero-double-login trusted partner handoffs (`POST /api/v1/auth/partner/handoff` and `GET /api/v1/auth/partner/sso`) with strict 1-citizen = 1-grant deduplication, per-user device limits, and cohort expiration timestamps (`team.expiresAt`).
+- **2-axis budget & velocity governance:** Enforces hierarchical micro-USD caps in Memorystore Redis (`org`, `bu`, `team`, `user`, plus `user_daily` loop guardrails) with 70% and 85% alerts, 90% auto-downgrade to `gemini-4-hydrogen`, per-scope model allowlist intersection (`Org ∩ BU ∩ Team ∩ User`), and 100% fail-closed HTTP 429 hard stops, while syncing optional TPM, RPM, and concurrency limits into LiteLLM OSS.
+- **FinOps for AI Coding Tools & FOCUS 1.2:** Breaks down every scope (`Org -> BU -> Team -> Engineer`) across **Overview** (Burn-Up Runway & 4-way Token Cost Anatomy), **Efficiency & Waste** (blended `$/1M` tokens, hidden thinking tax, missed prompt cache opportunity, long-context cliffs, Pareto concentration, runaway burst watch), **What-If Simulator**, **Tools & Agent** (dual-layer Gateway Wire + `/agy-otel` OTLP tool telemetry), and **Chargeback & FOCUS** (Cost-Center BvA ledger, FOCUS 1.2 CSV exports, Slack/Teams digests).
+- **Inline Model Armor SDP & split-plane BigQuery:** Scans native Google GenAI prompts and SSE streams regionally using Cloud DLP inspect and de-identify templates, separating metadata-only FinOps usage (`ag_finops`) from CMEK-encrypted, redacted SOC prompt audits (`ag_audit_prompts`).
 
 ## How It Works
 
 ```mermaid
 flowchart LR
-    WS["Workstation"] --> CP["Control Plane"]
-    WS --> GW["LiteLLM Gateway"]
+    CLIENT["Antigravity App / CLI / IDEs"] -->|"127.0.0.1:8787 (agy-connect)\nor mTLS Client Cert"| GW["LiteLLM Gateway\n(/v1beta/*, /agy-otel/*, /agy-broker/*)"]
+    GW -->|"IAP Relay (IAM ID Token)\nfor /agy-broker/*"| CP["Control Plane\n(Admin UI, SSO, ES256 Broker)"]
+    BROWSER["Browser\n(Workspace / Entra / Okta / ThaID)"] --> CP
     CP <--> SQL["Cloud SQL"]
     CP <--> REDIS["Memorystore Redis"]
     GW <--> SQL
     GW <--> REDIS
     GW --> MA["Model Armor"]
     GW --> VTX["Vertex AI"]
-    GW --> BQ["BigQuery"]
+    GW --> BQ["BigQuery\n(ag_finops + CMEK ag_audit_prompts)"]
 ```
 
-Developers sign in to the Control Plane to mint an expiring virtual key (or run the Phase 2 OIDC loopback helper) and point their Antigravity client at the LiteLLM Gateway. On each inference call, the Gateway checks and reserves budget atomically in Redis, runs Model Armor inline, forwards approved requests to Vertex AI with Gemini Enterprise attribution headers, and streams telemetry to BigQuery.
+In **Zero-Key-Exposure Broker mode**, developers or citizens enroll once with `agy-connect` (via browser SSO or a 5-minute Partner Portal bootstrap code). `agy-connect` keeps a device P-256 key and rotating refresh token in the OS Keychain, mints 15-minute RAM-only `agy_bt_<jwt>` tokens, signs per-request RFC 9449 DPoP proofs for both inference and OTLP telemetry (`127.0.0.1:8787/agy-otel`), and never writes a static `sk-...` key to disk. On every inference call, the Gateway verifies the DPoP proof and instant Redis revocation state, checks and reserves budget atomically in Redis Lua, runs Model Armor inline, forwards approved requests to Vertex AI with Gemini Enterprise attribution headers, and streams telemetry to BigQuery.
 
 ## Quick Start
 
@@ -46,7 +47,7 @@ For the Docker Compose stack, sign in at `http://localhost:8080` with `admin@loc
 
 ### Deploy to Google Cloud
 
-Container images build remotely in Cloud Build, so Docker is not required locally. Install `gcloud`, `terraform >= 1.7`, `python3 >= 3.10`, and `openssl`, then check your workstation:
+Container images build remotely in Cloud Build (including all 6 cross-compiled `agy-connect` Go binaries baked into the Control Plane container with SHA-256 checksums), so Docker and Go are not required locally. Install `gcloud`, `terraform >= 1.7`, `python3 >= 3.10`, and `openssl`, then check your workstation:
 
 ```bash
 make doctor
@@ -79,30 +80,39 @@ make verify ENV=pilot
 
 | Option | Default (`multi_device` / `pilot`) | Private or HA (`internal_vpc` / `ha_prod`) |
 | :--- | :--- | :--- |
-| Ingress (`MODE`) | `multi_device`: Public `*.run.app` Cloud Run HTTPS with virtual keys and optional Cloud Run IAP; no VPN or custom CA needed | `internal_vpc`: `INGRESS_TRAFFIC_INTERNAL_ONLY` behind a Regional Internal HTTPS ALB (`*.corp.internal`) for VPN or Interconnect access |
+| Ingress (`MODE`) | `multi_device`: Public `*.run.app` Cloud Run HTTPS with optional Cloud Run IAP + Gateway `/agy-broker/*` relay; no VPN or custom CA needed | `internal_vpc`: `INGRESS_TRAFFIC_INTERNAL_ONLY` behind a Regional Internal HTTPS ALB (`*.corp.internal`) for VPN or Interconnect access |
 | Sizing (`SIZING`) | `pilot`: Zonal Cloud SQL (`db-custom-2-7680`), 1 GiB Basic Redis, 30-day SOC retention (`OIDC_ENFORCE=true` by default for `gcp_identity` and `oidc_sso`) | `ha_prod`: Regional HA Cloud SQL (`db-custom-4-15360`) with deletion protection, 4 GiB Standard HA Redis, 90-day SOC retention, `OIDC_ENFORCE=true` |
 
 See [Infrastructure and Security](docs/infrastructure.md#sizing-profiles-ingress-modes-and-org-policies) for custom domains, Cloud Armor, and GCP organization policy compatibility.
 
-## Day-1 Onboarding (2-Stage Rollout)
+## Day-1 Onboarding (Choose Your Workstation Auth Profile)
 
-After `make deploy` finishes, onboard your team in two straightforward stages:
+After `make deploy` finishes, open the **Admin Console URL**, complete the 4-step Setup Wizard, and roll out workstations using the profile that matches your fleet:
 
-1. **Stage 1 — 15-Minute Pilot (Phase 1 Testing Keys):** Open the **Admin Console URL**, finish the 4-step Setup Wizard (IdP, budgets, role mappings, and workstation auth choice), and connect 2–5 test laptops with one command (`client/setup/setup_laptop_unix.sh` or `setup_laptop_windows.ps1`).
-2. **Stage 2 — Enterprise Production (mTLS Workstation Certs, Zero API Keys):** Enable `enable_gateway_mtls = true` in Terraform with your corporate Root CA PEM, push device certificates + `admin_settings.json` via MDM (or `setup_laptop_unix.sh --mode mtls` / `setup_laptop_windows.ps1 -Mode mtls`), then open **Gateway → Guardrails & Settings → Workstation Auth & MDM** and click **Close Phase 1 & Revoke Keys**.
+1. **Zero-Key-Exposure DPoP Broker (`agy-connect`, Recommended for Managed & Unmanaged / Citizen Fleets):**
+   Run one command with no `sudo`/Admin required (or push via Jamf / Intune / Linux MDM kits):
+   - **macOS / Linux:** `curl -fsSL "<SETUP_BASE>/install.sh" | bash`
+   - **Windows (PowerShell):** `irm "<SETUP_BASE>/install.ps1" | iex`
+   - **Clean 1-Command Revert:** `agy-connect revert --yes` (or `uninstall.sh` / `uninstall.ps1`) — restores the automatic pre-install backup of `~/.gemini/config/config.json`, stops the local proxy, clears OS Keychain, and revokes the device.
+2. **Corporate mTLS Workstation Certificates (Zero-Login Enterprise PKI):**
+   Set `enable_gateway_mtls = true` in Terraform with your corporate Root CA PEM, push device certs + `admin_settings.json` via Jamf, Intune (with `export_windows_scep_cert.ps1`), or Linux Ansible, then click **Close Phase 1 & Revoke Keys** in **Gateway → Guardrails & Settings → Workstation Auth & MDM**.
+3. **Phase 1 Static Keys (15-Minute Testing / POC Only):**
+   Mint an expiring personal key from **Dev Portal** and run `client/setup/setup_laptop_unix.sh` or `setup_laptop_windows.ps1` (`--reset` / `-Reset` restores your original config cleanly). Close Phase 1 before production GA.
 
-Both stages skip Antigravity's Google Cloud / WIF / Billing Model prompts completely and route Antigravity App, `agy` CLI, VS Code, and Visual Studio directly through Governed Vertex AI PAYG. Both scripts also configure Antigravity's native metadata-only OTLP/HTTP client telemetry (`ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=<GATEWAY_URL>/agy-otel`, opt-out via `--no-otel`) so **Dashboard → Tools & Agent** and **Access → Audit & Traces → Tools** display coalesced tool invocations, MCP server adoption, schema/result token tax, error/hook-denial rates, and execution latency alongside always-on server-side Gateway Wire extraction. Full admin, mTLS PKI, and MDM instructions live in [Admin and Developer Onboarding](docs/onboarding.md).
+All profiles skip Antigravity's Google Cloud / WIF / Billing Model prompts completely and route Antigravity App, `agy` CLI, VS Code, and Visual Studio directly through Governed Vertex AI PAYG. OTLP client tool telemetry routes either through `http://127.0.0.1:8787/agy-otel` (in `agy-connect` broker mode, using DPoP with zero static keys) or directly to `<GATEWAY_URL>/agy-otel` (in mTLS/Phase 1 modes, opt-out via `--no-otel`). Full cross-OS setup, responsibility matrix, ThaID / Partner integration, and MDM kit guides live in [Admin and Developer Onboarding](docs/onboarding.md).
 
 ## Authentication Options
 
-| Mode | Provider | How it works |
+| Mode / Integration | Provider | How it works |
 | :--- | :--- | :--- |
-| `gcp_identity` | Google Cloud Identity / Workspace | Cloud Run built-in IAP signs users in with no password screen and syncs groups via the Cloud Identity API. |
+| `gcp_identity` | Google Cloud Identity / Workspace | Cloud Run built-in IAP signs users in with no password screen and syncs groups via the Cloud Identity API; headless CLI installers and `agy-connect` route through the Gateway's allowlisted `/agy-broker/*` IAP relay. |
 | `oidc_sso` | Microsoft Entra ID | Browser OIDC Auth Code with PKCE handles sign-in; Microsoft Graph syncs nested security groups every 15 minutes. |
 | `oidc_sso` | Okta / Ping / Generic OIDC | Browser OIDC Auth Code with PKCE maps roles from token `groups` claims on login; the scheduled job revokes suspended keys. |
+| `oidc_sso` (Path A) | ThaID / National Digital ID | Direct OIDC federation extracting `pid` (configurable via `oidcCitizenIdClaim`) into a PDPA-safe peppered HMAC-SHA256 `citizen_id_hash` for strict 1-citizen = 1-grant deduplication; raw National IDs are never stored. |
+| Partner Handoff (Path B) | Third-Party Citizen Portals | Signed short-lived (`<= 300s`, single-use `jti`) partner assertions hit `POST /api/v1/auth/partner/handoff` (returns 1-line `install.sh?code=...` / `install.ps1?code=...`) or `GET /api/v1/auth/partner/sso` (browser session launch with zero second login). |
 | `local_pilot` | Standalone Local | Uses scrypt-hashed local accounts, signed session cookies, and optional domain- or invite-code-gated self-registration. |
 
-Provider setup steps live in [Admin and Developer Onboarding](docs/onboarding.md#1-identity-provider-prerequisites).
+Provider and ThaID / Partner setup steps live in [Admin and Developer Onboarding](docs/onboarding.md#1-identity-provider-prerequisites).
 
 ## Project Layout
 
@@ -110,13 +120,13 @@ Provider setup steps live in [Admin and Developer Onboarding](docs/onboarding.md
 setup.sh        Day-0 preflight check (--doctor) and environment setup wizard
 apps/           Fastify Control Plane API (api/) and React Admin UI (web/)
 packages/       Shared TypeScript types, Zod schemas, and pricing math
-gateway/        LiteLLM proxy config, native GenAI callbacks, and Redis Lua engine
-client/         Laptop setup scripts, MDM templates, and Phase 2 loopback helper
+gateway/        LiteLLM proxy config, DPoP/mTLS custom_auth, /agy-otel + /agy-broker relay, Redis Lua engine
+client/         Zero-dep Go CLI (agy-connect/), cross-OS setup scripts (setup/), turnkey MDM kits (mdm/{jamf,intune,linux}/), and legacy Python loopback helper
 config/         Starter bootstrap JSON and IdP templates under config/templates/
 environments/   example.env and gitignored per-environment deploy configs
 db/             PostgreSQL DDL and optional BigQuery SQL views
 infra/          Modular Terraform stack and deploy, bootstrap, and destroy scripts
-scripts/        8-gate live E2E verification script (verify.sh)
+scripts/        8-gate live E2E verification script (verify.sh) and dev mTLS cert generator
 docs/           Setup, infrastructure, onboarding, operations, and local dev guides
 ```
 
@@ -124,8 +134,8 @@ docs/           Setup, infrastructure, onboarding, operations, and local dev gui
 
 - [Getting Started](docs/getting-started.md): Prerequisites, interactive and GitOps setup, bootstrap config schema, deploy, verify, and safe teardown.
 - [Customer Handoff & APAC Replication](docs/customer-handoff.md): APAC region/Model Armor residency matrix, monthly GCP cost estimate, IT/InfoSec pre-flight checklist, and 15-minute POV runbook.
-- [Infrastructure and Security](docs/infrastructure.md): GCP topology, Terraform modules, IAM, sizing profiles, ingress modes, and runtime enforcement internals.
-- [Admin and Developer Onboarding](docs/onboarding.md): Day-1 IdP setup, 4-step Setup Wizard, laptop scripts, IDE surface notes, and MDM rollout.
-- [Day-2 Operations](docs/operations.md): Budget policies, top-ups, model catalog pricing, directory sync, BigQuery SQL, and troubleshooting.
+- [Infrastructure and Security](docs/infrastructure.md): GCP topology, Terraform modules, IAM, Zero-Key-Exposure G2C architecture, honest 5-layer threat model, IAP `/agy-broker/*` relay, and runtime enforcement internals.
+- [Admin and Developer Onboarding](docs/onboarding.md): Day-1 IdP setup, ThaID & Partner Portal federation, Setup Wizard, Cross-OS Manual vs. MDM matrix, `agy-connect` backup/revert, and Jamf/Intune/Linux MDM kits.
+- [Day-2 Operations](docs/operations.md): Budget policies, device revocation (`<1s` Redis kill-switch), broker key & citizen pepper rotation, cohort expiration management, IAP `/agy-broker/*` ops, BigQuery SQL, and troubleshooting.
 - [Local Development](docs/local-development.md): Local SQLite dev server, Docker Compose stack, test suites, and code layout.
 - [Security Policy](SECURITY.md) and [License (Apache 2.0)](LICENSE).
