@@ -1,7 +1,63 @@
+import type { DisplayCurrency } from '@agy/shared';
+
 /**
  * Formatting helpers for currency, tokens, percentages, latencies, and timestamps.
  * All financial and telemetry strings are intended for JetBrains Mono tabular rendering.
  */
+
+const VALID_DISPLAY_CURRENCIES = new Set<DisplayCurrency>([
+  'USD',
+  'THB',
+  'SGD',
+  'IDR',
+  'JPY',
+  'AUD',
+]);
+
+const DISPLAY_CURRENCY_SYMBOL: Record<DisplayCurrency, string> = {
+  USD: '$',
+  THB: '฿',
+  SGD: 'S$',
+  IDR: 'Rp',
+  JPY: '¥',
+  AUD: 'A$',
+};
+
+let activeDisplayCurrency: DisplayCurrency = 'USD';
+let activeExchangeRateToUsd = 1;
+
+export function setActiveDisplayCurrency(
+  currency?: DisplayCurrency | string | null,
+  rate?: number | null,
+): void {
+  const normalized = (currency ?? 'USD').toUpperCase() as DisplayCurrency;
+  if (VALID_DISPLAY_CURRENCIES.has(normalized)) {
+    activeDisplayCurrency = normalized;
+  } else {
+    activeDisplayCurrency = 'USD';
+  }
+  if (
+    activeDisplayCurrency !== 'USD' &&
+    typeof rate === 'number' &&
+    Number.isFinite(rate) &&
+    rate > 0
+  ) {
+    activeExchangeRateToUsd = rate;
+  } else {
+    activeExchangeRateToUsd = 1;
+  }
+}
+
+export function getActiveDisplayCurrency(): { currency: DisplayCurrency; rate: number } {
+  return {
+    currency: activeDisplayCurrency,
+    rate: activeExchangeRateToUsd,
+  };
+}
+
+export function isLocalDisplayCurrencyActive(): boolean {
+  return activeDisplayCurrency !== 'USD' && activeExchangeRateToUsd > 0;
+}
 
 export function formatCurrency(usd: number | null | undefined, decimals?: number): string {
   const safe = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
@@ -26,6 +82,73 @@ export function formatCurrency(usd: number | null | undefined, decimals?: number
     minimumFractionDigits: resolvedDecimals,
     maximumFractionDigits: resolvedDecimals,
   }).format(safe);
+}
+
+/**
+ * Formats a canonical USD amount in the active org display currency (e.g. USD `$35.00`,
+ * THB `฿1,240`, SGD `S$46.90`, JPY `¥5,250`). Canonical accounting always stays in USD.
+ */
+export function formatDisplayCurrency(
+  usd: number | null | undefined,
+  options?: {
+    decimals?: number;
+    compact?: boolean;
+    currency?: DisplayCurrency;
+    rate?: number;
+  },
+): string {
+  const currency = options?.currency ?? activeDisplayCurrency;
+  const rate =
+    options?.rate !== undefined && Number.isFinite(options.rate) && options.rate > 0
+      ? options.rate
+      : currency === activeDisplayCurrency
+        ? activeExchangeRateToUsd
+        : 1;
+
+  if (currency === 'USD') {
+    if (options?.compact) return formatCompactUsd(usd);
+    return formatCurrency(usd, options?.decimals);
+  }
+
+  const safeUsd = typeof usd === 'number' && Number.isFinite(usd) ? usd : 0;
+  const converted = safeUsd * rate;
+  const abs = Math.abs(converted);
+  const sign = converted < 0 ? '-' : '';
+  const sym = DISPLAY_CURRENCY_SYMBOL[currency] ?? `${currency} `;
+
+  if (options?.compact) {
+    if (abs >= 1_000_000) return `${sign}${sym}${(abs / 1_000_000).toFixed(2)}M`;
+    if (abs >= 10_000) return `${sign}${sym}${(abs / 1_000).toFixed(1)}k`;
+  }
+
+  let resolvedDecimals: number;
+  if (options?.decimals !== undefined) {
+    resolvedDecimals = options.decimals;
+  } else if (currency === 'JPY' || currency === 'IDR') {
+    resolvedDecimals = abs > 0 && abs < 1 ? 2 : 0;
+  } else if (currency === 'THB') {
+    if (abs === 0) resolvedDecimals = 0;
+    else if (abs >= 100) resolvedDecimals = 0;
+    else if (abs >= 1) resolvedDecimals = 2;
+    else resolvedDecimals = abs < 0.01 ? 4 : 2;
+  } else {
+    resolvedDecimals = abs > 0 && abs < 1 && abs < 0.01 ? 4 : 2;
+  }
+
+  const formattedNum = new Intl.NumberFormat('en-US', {
+    minimumFractionDigits: resolvedDecimals,
+    maximumFractionDigits: resolvedDecimals,
+  }).format(abs);
+  return `${sign}${sym}${formattedNum}`;
+}
+
+/**
+ * Returns the canonical USD string when a non-USD display currency is active,
+ * suitable for calm tooltips and secondary subtitles. Returns null when USD is active.
+ */
+export function formatUsdSubtitle(usd: number | null | undefined, decimals?: number): string | null {
+  if (!isLocalDisplayCurrencyActive()) return null;
+  return `${formatCurrency(usd, decimals)} USD`;
 }
 
 /**

@@ -23,12 +23,14 @@ import {
   Shield,
   ShieldAlert,
   Sparkles,
+  UserCheck,
   Zap,
 } from 'lucide-react';
 import {
   getHierarchy,
   getModels,
   getPaginatedUsers,
+  getPortalWhoAmI,
   simulateGatewayRequest,
   streamGatewayRequest,
   type LiveGatewayStreamOutcome,
@@ -55,6 +57,7 @@ import {
 
 interface SimulatorPageProps {
   capabilities?: OpsCapabilities | null;
+  operatorEmail?: string | null;
   onJumpToTopUps: () => void;
 }
 
@@ -153,11 +156,16 @@ interface SessionRunItem {
   outcome: ConsoleOutcome;
 }
 
-export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPageProps) {
+export function SimulatorPage({
+  capabilities,
+  operatorEmail = null,
+  onJumpToTopUps,
+}: SimulatorPageProps) {
   const { pushToast } = useToast();
   const isLiveGateway = capabilities?.liveGatewayConnected === true;
 
   const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
+  const [selfUser, setSelfUser] = useState<UserNode | null>(null);
   const [selectedUser, setSelectedUser] = useState<UserNode | null>(null);
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -189,13 +197,28 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
 
   const selectedUserRef = useRef<UserNode | null>(null);
   selectedUserRef.current = selectedUser;
+  const selfUserRef = useRef<UserNode | null>(null);
+  selfUserRef.current = selfUser;
 
   const loadData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     setError(null);
     try {
       const currentSelected = selectedUserRef.current;
-      const [h, m, usersPage] = await Promise.all([
+      let resolvedSelfEmail =
+        selfUserRef.current?.email?.trim().toLowerCase() ||
+        operatorEmail?.trim().toLowerCase() ||
+        null;
+
+      if (!resolvedSelfEmail && !selfUserRef.current) {
+        const whoami = await getPortalWhoAmI().catch(() => null);
+        resolvedSelfEmail =
+          whoami?.user?.email?.trim().toLowerCase() ||
+          whoami?.email?.trim().toLowerCase() ||
+          null;
+      }
+
+      const [h, m, usersPage, selfPage] = await Promise.all([
         getHierarchy({ includeUsers: false }),
         getModels(),
         getPaginatedUsers({
@@ -204,6 +227,13 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
           pageSize: 25,
           sortBy: 'spend_desc',
         }),
+        resolvedSelfEmail && !selfUserRef.current
+          ? getPaginatedUsers({
+              q: resolvedSelfEmail,
+              page: 1,
+              pageSize: 25,
+            }).catch(() => null)
+          : Promise.resolve(null),
       ]);
       setTree(h);
 
@@ -218,16 +248,32 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
       const availableModels = enabledModels.length > 0 ? enabledModels : m;
       setModels(availableModels);
 
+      const foundSelf =
+        selfUserRef.current ??
+        (resolvedSelfEmail
+          ? (selfPage?.items.find((u) => u.email.toLowerCase() === resolvedSelfEmail) ??
+            usersPage.items.find((u) => u.email.toLowerCase() === resolvedSelfEmail) ??
+            null)
+          : null);
+
       const matched = currentSelected
         ? usersPage.items.find((u) => u.userId === currentSelected.userId)
         : undefined;
+
+      if (foundSelf) {
+        if (matched && matched.userId === foundSelf.userId) {
+          setSelfUser(matched);
+        } else if (!selfUserRef.current) {
+          setSelfUser(foundSelf);
+        }
+      }
+
       if (matched) {
         setSelectedUser(matched);
       } else if (!currentSelected) {
+        // Default to "Run as me" so operators test against their own budget first.
         const preferred =
-          usersPage.items.find(
-            (u) => u.userStatus === 'active' && u.utilizationPct >= 75 && u.utilizationPct < 100,
-          ) ??
+          foundSelf ??
           usersPage.items.find((u) => u.userStatus === 'active') ??
           usersPage.items[0] ??
           null;
@@ -253,7 +299,7 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
     } finally {
       setLoading(false);
     }
-  }, [isLiveGateway]);
+  }, [isLiveGateway, operatorEmail]);
 
   useEffect(() => {
     void loadData(false);
@@ -508,6 +554,18 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
 
   const selectedModel = models.find((m) => m.modelId === selectedModelId);
   const outcomeIsLive = lastOutcome?.executionMode === 'live_gateway';
+  const isRunningAsSelf = Boolean(
+    (selfUser && currentCtx.user.userId === selfUser.userId) ||
+      (!selfUser &&
+        operatorEmail &&
+        currentCtx.user.email.toLowerCase() === operatorEmail.trim().toLowerCase()),
+  );
+  const isImpersonatingOther = Boolean(
+    (selfUser && currentCtx.user.userId !== selfUser.userId) ||
+      (!selfUser &&
+        operatorEmail &&
+        currentCtx.user.email.toLowerCase() !== operatorEmail.trim().toLowerCase()),
+  );
   const normalizedHeaders = Object.entries(liveHeaders).filter(([k]) => {
     const lower = k.toLowerCase();
     return lower.startsWith('x-agy') || lower === 'content-type' || lower === 'retry-after';
@@ -538,9 +596,25 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
 
           {/* User Selector (1,000+ user async search picker) */}
           <div>
-            <label className="ledger-label">
-              {isLiveGateway ? 'Execute As Engineer' : 'Simulate As Engineer'}
-            </label>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <label className="text-xs font-medium text-ink-secondary">
+                {isLiveGateway ? 'Execute As Engineer' : 'Simulate As Engineer'}
+              </label>
+              {isRunningAsSelf ? (
+                <StatusTag label="Run as me" tone="cobalt" />
+              ) : selfUser ? (
+                <button
+                  type="button"
+                  id="sim-run-as-me-btn"
+                  data-testid="sim-run-as-me-btn"
+                  onClick={() => setSelectedUser(selfUser)}
+                  className="inline-flex items-center gap-1 rounded border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle"
+                >
+                  <UserCheck className="h-3 w-3" />
+                  Run as me
+                </button>
+              ) : null}
+            </div>
             <AsyncScopePicker
               tree={tree}
               value={{
@@ -558,6 +632,35 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
             <p className="ledger-hint mt-1 font-mono-tabular">
               {currentCtx.user.email} · {currentCtx.bu.name} / {currentCtx.team.name}
             </p>
+            {isImpersonatingOther ? (
+              <div
+                role="alert"
+                data-testid="simulator-impersonation-notice"
+                className="mt-2.5 flex items-start gap-2 rounded-lg border border-status-alert-border bg-status-alert-bg/65 px-3 py-2 text-[11.5px] leading-relaxed text-ink-primary"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-alert" />
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold text-status-alert">
+                    Testing as another user — live spend &amp; audit apply
+                  </p>
+                  <p className="mt-0.5 text-ink-secondary">
+                    Requests executed here charge real spend against{' '}
+                    <strong className="text-ink-primary">{currentCtx.user.displayName}</strong>
+                    &apos;s personal, team, and BU caps, and are recorded in the Admin Audit Trail (
+                    <code className="font-mono-tabular">gateway.simulate_as_user</code>).
+                  </p>
+                  {selfUser ? (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedUser(selfUser)}
+                      className="mt-1.5 font-medium text-accent hover:underline"
+                    >
+                      Switch back to {selfUser.displayName} (Run as me)
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
           </div>
 
           {/* Model Selector */}
@@ -827,7 +930,10 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
                       <span className="font-mono-tabular text-xs font-bold text-status-blocked">
                         HTTP {lastOutcome.httpStatus} TOO MANY REQUESTS
                       </span>
-                      <BudgetDecisionTag decision="BLOCK" />
+                      <BudgetDecisionTag
+                        decision={lastOutcome.budgetAction}
+                        httpStatus={lastOutcome.httpStatus}
+                      />
                       {lastOutcome.triggeredScope ? (
                         <StatusTag
                           label={`Scope: ${formatScopeLabel(lastOutcome.triggeredScope)}`}
@@ -1034,7 +1140,10 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
                     tone={outcomeIsLive ? 'healthy' : 'alert'}
                     mono
                   />
-                  <BudgetDecisionTag decision={lastOutcome.budgetAction} />
+                  <BudgetDecisionTag
+                    decision={lastOutcome.budgetAction}
+                    httpStatus={lastOutcome.httpStatus}
+                  />
                 </>
               ) : null}
             </div>
@@ -1184,7 +1293,10 @@ export function SimulatorPage({ capabilities, onJumpToTopUps }: SimulatorPagePro
                         )}
                       </td>
                       <td className="px-3.5 py-2.5 whitespace-nowrap">
-                        <BudgetDecisionTag decision={item.outcome.budgetAction} />
+                        <BudgetDecisionTag
+                          decision={item.outcome.budgetAction}
+                          httpStatus={item.outcome.httpStatus}
+                        />
                       </td>
                       <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
                         {formatLatency(item.outcome.latencyMs)}

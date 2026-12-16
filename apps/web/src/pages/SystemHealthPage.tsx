@@ -1,18 +1,22 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { ComponentHealthCheck, OpsHealthSummaryResponse } from '@agy/shared';
+import type { ComponentHealthCheck } from '@agy/shared';
 import {
   Activity,
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Clock,
+  Info,
   KeyRound,
   RefreshCw,
   Server,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
-import { getOpsHealthSummary } from '../api/client';
+import {
+  getOpsHealthSummary,
+  type ExtendedOpsHealthSummaryResponse,
+} from '../api/client';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { StatusTag } from '../components/StatusTag';
 import { formatDateTime, formatLatency } from '../utils/format';
@@ -56,7 +60,7 @@ export function SystemHealthPage({
   onJumpToActiveKeys,
   onJumpToSettings,
 }: SystemHealthPageProps) {
-  const [summary, setSummary] = useState<OpsHealthSummaryResponse | null>(null);
+  const [summary, setSummary] = useState<ExtendedOpsHealthSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -91,11 +95,20 @@ export function SystemHealthPage({
   if (!summary) return null;
 
   const { slo24h, workstationAuth } = summary;
-  const totalErrorEvents =
-    slo24h.error5xxCount +
-    slo24h.budgetBlock429Count +
-    slo24h.policyBlock403Count +
-    slo24h.modelArmorBlock400Count;
+  const availabilityPct =
+    slo24h.availabilityPct ??
+    (slo24h.totalRequests > 0
+      ? Number((((slo24h.totalRequests - slo24h.error5xxCount) / slo24h.totalRequests) * 100).toFixed(2))
+      : 100);
+  const success2xxSharePct =
+    slo24h.success2xxSharePct ??
+    (slo24h.totalRequests > 0
+      ? Number(((slo24h.successCount / slo24h.totalRequests) * 100).toFixed(1))
+      : 100);
+  const governanceBlocksCount =
+    slo24h.governanceBlocksCount ??
+    slo24h.budgetBlock429Count + slo24h.policyBlock403Count + slo24h.modelArmorBlock400Count;
+  const totalErrorEvents = slo24h.error5xxCount + governanceBlocksCount;
   const authMethodEntries = Object.entries(slo24h.authMethodCounts).sort((a, b) => b[1] - a[1]);
 
   return (
@@ -155,18 +168,18 @@ export function SystemHealthPage({
         </button>
       </section>
 
-      {/* 24-Hour Gateway SLO KPIs */}
+      {/* 24-Hour Gateway SLO KPIs (LIVE-05: 5xx-free Availability separated from Governance Blocks) */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <article className="ledger-surface p-4">
+        <article className="ledger-surface p-4" data-testid="health-kpi-availability">
           <div className="flex items-center justify-between text-xs text-ink-muted">
-            <span className="font-medium">24h Gateway Availability</span>
+            <span className="font-medium">24h Availability (5xx-free)</span>
             <Activity className="h-3.5 w-3.5 text-accent" />
           </div>
           <p className="mt-2 font-mono-tabular text-2xl font-bold tracking-tight text-ink-primary">
-            {slo24h.successRatePct.toFixed(1)}%
+            {availabilityPct.toFixed(2)}%
           </p>
           <p className="mt-1 font-mono-tabular text-[11px] text-ink-muted">
-            {slo24h.successCount.toLocaleString()} / {slo24h.totalRequests.toLocaleString()} requests (2xx)
+            {slo24h.error5xxCount.toLocaleString()} server 5xx / {slo24h.totalRequests.toLocaleString()} reqs · 2xx share {success2xxSharePct.toFixed(1)}%
           </p>
         </article>
 
@@ -203,16 +216,19 @@ export function SystemHealthPage({
           </p>
         </article>
 
-        <article className="ledger-surface flex flex-col justify-between p-4">
+        <article
+          className="ledger-surface flex flex-col justify-between p-4"
+          data-testid="health-kpi-governance-blocks"
+        >
           <div>
             <div className="flex items-center justify-between text-xs text-ink-muted">
-              <span className="font-medium">24h Blocks, Downgrades &amp; 5xx</span>
+              <span className="font-medium">Governance Blocks (429/403/400)</span>
               <Server className="h-3.5 w-3.5 text-ink-muted" />
             </div>
-            <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 font-mono-tabular text-xs">
-              <span>
-                <strong className="text-status-blocked">{slo24h.error5xxCount}</strong> 5xx
-              </span>
+            <p className="mt-2 font-mono-tabular text-2xl font-bold tracking-tight text-ink-primary">
+              {governanceBlocksCount.toLocaleString()}
+            </p>
+            <div className="mt-1 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 font-mono-tabular text-[11px] text-ink-muted">
               <span>
                 <strong className="text-status-blocked">{slo24h.budgetBlock429Count}</strong> 429
               </span>
@@ -253,28 +269,83 @@ export function SystemHealthPage({
         </div>
 
         <div className="divide-y divide-border">
-          {summary.components.map((comp) => (
-            <div
-              key={comp.id}
-              data-testid={`health-component-${comp.id}`}
-              className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-semibold text-ink-primary">{comp.label}</span>
-                  <StatusTag
-                    label={componentStatusLabel(comp.status)}
-                    tone={componentTone(comp.status)}
-                    mono
-                  />
+          {summary.components.map((comp) => {
+            const isDegradedIdp = comp.id === 'idp_sync' && comp.status === 'degraded';
+            const detailLower = comp.detail.toLowerCase();
+            return (
+              <div
+                key={comp.id}
+                data-testid={`health-component-${comp.id}`}
+                className="space-y-2 px-5 py-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-ink-primary">{comp.label}</span>
+                      <StatusTag
+                        label={componentStatusLabel(comp.status)}
+                        tone={componentTone(comp.status)}
+                        mono
+                      />
+                    </div>
+                    <p className="mt-0.5 text-xs text-ink-secondary">{comp.detail}</p>
+                  </div>
+                  <div className="font-mono-tabular text-xs text-ink-muted whitespace-nowrap">
+                    {comp.latencyMs !== null ? formatLatency(comp.latencyMs) : '—'}
+                  </div>
                 </div>
-                <p className="mt-0.5 text-xs text-ink-secondary">{comp.detail}</p>
+
+                {isDegradedIdp ? (
+                  <div
+                    data-testid="idp-sync-degraded-guidance"
+                    className="flex items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/45 px-3.5 py-2.5 text-[11.5px] text-ink-secondary"
+                  >
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-alert" />
+                    <div className="space-y-1 leading-relaxed">
+                      <p className="font-semibold text-ink-primary">
+                        IdP Directory Sync Remediation Checklist
+                      </p>
+                      <ul className="list-disc space-y-0.5 pl-4">
+                        {detailLower.includes('jit_claims_only') ||
+                        detailLower.includes('0 groups') ? (
+                          <li>
+                            Verify the Control Plane service account has Cloud Identity Groups
+                            Reader (or Entra ID <code className="font-mono-tabular">GroupMember.Read.All</code>)
+                            and that <code className="font-mono-tabular">gcpCustomerId</code> / tenant
+                            credentials are configured under <strong>Access → Identity &amp; SSO</strong>.
+                          </li>
+                        ) : null}
+                        {detailLower.includes('auto-offboarding skipped') ? (
+                          <li>
+                            Safety guard prevented mass offboarding because directory discovery was
+                            empty or truncated. Confirm group discovery succeeds via a Dry-Run Sync
+                            before re-enabling offboarding.
+                          </li>
+                        ) : null}
+                        {detailLower.includes('staleness') ||
+                        detailLower.includes('not run yet') ? (
+                          <li>
+                            Check the scheduled Cloud Run Job (<code className="font-mono-tabular">agy-idp-directory-sync-job</code>)
+                            or trigger a manual directory sync under <strong>Access → Identity &amp; SSO</strong>.
+                          </li>
+                        ) : null}
+                        {!detailLower.includes('jit_claims_only') &&
+                        !detailLower.includes('0 groups') &&
+                        !detailLower.includes('auto-offboarding skipped') &&
+                        !detailLower.includes('staleness') &&
+                        !detailLower.includes('not run yet') ? (
+                          <li>
+                            Review IdP configuration, group mappings, and run a Dry-Run Sync under{' '}
+                            <strong>Access → Identity &amp; SSO</strong> to restore healthy sync status.
+                          </li>
+                        ) : null}
+                      </ul>
+                    </div>
+                  </div>
+                ) : null}
               </div>
-              <div className="font-mono-tabular text-xs text-ink-muted whitespace-nowrap">
-                {comp.latencyMs !== null ? formatLatency(comp.latencyMs) : '—'}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 

@@ -250,6 +250,7 @@ func installWindowsScheduledTask(binaryPath string, port int) (*ServiceInstallRe
 		}
 	}
 
+	_ = exec.Command("schtasks", "/End", "/TN", windowsTaskName).Run()
 	if out, err := exec.Command("schtasks", "/Run", "/TN", windowsTaskName).CombinedOutput(); err != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("schtasks /Run warning: %v (%s)", err, strings.TrimSpace(string(out))))
 	} else {
@@ -290,8 +291,12 @@ func installLinuxSystemdService(binaryPath string, port int, homeDir string) (*S
 		res.Warnings = append(res.Warnings, fmt.Sprintf("systemd user bus unavailable (%s); run `agy-connect serve` manually", strings.TrimSpace(string(out))))
 		return res, nil
 	}
-	if out, err := exec.Command("systemctl", "--user", "enable", "--now", linuxSystemdUnitName).CombinedOutput(); err != nil {
-		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl enable --now warning (%s); run `agy-connect serve` manually", strings.TrimSpace(string(out))))
+	if out, err := exec.Command("systemctl", "--user", "enable", linuxSystemdUnitName).CombinedOutput(); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl enable warning (%s); run `agy-connect serve` manually", strings.TrimSpace(string(out))))
+		return res, nil
+	}
+	if out, err := exec.Command("systemctl", "--user", "restart", linuxSystemdUnitName).CombinedOutput(); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("systemctl restart warning (%s); run `agy-connect serve` manually", strings.TrimSpace(string(out))))
 		return res, nil
 	}
 	res.Started = true

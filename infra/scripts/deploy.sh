@@ -70,12 +70,18 @@ GATEWAY_URL="${GATEWAY_URL:-}"
 PORTAL_URL="${PORTAL_URL:-}"
 OIDC_ENFORCE="${OIDC_ENFORCE:-}"
 ENABLE_TEST_VM="${ENABLE_TEST_VM:-false}"
+ENABLE_BOOTSTRAP_RESET_JOB="${ENABLE_BOOTSTRAP_RESET_JOB:-false}"
+OIDC_SERVICE_ACCOUNT_ROLES="${OIDC_SERVICE_ACCOUNT_ROLES:-}"
+REQUIRE_PINNED_LITELLM_DIGEST="${REQUIRE_PINNED_LITELLM_DIGEST:-false}"
 SKIP_BUILD="${SKIP_BUILD:-false}"
 AUTO_APPROVE="${AUTO_APPROVE:-false}"
 
 # Optional environment overrides
 AR_REPO="${AR_REPO:-agy-governance}"
 MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}"
+# Pin LITELLM_BASE_IMAGE to an immutable @sha256 digest in production (INFRA-06):
+#   crane digest --platform=linux/amd64 ghcr.io/berriai/litellm:main-stable
+#   LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<VERIFIED_DIGEST>"
 LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE:-ghcr.io/berriai/litellm:main-stable}"
 IDP_PROVIDER="${IDP_PROVIDER:-}"
 OIDC_ISSUER_URL="${OIDC_ISSUER_URL:-https://accounts.google.com}"
@@ -142,19 +148,31 @@ Deployment Options:
                                   so Terraform derives deterministic *.run.app URL).
   --oidc-enforce <true|false>     Enforce cryptographic OIDC verification on Control Plane
                                   (default: true for gcp_identity & oidc_sso; false for local_pilot).
+  --litellm-base-image <IMAGE>    LiteLLM Gateway base image (pin to @sha256:<digest> for ha_prod).
+  --enable-bootstrap-reset-job    Opt-in to provision destructive agy-bootstrap-reset-job-<env>
+                                  (default: false for production safety).
   --enable-test-vm                Opt-in to provision a private no-public-IP IAP test VM (default: false).
   --skip-build                    Skip Cloud Build and reuse existing immutable @sha256 image digests in Artifact Registry.
   --yes, -y                       Skip interactive pause and run `terraform apply -auto-approve`.
   -h, --help                      Show this help message.
 
 Environment Overrides:
-  LITELLM_BASE_IMAGE (default: ghcr.io/berriai/litellm:main-stable)
+  LITELLM_BASE_IMAGE (default: ghcr.io/berriai/litellm:main-stable; pin @sha256:<digest> for ha_prod)
+  REQUIRE_PINNED_LITELLM_DIGEST (default: false; set true to fail builds without @sha256: digest)
+  ENABLE_BOOTSTRAP_RESET_JOB (default: false), OIDC_SERVICE_ACCOUNT_ROLES, OIDC_CLIENT_SECRET_INITIAL,
+  TF_BACKEND_PREFIX (default: agy/<PROJECT_ID>/<ENV> when backend "gcs" is configured),
   AR_REPO, MODEL_ARMOR_TEMPLATE_ID, IDP_PROVIDER, GCP_DIRECTORY_CUSTOMER_ID,
   OIDC_ISSUER_URL, OIDC_CLIENT_ID,
   AUTH_MODE, SEED_MODE, BOOTSTRAP_CONFIG, ALLOWED_DOMAINS, SELF_SERVE_REQUIRE_INVITE_CODE,
   BQ_BILLING_EXPORT_TABLE, ENABLE_CONSOLE_SOC_AUDIT_VIEWER,
   FINOPS_VIEWER_GROUP_EMAIL, SOC_AUDIT_GROUP_EMAIL, ADMIN_USER_EMAIL,
   INTERNAL_ALB_SSL_CERT_ID, PROMPT_AUDIT_RETENTION_DAYS, ORG_ID, FOLDER_ID, BILLING_ACCOUNT_ID
+
+Custom Terraform Overrides:
+  Generated variables are written to environments/<env>/generated.auto.tfvars (never overwriting
+  infra/terraform/terraform.tfvars). Place persistent custom overrides (mTLS, VPC CIDR, monitoring
+  alerts, oidc_service_account_roles, etc.) in environments/<env>/overrides.tfvars and they will
+  be loaded automatically on every deploy and destroy.
 
 Examples:
   # 1. Zero-VM Multi-Device Cloud Run + IAP pilot on an existing project
@@ -264,6 +282,14 @@ while [[ $# -gt 0 ]]; do
     --oidc-enforce)
       OIDC_ENFORCE="${2:?Missing value for --oidc-enforce}"
       shift 2
+      ;;
+    --litellm-base-image)
+      LITELLM_BASE_IMAGE="${2:?Missing value for --litellm-base-image}"
+      shift 2
+      ;;
+    --enable-bootstrap-reset-job)
+      ENABLE_BOOTSTRAP_RESET_JOB="true"
+      shift
       ;;
     --enable-test-vm)
       ENABLE_TEST_VM="true"
@@ -382,6 +408,35 @@ fi
 if [[ ! "${ENV_NAME}" =~ ^[a-z][a-z0-9-]{0,14}$ ]]; then
   echo "ERROR: Invalid --env '${ENV_NAME}' (must be lowercase letters, digits, or hyphens, max 15 chars)." >&2
   exit 1
+fi
+
+if [[ "${ENABLE_BOOTSTRAP_RESET_JOB}" != "true" && "${ENABLE_BOOTSTRAP_RESET_JOB}" != "false" ]]; then
+  echo "ERROR: ENABLE_BOOTSTRAP_RESET_JOB must be 'true' or 'false' (got '${ENABLE_BOOTSTRAP_RESET_JOB}')." >&2
+  exit 1
+fi
+
+if [[ "${SKIP_BUILD}" != "true" ]]; then
+  case "${LITELLM_BASE_IMAGE}" in
+    *REPLACE_WITH*|*PINNED_SHA256*|*\<*|*\>*)
+      cat >&2 <<'EOF'
+ERROR: LITELLM_BASE_IMAGE contains an unedited placeholder digest.
+Resolve an immutable linux/amd64 digest and set LITELLM_BASE_IMAGE in environments/<env>/deploy.env:
+  crane digest --platform=linux/amd64 ghcr.io/berriai/litellm:main-stable
+  # Example:
+  # LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<64-hex-digest>"
+EOF
+      exit 1
+      ;;
+  esac
+  if [[ "${LITELLM_BASE_IMAGE}" != *"@sha256:"* ]]; then
+    if [[ "${REQUIRE_PINNED_LITELLM_DIGEST}" == "true" ]]; then
+      echo "ERROR: REQUIRE_PINNED_LITELLM_DIGEST=true requires LITELLM_BASE_IMAGE to include an immutable @sha256: digest (got '${LITELLM_BASE_IMAGE}')." >&2
+      exit 1
+    fi
+    if [[ "${SIZING}" == "ha_prod" ]]; then
+      echo "  [WARN] LITELLM_BASE_IMAGE ('${LITELLM_BASE_IMAGE}') uses a mutable tag in ha_prod. Pin an immutable @sha256: digest in environments/${ENV_NAME}/deploy.env (crane digest --platform=linux/amd64 ghcr.io/berriai/litellm:main-stable)." >&2
+    fi
+  fi
 fi
 
 if [[ -z "${PROJECT_ID}" ]]; then
@@ -717,6 +772,7 @@ ENV_NAME="${ENV_NAME}" \
 AR_REPO="${AR_REPO}" \
 MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID}" \
 LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE}" \
+OIDC_CLIENT_SECRET_INITIAL="${OIDC_CLIENT_SECRET_INITIAL:-}" \
   bash "${REPO_ROOT}/infra/scripts/bootstrap_gcp.sh"
 echo ""
 
@@ -865,7 +921,9 @@ packages/*/node_modules/
 **/__pycache__/
 infra/terraform/.terraform/
 infra/terraform/*.tfstate*
+infra/terraform/terraform.tfstate.d/
 infra/terraform/terraform.tfvars
+environments/
 *.log
 EOF
 
@@ -891,14 +949,20 @@ EOF
 fi
 
 # ------------------------------------------------------------------------------
-# Step 5: Generate terraform.tfvars & Import Pre-Seeded Secrets / KMS
+# Step 5: Per-Env Generated Vars, State Isolation & Pre-Seeded Imports
 # ------------------------------------------------------------------------------
-echo "==> [Step 5/${TOTAL_STEPS}] Generating infra/terraform/terraform.tfvars & importing pre-seeded resources..."
+ENV_DIR="${REPO_ROOT}/environments/${ENV_NAME}"
+mkdir -p "${ENV_DIR}"
+GENERATED_TFVARS="${ENV_DIR}/generated.auto.tfvars"
+OVERRIDES_TFVARS="${ENV_DIR}/overrides.tfvars"
+
+echo "==> [Step 5/${TOTAL_STEPS}] Generating environments/${ENV_NAME}/generated.auto.tfvars, isolating state & importing pre-seeded resources..."
 unset GOOGLE_OAUTH_ACCESS_TOKEN || true
 
-TFVARS_PATH="${TF_DIR}/terraform.tfvars"
-cat <<EOF >"${TFVARS_PATH}"
-# Generated by infra/scripts/deploy.sh (mode=${MODE}, sizing=${SIZING}, region=${REGION})
+cat <<EOF >"${GENERATED_TFVARS}"
+# Generated by infra/scripts/deploy.sh (env=${ENV_NAME}, mode=${MODE}, sizing=${SIZING}, region=${REGION})
+# Do NOT edit manually; place persistent custom overrides (mTLS, VPC CIDR, monitoring alerts,
+# oidc_service_account_roles, etc.) in environments/${ENV_NAME}/overrides.tfvars.
 project_id  = "${PROJECT_ID}"
 region      = "${REGION}"
 environment = "${ENV_NAME}"
@@ -930,11 +994,12 @@ finops_viewer_group_email = "${FINOPS_VIEWER_GROUP_EMAIL}"
 soc_audit_group_email     = "${SOC_AUDIT_GROUP_EMAIL}"
 admin_user_email          = "${ADMIN_USER_EMAIL}"
 
-idp_provider              = "${IDP_PROVIDER}"
-gcp_directory_customer_id = "${GCP_DIRECTORY_CUSTOMER_ID}"
-oidc_issuer_url           = "${OIDC_ISSUER_URL}"
-oidc_client_id            = "${OIDC_CLIENT_ID}"
-oidc_enforce              = ${OIDC_ENFORCE}
+idp_provider               = "${IDP_PROVIDER}"
+gcp_directory_customer_id  = "${GCP_DIRECTORY_CUSTOMER_ID}"
+oidc_issuer_url            = "${OIDC_ISSUER_URL}"
+oidc_client_id             = "${OIDC_CLIENT_ID}"
+oidc_enforce               = ${OIDC_ENFORCE}
+oidc_service_account_roles = "${OIDC_SERVICE_ACCOUNT_ROLES}"
 
 # Sizing profile (${SIZING})
 pg_availability_type             = "${PG_AVAILABILITY_TYPE}"
@@ -945,19 +1010,99 @@ redis_memory_size_gb             = ${REDIS_MEMORY_SIZE_GB}
 argolis_require_invoker_iam      = true
 internal_alb_ssl_certificate_id  = "${INTERNAL_ALB_SSL_CERT_ID}"
 create_self_signed_internal_cert = ${CREATE_SELF_SIGNED_CERT}
+enable_bootstrap_reset_job       = ${ENABLE_BOOTSTRAP_RESET_JOB}
 enable_test_vm                   = ${ENABLE_TEST_VM}
 test_vm_zone                     = "${ZONE}"
 EOF
 
-terraform -chdir="${TF_DIR}" init -input=false
+TF_VAR_FILE_ARGS=("-var-file=${GENERATED_TFVARS}")
+if [[ -f "${OVERRIDES_TFVARS}" ]]; then
+  TF_VAR_FILE_ARGS+=("-var-file=${OVERRIDES_TFVARS}")
+  echo "  [OK] Loading custom Terraform overrides from environments/${ENV_NAME}/overrides.tfvars"
+fi
 
-echo "  Importing 7 pre-seeded Secret Manager secret shells (idempotent)..."
+if [[ -f "${TF_DIR}/terraform.tfvars" ]]; then
+  echo "  [WARN] Legacy infra/terraform/terraform.tfvars detected. Move custom settings into environments/${ENV_NAME}/overrides.tfvars and remove infra/terraform/terraform.tfvars to avoid cross-environment bleed." >&2
+fi
+
+# Isolate Terraform state per environment (GCS backend prefix or Terraform workspace)
+HAS_GCS_BACKEND="false"
+if grep -Eq '^[[:space:]]*backend[[:space:]]+"gcs"' "${TF_DIR}"/*.tf 2>/dev/null; then
+  HAS_GCS_BACKEND="true"
+fi
+
+if [[ "${HAS_GCS_BACKEND}" == "true" ]]; then
+  GCS_STATE_PREFIX="${TF_BACKEND_PREFIX:-agy/${PROJECT_ID}/${ENV_NAME}}"
+  terraform -chdir="${TF_DIR}" init -input=false -reconfigure -backend-config="prefix=${GCS_STATE_PREFIX}"
+  TF_STATE_SCOPE="gcs:${GCS_STATE_PREFIX}"
+  echo "  [OK] Isolated remote GCS Terraform state prefix: ${GCS_STATE_PREFIX}"
+else
+  terraform -chdir="${TF_DIR}" init -input=false
+  if [[ -f "${TF_DIR}/terraform.tfstate" ]] && ! terraform -chdir="${TF_DIR}" workspace list 2>/dev/null | grep -Eq "^[*[:space:]]+${ENV_NAME}$"; then
+    echo "  [INFO] Legacy local default state detected at infra/terraform/terraform.tfstate; creating isolated workspace '${ENV_NAME}'."
+    echo "         If migrating an existing single-env local pilot into workspace '${ENV_NAME}', copy state first:"
+    echo "         terraform -chdir=infra/terraform state pull > /tmp/legacy.tfstate && terraform -chdir=infra/terraform workspace select -or-create ${ENV_NAME} && terraform -chdir=infra/terraform state push /tmp/legacy.tfstate && rm -f /tmp/legacy.tfstate"
+  fi
+  terraform -chdir="${TF_DIR}" workspace select -or-create "${ENV_NAME}"
+  TF_STATE_SCOPE="workspace:${ENV_NAME}"
+  echo "  [OK] Isolated local Terraform workspace: ${ENV_NAME}"
+fi
+
+# Guard against cross-project state corruption before import/plan/apply
+STATE_SNAPSHOT="${TMP_DIR}/tf_state_check.json"
+terraform -chdir="${TF_DIR}" state pull >"${STATE_SNAPSHOT}" 2>/dev/null || true
+STATE_PROJECTS="$(python3 - "${STATE_SNAPSHOT}" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        state = json.load(fh)
+except Exception:
+    sys.exit(0)
+resources = state.get("resources") or []
+if not resources:
+    sys.exit(0)
+projects = set()
+for res in resources:
+    rtype = res.get("type") or ""
+    mode = res.get("mode") or ""
+    for inst in res.get("instances") or []:
+        attrs = inst.get("attributes") or {}
+        if rtype == "google_project" and attrs.get("project_id"):
+            projects.add(str(attrs["project_id"]))
+        elif mode == "managed" and attrs.get("project"):
+            projects.add(str(attrs["project"]))
+if projects:
+    print(",".join(sorted(projects)))
+PYEOF
+)"
+if [[ -n "${STATE_PROJECTS}" && "${STATE_PROJECTS}" != "${PROJECT_ID}" ]]; then
+  echo "ERROR: Aborting deploy — active Terraform state (${TF_STATE_SCOPE}) targets GCP project '${STATE_PROJECTS}', which does not match --project '${PROJECT_ID}'." >&2
+  echo "       Use a distinct --env / workspace or GCS prefix (agy/${PROJECT_ID}/${ENV_NAME}) so environments never overwrite each other." >&2
+  exit 1
+fi
+
+# Keep in sync with local.secret_names in infra/terraform/modules/security/main.tf
+# (verified automatically by CI infra_and_hygiene).
 # Import agy-pg-password first so module.data references resolve cleanly during partial state imports.
-for s in agy-pg-password agy-litellm-master-key agy-litellm-salt-key agy-oidc-client-secret agy-session-secret agy-bootstrap-admin-password agy-self-serve-invite-code; do
+TF_MANAGED_SECRETS=(
+  agy-pg-password
+  agy-litellm-master-key
+  agy-litellm-salt-key
+  agy-oidc-client-secret
+  agy-session-secret
+  agy-bootstrap-admin-password
+  agy-self-serve-invite-code
+  agy-broker-signing-key
+  agy-citizen-id-pepper
+  agy-client-ip-hash-salt
+)
+
+echo "  Importing ${#TF_MANAGED_SECRETS[@]} pre-seeded Secret Manager secret shells (idempotent)..."
+for s in "${TF_MANAGED_SECRETS[@]}"; do
   addr="module.security.google_secret_manager_secret.secrets[\"${s}\"]"
   if ! terraform -chdir="${TF_DIR}" state show "${addr}" >/dev/null 2>&1; then
     if gcloud secrets describe "${s}-${ENV_NAME}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
-      terraform -chdir="${TF_DIR}" import -input=false "${addr}" "projects/${PROJECT_ID}/secrets/${s}-${ENV_NAME}"
+      terraform -chdir="${TF_DIR}" import -input=false "${TF_VAR_FILE_ARGS[@]}" "${addr}" "projects/${PROJECT_ID}/secrets/${s}-${ENV_NAME}"
     fi
   fi
 done
@@ -970,19 +1115,19 @@ KMS_KEY_ID="${KMS_KR_ID}/cryptoKeys/agy-soc-prompt-audit-key"
 if gcloud kms keyrings describe "${KMS_KR_NAME}" --location="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
   if ! terraform -chdir="${TF_DIR}" state show "module.security.google_kms_key_ring.agy_keyring" >/dev/null 2>&1; then
     echo "  Importing existing Cloud KMS key ring (${KMS_KR_NAME})..."
-    terraform -chdir="${TF_DIR}" import -input=false "module.security.google_kms_key_ring.agy_keyring" "${KMS_KR_ID}" || true
+    terraform -chdir="${TF_DIR}" import -input=false "${TF_VAR_FILE_ARGS[@]}" "module.security.google_kms_key_ring.agy_keyring" "${KMS_KR_ID}" || true
   fi
   if gcloud kms keys describe "agy-soc-prompt-audit-key" --keyring="${KMS_KR_NAME}" --location="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
     if ! terraform -chdir="${TF_DIR}" state show "module.security.google_kms_crypto_key.soc_audit_cmek" >/dev/null 2>&1; then
       echo "  Importing existing Cloud KMS crypto key (agy-soc-prompt-audit-key)..."
-      terraform -chdir="${TF_DIR}" import -input=false "module.security.google_kms_crypto_key.soc_audit_cmek" "${KMS_KEY_ID}" || true
+      terraform -chdir="${TF_DIR}" import -input=false "${TF_VAR_FILE_ARGS[@]}" "module.security.google_kms_crypto_key.soc_audit_cmek" "${KMS_KEY_ID}" || true
     fi
   fi
 fi
 echo ""
 
 # ------------------------------------------------------------------------------
-# Step 5b: Idempotent Additive BigQuery Telemetry Column Migration (Zero Downtime)
+# Step 5b: Idempotent Additive BigQuery Telemetry Column Migration & Table Import
 # ------------------------------------------------------------------------------
 # Ensure existing BigQuery tables have additive tracing/observability columns
 # BEFORE Gateway Cloud Run rollout so streaming inserts never hit unknown-column errors.
@@ -1001,14 +1146,45 @@ migrate_bq_additive_columns() {
     payload="$(python3 -c 'import json, sys; print(json.dumps({"query": sys.argv[1], "useLegacySql": False, "location": sys.argv[2]}))' "${ddl}" "${REGION}" 2>/dev/null || true)"
     if [[ -n "${payload}" ]]; then
       curl -sS -o /dev/null -X POST "${bq_url}" \
-        -H "Authorization: Bearer ${token}" \
+        -K <(printf 'header = "Authorization: Bearer %s"\n' "${token}") \
         -H "Content-Type: application/json" \
         -d "${payload}" || true
     fi
   done
 }
+
+import_existing_bq_tool_usage_table() {
+  local addr="module.observability.google_bigquery_table.tool_usage_events"
+  if terraform -chdir="${TF_DIR}" state show "${addr}" >/dev/null 2>&1; then
+    return 0
+  fi
+  local exists="false"
+  if command -v bq >/dev/null 2>&1; then
+    if bq show --project_id="${PROJECT_ID}" "${PROJECT_ID}:ag_finops.tool_usage_events" >/dev/null 2>&1; then
+      exists="true"
+    fi
+  else
+    local token http_code
+    token="$(gcloud auth print-access-token --quiet 2>/dev/null || true)"
+    if [[ -n "${token}" ]]; then
+      http_code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 15 \
+        -K <(printf 'header = "Authorization: Bearer %s"\n' "${token}") \
+        "https://bigquery.googleapis.com/bigquery/v2/projects/${PROJECT_ID}/datasets/ag_finops/tables/tool_usage_events" 2>/dev/null || echo 000)"
+      if [[ "${http_code}" == "200" ]]; then
+        exists="true"
+      fi
+    fi
+  fi
+  if [[ "${exists}" == "true" ]]; then
+    echo "  Importing existing BigQuery table (ag_finops.tool_usage_events) into Terraform state..."
+    terraform -chdir="${TF_DIR}" import -input=false "${TF_VAR_FILE_ARGS[@]}" \
+      "${addr}" "projects/${PROJECT_ID}/datasets/ag_finops/tables/tool_usage_events"
+  fi
+}
+
 echo "  Running idempotent additive BigQuery column check (if datasets already exist)..."
 migrate_bq_additive_columns
+import_existing_bq_tool_usage_table
 
 # ------------------------------------------------------------------------------
 # Step 6: Terraform Validate, Plan & Apply
@@ -1017,7 +1193,7 @@ echo "==> [Step 6/${TOTAL_STEPS}] Running Terraform validate, plan & apply..."
 terraform -chdir="${TF_DIR}" validate
 
 TF_PLAN_FILE="${TMP_DIR}/deploy.tfplan"
-terraform -chdir="${TF_DIR}" plan -input=false -out="${TF_PLAN_FILE}"
+terraform -chdir="${TF_DIR}" plan -input=false "${TF_VAR_FILE_ARGS[@]}" -out="${TF_PLAN_FILE}"
 
 TF_APPLY_LOG="${TMP_DIR}/tf_apply.log"
 run_tf_apply() {
@@ -1123,7 +1299,6 @@ if [[ -z "${GATEWAY_ENDPOINT_URL}" ]]; then
 fi
 
 BOOTSTRAP_RESET_JOB="$(tf_out bootstrap_reset_job_name)"
-BOOTSTRAP_RESET_JOB="${BOOTSTRAP_RESET_JOB:-agy-bootstrap-reset-job-${ENV_NAME}}"
 CONTROL_PLANE_SA_EMAIL="$(tf_out control_plane_sa_email)"
 if [[ -z "${CONTROL_PLANE_SA_EMAIL}" ]]; then
   CONTROL_PLANE_SA_EMAIL="$(tf_out control_plane_service_account_email)"
@@ -1136,6 +1311,8 @@ cat <<EOF
 ================================================================================
  Project ID          : ${PROJECT_ID} (number: ${PROJECT_NUMBER})
  Region / Env        : ${REGION} / ${ENV_NAME}
+ Terraform State     : ${TF_STATE_SCOPE}
+ Generated Vars      : environments/${ENV_NAME}/generated.auto.tfvars
  Access Mode         : ${MODE}
  Auth Mode           : ${AUTH_MODE} (IAP=${ENABLE_CONTROL_PLANE_IAP})
  Seed Mode           : ${SEED_MODE}
@@ -1144,7 +1321,7 @@ cat <<EOF
  Gateway Endpoint URL: ${GATEWAY_ENDPOINT_URL}
  Control Plane SA    : ${CONTROL_PLANE_SA_EMAIL}
  Directory CustomerID: ${GCP_DIRECTORY_CUSTOMER_ID:-<unset>}
- Bootstrap Reset Job : ${BOOTSTRAP_RESET_JOB}
+ Bootstrap Reset Job : ${BOOTSTRAP_RESET_JOB:-<disabled; enable_bootstrap_reset_job=false>}
 ================================================================================
 EOF
 
@@ -1179,8 +1356,10 @@ Next Steps — Day-0 Initial Platform Setup (Enterprise OIDC SSO Mode):
   2) Register this exact OIDC Redirect / Callback URI in your corporate IdP (Entra ID / Okta / Google OAuth):
        ${ADMIN_CONSOLE_URL}/api/v1/auth/oidc/callback
 
-  3) Upload your corporate IdP OIDC Client Secret to Secret Manager (for Auth Code + PKCE & Entra Graph sync):
+  3) Upload your corporate IdP OIDC Client Secret to Secret Manager (for Auth Code + PKCE & Entra Graph sync)
+     and roll a fresh Control Plane revision so Cloud Run mounts the new 'latest' secret version:
        printf '%s' '<YOUR_OIDC_CLIENT_SECRET>' | gcloud secrets versions add agy-oidc-client-secret-${ENV_NAME} --data-file=- --project=${PROJECT_ID} --quiet
+       gcloud run services update agy-control-plane-${ENV_NAME} --region=${REGION} --project=${PROJECT_ID} --update-labels=secret-rev=\$(date +%s)
 
   4) Open ${ADMIN_CONSOLE_URL}, sign in to the Day-0 Setup Gate, complete Steps 1-4 of the Setup Wizard,
      and retire the temporary bootstrap admin password on Step 4 to activate Enterprise SSO.
@@ -1242,6 +1421,7 @@ if [[ "${MODE}" == "multi_device" ]]; then
             -ApiKey "<PASTE_YOUR_VIRTUAL_KEY>"
 
 Run End-to-End Verification directly from this machine:
+  # Full 8-gate pilot verification:
   bash scripts/verify.sh \\
     --project "${PROJECT_ID}" \\
     --region "${REGION}" \\
@@ -1250,9 +1430,16 @@ Run End-to-End Verification directly from this machine:
     --gateway-url "${GATEWAY_ENDPOINT_URL}" \\
     --control-plane-url "${ADMIN_CONSOLE_URL}"
 
-Optional — Purge legacy demo rows & re-bootstrap cleanly anytime:
-  gcloud run jobs execute "${BOOTSTRAP_RESET_JOB}" --region="${REGION}" --project="${PROJECT_ID}" --wait
+  # Read-only production verification (safe after closing Phase 1 static keys):
+  bash scripts/verify.sh --config "environments/${ENV_NAME}/deploy.env" --prod-safe
 EOF
+  if [[ -n "${BOOTSTRAP_RESET_JOB}" ]]; then
+    cat <<EOF
+
+Optional — Purge pilot rows & re-bootstrap cleanly (requires CONFIRM_RESET=${PROJECT_ID}):
+  gcloud run jobs execute "${BOOTSTRAP_RESET_JOB}" --region="${REGION}" --project="${PROJECT_ID}" --update-env-vars="CONFIRM_RESET=${PROJECT_ID}" --wait
+EOF
+  fi
 else
   cat <<EOF
 

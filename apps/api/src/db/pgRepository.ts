@@ -19,6 +19,7 @@ import {
   type CreateTeamInput,
   type CreateUserInput,
   type DeploymentProfile,
+  type DisplayCurrency,
   type EnforcementScope,
   type EnrolledDevice,
   type EnrolledDeviceStatus,
@@ -65,6 +66,7 @@ import {
   type User,
   type UserRole,
   type UserStatus,
+  type UserStatusSource,
 } from '@agy/shared';
 import {
   makeDefaultIdpConfig,
@@ -77,6 +79,7 @@ import {
   type CreateBrokerEnrollmentInput,
   type CreateEnrolledDeviceInput,
   type CreateIssuedKeyRecordInput,
+  type CreatePartnerSsoCodeInput,
   type CreateTopUpRecordInput,
   type DailySpendAggregateRow,
   type EfficiencySignalRow,
@@ -85,12 +88,14 @@ import {
   type ListEnrolledDevicesFilter,
   type ListEnrolledDevicesResult,
   type ModelSpendAggregateRow,
+  type PartnerSsoCodeRecord,
   type RawRunawayBurstRow,
   type RotateDeviceRefreshTokenInput,
   type RunawayBurstThresholdOptions,
   type ScopeAggregate,
   type ScopeSpendRollup,
   type ToolUsageQueryFilter,
+  type UpdateIdpSyncDiagnosticsInput,
   type UsageAnalyticsBucketRow,
   type UsageAnalyticsFilter,
 } from './repository.js';
@@ -185,6 +190,7 @@ function mapUserRow(r: PgRow): User {
     teamId: String(r.team_id),
     role: String(r.role) as UserRole,
     status: String(r.status) as UserStatus,
+    statusSource: (String(r.status_source ?? 'idp') === 'admin' ? 'admin' : 'idp') as UserStatusSource,
     citizenIdHash: toNullStr(r.citizen_id_hash),
     lastIdpSyncAt: toIso(r.last_idp_sync_at),
     createdAt: toIso(r.created_at),
@@ -263,6 +269,14 @@ function toPrimaryDistributionChannel(raw: unknown): PrimaryDistributionChannel 
     return s;
   }
   return 'ide_extension';
+}
+
+function toDisplayCurrency(raw: unknown): DisplayCurrency {
+  const s = typeof raw === 'string' ? raw.toUpperCase() : '';
+  if (s === 'USD' || s === 'THB' || s === 'SGD' || s === 'IDR' || s === 'JPY' || s === 'AUD') {
+    return s;
+  }
+  return 'USD';
 }
 
 function mapOpsRow(r: PgRow): OpsSettings {
@@ -365,6 +379,11 @@ function mapOpsRow(r: PgRow): OpsSettings {
     extensionMarketplaceUrl: toNullStr(r.extension_marketplace_url),
     officialDownloadDomain: toNullStr(r.official_download_domain),
     hostedCloudIdeUrl: toNullStr(r.hosted_cloud_ide_url),
+    displayCurrency: toDisplayCurrency(r.display_currency),
+    exchangeRateToUsd: (() => {
+      const rate = toNum(r.exchange_rate_to_usd, 1);
+      return rate > 0 ? rate : 1;
+    })(),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -408,6 +427,14 @@ function mapIdpConfigRow(r: PgRow): IdpConfig {
     bootstrapAdminRetired: toBool(r.bootstrap_admin_retired),
     syncIntervalMinutes: toNum(r.sync_interval_minutes, 15),
     lastSyncAt: toNullIso(r.last_sync_at),
+    lastVerifiedAdminSsoAt: toNullIso(r.last_verified_admin_sso_at),
+    lastVerifiedAdminSsoEmail: toNullStr(r.last_verified_admin_sso_email),
+    lastSyncMode: toNullStr(r.last_sync_mode),
+    lastSyncGroupsDiscovered:
+      r.last_sync_groups_discovered === null || r.last_sync_groups_discovered === undefined
+        ? null
+        : Math.round(toNum(r.last_sync_groups_discovered)),
+    lastOffboardSkippedReason: toNullStr(r.last_offboard_skipped_reason),
     autoOffboardEnabled: toBool(r.auto_offboard_enabled),
     updatedAt: toIso(r.updated_at),
   };
@@ -608,6 +635,7 @@ function mapEnrolledDeviceRecordRow(r: PgRow): EnrolledDeviceRecord {
     jwkThumbprint: String(r.jwk_thumbprint),
     refreshTokenHash: String(r.refresh_token_hash),
     prevRefreshTokenHash: toNullStr(r.prev_refresh_token_hash),
+    prevRefreshRotatedAt: toNullIso(r.prev_refresh_rotated_at),
     refreshFamilyId: String(r.refresh_family_id),
     refreshExpiresAt: toIso(r.refresh_expires_at),
     status: (String(r.status ?? 'active') === 'revoked'
@@ -660,6 +688,7 @@ function mapBrokerEnrollmentRow(r: PgRow): BrokerEnrollmentRecord {
     exchangeCode: toNullStr(r.exchange_code),
     bootstrapCodeHash: toNullStr(r.bootstrap_code_hash),
     bootstrapTeamId: toNullStr(r.bootstrap_team_id),
+    requestIpPrefix: toNullStr(r.request_ip_prefix),
     expiresAt: toIso(r.expires_at),
     consumedAt: toNullIso(r.consumed_at),
     createdAt: toIso(r.created_at),
@@ -680,12 +709,24 @@ function mapPartnerConfigRow(r: PgRow): PartnerFederationConfig {
     citizenIdClaim: String(r.citizen_id_claim ?? 'pid'),
     emailDomainFallback: String(r.email_domain_fallback ?? 'citizen.gov.local'),
     defaultTeamId: toNullStr(r.default_team_id),
+    allowedTeamIds: parseJson<string[]>(r.allowed_team_ids_json, []),
     allowAutoProvision: toBool(r.allow_auto_provision),
     defaultMonthlyUsdLimit: toNum(r.default_monthly_usd_limit, 10),
     defaultDailyUsdLimit: toNum(r.default_daily_usd_limit, 2),
     maxParallelRequests: Math.round(toNum(r.max_parallel_requests, 2)),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
+  };
+}
+
+function mapPartnerSsoCodeRow(r: PgRow): PartnerSsoCodeRecord {
+  return {
+    codeHash: String(r.code_hash),
+    userId: String(r.user_id),
+    enrollmentId: toNullStr(r.enrollment_id),
+    expiresAt: toIso(r.expires_at),
+    consumedAt: toNullIso(r.consumed_at),
+    createdAt: toIso(r.created_at),
   };
 }
 
@@ -883,6 +924,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         team_id           TEXT NOT NULL REFERENCES teams(team_id),
         role              TEXT NOT NULL DEFAULT 'developer',
         status            TEXT NOT NULL DEFAULT 'active',
+        status_source     TEXT NOT NULL DEFAULT 'idp',
         last_idp_sync_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -890,6 +932,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       );
       ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS citizen_id_hash TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS status_source TEXT NOT NULL DEFAULT 'idp';
       CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_users_citizen_id_hash
         ON users (citizen_id_hash)
         WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';
@@ -929,6 +972,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         bootstrap_admin_retired        BOOLEAN NOT NULL DEFAULT FALSE,
         sync_interval_minutes          INT NOT NULL DEFAULT 15,
         last_sync_at                   TIMESTAMPTZ,
+        last_verified_admin_sso_at     TIMESTAMPTZ,
+        last_verified_admin_sso_email  TEXT,
+        last_sync_mode                 TEXT,
+        last_sync_groups_discovered    INT,
+        last_offboard_skipped_reason   TEXT,
         auto_offboard_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
         updated_at                     TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -943,6 +991,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS default_team_id TEXT;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS allow_local_self_registration BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS bootstrap_admin_retired BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_verified_admin_sso_at TIMESTAMPTZ;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_verified_admin_sso_email TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_mode TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_groups_discovered INT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_offboard_skipped_reason TEXT;
       DO $$
       DECLARE c_name TEXT;
       BEGIN
@@ -1083,6 +1136,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS extension_marketplace_url TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS official_download_domain TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS hosted_cloud_ide_url TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS display_currency TEXT NOT NULL DEFAULT 'USD';
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS exchange_rate_to_usd DOUBLE PRECISION NOT NULL DEFAULT 1;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -1133,6 +1188,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         jwk_thumbprint          TEXT NOT NULL,
         refresh_token_hash      TEXT NOT NULL,
         prev_refresh_token_hash TEXT,
+        prev_refresh_rotated_at TIMESTAMPTZ,
         refresh_family_id       TEXT NOT NULL,
         refresh_expires_at      TIMESTAMPTZ NOT NULL,
         status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
@@ -1141,6 +1197,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         revoked_at              TIMESTAMPTZ,
         revoke_reason           TEXT
       );
+      ALTER TABLE enrolled_devices ADD COLUMN IF NOT EXISTS prev_refresh_rotated_at TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS broker_enrollments (
         enrollment_id       TEXT PRIMARY KEY,
@@ -1157,10 +1214,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         exchange_code       TEXT,
         bootstrap_code_hash TEXT UNIQUE,
         bootstrap_team_id   TEXT,
+        request_ip_prefix   TEXT,
         expires_at          TIMESTAMPTZ NOT NULL,
         consumed_at         TIMESTAMPTZ,
         created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE broker_enrollments ADD COLUMN IF NOT EXISTS request_ip_prefix TEXT;
 
       CREATE TABLE IF NOT EXISTS partner_federation_configs (
         partner_id                TEXT PRIMARY KEY,
@@ -1175,6 +1234,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         citizen_id_claim          TEXT NOT NULL DEFAULT 'pid',
         email_domain_fallback     TEXT NOT NULL DEFAULT 'citizen.gov.local',
         default_team_id           TEXT,
+        allowed_team_ids_json     TEXT NOT NULL DEFAULT '[]',
         allow_auto_provision      BOOLEAN NOT NULL DEFAULT TRUE,
         default_monthly_usd_limit NUMERIC(12, 4) NOT NULL DEFAULT 10,
         default_daily_usd_limit   NUMERIC(12, 4) NOT NULL DEFAULT 2,
@@ -1182,6 +1242,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE partner_federation_configs ADD COLUMN IF NOT EXISTS allowed_team_ids_json TEXT NOT NULL DEFAULT '[]';
 
       CREATE TABLE IF NOT EXISTS partner_assertion_jtis (
         jti         TEXT NOT NULL,
@@ -1189,6 +1250,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         expires_at  TIMESTAMPTZ NOT NULL,
         created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         PRIMARY KEY (partner_id, jti)
+      );
+
+      CREATE TABLE IF NOT EXISTS partner_sso_codes (
+        code_hash       TEXT PRIMARY KEY,
+        user_id         UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        enrollment_id   TEXT,
+        expires_at      TIMESTAMPTZ NOT NULL,
+        consumed_at     TIMESTAMPTZ,
+        created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
       CREATE TABLE IF NOT EXISTS topup_requests (
@@ -1363,6 +1433,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_bootstrap ON broker_enrollments (bootstrap_code_hash);
       CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_expires ON broker_enrollments (expires_at);
       CREATE INDEX IF NOT EXISTS idx_pg_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_partner_sso_codes_expires ON partner_sso_codes (expires_at);
     `;
       const lockClient = this.bootstrapLockClient.getStore();
       if (lockClient) {
@@ -1384,15 +1455,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
 
   public async resetAllControlPlaneTables(): Promise<void> {
     await this.withTransaction(async () => {
+      // NOTE: `admin_audit_events` is intentionally preserved (append-only audit trail).
       await this.query(`
         TRUNCATE TABLE
-          admin_audit_events,
           budget_alerts,
           trace_spans,
           soc_audit_events,
           tool_usage_events,
           finops_events,
           topup_requests,
+          partner_sso_codes,
           partner_assertion_jtis,
           partner_federation_configs,
           broker_enrollments,
@@ -1632,11 +1704,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const provider: IdpProvider = input.idpProvider ?? 'entra_id';
     const subject = input.idpSubject?.trim() || `${provider}:${crypto.randomUUID()}`;
     const citizenIdHash = input.citizenIdHash?.trim() || null;
+    const statusSource: UserStatusSource = input.statusSource ?? 'idp';
     const res = await this.query(
       `INSERT INTO users (
          user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
-         org_id, bu_id, team_id, role, status, last_idp_sync_at
-       ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE($12::timestamptz, NOW()))
+         org_id, bu_id, team_id, role, status, status_source, last_idp_sync_at
+       ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE($13::timestamptz, NOW()))
        RETURNING *`,
       [
         userId,
@@ -1650,6 +1723,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.teamId,
         input.role ?? 'developer',
         input.status ?? 'active',
+        statusSource,
         input.lastIdpSyncAt ?? null,
       ],
     );
@@ -1666,17 +1740,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       input.citizenIdHash !== undefined
         ? (input.citizenIdHash?.trim() || null)
         : (existing.citizenIdHash ?? null);
+    const nextStatusSource: UserStatusSource =
+      input.statusSource ?? existing.statusSource ?? 'idp';
     const res = await this.query(
       `UPDATE users
        SET display_name = $1, bu_id = $2, team_id = $3, role = $4, status = $5,
-           citizen_id_hash = $6, last_idp_sync_at = $7::timestamptz, updated_at = NOW()
-       WHERE user_id::text = $8 RETURNING *`,
+           status_source = $6, citizen_id_hash = $7, last_idp_sync_at = $8::timestamptz, updated_at = NOW()
+       WHERE user_id::text = $9 RETURNING *`,
       [
         input.displayName ?? existing.displayName,
         input.buId ?? existing.buId,
         input.teamId ?? existing.teamId,
         input.role ?? existing.role,
         input.status ?? existing.status,
+        nextStatusSource,
         nextCitizenIdHash,
         input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
         userId,
@@ -2046,6 +2123,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.hostedCloudIdeUrl !== undefined
           ? input.hostedCloudIdeUrl
           : (current.hostedCloudIdeUrl ?? null),
+      displayCurrency: input.displayCurrency ?? current.displayCurrency ?? 'USD',
+      exchangeRateToUsd:
+        input.exchangeRateToUsd !== undefined && input.exchangeRateToUsd > 0
+          ? input.exchangeRateToUsd
+          : (current.exchangeRateToUsd ?? 1),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -2064,8 +2146,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          require_citizen_id_dedup, dist_ide_extension_enabled, dist_desktop_installer_enabled,
          dist_mdm_kits_enabled, dist_browser_workspace_enabled, allow_pipe_to_shell_installers,
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
-         official_download_domain, hosted_cloud_ide_url, updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, NOW())
+         official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
+         updated_by, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -2105,6 +2188,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          extension_marketplace_url = EXCLUDED.extension_marketplace_url,
          official_download_domain = EXCLUDED.official_download_domain,
          hosted_cloud_ide_url = EXCLUDED.hosted_cloud_ide_url,
+         display_currency = EXCLUDED.display_currency,
+         exchange_rate_to_usd = EXCLUDED.exchange_rate_to_usd,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -2147,6 +2232,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.extensionMarketplaceUrl ?? null,
         next.officialDownloadDomain ?? null,
         next.hostedCloudIdeUrl ?? null,
+        next.displayCurrency ?? 'USD',
+        next.exchangeRateToUsd ?? 1,
         next.updatedBy ?? null,
       ],
     );
@@ -2403,7 +2490,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async upsertIdpConfig(
-    input: UpdateIdpConfigInput & { lastSyncAt?: string | null },
+    input: UpdateIdpConfigInput & {
+      lastSyncAt?: string | null;
+      lastVerifiedAdminSsoAt?: string | null;
+      lastVerifiedAdminSsoEmail?: string | null;
+      lastSyncMode?: string | null;
+      lastSyncGroupsDiscovered?: number | null;
+      lastOffboardSkippedReason?: string | null;
+    },
   ): Promise<IdpConfig> {
     const resCur = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
     const now = new Date().toISOString();
@@ -2430,6 +2524,24 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       bootstrapAdminRetired: input.bootstrapAdminRetired ?? current.bootstrapAdminRetired,
       syncIntervalMinutes: input.syncIntervalMinutes ?? current.syncIntervalMinutes,
       lastSyncAt: input.lastSyncAt !== undefined ? input.lastSyncAt : current.lastSyncAt,
+      lastVerifiedAdminSsoAt:
+        input.lastVerifiedAdminSsoAt !== undefined
+          ? input.lastVerifiedAdminSsoAt
+          : (current.lastVerifiedAdminSsoAt ?? null),
+      lastVerifiedAdminSsoEmail:
+        input.lastVerifiedAdminSsoEmail !== undefined
+          ? input.lastVerifiedAdminSsoEmail
+          : (current.lastVerifiedAdminSsoEmail ?? null),
+      lastSyncMode:
+        input.lastSyncMode !== undefined ? input.lastSyncMode : (current.lastSyncMode ?? null),
+      lastSyncGroupsDiscovered:
+        input.lastSyncGroupsDiscovered !== undefined
+          ? input.lastSyncGroupsDiscovered
+          : (current.lastSyncGroupsDiscovered ?? null),
+      lastOffboardSkippedReason:
+        input.lastOffboardSkippedReason !== undefined
+          ? input.lastOffboardSkippedReason
+          : (current.lastOffboardSkippedReason ?? null),
       autoOffboardEnabled: input.autoOffboardEnabled ?? current.autoOffboardEnabled,
       updatedAt: now,
     };
@@ -2440,8 +2552,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          oidc_groups_claim, oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
          unmapped_user_policy, default_team_id,
          allow_local_self_registration, bootstrap_admin_retired,
-         sync_interval_minutes, last_sync_at, auto_offboard_enabled, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::timestamptz, $20, NOW())
+         sync_interval_minutes, last_sync_at,
+         last_verified_admin_sso_at, last_verified_admin_sso_email,
+         last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
+         auto_offboard_enabled, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::timestamptz, $20::timestamptz, $21, $22, $23, $24, $25, NOW())
        ON CONFLICT (id) DO UPDATE SET
          active_provider = EXCLUDED.active_provider,
          entra_tenant_id = EXCLUDED.entra_tenant_id,
@@ -2462,6 +2577,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          bootstrap_admin_retired = EXCLUDED.bootstrap_admin_retired,
          sync_interval_minutes = EXCLUDED.sync_interval_minutes,
          last_sync_at = EXCLUDED.last_sync_at,
+         last_verified_admin_sso_at = EXCLUDED.last_verified_admin_sso_at,
+         last_verified_admin_sso_email = EXCLUDED.last_verified_admin_sso_email,
+         last_sync_mode = EXCLUDED.last_sync_mode,
+         last_sync_groups_discovered = EXCLUDED.last_sync_groups_discovered,
+         last_offboard_skipped_reason = EXCLUDED.last_offboard_skipped_reason,
          auto_offboard_enabled = EXCLUDED.auto_offboard_enabled,
          updated_at = NOW()
        RETURNING *`,
@@ -2485,10 +2605,40 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.bootstrapAdminRetired,
         next.syncIntervalMinutes,
         next.lastSyncAt,
+        next.lastVerifiedAdminSsoAt ?? null,
+        next.lastVerifiedAdminSsoEmail ?? null,
+        next.lastSyncMode ?? null,
+        next.lastSyncGroupsDiscovered ?? null,
+        next.lastOffboardSkippedReason ?? null,
         next.autoOffboardEnabled,
       ],
     );
     return mapIdpConfigRow(res.rows[0]);
+  }
+
+  public async updateIdpConfigSyncDiagnostics(
+    input: UpdateIdpSyncDiagnosticsInput,
+  ): Promise<IdpConfig> {
+    const current = await this.getIdpConfig();
+    return this.upsertIdpConfig({
+      lastSyncMode: input.lastSyncMode,
+      lastSyncGroupsDiscovered: input.lastSyncGroupsDiscovered,
+      lastOffboardSkippedReason: input.lastOffboardSkippedReason,
+      ...(input.lastSyncAt !== undefined
+        ? { lastSyncAt: input.lastSyncAt }
+        : { lastSyncAt: current.lastSyncAt }),
+    });
+  }
+
+  public async recordVerifiedAdminSsoLogin(
+    email: string,
+    atIso = new Date().toISOString(),
+  ): Promise<IdpConfig> {
+    await this.getIdpConfig();
+    return this.upsertIdpConfig({
+      lastVerifiedAdminSsoEmail: email.trim().toLowerCase(),
+      lastVerifiedAdminSsoAt: atIso,
+    });
   }
 
   public async listIdpGroupMappings(): Promise<IdpGroupMapping[]> {
@@ -2733,6 +2883,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     limit?: number;
     offset?: number;
     sinceIso?: string;
+    fromIso?: string;
+    toIso?: string;
   }): Promise<{ events: FinOpsEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -2769,6 +2921,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.sinceIso) {
       params.push(filter.sinceIso);
       clauses.push(`event_ts >= $${params.length}::timestamptz`);
+    }
+    if (filter?.fromIso) {
+      params.push(filter.fromIso);
+      clauses.push(`event_ts >= $${params.length}::timestamptz`);
+    }
+    if (filter?.toIso) {
+      params.push(filter.toIso);
+      clauses.push(`event_ts <= $${params.length}::timestamptz`);
     }
     if (filter?.search) {
       params.push(`%${filter.search.toLowerCase()}%`);
@@ -3203,6 +3363,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     buId?: string;
     verdict?: ModelArmorVerdict;
     search?: string;
+    fromIso?: string;
+    toIso?: string;
     limit?: number;
     offset?: number;
     includeFullBody?: boolean;
@@ -3217,6 +3379,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.verdict) {
       params.push(filter.verdict);
       clauses.push(`model_armor_verdict = $${params.length}`);
+    }
+    if (filter?.fromIso) {
+      params.push(filter.fromIso);
+      clauses.push(`event_ts >= $${params.length}::timestamptz`);
+    }
+    if (filter?.toIso) {
+      params.push(filter.toIso);
+      clauses.push(`event_ts <= $${params.length}::timestamptz`);
     }
     if (filter?.search) {
       params.push(`%${filter.search.toLowerCase()}%`);
@@ -3308,7 +3478,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async listAdminAuditEvents(filter?: {
     action?: string;
     actorEmail?: string;
+    buId?: string;
     search?: string;
+    fromIso?: string;
+    toIso?: string;
     limit?: number;
     offset?: number;
   }): Promise<{ events: AdminAuditEvent[]; total: number }> {
@@ -3321,6 +3494,31 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.actorEmail) {
       params.push(filter.actorEmail.toLowerCase());
       clauses.push(`LOWER(actor_email) = $${params.length}`);
+    }
+    if (filter?.buId) {
+      params.push(filter.buId);
+      const b = `$${params.length}`;
+      params.push(`"buId":"${filter.buId}"`);
+      const j = `$${params.length}`;
+      clauses.push(
+        `(` +
+          `(target_type = 'bu' AND target_id = ${b}) OR ` +
+          `(target_type = 'team' AND target_id IN (SELECT team_id FROM teams WHERE bu_id = ${b})) OR ` +
+          `(target_type = 'user' AND target_id IN (SELECT user_id::text FROM users WHERE bu_id = ${b})) OR ` +
+          `(target_type = 'enrolled_device' AND target_id IN (SELECT d.device_id FROM enrolled_devices d INNER JOIN users u ON u.user_id = d.user_id WHERE u.bu_id = ${b})) OR ` +
+          `(target_type = 'issued_key' AND target_id IN (SELECT k.key_id::text FROM issued_keys k INNER JOIN users u ON u.user_id = k.user_id WHERE u.bu_id = ${b})) OR ` +
+          `POSITION(${j} IN COALESCE(after_json, '')) > 0 OR ` +
+          `POSITION(${j} IN COALESCE(before_json, '')) > 0` +
+          `)`,
+      );
+    }
+    if (filter?.fromIso) {
+      params.push(filter.fromIso);
+      clauses.push(`event_ts >= $${params.length}::timestamptz`);
+    }
+    if (filter?.toIso) {
+      params.push(filter.toIso);
+      clauses.push(`event_ts <= $${params.length}::timestamptz`);
     }
     if (filter?.search) {
       params.push(`%${filter.search.toLowerCase()}%`);
@@ -3557,6 +3755,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       params.push(filter.untilIso);
       clauses.push(`event_ts < $${params.length}::timestamptz`);
     }
+    if (filter?.fromIso) {
+      params.push(filter.fromIso);
+      clauses.push(`event_ts >= $${params.length}::timestamptz`);
+    }
+    if (filter?.toIso) {
+      params.push(filter.toIso);
+      clauses.push(`event_ts <= $${params.length}::timestamptz`);
+    }
     if (filter?.toolCategory) add('tool_category =', filter.toolCategory);
     if (filter?.mcpServer) {
       params.push(filter.mcpServer);
@@ -3780,11 +3986,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     deviceId: string,
     input: RotateDeviceRefreshTokenInput,
   ): Promise<EnrolledDeviceRecord | null> {
-    const lastSeenAt = input.lastSeenAt ?? new Date().toISOString();
+    const nowIso = input.lastSeenAt ?? new Date().toISOString();
     const params: unknown[] = [
       input.newRefreshTokenHash,
       input.newRefreshExpiresAt,
-      lastSeenAt,
+      nowIso,
       deviceId,
     ];
     let extraClause = '';
@@ -3795,6 +4001,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     const res = await this.query(
       `UPDATE enrolled_devices
        SET prev_refresh_token_hash = refresh_token_hash,
+           prev_refresh_rotated_at = $3::timestamptz,
            refresh_token_hash = $1,
            refresh_expires_at = $2::timestamptz,
            last_seen_at = $3::timestamptz
@@ -3868,12 +4075,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          enrollment_id, user_code, device_name, os, arch, client_version,
          public_jwk_json, jwk_thumbprint, code_challenge, status,
          approved_user_id, exchange_code, bootstrap_code_hash, bootstrap_team_id,
-         expires_at, consumed_at, created_at
+         request_ip_prefix, expires_at, consumed_at, created_at
        ) VALUES (
          $1, $2, $3, $4, $5, $6,
          $7, $8, $9, $10,
          $11::uuid, $12, $13, $14,
-         $15::timestamptz, NULL, COALESCE($16::timestamptz, NOW())
+         $15, $16::timestamptz, NULL, COALESCE($17::timestamptz, NOW())
        ) RETURNING *`,
       [
         enrollmentId,
@@ -3890,6 +4097,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.exchangeCode ?? null,
         input.bootstrapCodeHash ?? null,
         input.bootstrapTeamId ?? null,
+        input.requestIpPrefix ?? null,
         input.expiresAt,
         input.createdAt ?? null,
       ],
@@ -3991,18 +4199,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     input: CreatePartnerFederationInput,
   ): Promise<PartnerFederationConfig> {
     const partnerId = input.partnerId?.trim() || slugify('partner', input.name);
+    const allowedTeamIds = Array.from(
+      new Set((input.allowedTeamIds ?? []).map((id) => id.trim()).filter(Boolean)),
+    );
     const res = await this.query(
       `INSERT INTO partner_federation_configs (
          partner_id, name, enabled, issuer, audience, verification_method,
          jwks_url, public_key_pem, secret_env_var, citizen_id_claim,
-         email_domain_fallback, default_team_id, allow_auto_provision,
+         email_domain_fallback, default_team_id, allowed_team_ids_json, allow_auto_provision,
          default_monthly_usd_limit, default_daily_usd_limit, max_parallel_requests,
          created_at, updated_at
        ) VALUES (
          $1, $2, $3, $4, $5, $6,
          $7, $8, $9, $10,
-         $11, $12, $13,
-         $14, $15, $16,
+         $11, $12, $13, $14,
+         $15, $16, $17,
          NOW(), NOW()
        ) RETURNING *`,
       [
@@ -4018,6 +4229,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.citizenIdClaim ?? 'pid',
         input.emailDomainFallback ?? 'citizen.gov.local',
         input.defaultTeamId ?? null,
+        JSON.stringify(allowedTeamIds),
         input.allowAutoProvision ?? true,
         input.defaultMonthlyUsdLimit ?? 10,
         input.defaultDailyUsdLimit ?? 2,
@@ -4033,14 +4245,18 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<PartnerFederationConfig | null> {
     const existing = await this.getPartnerConfig(partnerId);
     if (!existing) return null;
+    const nextAllowedTeamIds =
+      input.allowedTeamIds !== undefined
+        ? Array.from(new Set(input.allowedTeamIds.map((id) => id.trim()).filter(Boolean)))
+        : (existing.allowedTeamIds ?? []);
     const res = await this.query(
       `UPDATE partner_federation_configs
        SET name = $1, enabled = $2, issuer = $3, audience = $4, verification_method = $5,
            jwks_url = $6, public_key_pem = $7, secret_env_var = $8, citizen_id_claim = $9,
-           email_domain_fallback = $10, default_team_id = $11, allow_auto_provision = $12,
-           default_monthly_usd_limit = $13, default_daily_usd_limit = $14,
-           max_parallel_requests = $15, updated_at = NOW()
-       WHERE partner_id = $16 RETURNING *`,
+           email_domain_fallback = $10, default_team_id = $11, allowed_team_ids_json = $12,
+           allow_auto_provision = $13, default_monthly_usd_limit = $14, default_daily_usd_limit = $15,
+           max_parallel_requests = $16, updated_at = NOW()
+       WHERE partner_id = $17 RETURNING *`,
       [
         input.name ?? existing.name,
         input.enabled ?? existing.enabled,
@@ -4053,6 +4269,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.citizenIdClaim ?? existing.citizenIdClaim,
         input.emailDomainFallback ?? existing.emailDomainFallback,
         input.defaultTeamId !== undefined ? input.defaultTeamId : existing.defaultTeamId,
+        JSON.stringify(nextAllowedTeamIds),
         input.allowAutoProvision ?? existing.allowAutoProvision,
         input.defaultMonthlyUsdLimit ?? existing.defaultMonthlyUsdLimit,
         input.defaultDailyUsdLimit ?? existing.defaultDailyUsdLimit,
@@ -4085,5 +4302,43 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       [jti, partnerId, expiresAt],
     );
     return (res.rowCount ?? 0) > 0;
+  }
+
+  // Single-Use Partner Browser SSO Exchange Codes
+  public async createPartnerSsoCode(
+    input: CreatePartnerSsoCodeInput,
+  ): Promise<PartnerSsoCodeRecord> {
+    await this.query('DELETE FROM partner_sso_codes WHERE expires_at <= NOW()');
+    const res = await this.query(
+      `INSERT INTO partner_sso_codes (
+         code_hash, user_id, enrollment_id, expires_at, consumed_at, created_at
+       ) VALUES (
+         $1, $2::uuid, $3, $4::timestamptz, NULL, COALESCE($5::timestamptz, NOW())
+       ) RETURNING *`,
+      [
+        input.codeHash,
+        input.userId,
+        input.enrollmentId ?? null,
+        input.expiresAt,
+        input.createdAt ?? null,
+      ],
+    );
+    return mapPartnerSsoCodeRow(res.rows[0]);
+  }
+
+  public async consumePartnerSsoCode(
+    codeHash: string,
+    consumedAt = new Date().toISOString(),
+  ): Promise<PartnerSsoCodeRecord | null> {
+    const trimmed = codeHash.trim();
+    if (!trimmed) return null;
+    const res = await this.query(
+      `UPDATE partner_sso_codes
+       SET consumed_at = $1::timestamptz
+       WHERE code_hash = $2 AND consumed_at IS NULL AND expires_at > $1::timestamptz
+       RETURNING *`,
+      [consumedAt, trimmed],
+    );
+    return res.rows[0] ? mapPartnerSsoCodeRow(res.rows[0]) : null;
   }
 }

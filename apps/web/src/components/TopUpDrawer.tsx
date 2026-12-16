@@ -1,10 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ScopeType, TopUpScopeType } from '@agy/shared';
 import { PlusCircle, Zap } from 'lucide-react';
-import { applyEmergencyTopUp, createTopUp } from '../api/client';
+import { applyEmergencyTopUp, createTopUp, getPortalMe } from '../api/client';
+import { cn } from '../utils/cn';
 import { formatCurrency, formatScopeLabel } from '../utils/format';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { useToast } from './ToastProvider';
+
+export interface TopUpScopeOption {
+  scopeType: TopUpScopeType;
+  scopeId: string;
+  scopeName: string;
+}
 
 export interface TopUpDrawerTarget {
   mode: 'emergency' | 'request';
@@ -12,6 +19,7 @@ export interface TopUpDrawerTarget {
   scopeId: string;
   scopeName: string;
   requesterUserId?: string;
+  availableScopes?: TopUpScopeOption[];
 }
 
 interface TopUpDrawerProps {
@@ -20,9 +28,24 @@ interface TopUpDrawerProps {
   onCompleted: () => void;
 }
 
+const DEFAULT_AMOUNT_BY_SCOPE: Record<TopUpScopeType, string> = {
+  user: '100',
+  team: '500',
+  bu: '1500',
+};
+
+const SCOPE_SELECTOR_META: Record<TopUpScopeType, { label: string; hint: string }> = {
+  user: { label: 'My personal budget', hint: 'Personal monthly quota' },
+  team: { label: 'My team budget', hint: 'Shared team pool' },
+  bu: { label: 'My BU budget', hint: 'Business unit envelope' },
+};
+
 export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) {
   const { pushToast } = useToast();
+  const [selectedScopeType, setSelectedScopeType] = useState<TopUpScopeType>('user');
+  const [fetchedScopes, setFetchedScopes] = useState<TopUpScopeOption[]>([]);
   const [amountUsd, setAmountUsd] = useState('150');
+  const [amountTouched, setAmountTouched] = useState(false);
   const [durationDays, setDurationDays] = useState('7');
   const [reason, setReason] = useState('');
   const [saving, setSaving] = useState(false);
@@ -30,11 +53,105 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
 
   useEffect(() => {
     if (!target) return;
-    setAmountUsd(target.scopeType === 'user' ? '100' : target.scopeType === 'team' ? '500' : '1500');
+    const initialScope: TopUpScopeType =
+      target.scopeType === 'org' ? 'bu' : (target.scopeType as TopUpScopeType);
+    setSelectedScopeType(initialScope);
+    setAmountUsd(DEFAULT_AMOUNT_BY_SCOPE[initialScope] ?? '150');
+    setAmountTouched(false);
     setDurationDays('7');
     setReason('');
     setError(null);
+    setFetchedScopes([]);
+
+    if (target.mode === 'request' && !target.availableScopes?.length) {
+      let active = true;
+      getPortalMe(target.requesterUserId)
+        .then((me) => {
+          if (!active) return;
+          const opts: TopUpScopeOption[] = [
+            {
+              scopeType: 'user',
+              scopeId: me.user.userId,
+              scopeName: me.user.displayName || me.user.email,
+            },
+            {
+              scopeType: 'team',
+              scopeId: me.team.teamId,
+              scopeName: me.team.name,
+            },
+            {
+              scopeType: 'bu',
+              scopeId: me.bu.buId,
+              scopeName: me.bu.name,
+            },
+          ];
+          setFetchedScopes(opts);
+        })
+        .catch(() => {
+          // Degrade gracefully to the explicit target passed by caller
+        });
+      return () => {
+        active = false;
+      };
+    }
   }, [target]);
+
+  const scopeOptions = useMemo<TopUpScopeOption[]>(() => {
+    if (!target || target.mode !== 'request') return [];
+    const base = target.availableScopes?.length ? target.availableScopes : fetchedScopes;
+    const byType = new Map<TopUpScopeType, TopUpScopeOption>();
+    for (const opt of base) {
+      byType.set(opt.scopeType, opt);
+    }
+    const targetScope: TopUpScopeType =
+      target.scopeType === 'org' ? 'bu' : (target.scopeType as TopUpScopeType);
+    if (!byType.has(targetScope)) {
+      byType.set(targetScope, {
+        scopeType: targetScope,
+        scopeId: target.scopeId,
+        scopeName: target.scopeName,
+      });
+    }
+    const ordered: TopUpScopeOption[] = [];
+    for (const kind of ['user', 'team', 'bu'] as TopUpScopeType[]) {
+      const entry = byType.get(kind);
+      if (entry) ordered.push(entry);
+    }
+    return ordered;
+  }, [target, fetchedScopes]);
+
+  const activeRequestOption = useMemo<TopUpScopeOption | null>(() => {
+    if (!target || target.mode !== 'request') return null;
+    const match = scopeOptions.find((o) => o.scopeType === selectedScopeType);
+    if (match) return match;
+    const fallbackType: TopUpScopeType =
+      target.scopeType === 'org' ? 'bu' : (target.scopeType as TopUpScopeType);
+    return {
+      scopeType: fallbackType,
+      scopeId: target.scopeId,
+      scopeName: target.scopeName,
+    };
+  }, [target, scopeOptions, selectedScopeType]);
+
+  const effectiveScopeType: ScopeType =
+    target?.mode === 'request' && activeRequestOption
+      ? activeRequestOption.scopeType
+      : (target?.scopeType ?? 'user');
+  const effectiveScopeId =
+    target?.mode === 'request' && activeRequestOption
+      ? activeRequestOption.scopeId
+      : (target?.scopeId ?? '');
+  const effectiveScopeName =
+    target?.mode === 'request' && activeRequestOption
+      ? activeRequestOption.scopeName
+      : (target?.scopeName ?? '');
+
+  function handleSelectScope(nextType: TopUpScopeType) {
+    setSelectedScopeType(nextType);
+    if (!amountTouched) {
+      setAmountUsd(DEFAULT_AMOUNT_BY_SCOPE[nextType]);
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -69,11 +186,11 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
         });
       } else {
         const reqScopeType: TopUpScopeType =
-          target.scopeType === 'org' ? 'bu' : (target.scopeType as TopUpScopeType);
+          effectiveScopeType === 'org' ? 'bu' : (effectiveScopeType as TopUpScopeType);
         await createTopUp({
           requesterUserId: target.requesterUserId,
           scopeType: reqScopeType,
-          scopeId: target.scopeId,
+          scopeId: effectiveScopeId,
           requestedUsd: parsedAmt,
           durationDays: Math.round(parsedDays),
           justification: reason.trim(),
@@ -81,7 +198,7 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
         pushToast({
           variant: 'success',
           title: 'Top-up request submitted',
-          description: `Queued +${formatCurrency(parsedAmt, 2)} request for manager review.`,
+          description: `Queued +${formatCurrency(parsedAmt, 2)} ${formatScopeLabel(reqScopeType).toLowerCase()} request for manager review.`,
         });
       }
       onCompleted();
@@ -100,13 +217,13 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
       title={
         target?.mode === 'emergency'
           ? `Emergency Ops Top-Up — ${target.scopeName}`
-          : `Request Budget Top-Up — ${target?.scopeName ?? ''}`
+          : `Request Budget Top-Up — ${effectiveScopeName}`
       }
       subtitle={
         target
           ? target.mode === 'emergency'
             ? `Immediately credits temporary USD headroom to ${formatScopeLabel(target.scopeType)} (${target.scopeId})`
-            : `Submits a manager-approval request for ${formatScopeLabel(target.scopeType)} (${target.scopeId})`
+            : `Submits a manager-approval request for ${formatScopeLabel(effectiveScopeType)} (${effectiveScopeId})`
           : undefined
       }
       testId="topup-drawer"
@@ -170,6 +287,45 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
             )}
           </div>
 
+          {/* Scope Selector for Request Mode (BUD-04 / EUX-06) */}
+          {target.mode === 'request' && scopeOptions.length > 0 ? (
+            <div className="space-y-2" data-testid="topup-scope-selector">
+              <span className="ledger-label">Target Budget Envelope</span>
+              <div
+                role="radiogroup"
+                aria-label="Top-up budget scope"
+                className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+              >
+                {scopeOptions.map((opt) => {
+                  const selected = selectedScopeType === opt.scopeType;
+                  const meta = SCOPE_SELECTOR_META[opt.scopeType];
+                  return (
+                    <button
+                      key={opt.scopeType}
+                      type="button"
+                      id={`topup-scope-${opt.scopeType}`}
+                      data-testid={`topup-scope-${opt.scopeType}`}
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => handleSelectScope(opt.scopeType)}
+                      className={cn(
+                        'rounded-lg border px-3 py-2.5 text-left transition-colors',
+                        selected
+                          ? 'border-plot bg-accent-subtle/60 shadow-xs'
+                          : 'border-line bg-card hover:bg-surface-hover',
+                      )}
+                    >
+                      <p className="text-xs font-semibold text-ink">{meta.label}</p>
+                      <p className="mt-0.5 truncate font-mono-tabular text-[11px] text-mid">
+                        {opt.scopeName}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
           <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
             <div>
               <label htmlFor="topup-amount-usd" className="ledger-label">
@@ -183,7 +339,10 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
                 min="1"
                 required
                 value={amountUsd}
-                onChange={(e) => setAmountUsd(e.target.value)}
+                onChange={(e) => {
+                  setAmountUsd(e.target.value);
+                  setAmountTouched(true);
+                }}
                 className="ledger-input font-mono-tabular"
               />
             </div>

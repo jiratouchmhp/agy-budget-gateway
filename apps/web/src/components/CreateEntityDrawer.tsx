@@ -61,6 +61,7 @@ export function CreateEntityDrawer({
   const [idpProvider, setIdpProvider] = useState<IdpProvider>('gcp_cloud_identity');
   const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('');
   const [dailyUsdLimit, setDailyUsdLimit] = useState('');
+  const [expiresAtDate, setExpiresAtDate] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -81,6 +82,7 @@ export function CreateEntityDrawer({
     setSlugId('');
     setCostCenter('');
     setDailyUsdLimit('');
+    setExpiresAtDate('');
 
     if (state.kind === 'bu') {
       setOrgId(state.defaultOrgId || organizations[0]?.orgId || '');
@@ -110,7 +112,8 @@ export function CreateEntityDrawer({
       setTeamId(state.team.teamId);
       setName(state.team.name);
       setEmail(state.team.managerEmail ?? '');
-      setEntityStatus('active');
+      setEntityStatus(state.team.active ? 'active' : 'inactive');
+      setExpiresAtDate(state.team.expiresAt ? state.team.expiresAt.slice(0, 10) : '');
     } else if (state.kind === 'user') {
       const targetOrgId = state.defaultOrgId || organizations[0]?.orgId || '';
       const org = organizations.find((o) => o.orgId === targetOrgId) ?? organizations[0];
@@ -186,6 +189,7 @@ export function CreateEntityDrawer({
           name: name.trim(),
           managerEmail: email.trim(),
           monthlyUsdLimit: monthlyUsdLimit ? Number(monthlyUsdLimit) : undefined,
+          expiresAt: expiresAtDate.trim() ? `${expiresAtDate.trim()}T23:59:59Z` : null,
         });
         pushToast({
           variant: 'success',
@@ -198,6 +202,7 @@ export function CreateEntityDrawer({
           buId,
           managerEmail: email.trim(),
           active: entityStatus === 'active',
+          expiresAt: expiresAtDate.trim() ? `${expiresAtDate.trim()}T23:59:59Z` : null,
         });
         pushToast({
           variant: 'success',
@@ -264,6 +269,10 @@ export function CreateEntityDrawer({
 
   const isEditMode =
     state?.kind === 'edit-bu' || state?.kind === 'edit-team' || state?.kind === 'edit-user';
+  const isEditingIdpManagedUser =
+    state?.kind === 'edit-user' &&
+    state.user.idpProvider !== 'standalone_local' &&
+    state.user.idpProvider !== 'self_serve';
 
   return (
     <SlideOverDrawer
@@ -340,14 +349,35 @@ export function CreateEntityDrawer({
             </div>
           ) : null}
 
+          {isEditingIdpManagedUser ? (
+            <div
+              data-testid="edit-user-idp-managed-notice"
+              className="rounded-lg border border-line bg-paper px-3.5 py-2.5 text-[11.5px] leading-relaxed text-mid"
+            >
+              <strong className="font-semibold text-ink">IdP-synced account:</strong> Fields tagged{' '}
+              <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
+                IdP-managed
+              </span>{' '}
+              are synchronized from corporate directory group mappings and may be updated on the
+              next IdP sync. Manual admin suspensions are preserved across sync runs.
+            </div>
+          ) : null}
+
           {state.kind !== 'bu' && state.kind !== 'edit-bu' ? (
             <div>
-              <label
-                htmlFor="entity-bu"
-                className="mb-1.5 block text-xs font-medium text-ink-secondary"
-              >
-                Business Unit
-              </label>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label
+                  htmlFor="entity-bu"
+                  className="block text-xs font-medium text-ink-secondary"
+                >
+                  Business Unit
+                </label>
+                {isEditingIdpManagedUser ? (
+                  <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
+                    IdP-managed
+                  </span>
+                ) : null}
+              </div>
               <select
                 id="entity-bu"
                 data-testid="entity-bu-select"
@@ -367,12 +397,19 @@ export function CreateEntityDrawer({
 
           {state.kind === 'user' || state.kind === 'edit-user' ? (
             <div>
-              <label
-                htmlFor="entity-team"
-                className="mb-1.5 block text-xs font-medium text-ink-secondary"
-              >
-                Team
-              </label>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label
+                  htmlFor="entity-team"
+                  className="block text-xs font-medium text-ink-secondary"
+                >
+                  Team
+                </label>
+                {isEditingIdpManagedUser ? (
+                  <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
+                    IdP-managed
+                  </span>
+                ) : null}
+              </div>
               <select
                 id="entity-team"
                 data-testid="entity-team-select"
@@ -454,13 +491,20 @@ export function CreateEntityDrawer({
           ) : null}
 
           <div>
-            <label htmlFor="entity-email" className="ledger-label">
-              {state.kind === 'bu' || state.kind === 'edit-bu'
-                ? 'BU Admin Email'
-                : state.kind === 'team' || state.kind === 'edit-team'
-                  ? 'Team Manager Email'
-                  : 'Corporate Email'}
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="entity-email" className="ledger-label">
+                {state.kind === 'bu' || state.kind === 'edit-bu'
+                  ? 'BU Admin Email'
+                  : state.kind === 'team' || state.kind === 'edit-team'
+                    ? 'Team Manager Email'
+                    : 'Corporate Email'}
+              </label>
+              {isEditingIdpManagedUser ? (
+                <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
+                  IdP-managed
+                </span>
+              ) : null}
+            </div>
             <input
               id="entity-email"
               data-testid="entity-email-input"
@@ -480,6 +524,37 @@ export function CreateEntityDrawer({
               <p className="ledger-hint">Optional primary finance owner for this Business Unit.</p>
             ) : null}
           </div>
+
+          {state.kind === 'team' || state.kind === 'edit-team' ? (
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="entity-team-expires-at" className="ledger-label">
+                  Cohort Expiry Date (Optional)
+                </label>
+                {expiresAtDate ? (
+                  <button
+                    type="button"
+                    onClick={() => setExpiresAtDate('')}
+                    className="text-[11px] font-medium text-plot hover:underline"
+                  >
+                    Clear date
+                  </button>
+                ) : null}
+              </div>
+              <input
+                id="entity-team-expires-at"
+                data-testid="entity-team-expires-at"
+                type="date"
+                value={expiresAtDate}
+                onChange={(e) => setExpiresAtDate(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+              <p className="ledger-hint">
+                Optional UTC end-of-day expiry for time-boxed cohorts or pilot grants (leave empty
+                for ongoing teams).
+              </p>
+            </div>
+          ) : null}
 
           {state.kind === 'edit-bu' || state.kind === 'edit-team' ? (
             <div>
@@ -510,9 +585,16 @@ export function CreateEntityDrawer({
           {state.kind === 'user' || state.kind === 'edit-user' ? (
             <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
               <div>
-                <label htmlFor="entity-role" className="ledger-label">
-                  Role
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="entity-role" className="ledger-label">
+                    Role
+                  </label>
+                  {isEditingIdpManagedUser ? (
+                    <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
+                      IdP-managed
+                    </span>
+                  ) : null}
+                </div>
                 <select
                   id="entity-role"
                   value={role}

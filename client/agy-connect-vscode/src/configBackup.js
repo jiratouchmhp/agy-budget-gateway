@@ -72,6 +72,118 @@ function defaultAntigravityModelsConfig() {
 }
 
 /**
+ * Normalizes a broker `allowedModels` array into Antigravity `models.list` entries.
+ * Deduplicates by `modelId` while preserving order.
+ * @param {unknown} allowedModels
+ * @returns {Array<{ modelId: string, displayName: string, provider: string, supportsThinking?: boolean, supportsThoughtCirculation?: boolean }>}
+ */
+function normalizeAllowedModels(allowedModels) {
+  if (!Array.isArray(allowedModels)) {
+    return [];
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of allowedModels) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const modelId = typeof item.modelId === 'string' ? item.modelId.trim() : '';
+    if (!modelId || seen.has(modelId)) continue;
+    seen.add(modelId);
+
+    const entry = {
+      modelId,
+      displayName:
+        typeof item.displayName === 'string' && item.displayName.trim()
+          ? item.displayName.trim()
+          : modelId,
+      provider:
+        typeof item.provider === 'string' && item.provider.trim()
+          ? item.provider.trim()
+          : 'google',
+    };
+    if (typeof item.supportsThinking === 'boolean') {
+      entry.supportsThinking = item.supportsThinking;
+    }
+    if (typeof item.supportsThoughtCirculation === 'boolean') {
+      entry.supportsThoughtCirculation = item.supportsThoughtCirculation;
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+/**
+ * Builds a complete Antigravity `models` config block from a broker `allowedModels` list.
+ * Returns `null` when `allowedModels` is empty or invalid.
+ * @param {unknown} allowedModels
+ * @param {Record<string, any> | null} [existingModels=null]
+ */
+function buildModelsConfigFromAllowed(allowedModels, existingModels = null) {
+  const list = normalizeAllowedModels(allowedModels);
+  if (list.length === 0) {
+    return null;
+  }
+
+  const modelIds = list.map((m) => m.modelId);
+  const idSet = new Set(modelIds);
+
+  const prevDefault =
+    existingModels && typeof existingModels === 'object' && typeof existingModels.defaultModelId === 'string'
+      ? existingModels.defaultModelId.trim()
+      : '';
+  const defaultModelId =
+    prevDefault && idSet.has(prevDefault)
+      ? prevDefault
+      : idSet.has('gemini-4-hydrogen')
+        ? 'gemini-4-hydrogen'
+        : modelIds[0];
+
+  const prevTiers =
+    existingModels &&
+    typeof existingModels === 'object' &&
+    existingModels.tiers &&
+    typeof existingModels.tiers === 'object'
+      ? existingModels.tiers
+      : null;
+
+  const filterExistingTier = (arr) =>
+    Array.isArray(arr) ? arr.filter((id) => typeof id === 'string' && idSet.has(id)) : [];
+
+  const prevFlashLite = filterExistingTier(prevTiers ? prevTiers.flashLite : null);
+  const prevFlash = filterExistingTier(prevTiers ? prevTiers.flash : null);
+  const prevPro = filterExistingTier(prevTiers ? prevTiers.pro : null);
+
+  const nonHydrogen = modelIds.filter((id) => id !== 'gemini-4-hydrogen');
+  const flashLite =
+    prevFlashLite.length > 0
+      ? prevFlashLite
+      : idSet.has('gemini-4-hydrogen')
+        ? ['gemini-4-hydrogen']
+        : [defaultModelId];
+  const flash =
+    prevFlash.length > 0
+      ? prevFlash
+      : idSet.has('gemini-4-hydrogen')
+        ? ['gemini-4-hydrogen']
+        : [defaultModelId];
+  const pro =
+    prevPro.length > 0
+      ? prevPro
+      : nonHydrogen.length > 0
+        ? nonHydrogen
+        : [defaultModelId];
+
+  return {
+    defaultModelId,
+    list,
+    tiers: {
+      flashLite,
+      flash,
+      pro,
+    },
+  };
+}
+
+/**
  * @param {Buffer | string} data
  * @returns {string}
  */
@@ -237,11 +349,12 @@ function getBackupStatus({ homeDir = os.homedir() } = {}) {
 }
 
 /**
- * Reads the currently configured `X-AGY-Local-Secret` from `~/.gemini/config/config.json`, if any.
+ * Reads the currently configured loopback `gateway.url` and `X-AGY-Local-Secret` from
+ * `~/.gemini/config/config.json`, if present.
  * @param {{ homeDir?: string }} [options={}]
- * @returns {string | null}
+ * @returns {{ url: string | null, apiKey: string | null, localSecret: string | null } | null}
  */
-function readConfiguredLocalSecret({ homeDir = os.homedir() } = {}) {
+function readConfiguredGatewayInfo({ homeDir = os.homedir() } = {}) {
   const paths = getBackupPaths(homeDir);
   const obj = parseJsonObjectOrNull(readFileOrNull(paths.configPath));
   if (!obj || !obj.gateway || typeof obj.gateway !== 'object') {
@@ -256,12 +369,111 @@ function readConfiguredLocalSecret({ homeDir = os.homedir() } = {}) {
     gw.headers && typeof gw.headers === 'object'
       ? gw.headers[LOCAL_SECRET_HEADER_NAME]
       : null;
-  const found = typeof fromCustom === 'string' && fromCustom.trim()
-    ? fromCustom.trim()
-    : typeof fromHeaders === 'string' && fromHeaders.trim()
-      ? fromHeaders.trim()
-      : null;
-  return found;
+  const localSecret =
+    typeof fromCustom === 'string' && fromCustom.trim()
+      ? fromCustom.trim()
+      : typeof fromHeaders === 'string' && fromHeaders.trim()
+        ? fromHeaders.trim()
+        : null;
+  const url = typeof gw.url === 'string' && gw.url.trim() ? gw.url.trim().replace(/\/+$/, '') : null;
+  const apiKey = typeof gw.apiKey === 'string' && gw.apiKey.trim() ? gw.apiKey.trim() : null;
+  return { url, apiKey, localSecret };
+}
+
+/**
+ * Reads the currently configured `X-AGY-Local-Secret` from `~/.gemini/config/config.json`, if any.
+ * @param {{ homeDir?: string }} [options={}]
+ * @returns {string | null}
+ */
+function readConfiguredLocalSecret({ homeDir = os.homedir() } = {}) {
+  const info = readConfiguredGatewayInfo({ homeDir });
+  return info ? info.localSecret : null;
+}
+
+/**
+ * Returns true when `~/.gemini/config/config.json` is actively managed by `agy-connect-vscode`
+ * (either its `manifest.json` exists, or an orphaned `local-broker-managed` loopback gateway
+ * config exists without a standalone Go `metadata.json` manifest).
+ * @param {{ homeDir?: string }} [options={}]
+ * @returns {boolean}
+ */
+function isManagedByExtension({ homeDir = os.homedir() } = {}) {
+  const paths = getBackupPaths(homeDir);
+  if (readFileOrNull(paths.manifestPath) !== null) {
+    return true;
+  }
+  // If standalone Go `agy-connect` owns the backup metadata (without VS Code manifest.json),
+  // do not revert it during VS Code extension uninstall.
+  if (readFileOrNull(paths.goMetadataPath) !== null) {
+    return false;
+  }
+  const gwInfo = readConfiguredGatewayInfo({ homeDir });
+  return Boolean(
+    gwInfo &&
+      gwInfo.apiKey === LOCAL_BROKER_MANAGED_API_KEY &&
+      gwInfo.url &&
+      gwInfo.url.startsWith('http://127.0.0.1:'),
+  );
+}
+
+/**
+ * Updates `models` (`models.list`, `defaultModelId`, `tiers`) in `~/.gemini/config/config.json`
+ * from a broker `allowedModels` array WITHOUT disturbing the original backup manifest
+ * (`manifest.json`, `metadata.json`, or `original-config.json`).
+ *
+ * Because `revertGatewayConfig()` ignores `gateway` and `models` when detecting unrelated
+ * user edits, leaving the backup manifest untouched preserves exact-restore and surgical-revert
+ * semantics.
+ *
+ * @param {{ homeDir?: string, allowedModels: unknown }} options
+ */
+function syncAllowedModelsConfig({ homeDir = os.homedir(), allowedModels }) {
+  const paths = getBackupPaths(homeDir);
+  const currentBytes = readFileOrNull(paths.configPath);
+  const existingCfg = parseJsonObjectOrNull(currentBytes);
+  if (existingCfg === null) {
+    return {
+      updated: false,
+      unchanged: false,
+      reason: 'config_missing_or_invalid',
+      configPath: paths.configPath,
+    };
+  }
+
+  const nextModels = buildModelsConfigFromAllowed(allowedModels, existingCfg.models);
+  if (!nextModels) {
+    return {
+      updated: false,
+      unchanged: false,
+      reason: 'empty_or_invalid_allowed_models',
+      configPath: paths.configPath,
+    };
+  }
+
+  if (
+    existingCfg.models &&
+    stableJsonStringify(existingCfg.models) === stableJsonStringify(nextModels)
+  ) {
+    return {
+      updated: false,
+      unchanged: true,
+      configPath: paths.configPath,
+      modelCount: nextModels.list.length,
+      models: nextModels,
+    };
+  }
+
+  existingCfg.models = nextModels;
+  const encodedCfg = Buffer.from(`${JSON.stringify(existingCfg, null, 2)}\n`, 'utf8');
+  writeFileAtomic(paths.configPath, encodedCfg, 0o600, 0o700);
+
+  return {
+    updated: true,
+    unchanged: false,
+    configPath: paths.configPath,
+    modelCount: nextModels.list.length,
+    models: nextModels,
+  };
 }
 
 /**
@@ -275,7 +487,8 @@ function readConfiguredLocalSecret({ homeDir = os.homedir() } = {}) {
  *   localSecret: string,
  *   gatewayUrl?: string | null,
  *   otlpEndpoint?: string | null,
- *   models?: object
+ *   models?: object,
+ *   allowedModels?: unknown
  * }} options
  */
 function applyGatewayConfig({
@@ -285,6 +498,7 @@ function applyGatewayConfig({
   gatewayUrl = null,
   otlpEndpoint = null,
   models,
+  allowedModels,
 }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid loopback proxy port: ${String(port)}`);
@@ -334,7 +548,21 @@ function applyGatewayConfig({
     wireProtocol: 'genai',
     routeWebFetch: false,
   };
-  existingCfg.models = models || defaultAntigravityModelsConfig();
+  const modelsFromAllowed =
+    allowedModels !== undefined
+      ? buildModelsConfigFromAllowed(allowedModels, existingCfg.models)
+      : null;
+  const hasExistingManagedModels = Boolean(
+    !createdBackup &&
+      existingCfg.models &&
+      typeof existingCfg.models === 'object' &&
+      Array.isArray(existingCfg.models.list) &&
+      existingCfg.models.list.length > 0,
+  );
+  existingCfg.models =
+    models ||
+    modelsFromAllowed ||
+    (hasExistingManagedModels ? existingCfg.models : defaultAntigravityModelsConfig());
 
   const encodedCfg = Buffer.from(`${JSON.stringify(existingCfg, null, 2)}\n`, 'utf8');
   writeFileAtomic(paths.configPath, encodedCfg, 0o600, 0o700);
@@ -513,8 +741,13 @@ module.exports = {
   LOCAL_SECRET_HEADER_NAME,
   getBackupPaths,
   defaultAntigravityModelsConfig,
+  normalizeAllowedModels,
+  buildModelsConfigFromAllowed,
   getBackupStatus,
+  readConfiguredGatewayInfo,
   readConfiguredLocalSecret,
+  isManagedByExtension,
+  syncAllowedModelsConfig,
   applyGatewayConfig,
   revertGatewayConfig,
 };

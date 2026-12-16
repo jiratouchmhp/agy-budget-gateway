@@ -6,7 +6,7 @@ import type {
   TopUpScopeType,
   UserRole,
 } from '@agy/shared';
-import { Check, Plus, RefreshCw, X, Zap } from 'lucide-react';
+import { Check, Clock, Lock, Plus, RefreshCw, X, Zap } from 'lucide-react';
 import {
   applyEmergencyTopUp,
   createTopUp,
@@ -37,7 +37,21 @@ interface TopUpsPageProps {
   onDecided?: () => void;
 }
 
+function formatPendingAge(createdAtIso: string): { label: string; isStale: boolean } {
+  const ts = Date.parse(createdAtIso);
+  if (!Number.isFinite(ts)) return { label: 'Pending', isStale: false };
+  const diffMs = Math.max(0, Date.now() - ts);
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1) return { label: 'Pending <1m', isStale: false };
+  if (diffMin < 60) return { label: `Pending ${diffMin}m`, isStale: false };
+  const diffHrs = Math.floor(diffMin / 60);
+  if (diffHrs < 24) return { label: `Pending ${diffHrs}h`, isStale: diffHrs >= 12 };
+  const diffDays = Math.floor(diffHrs / 24);
+  return { label: `Pending ${diffDays}d`, isStale: true };
+}
+
 export function TopUpsPage({
+  operatorEmail = null,
   userRole = null,
   userTeamId = null,
   onPendingCountChange,
@@ -120,11 +134,18 @@ export function TopUpsPage({
     void loadData(false);
   }, [loadData]);
 
+  function isSelfAuthoredRequest(req: TopUpRequest): boolean {
+    if (!operatorEmail) return false;
+    return req.requesterEmail.trim().toLowerCase() === operatorEmail.trim().toLowerCase();
+  }
+
   function canDecideRequest(req: TopUpRequest): boolean {
+    if (req.status !== 'pending') return false;
+    if (isSelfAuthoredRequest(req)) return false;
     if (typeof req.canDecide === 'boolean') return req.canDecide;
     if (isAdmin) return true;
     if (!isTeamManager || !userTeamId) return false;
-    return req.scopeType === 'team' ? req.scopeId === userTeamId : req.scopeType === 'user';
+    return req.scopeType === 'user';
   }
 
   function openDrawer(mode: 'request' | 'emergency') {
@@ -324,7 +345,11 @@ export function TopUpsPage({
         ) : (
           <>
           <div className="divide-y divide-border">
-            {requests.map((req) => (
+            {requests.map((req) => {
+              const selfRequest = isSelfAuthoredRequest(req);
+              const canDecide = canDecideRequest(req);
+              const pendingAge = req.status === 'pending' ? formatPendingAge(req.createdAt) : null;
+              return (
               <article
                 key={req.requestId}
                 data-testid={`topup-row-${req.requestId}`}
@@ -339,6 +364,19 @@ export function TopUpsPage({
                       {formatScopeLabel(req.scopeType)}
                     </span>
                     <TopUpStatusTag status={req.status} />
+                    {pendingAge ? (
+                      <span
+                        data-testid={`topup-age-${req.requestId}`}
+                        className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium ${
+                          pendingAge.isStale
+                            ? 'bg-status-alert-bg text-status-alert'
+                            : 'bg-well text-mid'
+                        }`}
+                      >
+                        <Clock className="h-3 w-3" />
+                        {pendingAge.label}
+                      </span>
+                    ) : null}
                     <span className="font-mono-tabular text-xs font-semibold text-accent">
                       +{formatCurrency(req.requestedUsd, 2)} · {req.durationDays}d
                     </span>
@@ -383,49 +421,76 @@ export function TopUpsPage({
                   ) : null}
                 </div>
 
-                {req.status === 'pending' && canDecideRequest(req) ? (
-                  <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:items-center">
-                    <input
-                      id={`topup-note-${req.requestId}`}
-                      type="text"
-                      placeholder="Optional audit note…"
-                      value={decisionNotes[req.requestId] ?? ''}
-                      onChange={(e) =>
-                        setDecisionNotes((prev) => ({
-                          ...prev,
-                          [req.requestId]: e.target.value,
-                        }))
-                      }
-                      className="ledger-input w-full py-1.5 text-xs sm:w-48"
-                    />
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        id={`topup-approve-${req.requestId}`}
-                        data-testid={`topup-approve-${req.requestId}`}
-                        disabled={busyId === req.requestId}
-                        onClick={() => void handleDecide(req, 'approved')}
-                        className="ledger-btn-primary"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                        Approve
-                      </button>
-                      <button
-                        type="button"
-                        id={`topup-reject-${req.requestId}`}
-                        data-testid={`topup-reject-${req.requestId}`}
-                        disabled={busyId === req.requestId}
-                        onClick={() => void handleDecide(req, 'rejected')}
-                        className="ledger-btn-secondary"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                        Reject
-                      </button>
+                {req.status === 'pending' ? (
+                  canDecide ? (
+                    <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:items-center">
+                      <input
+                        id={`topup-note-${req.requestId}`}
+                        type="text"
+                        placeholder="Optional audit note…"
+                        value={decisionNotes[req.requestId] ?? ''}
+                        onChange={(e) =>
+                          setDecisionNotes((prev) => ({
+                            ...prev,
+                            [req.requestId]: e.target.value,
+                          }))
+                        }
+                        className="ledger-input w-full py-1.5 text-xs sm:w-48"
+                      />
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          id={`topup-approve-${req.requestId}`}
+                          data-testid={`topup-approve-${req.requestId}`}
+                          disabled={busyId === req.requestId}
+                          onClick={() => void handleDecide(req, 'approved')}
+                          className="ledger-btn-primary"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          id={`topup-reject-${req.requestId}`}
+                          data-testid={`topup-reject-${req.requestId}`}
+                          disabled={busyId === req.requestId}
+                          onClick={() => void handleDecide(req, 'rejected')}
+                          className="ledger-btn-secondary"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          Reject
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  ) : (
+                    <div
+                      data-testid={`topup-sod-disabled-${req.requestId}`}
+                      className="flex shrink-0 flex-col items-start gap-1.5 sm:items-end"
+                    >
+                      <button
+                        type="button"
+                        disabled
+                        title={
+                          selfRequest
+                            ? 'Segregation of duties: you cannot approve your own top-up request'
+                            : 'Segregation of duties: higher-tier admin approval required'
+                        }
+                        className="ledger-btn-secondary cursor-not-allowed opacity-55"
+                      >
+                        <Lock className="h-3.5 w-3.5" />
+                        {selfRequest ? 'Self-approval disabled' : 'Approval restricted'}
+                      </button>
+                      <span className="text-[11px] text-ink-muted">
+                        {selfRequest
+                          ? 'Requires approval from another manager or admin'
+                          : 'Requires approval from a higher-tier administrator'}
+                      </span>
+                    </div>
+                  )
                 ) : null}
               </article>
-            ))}
+              );
+            })}
           </div>
           {total > pageSize || page > 1 ? (
             <PaginationBar

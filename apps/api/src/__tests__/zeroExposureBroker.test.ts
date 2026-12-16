@@ -252,6 +252,21 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(pollPending.statusCode).toBe(200);
     expect(pollPending.json()).toEqual({ status: 'pending' });
 
+    // Authenticated pending metadata inspection returns device details without exposing userCode (ACC-03)
+    const pendingRes = await built.app.inject({
+      method: 'GET',
+      url: `/api/v1/broker/device/pending?enrollmentId=${encodeURIComponent(started.enrollmentId)}`,
+      headers: { cookie: devCookie },
+    });
+    expect(pendingRes.statusCode).toBe(200);
+    expect(pendingRes.json()).toMatchObject({
+      enrollmentId: started.enrollmentId,
+      deviceName: 'MacBook Pro M4',
+      os: 'darwin',
+      arch: 'arm64',
+    });
+    expect(pendingRes.json().userCode).toBeUndefined();
+
     // Unauthenticated approve MUST fail with 401
     const unauthApprove = await built.app.inject({
       method: 'POST',
@@ -259,6 +274,26 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       payload: { enrollmentId: started.enrollmentId },
     });
     expect(unauthApprove.statusCode).toBe(401);
+
+    // Authenticated approve without userCode MUST fail with 400 USER_CODE_REQUIRED (SEC-04)
+    const missingCodeApprove = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/device/approve',
+      headers: { cookie: devCookie },
+      payload: { enrollmentId: started.enrollmentId },
+    });
+    expect(missingCodeApprove.statusCode).toBe(400);
+    expect(missingCodeApprove.json().code).toBe('USER_CODE_REQUIRED');
+
+    // Authenticated approve with wrong userCode MUST fail with 403 USER_CODE_MISMATCH
+    const wrongCodeApprove = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/device/approve',
+      headers: { cookie: devCookie },
+      payload: { enrollmentId: started.enrollmentId, userCode: 'ZZZZ-ZZZZ' },
+    });
+    expect(wrongCodeApprove.statusCode).toBe(403);
+    expect(wrongCodeApprove.json().code).toBe('USER_CODE_MISMATCH');
 
     // Authenticated approve by userCode (without hyphen to test normalization)
     const approveRes = await built.app.inject({
@@ -415,7 +450,38 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(dpopReplayRes.statusCode).toBe(401);
     expect(dpopReplayRes.json().code).toBe('DPOP_REPLAY');
 
-    // Replaying the PREVIOUS refresh token revokes the entire family in DB + Redis!
+    // EUX-04: Same-device DPoP retry of previous refresh token within 60s grace window succeeds!
+    const graceRetryRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/token',
+      headers: {
+        dpop: await createDpopProof({
+          keyPair: devKey1,
+          method: 'POST',
+          url: 'https://portal.example.test/api/v1/broker/token',
+        }),
+      },
+      payload: {
+        deviceId: completed.deviceId,
+        refreshToken: completed.refreshToken, // previous token within 60s grace window
+      },
+    });
+    expect(graceRetryRes.statusCode).toBe(200);
+    const refreshedGrace = graceRetryRes.json();
+    expect(refreshedGrace.accessToken).toMatch(/^agy_bt_/);
+    expect(refreshedGrace.refreshToken).not.toBe(refreshed1.refreshToken);
+    expect(kv.get(`agy:revoked:device:${completed.deviceId}`)).toBeUndefined();
+
+    // Advance rotation timestamp past the 60s grace window (> 120s ago) so replay triggers strict family revocation
+    const expiredGraceToken = `rt_after_grace_${crypto.randomBytes(16).toString('hex')}`;
+    const agedRotated = await built.services.repo.rotateDeviceRefreshToken(completed.deviceId, {
+      newRefreshTokenHash: built.services.brokerCrypto.hashOpaqueToken(expiredGraceToken),
+      newRefreshExpiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+      lastSeenAt: new Date(Date.now() - 120_000).toISOString(),
+    });
+    expect(agedRotated).not.toBeNull();
+
+    // Replaying the PREVIOUS refresh token outside the 60s grace window revokes the entire family in DB + Redis!
     const reuseRes = await built.app.inject({
       method: 'POST',
       url: '/api/v1/broker/token',
@@ -428,7 +494,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       },
       payload: {
         deviceId: completed.deviceId,
-        refreshToken: completed.refreshToken, // old rotated token
+        refreshToken: refreshedGrace.refreshToken, // rotated out >60s ago
       },
     });
     expect(reuseRes.statusCode).toBe(401);
@@ -448,7 +514,7 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       },
       payload: {
         deviceId: completed.deviceId,
-        refreshToken: refreshed1.refreshToken,
+        refreshToken: expiredGraceToken,
       },
     });
     expect(afterReuseRes.statusCode).toBe(401);
@@ -471,12 +537,14 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
         },
       });
       const eid = s.json().enrollmentId as string;
-      await built!.app.inject({
+      const uCode = s.json().userCode as string;
+      const appRes = await built!.app.inject({
         method: 'POST',
         url: '/api/v1/broker/device/approve',
         headers: { cookie: devCookie },
-        payload: { enrollmentId: eid },
+        payload: { enrollmentId: eid, userCode: uCode },
       });
+      expect(appRes.statusCode).toBe(200);
       const poll = await built!.app.inject({
         method: 'GET',
         url: `/api/v1/broker/device/poll?enrollmentId=${encodeURIComponent(eid)}`,
@@ -639,7 +707,10 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       method: 'POST',
       url: '/api/v1/broker/device/approve',
       headers: { cookie },
-      payload: { enrollmentId: startRes.json().enrollmentId },
+      payload: {
+        enrollmentId: startRes.json().enrollmentId,
+        userCode: startRes.json().userCode,
+      },
     });
     expect(approveRes.statusCode).toBe(403);
     expect(approveRes.json().code).toBe('COHORT_EXPIRED');
@@ -1471,6 +1542,12 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       /^antigravity:\/\/dga-thailand\.agy-connect\/enroll\?/,
     );
     expect(selfBoot.deepLinks.desktopApp).toMatch(/^agy-connect:\/\/enroll\?/);
+    expect(selfBoot.deepLinks.vscode).toMatch(
+      /^vscode:\/\/dga-thailand\.agy-connect\/enroll\?/,
+    );
+    expect(selfBoot.deepLinks.vscodeInsiders).toMatch(
+      /^vscode-insiders:\/\/dga-thailand\.agy-connect\/enroll\?/,
+    );
 
     const parsedDesktopLink = new URL(selfBoot.deepLinks.desktopApp);
     expect(parsedDesktopLink.searchParams.get('code')).toBe(selfBoot.bootstrapCode);
@@ -1527,5 +1604,249 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     });
     expect(replaySelfBoot.statusCode).toBe(409);
     expect(replaySelfBoot.json().code).toBe('BOOTSTRAP_CODE_CONSUMED');
+  });
+
+  it('prevents partner account takeover on admin email collision, enforces allowedTeamIds, and uses single-use ssoCode (SEC-01)', async () => {
+    const partnerKeys = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const partnerPublicPem = partnerKeys.publicKey
+      .export({ type: 'spki', format: 'pem' })
+      .toString();
+
+    built = await buildApp({
+      sqlitePath: ':memory:',
+      authMode: 'self_serve',
+      seedMode: 'demo',
+      sessionSecret: 'test-session-secret-sec01-partner-1234',
+      citizenIdPepper: 'test-citizen-pepper-sec01-partner-1234',
+      gatewayPublicHost: 'https://gw.sec01.example',
+      controlPlaneHost: 'https://portal.sec01.example',
+    });
+
+    const users = await built.services.repo.listUsers({ status: 'active' });
+    const adminUser = users.find((u) => u.role === 'org_admin')!;
+    const adminCookie = await buildSessionCookie(built, adminUser);
+    const teams = await built.services.repo.listTeams();
+    const allowedTeam = teams[0];
+    const forbiddenTeam = await built.services.repo.createTeam({
+      orgId: allowedTeam.orgId,
+      buId: allowedTeam.buId,
+      name: 'Executive Private Team',
+      managerEmail: 'exec@enterprise.example',
+    });
+
+    const createPartner = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/identity/partners',
+      headers: { cookie: adminCookie },
+      payload: {
+        partnerId: 'sec01-partner',
+        name: 'SEC-01 Citizen Partner',
+        issuer: 'https://id.sec01-partner.example',
+        audience: 'agy-control-plane',
+        verificationMethod: 'public_key_pem',
+        publicKeyPem: partnerPublicPem,
+        citizenIdClaim: 'pid',
+        emailDomainFallback: 'citizen.sec01.local',
+        defaultTeamId: allowedTeam.teamId,
+        allowedTeamIds: [allowedTeam.teamId],
+        allowAutoProvision: true,
+        defaultMonthlyUsdLimit: 20,
+        defaultDailyUsdLimit: 5,
+      },
+    });
+    expect(createPartner.statusCode).toBe(201);
+    expect(createPartner.json().allowedTeamIds).toEqual([allowedTeam.teamId]);
+
+    const signPartnerJwt = async (claims: Record<string, unknown>, jti: string) => {
+      const nowSec = Math.floor(Date.now() / 1000);
+      return new SignJWT(claims)
+        .setProtectedHeader({ alg: 'ES256', typ: 'JWT' })
+        .setIssuer('https://id.sec01-partner.example')
+        .setAudience('agy-control-plane')
+        .setSubject(`sub-${jti}`)
+        .setJti(jti)
+        .setIssuedAt(nowSec)
+        .setExpirationTime(nowSec + 180)
+        .sign(partnerKeys.privateKey);
+    };
+
+    // 1. Partner assertion presenting an org_admin email MUST NOT link to or hijack the org_admin account!
+    const hijackAttemptJwt = await signPartnerJwt(
+      {
+        pid: '5500100200300',
+        email: adminUser.email,
+        name: 'Spoofed Citizen',
+      },
+      'sec01-hijack-jti-1',
+    );
+    const handoffRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/partner/handoff',
+      payload: { partnerId: 'sec01-partner', assertion: hijackAttemptJwt },
+    });
+    expect(handoffRes.statusCode).toBe(200);
+    const handoff = handoffRes.json() as PartnerHandoffResponse;
+    expect(handoff.userId).not.toBe(adminUser.userId);
+    expect(handoff.userEmail).toMatch(/^citizen-[0-9a-f]{16}@citizen\.sec01\.local$/);
+    const createdCitizen = await built.services.repo.getUser(handoff.userId);
+    expect(createdCitizen?.role).toBe('developer');
+    const untouchedAdmin = await built.services.repo.getUser(adminUser.userId);
+    expect(untouchedAdmin?.role).toBe('org_admin');
+    expect(untouchedAdmin?.citizenIdHash ?? null).toBeNull();
+
+    // 2. Single-use opaque ssoCode works once (302 + cookie) and fails on replay (401 INVALID_SSO_CODE)
+    expect(handoff.ssoCode).toMatch(/^sso_/);
+    expect(handoff.ssoLaunchUrl).toContain(`code=${encodeURIComponent(handoff.ssoCode!)}`);
+    expect(handoff.ssoLaunchUrl).not.toContain('assertion=');
+    const ssoFirst = await built.app.inject({
+      method: 'GET',
+      url: `/api/v1/auth/partner/sso?code=${encodeURIComponent(handoff.ssoCode!)}`,
+    });
+    expect(ssoFirst.statusCode).toBe(302);
+    expect(String(ssoFirst.headers['set-cookie'] ?? '')).toContain(`${SESSION_COOKIE_NAME}=`);
+
+    const ssoReplay = await built.app.inject({
+      method: 'GET',
+      url: `/api/v1/auth/partner/sso?code=${encodeURIComponent(handoff.ssoCode!)}`,
+    });
+    expect(ssoReplay.statusCode).toBe(401);
+    expect(ssoReplay.json().code).toBe('INVALID_SSO_CODE');
+
+    // 3. Partner assertion requesting a team outside allowedTeamIds is rejected with 403 TEAM_NOT_ALLOWED_FOR_PARTNER
+    const badTeamJwt = await signPartnerJwt(
+      {
+        pid: '5500100200399',
+        email: 'other.citizen@example.com',
+        name: 'Forbidden Team Citizen',
+        team_id: forbiddenTeam.teamId,
+      },
+      'sec01-badteam-jti-2',
+    );
+    const badTeamRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/partner/handoff',
+      payload: { partnerId: 'sec01-partner', assertion: badTeamJwt },
+    });
+    expect(badTeamRes.statusCode).toBe(403);
+    expect(badTeamRes.json().code).toBe('TEAM_NOT_ALLOWED_FOR_PARTNER');
+  });
+
+  it('revokes DPoP devices in DB & Redis on admin suspension (ACC-01), re-syncs Redis on team expiry/BU update (BUD-07), and revokes family on wrong-key refresh reuse (EUX-04)', async () => {
+    const { mockRedis, kv } = createMockRedis();
+    built = await buildApp(
+      {
+        sqlitePath: ':memory:',
+        authMode: 'self_serve',
+        seedMode: 'demo',
+        sessionSecret: 'test-session-secret-acc01-bud07-1234',
+        gatewayPublicHost: 'https://gw.acc01.example',
+        controlPlaneHost: 'https://portal.acc01.example',
+      },
+      { redisClient: mockRedis },
+    );
+
+    const users = await built.services.repo.listUsers({ status: 'active' });
+    const adminUser = users.find((u) => u.role === 'org_admin')!;
+    const devUser = users.find((u) => u.role === 'developer')!;
+    const devUser2 = users.find((u) => u.role === 'developer' && u.userId !== devUser.userId)!;
+    const adminCookie = await buildSessionCookie(built, adminUser);
+    const devCookie = await buildSessionCookie(built, devUser);
+    const dev2Cookie = await buildSessionCookie(built, devUser2);
+
+    const enrollViaBootstrap = async (cookie: string, keyPair: TestDeviceKeyPair) => {
+      const sb = await built!.app.inject({
+        method: 'POST',
+        url: '/api/v1/broker/self-bootstrap',
+        headers: { cookie },
+      });
+      expect(sb.statusCode).toBe(200);
+      const comp = await built!.app.inject({
+        method: 'POST',
+        url: '/api/v1/broker/bootstrap/complete',
+        headers: {
+          dpop: await createDpopProof({
+            keyPair,
+            method: 'POST',
+            url: 'https://portal.acc01.example/api/v1/broker/bootstrap/complete',
+          }),
+        },
+        payload: {
+          bootstrapCode: sb.json().bootstrapCode,
+          deviceName: 'Enrolled Laptop',
+          os: 'darwin',
+          arch: 'arm64',
+          clientVersion: '1.2.0',
+          publicJwk: keyPair.publicJwk,
+        },
+      });
+      expect(comp.statusCode).toBe(200);
+      return comp.json() as { deviceId: string; refreshToken: string; accessToken: string };
+    };
+
+    const devKey = generateDeviceKeyPair();
+    const enrolled = await enrollViaBootstrap(devCookie, devKey);
+
+    // BUD-07: PATCH /api/v1/hierarchy/teams/:teamId changing expiresAt immediately re-syncs Redis identity
+    const newExpiry = '2029-06-30T23:59:59.000Z';
+    const teamPatch = await built.app.inject({
+      method: 'PATCH',
+      url: `/api/v1/hierarchy/teams/${encodeURIComponent(devUser.teamId)}`,
+      headers: { cookie: adminCookie },
+      payload: { expiresAt: newExpiry },
+    });
+    expect(teamPatch.statusCode).toBe(200);
+    const syncedIdentityRaw = kv.get(`agy:user_id:${devUser.userId}`);
+    expect(syncedIdentityRaw).toBeTruthy();
+    expect(JSON.parse(syncedIdentityRaw!).cohort_expires_at).toBe(newExpiry);
+
+    // ACC-01: Admin suspends user via PATCH /api/v1/hierarchy/users/:userId -> sets statusSource='admin' & revokes DPoP devices in DB & Redis
+    const suspendRes = await built.app.inject({
+      method: 'PATCH',
+      url: `/api/v1/hierarchy/users/${encodeURIComponent(devUser.userId)}`,
+      headers: { cookie: adminCookie },
+      payload: { status: 'suspended' },
+    });
+    expect(suspendRes.statusCode).toBe(200);
+    expect(suspendRes.json().status).toBe('suspended');
+    expect(suspendRes.json().statusSource).toBe('admin');
+
+    const revokedDev = await built.services.repo.getEnrolledDevice(enrolled.deviceId);
+    expect(revokedDev?.status).toBe('revoked');
+    expect(kv.get(`agy:revoked:device:${enrolled.deviceId}`)).toBe('1');
+    expect(kv.get(`agy:revoked:user:${devUser.userId}`)).toBe('1');
+
+    // EUX-04: Different device key presenting rotated-out refresh token revokes family immediately even within 60s
+    const dev2Key = generateDeviceKeyPair();
+    const attackerKey = generateDeviceKeyPair();
+    const enrolled2 = await enrollViaBootstrap(dev2Cookie, dev2Key);
+    const rot1 = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/token',
+      headers: {
+        dpop: await createDpopProof({
+          keyPair: dev2Key,
+          method: 'POST',
+          url: 'https://portal.acc01.example/api/v1/broker/token',
+        }),
+      },
+      payload: { deviceId: enrolled2.deviceId, refreshToken: enrolled2.refreshToken },
+    });
+    expect(rot1.statusCode).toBe(200);
+
+    const wrongKeyReuse = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/token',
+      headers: {
+        dpop: await createDpopProof({
+          keyPair: attackerKey,
+          method: 'POST',
+          url: 'https://portal.acc01.example/api/v1/broker/token',
+        }),
+      },
+      payload: { deviceId: enrolled2.deviceId, refreshToken: enrolled2.refreshToken },
+    });
+    expect(wrongKeyReuse.statusCode).toBe(401);
+    expect(wrongKeyReuse.json().code).toBe('TOKEN_REUSE_DETECTED');
+    expect(kv.get(`agy:revoked:device:${enrolled2.deviceId}`)).toBe('1');
   });
 });

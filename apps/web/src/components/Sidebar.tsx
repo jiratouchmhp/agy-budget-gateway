@@ -377,147 +377,219 @@ export function Sidebar({
             )
           ) : null}
 
-          {/* Account Trigger & Popover */}
-          <div ref={closeMobile ? undefined : accountRef} className="relative">
-            <button
-              type="button"
-              id={closeMobile ? undefined : 'btn-account-menu'}
-              data-testid={closeMobile ? undefined : 'sidebar-user-card'}
-              onClick={() => setAccountOpen((v) => !v)}
-              aria-expanded={accountOpen}
-              aria-label="Account and system status"
-              className={cn(
-                'flex w-full items-center rounded-lg py-1.5 text-left transition-colors hover:bg-well/70',
-                isCompact ? 'justify-center px-0' : 'gap-2.5 px-2',
-              )}
+          {/* Account Trigger & Popover (Desktop) or Inline Account Block + Sign Out (Mobile Drawer) */}
+          {closeMobile ? (
+            <div
+              data-testid="mobile-sidebar-account"
+              className="space-y-2.5 rounded-xl border border-line bg-paper/75 p-2.5"
             >
-              <span className="relative grid size-8 shrink-0 place-items-center rounded-full bg-blue-1 text-[12px] font-semibold text-blue-5 ring-1 ring-blue-2">
-                {getInitials(identityName)}
-                <span
-                  title={health?.status === 'ok' ? 'System online' : 'Connecting'}
-                  className={cn(
-                    'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card',
-                    health?.status === 'ok' ? 'bg-positive' : 'bg-previous',
-                  )}
-                />
-              </span>
-              {!isCompact ? (
+              <div className="flex items-center gap-2.5">
+                <span className="relative grid size-8 shrink-0 place-items-center rounded-full bg-blue-1 text-[12px] font-semibold text-blue-5 ring-1 ring-blue-2">
+                  {getInitials(identityName)}
+                  <span
+                    title={health?.status === 'ok' ? 'System online' : 'Connecting'}
+                    className={cn(
+                      'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card',
+                      health?.status === 'ok' ? 'bg-positive' : 'bg-previous',
+                    )}
+                  />
+                </span>
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[12.5px] font-semibold text-ink">{identityName}</p>
-                  <p
-                    data-testid={closeMobile ? undefined : 'sidebar-user-role'}
-                    className="truncate text-[11px] text-muted"
-                  >
-                    {roleLabel}
-                  </p>
-                </div>
-              ) : null}
-            </button>
-
-            {accountOpen && !closeMobile ? (
-              <div
-                className={cn(
-                  'absolute bottom-full z-50 mb-2 w-72 rounded-xl border border-line bg-card p-3 shadow-[var(--shadow-popover)]',
-                  isCompact ? 'left-0' : 'left-0',
-                )}
-              >
-                <div className="border-b border-line pb-2.5">
-                  <p className="truncate text-[13px] font-semibold text-ink">{identityName}</p>
                   {identityEmail ? (
-                    <p className="truncate font-mono-tabular text-[11px] text-muted">
+                    <p className="truncate font-mono-tabular text-[10.5px] text-muted">
                       {identityEmail}
                     </p>
                   ) : null}
-                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    <span className="rounded-md bg-blue-1/70 px-1.5 py-0.5 text-[10.5px] font-semibold text-blue-5">
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="rounded-md bg-blue-1/70 px-1.5 py-0.5 text-[10.5px] font-semibold text-blue-5">
+                  {roleLabel}
+                </span>
+                {capabilities ? (
+                  <span className="rounded-md bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid">
+                    {formatAuthModeLabel(capabilities.authMode)}
+                  </span>
+                ) : null}
+              </div>
+
+              <div className="space-y-1 border-t border-line pt-2">
+                {onOpenOnboarding && (userRole === 'org_admin' || capabilities?.authMode === 'dev_open') ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closeMobile();
+                      onOpenOnboarding();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium text-mid hover:bg-well hover:text-ink"
+                  >
+                    <Sparkles className="size-3.5 text-plot" strokeWidth={1.75} />
+                    {onboardingCompleted ? 'Re-open Setup Wizard' : 'Resume Setup Wizard'}
+                  </button>
+                ) : null}
+
+                {whoAmI?.authSource === 'session' && onSignOut ? (
+                  <button
+                    type="button"
+                    id="btn-mobile-sidebar-signout"
+                    data-testid="btn-mobile-sidebar-signout"
+                    disabled={signingOut}
+                    onClick={() => {
+                      closeMobile();
+                      onSignOut();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium text-status-blocked hover:bg-status-blocked-bg/50 disabled:opacity-50"
+                  >
+                    <LogOut className="size-3.5" strokeWidth={1.75} />
+                    {signingOut ? 'Signing out…' : 'Sign Out'}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            <div ref={accountRef} className="relative">
+              <button
+                type="button"
+                id="btn-account-menu"
+                data-testid="sidebar-user-card"
+                onClick={() => setAccountOpen((v) => !v)}
+                aria-expanded={accountOpen}
+                aria-label="Account and system status"
+                className={cn(
+                  'flex w-full items-center rounded-lg py-1.5 text-left transition-colors hover:bg-well/70',
+                  isCompact ? 'justify-center px-0' : 'gap-2.5 px-2',
+                )}
+              >
+                <span className="relative grid size-8 shrink-0 place-items-center rounded-full bg-blue-1 text-[12px] font-semibold text-blue-5 ring-1 ring-blue-2">
+                  {getInitials(identityName)}
+                  <span
+                    title={health?.status === 'ok' ? 'System online' : 'Connecting'}
+                    className={cn(
+                      'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card',
+                      health?.status === 'ok' ? 'bg-positive' : 'bg-previous',
+                    )}
+                  />
+                </span>
+                {!isCompact ? (
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-[12.5px] font-semibold text-ink">{identityName}</p>
+                    <p
+                      data-testid="sidebar-user-role"
+                      className="truncate text-[11px] text-muted"
+                    >
                       {roleLabel}
-                    </span>
-                    {capabilities ? (
-                      <span
-                        data-testid="sidebar-auth-mode-badge"
-                        className="rounded-md bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid"
-                      >
-                        {formatAuthModeLabel(capabilities.authMode)}
+                    </p>
+                  </div>
+                ) : null}
+              </button>
+
+              {accountOpen ? (
+                <div
+                  className={cn(
+                    'absolute bottom-full z-50 mb-2 w-72 rounded-xl border border-line bg-card p-3 shadow-[var(--shadow-popover)]',
+                    isCompact ? 'left-0' : 'left-0',
+                  )}
+                >
+                  <div className="border-b border-line pb-2.5">
+                    <p className="truncate text-[13px] font-semibold text-ink">{identityName}</p>
+                    {identityEmail ? (
+                      <p className="truncate font-mono-tabular text-[11px] text-muted">
+                        {identityEmail}
+                      </p>
+                    ) : null}
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                      <span className="rounded-md bg-blue-1/70 px-1.5 py-0.5 text-[10.5px] font-semibold text-blue-5">
+                        {roleLabel}
                       </span>
+                      {capabilities ? (
+                        <span
+                          data-testid="sidebar-auth-mode-badge"
+                          className="rounded-md bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid"
+                        >
+                          {formatAuthModeLabel(capabilities.authMode)}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 border-b border-line py-2.5 text-[11.5px]">
+                    <div className="flex items-center justify-between text-mid">
+                      <span>Gateway</span>
+                      <span className="font-mono-tabular font-medium text-ink">
+                        {capabilities?.liveGatewayConnected ? 'Live Vertex PAYG' : 'Local Sim'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-mid">
+                      <span>Workstation Auth</span>
+                      <span className="font-mono-tabular font-medium text-ink">
+                        {authPostureLabel}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between text-mid">
+                      <span>Telemetry</span>
+                      <span
+                        data-testid="api-health-indicator"
+                        className={cn(
+                          'font-mono-tabular font-medium',
+                          health?.status === 'ok' ? 'text-positive' : 'text-muted',
+                        )}
+                      >
+                        {capabilities?.telemetrySource === 'bigquery'
+                          ? 'BigQuery Live'
+                          : (health?.dbDriver?.toUpperCase() ?? 'SQL')}
+                      </span>
+                    </div>
+                    {capabilities?.activeIdpProvider ? (
+                      <div className="flex items-center justify-between text-mid">
+                        <span>Identity</span>
+                        <span
+                          data-testid="sidebar-idp-provider-badge"
+                          className="truncate pl-3 font-medium text-ink"
+                        >
+                          {formatIdpProviderLabel(capabilities.activeIdpProvider)}
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <div className="mt-2 space-y-1">
+                    {onOpenOnboarding && (userRole === 'org_admin' || capabilities?.authMode === 'dev_open') ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAccountOpen(false);
+                          onOpenOnboarding();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid hover:bg-well hover:text-ink"
+                      >
+                        <Sparkles className="size-3.5 text-plot" strokeWidth={1.75} />
+                        {onboardingCompleted ? 'Re-open Setup Wizard' : 'Resume Setup Wizard'}
+                      </button>
+                    ) : null}
+
+                    {whoAmI?.authSource === 'session' && onSignOut ? (
+                      <button
+                        type="button"
+                        id="btn-sidebar-signout"
+                        data-testid="btn-sidebar-signout"
+                        disabled={signingOut}
+                        onClick={() => {
+                          setAccountOpen(false);
+                          onSignOut();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid hover:bg-well hover:text-status-blocked disabled:opacity-50"
+                      >
+                        <LogOut className="size-3.5" strokeWidth={1.75} />
+                        {signingOut ? 'Signing out…' : 'Sign Out'}
+                      </button>
                     ) : null}
                   </div>
                 </div>
-
-                <div className="space-y-1.5 border-b border-line py-2.5 text-[11.5px]">
-                  <div className="flex items-center justify-between text-mid">
-                    <span>Gateway</span>
-                    <span className="font-mono-tabular font-medium text-ink">
-                      {capabilities?.liveGatewayConnected ? 'Live Vertex PAYG' : 'Local Sim'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-mid">
-                    <span>Workstation Auth</span>
-                    <span className="font-mono-tabular font-medium text-ink">
-                      {authPostureLabel}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-mid">
-                    <span>Telemetry</span>
-                    <span
-                      data-testid="api-health-indicator"
-                      className={cn(
-                        'font-mono-tabular font-medium',
-                        health?.status === 'ok' ? 'text-positive' : 'text-muted',
-                      )}
-                    >
-                      {capabilities?.telemetrySource === 'bigquery'
-                        ? 'BigQuery Live'
-                        : (health?.dbDriver?.toUpperCase() ?? 'SQL')}
-                    </span>
-                  </div>
-                  {capabilities?.activeIdpProvider ? (
-                    <div className="flex items-center justify-between text-mid">
-                      <span>Identity</span>
-                      <span
-                        data-testid="sidebar-idp-provider-badge"
-                        className="truncate pl-3 font-medium text-ink"
-                      >
-                        {formatIdpProviderLabel(capabilities.activeIdpProvider)}
-                      </span>
-                    </div>
-                  ) : null}
-                </div>
-
-                <div className="mt-2 space-y-1">
-                  {onOpenOnboarding && (userRole === 'org_admin' || capabilities?.authMode === 'dev_open') ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAccountOpen(false);
-                        onOpenOnboarding();
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid hover:bg-well hover:text-ink"
-                    >
-                      <Sparkles className="size-3.5 text-plot" strokeWidth={1.75} />
-                      {onboardingCompleted ? 'Re-open Setup Wizard' : 'Resume Setup Wizard'}
-                    </button>
-                  ) : null}
-
-                  {whoAmI?.authSource === 'session' && onSignOut ? (
-                    <button
-                      type="button"
-                      id="btn-sidebar-signout"
-                      data-testid="btn-sidebar-signout"
-                      disabled={signingOut}
-                      onClick={() => {
-                        setAccountOpen(false);
-                        onSignOut();
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid hover:bg-well hover:text-status-blocked disabled:opacity-50"
-                    >
-                      <LogOut className="size-3.5" strokeWidth={1.75} />
-                      {signingOut ? 'Signing out…' : 'Sign Out'}
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-          </div>
+              ) : null}
+            </div>
+          )}
         </div>
       </div>
     );

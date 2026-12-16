@@ -60,47 +60,6 @@
     "allowLocalSelfRegistration": false,
     "autoOffboardEnabled": true
   },
-  "roleMappings": [
-    {
-      "idpProvider": "entra_id",
-      "idpGroupId": "22222222-2222-4000-8000-000000000001",
-      "idpGroupName": "SG-AI-Platform-Admins",
-      "teamId": "team-platform",
-      "assignedRole": "org_admin",
-      "priority": 10
-    },
-    {
-      "idpProvider": "entra_id",
-      "idpGroupId": "22222222-2222-4000-8000-000000000002",
-      "idpGroupName": "SG-AI-FinOps-Viewers",
-      "teamId": "team-platform",
-      "assignedRole": "finops_viewer",
-      "priority": 20
-    },
-    {
-      "idpProvider": "entra_id",
-      "idpGroupId": "22222222-2222-4000-8000-000000000003",
-      "idpGroupName": "SG-Eng-Platform-Managers",
-      "teamId": "team-platform",
-      "assignedRole": "team_manager",
-      "priority": 30
-    },
-    {
-      "idpProvider": "entra_id",
-      "idpGroupId": "22222222-2222-4000-8000-000000000004",
-      "idpGroupName": "SG-Eng-Platform-Developers",
-      "teamId": "team-platform",
-      "assignedRole": "developer",
-      "priority": 40
-    },
-    {
-      "idpProvider": "entra_id",
-      "idpGroupId": "22222222-2222-4000-8000-000000000005",
-      "idpGroupName": "SG-Eng-Product-Developers",
-      "teamId": "team-product",
-      "assignedRole": "developer",
-      "priority": 50
-    }
-  ],
+  "roleMappings": [],
   "initialAdmins": []
 }

@@ -1260,7 +1260,14 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
         });
       }
 
-      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+      if (!fs.existsSync(filePath)) {
+        return reply.code(404).send({
+          error: `Prebuilt binary '${filename}' is not installed on this server`,
+          code: 'BINARY_NOT_FOUND',
+        });
+      }
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) {
         return reply.code(404).send({
           error: `Prebuilt binary '${filename}' is not installed on this server`,
           code: 'BINARY_NOT_FOUND',
@@ -1268,7 +1275,9 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       }
 
       reply.header('Content-Disposition', `attachment; filename="${filename}"`);
+      reply.header('Content-Length', String(stat.size));
       reply.header('Cache-Control', 'public, max-age=300');
+      reply.header('X-Content-Type-Options', 'nosniff');
       reply.type('application/octet-stream');
       return reply.send(fs.createReadStream(filePath));
     },

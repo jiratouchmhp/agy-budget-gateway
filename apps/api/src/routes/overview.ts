@@ -38,7 +38,10 @@ import {
 import { fetchUnifiedTelemetry } from '../services/telemetryAggregator.js';
 import {
   buildHierarchyTree,
+  buildMetrics,
+  computeEffectiveUserStatus,
   getAuthenticatedUser,
+  makeFallbackPolicy,
   parseOrReply,
   type AppServices,
 } from './context.js';
@@ -270,6 +273,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const hourlySeries = unified.hourlySeries;
     let scopeMonthlySpendUsd = primaryOrg?.monthlySpendUsd ?? 0;
     let scopeMonthlyLimitUsd = primaryOrg?.effectiveLimitUsd ?? 5_000;
+    let scopeMonthlyUncapped = Boolean(primaryOrg?.policy.monthlyUncapped);
     let scopeDowngradePct = primaryOrg?.policy.downgradePct ?? 90;
     let scopeHardStopPct = primaryOrg?.policy.hardStopPct ?? 100;
     if (effectiveScopeType === 'bu' && effectiveScopeId) {
@@ -277,6 +281,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       if (bu) {
         scopeMonthlySpendUsd = bu.monthlySpendUsd;
         scopeMonthlyLimitUsd = bu.effectiveLimitUsd;
+        scopeMonthlyUncapped = Boolean(bu.policy.monthlyUncapped);
         scopeDowngradePct = bu.policy.downgradePct;
         scopeHardStopPct = bu.policy.hardStopPct;
       }
@@ -286,13 +291,18 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         if (tm) {
           scopeMonthlySpendUsd = tm.monthlySpendUsd;
           scopeMonthlyLimitUsd = tm.effectiveLimitUsd;
+          scopeMonthlyUncapped = Boolean(tm.policy.monthlyUncapped);
           scopeDowngradePct = tm.policy.downgradePct;
           scopeHardStopPct = tm.policy.hardStopPct;
           break;
         }
       }
     }
-    const orgUtilizationPct = computeUtilizationPct(scopeMonthlySpendUsd, scopeMonthlyLimitUsd);
+    const orgUtilizationPct = computeUtilizationPct(
+      scopeMonthlySpendUsd,
+      scopeMonthlyLimitUsd,
+      scopeMonthlyUncapped,
+    );
 
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
     const currentKeySet = new Set(currentKeys);
@@ -357,7 +367,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const currentCacheUsers = new Set<string>();
     const currentGuardrailedUsers = new Set<string>();
     const prevActiveUsers = new Set<string>();
-    const activeScopedUsers = scopedUsers.filter((u) => u.status !== 'offboarded');
+    const activeScopedUsers = scopedUsers.filter((u) => u.status === 'active');
     const scopedUserIdSet = new Set(activeScopedUsers.map((u) => u.userId));
     let prevSpendUsd = 0;
     let prevRequestCount = 0;
@@ -608,14 +618,97 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         ? Number(activeSpendValues[Math.floor(activeSpendValues.length / 2)].toFixed(2))
         : 0;
 
-    // 4-stage Adoption & Governance Funnel (excludes offboarded users; active strictly from window buckets)
+    const allPolicies = await services.repo.listBudgetPolicies();
+    const policyByUserId = new Map(
+      allPolicies.filter((p) => p.scopeType === 'user').map((p) => [p.scopeId, p]),
+    );
+    const orgById = new Map(tree.organizations.map((o) => [o.orgId, o]));
+    const buById = new Map(
+      tree.organizations.flatMap((o) => o.businessUnits.map((b) => [b.buId, b] as const)),
+    );
+    const teamById = new Map(
+      tree.organizations.flatMap((o) =>
+        o.businessUnits.flatMap((b) => b.teams.map((t) => [t.teamId, t] as const)),
+      ),
+    );
+    const teamNameMap = new Map<string, string>();
+    for (const bu of primaryOrg?.businessUnits ?? []) {
+      for (const tm of bu.teams) teamNameMap.set(tm.teamId, tm.name);
+    }
+
+    let activeUsersAlertCount = 0;
+    let activeUsersDowngradedCount = 0;
+    let activeUsersBlockedCount = 0;
+
+    const topUsers: RankedScopeSummary[] = activeScopedUsers
+      .map((u) => {
+        const sqlAgg = sqlRollup.monthlyByUser.get(u.userId);
+        const bqAgg = bqRollup.monthlyByUser.get(u.userId);
+        const mtdMicro = Math.max(sqlAgg?.spendMicroUsd ?? 0, bqAgg?.spendMicroUsd ?? 0);
+        const dailyMicro = Math.max(
+          sqlRollup.dailyByUser.get(u.userId) ?? 0,
+          bqRollup.dailyByUser.get(u.userId) ?? 0,
+        );
+        const mtdUsd = microUsdToUsd(mtdMicro);
+        const winUsd = userWindowSpend.get(u.userId)?.spendUsd ?? 0;
+        const pol = policyByUserId.get(u.userId) ?? makeFallbackPolicy('user', u.userId);
+        const userMetrics = buildMetrics({
+          policy: pol,
+          agg:
+            sqlAgg || bqAgg
+              ? {
+                  spendMicroUsd: mtdMicro,
+                  requestCount: Math.max(sqlAgg?.requestCount ?? 0, bqAgg?.requestCount ?? 0),
+                  downgradedCount: Math.max(sqlAgg?.downgradedCount ?? 0, bqAgg?.downgradedCount ?? 0),
+                  blockedCount: Math.max(sqlAgg?.blockedCount ?? 0, bqAgg?.blockedCount ?? 0),
+                }
+              : undefined,
+          dailyMicroUsd: dailyMicro,
+          inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+          now,
+        });
+        const { effectiveStatus } = computeEffectiveUserStatus({
+          userMetrics,
+          teamMetrics: teamById.get(u.teamId),
+          buMetrics: buById.get(u.buId),
+          orgMetrics: orgById.get(u.orgId),
+        });
+        if (effectiveStatus === 'alert') activeUsersAlertCount += 1;
+        else if (effectiveStatus === 'downgraded') {
+          activeUsersDowngradedCount += 1;
+          currentGuardrailedUsers.add(u.userId);
+        } else if (effectiveStatus === 'blocked') {
+          activeUsersBlockedCount += 1;
+          currentGuardrailedUsers.add(u.userId);
+        }
+        return {
+          scopeType: 'user' as const,
+          scopeId: u.userId,
+          name: u.displayName,
+          subtitle: `${u.email} · ${teamNameMap.get(u.teamId) ?? u.teamId}`,
+          spendUsd: Number(mtdUsd.toFixed(2)),
+          mtdSpendUsd: Number(mtdUsd.toFixed(2)),
+          windowSpendUsd: Number(winUsd.toFixed(2)),
+          effectiveLimitUsd: Number(userMetrics.effectiveLimitUsd.toFixed(2)),
+          monthlyUncapped: Boolean(pol.monthlyUncapped),
+          utilizationPct: userMetrics.utilizationPct,
+          status: effectiveStatus as RankedScopeSummary['status'],
+          userCount: 1,
+          requestCount: Math.max(
+            sqlAgg?.requestCount ?? 0,
+            bqAgg?.requestCount ?? 0,
+            userWindowSpend.get(u.userId)?.requestCount ?? 0,
+          ),
+        };
+      })
+      .sort((a, b) => b.spendUsd - a.spendUsd || b.utilizationPct - a.utilizationPct)
+      .slice(0, 10);
+
+    // 4-stage Adoption & Governance Funnel (consistent with analytics.ts: strictly active provisioned users)
     const provisionedCount = activeScopedUsers.length;
     const activeCount = currentActiveUsers.size;
     const cacheAcceleratedCount = currentCacheUsers.size;
-    const guardrailedCount = Math.max(
-      currentGuardrailedUsers.size,
-      effectiveScopeType === 'org' ? tree.totals.downgradedCount + tree.totals.blockedCount : 0,
-    );
+    const guardrailedCount = currentGuardrailedUsers.size;
     const denom = Math.max(provisionedCount, 1);
     const adoptionFunnel: AdoptionFunnelStage[] = [
       { id: 'provisioned', label: 'Provisioned', count: provisionedCount, sharePct: 100 },
@@ -661,6 +754,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
           mtdSpendUsd: mtdUsd,
           windowSpendUsd: winUsd,
           effectiveLimitUsd: Number(bu.effectiveLimitUsd.toFixed(2)),
+          monthlyUncapped: Boolean(bu.policy.monthlyUncapped),
           utilizationPct: bu.utilizationPct,
           status: bu.status,
           userCount: activeMem,
@@ -688,6 +782,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
               mtdSpendUsd: mtdUsd,
               windowSpendUsd: winUsd,
               effectiveLimitUsd: Number(t.effectiveLimitUsd.toFixed(2)),
+              monthlyUncapped: Boolean(t.policy.monthlyUncapped),
               utilizationPct: t.utilizationPct,
               status: t.status,
               userCount: activeMem,
@@ -708,64 +803,13 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
         mtdSpendUsd: Number(archivedTeamsSpendUsd.toFixed(2)),
         windowSpendUsd: Number(archivedTeamsSpendUsd.toFixed(2)),
         effectiveLimitUsd: 0,
+        monthlyUncapped: false,
         utilizationPct: 0,
         status: 'healthy',
         userCount: 0,
         requestCount: 0,
       });
     }
-
-    const allPolicies = await services.repo.listBudgetPolicies();
-    const policyByUserId = new Map(
-      allPolicies.filter((p) => p.scopeType === 'user').map((p) => [p.scopeId, p]),
-    );
-    const teamNameMap = new Map<string, string>();
-    for (const bu of primaryOrg?.businessUnits ?? []) {
-      for (const tm of bu.teams) teamNameMap.set(tm.teamId, tm.name);
-    }
-
-    let activeUsersAlertCount = 0;
-    let activeUsersDowngradedCount = 0;
-    let activeUsersBlockedCount = 0;
-
-    const topUsers: RankedScopeSummary[] = activeScopedUsers
-      .map((u) => {
-        const mtdMicro = Math.max(
-          sqlRollup.monthlyByUser.get(u.userId)?.spendMicroUsd ?? 0,
-          bqRollup.monthlyByUser.get(u.userId)?.spendMicroUsd ?? 0,
-        );
-        const mtdUsd = microUsdToUsd(mtdMicro);
-        const winUsd = userWindowSpend.get(u.userId)?.spendUsd ?? 0;
-        const pol = policyByUserId.get(u.userId);
-        const limit = pol ? computeEffectiveLimitUsd(pol, now) : 0;
-        const util = computeUtilizationPct(mtdUsd, limit);
-        const status = pol
-          ? computeBudgetStatus(util, pol, null)
-          : 'healthy';
-        if (status === 'alert') activeUsersAlertCount += 1;
-        else if (status === 'downgraded') activeUsersDowngradedCount += 1;
-        else if (status === 'blocked') activeUsersBlockedCount += 1;
-        return {
-          scopeType: 'user' as const,
-          scopeId: u.userId,
-          name: u.displayName,
-          subtitle: `${u.email} · ${teamNameMap.get(u.teamId) ?? u.teamId}`,
-          spendUsd: Number(mtdUsd.toFixed(2)),
-          mtdSpendUsd: Number(mtdUsd.toFixed(2)),
-          windowSpendUsd: Number(winUsd.toFixed(2)),
-          effectiveLimitUsd: Number(limit.toFixed(2)),
-          utilizationPct: util,
-          status: status as RankedScopeSummary['status'],
-          userCount: 1,
-          requestCount: Math.max(
-            sqlRollup.monthlyByUser.get(u.userId)?.requestCount ?? 0,
-            bqRollup.monthlyByUser.get(u.userId)?.requestCount ?? 0,
-            userWindowSpend.get(u.userId)?.requestCount ?? 0,
-          ),
-        };
-      })
-      .sort((a, b) => b.spendUsd - a.spendUsd || b.utilizationPct - a.utilizationPct)
-      .slice(0, 10);
 
     const totalMixInput = mixUncachedIn + mixCachedIn;
     const tokenMixSummary: TokenCostBreakdown = {
@@ -900,6 +944,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const effectiveOrgUtilizationPct = computeUtilizationPct(
       effectiveMonthlySpendUsd,
       scopeMonthlyLimitUsd,
+      scopeMonthlyUncapped,
     );
 
     // Executive EOM Forecast using fractional elapsed days
@@ -911,7 +956,7 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
     const avgDailyBurnUsd = effectiveMonthlySpendUsd / elapsedDaysFrac;
     const projectedMonthEndUsd = Number((avgDailyBurnUsd * daysInMonth).toFixed(2));
     const projectScopeCrossingDate = (thresholdPct: number): string | null => {
-      if (scopeMonthlyLimitUsd <= 0 || avgDailyBurnUsd <= 0) return null;
+      if (scopeMonthlyUncapped || scopeMonthlyLimitUsd <= 0 || avgDailyBurnUsd <= 0) return null;
       const targetUsd = (scopeMonthlyLimitUsd * thresholdPct) / 100;
       if (effectiveMonthlySpendUsd >= targetUsd) return todayKey;
       const daysUntil = Math.ceil((targetUsd - effectiveMonthlySpendUsd) / avgDailyBurnUsd);
@@ -931,7 +976,9 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
               resolvedScopeId)
           : (primaryOrg?.name ?? 'Organization');
 
-    const response: OverviewStats = {
+    const response: OverviewStats & {
+      kpis: OverviewStats['kpis'] & { uncapped: boolean };
+    } = {
       billingMonth,
       generatedAt: now.toISOString(),
       timezone: timeZone,
@@ -950,6 +997,8 @@ export function registerOverviewRoutes(app: FastifyInstance, services: AppServic
       kpis: {
         monthlySpendUsd: Number(effectiveMonthlySpendUsd.toFixed(2)),
         orgMonthlyLimitUsd: Number(scopeMonthlyLimitUsd.toFixed(2)),
+        orgMonthlyUncapped: scopeMonthlyUncapped,
+        uncapped: scopeMonthlyUncapped,
         orgUtilizationPct: effectiveOrgUtilizationPct,
         activeDowngradesCount: activeUsersDowngradedCount,
         activeBlocksCount: activeUsersBlockedCount,

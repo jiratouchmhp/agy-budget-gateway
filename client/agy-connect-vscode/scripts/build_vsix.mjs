@@ -9,6 +9,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..');
 
+export const REQUIRED_SRC_FILES = [
+  'configBackup.js',
+  'dpopCrypto.js',
+  'extension.js',
+  'loopbackProxy.js',
+  'uninstallHook.js',
+  'uriValidator.js',
+];
+
 // Precompute standard IEEE 802.3 CRC-32 lookup table (polynomial 0xedb88320).
 const CRC32_TABLE = (() => {
   const table = new Uint32Array(256);
@@ -219,6 +228,14 @@ export function buildVsix({ rootDir = DEFAULT_ROOT_DIR, outPath } = {}) {
 
   if (srcFiles.length === 0) {
     throw new Error(`No .js source files found under ${srcDir}`);
+  }
+
+  for (const requiredFile of REQUIRED_SRC_FILES) {
+    if (!srcFiles.includes(requiredFile)) {
+      throw new Error(
+        `Required extension source file missing under ${srcDir}: ${requiredFile}`,
+      );
+    }
   }
 
   const fixedMtime = new Date('2026-01-01T00:00:00Z');

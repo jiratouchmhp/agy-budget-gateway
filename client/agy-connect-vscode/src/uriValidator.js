@@ -23,6 +23,37 @@ class UriValidationError extends Error {
 }
 
 /**
+ * Normalizes `agyConnect.trustedBrokerHosts` into a clean array of trimmed non-empty rules.
+ * @param {unknown} trustedBrokerHosts
+ * @returns {string[]}
+ */
+function normalizeTrustedBrokerHosts(trustedBrokerHosts = []) {
+  if (!Array.isArray(trustedBrokerHosts)) {
+    return [];
+  }
+  return trustedBrokerHosts
+    .filter((h) => typeof h === 'string' && h.trim().length > 0)
+    .map((h) => h.trim());
+}
+
+/**
+ * Returns true when user input looks like an enrollment URI / deep link (e.g.
+ * `antigravity://...`, `vscode://...`, or `/enroll?...`) rather than a raw enrollment code.
+ * @param {unknown} rawInput
+ * @returns {boolean}
+ */
+function isDeepLinkEnrollInput(rawInput) {
+  if (typeof rawInput !== 'string') {
+    return false;
+  }
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return trimmed.startsWith('/') || /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed);
+}
+
+/**
  * Checks whether a hostname matches a single trusted host rule:
  * - Exact hostname match (case-insensitive)
  * - Wildcard subdomain suffix `'*.suffix'` (e.g. `'*.go.th'` matches `'ai.go.th'` and
@@ -264,11 +295,7 @@ function parseEnrollUri(rawUri, options = {}) {
     ? validateEndpointUrl(rawControlPlane, 'controlPlane', { allowInsecureLocalhost }).url
     : null;
 
-  const cleanedTrustedHosts = Array.isArray(trustedBrokerHosts)
-    ? trustedBrokerHosts
-        .filter((h) => typeof h === 'string' && h.trim().length > 0)
-        .map((h) => h.trim())
-    : [];
+  const cleanedTrustedHosts = normalizeTrustedBrokerHosts(trustedBrokerHosts);
   const hostPinned = cleanedTrustedHosts.length > 0;
   const trustedHostMatch = hostPinned
     ? isTrustedHost(broker.hostname, cleanedTrustedHosts)
@@ -293,8 +320,11 @@ function parseEnrollUri(rawUri, options = {}) {
 }
 
 module.exports = {
+  ALLOWED_DEEP_LINK_SCHEMES,
   ENROLL_CODE_RE,
   UriValidationError,
+  normalizeTrustedBrokerHosts,
+  isDeepLinkEnrollInput,
   isTrustedHost,
   validateEndpointUrl,
   parseEnrollUri,

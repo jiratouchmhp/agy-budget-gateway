@@ -752,14 +752,15 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx["budget_action"], "ALLOW")
         self.assertEqual(ctx["requested_model"], "claude-opus-5-5")
         self.assertEqual(ctx["served_model"], "claude-opus-5-5")
-        self.assertEqual(ctx["reserved_micro_usd"], 250_000)
+        # Dynamic reservation for small claude-opus-5-5 payload: 64*4 + 1024*20 = 20,736 micro-USD
+        self.assertEqual(ctx["reserved_micro_usd"], 20_736)
 
         # Verify Lua CHECK_AND_RESERVE call structure (5 scopes x 3 keys = 15 keys)
         self.assertEqual(len(fake_redis.calls), 1)
         call = fake_redis.calls[0]
         self.assertEqual(call["numkeys"], 15)
         self.assertEqual(call["argv"][0], "CHECK_AND_RESERVE")
-        self.assertEqual(call["argv"][1], "250000")
+        self.assertEqual(call["argv"][1], "20736")
         self.assertEqual(call["argv"][3], "agy:alerted")
         self.assertEqual(
             call["argv"][4:9],
@@ -906,7 +907,7 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         settle_call = fake_redis.calls[1]
         self.assertEqual(settle_call["numkeys"], 10)
         self.assertEqual(settle_call["argv"][0], "SETTLE")
-        self.assertEqual(settle_call["argv"][1], "250000")
+        self.assertEqual(settle_call["argv"][1], "20736")
         self.assertEqual(settle_call["argv"][2], "0")
         self.assertEqual(
             settle_call["argv"][3:8],
@@ -958,7 +959,7 @@ class TestHierarchicalBudgetCallback(unittest.IsolatedAsyncioTestCase):
         # Served model is gemini-4-hydrogen: 50k*1.50 + 50k*0.075 + 12k*7.50 = 75,000 + 3,750 + 90,000 = 168,750
         settle_call = fake_redis.calls[1]
         self.assertEqual(settle_call["argv"][0], "SETTLE")
-        self.assertEqual(settle_call["argv"][1], "250000")
+        self.assertEqual(settle_call["argv"][1], "20736")
         self.assertEqual(settle_call["argv"][2], "168750")
 
         # Split-plane BigQuery inserts: Plane A (FinOps) + Plane B (SOC Audit)
@@ -1718,7 +1719,7 @@ class TestNativeGenAIModelArmorCallback(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_post_call_streaming_iterator_masks_split_sse_and_captures_usage(self) -> None:
-        resp1 = {
+        resp_combined = {
             "sanitizationResult": {
                 "filterMatchState": "MATCH_FOUND",
                 "invocationResult": "SUCCESS",
@@ -1726,8 +1727,9 @@ class TestNativeGenAIModelArmorCallback(unittest.IsolatedAsyncioTestCase):
                     "sdp": {
                         "sdpFilterResult": {
                             "deidentifyResult": {
+                                "executionState": "EXECUTION_SUCCESS",
                                 "matchState": "MATCH_FOUND",
-                                "data": {"text": "Masked SSN [US_SOCIAL_SECURITY_NUMBER] "},
+                                "data": {"text": "Masked SSN [US_SOCIAL_SECURITY_NUMBER] resolved."},
                                 "infoTypes": ["US_SOCIAL_SECURITY_NUMBER"],
                             }
                         }
@@ -1735,14 +1737,7 @@ class TestNativeGenAIModelArmorCallback(unittest.IsolatedAsyncioTestCase):
                 },
             }
         }
-        resp2 = {
-            "sanitizationResult": {
-                "filterMatchState": "NO_MATCH_FOUND",
-                "invocationResult": "SUCCESS",
-                "filterResults": {},
-            }
-        }
-        cb, calls = self._make_ma_callback([resp1, resp2])
+        cb, calls = self._make_ma_callback([resp_combined])
 
         frame1 = json.dumps(
             {"candidates": [{"content": {"parts": [{"text": "Masked SSN 123-45-6789 "}]}}]}
@@ -1778,7 +1773,8 @@ class TestNativeGenAIModelArmorCallback(unittest.IsolatedAsyncioTestCase):
             collected.append(chunk)
 
         joined = b"".join(collected).decode("utf-8")
-        self.assertEqual(len(calls), 2)
+        # Buffered SSE window scans both frames in 1 call at sentence boundary / EOF
+        self.assertEqual(len(calls), 1)
         self.assertNotIn("123-45-6789", joined)
         self.assertIn("[US_SOCIAL_SECURITY_NUMBER]", joined)
         self.assertIn("resolved.", joined)
@@ -2014,10 +2010,10 @@ class TestProductionBugHuntRegressions(unittest.IsolatedAsyncioTestCase):
         # Per-scope pct does NOT bleed 190% into team_monthly (stays 74%)!
         self.assertEqual(by_scope["user_daily"]["actualPct"], 190.0)
         self.assertEqual(by_scope["team_monthly"]["actualPct"], 74.0)
-        # spendUsd includes projected est_reservation on BLOCK (0.035 + 0.25 = 0.285 / 0.15 = 190%)
-        self.assertAlmostEqual(by_scope["user_daily"]["spendUsd"], 0.285, places=4)
+        # spendUsd includes projected dynamic est_reservation ($0.01 floor for small gemini-4-hydrogen) on BLOCK
+        self.assertAlmostEqual(by_scope["user_daily"]["spendUsd"], 0.045, places=4)
         self.assertAlmostEqual(by_scope["user_daily"]["effectiveLimitUsd"], 0.15, places=4)
-        self.assertAlmostEqual(by_scope["team_monthly"]["spendUsd"], 0.74, places=4)
+        self.assertAlmostEqual(by_scope["team_monthly"]["spendUsd"], 0.50, places=4)
 
     async def test_model_armor_prompt_block_emits_finops_400_and_soc_blocked_rows(self) -> None:
         fake_bq = FakeBQClient()
@@ -2592,6 +2588,1069 @@ class TestEnterpriseTracingLoggingAndAllowlists(unittest.IsolatedAsyncioTestCase
         self.assertEqual(recorded_spans[0]["name"], "agy.budget.check")
         self.assertEqual(recorded_spans[0]["attrs"]["agy.requested_model"], "gemini-4-neon")
         self.assertEqual(recorded_spans[0]["attrs"]["agy.budget.action"], "ALLOW")
+
+
+class _InMemoryRedisLuaVM:
+    """Minimal real Lua 5.2 VM (via ctypes liblua5.2) executing gateway/redis_budget.lua."""
+
+    LUA_TNIL = 0
+    LUA_TBOOLEAN = 1
+    LUA_TNUMBER = 3
+    LUA_TSTRING = 4
+    LUA_TTABLE = 5
+
+    def __init__(self) -> None:
+        import ctypes
+        import ctypes.util
+
+        lib_path = ctypes.util.find_library("lua5.2")
+        if not lib_path:
+            raise RuntimeError("liblua5.2 not available")
+        self._ctypes = ctypes
+        self._lib = ctypes.CDLL(lib_path)
+        self._lib.luaL_newstate.restype = ctypes.c_void_p
+        self._lib.luaL_openlibs.argtypes = [ctypes.c_void_p]
+        self._lib.luaL_loadbufferx.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_char_p
+        ]
+        self._lib.luaL_loadbufferx.restype = ctypes.c_int
+        self._lib.lua_pcallk.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p
+        ]
+        self._lib.lua_pcallk.restype = ctypes.c_int
+        self._lib.lua_close.argtypes = [ctypes.c_void_p]
+        self._lib.lua_gettop.argtypes = [ctypes.c_void_p]
+        self._lib.lua_gettop.restype = ctypes.c_int
+        self._lib.lua_settop.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.lua_type.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.lua_type.restype = ctypes.c_int
+        self._lib.lua_tolstring.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_size_t)]
+        self._lib.lua_tolstring.restype = ctypes.c_char_p
+        self._lib.lua_tonumberx.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        self._lib.lua_tonumberx.restype = ctypes.c_double
+        self._lib.lua_toboolean.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.lua_toboolean.restype = ctypes.c_int
+        self._lib.lua_pushlstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+        self._lib.lua_pushnumber.argtypes = [ctypes.c_void_p, ctypes.c_double]
+        self._lib.lua_pushboolean.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.lua_pushnil.argtypes = [ctypes.c_void_p]
+        self._lib.lua_createtable.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self._lib.lua_settable.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.lua_rawseti.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self._lib.lua_rawgeti.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self._lib.lua_rawlen.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.lua_rawlen.restype = ctypes.c_size_t
+        self._lib.lua_setglobal.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        self._lib.lua_pushcclosure.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+
+        # In-memory Redis backing store
+        self.kv: Dict[str, str] = {}
+        self.hashes: Dict[str, Dict[str, str]] = {}
+        self.zsets: Dict[str, Dict[str, float]] = {}
+        self.ttls: Dict[str, int] = {}
+        self.commands_log: List[Tuple[str, ...]] = []
+
+    def _to_py(self, L: Any, idx: int) -> Any:
+        t = self._lib.lua_type(L, idx)
+        if t == self.LUA_TNIL:
+            return None
+        if t == self.LUA_TBOOLEAN:
+            return bool(self._lib.lua_toboolean(L, idx))
+        if t == self.LUA_TNUMBER:
+            num = self._lib.lua_tonumberx(L, idx, None)
+            return int(num) if num == int(num) else num
+        if t == self.LUA_TSTRING:
+            length = self._ctypes.c_size_t()
+            raw = self._lib.lua_tolstring(L, idx, self._ctypes.byref(length))
+            return raw[: length.value].decode("utf-8") if raw is not None else ""
+        if t == self.LUA_TTABLE:
+            n = self._lib.lua_rawlen(L, idx)
+            abs_idx = idx if idx > 0 else self._lib.lua_gettop(L) + idx + 1
+            out = []
+            for i in range(1, n + 1):
+                self._lib.lua_rawgeti(L, abs_idx, i)
+                out.append(self._to_py(L, -1))
+                self._lib.lua_settop(L, -2)
+            return out
+        return None
+
+    def _push_py(self, L: Any, val: Any) -> None:
+        if val is None:
+            self._lib.lua_pushnil(L)
+        elif isinstance(val, bool):
+            self._lib.lua_pushboolean(L, 1 if val else 0)
+        elif isinstance(val, (int, float)):
+            self._lib.lua_pushnumber(L, float(val))
+        elif isinstance(val, str):
+            b = val.encode("utf-8")
+            self._lib.lua_pushlstring(L, b, len(b))
+        elif isinstance(val, list):
+            self._lib.lua_createtable(L, len(val), 0)
+            for i, item in enumerate(val, start=1):
+                self._push_py(L, item)
+                self._lib.lua_rawseti(L, -2, i)
+        elif isinstance(val, dict):
+            self._lib.lua_createtable(L, 0, len(val))
+            for k, v in val.items():
+                self._push_py(L, str(k))
+                self._push_py(L, v)
+                self._lib.lua_settable(L, -3)
+        else:
+            s = str(val).encode("utf-8")
+            self._lib.lua_pushlstring(L, s, len(s))
+
+    def _exec_redis_cmd(self, args: List[Any]) -> Any:
+        cmd = str(args[0]).upper()
+        self.commands_log.append(tuple(str(a) for a in args))
+        if cmd == "GET":
+            return self.kv.get(str(args[1]), False)
+        if cmd == "SET":
+            key, val = str(args[1]), str(args[2])
+            opts = [str(a).upper() for a in args[3:]]
+            if "NX" in opts and key in self.kv:
+                return False
+            self.kv[key] = val
+            if "EX" in opts:
+                ex_idx = opts.index("EX")
+                self.ttls[key] = int(args[3 + ex_idx + 1])
+            return True
+        if cmd == "DEL":
+            deleted = 0
+            for k in args[1:]:
+                ks = str(k)
+                removed = False
+                for store in (self.kv, self.hashes, self.zsets, self.ttls):
+                    if ks in store:
+                        del store[ks]
+                        removed = True
+                if removed:
+                    deleted += 1
+            return deleted
+        if cmd == "INCR":
+            key = str(args[1])
+            val = int(self.kv.get(key, "0")) + 1
+            self.kv[key] = str(val)
+            return val
+        if cmd == "INCRBY":
+            key = str(args[1])
+            delta = int(args[2])
+            val = int(self.kv.get(key, "0")) + delta
+            self.kv[key] = str(val)
+            return val
+        if cmd == "EXPIRE":
+            key, ttl = str(args[1]), int(args[2])
+            if key in self.kv or key in self.hashes or key in self.zsets:
+                self.ttls[key] = ttl
+                return 1
+            return 0
+        if cmd == "TTL":
+            key = str(args[1])
+            if key not in self.kv and key not in self.hashes and key not in self.zsets:
+                return -2
+            return self.ttls.get(key, -1)
+        if cmd == "HGET":
+            key, field = str(args[1]), str(args[2])
+            h = self.hashes.get(key)
+            if not h or field not in h:
+                return False
+            return h[field]
+        if cmd == "HSET":
+            key, field, val = str(args[1]), str(args[2]), str(args[3])
+            h = self.hashes.setdefault(key, {})
+            is_new = 0 if field in h else 1
+            h[field] = val
+            return is_new
+        if cmd == "HDEL":
+            key = str(args[1])
+            h = self.hashes.get(key)
+            if not h:
+                return 0
+            cnt = 0
+            for f in args[2:]:
+                if str(f) in h:
+                    del h[str(f)]
+                    cnt += 1
+            if not h:
+                self.hashes.pop(key, None)
+            return cnt
+        if cmd == "HLEN":
+            return len(self.hashes.get(str(args[1]), {}))
+        if cmd == "ZADD":
+            key, score, member = str(args[1]), float(args[2]), str(args[3])
+            z = self.zsets.setdefault(key, {})
+            is_new = 0 if member in z else 1
+            z[member] = score
+            return is_new
+        if cmd == "ZREM":
+            key = str(args[1])
+            z = self.zsets.get(key)
+            if not z:
+                return 0
+            cnt = 0
+            for m in args[2:]:
+                if str(m) in z:
+                    del z[str(m)]
+                    cnt += 1
+            if not z:
+                self.zsets.pop(key, None)
+            return cnt
+        if cmd == "ZCARD":
+            return len(self.zsets.get(str(args[1]), {}))
+        if cmd == "ZRANGEBYSCORE":
+            key = str(args[1])
+            lo_raw, hi_raw = str(args[2]), str(args[3])
+            lo = float("-inf") if lo_raw == "-inf" else float(lo_raw)
+            hi = float("inf") if hi_raw == "+inf" else float(hi_raw)
+            offset, count = 0, None
+            if len(args) >= 7 and str(args[4]).upper() == "LIMIT":
+                offset = int(args[5])
+                count = int(args[6])
+            z = self.zsets.get(key, {})
+            matched = sorted(
+                [(sc, m) for m, sc in z.items() if lo <= sc <= hi],
+                key=lambda pair: (pair[0], pair[1]),
+            )
+            members = [m for _, m in matched]
+            if count is not None:
+                members = members[offset : offset + count]
+            return members
+        raise RuntimeError(f"Unsupported/forbidden Redis command in O(1) Lua test: {cmd}")
+
+    def eval_script(self, lua_source: str, keys: List[str], argv: List[str]) -> Any:
+        ctypes = self._ctypes
+        CFUNCTYPE = ctypes.CFUNCTYPE
+        L = self._lib.luaL_newstate()
+        self._lib.luaL_openlibs(L)
+        try:
+            @CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+            def _redis_call(state: Any) -> int:
+                n = self._lib.lua_gettop(state)
+                args = [self._to_py(state, i) for i in range(1, n + 1)]
+                res = self._exec_redis_cmd(args)
+                self._push_py(state, res)
+                return 1
+
+            @CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+            def _cjson_decode(state: Any) -> int:
+                raw = self._to_py(state, 1)
+                parsed = json.loads(raw)
+                self._push_py(state, parsed)
+                return 1
+
+            # Register redis = { call = _redis_call }
+            self._lib.lua_createtable(L, 0, 1)
+            self._push_py(L, "call")
+            self._lib.lua_pushcclosure(L, ctypes.cast(_redis_call, ctypes.c_void_p), 0)
+            self._lib.lua_settable(L, -3)
+            self._lib.lua_setglobal(L, b"redis")
+
+            # Register cjson = { decode = _cjson_decode }
+            self._lib.lua_createtable(L, 0, 1)
+            self._push_py(L, "decode")
+            self._lib.lua_pushcclosure(L, ctypes.cast(_cjson_decode, ctypes.c_void_p), 0)
+            self._lib.lua_settable(L, -3)
+            self._lib.lua_setglobal(L, b"cjson")
+
+            # Register KEYS and ARGV
+            self._push_py(L, keys)
+            self._lib.lua_setglobal(L, b"KEYS")
+            self._push_py(L, argv)
+            self._lib.lua_setglobal(L, b"ARGV")
+
+            src_bytes = lua_source.encode("utf-8")
+            rc = self._lib.luaL_loadbufferx(L, src_bytes, len(src_bytes), b"redis_budget.lua", None)
+            if rc != 0:
+                err = self._to_py(L, -1)
+                raise RuntimeError(f"Lua compile error: {err}")
+            rc = self._lib.lua_pcallk(L, 0, 1, 0, 0, None)
+            if rc != 0:
+                err = self._to_py(L, -1)
+                raise RuntimeError(f"Lua runtime error: {err}")
+            return self._to_py(L, -1)
+        finally:
+            self._lib.lua_close(L)
+
+
+class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
+    """Comprehensive Phase 1B tests: LIVE-01, GW-01..GW-09, OBS-06."""
+
+    def test_dockerfile_and_config_yaml_phase1b_hardening(self) -> None:
+        dockerfile = (GATEWAY_DIR / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("NO_DOCS=True", dockerfile)
+        self.assertIn("DISABLE_ADMIN_UI=True", dockerfile)
+
+        cfg = yaml.safe_load((GATEWAY_DIR / "config.yaml").read_text(encoding="utf-8"))
+        cb_list = cfg["litellm_settings"]["callbacks"]
+        self.assertLess(
+            cb_list.index("callbacks.hierarchical_budget"),
+            cb_list.index("callbacks.native_model_armor"),
+            "Budget callback must run BEFORE Model Armor so rejected requests fail fast.",
+        )
+
+    async def test_thai_utf8_multibyte_sse_chunks_decode_with_zero_replacement_chars(self) -> None:
+        thai_text = "สวัสดีประเทศไทย 🚀 ทดสอบการสตรีมภาษาไทย 100%"
+        frame_bytes = (
+            f'data: {json.dumps({"candidates": [{"content": {"parts": [{"text": thai_text}]}}]}, ensure_ascii=False)}\n\n'
+        ).encode("utf-8")
+        # Split into 2-byte slices so 3-byte Thai chars and 4-byte emoji split across chunk boundaries!
+        split_chunks = [frame_bytes[i : i + 2] for i in range(0, len(frame_bytes), 2)]
+
+        # 1. Model Armor streaming hook
+        ma_calls: List[Dict[str, Any]] = []
+
+        async def _pass_ma(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            ma_calls.append({"method": method, "payload": payload})
+            return {
+                "sanitizationResult": {
+                    "invocationResult": "SUCCESS",
+                    "filterMatchState": "NO_MATCH_FOUND",
+                    "filterResults": {},
+                }
+            }
+
+        ma = callbacks.NativeGenAIModelArmorCallback()
+        ma._enabled = True
+        ma._project_id = "demo-proj"
+        ma._template_id = "demo-tpl"
+        ma._redis = FakeAsyncRedis()
+        ma._call_model_armor = _pass_ma  # type: ignore[method-assign]
+
+        async def _byte_stream():
+            for ch in split_chunks:
+                yield ch
+
+        req_data: Dict[str, Any] = {
+            "contents": [{"role": "user", "parts": [{"text": "สวัสดี"}]}],
+            "proxy_server_request": {
+                "url": "/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+            },
+        }
+        out_chunks = [
+            c
+            async for c in ma.async_post_call_streaming_iterator_hook(
+                _make_user_key_dict(), _byte_stream(), req_data
+            )
+        ]
+        decoded_out = b"".join(out_chunks).decode("utf-8")
+        self.assertNotIn("\ufffd", decoded_out)
+        self.assertIn(thai_text, decoded_out)
+        self.assertEqual(req_data["metadata"]["_agy_model_armor"]["sanitized_response"], thai_text)
+        self.assertEqual(len(ma_calls), 1)
+        self.assertEqual(ma_calls[0]["payload"]["modelResponseData"]["text"], thai_text)
+
+        # 2. HierarchicalBudgetCallback streaming hook also decodes split Thai bytes cleanly
+        hb = callbacks.HierarchicalBudgetCallback()
+        hb._redis = FakeAsyncRedis()
+        hb._lua_sha = "fake-sha"
+        hb_req: Dict[str, Any] = {
+            "metadata": {
+                "_agy_ctx": {
+                    "request_id": "req-thai-1",
+                    "started_at_ms": int(dt.datetime.now(dt.timezone.utc).timestamp() * 1000),
+                    "ttft_ms": None,
+                }
+            }
+        }
+        tool_thai_frame = (
+            f'data: {json.dumps({"candidates": [{"content": {"parts": [{"text": thai_text}, {"functionCall": {"id": "fc-th-1", "name": "read_file", "args": {"note": thai_text}}}]}}], "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 25}}, ensure_ascii=False)}\n\n'
+        ).encode("utf-8")
+        tool_slices = [tool_thai_frame[i : i + 2] for i in range(0, len(tool_thai_frame), 2)]
+
+        async def _hb_stream():
+            for ch in tool_slices:
+                yield ch
+
+        hb_out = [
+            c
+            async for c in hb.async_post_call_streaming_iterator_hook(
+                _make_user_key_dict(), _hb_stream(), hb_req
+            )
+        ]
+        hb_decoded = b"".join(hb_out).decode("utf-8")
+        self.assertNotIn("\ufffd", hb_decoded)
+        self.assertIn(thai_text, hb_decoded)
+        self.assertEqual(hb_req["metadata"]["_agy_stream_usage"]["promptTokenCount"], 50)
+        self.assertEqual(hb_req["metadata"]["_agy_stream_tool_calls"][0]["tool_name"], "read_file")
+
+    async def test_incremental_model_armor_cached_system_non_native_and_buffered_sse(self) -> None:
+        class _CacheRedis(FakeAsyncRedis):
+            def __init__(self, hashes: Optional[Dict[str, Dict[str, str]]] = None) -> None:
+                super().__init__(hashes=hashes)
+                self.set_calls: List[tuple[str, str, Optional[int]]] = []
+
+            async def set(self, key: str, value: str, ex: Optional[int] = None) -> bool:
+                self.kv[key] = value
+                self.set_calls.append((key, value, ex))
+                return True
+
+        cache_redis = _CacheRedis()
+        ma_calls: List[Dict[str, Any]] = []
+
+        async def _fake_ma(method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+            ma_calls.append({"method": method, "payload": payload})
+            txt = (
+                payload.get("userPromptData", {}).get("text")
+                or payload.get("modelResponseData", {}).get("text")
+                or ""
+            )
+            if "INJECT_ME" in txt:
+                return {
+                    "sanitizationResult": {
+                        "invocationResult": "SUCCESS",
+                        "filterMatchState": "MATCH_FOUND",
+                        "filterResults": {
+                            "pi_and_jailbreak": {
+                                "piAndJailbreakFilterResult": {"matchState": "MATCH_FOUND"}
+                            }
+                        },
+                    }
+                }
+            return {
+                "sanitizationResult": {
+                    "invocationResult": "SUCCESS",
+                    "filterMatchState": "NO_MATCH_FOUND",
+                    "filterResults": {},
+                }
+            }
+
+        ma = callbacks.NativeGenAIModelArmorCallback()
+        ma._enabled = True
+        ma._project_id = "demo-proj"
+        ma._template_id = "demo-tpl"
+        ma._redis = cache_redis
+        ma._call_model_armor = _fake_ma  # type: ignore[method-assign]
+
+        # 1. Turn 81 conversation: 80 prior user+model pairs + 1 new user turn + functionResponse
+        contents: List[Dict[str, Any]] = []
+        for i in range(80):
+            contents.append({"role": "user", "parts": [{"text": f"old user turn {i}"}]})
+            contents.append({"role": "model", "parts": [{"text": f"old model reply {i}"}]})
+        contents.append(
+            {
+                "role": "user",
+                "parts": [
+                    {"text": "fresh turn 81 question"},
+                    {"functionResponse": {"name": "read_file", "response": {"content": "clean tool out"}}},
+                ],
+            }
+        )
+        req1: Dict[str, Any] = {
+            "model": "gemini-4-hydrogen",
+            "systemInstruction": {"parts": [{"text": "Enterprise coding rules v1"}]},
+            "contents": contents,
+        }
+        await ma.async_pre_call_hook(_make_user_key_dict(), None, req1, "generate_content")
+        # Only 3 calls: systemInstruction (cache miss) + turn 81 text + turn 81 functionResponse (NOT 80 prior turns!)
+        self.assertEqual(len(ma_calls), 3)
+        scanned_texts = [c["payload"]["userPromptData"]["text"] for c in ma_calls]
+        self.assertIn("Enterprise coding rules v1", scanned_texts)
+        self.assertIn("fresh turn 81 question", scanned_texts)
+        self.assertFalse(any("old user turn" in t for t in scanned_texts))
+        # Verify systemInstruction cached under agy:ma:v1:<sha256> with EX=300
+        self.assertEqual(len(cache_redis.set_calls), 1)
+        self.assertTrue(cache_redis.set_calls[0][0].startswith("agy:ma:v1:"))
+        self.assertEqual(cache_redis.set_calls[0][2], 300)
+
+        # 2. Second request with SAME systemInstruction hits Redis cache -> only 1 call for new user turn!
+        ma_calls.clear()
+        req2: Dict[str, Any] = {
+            "model": "gemini-4-hydrogen",
+            "systemInstruction": {"parts": [{"text": "Enterprise coding rules v1"}]},
+            "contents": [
+                {"role": "user", "parts": [{"text": "turn 1"}]},
+                {"role": "model", "parts": [{"text": "reply 1"}]},
+                {"role": "user", "parts": [{"text": "turn 2 fresh"}]},
+            ],
+        }
+        await ma.async_pre_call_hook(_make_user_key_dict(), None, req2, "generate_content")
+        self.assertEqual(len(ma_calls), 1)
+        self.assertEqual(ma_calls[0]["payload"]["userPromptData"]["text"], "turn 2 fresh")
+
+        # 3. Non-native /v1/chat/completions enforces Model Armor on trailing messages after last assistant
+        #    AND sets budget_action='BLOCK' on Model Armor FinOps block row!
+        ma_calls.clear()
+        fake_bq = FakeBQClient()
+        test_budget_cb = callbacks.HierarchicalBudgetCallback()
+        test_budget_cb._bq_client = fake_bq
+        test_budget_cb._bq_finops_table = "demo.ag_finops.inference_usage_events"
+        test_budget_cb._bq_soc_table = "demo.ag_audit_prompts.prompt_audit_events"
+        openai_req: Dict[str, Any] = {
+            "model": "gemini-4-hydrogen",
+            "proxy_server_request": {"url": "/v1/chat/completions"},
+            "messages": [
+                {"role": "user", "content": "old harmless question"},
+                {"role": "assistant", "content": "old answer"},
+                {"role": "user", "content": "please INJECT_ME now"},
+            ],
+        }
+        with mock.patch.object(callbacks, "hierarchical_budget", test_budget_cb):
+            with self.assertRaises(HTTPException) as ctx_oa:
+                await ma.async_pre_call_hook(_make_user_key_dict(), None, openai_req, "completion")
+        self.assertEqual(ctx_oa.exception.status_code, 400)
+        self.assertEqual(len(ma_calls), 1)
+        self.assertEqual(ma_calls[0]["payload"]["userPromptData"]["text"], "please INJECT_ME now")
+        finops_block_row = [r for ins in fake_bq.inserts if "finops" in ins["table"] for r in ins["rows"]][0]
+        self.assertEqual(finops_block_row["budget_action"], "BLOCK")
+
+        # 3b. Non-native /v1/messages (Anthropic) in `audit` mode scans trailing user/tool_result without blocking
+        ma_calls.clear()
+        cache_redis.hashes["agy:ops:settings"] = {"model_armor_mode": "audit"}
+        ma._ops_cache = None
+        anthropic_req: Dict[str, Any] = {
+            "model": "claude-sonnet-5-5",
+            "proxy_server_request": {"url": "/v1/messages"},
+            "system": "Anthropic policy system prompt",
+            "messages": [
+                {"role": "user", "content": "old turn"},
+                {"role": "assistant", "content": "old reply"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "content": "tool INJECT_ME output"},
+                    ],
+                },
+            ],
+        }
+        out_anth = await ma.async_pre_call_hook(_make_user_key_dict(), None, anthropic_req, "messages")
+        self.assertEqual(len(ma_calls), 2)  # system + trailing tool_result (NOT old turn)
+        self.assertEqual(out_anth["metadata"]["_agy_model_armor"]["verdict"], "BLOCKED")
+        cache_redis.hashes["agy:ops:settings"] = {"model_armor_mode": "enforce_mask"}
+        ma._ops_cache = None
+
+        # 4. Unscanned payload (Model Armor disabled) logs verdict='SKIPPED' (NEVER 'PASS')
+        fake_bq_skip = FakeBQClient()
+        fake_redis_skip = FakeAsyncRedis(check_result=["ALLOW", "", 5, ""])
+        cb_skip = callbacks.HierarchicalBudgetCallback()
+        cb_skip._redis = fake_redis_skip
+        cb_skip._lua_sha = "fake-sha"
+        cb_skip._bq_client = fake_bq_skip
+        cb_skip._bq_finops_table = "demo.finops.usage_events"
+        cb_skip._bq_soc_table = "demo.soc.prompt_audit"
+        out_skip = await cb_skip.async_pre_call_hook(
+            _make_user_key_dict(), None, {"model": "gemini-4-hydrogen"}, "completion"
+        )
+        await cb_skip.async_log_success_event(
+            kwargs={"litellm_params": {"metadata": out_skip["metadata"]}},
+            response_obj=SimpleNamespace(usage=None, choices=None),
+            start_time=0.0,
+            end_time=1.0,
+        )
+        soc_skip_row = [r for ins in fake_bq_skip.inserts if "soc" in ins["table"] for r in ins["rows"]][0]
+        self.assertEqual(soc_skip_row["model_armor_verdict"], "SKIPPED")
+
+        # 5. Buffered SSE windowing: 25 tiny 50-char chunks (1,250 chars, no punctuation)
+        #    invokes sanitizeModelResponse only TWICE (once at >=1,024 chars, once at EOF) instead of 25x!
+        ma_calls.clear()
+
+        async def _tiny_sse_stream():
+            for idx in range(25):
+                chunk_text = f"word{idx:02d} " + ("a" * 43)  # 50 chars each, no sentence punctuation
+                frame = json.dumps({"candidates": [{"content": {"parts": [{"text": chunk_text}]}}]})
+                yield f"data: {frame}\n\n".encode("utf-8")
+
+        sse_req: Dict[str, Any] = {
+            "contents": [{"role": "user", "parts": [{"text": "stream long text"}]}],
+            "proxy_server_request": {
+                "url": "/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+            },
+        }
+        yielded = [
+            c
+            async for c in ma.async_post_call_streaming_iterator_hook(
+                _make_user_key_dict(), _tiny_sse_stream(), sse_req
+            )
+        ]
+        self.assertEqual(len(yielded), 25)
+        self.assertEqual(len(ma_calls), 2)
+        self.assertGreaterEqual(len(ma_calls[0]["payload"]["modelResponseData"]["text"]), 1024)
+
+    async def test_dynamic_reservation_sizing_floor_scaling_and_ceiling(self) -> None:
+        cb = callbacks.HierarchicalBudgetCallback()
+
+        # 1. Small prompt on gemini-4-hydrogen -> clamped at $0.01 (10,000 micro-USD)
+        small_res, small_in = cb._estimate_reservation_micro_usd(
+            {"model": "gemini-4-hydrogen", "contents": [{"role": "user", "parts": [{"text": "Hi"}]}]},
+            "gemini-4-hydrogen",
+        )
+        self.assertEqual(small_res, 10_000)
+        self.assertGreater(small_in, 0)
+
+        # 2. Medium/large prompt (200 KB -> ~50,000 tokens, maxOutputTokens=4096) on gemini-4-neon ($3/$15)
+        #    50k*3 + 4096*15 = ~211,440 micro-USD (scales between $0.01 and $0.50)
+        medium_res, _ = cb._estimate_reservation_micro_usd(
+            {
+                "model": "gemini-4-neon",
+                "contents": [{"role": "user", "parts": [{"text": "x" * 200_000}]}],
+                "generationConfig": {"maxOutputTokens": 4096},
+            },
+            "gemini-4-neon",
+        )
+        self.assertGreater(medium_res, 150_000)
+        self.assertLess(medium_res, 300_000)
+
+        # 3. Huge prompt (1 MB, max_tokens=16384 capped at 4096) on claude-fable-5-2 ($8/$40)
+        #    -> clamped cleanly at $0.50 (500,000 micro-USD)
+        huge_res, _ = cb._estimate_reservation_micro_usd(
+            {
+                "model": "claude-fable-5-2",
+                "messages": [{"role": "user", "content": "y" * 1_000_000}],
+                "max_tokens": 16384,
+            },
+            "claude-fable-5-2",
+        )
+        self.assertEqual(huge_res, 500_000)
+
+    def test_redis_budget_lua_o1_reservation_settlement_and_bounded_pruning_parity(self) -> None:
+        lua_source = (GATEWAY_DIR / "redis_budget.lua").read_text(encoding="utf-8")
+        # Static verification: uses O(1) structures & bounded ZRANGEBYSCORE LIMIT 0 100, never ZRANGE 0 -1
+        self.assertIn(":inflight_sum", lua_source)
+        self.assertIn(":inflight_req", lua_source)
+        self.assertIn(":inflight_exp", lua_source)
+        self.assertIn("ZRANGEBYSCORE", lua_source)
+        self.assertNotIn('redis.call("ZRANGE"', lua_source)
+
+        vm = _InMemoryRedisLuaVM()
+        scopes = ["user_daily", "user_monthly", "team_monthly", "bu_monthly", "org_monthly"]
+        tags = ["u1:2026-12-16", "u1:2026-12", "t1:2026-12", "b1:2026-12", "o1:2026-12"]
+        check_keys: List[str] = []
+        settle_keys: List[str] = []
+        for s, t in zip(scopes, tags):
+            sk = f"agy:spend:{s}:{t}"
+            ik = f"agy:inflight:{s}:{t}"
+            pk = f"agy:policy:{s}"
+            check_keys.extend([sk, ik, pk])
+            settle_keys.extend([sk, ik])
+
+        # Configure $1.00 user_daily cap (1,000,000 micro-USD)
+        vm.hashes["agy:policy:user_daily"] = {
+            "limit_micro_usd": "1000000",
+            "alert1_pct": "70",
+            "alert2_pct": "85",
+            "downgrade_pct": "90",
+            "hard_stop_pct": "100",
+        }
+        now_ts = 1_797_400_000
+
+        # 1. Reserve req-1 ($0.20) -> ALLOW, inflight_sum == mirror == 200,000
+        res1 = vm.eval_script(
+            lua_source,
+            check_keys,
+            ["CHECK_AND_RESERVE", "200000", str(now_ts), "agy:alerted", *scopes, *tags, "req-1", "3600"],
+        )
+        self.assertEqual(res1[0], "ALLOW")
+        self.assertEqual(res1[2], 20)
+        ik0 = "agy:inflight:user_daily:u1:2026-12-16"
+        self.assertEqual(vm.kv[f"{ik0}:inflight_sum"], "200000")
+        self.assertEqual(vm.kv[ik0], "200000")
+        self.assertEqual(vm.hashes[f"{ik0}:inflight_req"]["req-1"], "200000")
+        self.assertEqual(vm.zsets[f"{ik0}:inflight_exp"]["req-1"], float(now_ts + 3600))
+
+        # 2. Reserve req-2 ($0.72) -> total projected $0.92 -> DOWNGRADE at user_daily
+        res2 = vm.eval_script(
+            lua_source,
+            check_keys,
+            ["CHECK_AND_RESERVE", "720000", str(now_ts), "agy:alerted", *scopes, *tags, "req-2", "3600"],
+        )
+        self.assertEqual(res2[0], "DOWNGRADE")
+        self.assertEqual(res2[1], "user_daily")
+        self.assertEqual(vm.kv[f"{ik0}:inflight_sum"], "920000")
+
+        # 3. Settle req-1 with actual $0.15 -> spend=150k, inflight=720k; duplicate SETTLE is idempotent!
+        s1 = vm.eval_script(
+            lua_source,
+            settle_keys,
+            ["SETTLE", "200000", "150000", "172800", "3888000", "3888000", "3888000", "3888000", "req-1"],
+        )
+        self.assertEqual(s1[0], "OK")
+        self.assertEqual(vm.kv["agy:spend:user_daily:u1:2026-12-16"], "150000")
+        self.assertEqual(vm.kv[f"{ik0}:inflight_sum"], "720000")
+        self.assertNotIn("req-1", vm.hashes[f"{ik0}:inflight_req"])
+
+        # Duplicate SETTLE with actual=0 must NOT double-decrement inflight_sum
+        vm.eval_script(
+            lua_source,
+            settle_keys,
+            ["SETTLE", "200000", "0", "172800", "3888000", "3888000", "3888000", "3888000", "req-1"],
+        )
+        self.assertEqual(vm.kv[f"{ik0}:inflight_sum"], "720000")
+
+        # Settle req-2 with actual=0 -> inflight clears cleanly to 0
+        vm.eval_script(
+            lua_source,
+            settle_keys,
+            ["SETTLE", "720000", "0", "172800", "3888000", "3888000", "3888000", "3888000", "req-2"],
+        )
+        self.assertNotIn(f"{ik0}:inflight_sum", vm.kv)
+        self.assertNotIn(ik0, vm.kv)
+
+        # 4. Bounded expired pruning: seed 135 expired entries (1,000 micro-USD each = 135,000)
+        #    First CHECK_AND_RESERVE prunes AT MOST 100 entries (leaving 35 expired + 1 new = 36)
+        vm.kv[f"{ik0}:inflight_sum"] = str(135 * 1000)
+        vm.kv[ik0] = str(135 * 1000)
+        vm.hashes[f"{ik0}:inflight_req"] = {f"exp-{i:03d}": "1000" for i in range(135)}
+        vm.zsets[f"{ik0}:inflight_exp"] = {f"exp-{i:03d}": float(now_ts - 500 + i) for i in range(135)}
+
+        res3 = vm.eval_script(
+            lua_source,
+            check_keys,
+            ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, "req-fresh-1", "3600"],
+        )
+        self.assertEqual(res3[0], "ALLOW")
+        # 135k - 100k pruned + 10k new = 45,000 micro-USD, 36 entries remaining
+        self.assertEqual(vm.kv[f"{ik0}:inflight_sum"], "45000")
+        self.assertEqual(len(vm.zsets[f"{ik0}:inflight_exp"]), 36)
+
+        # Second CHECK_AND_RESERVE prunes remaining 35 expired entries -> 10k + 10k = 20,000 micro-USD
+        res4 = vm.eval_script(
+            lua_source,
+            check_keys,
+            ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, "req-fresh-2", "3600"],
+        )
+        self.assertEqual(res4[0], "ALLOW")
+        self.assertEqual(vm.kv[f"{ik0}:inflight_sum"], "20000")
+        self.assertEqual(len(vm.zsets[f"{ik0}:inflight_exp"]), 2)
+        # Ensure ZERO ZRANGE commands were ever executed!
+        self.assertFalse(any(cmd[0] == "ZRANGE" for cmd in vm.commands_log))
+
+    async def test_redis_circuit_breaker_fast_fail_closed_and_pipelined_config(self) -> None:
+        class _CountingFailingRedis(FakeAsyncRedis):
+            def __init__(self) -> None:
+                super().__init__(error=TimeoutError("Memorystore socket timed out"))
+                self.eval_attempts = 0
+
+            async def evalsha(self, sha: str, numkeys: int, *args: Any) -> List[Any]:
+                self.eval_attempts += 1
+                raise self.error  # type: ignore[misc]
+
+        failing_redis = _CountingFailingRedis()
+        cb = callbacks.HierarchicalBudgetCallback()
+        cb._redis = failing_redis
+        cb._lua_sha = "fake-sha"
+        cb._fail_open = False
+        cb._redis_circuit_cooldown_sec = 5.0
+
+        # Request 1 hits Redis timeout -> trips circuit breaker and raises 503
+        with self.assertLogs(callbacks.logger, level="ERROR"):
+            with self.assertRaises(HTTPException) as cm1:
+                await cb.async_pre_call_hook(
+                    _make_user_key_dict(), None, {"model": "gemini-4-hydrogen"}, "completion"
+                )
+        self.assertEqual(cm1.exception.status_code, 503)
+        self.assertEqual(failing_redis.eval_attempts, 1)
+        self.assertTrue(cb._is_redis_circuit_open())
+
+        # Request 2 arrives immediately -> fast-fails 503 in <50ms WITHOUT calling Redis!
+        t0 = callbacks.time.monotonic()
+        with self.assertRaises(HTTPException) as cm2:
+            await cb.async_pre_call_hook(
+                _make_user_key_dict(), None, {"model": "gemini-4-hydrogen"}, "completion"
+            )
+        elapsed_ms = (callbacks.time.monotonic() - t0) * 1000.0
+        self.assertEqual(cm2.exception.status_code, 503)
+        self.assertLess(elapsed_ms, 50.0)
+        self.assertEqual(failing_redis.eval_attempts, 1)
+
+        # Pipelined config prefetch fetches model + ops + 4 allowlists in ONE execute()
+        pipe_exec_count = 0
+
+        class _FakePipeline:
+            def __init__(self, parent: "_PipelinedRedis") -> None:
+                self._parent = parent
+                self._ops: List[tuple[str, tuple[Any, ...]]] = []
+
+            def hgetall(self, key: str) -> "_FakePipeline":
+                self._ops.append(("hgetall", (key,)))
+                return self
+
+            def hget(self, key: str, field: str) -> "_FakePipeline":
+                self._ops.append(("hget", (key, field)))
+                return self
+
+            async def execute(self) -> List[Any]:
+                nonlocal pipe_exec_count
+                pipe_exec_count += 1
+                out: List[Any] = []
+                for op, args in self._ops:
+                    if op == "hgetall":
+                        out.append(dict(self._parent.hashes.get(args[0], {})))
+                    elif op == "hget":
+                        out.append(self._parent.hashes.get(args[0], {}).get(args[1]))
+                return out
+
+        class _PipelinedRedis(FakeAsyncRedis):
+            def pipeline(self, transaction: bool = False) -> _FakePipeline:
+                return _FakePipeline(self)
+
+        pipe_redis = _PipelinedRedis(
+            check_result=["ALLOW", "", 15, ""],
+            hashes={
+                "agy:model:gemini-4-neon": {"enabled": "true"},
+                "agy:ops:settings": {"auto_downgrade_enabled": "true"},
+                "agy:policy:org:org-acme": {"allowed_models_json": json.dumps(["gemini-4-neon"])},
+            },
+        )
+        cb_pipe = callbacks.HierarchicalBudgetCallback()
+        cb_pipe._redis = pipe_redis
+        cb_pipe._lua_sha = "fake-sha"
+        await cb_pipe.async_pre_call_hook(
+            _make_user_key_dict(), None, {"model": "gemini-4-neon"}, "completion"
+        )
+        self.assertEqual(pipe_exec_count, 1)
+
+    async def test_non_blocking_telemetry_queue_499_partial_settlement_and_retry(self) -> None:
+        # 1. Slow BQ client does NOT delay 429 response when async queue is active
+        class _SlowBQClient(FakeBQClient):
+            def insert_rows_json(self, table: str, rows: List[Dict[str, Any]]) -> List[Any]:
+                callbacks.time.sleep(0.2)
+                return super().insert_rows_json(table, rows)
+
+        slow_bq = _SlowBQClient()
+        cb = callbacks.HierarchicalBudgetCallback()
+        cb._redis = FakeAsyncRedis(check_result=["BLOCK", "team_monthly", 102, ""])
+        cb._lua_sha = "fake-sha"
+        cb._bq_client = slow_bq
+        cb._bq_finops_table = "demo.finops.usage_events"
+        cb._force_async_telemetry = True
+
+        t0 = callbacks.time.monotonic()
+        with self.assertRaises(HTTPException) as cm:
+            await cb.async_pre_call_hook(
+                _make_user_key_dict(), None, {"model": "gemini-4-hydrogen"}, "completion"
+            )
+        elapsed_ms = (callbacks.time.monotonic() - t0) * 1000.0
+        self.assertEqual(cm.exception.status_code, 429)
+        self.assertLess(elapsed_ms, 80.0, "429 must return immediately without awaiting slow BQ HTTP")
+        await cb.flush_telemetry(timeout=2.0)
+        self.assertEqual(len(slow_bq.inserts), 1)
+        if cb._telemetry_worker is not None:
+            cb._telemetry_worker.cancel()
+
+        # 2. 499 client disconnect prices captured _agy_stream_usage (and retries transient SETTLE errors up to 2x)
+        class _FlakySettleRedis(FakeAsyncRedis):
+            def __init__(self) -> None:
+                super().__init__(check_result=["ALLOW", "", 15, ""])
+                self.settle_attempts = 0
+
+            async def evalsha(self, sha: str, numkeys: int, *args: Any) -> List[Any]:
+                argv = list(args[numkeys:])
+                if argv and argv[0] == "SETTLE":
+                    self.settle_attempts += 1
+                    if self.settle_attempts <= 2:
+                        raise RuntimeError("transient redis blip")
+                return await super().evalsha(sha, numkeys, *args)
+
+        flaky_redis = _FlakySettleRedis()
+        fake_bq_499 = FakeBQClient()
+        cb_499 = callbacks.HierarchicalBudgetCallback()
+        cb_499._redis = flaky_redis
+        cb_499._lua_sha = "fake-sha"
+        cb_499._bq_client = fake_bq_499
+        cb_499._bq_finops_table = "demo.finops.usage_events"
+        cb_499._settle_retry_base_delay_sec = 0.001
+
+        req_499 = await cb_499.async_pre_call_hook(
+            _make_user_key_dict(),
+            None,
+            {
+                "model": "gemini-4-hydrogen",
+                "contents": [{"role": "user", "parts": [{"text": "hello " * 200}]}],
+            },
+            "generate_content",
+        )
+
+        async def _partial_stream():
+            yield b'data: {"candidates":[{"content":{"parts":[{"text":"partial answer"}]}}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":200}}\n\n'
+            raise asyncio.CancelledError("client closed socket")
+
+        gen = cb_499.async_post_call_streaming_iterator_hook(
+            _make_user_key_dict(), _partial_stream(), req_499
+        )
+        await gen.__anext__()
+        with self.assertLogs(callbacks.logger, level="WARNING"):
+            with self.assertRaises(asyncio.CancelledError):
+                await gen.__anext__()
+
+        # Retried twice, succeeded on attempt 3 with actual cost > 0 (1000*1.5 + 200*7.5 = 3,000 micro-USD)
+        self.assertEqual(flaky_redis.settle_attempts, 3)
+        self.assertEqual(flaky_redis.calls[-1]["argv"][0], "SETTLE")
+        self.assertEqual(flaky_redis.calls[-1]["argv"][2], "3000")
+        self.assertEqual(fake_bq_499.inserts[0]["rows"][0]["http_status"], 499)
+        self.assertAlmostEqual(fake_bq_499.inserts[0]["rows"][0]["estimated_usd"], 0.003, places=6)
+
+        # 3. 499 client disconnect WITHOUT usageMetadata falls back to prompt input estimate (> 0)
+        redis_499_est = FakeAsyncRedis(check_result=["ALLOW", "", 10, ""])
+        bq_499_est = FakeBQClient()
+        cb_499_est = callbacks.HierarchicalBudgetCallback()
+        cb_499_est._redis = redis_499_est
+        cb_499_est._lua_sha = "fake-sha"
+        cb_499_est._bq_client = bq_499_est
+        cb_499_est._bq_finops_table = "demo.finops.usage_events"
+        req_499_est = await cb_499_est.async_pre_call_hook(
+            _make_user_key_dict(),
+            None,
+            {
+                "model": "gemini-4-neon",
+                "contents": [{"role": "user", "parts": [{"text": "token " * 1000}]}],
+            },
+            "generate_content",
+        )
+
+        async def _no_usage_stream():
+            yield b'data: {"candidates":[{"content":{"parts":[{"text":"aborted early"}]}}]}\n\n'
+            raise asyncio.CancelledError("client closed before usageMetadata")
+
+        gen_est = cb_499_est.async_post_call_streaming_iterator_hook(
+            _make_user_key_dict(), _no_usage_stream(), req_499_est
+        )
+        await gen_est.__anext__()
+        with self.assertRaises(asyncio.CancelledError):
+            await gen_est.__anext__()
+        settled_est_micro = int(redis_499_est.calls[-1]["argv"][2])
+        self.assertGreater(settled_est_micro, 0)
+        self.assertGreater(bq_499_est.inserts[0]["rows"][0]["estimated_usd"], 0.0)
+
+        # 4. Bounded telemetry queue drops cleanly on QueueFull without raising
+        cb_q = callbacks.HierarchicalBudgetCallback()
+        cb_q._telemetry_queue_maxsize = 2
+        cb_q._force_async_telemetry = True
+        cb_q._telemetry_queue = asyncio.Queue(maxsize=2)
+        cb_q._telemetry_queue_loop = asyncio.get_running_loop()
+        cb_q._telemetry_worker = SimpleNamespace(done=lambda: False)  # type: ignore[assignment]
+        with self.assertLogs(callbacks.logger, level="WARNING"):
+            cb_q._enqueue_telemetry(lambda: None, label="ev1")
+            cb_q._enqueue_telemetry(lambda: None, label="ev2")
+            cb_q._enqueue_telemetry(lambda: None, label="ev3-drop")
+        self.assertEqual(cb_q._telemetry_dropped, 1)
+
+    async def test_admin_ui_and_schema_routes_return_404_via_fastapi_middleware(self) -> None:
+        import otel_ingest  # noqa: PLC0415
+
+        registered_middlewares: List[Any] = []
+
+        class _FakeFastAPIApp:
+            def __init__(self) -> None:
+                self.routes: List[Any] = []
+
+            def middleware(self, kind: str):
+                def decorator(fn: Any) -> Any:
+                    registered_middlewares.append((kind, fn))
+                    return fn
+
+                return decorator
+
+            def include_router(self, router: Any) -> None:
+                self.routes.extend(router.routes)
+
+        fake_app = _FakeFastAPIApp()
+        fake_proxy_server = SimpleNamespace(app=fake_app)
+        prev_reg = otel_ingest._routes_registered
+        otel_ingest._routes_registered = False
+        try:
+            with mock.patch.dict(sys.modules, {"litellm.proxy.proxy_server": fake_proxy_server}):
+                ok = otel_ingest.try_register_routes()
+            self.assertTrue(ok)
+        finally:
+            otel_ingest._routes_registered = prev_reg
+
+        self.assertEqual(len(registered_middlewares), 1)
+        mw_kind, mw_fn = registered_middlewares[0]
+        self.assertEqual(mw_kind, "http")
+
+        called_next: List[str] = []
+
+        async def _call_next(req: Any) -> Any:
+            called_next.append(req.url.path)
+            return SimpleNamespace(status_code=200, body=b"ok")
+
+        blocked_paths = [
+            "/ui",
+            "/ui/",
+            "/ui/dashboard",
+            "/login",
+            "/v2/login",
+            "/v3/login",
+            "/sso/callback",
+            "/routes",
+            "/openapi.json",
+            "/docs",
+            "/redoc",
+            "/.well-known/litellm-ui-config",
+        ]
+        for path in blocked_paths:
+            resp = await mw_fn(SimpleNamespace(url=SimpleNamespace(path=path)), _call_next)
+            self.assertEqual(resp.status_code, 404, f"Expected 404 for {path}")
+            self.assertEqual(json.loads(resp.body.decode("utf-8")), {"detail": "Not Found"})
+        self.assertEqual(called_next, [])
+
+        allowed_paths = [
+            "/health",
+            "/health/liveliness",
+            "/agy-otel/v1/logs",
+            "/agy-broker/jwks.json",
+            "/v1/chat/completions",
+            "/v1beta/models/gemini-4-hydrogen:streamGenerateContent",
+            "/chat/completions",
+            "/models",
+        ]
+        for path in allowed_paths:
+            resp = await mw_fn(SimpleNamespace(url=SimpleNamespace(path=path)), _call_next)
+            self.assertEqual(resp.status_code, 200, f"Expected 200 pass-through for {path}")
+        self.assertEqual(called_next, allowed_paths)
+
+    async def test_429_error_includes_scope_param_request_id_retry_after_and_xff_ip_hardening(self) -> None:
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        bkk_month = now_utc.astimezone(callbacks._resolve_org_tz("Asia/Bangkok")).strftime("%Y-%m")
+        fake_redis = FakeAsyncRedis(
+            check_result=["BLOCK", "team_monthly", 104, "team_monthly:100:104"],
+            hashes={
+                "agy:ops:settings": {"default_reset_timezone": "Asia/Bangkok"},
+                "agy:policy:team:team-platform": {"limit_micro_usd": "10000000"},  # $10.00
+            },
+            kv={
+                f"agy:spend:team_monthly:team-platform:{bkk_month}": "10390000",  # $10.39
+            },
+        )
+        cb = callbacks.HierarchicalBudgetCallback()
+        cb._redis = fake_redis
+        cb._lua_sha = "fake-sha"
+        cb._portal_url = "https://ai-portal.corp.internal"
+
+        with self.assertRaises(HTTPException) as cm:
+            await cb.async_pre_call_hook(
+                _make_user_key_dict(), None, {"model": "gemini-4-hydrogen"}, "completion"
+            )
+        exc = cm.exception
+        self.assertEqual(exc.status_code, 429)
+        detail = str(exc.detail)
+        self.assertIn("Team monthly budget", detail)
+        self.assertIn("team_monthly", detail)
+        self.assertIn("&scope=team_monthly", detail)
+        self.assertIn("Asia/Bangkok", detail)
+        self.assertIn("request_id=", detail)
+        self.assertIn("$10.40 / $10.00", detail)
+        self.assertIsNotNone(exc.headers)
+        self.assertGreaterEqual(int(exc.headers["Retry-After"]), 60)
+        self.assertEqual(exc.headers["X-AGY-Triggered-Scope"], "team_monthly")
+        self.assertIn(exc.headers["X-AGY-Request-Id"], detail)
+
+        # OBS-06: Prefer right-most untrusted X-Forwarded-For IP (ignores spoofed leftmost IP)
+        with mock.patch.dict(os.environ, {"CLIENT_IP_HASH_SALT": "custom-prod-salt-xyz"}, clear=False):
+            spoofed = callbacks._extract_client_ip_hash(
+                {"proxy_server_request": {"headers": {"X-Forwarded-For": "1.2.3.4, 198.51.100.77, 10.0.0.1"}}}
+            )
+            clean = callbacks._extract_client_ip_hash(
+                {"proxy_server_request": {"headers": {"X-Forwarded-For": "198.51.100.77, 10.0.0.1"}}}
+            )
+            self.assertEqual(spoofed, clean)
+
+        # OBS-06: Loud startup warning if default salt is used in prod
+        with mock.patch.dict(
+            os.environ, {"K_SERVICE": "agy-gateway", "CLIENT_IP_HASH_SALT": ""}, clear=False
+        ):
+            with self.assertLogs(callbacks.logger, level="WARNING") as warn_cm:
+                warned = callbacks._warn_if_default_ip_salt()
+            self.assertTrue(warned)
+            self.assertTrue(any("CLIENT_IP_HASH_SALT" in m for m in warn_cm.output))
 
 
 if __name__ == "__main__":

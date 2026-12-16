@@ -183,11 +183,14 @@ module "cloud_run" {
   finops_table_fqn                = module.observability.finops_table_fqn
   tool_usage_table_fqn            = module.observability.tool_usage_table_fqn
   soc_audit_table_fqn             = module.observability.soc_audit_table_fqn
+  prompt_audit_retention_days     = var.prompt_audit_retention_days
   idp_provider                    = var.idp_provider
   gcp_directory_customer_id       = var.gcp_directory_customer_id
   oidc_issuer_url                 = var.oidc_issuer_url
   oidc_client_id                  = var.oidc_client_id
   oidc_enforce                    = var.oidc_enforce
+  oidc_service_account_roles      = var.oidc_service_account_roles
+  enable_bootstrap_reset_job      = var.enable_bootstrap_reset_job
   gateway_public_url              = local.effective_gateway_public_url
   control_plane_public_url        = local.effective_control_plane_public_url
   argolis_require_invoker_iam     = var.argolis_require_invoker_iam

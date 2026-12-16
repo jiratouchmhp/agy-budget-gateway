@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AntigravityLogo } from '../components/icons/BrandIcons';
 import type {
+  AuthMode,
+  DeploymentProfile,
   DiscoveredIdpGroup,
   IdpProvider,
   IdpSyncResult,
+  OnboardingCompleteInput,
   OnboardingStatusResponse,
   OnboardingTestBillingResponse,
   OnboardingTestIdpResponse,
+  PrimaryDistributionChannel,
   RolePermissionEntry,
   UnmappedUserPolicy,
   UserRole,
@@ -53,7 +57,9 @@ import {
   syncOnboardingIdpUsers,
   testOnboardingBilling,
   testOnboardingIdp,
+  updateOpsSettings,
   type OnboardingNewTeamInput,
+  type OnboardingSaveIdpInput,
   type OnboardingUserItemInput,
 } from '../api/client';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
@@ -127,8 +133,69 @@ interface UserBudgetLookup {
   dailyUsdLimit: number | null;
 }
 
+interface ExtendedSaveIdpInput extends OnboardingSaveIdpInput {
+  deploymentProfile?: DeploymentProfile;
+  oidcScopes?: string;
+  oidcAcrValues?: string;
+  oidcCitizenIdClaim?: string;
+}
+
+interface ExtendedCompleteInput extends OnboardingCompleteInput {
+  deploymentProfile?: DeploymentProfile;
+  oidcScopes?: string;
+  oidcAcrValues?: string;
+  oidcCitizenIdClaim?: string;
+}
+
 function isStandaloneProvider(provider: IdpProvider): boolean {
   return provider === 'standalone_local' || provider === 'self_serve';
+}
+
+function getIdpIncompatibilityReason(
+  authMode: AuthMode | undefined,
+  providerId: IdpProvider,
+): string | null {
+  if (!authMode || authMode === 'dev_open') return null;
+  if (authMode === 'gcp_identity') {
+    if (providerId === 'gcp_cloud_identity') return null;
+    if (providerId === 'standalone_local') {
+      return 'Disabled under AUTH_MODE=gcp_identity (Cloud Run IAP disables local password login).';
+    }
+    return 'Disabled under AUTH_MODE=gcp_identity — redeploy with AUTH_MODE=oidc_sso for external OIDC.';
+  }
+  if (authMode === 'oidc_sso') {
+    if (providerId === 'standalone_local') {
+      return 'Disabled under AUTH_MODE=oidc_sso — redeploy with AUTH_MODE=local_pilot for local password accounts.';
+    }
+    return null;
+  }
+  if (authMode === 'local_pilot' || authMode === 'self_serve') {
+    if (providerId === 'standalone_local') return null;
+    return `Disabled under AUTH_MODE=${authMode} — redeploy with AUTH_MODE=oidc_sso or gcp_identity to enforce SSO.`;
+  }
+  return null;
+}
+
+function parseStrictBudgetCap(
+  raw: string,
+  fieldLabel: string,
+): { ok: true; value: number } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { ok: false, error: `${fieldLabel} cannot be blank (enter a dollar amount or 0).` };
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) {
+    return { ok: false, error: `${fieldLabel} must be a valid non-negative number.` };
+  }
+  return { ok: true, value: num };
+}
+
+function isExplicitZeroCap(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed === '') return false;
+  const num = Number(trimmed);
+  return Number.isFinite(num) && num === 0;
 }
 
 const STEP_META: Array<{ step: WizardStep; title: string; shortLabel: string; subtitle: string }> = [
@@ -284,7 +351,8 @@ export function OnboardingWizardPage({
   const [stepsCompleted, setStepsCompleted] = useState<Record<string, boolean>>({});
   const [stepError, setStepError] = useState<string | null>(null);
 
-  // Step 1: Connect IdP & Discover Live Groups
+  // Step 1: Deployment Profile, Connect IdP & Discover Live Groups
+  const [deploymentProfile, setDeploymentProfile] = useState<DeploymentProfile>('enterprise');
   const [activeProvider, setActiveProvider] = useState<IdpProvider>('gcp_cloud_identity');
   const [gcpDomain, setGcpDomain] = useState('');
   const [gcpCustomerId, setGcpCustomerId] = useState('');
@@ -295,6 +363,9 @@ export function OnboardingWizardPage({
   const [oidcIssuerUrl, setOidcIssuerUrl] = useState('');
   const [oidcClientId, setOidcClientId] = useState('');
   const [oidcGroupsClaim, setOidcGroupsClaim] = useState('groups');
+  const [oidcScopes, setOidcScopes] = useState('openid email profile');
+  const [oidcAcrValues, setOidcAcrValues] = useState('');
+  const [oidcCitizenIdClaim, setOidcCitizenIdClaim] = useState('');
   const [allowLocalSelfRegistration, setAllowLocalSelfRegistration] = useState(false);
   const [syncIntervalMinutes, setSyncIntervalMinutes] = useState('15');
   const [autoOffboardEnabled, setAutoOffboardEnabled] = useState(true);
@@ -327,6 +398,7 @@ export function OnboardingWizardPage({
   const [billingTestResult, setBillingTestResult] = useState<OnboardingTestBillingResponse | null>(
     null,
   );
+  const [capFieldErrors, setCapFieldErrors] = useState<Record<string, string>>({});
   const [savingStep2, setSavingStep2] = useState(false);
 
   // Step 3: Role Authentication & IdP Group Authorization Mapping
@@ -341,8 +413,8 @@ export function OnboardingWizardPage({
   const [syncingUsers, setSyncingUsers] = useState(false);
   const [syncResult, setSyncResult] = useState<IdpSyncResult | null>(null);
   const [userBudgetsById, setUserBudgetsById] = useState<Record<string, UserBudgetLookup>>({});
-  const [retireBootstrapAdmin, setRetireBootstrapAdmin] = useState(true);
-  const [retireTouched, setRetireTouched] = useState(false);
+  // ONB-01: Always default retireBootstrapAdmin to false so admins never lock themselves out accidentally
+  const [retireBootstrapAdmin, setRetireBootstrapAdmin] = useState(false);
   const [newAdminPassword, setNewAdminPassword] = useState('');
   const [showNewAdminPassword, setShowNewAdminPassword] = useState(false);
   const [pilotUsers, setPilotUsers] = useState<EditablePilotUserRow[]>([]);
@@ -350,7 +422,12 @@ export function OnboardingWizardPage({
   const [completing, setCompleting] = useState(false);
   const [copiedPortalUrl, setCopiedPortalUrl] = useState(false);
   const [copiedCliCmd, setCopiedCliCmd] = useState(false);
-  const [workstationAuthMode, setWorkstationAuthMode] = useState<'mtls' | 'phase1'>('phase1');
+  const [workstationAuthMode, setWorkstationAuthMode] = useState<
+    'zero_exposure' | 'mtls' | 'phase1'
+  >('zero_exposure');
+  const [distributionChannel, setDistributionChannel] = useState<
+    'ide_extension' | 'desktop_installer'
+  >('ide_extension');
   const [installOs, setInstallOs] = useState<'macos' | 'linux' | 'windows'>('macos');
   const [downloadingMdm, setDownloadingMdm] = useState(false);
   // Step 4 scalable paginated users list (handles 1,000+ synced users smoothly)
@@ -441,6 +518,9 @@ export function OnboardingWizardPage({
       setOidcIssuerUrl(res.idpConfig.oidcIssuerUrl ?? '');
       setOidcClientId(res.idpConfig.oidcClientId ?? '');
       setOidcGroupsClaim(res.idpConfig.oidcGroupsClaim || 'groups');
+      setOidcScopes(res.idpConfig.oidcScopes || 'openid email profile');
+      setOidcAcrValues(res.idpConfig.oidcAcrValues ?? '');
+      setOidcCitizenIdClaim(res.idpConfig.oidcCitizenIdClaim ?? '');
       setAllowLocalSelfRegistration(Boolean(res.idpConfig.allowLocalSelfRegistration));
       setUnmappedUserPolicy(res.idpConfig.unmappedUserPolicy ?? 'deny');
       setDefaultTeamId(res.idpConfig.defaultTeamId ?? '');
@@ -497,13 +577,26 @@ export function OnboardingWizardPage({
 
     if (res.opsSettings) {
       setBqBillingExportTable(res.opsSettings.bqBillingExportTable ?? '');
-      setWorkstationAuthMode(
-        res.capabilities?.mtlsEnabled && res.opsSettings.allowPhase1StaticKeys === false
-          ? 'mtls'
-          : res.capabilities?.mtlsEnabled
-            ? 'mtls'
-            : 'phase1',
+      const resolvedProfile: DeploymentProfile =
+        res.opsSettings.deploymentProfile ??
+        res.capabilities?.deploymentProfile ??
+        'enterprise';
+      setDeploymentProfile(resolvedProfile);
+
+      const resolvedDist: PrimaryDistributionChannel =
+        res.opsSettings.primaryDistributionChannel ?? 'ide_extension';
+      setDistributionChannel(
+        resolvedDist === 'desktop_installer' ? 'desktop_installer' : 'ide_extension',
       );
+
+      // ONB-06: Strictly preserve hardened allowPhase1StaticKeys=false when re-opening the wizard!
+      if (resolvedProfile === 'government_citizen') {
+        setWorkstationAuthMode('zero_exposure');
+      } else if (res.opsSettings.allowPhase1StaticKeys === false) {
+        setWorkstationAuthMode(res.capabilities?.mtlsEnabled ? 'mtls' : 'zero_exposure');
+      } else {
+        setWorkstationAuthMode('phase1');
+      }
     }
   }, []);
 
@@ -541,28 +634,12 @@ export function OnboardingWizardPage({
   const rbacMatrix = status?.rolePermissionsMatrix ?? FALLBACK_RBAC_MATRIX;
   const existingUsers = status?.hierarchySummary?.users ?? [];
   const isStandalone = isStandaloneProvider(activeProvider);
-  const isNonIapMode = status?.capabilities?.authMode !== 'gcp_identity';
-  const hasOrgAdmin = useMemo(
-    () => existingUsers.some((u) => u.role === 'org_admin' && u.status === 'active'),
-    [existingUsers],
-  );
-  const hasExternalOrgAdmin = useMemo(
-    () =>
-      existingUsers.some(
-        (u) =>
-          u.role === 'org_admin' &&
-          u.status === 'active' &&
-          !isStandaloneProvider(u.idpProvider),
-      ),
-    [existingUsers],
-  );
-
-  // Default retireBootstrapAdmin to checked once an org_admin exists (unless explicitly toggled by user)
-  useEffect(() => {
-    if (!retireTouched) {
-      setRetireBootstrapAdmin(hasOrgAdmin);
-    }
-  }, [hasOrgAdmin, retireTouched]);
+  const currentAuthMode = status?.capabilities?.authMode;
+  const isNonIapMode = currentAuthMode !== 'gcp_identity';
+  // ONB-01: Only treat SSO Admin as verified when server recorded an actual verified admin SSO login timestamp
+  const verifiedAdminSsoAt = status?.idpConfig?.lastVerifiedAdminSsoAt ?? null;
+  const verifiedAdminSsoEmail = status?.idpConfig?.lastVerifiedAdminSsoEmail ?? null;
+  const hasVerifiedAdminSso = Boolean(verifiedAdminSsoAt && verifiedAdminSsoAt.trim());
 
   const gatewayHost =
     status?.opsSettings?.gatewayPublicHost || 'https://agy-gateway.corp.internal';
@@ -656,13 +733,36 @@ export function OnboardingWizardPage({
     }
   }
 
+  function handleApplyThaiIdOnboardingPreset() {
+    setDeploymentProfile('government_citizen');
+    setOidcScopes('openid pid given_name family_name email');
+    setOidcCitizenIdClaim('pid');
+    setWorkstationAuthMode('zero_exposure');
+    const genericBlocked = getIdpIncompatibilityReason(currentAuthMode, 'generic_oidc');
+    if (!genericBlocked) {
+      setActiveProvider('generic_oidc');
+    }
+    pushToast({
+      variant: 'success',
+      title: 'Applied Government / Citizen (ThaID) preset',
+      description:
+        'Populated OIDC scopes ("openid pid given_name family_name email") and citizen ID claim ("pid"), and disabled Phase 1 static keys.',
+    });
+  }
+
   async function handleSaveStep1(e: React.FormEvent) {
     e.preventDefault();
     setStepError(null);
+    const incompat = getIdpIncompatibilityReason(currentAuthMode, activeProvider);
+    if (incompat) {
+      setStepError(incompat);
+      return;
+    }
     setSavingStep1(true);
     try {
-      const res = await saveOnboardingIdp({
+      const payload: ExtendedSaveIdpInput = {
         activeProvider,
+        deploymentProfile,
         entraTenantId: entraTenantId.trim(),
         entraClientId: entraClientId.trim(),
         entraIssuerUrl: entraIssuerUrl.trim(),
@@ -672,13 +772,17 @@ export function OnboardingWizardPage({
         oidcIssuerUrl: oidcIssuerUrl.trim(),
         oidcClientId: oidcClientId.trim(),
         oidcGroupsClaim: oidcGroupsClaim.trim() || 'groups',
+        oidcScopes: oidcScopes.trim() || 'openid email profile',
+        oidcAcrValues: oidcAcrValues.trim(),
+        oidcCitizenIdClaim: oidcCitizenIdClaim.trim(),
         allowLocalSelfRegistration,
         syncIntervalMinutes: Math.max(
           5,
           Math.min(1440, Math.round(Number(syncIntervalMinutes) || 15)),
         ),
         autoOffboardEnabled,
-      });
+      };
+      const res = await saveOnboardingIdp(payload);
       setStepsCompleted(res.onboardingState.stepsCompleted);
       pushToast({
         variant: 'success',
@@ -707,11 +811,17 @@ export function OnboardingWizardPage({
       setStepError('Select a parent Business Unit for the new team.');
       return;
     }
-    const limitNum = Number(newTeamLimit);
-    if (!Number.isFinite(limitNum) || limitNum < 0) {
-      setStepError('New team monthly USD cap must be a valid non-negative number.');
+    const parsedLimit = parseStrictBudgetCap(newTeamLimit, 'New team monthly cap');
+    if (!parsedLimit.ok) {
+      setCapFieldErrors((prev) => ({ ...prev, newTeamLimit: parsedLimit.error }));
+      setStepError(parsedLimit.error);
       return;
     }
+    setCapFieldErrors((prev) => {
+      const next = { ...prev };
+      delete next.newTeamLimit;
+      return next;
+    });
     const buName = buRows.find((b) => b.buId === targetBuId)?.name ?? targetBuId;
     setPendingNewTeams((prev) => [
       ...prev,
@@ -721,7 +831,7 @@ export function OnboardingWizardPage({
         buName,
         name: trimmedName,
         managerEmail: newTeamManagerEmail.trim(),
-        monthlyUsdLimit: String(limitNum),
+        monthlyUsdLimit: String(parsedLimit.value),
       },
     ]);
     setNewTeamName('');
@@ -763,6 +873,7 @@ export function OnboardingWizardPage({
   async function handleSaveStep2(e: React.FormEvent) {
     e.preventDefault();
     setStepError(null);
+    const nextCapErrors: Record<string, string> = {};
 
     const a1 = Math.round(Number(alertPct1));
     const a2 = Math.round(Number(alertPct2));
@@ -770,6 +881,10 @@ export function OnboardingWizardPage({
     const hs = Math.round(Number(hardStopPct));
 
     if (
+      alertPct1.trim() === '' ||
+      alertPct2.trim() === '' ||
+      downgradePct.trim() === '' ||
+      hardStopPct.trim() === '' ||
       !Number.isFinite(a1) ||
       !Number.isFinite(a2) ||
       !Number.isFinite(dg) ||
@@ -784,19 +899,57 @@ export function OnboardingWizardPage({
       return;
     }
 
-    const orgLimitNum = Number(orgMonthlyUsdLimit);
-    if (!Number.isFinite(orgLimitNum) || orgLimitNum < 0) {
-      setStepError('Organization monthly USD cap must be a valid non-negative number.');
-      return;
+    // ONB-05: Strict validation on ALL cap fields — never coerce blank or NaN to $0 hard stop!
+    const orgCap = parseStrictBudgetCap(orgMonthlyUsdLimit, 'Organization monthly cap');
+    if (!orgCap.ok) {
+      nextCapErrors.org = orgCap.error;
     }
 
-    // Build newTeams payload (including any filled inline draft row so user work is never lost)
-    const newTeamsPayload: OnboardingNewTeamInput[] = pendingNewTeams.map((t) => ({
-      buId: t.buId,
-      name: t.name,
-      ...(t.managerEmail ? { managerEmail: t.managerEmail } : {}),
-      monthlyUsdLimit: Math.max(0, Number(t.monthlyUsdLimit) || 0),
-    }));
+    const parsedBus: Array<{ buId: string; name?: string; monthlyUsdLimit: number }> = [];
+    for (const b of buRows) {
+      const res = parseStrictBudgetCap(b.monthlyUsdLimit, `BU "${b.name || b.buId}" monthly cap`);
+      if (!res.ok) {
+        nextCapErrors[`bu:${b.buId}`] = res.error;
+      } else {
+        parsedBus.push({
+          buId: b.buId,
+          name: b.name.trim() || undefined,
+          monthlyUsdLimit: res.value,
+        });
+      }
+    }
+
+    const parsedTeams: Array<{ teamId: string; name?: string; monthlyUsdLimit: number }> = [];
+    for (const t of teamRows) {
+      const res = parseStrictBudgetCap(
+        t.monthlyUsdLimit,
+        `Team "${t.name || t.teamId}" monthly cap`,
+      );
+      if (!res.ok) {
+        nextCapErrors[`team:${t.teamId}`] = res.error;
+      } else {
+        parsedTeams.push({
+          teamId: t.teamId,
+          name: t.name.trim() || undefined,
+          monthlyUsdLimit: res.value,
+        });
+      }
+    }
+
+    const newTeamsPayload: OnboardingNewTeamInput[] = [];
+    for (const nt of pendingNewTeams) {
+      const res = parseStrictBudgetCap(nt.monthlyUsdLimit, `New team "${nt.name}" monthly cap`);
+      if (!res.ok) {
+        nextCapErrors[`newTeam:${nt.localId}`] = res.error;
+      } else {
+        newTeamsPayload.push({
+          buId: nt.buId,
+          name: nt.name,
+          ...(nt.managerEmail ? { managerEmail: nt.managerEmail } : {}),
+          monthlyUsdLimit: res.value,
+        });
+      }
+    }
 
     if (showAddTeamForm && newTeamName.trim().length > 0) {
       if (newTeamName.trim().length < 2) {
@@ -808,12 +961,24 @@ export function OnboardingWizardPage({
         setStepError('Select a parent Business Unit for the new team.');
         return;
       }
-      newTeamsPayload.push({
-        buId: draftBuId,
-        name: newTeamName.trim(),
-        ...(newTeamManagerEmail.trim() ? { managerEmail: newTeamManagerEmail.trim() } : {}),
-        monthlyUsdLimit: Math.max(0, Number(newTeamLimit) || 0),
-      });
+      const draftCap = parseStrictBudgetCap(newTeamLimit, 'New team monthly cap');
+      if (!draftCap.ok) {
+        nextCapErrors.newTeamLimit = draftCap.error;
+      } else {
+        newTeamsPayload.push({
+          buId: draftBuId,
+          name: newTeamName.trim(),
+          ...(newTeamManagerEmail.trim() ? { managerEmail: newTeamManagerEmail.trim() } : {}),
+          monthlyUsdLimit: draftCap.value,
+        });
+      }
+    }
+
+    setCapFieldErrors(nextCapErrors);
+    const firstCapError = Object.values(nextCapErrors)[0];
+    if (firstCapError || !orgCap.ok) {
+      setStepError(firstCapError ?? 'Fix blank or invalid budget cap fields highlighted below.');
+      return;
     }
 
     setSavingStep2(true);
@@ -822,17 +987,9 @@ export function OnboardingWizardPage({
         orgId: orgId || undefined,
         orgName: orgName.trim() || undefined,
         orgCostCenter: orgCostCenter.trim() || null,
-        orgMonthlyUsdLimit: orgLimitNum,
-        businessUnits: buRows.map((b) => ({
-          buId: b.buId,
-          name: b.name.trim() || undefined,
-          monthlyUsdLimit: Math.max(0, Number(b.monthlyUsdLimit) || 0),
-        })),
-        teams: teamRows.map((t) => ({
-          teamId: t.teamId,
-          name: t.name.trim() || undefined,
-          monthlyUsdLimit: Math.max(0, Number(t.monthlyUsdLimit) || 0),
-        })),
+        orgMonthlyUsdLimit: orgCap.value,
+        businessUnits: parsedBus,
+        teams: parsedTeams,
         ...(newTeamsPayload.length > 0 ? { newTeams: newTeamsPayload } : {}),
         alertPct1: a1,
         alertPct2: a2,
@@ -1164,24 +1321,44 @@ export function OnboardingWizardPage({
       return;
     }
 
+    const effectiveAllowPhase1 =
+      deploymentProfile === 'government_citizen' ? false : workstationAuthMode === 'phase1';
+
     setCompleting(true);
     try {
       if (payload.length > 0) {
         await saveOnboardingUsers({ users: payload });
         setPilotUsers([]);
       }
-      await completeOnboarding({
-        allowPhase1StaticKeys: workstationAuthMode === 'phase1',
+
+      await updateOpsSettings({
+        primaryDistributionChannel: distributionChannel,
+        deploymentProfile,
+      });
+
+      const completePayload: ExtendedCompleteInput = {
+        allowPhase1StaticKeys: effectiveAllowPhase1,
+        deploymentProfile,
+        ...(activeProvider === 'generic_oidc'
+          ? {
+              oidcScopes: oidcScopes.trim() || 'openid email profile',
+              oidcAcrValues: oidcAcrValues.trim(),
+              oidcCitizenIdClaim: oidcCitizenIdClaim.trim(),
+            }
+          : {}),
         ...(!isStandalone && isNonIapMode ? { retireBootstrapAdmin } : {}),
         ...(isStandalone && newAdminPassword ? { newAdminPassword } : {}),
-      });
+      };
+      await completeOnboarding(completePayload);
+
       pushToast({
         variant: 'success',
         title: 'Platform activated',
-        description:
-          workstationAuthMode === 'mtls'
-            ? 'Onboarding complete — hardened for corporate mTLS workstation certificates (Phase 1 keys closed).'
-            : 'Onboarding complete — Phase 1 Testing Keys open for pilot laptops (close anytime in Gateway → Guardrails & MDM).',
+        description: effectiveAllowPhase1
+          ? 'Onboarding complete — Phase 1 Testing Keys open for pilot laptops (close anytime in Gateway → Guardrails & MDM).'
+          : workstationAuthMode === 'mtls'
+            ? 'Onboarding complete — hardened for corporate mTLS workstation certificates (Phase 1 static keys closed).'
+            : 'Onboarding complete — hardened for Zero-Key-Exposure hardware-bound sign-in (Phase 1 static keys closed).',
       });
       await onCompleted();
     } catch (err) {
@@ -1343,15 +1520,96 @@ export function OnboardingWizardPage({
                 className="space-y-5"
               >
                 <section className="ledger-surface space-y-5 p-5">
+                  {/* ONB-07: Deployment Profile Selector (Enterprise vs Government / Citizen ThaID) */}
+                  <div>
+                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-semibold tracking-wide text-ink-secondary uppercase">
+                        Deployment Profile
+                      </p>
+                      <button
+                        type="button"
+                        id="btn-onboarding-thaid-preset"
+                        data-testid="btn-onboarding-thaid-preset"
+                        onClick={handleApplyThaiIdOnboardingPreset}
+                        className="inline-flex items-center gap-1 rounded-md border border-accent-border bg-accent-subtle/70 px-2.5 py-1 text-[11px] font-medium text-blue-5 transition-colors hover:bg-blue-1"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        Apply ThaID OIDC Preset
+                      </button>
+                    </div>
+                    <div
+                      role="radiogroup"
+                      aria-label="Deployment profile selection"
+                      className="grid grid-cols-1 gap-3 md:grid-cols-2"
+                    >
+                      <button
+                        type="button"
+                        id="onboarding-profile-enterprise"
+                        data-testid="onboarding-profile-enterprise"
+                        onClick={() => setDeploymentProfile('enterprise')}
+                        className={`rounded-lg border p-4 text-left transition-colors ${
+                          deploymentProfile === 'enterprise'
+                            ? 'border-accent bg-accent-subtle/60 ring-1 ring-accent/30'
+                            : 'border-border bg-surface hover:bg-surface-hover'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13.5px] font-semibold text-ink-primary">
+                            Enterprise Organization
+                          </span>
+                          <StatusTag
+                            label="ENTERPRISE"
+                            tone={deploymentProfile === 'enterprise' ? 'healthy' : 'neutral'}
+                            mono
+                          />
+                        </div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                          Corporate engineering teams using Workspace, Entra ID, or enterprise OIDC
+                          with Org / BU / Team budgets and MDM support.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        id="onboarding-profile-gov-citizen"
+                        data-testid="onboarding-profile-gov-citizen"
+                        onClick={handleApplyThaiIdOnboardingPreset}
+                        className={`rounded-lg border p-4 text-left transition-colors ${
+                          deploymentProfile === 'government_citizen'
+                            ? 'border-accent bg-accent-subtle/60 ring-1 ring-accent/30'
+                            : 'border-border bg-surface hover:bg-surface-hover'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13.5px] font-semibold text-ink-primary">
+                            Government / Citizen (ThaID)
+                          </span>
+                          <StatusTag
+                            label="THAID · ZERO STATIC KEY"
+                            tone={
+                              deploymentProfile === 'government_citizen' ? 'healthy' : 'neutral'
+                            }
+                            mono
+                          />
+                        </div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                          National digital ID (DOPA ThaID / DGA) preset with PDPA-safe{' '}
+                          <code className="font-mono-tabular">pid</code> deduplication and Phase 1
+                          static keys permanently closed.
+                        </p>
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="rounded-md border border-accent-border bg-accent-subtle/65 px-3.5 py-2.5 text-xs leading-relaxed text-ink-secondary">
                     <strong className="font-semibold text-ink-primary">
                       Enterprise Gateway Auth (No GCP WIF Pool Required):
                     </strong>{' '}
                     Whether your organization uses Google Cloud Identity / Workspace or BYOID
-                    (Microsoft Entra ID, Okta, Ping), developers sign in to{' '}
+                    (Microsoft Entra ID, Okta, ThaID), users sign in to{' '}
                     <strong className="font-semibold text-ink-primary">this Control Plane</strong>{' '}
                     and Antigravity connects straight to the Gateway — no Google Cloud Workforce
-                    Identity Federation (WIF) pool and no per-developer{' '}
+                    Identity Federation (WIF) pool and no per-user{' '}
                     <code className="font-mono-tabular">roles/aiplatform.user</code> IAM grants are
                     needed.
                   </div>
@@ -1380,9 +1638,9 @@ export function OnboardingWizardPage({
                           },
                           {
                             id: 'generic_oidc' as IdpProvider,
-                            title: 'Generic OIDC',
-                            badge: 'Okta / Ping / Keycloak / Auth0',
-                            desc: 'Standards-compliant OIDC Authorization Code + PKCE with live group-claim authorization.',
+                            title: 'Generic OIDC (ThaID / Okta / Ping)',
+                            badge: 'OIDC PKCE + Claims',
+                            desc: 'Standards-compliant OIDC Authorization Code + PKCE with group and national ID claim support.',
                           },
                           {
                             id: 'standalone_local' as IdpProvider,
@@ -1396,20 +1654,27 @@ export function OnboardingWizardPage({
                           opt.id === 'standalone_local'
                             ? isStandaloneProvider(activeProvider)
                             : activeProvider === opt.id;
+                        const incompatReason = getIdpIncompatibilityReason(currentAuthMode, opt.id);
+                        const isDisabled = Boolean(incompatReason);
                         return (
                           <button
                             key={opt.id}
                             type="button"
                             id={`onboarding-provider-${opt.id}`}
                             data-testid={`onboarding-provider-${opt.id}`}
+                            disabled={isDisabled}
+                            aria-disabled={isDisabled}
                             onClick={() => {
+                              if (isDisabled) return;
                               setActiveProvider(opt.id);
                               setIdpTestResult(null);
                             }}
                             className={`rounded-lg border p-4 text-left transition-colors ${
-                              selected
-                                ? 'border-accent bg-accent-subtle/60 ring-1 ring-accent/30'
-                                : 'border-border bg-surface hover:bg-surface-hover'
+                              isDisabled
+                                ? 'cursor-not-allowed border-border bg-surface-subtle/50 opacity-60'
+                                : selected
+                                  ? 'border-accent bg-accent-subtle/60 ring-1 ring-accent/30'
+                                  : 'border-border bg-surface hover:bg-surface-hover'
                             }`}
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1417,14 +1682,22 @@ export function OnboardingWizardPage({
                                 {opt.title}
                               </span>
                               <StatusTag
-                                label={opt.badge}
-                                tone={selected ? 'healthy' : 'neutral'}
+                                label={isDisabled ? 'INCOMPATIBLE' : opt.badge}
+                                tone={isDisabled ? 'neutral' : selected ? 'healthy' : 'neutral'}
                                 mono
                               />
                             </div>
                             <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
                               {opt.desc}
                             </p>
+                            {incompatReason ? (
+                              <p
+                                data-testid={`onboarding-provider-disabled-${opt.id}`}
+                                className="mt-2 text-[11px] font-medium text-status-alert"
+                              >
+                                {incompatReason}
+                              </p>
+                            ) : null}
                           </button>
                         );
                       })}
@@ -1708,6 +1981,50 @@ export function OnboardingWizardPage({
                             className="ledger-input font-mono-tabular"
                           />
                           <p className="ledger-hint">JWT or userinfo claim carrying user group arrays.</p>
+                        </div>
+                        <div>
+                          <label htmlFor="onboarding-oidc-scopes" className="ledger-label">
+                            OIDC Scopes
+                          </label>
+                          <input
+                            id="onboarding-oidc-scopes"
+                            data-testid="onboarding-oidc-scopes"
+                            type="text"
+                            placeholder="openid pid given_name family_name email"
+                            value={oidcScopes}
+                            onChange={(e) => setOidcScopes(e.target.value)}
+                            className="ledger-input font-mono-tabular"
+                          />
+                          <p className="ledger-hint">Space-separated OIDC scopes requested during login.</p>
+                        </div>
+                        <div>
+                          <label htmlFor="onboarding-oidc-citizen-claim" className="ledger-label">
+                            Citizen ID Claim (Optional · ThaID)
+                          </label>
+                          <input
+                            id="onboarding-oidc-citizen-claim"
+                            data-testid="onboarding-oidc-citizen-claim"
+                            type="text"
+                            placeholder="pid"
+                            value={oidcCitizenIdClaim}
+                            onChange={(e) => setOidcCitizenIdClaim(e.target.value)}
+                            className="ledger-input font-mono-tabular"
+                          />
+                          <p className="ledger-hint">Hashed via HMAC-SHA256 for 1-citizen = 1-grant deduplication.</p>
+                        </div>
+                        <div className="md:col-span-2">
+                          <label htmlFor="onboarding-oidc-acr" className="ledger-label">
+                            ACR Values (Optional · IAL Level)
+                          </label>
+                          <input
+                            id="onboarding-oidc-acr"
+                            data-testid="onboarding-oidc-acr"
+                            type="text"
+                            placeholder="e.g. ial2.3"
+                            value={oidcAcrValues}
+                            onChange={(e) => setOidcAcrValues(e.target.value)}
+                            className="ledger-input font-mono-tabular"
+                          />
                         </div>
                       </div>
 
@@ -2018,12 +2335,38 @@ export function OnboardingWizardPage({
                         type="number"
                         min="0"
                         step="50"
-                        required
                         value={orgMonthlyUsdLimit}
-                        onChange={(e) => setOrgMonthlyUsdLimit(e.target.value)}
-                        className="ledger-input font-mono-tabular"
+                        onChange={(e) => {
+                          setOrgMonthlyUsdLimit(e.target.value);
+                          setCapFieldErrors((prev) => {
+                            if (!prev.org) return prev;
+                            const next = { ...prev };
+                            delete next.org;
+                            return next;
+                          });
+                        }}
+                        className={`ledger-input font-mono-tabular ${
+                          capFieldErrors.org ? 'border-status-blocked' : ''
+                        }`}
                       />
-                      <p className="ledger-hint">Top-level monthly spend ceiling synced to Redis.</p>
+                      {capFieldErrors.org ? (
+                        <p
+                          role="alert"
+                          data-testid="onboarding-org-limit-error"
+                          className="mt-1 text-[11px] font-medium text-status-blocked"
+                        >
+                          {capFieldErrors.org}
+                        </p>
+                      ) : isExplicitZeroCap(orgMonthlyUsdLimit) ? (
+                        <p
+                          data-testid="onboarding-org-limit-zero-warn"
+                          className="mt-1 text-[11px] font-medium text-status-alert"
+                        >
+                          Warning: $0 blocks all usage (hard stop).
+                        </p>
+                      ) : (
+                        <p className="ledger-hint">Top-level monthly spend ceiling synced to Redis.</p>
+                      )}
                     </div>
                   </div>
 
@@ -2040,54 +2383,79 @@ export function OnboardingWizardPage({
                         </span>
                       </div>
                       <div className="space-y-2.5">
-                        {buRows.map((bu) => (
-                          <div
-                            key={bu.buId}
-                            className="grid grid-cols-12 items-center gap-2 rounded-md border border-border bg-surface p-2.5"
-                          >
-                            <div className="col-span-7">
-                              <input
-                                type="text"
-                                aria-label={`Business unit name for ${bu.buId}`}
-                                value={bu.name}
-                                onChange={(e) =>
-                                  setBuRows((prev) =>
-                                    prev.map((item) =>
-                                      item.buId === bu.buId
-                                        ? { ...item, name: e.target.value }
-                                        : item,
-                                    ),
-                                  )
-                                }
-                                className="ledger-input py-1 text-xs"
-                              />
-                            </div>
-                            <div className="col-span-5">
-                              <div className="relative">
-                                <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono-tabular text-xs text-ink-muted">
-                                  $
-                                </span>
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="50"
-                                  aria-label={`Monthly cap for ${bu.name}`}
-                                  value={bu.monthlyUsdLimit}
-                                  onChange={(e) =>
-                                    setBuRows((prev) =>
-                                      prev.map((item) =>
-                                        item.buId === bu.buId
-                                          ? { ...item, monthlyUsdLimit: e.target.value }
-                                          : item,
-                                      ),
-                                    )
-                                  }
-                                  className="ledger-input py-1 pl-6 font-mono-tabular text-xs"
-                                />
+                        {buRows.map((bu) => {
+                          const errKey = `bu:${bu.buId}`;
+                          const buErr = capFieldErrors[errKey];
+                          const buZero = !buErr && isExplicitZeroCap(bu.monthlyUsdLimit);
+                          return (
+                            <div
+                              key={bu.buId}
+                              className="space-y-1.5 rounded-md border border-border bg-surface p-2.5"
+                            >
+                              <div className="grid grid-cols-12 items-center gap-2">
+                                <div className="col-span-7">
+                                  <input
+                                    type="text"
+                                    aria-label={`Business unit name for ${bu.buId}`}
+                                    value={bu.name}
+                                    onChange={(e) =>
+                                      setBuRows((prev) =>
+                                        prev.map((item) =>
+                                          item.buId === bu.buId
+                                            ? { ...item, name: e.target.value }
+                                            : item,
+                                        ),
+                                      )
+                                    }
+                                    className="ledger-input py-1 text-xs"
+                                  />
+                                </div>
+                                <div className="col-span-5">
+                                  <div className="relative">
+                                    <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono-tabular text-xs text-ink-muted">
+                                      $
+                                    </span>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="50"
+                                      aria-label={`Monthly cap for ${bu.name}`}
+                                      value={bu.monthlyUsdLimit}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setBuRows((prev) =>
+                                          prev.map((item) =>
+                                            item.buId === bu.buId
+                                              ? { ...item, monthlyUsdLimit: val }
+                                              : item,
+                                          ),
+                                        );
+                                        setCapFieldErrors((prev) => {
+                                          if (!prev[errKey]) return prev;
+                                          const next = { ...prev };
+                                          delete next[errKey];
+                                          return next;
+                                        });
+                                      }}
+                                      className={`ledger-input py-1 pl-6 font-mono-tabular text-xs ${
+                                        buErr ? 'border-status-blocked' : ''
+                                      }`}
+                                    />
+                                  </div>
+                                </div>
                               </div>
+                              {buErr ? (
+                                <p role="alert" className="text-[11px] font-medium text-status-blocked">
+                                  {buErr}
+                                </p>
+                              ) : buZero ? (
+                                <p className="text-[11px] font-medium text-status-alert">
+                                  Warning: $0 blocks all usage for this BU.
+                                </p>
+                              ) : null}
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
 
@@ -2110,57 +2478,82 @@ export function OnboardingWizardPage({
                       </div>
 
                       <div className="space-y-2.5">
-                        {teamRows.map((team) => (
-                          <div
-                            key={team.teamId}
-                            className="grid grid-cols-12 items-center gap-2 rounded-md border border-border bg-surface p-2.5"
-                          >
-                            <div className="col-span-7">
-                              <input
-                                type="text"
-                                aria-label={`Team name for ${team.teamId}`}
-                                value={team.name}
-                                onChange={(e) =>
-                                  setTeamRows((prev) =>
-                                    prev.map((item) =>
-                                      item.teamId === team.teamId
-                                        ? { ...item, name: e.target.value }
-                                        : item,
-                                    ),
-                                  )
-                                }
-                                className="ledger-input py-1 text-xs"
-                              />
-                              <p className="mt-0.5 px-0.5 text-[10.5px] text-ink-muted">
-                                BU: {team.buName}
-                              </p>
-                            </div>
-                            <div className="col-span-5">
-                              <div className="relative">
-                                <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono-tabular text-xs text-ink-muted">
-                                  $
-                                </span>
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="25"
-                                  aria-label={`Monthly cap for ${team.name}`}
-                                  value={team.monthlyUsdLimit}
-                                  onChange={(e) =>
-                                    setTeamRows((prev) =>
-                                      prev.map((item) =>
-                                        item.teamId === team.teamId
-                                          ? { ...item, monthlyUsdLimit: e.target.value }
-                                          : item,
-                                      ),
-                                    )
-                                  }
-                                  className="ledger-input py-1 pl-6 font-mono-tabular text-xs"
-                                />
+                        {teamRows.map((team) => {
+                          const errKey = `team:${team.teamId}`;
+                          const teamErr = capFieldErrors[errKey];
+                          const teamZero = !teamErr && isExplicitZeroCap(team.monthlyUsdLimit);
+                          return (
+                            <div
+                              key={team.teamId}
+                              className="space-y-1.5 rounded-md border border-border bg-surface p-2.5"
+                            >
+                              <div className="grid grid-cols-12 items-center gap-2">
+                                <div className="col-span-7">
+                                  <input
+                                    type="text"
+                                    aria-label={`Team name for ${team.teamId}`}
+                                    value={team.name}
+                                    onChange={(e) =>
+                                      setTeamRows((prev) =>
+                                        prev.map((item) =>
+                                          item.teamId === team.teamId
+                                            ? { ...item, name: e.target.value }
+                                            : item,
+                                        ),
+                                      )
+                                    }
+                                    className="ledger-input py-1 text-xs"
+                                  />
+                                  <p className="mt-0.5 px-0.5 text-[10.5px] text-ink-muted">
+                                    BU: {team.buName}
+                                  </p>
+                                </div>
+                                <div className="col-span-5">
+                                  <div className="relative">
+                                    <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono-tabular text-xs text-ink-muted">
+                                      $
+                                    </span>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="25"
+                                      aria-label={`Monthly cap for ${team.name}`}
+                                      value={team.monthlyUsdLimit}
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setTeamRows((prev) =>
+                                          prev.map((item) =>
+                                            item.teamId === team.teamId
+                                              ? { ...item, monthlyUsdLimit: val }
+                                              : item,
+                                          ),
+                                        );
+                                        setCapFieldErrors((prev) => {
+                                          if (!prev[errKey]) return prev;
+                                          const next = { ...prev };
+                                          delete next[errKey];
+                                          return next;
+                                        });
+                                      }}
+                                      className={`ledger-input py-1 pl-6 font-mono-tabular text-xs ${
+                                        teamErr ? 'border-status-blocked' : ''
+                                      }`}
+                                    />
+                                  </div>
+                                </div>
                               </div>
+                              {teamErr ? (
+                                <p role="alert" className="text-[11px] font-medium text-status-blocked">
+                                  {teamErr}
+                                </p>
+                              ) : teamZero ? (
+                                <p className="text-[11px] font-medium text-status-alert">
+                                  Warning: $0 blocks all usage for this team.
+                                </p>
+                              ) : null}
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
 
                         {/* Newly queued teams pending Step 2 save */}
                         {pendingNewTeams.map((nt) => (
@@ -2250,9 +2643,28 @@ export function OnboardingWizardPage({
                                   min="0"
                                   step="50"
                                   value={newTeamLimit}
-                                  onChange={(e) => setNewTeamLimit(e.target.value)}
-                                  className="ledger-input font-mono-tabular"
+                                  onChange={(e) => {
+                                    setNewTeamLimit(e.target.value);
+                                    setCapFieldErrors((prev) => {
+                                      if (!prev.newTeamLimit) return prev;
+                                      const next = { ...prev };
+                                      delete next.newTeamLimit;
+                                      return next;
+                                    });
+                                  }}
+                                  className={`ledger-input font-mono-tabular ${
+                                    capFieldErrors.newTeamLimit ? 'border-status-blocked' : ''
+                                  }`}
                                 />
+                                {capFieldErrors.newTeamLimit ? (
+                                  <p role="alert" className="mt-1 text-[11px] font-medium text-status-blocked">
+                                    {capFieldErrors.newTeamLimit}
+                                  </p>
+                                ) : isExplicitZeroCap(newTeamLimit) ? (
+                                  <p className="mt-1 text-[11px] font-medium text-status-alert">
+                                    Warning: $0 blocks all usage.
+                                  </p>
+                                ) : null}
                               </div>
                               <div>
                                 <label htmlFor="onboarding-new-team-manager" className="ledger-label">
@@ -3311,22 +3723,24 @@ export function OnboardingWizardPage({
                   ) : null}
                 </section>
 
-                {/* One-Time Bootstrap Admin Handoff (Non-IAP External IdP Modes) */}
+                {/* ONB-01: Safe Bootstrap Admin Handoff (defaults unchecked; Verified badge ONLY when lastVerifiedAdminSsoAt is set) */}
                 {!isStandalone && isNonIapMode ? (
                   <section
                     data-testid="onboarding-bootstrap-handoff"
                     className="ledger-surface border-accent-border bg-accent-subtle/45 p-5"
                   >
-                    <label className="flex cursor-pointer items-start gap-3">
+                    <label
+                      className={`flex items-start gap-3 ${
+                        hasVerifiedAdminSso ? 'cursor-pointer' : 'cursor-not-allowed opacity-85'
+                      }`}
+                    >
                       <input
                         id="onboarding-retire-bootstrap"
                         data-testid="onboarding-retire-bootstrap"
                         type="checkbox"
+                        disabled={!hasVerifiedAdminSso}
                         checked={retireBootstrapAdmin}
-                        onChange={(e) => {
-                          setRetireTouched(true);
-                          setRetireBootstrapAdmin(e.target.checked);
-                        }}
+                        onChange={(e) => setRetireBootstrapAdmin(e.target.checked)}
                         className="mt-0.5 h-4 w-4 accent-plot"
                       />
                       <div className="space-y-1">
@@ -3334,17 +3748,37 @@ export function OnboardingWizardPage({
                           <span className="text-[13px] font-semibold text-ink-primary">
                             Retire temporary bootstrap password upon activation
                           </span>
-                          <StatusTag
-                            label={hasExternalOrgAdmin ? 'SSO ADMIN VERIFIED' : 'ONE-TIME HANDOFF'}
-                            tone={hasExternalOrgAdmin ? 'healthy' : 'cobalt'}
-                            mono
-                          />
+                          {hasVerifiedAdminSso ? (
+                            <StatusTag
+                              label="SSO ADMIN VERIFIED"
+                              tone="healthy"
+                              mono
+                            />
+                          ) : (
+                            <StatusTag
+                              label="SSO LOGIN NOT YET VERIFIED"
+                              tone="alert"
+                              mono
+                            />
+                          )}
                         </div>
+                        {hasVerifiedAdminSso ? (
+                          <p
+                            data-testid="onboarding-sso-verified-meta"
+                            className="font-mono-tabular text-[11.5px] font-medium text-status-healthy"
+                          >
+                            Verified by {verifiedAdminSsoEmail || 'org_admin'} on{' '}
+                            {formatDateTime(verifiedAdminSsoAt)}
+                          </p>
+                        ) : (
+                          <p className="text-[11.5px] font-medium text-status-alert">
+                            Complete one verified SSO sign-in as an org_admin first before retiring
+                            the bootstrap password.
+                          </p>
+                        )}
                         <p className="text-xs leading-relaxed text-ink-secondary">
-                          Disables local email/password login and enforces pure{' '}
-                          {formatIdpProviderLabel(activeProvider)} SSO once activated. Uncheck to
-                          retain break-glass admin recovery on the login screen until SSO sign-in is
-                          verified.
+                          Leaves break-glass admin recovery enabled by default until you explicitly
+                          confirm {formatIdpProviderLabel(activeProvider)} SSO admin access.
                         </p>
                       </div>
                     </label>
@@ -3705,7 +4139,7 @@ export function OnboardingWizardPage({
                   </section>
                 )}
 
-                {/* Workstation Authentication Mode & Turnkey 1-Command Installer Kit */}
+                {/* Primary Distribution Channel + Workstation Auth Policy (ONB-06) */}
                 <section
                   data-testid="onboarding-workstation-kit"
                   className="ledger-surface space-y-5 p-5"
@@ -3715,80 +4149,186 @@ export function OnboardingWizardPage({
                       <div className="flex items-center gap-2">
                         <ShieldCheck className="h-4 w-4 text-accent" />
                         <h3 className="text-[14.5px] font-semibold text-ink-primary">
-                          Workstation Auth Mode &amp; 1-Command Install Kit
+                          Distribution Channel &amp; Workstation Access Policy
                         </h3>
                       </div>
                       <p className="mt-0.5 text-xs text-ink-secondary">
-                        Choose how developer laptops connect. You can pilot with Phase 1 keys today
-                        and close Phase 1 with one click in <strong>Gateway → Guardrails &amp; MDM</strong>{' '}
-                        once corporate mTLS certs are pushed.
+                        Choose the primary client channel shown in My Workspace and confirm whether
+                        legacy Phase 1 static keys remain closed or open for pilot testing.
                       </p>
                     </div>
                     <StatusTag
                       label={
-                        workstationAuthMode === 'mtls'
-                          ? 'PRODUCTION · MTLS CERT'
-                          : 'PILOT · PHASE 1 TESTING'
+                        deploymentProfile === 'government_citizen' ||
+                        workstationAuthMode === 'zero_exposure'
+                          ? 'ZERO-KEY HARDWARE BOUND'
+                          : workstationAuthMode === 'mtls'
+                            ? 'PRODUCTION · MTLS CERT'
+                            : 'PILOT · PHASE 1 TESTING'
                       }
-                      tone={workstationAuthMode === 'mtls' ? 'healthy' : 'alert'}
+                      tone={workstationAuthMode === 'phase1' ? 'alert' : 'healthy'}
                       mono
                     />
                   </div>
 
-                  {/* 2-Card Auth Mode Selector */}
-                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                    <button
-                      type="button"
-                      id="onboarding-auth-mtls"
-                      data-testid="onboarding-auth-mtls"
-                      onClick={() => setWorkstationAuthMode('mtls')}
-                      className={`rounded-xl border p-4 text-left transition-colors ${
-                        workstationAuthMode === 'mtls'
-                          ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
-                          : 'border-border bg-surface hover:bg-surface-hover'
-                      }`}
+                  {/* Calm Distribution Channel Selector (IDE Extension / Desktop Installer) */}
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold tracking-wide text-ink-secondary uppercase">
+                      Primary Distribution Channel
+                    </p>
+                    <div
+                      role="radiogroup"
+                      aria-label="Primary distribution channel"
+                      className="grid grid-cols-1 gap-3 md:grid-cols-2"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[13.5px] font-semibold text-ink-primary">
-                          Corporate mTLS Certificate
-                        </span>
-                        <span className="rounded-md bg-positive-soft px-2 py-0.5 text-[10.5px] font-semibold text-positive">
-                          {status?.capabilities?.mtlsEnabled
-                            ? 'Recommended'
-                            : 'Recommended once mTLS ALB is enabled'}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
-                        Zero static API keys and zero Google login on laptops. Authenticates
-                        automatically via MDM-pushed X.509 certificate and closes Phase 1 static
-                        key minting.
-                      </p>
-                    </button>
+                      <button
+                        type="button"
+                        id="onboarding-dist-ide-extension"
+                        data-testid="onboarding-dist-ide-extension"
+                        onClick={() => setDistributionChannel('ide_extension')}
+                        className={`rounded-xl border p-3.5 text-left transition-colors ${
+                          distributionChannel === 'ide_extension'
+                            ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
+                            : 'border-border bg-surface hover:bg-surface-hover'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13px] font-semibold text-ink-primary">
+                            IDE Extension
+                          </span>
+                          <StatusTag
+                            label="RECOMMENDED"
+                            tone={distributionChannel === 'ide_extension' ? 'healthy' : 'neutral'}
+                            mono
+                          />
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-ink-secondary">
+                          Zero-terminal setup inside Antigravity IDE / VS Code via Open VSX or
+                          offline <code className="font-mono-tabular">.vsix</code> with 1-click
+                          config backup &amp; revert.
+                        </p>
+                      </button>
 
-                    <button
-                      type="button"
-                      id="onboarding-auth-phase1"
-                      data-testid="onboarding-auth-phase1"
-                      onClick={() => setWorkstationAuthMode('phase1')}
-                      className={`rounded-xl border p-4 text-left transition-colors ${
-                        workstationAuthMode === 'phase1'
-                          ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
-                          : 'border-border bg-surface hover:bg-surface-hover'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[13.5px] font-semibold text-ink-primary">
-                          Phase 1 Static Keys
-                        </span>
-                        <span className="rounded-md bg-status-alert-bg px-2 py-0.5 text-[10.5px] font-semibold text-status-alert">
-                          Testing / POC Only
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
-                        Fastest 2-minute pilot for 2–5 test laptops. Developers mint temporary
-                        personal keys in the Portal; close Phase 1 before company-wide rollout.
-                      </p>
-                    </button>
+                      <button
+                        type="button"
+                        id="onboarding-dist-desktop-installer"
+                        data-testid="onboarding-dist-desktop-installer"
+                        onClick={() => setDistributionChannel('desktop_installer')}
+                        className={`rounded-xl border p-3.5 text-left transition-colors ${
+                          distributionChannel === 'desktop_installer'
+                            ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
+                            : 'border-border bg-surface hover:bg-surface-hover'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13px] font-semibold text-ink-primary">
+                            Desktop Installer
+                          </span>
+                          <StatusTag
+                            label="IDE + CLI"
+                            tone={
+                              distributionChannel === 'desktop_installer' ? 'cobalt' : 'neutral'
+                            }
+                            mono
+                          />
+                        </div>
+                        <p className="mt-1 text-xs leading-relaxed text-ink-secondary">
+                          Native OS helper (<code className="font-mono-tabular">agy-connect</code>)
+                          covering Antigravity Desktop App, VS Code, JetBrains/Zed, and{' '}
+                          <code className="font-mono-tabular">agy</code> CLI.
+                        </p>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Workstation Auth Mode Selector (Preserves hardened allowPhase1StaticKeys=false) */}
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold tracking-wide text-ink-secondary uppercase">
+                      Workstation Authentication Policy
+                    </p>
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                      <button
+                        type="button"
+                        id="onboarding-auth-zero-exposure"
+                        data-testid="onboarding-auth-zero-exposure"
+                        onClick={() => setWorkstationAuthMode('zero_exposure')}
+                        className={`rounded-xl border p-4 text-left transition-colors ${
+                          workstationAuthMode === 'zero_exposure'
+                            ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
+                            : 'border-border bg-surface hover:bg-surface-hover'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13px] font-semibold text-ink-primary">
+                            Zero-Key Broker
+                          </span>
+                          <span className="rounded-md bg-positive-soft px-2 py-0.5 text-[10.5px] font-semibold text-positive">
+                            Hardened
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                          Hardware-bound short-lived tokens with automatic rotation. Keeps Phase 1
+                          static keys closed.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        id="onboarding-auth-mtls"
+                        data-testid="onboarding-auth-mtls"
+                        disabled={deploymentProfile === 'government_citizen'}
+                        onClick={() => setWorkstationAuthMode('mtls')}
+                        className={`rounded-xl border p-4 text-left transition-colors ${
+                          deploymentProfile === 'government_citizen'
+                            ? 'cursor-not-allowed border-border bg-surface-subtle/50 opacity-55'
+                            : workstationAuthMode === 'mtls'
+                              ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
+                              : 'border-border bg-surface hover:bg-surface-hover'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13px] font-semibold text-ink-primary">
+                            Corporate mTLS
+                          </span>
+                          <span className="rounded-md bg-positive-soft px-2 py-0.5 text-[10.5px] font-semibold text-positive">
+                            MDM Cert
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                          MDM-pushed X.509 workstation certificates with zero API keys and Phase 1
+                          static keys closed.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        id="onboarding-auth-phase1"
+                        data-testid="onboarding-auth-phase1"
+                        disabled={deploymentProfile === 'government_citizen'}
+                        onClick={() => setWorkstationAuthMode('phase1')}
+                        className={`rounded-xl border p-4 text-left transition-colors ${
+                          deploymentProfile === 'government_citizen'
+                            ? 'cursor-not-allowed border-border bg-surface-subtle/50 opacity-55'
+                            : workstationAuthMode === 'phase1'
+                              ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
+                              : 'border-border bg-surface hover:bg-surface-hover'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[13px] font-semibold text-ink-primary">
+                            Phase 1 Static Keys
+                          </span>
+                          <span className="rounded-md bg-status-alert-bg px-2 py-0.5 text-[10.5px] font-semibold text-status-alert">
+                            POC Only
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                          {deploymentProfile === 'government_citizen'
+                            ? 'Disabled permanently under Government / Citizen profile.'
+                            : 'Allow temporary personal API keys for pilot evaluation; close anytime in Ops Settings.'}
+                        </p>
+                      </button>
+                    </div>
                   </div>
 
                   {workstationAuthMode === 'mtls' && status?.capabilities?.mtlsEnabled === false ? (
@@ -3813,9 +4353,16 @@ export function OnboardingWizardPage({
                   {(() => {
                     const gwUrl =
                       status?.opsSettings?.gatewayPublicHost || 'https://agy-gateway.company.com';
+                    const brokerUrl =
+                      status?.capabilities?.brokerPublicUrl ||
+                      `${controlPlaneOrigin}/api/v1/broker`;
                     const isMtls = workstationAuthMode === 'mtls';
-                    const osCmd =
-                      installOs === 'windows'
+                    const isZeroExposure = workstationAuthMode === 'zero_exposure';
+                    const osCmd = isZeroExposure
+                      ? distributionChannel === 'ide_extension'
+                        ? `# Zero-terminal onboarding (recommended):\n# 1. Users sign in at ${developerPortalUrl}\n# 2. Install agy-connect.vsix in Antigravity IDE (Extensions -> Install from VSIX)\n# 3. Click "Connect Antigravity IDE (1-Click)" — zero static API keys stored on disk.`
+                        : `# Zero-key-exposure local security helper (${installOs}):\n# 1. Users sign in at ${developerPortalUrl} and download agy-connect\n# 2. Run hardware-bound enrollment:\nagy-connect login --broker-url "${brokerUrl}" --gateway-url "${gwUrl}"`
+                      : installOs === 'windows'
                         ? isMtls
                           ? `# Run in Administrator PowerShell (zero API key, zero login):\n.\\client\\setup\\setup_laptop_windows.ps1 -Mode mtls -GatewayUrl "${gwUrl}" -ClientCertPath .\\client.pem -ClientKeyPath .\\client.key`
                           : `# Testing / POC Only — run in PowerShell:\n.\\client\\setup\\setup_laptop_windows.ps1 -GatewayUrl "${gwUrl}" -ApiKey "<PASTE_PORTAL_KEY>"`
@@ -3829,9 +4376,11 @@ export function OnboardingWizardPage({
                           <div className="flex items-center gap-2">
                             <Terminal className="h-3.5 w-3.5 text-accent" />
                             <span className="text-xs font-semibold text-ink-primary">
-                              {isMtls
-                                ? '1-Command mTLS Workstation Setup'
-                                : '1-Command Pilot Testing Setup'}
+                              {isZeroExposure
+                                ? 'Zero-Key-Exposure Workstation Onboarding'
+                                : isMtls
+                                  ? '1-Command mTLS Workstation Setup'
+                                  : '1-Command Pilot Testing Setup'}
                             </span>
                             <div className="inline-flex rounded-md border border-border bg-surface p-0.5">
                               {(['macos', 'linux', 'windows'] as const).map((os) => (
@@ -3852,44 +4401,46 @@ export function OnboardingWizardPage({
                           </div>
 
                           <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              id="btn-onboarding-download-mdm"
-                              disabled={downloadingMdm}
-                              onClick={async () => {
-                                setDownloadingMdm(true);
-                                try {
-                                  const cfg = await getMdmConfig(
-                                    isMtls ? 'mtls' : 'phase1',
-                                    isMtls ? { os: installOs } : undefined,
-                                  );
-                                  const blob = new Blob([`${JSON.stringify(cfg, null, 2)}\n`], {
-                                    type: 'application/json',
-                                  });
-                                  const url = URL.createObjectURL(blob);
-                                  const a = document.createElement('a');
-                                  a.href = url;
-                                  a.download = `admin_settings.${isMtls ? 'mtls' : 'phase1'}.json`;
-                                  a.click();
-                                  URL.revokeObjectURL(url);
-                                } catch (err) {
-                                  pushToast({
-                                    variant: 'error',
-                                    title: 'Download failed',
-                                    description:
-                                      err instanceof Error
-                                        ? err.message
-                                        : 'Unable to download admin_settings.json',
-                                  });
-                                } finally {
-                                  setDownloadingMdm(false);
-                                }
-                              }}
-                              className="ledger-btn-secondary px-2.5 py-1 text-[11px]"
-                            >
-                              <Download className="h-3 w-3" />
-                              {downloadingMdm ? 'Preparing…' : 'Download admin_settings.json'}
-                            </button>
+                            {!isZeroExposure ? (
+                              <button
+                                type="button"
+                                id="btn-onboarding-download-mdm"
+                                disabled={downloadingMdm}
+                                onClick={async () => {
+                                  setDownloadingMdm(true);
+                                  try {
+                                    const cfg = await getMdmConfig(
+                                      isMtls ? 'mtls' : 'phase1',
+                                      isMtls ? { os: installOs } : undefined,
+                                    );
+                                    const blob = new Blob([`${JSON.stringify(cfg, null, 2)}\n`], {
+                                      type: 'application/json',
+                                    });
+                                    const url = URL.createObjectURL(blob);
+                                    const a = document.createElement('a');
+                                    a.href = url;
+                                    a.download = `admin_settings.${isMtls ? 'mtls' : 'phase1'}.json`;
+                                    a.click();
+                                    URL.revokeObjectURL(url);
+                                  } catch (err) {
+                                    pushToast({
+                                      variant: 'error',
+                                      title: 'Download failed',
+                                      description:
+                                        err instanceof Error
+                                          ? err.message
+                                          : 'Unable to download admin_settings.json',
+                                    });
+                                  } finally {
+                                    setDownloadingMdm(false);
+                                  }
+                                }}
+                                className="ledger-btn-secondary px-2.5 py-1 text-[11px]"
+                              >
+                                <Download className="h-3 w-3" />
+                                {downloadingMdm ? 'Preparing…' : 'Download admin_settings.json'}
+                              </button>
+                            ) : null}
                             <button
                               type="button"
                               id="btn-copy-cli-setup"

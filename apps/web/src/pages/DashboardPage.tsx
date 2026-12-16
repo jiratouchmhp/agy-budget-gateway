@@ -13,7 +13,6 @@ import type {
   TokenUsageAnalyticsResponse,
   ToolCategory,
   ToolTelemetrySource,
-  ToolUsageAnalyticsResponse,
   UsageTimeRange,
   UserRole,
 } from '@agy/shared';
@@ -35,6 +34,7 @@ import {
 import {
   acknowledgeBudgetAlert,
   buildToolAnalyticsExportCsvUrl,
+  buildTopSpendersCsvUrl,
   buildUsageExportCsvUrl,
   decideTopUp,
   getFinOpsChargeback,
@@ -43,7 +43,10 @@ import {
   getHierarchy,
   getModels,
   getToolUsageAnalytics,
+  getTopSpenders,
   getUsageAnalytics,
+  type ExtendedToolUsageAnalyticsResponse,
+  type TopSpendersLeaderboardResponse,
 } from '../api/client';
 import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
 import { BudgetBar } from '../components/BudgetBar';
@@ -74,14 +77,17 @@ import { cn } from '../utils/cn';
 import {
   formatCurrency,
   formatDateTime,
+  formatDisplayCurrency,
   formatPercent,
   formatScopeLabel,
   formatShortDate,
   formatTokens,
+  formatUsdSubtitle,
 } from '../utils/format';
 
 type ProviderFilter = 'all' | 'google' | 'anthropic' | 'openai' | 'xai';
 type ChildSort = 'spend_desc' | 'tokens_desc' | 'requests_desc' | 'name_asc';
+type TopSpendersSort = 'spend_desc' | 'utilization_desc' | 'tokens_desc' | 'requests_desc' | 'name_asc';
 type BreakdownTab = 'scope' | 'model' | 'daily';
 type GovernanceCardTab = 'approvals' | 'alerts';
 type AdoptionCardTab = 'funnel' | 'distribution';
@@ -145,6 +151,7 @@ interface DashboardPageProps {
 }
 
 export function DashboardPage({
+  capabilities,
   approverEmail,
   userRole = null,
   userTeamId = null,
@@ -220,7 +227,7 @@ export function DashboardPage({
   const [digestPreview, setDigestPreview] = useState<FinOpsDigestPayload | null>(null);
   const [loadingChargeback, setLoadingChargeback] = useState(false);
   const [chargebackError, setChargebackError] = useState<string | null>(null);
-  const [toolsData, setToolsData] = useState<ToolUsageAnalyticsResponse | null>(null);
+  const [toolsData, setToolsData] = useState<ExtendedToolUsageAnalyticsResponse | null>(null);
   const [loadingTools, setLoadingTools] = useState(false);
   const [toolsError, setToolsError] = useState<string | null>(null);
   const [toolCategoryFilter, setToolCategoryFilter] = useState<'all' | ToolCategory>('all');
@@ -245,6 +252,18 @@ export function DashboardPage({
   const [childSort, setChildSort] = useState<ChildSort>('spend_desc');
   const [childPage, setChildPage] = useState(1);
   const [childPageSize, setChildPageSize] = useState(25);
+
+  // Server-paginated Top Spenders leaderboard state (Workstream 6B)
+  const [topSpenders, setTopSpenders] = useState<TopSpendersLeaderboardResponse | null>(null);
+  const [loadingTopSpenders, setLoadingTopSpenders] = useState(false);
+  const [topSpendersError, setTopSpendersError] = useState<string | null>(null);
+  const [topSpendersSearch, setTopSpendersSearch] = useState('');
+  const [debouncedTopSpendersSearch, setDebouncedTopSpendersSearch] = useState('');
+  const [topSpendersSort, setTopSpendersSort] = useState<TopSpendersSort>('spend_desc');
+  const [topSpendersPage, setTopSpendersPage] = useState(1);
+  const [topSpendersPageSize, setTopSpendersPageSize] = useState(10);
+  const [exportingTopSpendersCsv, setExportingTopSpendersCsv] = useState(false);
+  const topSpendersAbortRef = useRef<AbortController | null>(null);
 
   const [data, setData] = useState<TokenUsageAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -273,6 +292,14 @@ export function DashboardPage({
     }, 200);
     return () => window.clearTimeout(t);
   }, [childSearch]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setDebouncedTopSpendersSearch(topSpendersSearch.trim());
+      setTopSpendersPage(1);
+    }, 200);
+    return () => window.clearTimeout(t);
+  }, [topSpendersSearch]);
 
   useEffect(() => {
     if (!initialScope) return;
@@ -403,17 +430,75 @@ export function DashboardPage({
     }
   }, [scopeType, scopeId, range, month, source, provider]);
 
+  const loadTopSpenders = useCallback(async () => {
+    topSpendersAbortRef.current?.abort();
+    const controller = new AbortController();
+    topSpendersAbortRef.current = controller;
+    setLoadingTopSpenders(true);
+    setTopSpendersError(null);
+    try {
+      const res = await getTopSpenders(
+        {
+          scopeType: scopeId ? scopeType : undefined,
+          scopeId: scopeId || undefined,
+          range,
+          month: month || undefined,
+          source,
+          search: debouncedTopSpendersSearch || undefined,
+          sortBy: topSpendersSort,
+          page: topSpendersPage,
+          pageSize: topSpendersPageSize,
+        },
+        { signal: controller.signal },
+      );
+      if (!controller.signal.aborted) {
+        setTopSpenders(res);
+      }
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || controller.signal.aborted) return;
+      setTopSpendersError(
+        err instanceof Error ? err.message : 'Unable to load top spenders leaderboard',
+      );
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoadingTopSpenders(false);
+      }
+    }
+  }, [
+    scopeType,
+    scopeId,
+    range,
+    month,
+    source,
+    debouncedTopSpendersSearch,
+    topSpendersSort,
+    topSpendersPage,
+    topSpendersPageSize,
+  ]);
+
+  useEffect(() => {
+    if (dashTab === 'overview') {
+      void loadTopSpenders();
+    }
+    return () => {
+      topSpendersAbortRef.current?.abort();
+    };
+  }, [dashTab, loadTopSpenders]);
+
   const loadChargeback = useCallback(async () => {
     setLoadingChargeback(true);
     setChargebackError(null);
     try {
-      const cbScopeType: 'org' | 'bu' = scopeType === 'bu' ? 'bu' : 'org';
-      const cbScopeId = cbScopeType === 'bu' ? scopeId : undefined;
+      // DASH-03: Scope Chargeback BvA strictly to calendar months (MTD, Last Month, or explicit YYYY-MM)
+      const cbRange: UsageTimeRange = month ? 'mtd' : range === 'last_month' ? 'last_month' : 'mtd';
+      const cbScopeType: 'org' | 'bu' | 'team' =
+        scopeType === 'team' ? 'team' : scopeType === 'bu' ? 'bu' : 'org';
+      const cbScopeId = cbScopeType === 'org' ? undefined : scopeId || undefined;
       const [cb, dg] = await Promise.all([
         getFinOpsChargeback({
           scopeType: cbScopeType,
           scopeId: cbScopeId,
-          range,
+          range: cbRange,
           month: month || undefined,
           source,
           provider,
@@ -421,7 +506,7 @@ export function DashboardPage({
         getFinOpsDigestPreview({
           scopeType: cbScopeType,
           scopeId: cbScopeId,
-          range,
+          range: cbRange,
           month: month || undefined,
         }).catch(() => null),
       ]);
@@ -540,6 +625,7 @@ export function DashboardPage({
     if (nextLabel) setScopeLabel(nextLabel);
     setChildPage(1);
     setChildSearch('');
+    setTopSpendersPage(1);
     onScopeChange?.({ scopeType: nextType, scopeId: nextId });
   }
 
@@ -632,6 +718,47 @@ export function DashboardPage({
       });
     } finally {
       setAckingAlertId(null);
+    }
+  }
+
+  async function handleExportTopSpendersCsv() {
+    if (!data) return;
+    setExportingTopSpendersCsv(true);
+    try {
+      const exportUrl = buildTopSpendersCsvUrl({
+        scopeType: data.scope.scopeType,
+        scopeId: data.scope.scopeId,
+        range,
+        month: month || undefined,
+        source,
+        search: debouncedTopSpendersSearch || undefined,
+        sortBy: topSpendersSort,
+      });
+      const res = await fetch(exportUrl, { credentials: 'include' });
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const csvText = await res.text();
+      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `agy-top-spenders-${data.scope.scopeType}-${month || data.range}-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      pushToast({
+        variant: 'success',
+        title: 'Top Spenders CSV downloaded',
+        description: `Exported top spenders leaderboard for ${data.scope.scopeName}.`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'CSV export failed',
+        description: err instanceof Error ? err.message : 'Unable to export Top Spenders CSV',
+      });
+    } finally {
+      setExportingTopSpendersCsv(false);
     }
   }
 
@@ -748,6 +875,15 @@ export function DashboardPage({
     roi?.totalOptimizationSavingsUsd ?? summary.cacheSavingsUsd + summary.downgradeSavingsUsd;
   const isUserScope = scope.scopeType === 'user';
   const showAdoptionColumns = data.childScopeType === 'bu' || data.childScopeType === 'team';
+  const isScopeUncapped = Boolean(
+    scope.monthlyUncapped ||
+      forecast.monthlyUncapped ||
+      (scope as { uncapped?: boolean }).uncapped,
+  );
+  const isHistoricalWindow = Boolean(month || range === 'last_month');
+  const isRollingWindow = !isHistoricalWindow && range !== 'mtd';
+  const activeCurrencyCode = capabilities?.displayCurrency ?? 'USD';
+  const kpiPrimarySpendUsd = isHistoricalWindow ? summary.totalUsd : forecast.mtdSpendUsd;
 
   return (
     <div
@@ -921,6 +1057,7 @@ export function DashboardPage({
               id="dashboard-refresh-btn"
               onClick={() => {
                 void loadDashboard(true);
+                if (dashTab === 'overview') void loadTopSpenders();
                 if (dashTab === 'efficiency' || dashTab === 'simulator') void loadEfficiency();
                 if (dashTab === 'chargeback') void loadChargeback();
                 if (dashTab === 'tools') void loadTools();
@@ -1143,16 +1280,23 @@ export function DashboardPage({
         aria-label="Executive ROI and budget KPIs"
         className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
       >
-        {/* KPI 1: Spend & Budget Pacing */}
+        {/* KPI 1: MTD Spend vs Monthly Cap (DASH-02 / DASH-05 / 6B) */}
         <article
           className="ledger-surface flex flex-col justify-between p-5"
           data-testid="kpi-spend-pacing"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12.5px] font-medium text-mid">
-              {month || range === 'last_month' ? 'Period spend' : 'Spend & budget pacing'}
+              {isHistoricalWindow ? 'Period spend' : 'MTD spend vs. monthly cap'}
             </span>
-            {forecast.projectedEomPct !== null ? (
+            {isScopeUncapped ? (
+              <span
+                data-testid="kpi-uncapped-badge"
+                className="rounded-md bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid"
+              >
+                Uncapped
+              </span>
+            ) : !isHistoricalWindow && forecast.projectedEomPct !== null ? (
               <span
                 className={cn(
                   'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono-tabular text-[11.5px] font-semibold',
@@ -1168,40 +1312,78 @@ export function DashboardPage({
             ) : null}
           </div>
 
-          <div className="mt-2.5 flex items-baseline gap-2">
+          <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
             <span
               data-testid="dashboard-total-usd"
+              title={formatUsdSubtitle(kpiPrimarySpendUsd) ?? undefined}
               className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink"
             >
-              {formatCurrency(summary.totalUsd, summary.totalUsd < 10 ? 2 : 0)}
+              {formatDisplayCurrency(kpiPrimarySpendUsd, {
+                decimals: activeCurrencyCode === 'USD' ? (kpiPrimarySpendUsd < 10 ? 2 : 0) : undefined,
+              })}
             </span>
-            {scope.effectiveLimitUsd !== null ? (
+            {isScopeUncapped ? (
               <span className="font-mono-tabular text-[12.5px] text-muted">
-                / {formatCurrency(scope.effectiveLimitUsd, 0)} cap
+                · Uncapped
+              </span>
+            ) : scope.effectiveLimitUsd !== null ? (
+              <span
+                title={formatUsdSubtitle(scope.effectiveLimitUsd, 0) ?? undefined}
+                className="font-mono-tabular text-[12.5px] text-muted"
+              >
+                / {formatDisplayCurrency(scope.effectiveLimitUsd, { decimals: 0 })} cap
               </span>
             ) : null}
           </div>
 
           <div className="mt-3 space-y-1.5">
-            {scope.utilizationPct !== null ? (
+            {isScopeUncapped ? (
+              <div
+                aria-label="Uncapped budget"
+                className="h-2 w-full overflow-hidden rounded-full bg-well"
+              />
+            ) : scope.utilizationPct !== null ? (
               <BudgetBar utilizationPct={scope.utilizationPct} compact />
             ) : null}
             <p className="text-[11.5px] text-mid tabular-nums">
-              {forecast.projectedHardStopDate ? (
+              {!isScopeUncapped && forecast.projectedHardStopDate ? (
                 <span className="font-medium text-status-blocked">
                   Hard stop projected {forecast.projectedHardStopDate}
                 </span>
-              ) : forecast.projectedDowngradeDate ? (
+              ) : !isScopeUncapped && forecast.projectedDowngradeDate ? (
                 <span className="font-medium text-status-downgraded">
                   90% downgrade projected {forecast.projectedDowngradeDate}
                 </span>
               ) : (
                 <>
-                  Est. EOM <strong className="text-ink">{formatCurrency(forecast.projectedEomUsd, 0)}</strong> ·{' '}
-                  {formatCurrency(forecast.avgDailyBurnUsd, 2)}/day
+                  Est. EOM{' '}
+                  <strong
+                    title={formatUsdSubtitle(forecast.projectedEomUsd, 0) ?? undefined}
+                    className="text-ink"
+                  >
+                    {formatDisplayCurrency(forecast.projectedEomUsd, { decimals: 0 })}
+                  </strong>{' '}
+                  · {formatDisplayCurrency(forecast.avgDailyBurnUsd)}/day
                 </>
               )}
             </p>
+            {isRollingWindow ? (
+              <p
+                data-testid="kpi-rolling-window-secondary"
+                className="font-mono-tabular text-[11px] text-muted"
+                title={formatUsdSubtitle(summary.totalUsd) ?? undefined}
+              >
+                Rolling {range.toUpperCase()} window:{' '}
+                <strong className="text-ink">{formatDisplayCurrency(summary.totalUsd)}</strong>
+                {formatUsdSubtitle(kpiPrimarySpendUsd)
+                  ? ` · MTD ${formatUsdSubtitle(kpiPrimarySpendUsd)}`
+                  : ''}
+              </p>
+            ) : formatUsdSubtitle(kpiPrimarySpendUsd) ? (
+              <p className="font-mono-tabular text-[11px] text-muted">
+                {formatUsdSubtitle(kpiPrimarySpendUsd)}
+              </p>
+            ) : null}
           </div>
         </article>
 
@@ -1241,22 +1423,28 @@ export function DashboardPage({
             {showSeatBenchmark && roi.paygVsSeatsSavingsUsd !== null ? (
               <>
                 <span
+                  title={formatUsdSubtitle(roi.paygVsSeatsSavingsUsd, 0) ?? undefined}
                   className={cn(
                     'font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em]',
                     roi.paygVsSeatsSavingsUsd >= 0 ? 'text-positive' : 'text-status-alert',
                   )}
                 >
                   {roi.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}
-                  {formatCurrency(Math.abs(roi.paygVsSeatsSavingsUsd), 0)}
+                  {formatDisplayCurrency(Math.abs(roi.paygVsSeatsSavingsUsd), { decimals: 0 })}
                 </span>
                 <span className="text-[12px] text-muted">
-                  vs {formatCurrency(roi.equivalentSeatCostUsd ?? 0, 0)} seats
+                  vs {formatDisplayCurrency(roi.equivalentSeatCostUsd ?? 0, { decimals: 0 })} seats
                 </span>
               </>
             ) : (
               <>
-                <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-positive">
-                  {formatCurrency(totalOptSaved, totalOptSaved < 10 ? 2 : 0)}
+                <span
+                  title={formatUsdSubtitle(totalOptSaved) ?? undefined}
+                  className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-positive"
+                >
+                  {formatDisplayCurrency(totalOptSaved, {
+                    decimals: activeCurrencyCode === 'USD' ? (totalOptSaved < 10 ? 2 : 0) : undefined,
+                  })}
                 </span>
                 <span className="text-[12px] text-muted">guardrail savings</span>
               </>
@@ -1265,14 +1453,14 @@ export function DashboardPage({
 
           <div className="mt-3 space-y-0.5 text-[11.5px] text-mid tabular-nums">
             <p>
-              Cache {formatCurrency(summary.cacheSavingsUsd, 2)} · Downgrade{' '}
-              {formatCurrency(summary.downgradeSavingsUsd, 2)}
+              Cache {formatDisplayCurrency(summary.cacheSavingsUsd)} · Downgrade{' '}
+              {formatDisplayCurrency(summary.downgradeSavingsUsd)}
             </p>
             {showSeatBenchmark && roi ? (
               <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
                 <span>
                   {roi.idleProvisionedUsersCount} idle seats @ $0 (
-                  {formatCurrency(roi.idleSeatWasteAvoidedUsd ?? 0, 0)} avoided)
+                  {formatDisplayCurrency(roi.idleSeatWasteAvoidedUsd ?? 0, { decimals: 0 })} avoided)
                 </span>
                 {isOrgAdmin ? (
                   <button
@@ -1424,16 +1612,52 @@ export function DashboardPage({
         </article>
       </section>
 
-      {/* Band 2: Full-Width Unified Trend Hero (Spend / Burn-Up / Anatomy / Savings / Tokens / Requests) */}
-      <SpendTrendHeroPanel
-        dailySeries={data.dailySeries}
-        previousDailySeries={previousPeriod?.dailySeries}
-        previousSpendUsd={previousPeriod?.spendUsd}
-        previousRequests={previousPeriod?.requestCount}
-        previousCacheSavingsUsd={previousPeriod?.cacheSavingsUsd}
-        effectiveBudgetUsd={scope.effectiveLimitUsd}
-        subtitle={`${scope.scopeName} · ${summary.requestCount.toLocaleString('en-US')} requests · ${formatTokens(summary.totalTokens)} tokens`}
-      />
+      {/* Band 2: Full-Width Unified Trend Hero + Clean MTD Runway Context (DASH-02 / DASH-05) */}
+      <div className="space-y-2">
+        {isRollingWindow ? (
+          <div
+            data-testid="dashboard-mtd-runway-strip"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-card px-4 py-2 text-[12px] text-mid"
+          >
+            <div className="flex flex-wrap items-center gap-2 tabular-nums">
+              <span className="font-semibold text-ink">Monthly Burn-Up Runway</span>
+              <span>
+                MTD <strong className="font-mono-tabular text-ink">{formatDisplayCurrency(forecast.mtdSpendUsd)}</strong>
+                {isScopeUncapped
+                  ? ' (Uncapped)'
+                  : scope.effectiveLimitUsd !== null
+                    ? ` / ${formatDisplayCurrency(scope.effectiveLimitUsd, { decimals: 0 })} cap (${formatPercent(scope.utilizationPct ?? 0)})`
+                    : ''}
+              </span>
+              <span className="text-muted">·</span>
+              <span className="text-muted">
+                Day {forecast.daysElapsed}/{forecast.daysInMonth} ({forecast.billingMonth}) · Chart
+                below shows rolling {range.toUpperCase()} ({formatDisplayCurrency(summary.totalUsd)})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRange('mtd')}
+              className="font-medium text-plot hover:underline"
+            >
+              Switch chart to MTD →
+            </button>
+          </div>
+        ) : null}
+        <SpendTrendHeroPanel
+          dailySeries={data.dailySeries}
+          previousDailySeries={previousPeriod?.dailySeries}
+          previousSpendUsd={previousPeriod?.spendUsd}
+          previousRequests={previousPeriod?.requestCount}
+          previousCacheSavingsUsd={previousPeriod?.cacheSavingsUsd}
+          effectiveBudgetUsd={isScopeUncapped || isRollingWindow ? null : scope.effectiveLimitUsd}
+          subtitle={
+            isScopeUncapped
+              ? `${scope.scopeName} · MTD ${formatDisplayCurrency(forecast.mtdSpendUsd)} (Uncapped) · ${summary.requestCount.toLocaleString('en-US')} requests · ${formatTokens(summary.totalTokens)} tokens`
+              : `${scope.scopeName} · MTD ${formatDisplayCurrency(forecast.mtdSpendUsd)} / ${formatDisplayCurrency(scope.effectiveLimitUsd ?? 0, { decimals: 0 })} cap · ${summary.requestCount.toLocaleString('en-US')} requests · ${formatTokens(summary.totalTokens)} tokens`
+          }
+        />
+      </div>
 
       {/* Band 3: 3 Balanced Management Decision Tiles */}
       <section
@@ -1952,12 +2176,22 @@ export function DashboardPage({
                           )}
 
                           <td className="px-4 py-3 text-right font-mono-tabular">
-                            <div className="font-semibold text-ink">
-                              {formatCurrency(row.totalUsd, row.totalUsd < 10 ? 3 : 2)}
+                            <div
+                              title={formatUsdSubtitle(row.totalUsd) ?? undefined}
+                              className="font-semibold text-ink"
+                            >
+                              {formatDisplayCurrency(row.totalUsd, {
+                                decimals:
+                                  activeCurrencyCode === 'USD'
+                                    ? row.totalUsd < 10
+                                      ? 3
+                                      : 2
+                                    : undefined,
+                              })}
                             </div>
                             {showAdoptionColumns && row.avgSpendPerActiveUserUsd !== undefined ? (
                               <div className="text-[11px] text-muted">
-                                {formatCurrency(row.avgSpendPerActiveUserUsd, 2)} / active
+                                {formatDisplayCurrency(row.avgSpendPerActiveUserUsd)} / active
                               </div>
                             ) : (
                               <div className="text-[11px] text-muted">
@@ -1967,11 +2201,25 @@ export function DashboardPage({
                           </td>
 
                           <td className="px-4 py-3">
-                            {row.effectiveLimitUsd !== null && row.utilizationPct !== null ? (
+                            {row.monthlyUncapped ? (
                               <div className="space-y-1">
                                 <div className="flex justify-between font-mono-tabular text-[11px]">
-                                  <span className="text-muted">
-                                    Cap {formatCurrency(row.effectiveLimitUsd, 0)}
+                                  <span className="font-medium text-mid">Uncapped</span>
+                                  <span className="text-muted">No cap</span>
+                                </div>
+                                <div
+                                  aria-label="Uncapped monthly budget"
+                                  className="h-2 w-full rounded-full bg-well"
+                                />
+                              </div>
+                            ) : row.effectiveLimitUsd !== null && row.utilizationPct !== null ? (
+                              <div className="space-y-1">
+                                <div className="flex justify-between font-mono-tabular text-[11px]">
+                                  <span
+                                    title={formatUsdSubtitle(row.effectiveLimitUsd, 0) ?? undefined}
+                                    className="text-muted"
+                                  >
+                                    Cap {formatDisplayCurrency(row.effectiveLimitUsd, { decimals: 0 })}
                                   </span>
                                   <span className="font-medium text-ink">
                                     {formatPercent(row.utilizationPct)}
@@ -2121,6 +2369,223 @@ export function DashboardPage({
               </tbody>
             </table>
           </div>
+        )}
+      </section>
+
+      {/* Band 4B: Server-Paginated Top Spenders Leaderboard (Workstream 6B) */}
+      <section className="ledger-surface overflow-hidden" data-testid="dashboard-top-spenders-card">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-6 py-4">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-ink">
+                Top Spenders
+              </h2>
+              {topSpenders ? (
+                <span className="rounded-md bg-well px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                  {topSpenders.summary.activeUsersCount.toLocaleString('en-US')} active ·{' '}
+                  {topSpenders.total.toLocaleString('en-US')} total
+                </span>
+              ) : null}
+            </div>
+            <p className="mt-0.5 text-[12px] text-muted">
+              Server-paginated engineer leaderboard across {scope.scopeName} ({month || range.toUpperCase()}). Click any engineer to drill into personal usage.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search
+                className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted"
+                strokeWidth={1.75}
+              />
+              <input
+                type="search"
+                id="top-spenders-search"
+                data-testid="top-spenders-search"
+                value={topSpendersSearch}
+                onChange={(e) => setTopSpendersSearch(e.target.value)}
+                placeholder="Search engineer, team, cost center…"
+                className="h-8 w-56 rounded-lg border border-line bg-paper pr-3 pl-8 text-[12.5px] text-ink placeholder:text-muted focus:border-plot focus:bg-card focus:outline-none"
+              />
+            </div>
+
+            <select
+              aria-label="Sort top spenders"
+              id="top-spenders-sort"
+              value={topSpendersSort}
+              onChange={(e) => {
+                setTopSpendersSort(e.target.value as TopSpendersSort);
+                setTopSpendersPage(1);
+              }}
+              className="h-8 rounded-lg border border-line bg-card px-2.5 text-[12.5px] text-ink focus:border-plot focus:outline-none"
+            >
+              <option value="spend_desc">Highest spend</option>
+              <option value="utilization_desc">Highest utilization</option>
+              <option value="tokens_desc">Most tokens</option>
+              <option value="requests_desc">Most requests</option>
+              <option value="name_asc">Name A–Z</option>
+            </select>
+
+            <button
+              type="button"
+              id="btn-export-top-spenders-csv"
+              data-testid="btn-export-top-spenders-csv"
+              disabled={exportingTopSpendersCsv}
+              onClick={() => void handleExportTopSpendersCsv()}
+              className="ledger-btn-secondary h-8 text-[12px]"
+            >
+              <DownloadIcon size={13} />
+              {exportingTopSpendersCsv ? 'Exporting…' : 'Export CSV'}
+            </button>
+          </div>
+        </div>
+
+        {topSpendersError ? (
+          <div className="p-4">
+            <ErrorBanner message={topSpendersError} onRetry={() => void loadTopSpenders()} />
+          </div>
+        ) : loadingTopSpenders && !topSpenders ? (
+          <div className="p-4">
+            <LoadingLedger rows={4} />
+          </div>
+        ) : !topSpenders || topSpenders.items.length === 0 ? (
+          <EmptyState
+            title="No matching engineers"
+            description="Adjust the search query, scope, or timeframe to view top spenders."
+          />
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[960px] border-collapse text-left text-[12.5px]">
+                <thead>
+                  <tr>
+                    <th className="ledger-th w-12 text-right">#</th>
+                    <th className="ledger-th">Engineer</th>
+                    <th className="ledger-th">Team &amp; Cost Center</th>
+                    <th className="ledger-th text-right">
+                      {isRollingWindow ? `${range.toUpperCase()} Spend` : 'Spend'}
+                    </th>
+                    <th className="ledger-th w-48">Monthly Utilization</th>
+                    <th className="ledger-th">Top Model &amp; Cache</th>
+                    <th className="ledger-th text-right">Tokens / Reqs</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {topSpenders.items.map((row) => (
+                    <tr
+                      key={row.userId}
+                      data-testid={`top-spender-row-${row.userId}`}
+                      onClick={() => applyScope('user', row.userId, row.displayName)}
+                      className="cursor-pointer transition-colors hover:bg-surface-hover"
+                    >
+                      <td className="px-4 py-3 text-right font-mono-tabular text-[12px] text-muted">
+                        {row.rank}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-medium text-ink">{row.displayName}</span>
+                          <ChevronRight className="size-3.5 text-muted" strokeWidth={1.75} />
+                        </div>
+                        <p className="truncate font-mono-tabular text-[11px] text-muted">
+                          {row.email}
+                        </p>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="text-ink">{row.teamName}</div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                          <span>{row.buName}</span>
+                          {row.costCenter ? (
+                            <span className="rounded bg-well px-1.5 py-0.25 font-mono-tabular text-[10.5px] text-mid">
+                              {row.costCenter}
+                            </span>
+                          ) : null}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono-tabular">
+                        <div
+                          title={formatUsdSubtitle(row.spendUsd) ?? undefined}
+                          className="font-semibold text-ink"
+                        >
+                          {formatDisplayCurrency(row.spendUsd)}
+                        </div>
+                        {isRollingWindow ? (
+                          <div className="text-[11px] text-muted">
+                            MTD {formatDisplayCurrency(row.mtdSpendUsd)}
+                          </div>
+                        ) : formatUsdSubtitle(row.spendUsd) ? (
+                          <div className="text-[11px] text-muted">
+                            {formatUsdSubtitle(row.spendUsd)}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className="px-4 py-3">
+                        {row.monthlyUncapped ? (
+                          <div className="space-y-1">
+                            <div className="flex justify-between font-mono-tabular text-[11px]">
+                              <span className="font-medium text-mid">Uncapped</span>
+                              <span className="text-muted">No cap</span>
+                            </div>
+                            <div
+                              aria-label="Uncapped monthly budget"
+                              className="h-2 w-full rounded-full bg-well"
+                            />
+                          </div>
+                        ) : (
+                          <div className="space-y-1">
+                            <div className="flex justify-between font-mono-tabular text-[11px]">
+                              <span
+                                title={formatUsdSubtitle(row.effectiveLimitUsd, 0) ?? undefined}
+                                className="text-muted"
+                              >
+                                Cap {formatDisplayCurrency(row.effectiveLimitUsd, { decimals: 0 })}
+                              </span>
+                              <span className="font-medium text-ink">
+                                {formatPercent(row.utilizationPct)}
+                              </span>
+                            </div>
+                            <BudgetBar
+                              utilizationPct={row.utilizationPct}
+                              status={row.status}
+                              compact
+                            />
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="truncate font-mono-tabular text-[12px] text-ink">
+                          {row.topModelName ?? '—'}
+                        </div>
+                        <div className="font-mono-tabular text-[11px] text-positive">
+                          {row.cacheHitRatePct.toFixed(0)}% cache
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono-tabular text-mid">
+                        <div className="text-ink">{formatTokens(row.totalTokens)}</div>
+                        <div className="text-[11px] text-muted">
+                          {row.requestCount.toLocaleString('en-US')} reqs
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {topSpenders.total > topSpenders.pageSize || topSpenders.page > 1 ? (
+              <PaginationBar
+                page={topSpenders.page}
+                pageSize={topSpenders.pageSize}
+                total={topSpenders.total}
+                totalPages={topSpenders.totalPages}
+                itemLabel="engineers"
+                onPageChange={setTopSpendersPage}
+                onPageSizeChange={(sz) => {
+                  setTopSpendersPageSize(sz);
+                  setTopSpendersPage(1);
+                }}
+              />
+            ) : null}
+          </>
         )}
       </section>
 

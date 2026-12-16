@@ -43,6 +43,8 @@ GATEWAY_URL="${GATEWAY_URL:-}"; CONTROL_PLANE_URL="${CONTROL_PLANE_URL:-${PORTAL
 ADMIN_EMAIL="${ADMIN_EMAIL:-${ADMIN_USER_EMAIL:-}}"; CP_AUTH_TOKEN="${CP_AUTH_TOKEN:-}"
 IAP_AUDIENCE="${IAP_AUDIENCE:-}"; IAP_USER_EMAIL="${IAP_USER_EMAIL:-}"
 IMPERSONATE_SA="${IMPERSONATE_SA:-}"; SKIP_SCHEDULER="${SKIP_SCHEDULER:-false}"
+PROD_SAFE="${PROD_SAFE:-false}"
+VERIFY_START_EPOCH="$(date +%s)"
 
 FLASH_MODEL="gemini-4-hydrogen"; PRO_MODEL="gemini-4-neon"
 AGY_MODELS_CSV="gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
@@ -65,6 +67,11 @@ Usage: bash scripts/verify.sh [OPTIONS]
   --iap-user-email <EMAIL>             Optional X-Goog-Authenticated-User-Email header
   --impersonate-service-account <SA>   Service account to impersonate for IAP auth
   --skip-scheduler                     Skip Cloud Run IdP Sync Job execution check
+  --prod-safe                          Read-only production mode (safe after closing Phase 1 keys):
+                                       runs Gate 1 (edge + Gateway /ui 404), Gate 2 (health + security
+                                       headers + catalog), Gate 3 (live Vertex AI probe), Gate 7 (BigQuery
+                                       telemetry freshness), and Gate 8 (IdP sync ?dryRun=true); skips
+                                       Phase 1 key minting, canary user creation, and budget mutations.
 EOF
 }
 
@@ -84,6 +91,7 @@ while [[ $# -gt 0 ]]; do
     --iap-user-email)                 IAP_USER_EMAIL="${2:?Missing --iap-user-email}"; shift 2 ;;
     --impersonate-service-account)    IMPERSONATE_SA="${2:?Missing --impersonate-service-account}"; shift 2 ;;
     --skip-scheduler)                 SKIP_SCHEDULER="true"; shift ;;
+    --prod-safe)                      PROD_SAFE="true"; shift ;;
     -h|--help)                        usage; exit 0 ;;
     *)                                echo "ERROR: Unknown option '$1'" >&2; usage >&2; exit 1 ;;
   esac
@@ -165,18 +173,35 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required."
 # Auto-discover project, region, env, auth mode & endpoints
 tf_out() {
   if command -v terraform >/dev/null 2>&1 && [[ -d "${TF_DIR}" ]]; then
+    if [[ -n "${ENV_NAME}" ]] && ! grep -Eq '^[[:space:]]*backend[[:space:]]+"gcs"' "${TF_DIR}"/*.tf 2>/dev/null; then
+      if terraform -chdir="${TF_DIR}" workspace list 2>/dev/null | grep -Eq "^[*[:space:]]+${ENV_NAME}[[:space:]]*$"; then
+        TF_WORKSPACE="${ENV_NAME}" terraform -chdir="${TF_DIR}" output -raw "$1" 2>/dev/null || true
+        return 0
+      fi
+    fi
     terraform -chdir="${TF_DIR}" output -raw "$1" 2>/dev/null || true
   fi
 }
 parse_tfvar() {
-  if [[ -f "${TF_DIR}/terraform.tfvars" ]]; then
-    python3 - "${TF_DIR}/terraform.tfvars" "$1" <<'PYEOF'
+  local key="$1" f=""
+  for f in \
+    "${ENV_NAME:+${REPO_ROOT}/environments/${ENV_NAME}/overrides.tfvars}" \
+    "${ENV_NAME:+${REPO_ROOT}/environments/${ENV_NAME}/generated.auto.tfvars}" \
+    "${TF_DIR}/terraform.tfvars"; do
+    [[ -n "${f}" && -f "${f}" ]] || continue
+    local val
+    val="$(python3 - "${f}" "${key}" <<'PYEOF'
 import re, sys
 for raw in open(sys.argv[1], encoding="utf-8"):
     m = re.match(rf'^{re.escape(sys.argv[2])}\s*=\s*"([^"]*)"\s*$', raw.split("#", 1)[0].strip())
     if m: print(m.group(1)); break
 PYEOF
-  fi
+)"
+    if [[ -n "${val}" ]]; then
+      printf '%s' "${val}"
+      return 0
+    fi
+  done
 }
 
 if [[ -z "${PROJECT_ID}" ]]; then PROJECT_ID="$(parse_tfvar project_id)"; fi
@@ -385,21 +410,52 @@ gate1_edge_security() {
       [[ "${ec}" == "403" ]] || fail "Gate 1: expected HTTP 403 on /api/v1/auth/register in oidc_sso mode, got ${ec}"
     fi
   fi
-  local gw_code
+  local gw_code gw_ui_code
   gw_code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 20 -X POST "${GATEWAY_URL}/v1beta/models/${FLASH_MODEL}:generateContent" -H "Content-Type: application/json" -d '{"contents":[{"role":"user","parts":[{"text":"PING"}]}]}')"
   [[ "${gw_code}" == "401" ]] || fail "Gate 1: expected HTTP 401 on unauthenticated Gateway request, got ${gw_code}"
-  pass "Gate 1: Unauthenticated Control Plane guarded (${AUTH_MODE}) and Gateway rejected unauthenticated call (HTTP 401)"
+  gw_ui_code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 20 "${GATEWAY_URL}/ui")"
+  [[ "${gw_ui_code}" == "404" ]] || fail "Gate 1: expected HTTP 404 on locked-down Gateway /ui (DISABLE_ADMIN_UI=true), got ${gw_ui_code}"
+  pass "Gate 1: Unauthenticated Control Plane guarded (${AUTH_MODE}), Gateway rejected unauthenticated call (HTTP 401) & /ui locked down (HTTP 404)"
 }
 
 gate2_control_plane_and_catalog() {
-  echo "==> [Gate 2/8] Verifying Control Plane health, capabilities, zero-mock hierarchy & 11-model catalog..."
+  echo "==> [Gate 2/8] Verifying Control Plane health, security headers, capabilities, zero-mock hierarchy & 11-model catalog..."
   resolve_cp_auth
   info "Authenticated via: ${RESOLVED_CP_AUTH_METHOD}"
-  local hf="${TMP_DIR}/health.json" cf="${TMP_DIR}/caps.json" mf="${TMP_DIR}/models.json" hrf="${TMP_DIR}/hier.json"
-  [[ "$(cp_curl -o "${hf}" -w "%{http_code}" --max-time 20 "${CONTROL_PLANE_URL}${RESOLVED_HEALTH_PATH}")" == "200" ]] || fail "Gate 2: health failed"
+  local hf="${TMP_DIR}/health.json" hh="${TMP_DIR}/health_headers.txt" cf="${TMP_DIR}/caps.json" mf="${TMP_DIR}/models.json" hrf="${TMP_DIR}/hier.json"
+  [[ "$(cp_curl -D "${hh}" -o "${hf}" -w "%{http_code}" --max-time 20 "${CONTROL_PLANE_URL}${RESOLVED_HEALTH_PATH}")" == "200" ]] || fail "Gate 2: health failed"
   [[ "$(cp_curl -o "${cf}" -w "%{http_code}" --max-time 20 "${CONTROL_PLANE_URL}/api/v1/ops/capabilities")" == "200" ]] || fail "Gate 2: capabilities failed"
   [[ "$(cp_curl -o "${mf}" -w "%{http_code}" --max-time 20 "${CONTROL_PLANE_URL}/api/v1/models")" == "200" ]] || fail "Gate 2: /api/v1/models failed"
   [[ "$(cp_curl -o "${hrf}" -w "%{http_code}" --max-time 20 "${CONTROL_PLANE_URL}/api/v1/hierarchy")" == "200" ]] || fail "Gate 2: /api/v1/hierarchy failed"
+
+  python3 - "${hh}" "${CONTROL_PLANE_URL}" "${RESOLVED_HEALTH_PATH}" <<'PYEOF'
+import sys
+hdr_path, cp_url, hpath = sys.argv[1:4]
+blocks = []
+cur = {}
+for raw in open(hdr_path, encoding="utf-8", errors="replace"):
+    line = raw.rstrip("\r\n")
+    if line.upper().startswith("HTTP/"):
+        if cur:
+            blocks.append(cur)
+        cur = {}
+    elif ":" in line:
+        k, v = line.split(":", 1)
+        cur[k.strip().lower()] = v.strip()
+if cur:
+    blocks.append(cur)
+hdrs = blocks[-1] if blocks else {}
+assert hdrs.get("x-content-type-options", "").lower() == "nosniff", f"missing X-Content-Type-Options: nosniff ({hdrs})"
+assert hdrs.get("x-frame-options", "").upper() == "DENY", f"missing X-Frame-Options: DENY ({hdrs})"
+assert hdrs.get("referrer-policy", ""), f"missing Referrer-Policy ({hdrs})"
+assert hdrs.get("permissions-policy", ""), f"missing Permissions-Policy ({hdrs})"
+assert hdrs.get("content-security-policy", ""), f"missing Content-Security-Policy ({hdrs})"
+if cp_url.startswith("https://"):
+    assert "max-age=" in hdrs.get("strict-transport-security", "").lower(), f"missing Strict-Transport-Security ({hdrs})"
+if hpath.startswith("/api/"):
+    assert "no-store" in hdrs.get("cache-control", "").lower(), f"missing Cache-Control: no-store on {hpath} ({hdrs})"
+print("  Security headers verified: CSP, X-Frame-Options=DENY, X-Content-Type-Options=nosniff, Referrer-Policy, Permissions-Policy, HSTS")
+PYEOF
 
   read -r SOC_VIEWER_ENABLED BILLING_EXPORT_CONFIGURED SELF_SERVE_INVITE_REQUIRED SELF_SERVE_FIRST_DOMAIN ALLOW_LOCAL_SELF_REG ORG_ID BU_ID TEAM_ID FALLBACK_USER_ID <<<"$(python3 - "${hf}" "${cf}" "${mf}" "${hrf}" "${AUTH_MODE}" <<'PYEOF'
 import json, sys
@@ -432,14 +488,14 @@ print("true" if c.get("socViewerEnabled") else "false", "true" if c.get("billing
 PYEOF
 )"
   if [[ "${FALLBACK_USER_ID}" == "-" ]]; then FALLBACK_USER_ID=""; fi
-  pass "Gate 2: Control Plane healthy (postgres+redis+remote, zero mock rows, 11 canonical Gemini 4 + 3P models)"
+  pass "Gate 2: Control Plane healthy (postgres+redis+remote, security headers verified, zero mock rows, 11 canonical Gemini 4 + 3P models)"
 }
 
 gate3_live_model_probe() {
   echo "==> [Gate 3/8] Running live Vertex AI probe via Control Plane..."
   local body="${TMP_DIR}/model_probe.json" code
   code="$(cp_curl -o "${body}" -w "%{http_code}" --max-time 60 -X POST "${CONTROL_PLANE_URL}/api/v1/models/${FLASH_MODEL}/test" \
-    -H "Content-Type: application/json" -d '{"prompt":"Reply with exactly MODEL_TEST_OK"}')"
+    -H "Content-Type: application/json" -d '{"prompt":"What is 2 + 2? Answer with only the digit 4."}')"
   [[ "${code}" == "200" ]] || fail "Gate 3: /api/v1/models/${FLASH_MODEL}/test returned HTTP ${code}: $(head -c 250 "${body}")"
   python3 - "${body}" <<'PYEOF'
 import json, sys
@@ -499,13 +555,33 @@ PYEOF
 )"
     fi
     if [[ -n "${existing_id}" ]]; then
+      # If the existing canary still holds an active temporary top-up grant (which PUT /budgets
+      # intentionally refuses to strip under Segregation of Duties), spin up a fresh canary so
+      # Gate 5's 90% auto-downgrade and 100% hard-stop math starts from $0 active top-ups.
+      local canary_me_f="${TMP_DIR}/canary_me.json" canary_topup="0"
+      if [[ "$(cp_curl -o "${canary_me_f}" -w "%{http_code}" --max-time 15 "${CONTROL_PLANE_URL}/api/v1/portal/me?userId=${existing_id}")" == "200" ]]; then
+        canary_topup="$(python3 - "${canary_me_f}" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+pol = (d.get("user") or {}).get("policy") or d.get("policy") or {}
+print(float(pol.get("tempTopupUsd") or 0.0))
+PYEOF
+)"
+      fi
+      if python3 -c "import sys; sys.exit(0 if float(sys.argv[1]) > 0.0 else 1)" "${canary_topup}" 2>/dev/null; then
+        info "Existing canary ${email} has active top-up (\$${canary_topup}); creating fresh ephemeral canary for deterministic Gate 5"
+        existing_id=""
+        email="e2e-verify-${ts}@${domain}"
+      fi
+    fi
+    if [[ -n "${existing_id}" ]]; then
       TEST_USER_ID="${existing_id}"
       CREATED_TEST_USER="true"
       cp_curl -o /dev/null --max-time 20 -X PATCH "${CONTROL_PLANE_URL}/api/v1/hierarchy/users/${TEST_USER_ID}" \
         -H "Content-Type: application/json" -d '{"status":"active"}' >/dev/null 2>&1 || true
       cp_curl -o /dev/null --max-time 20 -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/${TEST_USER_ID}" \
         -H "Content-Type: application/json" \
-        -d '{"monthlyUsdLimit":50,"dailyUsdLimit":10,"alertPct1":70,"alertPct2":85,"downgradePct":90,"hardStopPct":100,"tempTopupUsd":0,"tempTopupExpiresAt":null,"activeTopupGrants":[]}' >/dev/null 2>&1 || true
+        -d '{"monthlyUsdLimit":50,"dailyUsdLimit":10,"alertPct1":70,"alertPct2":85,"downgradePct":90,"hardStopPct":100}' >/dev/null 2>&1 || true
       info "Reusing canary account ${email} (${TEST_USER_ID})"
     else
       local u_f="${TMP_DIR}/create_user.json" u_code
@@ -568,24 +644,25 @@ spend, orig_m, orig_d = 0.0, 50.0, "null"
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8"))
     spend = float((d.get("user") or {}).get("monthlySpendUsd") or 0.0)
-    pol = d.get("policy") or {}
+    pol = (d.get("user") or {}).get("policy") or d.get("policy") or {}
     if pol.get("monthlyUsdLimit") is not None: orig_m = float(pol["monthlyUsdLimit"])
     if pol.get("dailyUsdLimit") is not None: orig_d = str(pol["dailyUsdLimit"])
 except Exception: pass
-est = 0.25
+# With maxOutputTokens=64, dynamic reservation is pinned to the $0.0100 floor.
+est = 0.0100
 l90 = round((spend + est) / 0.94, 4)
-l100 = round(max(spend + 0.05, 0.15), 4)
-if l100 >= (spend + est): l100 = round(max(spend, 0.01), 4)
+l100 = round(max(spend, 0.005), 4)
+if l100 >= (spend + 0.01): l100 = round(max(spend, 0.005), 4)
 print(f"{l90:.4f} {l100:.4f} {orig_m} {orig_d}")
 PYEOF
 )"
   [[ "$(cp_curl -o /dev/null -w "%{http_code}" --max-time 20 -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/${TEST_USER_ID}" \
-    -H "Content-Type: application/json" -d "{\"monthlyUsdLimit\":${limit_90},\"dailyUsdLimit\":null,\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100,\"tempTopupUsd\":0,\"tempTopupExpiresAt\":null,\"activeTopupGrants\":[],\"updatedBy\":\"verify-suite\"}")" == "200" ]] \
+    -H "Content-Type: application/json" -d "{\"monthlyUsdLimit\":${limit_90},\"dailyUsdLimit\":null,\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100,\"updatedBy\":\"verify-suite\"}")" == "200" ]] \
     || fail "Gate 5: setting 90% limit failed"
   local dg_raw="${TMP_DIR}/dg.txt" dg_hdr="${TMP_DIR}/dg_hdr.txt" served_hdr
   gw_curl -i -N --max-time 60 -X POST "${GATEWAY_URL}/v1beta/models/${PRO_MODEL}:streamGenerateContent?alt=sse" \
     -H "Content-Type: application/json" -H "User-Agent: ${UA}" \
-    -d '{"contents":[{"role":"user","parts":[{"text":"Reply with exactly DOWNGRADE_OK"}]}]}' >"${dg_raw}"
+    -d '{"contents":[{"role":"user","parts":[{"text":"Reply with exactly DOWNGRADE_OK"}]}],"generationConfig":{"maxOutputTokens":64}}' >"${dg_raw}"
   sed $'s/\r$//' "${dg_raw}" | awk 'BEGIN{p=1} /^$/{p=0} p{print}' >"${dg_hdr}"
   grep -Eqi '^HTTP/[0-9.]+ 200' "${dg_hdr}" || fail "Gate 5: expected HTTP 200 on downgraded stream"
   grep -Eqi '^x-agy-budget-action:[[:space:]]*downgraded' "${dg_hdr}" || fail "Gate 5: missing X-AGY-Budget-Action: downgraded"
@@ -596,12 +673,12 @@ PYEOF
   [[ "${served_lc}" == *"${flash_lc}"* ]] || fail "Gate 5: expected ${FLASH_MODEL}, got '${served_hdr}'"
 
   [[ "$(cp_curl -o /dev/null -w "%{http_code}" --max-time 20 -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/${TEST_USER_ID}" \
-    -H "Content-Type: application/json" -d "{\"monthlyUsdLimit\":${limit_100},\"dailyUsdLimit\":null,\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100,\"tempTopupUsd\":0,\"tempTopupExpiresAt\":null,\"activeTopupGrants\":[],\"updatedBy\":\"verify-suite\"}")" == "200" ]] \
+    -H "Content-Type: application/json" -d "{\"monthlyUsdLimit\":${limit_100},\"dailyUsdLimit\":null,\"alertPct1\":70,\"alertPct2\":85,\"downgradePct\":90,\"hardStopPct\":100,\"updatedBy\":\"verify-suite\"}")" == "200" ]] \
     || fail "Gate 5: setting 100% limit failed"
   local blk_f="${TMP_DIR}/blk429.txt" blk_code
   blk_code="$(gw_curl -o "${blk_f}" -w "%{http_code}" --max-time 30 -X POST "${GATEWAY_URL}/v1beta/models/${FLASH_MODEL}:generateContent" \
     -H "Content-Type: application/json" -H "User-Agent: ${UA}" -d '{"contents":[{"role":"user","parts":[{"text":"Blocked at 100%"}]}]}')"
-  [[ "${blk_code}" == "429" ]] && grep -Eqi "(action=topup|/topup)" "${blk_f}" || fail "Gate 5: expected HTTP 429 with top-up portal link, got ${blk_code}"
+  [[ "${blk_code}" == "429" ]] && grep -Eqi "(action=topup|/topup)" "${blk_f}" && grep -Eqi "scope=user_monthly" "${blk_f}" || fail "Gate 5: expected HTTP 429 with scope-aware top-up link, got ${blk_code} ($(cat "${blk_f}"))"
 
   local tu_f="${TMP_DIR}/topup.json" tu_code tu_id approver="${ADMIN_EMAIL:-admin@example.org}"
   tu_code="$(dev_curl -o "${tu_f}" -w "%{http_code}" --max-time 20 -X POST "${CONTROL_PLANE_URL}/api/v1/topups" -H "Content-Type: application/json" \
@@ -641,20 +718,39 @@ gate7_bigquery_telemetry_and_trace() {
       soc_c="$(cp_curl -o "${soc_f}" -w "%{http_code}" --max-time 25 "${CONTROL_PLANE_URL}/api/v1/logs/soc?limit=25")"
     fi
     if [[ "${ov_c}" == "200" && "${fin_c}" == "200" && "${soc_c}" == "200" ]]; then
-      if python3 - "${ov_f}" "${fin_f}" "${soc_f}" "${SOC_VIEWER_ENABLED}" "${BILLING_EXPORT_CONFIGURED}" "${TEST_SYNTHETIC_SSN}" <<'PYEOF'
-import json, sys
-ov_p, fin_p, soc_p, soc_on, bill_on, ssn = sys.argv[1:7]
+      if python3 - "${ov_f}" "${fin_f}" "${soc_f}" "${SOC_VIEWER_ENABLED}" "${BILLING_EXPORT_CONFIGURED}" "${TEST_SYNTHETIC_SSN}" "${PROD_SAFE}" "${VERIFY_START_EPOCH}" <<'PYEOF'
+import datetime, json, sys
+ov_p, fin_p, soc_p, soc_on, bill_on, ssn, prod_safe, start_epoch_s = sys.argv[1:9]
+start_epoch = int(start_epoch_s)
 ov = json.load(open(ov_p, encoding="utf-8")); fin = json.load(open(fin_p, encoding="utf-8"))
 reqs = int((ov.get("kpis") or {}).get("totalRequestsMonth") or 0)
 fev = fin.get("events") if isinstance(fin, dict) else fin
 if reqs < 1 or not isinstance(fev, list) or len(fev) < 1: sys.exit(2)
+if prod_safe == "true":
+    latest_ts = None
+    for row in fev:
+        ts_raw = row.get("eventTs") or row.get("event_ts") or ""
+        if not ts_raw:
+            continue
+        try:
+            dt = datetime.datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+            epoch = dt.timestamp()
+            if latest_ts is None or epoch > latest_ts:
+                latest_ts = epoch
+        except Exception:
+            pass
+    if latest_ts is not None and latest_ts < (start_epoch - 600):
+        sys.exit(2)
 if bill_on == "false":
     for r in (ov.get("reconciliationRows") or []): assert r.get("gcpBilledNetUsd") is None, f"fabricated billing: {r}"
 if soc_on == "true":
     raw = open(soc_p, encoding="utf-8").read()
-    assert ssn not in raw, "raw synthetic SSN leaked in /api/v1/logs/soc"
-    if not any(e.get("modelArmorVerdict") == "MASKED" for e in json.loads(raw).get("events", [])): sys.exit(2)
-print(f"  BigQuery live -> requestsMonth={reqs} finopsRows={len(fev)} socEnabled={soc_on}")
+    soc_data = json.loads(raw)
+    assert isinstance(soc_data.get("events"), list), "missing events list in /api/v1/logs/soc"
+    if prod_safe != "true":
+        assert ssn not in raw, "raw synthetic SSN leaked in /api/v1/logs/soc"
+        if not any(e.get("modelArmorVerdict") == "MASKED" for e in soc_data.get("events", [])): sys.exit(2)
+print(f"  BigQuery live -> requestsMonth={reqs} finopsRows={len(fev)} socEnabled={soc_on} prodSafe={prod_safe}")
 PYEOF
       then verified="true"; break
       else
@@ -704,6 +800,28 @@ PYEOF
 }
 
 gate8_idp_sync_job_and_cleanup() {
+  if [[ "${PROD_SAFE}" == "true" ]]; then
+    echo "==> [Gate 8/8] Verifying read-only IdP directory sync dry-run (POST /api/v1/identity/sync?dryRun=true)..."
+    local dry_f="${TMP_DIR}/idp_dryrun.json" dry_code
+    dry_code="$(cp_curl -o "${dry_f}" -w "%{http_code}" --max-time 45 -X POST "${CONTROL_PLANE_URL}/api/v1/identity/sync?dryRun=true" -H "Content-Type: application/json" -d '{"dryRun":true}')"
+    [[ "${dry_code}" == "200" ]] || fail "Gate 8 (--prod-safe): POST /api/v1/identity/sync?dryRun=true returned HTTP ${dry_code}: $(head -c 250 "${dry_f}")"
+    python3 - "${dry_f}" <<'PYEOF'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("dryRun") is True, f"expected dryRun=true in response: {d}"
+assert int(d.get("usersCreated") or 0) == 0 and int(d.get("usersUpdated") or 0) == 0 \
+    and int(d.get("usersOffboarded") or 0) == 0 and int(d.get("keysRevoked") or 0) == 0, \
+    f"dry-run sync reported non-zero mutations: {d}"
+print(
+    f"  IdP sync dry-run -> provider={d.get('provider')} syncMode={d.get('syncMode')} "
+    f"groups={d.get('groupsDiscovered')} plannedCreates={d.get('plannedCreates', 0)} "
+    f"plannedUpdates={d.get('plannedUpdates', 0)} plannedOffboards={d.get('plannedOffboards', 0)}"
+)
+PYEOF
+    pass "Gate 8: Read-only IdP directory sync dry-run verified (zero mutations)"
+    return 0
+  fi
+
   echo "==> [Gate 8/8] Verifying Cloud Scheduler IdP Directory Sync Job & cleaning up..."
   if [[ "${SKIP_SCHEDULER}" != "true" && -n "${PROJECT_ID}" ]] && command -v gcloud >/dev/null 2>&1; then
     local job_name sched_name="agy-idp-directory-sync-${ENV_NAME}"
@@ -738,9 +856,14 @@ gate8_idp_sync_job_and_cleanup() {
 }
 
 echo "================================================================================"
-echo " Antigravity Enterprise Budget Gateway — Unified 8-Gate E2E Verification"
+echo " Antigravity Enterprise Budget Gateway — Unified E2E Verification"
 echo " Project / Region : ${PROJECT_ID:-<unset>} / ${REGION} (env=${ENV_NAME})"
 echo " Auth Mode        : ${AUTH_MODE}"
+if [[ "${PROD_SAFE}" == "true" ]]; then
+  echo " Verify Profile   : PROD-SAFE (read-only: Gates 1, 2, 3, 7, 8)"
+else
+  echo " Verify Profile   : FULL (all 8 pilot gates)"
+fi
 echo " Control Plane    : ${CONTROL_PLANE_URL}"
 echo " Gateway URL      : ${GATEWAY_URL}"
 echo "================================================================================"
@@ -748,11 +871,20 @@ echo ""
 gate1_edge_security; echo ""
 gate2_control_plane_and_catalog; echo ""
 gate3_live_model_probe; echo ""
-gate4_gateway_inference_and_agy_cli; echo ""
-gate5_budget_enforcement_and_topup; echo ""
-gate6_model_armor_sdp; echo ""
+if [[ "${PROD_SAFE}" == "true" ]]; then
+  info "Skipped Gates 4, 5, 6 in --prod-safe mode (zero Phase 1 key minting, canary users, or budget mutations)."
+  echo ""
+else
+  gate4_gateway_inference_and_agy_cli; echo ""
+  gate5_budget_enforcement_and_topup; echo ""
+  gate6_model_armor_sdp; echo ""
+fi
 gate7_bigquery_telemetry_and_trace; echo ""
 gate8_idp_sync_job_and_cleanup; echo ""
 echo "================================================================================"
-echo " ALL 8 VERIFICATION GATES PASSED! (env=${ENV_NAME}, auth_mode=${AUTH_MODE})"
+if [[ "${PROD_SAFE}" == "true" ]]; then
+  echo " PROD-SAFE VERIFICATION PASSED (Gates 1, 2, 3, 7, 8)! (env=${ENV_NAME}, auth_mode=${AUTH_MODE})"
+else
+  echo " ALL 8 VERIFICATION GATES PASSED! (env=${ENV_NAME}, auth_mode=${AUTH_MODE})"
+fi
 echo "================================================================================"

@@ -16,6 +16,7 @@ import type {
   BudgetStatus,
   BulkApplyBudgetInput,
   BulkApplyBudgetResponse,
+  BulkApplyDailyCapMode,
   BusinessUnit,
   ChargebackReportResponse,
   CreateBUInput,
@@ -28,6 +29,7 @@ import type {
   CreateUserInput,
   DecideTopUpInput,
   DiscoveredIdpGroup,
+  DisplayCurrency,
   EmergencyTopUpInput,
   EnforcementScope,
   EnrollmentDeepLinks,
@@ -92,6 +94,9 @@ import type {
   SocAuditEvent,
   Team,
   TelemetrySourceId,
+  TenantConfigExport,
+  TenantConfigImportInput,
+  TenantConfigImportResult,
   TestTelemetrySourceInput,
   TestTelemetrySourceResponse,
   TestWebhookInput,
@@ -104,6 +109,8 @@ import type {
   ToolExecutionStatus,
   ToolTelemetrySource,
   ToolUsageAnalyticsResponse,
+  TopSpenderRow,
+  TopSpendersResponse,
   TopUpRequest,
   UserStatus,
   TopUpScopeType,
@@ -127,6 +134,8 @@ import type {
 } from '@agy/shared';
 
 export type {
+  BulkApplyDailyCapMode,
+  DisplayCurrency,
   EnrollmentDeepLinks,
   PartnerHandoffDownloads,
   PartnerHandoffInstallCommands,
@@ -137,6 +146,11 @@ export type {
   SelfBootstrapResponse,
   SetupManifestArtifact,
   SetupManifestResponse,
+  TenantConfigExport,
+  TenantConfigImportInput,
+  TenantConfigImportResult,
+  TopSpenderRow,
+  TopSpendersResponse,
 };
 
 export class ApiError extends Error {
@@ -154,11 +168,19 @@ export class ApiError extends Error {
 }
 
 const unauthorizedListeners = new Set<() => void>();
+const iapSessionExpiredListeners = new Set<() => void>();
 
 export function onUnauthorizedSession(listener: () => void): () => void {
   unauthorizedListeners.add(listener);
   return () => {
     unauthorizedListeners.delete(listener);
+  };
+}
+
+export function onIapSessionExpired(listener: () => void): () => void {
+  iapSessionExpiredListeners.add(listener);
+  return () => {
+    iapSessionExpiredListeners.delete(listener);
   };
 }
 
@@ -181,17 +203,27 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
 
   if (!res.ok) {
-    if (
-      res.status === 401 &&
-      !url.startsWith('/api/v1/auth/login') &&
-      !url.startsWith('/api/v1/auth/register') &&
-      !url.startsWith('/api/v1/portal/whoami')
-    ) {
-      for (const listener of unauthorizedListeners) {
-        try {
-          listener();
-        } catch {
-          // ignore listener errors
+    if (res.status === 401) {
+      const isIapResponse = Boolean(res.headers.get('x-goog-iap-generated-response'));
+      if (isIapResponse) {
+        for (const listener of iapSessionExpiredListeners) {
+          try {
+            listener();
+          } catch {
+            // ignore listener errors
+          }
+        }
+      } else if (
+        !url.startsWith('/api/v1/auth/login') &&
+        !url.startsWith('/api/v1/auth/register') &&
+        !url.startsWith('/api/v1/portal/whoami')
+      ) {
+        for (const listener of unauthorizedListeners) {
+          try {
+            listener();
+          } catch {
+            // ignore listener errors
+          }
         }
       }
     }
@@ -332,6 +364,61 @@ export function buildUsageExportCsvUrl(params?: UsageAnalyticsParams): string {
     clientSurface: params?.clientSurface,
   });
   return `/api/v1/analytics/usage/export.csv${qs}`;
+}
+
+export interface TopSpendersParams {
+  scopeType?: ScopeType;
+  scopeId?: string;
+  range?: UsageTimeRange;
+  month?: string;
+  source?: TelemetrySourceId;
+  search?: string;
+  sortBy?: 'spend_desc' | 'utilization_desc' | 'tokens_desc' | 'requests_desc' | 'name_asc';
+  page?: number;
+  pageSize?: number;
+}
+
+export type TopSpenderLeaderboardRow = TopSpenderRow & {
+  userEmail?: string;
+  costCenter?: string | null;
+  monthlyLimitUsd?: number;
+};
+
+export type TopSpendersLeaderboardResponse = Omit<TopSpendersResponse, 'items'> & {
+  items: TopSpenderLeaderboardRow[];
+};
+
+export async function getTopSpenders(
+  params?: TopSpendersParams,
+  options?: { signal?: AbortSignal },
+): Promise<TopSpendersLeaderboardResponse> {
+  const qs = toQueryString({
+    scopeType: params?.scopeType,
+    scopeId: params?.scopeId,
+    range: params?.range,
+    month: params?.month,
+    source: params?.source,
+    search: params?.search,
+    sortBy: params?.sortBy,
+    page: params?.page,
+    pageSize: params?.pageSize,
+  });
+  return requestJson<TopSpendersLeaderboardResponse>(`/api/v1/analytics/top-spenders${qs}`, {
+    signal: options?.signal,
+  });
+}
+
+export function buildTopSpendersCsvUrl(params?: TopSpendersParams): string {
+  const qs = toQueryString({
+    scopeType: params?.scopeType,
+    scopeId: params?.scopeId,
+    range: params?.range,
+    month: params?.month,
+    source: params?.source,
+    search: params?.search,
+    sortBy: params?.sortBy,
+  });
+  return `/api/v1/analytics/top-spenders/export.csv${qs}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -710,10 +797,36 @@ export async function upsertBudgetPolicy(
   );
 }
 
+export interface BulkApplyCapSampleUser {
+  userId: string;
+  email: string;
+  displayName: string;
+  currentMonthlyUsdLimit: number;
+  currentMonthlyUncapped: boolean;
+  currentDailyUsdLimit: number | null;
+  nextMonthlyUsdLimit: number;
+  nextDailyUsdLimit: number | null;
+}
+
+export interface BulkApplyCapResponse extends BulkApplyBudgetResponse {
+  affectedCount?: number;
+  customCapsOverriddenCount?: number;
+  sampleUsers?: BulkApplyCapSampleUser[];
+}
+
 export async function bulkApplyBudget(
   input: BulkApplyBudgetInput,
-): Promise<BulkApplyBudgetResponse> {
-  return requestJson<BulkApplyBudgetResponse>('/api/v1/budgets/bulk-apply', {
+): Promise<BulkApplyCapResponse> {
+  return requestJson<BulkApplyCapResponse>('/api/v1/budgets/bulk-apply', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function bulkApplyCap(
+  input: BulkApplyBudgetInput,
+): Promise<BulkApplyCapResponse> {
+  return requestJson<BulkApplyCapResponse>('/api/v1/hierarchy/bulk-apply-cap', {
     method: 'POST',
     body: JSON.stringify(input),
   });
@@ -1008,8 +1121,42 @@ export async function getOpsSettings(): Promise<OpsSettings> {
   return requestJson<OpsSettings>('/api/v1/ops/settings');
 }
 
-export async function getOpsHealthSummary(): Promise<OpsHealthSummaryResponse> {
-  return requestJson<OpsHealthSummaryResponse>('/api/v1/ops/health-summary');
+export type ExtendedOpsHealthSummaryResponse = Omit<OpsHealthSummaryResponse, 'slo24h'> & {
+  slo24h: OpsHealthSummaryResponse['slo24h'] & {
+    availabilityPct?: number;
+    success2xxSharePct?: number;
+    governanceBlocksCount?: number;
+  };
+};
+
+export async function getOpsHealthSummary(): Promise<ExtendedOpsHealthSummaryResponse> {
+  return requestJson<ExtendedOpsHealthSummaryResponse>('/api/v1/ops/health-summary');
+}
+
+export interface TenantConfigImportResponse extends TenantConfigImportResult {
+  diff?: {
+    creates: string[];
+    updates: string[];
+  };
+}
+
+export async function exportTenantConfig(): Promise<TenantConfigExport> {
+  return requestJson<TenantConfigExport>('/api/v1/ops/export-config');
+}
+
+export async function importTenantConfig(
+  payload: TenantConfigExport | TenantConfigImportInput,
+  dryRun = false,
+): Promise<TenantConfigImportResponse> {
+  const qs = dryRun ? '?dryRun=true' : '';
+  const body =
+    payload && typeof payload === 'object' && 'config' in payload
+      ? { ...payload, dryRun }
+      : { config: payload, dryRun };
+  return requestJson<TenantConfigImportResponse>(`/api/v1/ops/import-config${qs}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
 }
 
 export interface AdminKeysParams {
@@ -1130,6 +1277,8 @@ export interface FinOpsLogsFilterParams {
   budgetAction?: BudgetDecision;
   httpStatusClass?: FinOpsStatusClass;
   search?: string;
+  from?: string;
+  to?: string;
   limit?: number;
   page?: number;
 }
@@ -1147,6 +1296,8 @@ export async function getFinOpsLogsPage(
     budgetAction: params?.budgetAction,
     httpStatusClass: params?.httpStatusClass,
     search: params?.search,
+    from: params?.from,
+    to: params?.to,
     limit,
     page,
   });
@@ -1171,20 +1322,13 @@ export function buildFinOpsExportCsvUrl(params?: FinOpsLogsFilterParams): string
     budgetAction: params?.budgetAction,
     httpStatusClass: params?.httpStatusClass,
     search: params?.search,
+    from: params?.from,
+    to: params?.to,
   });
   return `/api/v1/logs/finops/export.csv${qs}`;
 }
 
-export async function getFinOpsLogs(params?: {
-  buId?: string;
-  teamId?: string;
-  userId?: string;
-  modelId?: string;
-  budgetAction?: BudgetDecision;
-  search?: string;
-  limit?: number;
-  page?: number;
-}): Promise<FinOpsEvent[]> {
+export async function getFinOpsLogs(params?: FinOpsLogsFilterParams): Promise<FinOpsEvent[]> {
   const res = await getFinOpsLogsPage({ ...params, limit: params?.limit ?? 120 });
   return res.events;
 }
@@ -1193,6 +1337,8 @@ export async function getSocLogsPage(params?: {
   buId?: string;
   verdict?: ModelArmorVerdict;
   search?: string;
+  from?: string;
+  to?: string;
   limit?: number;
   page?: number;
   includeFullBody?: boolean;
@@ -1203,6 +1349,8 @@ export async function getSocLogsPage(params?: {
     buId: params?.buId,
     verdict: params?.verdict,
     search: params?.search,
+    from: params?.from,
+    to: params?.to,
     limit,
     page,
     includeFullBody: params?.includeFullBody ? 'true' : undefined,
@@ -1223,6 +1371,8 @@ export async function getSocLogs(params?: {
   buId?: string;
   verdict?: ModelArmorVerdict;
   search?: string;
+  from?: string;
+  to?: string;
   limit?: number;
 }): Promise<SocAuditEvent[]> {
   const res = await getSocLogsPage({ ...params, limit: params?.limit ?? 100 });
@@ -1236,7 +1386,10 @@ export async function getSocLogDetail(auditId: string): Promise<SocAuditEvent> {
 export async function getAdminAuditLogs(params?: {
   action?: string;
   actorEmail?: string;
+  buId?: string;
   search?: string;
+  from?: string;
+  to?: string;
   limit?: number;
   page?: number;
 }): Promise<{ events: AdminAuditEvent[]; total: number; page: number; limit: number }> {
@@ -1245,7 +1398,10 @@ export async function getAdminAuditLogs(params?: {
   const qs = toQueryString({
     action: params?.action,
     actorEmail: params?.actorEmail,
+    buId: params?.buId,
     search: params?.search,
+    from: params?.from,
+    to: params?.to,
     limit,
     page,
   });
@@ -1756,7 +1912,7 @@ export async function getFinOpsEfficiency(
 }
 
 export interface ChargebackParams {
-  scopeType?: 'org' | 'bu';
+  scopeType?: 'org' | 'bu' | 'team';
   scopeId?: string;
   range?: UsageTimeRange;
   month?: string;
@@ -1810,7 +1966,7 @@ export async function getFinOpsDigestPreview(
 
 export async function sendFinOpsDigest(input: {
   target?: 'slack' | 'teams' | 'all';
-  scopeType?: 'org' | 'bu';
+  scopeType?: 'org' | 'bu' | 'team';
   scopeId?: string;
   range?: UsageTimeRange;
   month?: string;
@@ -1839,10 +1995,16 @@ export interface ToolAnalyticsParams {
   pageSize?: number;
 }
 
+export type ExtendedToolUsageAnalyticsResponse = Omit<ToolUsageAnalyticsResponse, 'coverage'> & {
+  coverage: ToolUsageAnalyticsResponse['coverage'] & {
+    truncated?: boolean;
+  };
+};
+
 export async function getToolUsageAnalytics(
   params: ToolAnalyticsParams = {},
   options?: { signal?: AbortSignal },
-): Promise<ToolUsageAnalyticsResponse> {
+): Promise<ExtendedToolUsageAnalyticsResponse> {
   const qs = toQueryString({
     scopeType: params.scopeType,
     scopeId: params.scopeId,
@@ -1856,7 +2018,7 @@ export async function getToolUsageAnalytics(
     page: params.page,
     pageSize: params.pageSize,
   });
-  return requestJson<ToolUsageAnalyticsResponse>(`/api/v1/analytics/tools${qs}`, {
+  return requestJson<ExtendedToolUsageAnalyticsResponse>(`/api/v1/analytics/tools${qs}`, {
     signal: options?.signal,
   });
 }
@@ -1886,6 +2048,8 @@ export interface ToolLogsParams {
   buId?: string;
   teamId?: string;
   userId?: string;
+  from?: string;
+  to?: string;
   page?: number;
   pageSize?: number;
 }
@@ -1903,6 +2067,8 @@ export async function getToolLogsPage(
     buId: params.buId,
     teamId: params.teamId,
     userId: params.userId,
+    from: params.from,
+    to: params.to,
     page: params.page,
     pageSize: params.pageSize,
   });
@@ -1952,6 +2118,24 @@ export async function revokeBrokerDevice(
       method: 'DELETE',
     },
   );
+}
+
+export interface PendingDeviceEnrollmentResponse {
+  enrollmentId: string;
+  deviceName: string;
+  os: string;
+  arch: string;
+  clientVersion: string;
+  requestIpPrefix: string | null;
+  createdAt: string;
+  expiresAt: string;
+}
+
+export async function getPendingDeviceEnrollment(
+  enrollmentId: string,
+): Promise<PendingDeviceEnrollmentResponse> {
+  const qs = toQueryString({ enrollmentId });
+  return requestJson<PendingDeviceEnrollmentResponse>(`/api/v1/broker/device/pending${qs}`);
 }
 
 export interface ApproveBrokerDeviceInput {

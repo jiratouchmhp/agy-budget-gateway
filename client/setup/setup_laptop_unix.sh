@@ -714,10 +714,10 @@ download_and_verify_agy_connect() {
   fi
 
   echo "==> Downloading agy-connect checksums (${checksums_url})..."
-  curl -fsSL --max-time 30 "${curl_extra[@]}" "${checksums_url}" -o "${checksums_file}"
+  curl -fsSL --max-time 30 ${curl_extra[@]+"${curl_extra[@]}"} "${checksums_url}" -o "${checksums_file}"
 
   echo "==> Downloading agy-connect (${bin_os}/${bin_arch}) from ${binary_url}..."
-  curl -fsSL --max-time 120 "${curl_extra[@]}" "${binary_url}" -o "${binary_tmp}"
+  curl -fsSL --max-time 120 ${curl_extra[@]+"${curl_extra[@]}"} "${binary_url}" -o "${binary_tmp}"
 
   local expected_sha=""
   expected_sha="$(awk -v os="${bin_os}" -v arch="${bin_arch}" '
@@ -1206,11 +1206,12 @@ elif [[ "${MODE}" == "mtls" ]]; then
     head -c 400 "${MODELS_OUT}" >&2 || true
     echo "" >&2
   fi
-  env -u AGY_LLM_GATEWAY_URL \
+  run_with_timeout 45 env \
+    -u AGY_LLM_GATEWAY_URL \
     -u AGY_LLM_GATEWAY_API_KEY \
     -u AGY_LLM_GATEWAY_WIRE_PROTOCOL \
     -u AGY_LLM_GATEWAY_MODELS \
-    run_with_timeout 45 agy models </dev/null >"${MODELS_OUT}" 2>&1 || {
+    agy models </dev/null >"${MODELS_OUT}" 2>&1 || {
       echo "ERROR: mTLS 'agy models' failed:" >&2
       cat "${MODELS_OUT}" >&2
       exit 1
@@ -1251,14 +1252,15 @@ else
     exit 0
   fi
 
-  env -u AGY_LLM_GATEWAY_URL \
+  run_with_timeout 45 env \
+    -u AGY_LLM_GATEWAY_URL \
     -u AGY_LLM_GATEWAY_WIRE_PROTOCOL \
     -u AGY_LLM_GATEWAY_MODELS \
     -u AGY_LLM_GATEWAY_TIER_FLASH_LITE \
     -u AGY_LLM_GATEWAY_TIER_FLASH \
     -u AGY_LLM_GATEWAY_TIER_PRO \
     AGY_LLM_GATEWAY_API_KEY="${EFFECTIVE_KEY}" \
-    run_with_timeout 45 agy models </dev/null >"${MODELS_OUT}" 2>&1 || {
+    agy models </dev/null >"${MODELS_OUT}" 2>&1 || {
       echo "ERROR: MDM 'agy models' failed:" >&2
       cat "${MODELS_OUT}" >&2
       exit 1
@@ -1266,14 +1268,15 @@ else
   echo "[PASS] MDM agy models succeeded:"
   head -n 10 "${MODELS_OUT}" | sed 's/^/  /'
 
-  env -u AGY_LLM_GATEWAY_URL \
+  run_with_timeout 90 env \
+    -u AGY_LLM_GATEWAY_URL \
     -u AGY_LLM_GATEWAY_WIRE_PROTOCOL \
     -u AGY_LLM_GATEWAY_MODELS \
     -u AGY_LLM_GATEWAY_TIER_FLASH_LITE \
     -u AGY_LLM_GATEWAY_TIER_FLASH \
     -u AGY_LLM_GATEWAY_TIER_PRO \
     AGY_LLM_GATEWAY_API_KEY="${EFFECTIVE_KEY}" \
-    run_with_timeout 90 agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4." </dev/null >"${PROMPT_OUT}" 2>&1 || {
+    agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4." </dev/null >"${PROMPT_OUT}" 2>&1 || {
       echo "ERROR: MDM 'agy --model gemini-4-hydrogen -p ...' failed:" >&2
       cat "${PROMPT_OUT}" >&2
       exit 1

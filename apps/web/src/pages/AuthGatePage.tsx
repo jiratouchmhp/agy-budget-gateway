@@ -8,17 +8,14 @@ import type {
 import {
   AlertCircle,
   ArrowRight,
-  Check,
   CheckCircle2,
   ChevronDown,
-  Copy,
+  Clock,
   Eye,
   EyeOff,
-  KeyRound,
   Lock,
   ShieldAlert,
   ShieldCheck,
-  Terminal,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -30,6 +27,11 @@ import {
 } from '../api/client';
 import { StatusTag } from '../components/StatusTag';
 import { AntigravityLogo } from '../components/icons/BrandIcons';
+import {
+  PortalLocaleToggle,
+  usePortalLocale,
+  type PortalCopy,
+} from '../i18n/portalCopy';
 import { formatAuthModeLabel, formatIdpProviderLabel } from '../utils/format';
 
 type AuthTab = 'login' | 'register';
@@ -55,46 +57,46 @@ function isExternalIdp(provider: IdpProvider): boolean {
   );
 }
 
-function buildUrlAuthErrorNotice(code: string, email: string | null): UrlAuthErrorNotice {
+function buildUrlAuthErrorNotice(
+  code: string,
+  email: string | null,
+  copy: PortalCopy['authGate'],
+): UrlAuthErrorNotice {
+  const errs = copy.urlErrors;
   switch (code) {
     case 'unmapped_group':
       return {
         code,
-        title: 'IdP Group Membership Required',
+        title: errs.unmapped_group.title,
         detail: email
-          ? `Your corporate account (${email}) signed in via SSO, but is not a member of an authorized IdP group mapped to an AI Gateway team.`
-          : 'Your corporate account signed in via SSO, but is not a member of an authorized IdP group mapped to an AI Gateway team.',
-        action:
-          'Ask your organization administrator to add your account to a mapped IdP group in Identity & Access, then retry SSO sign-in.',
+          ? errs.unmapped_group.detailWithEmail.replace('{email}', email)
+          : errs.unmapped_group.detailNoEmail,
+        action: errs.unmapped_group.action,
         tone: 'alert',
       };
     case 'domain_mismatch':
       return {
         code,
-        title: 'Authorized Corporate Domain Required',
-        detail:
-          'Your Workspace hosted domain does not match this platform’s authorized corporate domain policy.',
-        action: 'Sign in again using your approved corporate Google Workspace account.',
+        title: errs.domain_mismatch.title,
+        detail: errs.domain_mismatch.detail,
+        action: errs.domain_mismatch.action,
         tone: 'blocked',
       };
     case 'idp_error':
       return {
         code,
-        title: 'Identity Provider Sign-In Cancelled or Rejected',
-        detail:
-          'Your identity provider returned an authentication error before completing sign-in.',
-        action:
-          'Retry SSO sign-in or confirm with your administrator that the OIDC application and Redirect URI are authorized.',
+        title: errs.idp_error.title,
+        detail: errs.idp_error.detail,
+        action: errs.idp_error.action,
         tone: 'blocked',
       };
     case 'invalid_state':
     case 'invalid_nonce':
       return {
         code,
-        title: 'SSO Login Session Expired',
-        detail:
-          'The PKCE authentication state expired or did not match the browser cookie.',
-        action: 'Start a fresh SSO sign-in below.',
+        title: errs.invalid_state.title,
+        detail: errs.invalid_state.detail,
+        action: errs.invalid_state.action,
         tone: 'alert',
       };
     case 'discovery_failed':
@@ -103,52 +105,52 @@ function buildUrlAuthErrorNotice(code: string, email: string | null): UrlAuthErr
     case 'invalid_id_token':
       return {
         code,
-        title: 'Enterprise OIDC Token Verification Failed',
-        detail:
-          'The control plane could not complete OIDC token exchange or JWKS signature validation.',
-        action:
-          'Verify the OIDC Issuer URL, Client ID, and Secret Manager client secret (agy-oidc-client-secret).',
+        title: errs.token_error.title,
+        detail: errs.token_error.detail,
+        action: errs.token_error.action,
         tone: 'blocked',
       };
     case 'email_unverified':
     case 'missing_email':
       return {
         code,
-        title: 'Verified Corporate Email Missing',
-        detail: 'The identity provider did not supply a verified work email claim.',
-        action:
-          'Ensure the OIDC app registration returns a verified email claim under openid, email, and profile scopes.',
+        title: errs.email_missing.title,
+        detail: errs.email_missing.detail,
+        action: errs.email_missing.action,
         tone: 'blocked',
       };
     case 'account_inactive':
       return {
         code,
-        title: 'Account Suspended or Offboarded',
-        detail: 'Your AI Gateway account is not active.',
-        action: 'Contact your organization administrator to restore access.',
+        title: errs.account_inactive.title,
+        detail: errs.account_inactive.detail,
+        action: errs.account_inactive.action,
         tone: 'blocked',
       };
     case 'team_unavailable':
     case 'provisioning_failed':
       return {
         code,
-        title: 'Automatic Team Provisioning Unavailable',
-        detail: 'No active team could be assigned during just-in-time provisioning.',
-        action: 'Contact your platform administrator to check team and group mapping configuration.',
+        title: errs.provisioning_failed.title,
+        detail: errs.provisioning_failed.detail,
+        action: errs.provisioning_failed.action,
         tone: 'blocked',
       };
     default:
       return {
         code,
-        title: 'Enterprise Sign-In Error',
-        detail: `Authentication could not be completed (${code}).`,
-        action: 'Retry signing in or contact your organization administrator.',
+        title: errs.default.title,
+        detail: errs.default.detail.replace('{code}', code),
+        action: errs.default.action,
         tone: 'blocked',
       };
   }
 }
 
 export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProps) {
+  const { locale, setLocale, copy } = usePortalLocale();
+  const t = copy.authGate;
+
   // Determine which of the 3 mutually exclusive states applies
   const isDay0Setup = !capabilities.onboardingCompleted;
   const isEnterpriseSsoState =
@@ -166,16 +168,21 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
 
   const [tab, setTab] = useState<AuthTab>('login');
 
-  // Parse URL ?auth_error= & ?email= notice once on mount
-  const initialUrlNotice = useMemo<UrlAuthErrorNotice | null>(() => {
+  // Parse URL ?auth_error= & ?email= once so it re-renders cleanly on locale toggle
+  const initialUrlParams = useMemo<{ code: string; email: string | null } | null>(() => {
     if (typeof window === 'undefined') return null;
     const params = new URLSearchParams(window.location.search);
     const errCode = params.get('auth_error')?.trim();
     if (!errCode) return null;
     const email = params.get('email')?.trim() || null;
-    return buildUrlAuthErrorNotice(errCode, email);
+    return { code: errCode, email };
   }, []);
-  const [urlNotice, setUrlNotice] = useState<UrlAuthErrorNotice | null>(initialUrlNotice);
+  const [urlNoticeDismissed, setUrlNoticeDismissed] = useState(false);
+
+  const urlNotice = useMemo<UrlAuthErrorNotice | null>(() => {
+    if (!initialUrlParams || urlNoticeDismissed) return null;
+    return buildUrlAuthErrorNotice(initialUrlParams.code, initialUrlParams.email, t);
+  }, [initialUrlParams, urlNoticeDismissed, t]);
 
   // Sign In state
   const [loginEmail, setLoginEmail] = useState('');
@@ -192,35 +199,36 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
   const [teamId, setTeamId] = useState('');
   const [inviteCode, setInviteCode] = useState('');
 
-  // Submission & helper state
+  // Submission state
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copiedSecretCmd, setCopiedSecretCmd] = useState(false);
-
-  const secretLookupCmd =
-    'gcloud secrets versions access latest --secret="agy-bootstrap-admin-password-<env>"';
 
   useEffect(() => {
     if (isDay0Setup) {
-      document.title = 'Initial Platform Setup — Antigravity Enterprise Gateway';
+      document.title = `${t.day0Title} — Antigravity`;
     } else if (isEnterpriseSsoState) {
-      document.title = `Sign In with ${capabilities.oidcProviderLabel} — Antigravity`;
+      document.title = `${t.ssoButtonPrefix} ${capabilities.oidcProviderLabel} — Antigravity`;
     } else {
       document.title =
         tab === 'register' && canShowSelfRegistration
-          ? 'Create Developer Account — Antigravity Enterprise Gateway'
-          : 'Sign In — Antigravity Enterprise Gateway';
+          ? `${t.registerTitle} — Antigravity`
+          : `${t.localSignInTitle} — Antigravity`;
     }
-  }, [isDay0Setup, isEnterpriseSsoState, capabilities.oidcProviderLabel, tab, canShowSelfRegistration]);
+  }, [
+    isDay0Setup,
+    isEnterpriseSsoState,
+    capabilities.oidcProviderLabel,
+    tab,
+    canShowSelfRegistration,
+    t,
+  ]);
 
-  // Reset tab back to login if self-registration is unavailable
   useEffect(() => {
     if (!canShowSelfRegistration && tab === 'register') {
       setTab('login');
     }
   }, [canShowSelfRegistration, tab]);
 
-  // Load teams ONLY when self-registration tab is actively permitted
   useEffect(() => {
     if (!canShowSelfRegistration) return;
     let active = true;
@@ -245,7 +253,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
   }, [canShowSelfRegistration]);
 
   function dismissUrlNotice() {
-    setUrlNotice(null);
+    setUrlNoticeDismissed(true);
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       url.searchParams.delete('auth_error');
@@ -265,7 +273,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
     setError(null);
     const trimmedEmail = loginEmail.trim();
     if (!trimmedEmail || !loginPassword) {
-      setError('Enter your work email and password to sign in.');
+      setError(t.errEnterCredentials);
       return;
     }
 
@@ -277,7 +285,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
       });
       await onAuthenticated(session);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to sign in. Check your credentials.');
+      setError(err instanceof Error ? err.message : t.errSignInFailed);
     } finally {
       setSubmitting(false);
     }
@@ -288,19 +296,19 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
     setError(null);
 
     if (displayName.trim().length < 2) {
-      setError('Display name must be at least 2 characters.');
+      setError(t.errNameTooShort);
       return;
     }
     if (registerPassword.length < 10) {
-      setError('Password must be at least 10 characters.');
+      setError(t.errPasswordTooShort);
       return;
     }
     if (!teamId) {
-      setError('Select an active team to assign your developer quota.');
+      setError(t.errTeamRequired);
       return;
     }
     if (capabilities.selfServeInviteRequired && !inviteCode.trim()) {
-      setError('An organization invite code is required to register.');
+      setError(t.errInviteRequired);
       return;
     }
 
@@ -315,9 +323,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
       });
       await onAuthenticated(session);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Registration failed. Review your details and retry.',
-      );
+      setError(err instanceof Error ? err.message : t.errRegisterFailed);
     } finally {
       setSubmitting(false);
     }
@@ -327,9 +333,9 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
   const oidcLoginUrl = getOidcLoginUrl();
 
   const headerBadgeLabel = isDay0Setup
-    ? 'INITIAL SETUP'
+    ? t.badgeInitialSetup
     : isEnterpriseSsoState
-      ? 'ENTERPRISE SSO'
+      ? t.badgeEnterpriseSso
       : formatAuthModeLabel(capabilities.authMode).toUpperCase();
 
   return (
@@ -339,7 +345,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
     >
       {/* Top Minimal Editorial Masthead */}
       <header className="border-b border-border bg-surface/85">
-        <div className="mx-auto flex h-14 max-w-[960px] items-center justify-between px-5 lg:px-8">
+        <div className="mx-auto flex h-14 max-w-[960px] items-center justify-between gap-3 px-5 lg:px-8">
           <div className="flex items-center gap-2.5">
             <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-card shadow-2xs">
               <AntigravityLogo size={20} />
@@ -349,22 +355,20 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                 Antigravity
               </span>
               <span className="block text-[10.5px] font-medium text-ink-muted">
-                Enterprise AI Budget Gateway
+                {t.brandSubtitle}
               </span>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
             <StatusTag label={headerBadgeLabel} tone="cobalt" mono />
-            {capabilities.telemetrySource === 'bigquery' ? (
-              <StatusTag label="LIVE BIGQUERY" tone="healthy" mono />
-            ) : null}
+            <PortalLocaleToggle locale={locale} onChange={setLocale} />
           </div>
         </div>
       </header>
 
       {/* Main Centered Single-Focus Entry Container */}
-      <main className="mx-auto flex w-full max-w-[520px] flex-1 flex-col justify-center px-5 py-10 lg:py-14">
+      <main className="mx-auto flex w-full max-w-[500px] flex-1 flex-col justify-center px-5 py-10 lg:py-14">
         {/* URL Query ?auth_error= Actionable Notice Banner */}
         {urlNotice ? (
           <div
@@ -402,7 +406,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
               </div>
               <button
                 type="button"
-                aria-label="Dismiss authentication notice"
+                aria-label={copy.common.close}
                 onClick={dismissUrlNotice}
                 className="rounded p-1 text-ink-muted hover:bg-surface/60 hover:text-ink-primary"
               >
@@ -413,147 +417,129 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
         ) : null}
 
         {/* ================================================================= */}
-        {/* STATE A — DAY-0 INITIAL SETUP (!capabilities.onboardingCompleted) */}
+        {/* STATE A — PRE-SETUP NEUTRAL GATE (!capabilities.onboardingCompleted) */}
+        {/* ONB-09: Calm visitor message; admin sign-in tucked in disclosure  */}
         {/* ================================================================= */}
         {isDay0Setup ? (
           <section
             data-testid="auth-state-day0"
             className="ledger-surface overflow-hidden"
           >
-            <div className="border-b border-border bg-surface-subtle/60 px-6 py-4">
+            <div className="border-b border-border bg-surface-subtle/60 px-6 py-5">
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-blue-5 uppercase">
-                  <KeyRound className="h-3.5 w-3.5" />
-                  Day-0 Bootstrap Admin
+                  <Clock className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  {t.badgeInitialSetup}
                 </span>
-                <StatusTag label="STEP 0 OF 4" tone="cobalt" mono />
               </div>
-              <h1 className="mt-2 text-[18px] font-semibold tracking-tight text-ink-primary">
-                Initial Platform Setup — Bootstrap Admin
+              <h1 className="mt-2.5 text-[19px] font-semibold tracking-tight text-ink-primary">
+                {t.day0Title}
               </h1>
-              <p className="mt-1 text-xs leading-relaxed text-ink-secondary">
-                Sign in with the bootstrap administrator account to connect your enterprise IdP,
-                configure teams &amp; budgets, and activate user access.
+              <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                {t.day0Subtitle}
               </p>
             </div>
 
             <div className="space-y-5 p-6">
-              {/* Secret Manager Helper Callout */}
-              <div className="rounded-lg border border-accent-border bg-accent-subtle/65 p-3.5 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-blue-5">
-                    <Terminal className="h-3.5 w-3.5" />
-                    Retrieve One-Time Setup Password
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(secretLookupCmd);
-                      setCopiedSecretCmd(true);
-                      window.setTimeout(() => setCopiedSecretCmd(false), 1800);
-                    }}
-                    className="inline-flex items-center gap-1 rounded border border-accent-border bg-card px-2 py-0.5 text-[11px] font-medium text-blue-5 hover:bg-surface-hover"
-                  >
-                    {copiedSecretCmd ? (
-                      <Check className="h-3 w-3 text-status-healthy" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                    {copiedSecretCmd ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-                <p className="mt-1.5 leading-relaxed text-ink-secondary">
-                  Fetch the provisioned bootstrap password from Google Cloud Secret Manager (
-                  <code className="font-mono-tabular font-medium text-ink-primary">
-                    agy-bootstrap-admin-password-&lt;env&gt;
-                  </code>
-                  ):
-                </p>
-                <pre className="mt-2 overflow-x-auto rounded border border-border bg-surface px-2.5 py-2 font-mono-tabular text-[11px] text-ink-primary">
-                  {secretLookupCmd}
-                </pre>
+              <div className="rounded-lg border border-line bg-paper px-4 py-3 text-xs leading-relaxed text-mid">
+                {t.day0Notice}
               </div>
 
-              {error ? (
-                <div
-                  role="alert"
-                  data-testid="auth-error-banner"
-                  className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked"
-                >
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span className="leading-relaxed">{error}</span>
-                </div>
-              ) : null}
-
-              <form
-                onSubmit={handleLoginSubmit}
-                data-testid="auth-login-form"
-                className="space-y-4"
+              <details
+                data-testid="day0-admin-signin-disclosure"
+                open={Boolean(error)}
+                className="group border-t border-border pt-4"
               >
-                <div>
-                  <label htmlFor="auth-login-email" className="ledger-label">
-                    Bootstrap Admin Email
-                  </label>
-                  <input
-                    id="auth-login-email"
-                    data-testid="auth-login-email"
-                    type="email"
-                    autoComplete="email"
-                    required
-                    placeholder="admin@company.example.com"
-                    value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
-                    className="ledger-input"
-                  />
-                </div>
+                <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-ink-secondary transition-colors hover:text-ink-primary">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Lock className="h-3.5 w-3.5 text-ink-muted" strokeWidth={1.75} />
+                    {t.day0AdminDisclosure}
+                  </span>
+                  <ChevronDown className="h-3.5 w-3.5 text-ink-muted transition-transform group-open:rotate-180" />
+                </summary>
 
-                <div>
-                  <label htmlFor="auth-login-password" className="ledger-label">
-                    One-Time Setup Password
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="auth-login-password"
-                      data-testid="auth-login-password"
-                      type={showLoginPassword ? 'text' : 'password'}
-                      autoComplete="current-password"
-                      required
-                      placeholder="Paste setup password from Secret Manager"
-                      value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
-                      className="ledger-input pr-10"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowLoginPassword((v) => !v)}
-                      aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
-                      className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-ink-muted hover:bg-surface-subtle hover:text-ink-primary"
+                <div className="mt-4 space-y-4 rounded-lg border border-border bg-surface-subtle/35 p-4">
+                  <p className="text-[11.5px] leading-relaxed text-ink-secondary">
+                    {t.day0AdminHint}
+                  </p>
+
+                  {error ? (
+                    <div
+                      role="alert"
+                      data-testid="auth-error-banner"
+                      className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked"
                     >
-                      {showLoginPassword ? (
-                        <EyeOff className="h-3.5 w-3.5" />
-                      ) : (
-                        <Eye className="h-3.5 w-3.5" />
-                      )}
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                      <span className="leading-relaxed">{error}</span>
+                    </div>
+                  ) : null}
+
+                  <form
+                    onSubmit={handleLoginSubmit}
+                    data-testid="auth-login-form"
+                    className="space-y-3.5"
+                  >
+                    <div>
+                      <label htmlFor="auth-login-email" className="ledger-label">
+                        {t.day0AdminEmailLabel}
+                      </label>
+                      <input
+                        id="auth-login-email"
+                        data-testid="auth-login-email"
+                        type="email"
+                        autoComplete="email"
+                        required
+                        placeholder="admin@organization.example"
+                        value={loginEmail}
+                        onChange={(e) => setLoginEmail(e.target.value)}
+                        className="ledger-input"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="auth-login-password" className="ledger-label">
+                        {t.day0AdminPasswordLabel}
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="auth-login-password"
+                          data-testid="auth-login-password"
+                          type={showLoginPassword ? 'text' : 'password'}
+                          autoComplete="current-password"
+                          required
+                          placeholder={t.day0AdminPasswordPlaceholder}
+                          value={loginPassword}
+                          onChange={(e) => setLoginPassword(e.target.value)}
+                          className="ledger-input pr-10"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowLoginPassword((v) => !v)}
+                          aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                          className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-ink-muted hover:bg-surface-subtle hover:text-ink-primary"
+                        >
+                          {showLoginPassword ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      id="btn-auth-login"
+                      data-testid="btn-auth-login"
+                      disabled={submitting}
+                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {submitting ? t.day0SubmitBusy : t.day0SubmitIdle}
+                      <ArrowRight className="h-3.5 w-3.5" />
                     </button>
-                  </div>
+                  </form>
                 </div>
-
-                <button
-                  type="submit"
-                  id="btn-auth-login"
-                  data-testid="btn-auth-login"
-                  disabled={submitting}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-blue-5 hover:border-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
-                >
-                  {submitting ? 'Verifying Bootstrap Admin…' : 'Sign In & Begin Platform Setup'}
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
-              </form>
-
-              <p className="border-t border-border pt-3.5 text-center text-[11.5px] leading-relaxed text-ink-muted">
-                Developer accounts and SSO sign-in become available automatically once initial
-                platform onboarding is complete.
-              </p>
+              </details>
             </div>
           </section>
         ) : null}
@@ -570,7 +556,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
               <div className="flex items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-blue-5 uppercase">
                   <ShieldCheck className="h-3.5 w-3.5" />
-                  Enterprise Identity SSO
+                  {t.ssoTag}
                 </span>
                 <StatusTag
                   label={formatIdpProviderLabel(capabilities.activeIdpProvider)}
@@ -578,12 +564,9 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                 />
               </div>
               <h1 className="mt-2.5 text-[20px] font-semibold tracking-tight text-ink-primary">
-                Sign in to Antigravity
+                {t.ssoTitle}
               </h1>
-              <p className="mt-1 text-xs leading-relaxed text-ink-secondary">
-                Access the Operations Console and Developer Self-Serve Portal using your corporate
-                single sign-on account.
-              </p>
+              <p className="mt-1 text-xs leading-relaxed text-ink-secondary">{t.ssoSubtitle}</p>
             </div>
 
             <div className="space-y-5 p-6">
@@ -593,12 +576,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                   className="flex items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/70 px-3.5 py-2.5 text-xs text-status-alert"
                 >
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span className="leading-relaxed text-ink-primary">
-                    OIDC SSO requires an HTTPS Issuer URL and Client ID in Identity &amp; Access.
-                    {!capabilities.bootstrapAdminRetired
-                      ? ' Use break-glass admin recovery below to finish IdP configuration.'
-                      : ''}
-                  </span>
+                  <span className="leading-relaxed text-ink-primary">{t.ssoNotReadyNotice}</span>
                 </div>
               ) : null}
 
@@ -606,26 +584,26 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                 href={oidcLoginUrl}
                 id="btn-oidc-sso-login"
                 data-testid="btn-oidc-sso-login"
-                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:bg-blue-5 hover:border-blue-5"
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5"
               >
                 <Lock className="h-4 w-4" />
-                Sign in with {capabilities.oidcProviderLabel}
+                {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
                 <ArrowRight className="h-4 w-4" />
               </a>
 
               <div className="rounded-lg border border-border bg-surface-subtle/40 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-ink-secondary">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-ink-primary">Access policy</span>
+                  <span className="font-medium text-ink-primary">{t.accessPolicyLabel}</span>
                   <span className="font-mono-tabular text-[10.5px] text-ink-muted">
                     {capabilities.unmappedUserPolicy === 'deny'
-                      ? 'STRICT GROUP MAPPING'
-                      : 'JIT DEFAULT TEAM'}
+                      ? t.accessPolicyStrictTag
+                      : t.accessPolicyJitTag}
                   </span>
                 </div>
                 <p className="mt-1">
                   {capabilities.unmappedUserPolicy === 'deny'
-                    ? 'Roles and team budget caps are assigned automatically from your enterprise IdP group memberships.'
-                    : 'Authenticated corporate users inherit mapped IdP group roles or auto-enroll into the default pilot team.'}
+                    ? t.accessPolicyStrictDesc
+                    : t.accessPolicyJitDesc}
                 </p>
               </div>
 
@@ -635,7 +613,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                   className="group border-t border-border pt-4"
                 >
                   <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-ink-muted transition-colors hover:text-ink-primary">
-                    <span>Break-glass admin recovery</span>
+                    <span>{t.breakGlassTitle}</span>
                     <ChevronDown className="h-3.5 w-3.5 transition-transform group-open:rotate-180" />
                   </summary>
 
@@ -645,8 +623,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     className="mt-4 space-y-3.5 rounded-lg border border-border bg-surface-subtle/35 p-4"
                   >
                     <p className="text-[11.5px] leading-relaxed text-ink-secondary">
-                      Emergency local administrator access. Retire this password from Identity
-                      &amp; Access once SSO admin sign-in is confirmed.
+                      {t.breakGlassDesc}
                     </p>
 
                     {error ? (
@@ -662,7 +639,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
 
                     <div>
                       <label htmlFor="auth-login-email" className="ledger-label">
-                        Admin Email
+                        {t.breakGlassEmailLabel}
                       </label>
                       <input
                         id="auth-login-email"
@@ -670,7 +647,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         type="email"
                         autoComplete="email"
                         required
-                        placeholder="admin@company.example.com"
+                        placeholder="admin@organization.example"
                         value={loginEmail}
                         onChange={(e) => setLoginEmail(e.target.value)}
                         className="ledger-input"
@@ -679,7 +656,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
 
                     <div>
                       <label htmlFor="auth-login-password" className="ledger-label">
-                        Recovery Password
+                        {t.breakGlassPasswordLabel}
                       </label>
                       <div className="relative">
                         <input
@@ -688,7 +665,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                           type={showLoginPassword ? 'text' : 'password'}
                           autoComplete="current-password"
                           required
-                          placeholder="Enter break-glass password"
+                          placeholder={t.breakGlassPasswordPlaceholder}
                           value={loginPassword}
                           onChange={(e) => setLoginPassword(e.target.value)}
                           className="ledger-input pr-10"
@@ -697,7 +674,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                           type="button"
                           onClick={() => setShowLoginPassword((v) => !v)}
                           aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
-                          className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-1 text-ink-muted hover:bg-surface-subtle hover:text-ink-primary"
+                          className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-ink-muted hover:bg-surface-subtle hover:text-ink-primary"
                         >
                           {showLoginPassword ? (
                             <EyeOff className="h-3.5 w-3.5" />
@@ -715,7 +692,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       disabled={submitting}
                       className="ledger-btn-secondary w-full justify-center py-2 text-xs"
                     >
-                      {submitting ? 'Signing in…' : 'Sign In (Break-Glass Admin)'}
+                      {submitting ? t.breakGlassSubmitBusy : t.breakGlassSubmitIdle}
                     </button>
                   </form>
                 </details>
@@ -732,7 +709,6 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
             data-testid="auth-state-local"
             className="ledger-surface overflow-hidden"
           >
-            {/* Segmented Tab Bar ONLY when allowLocalSelfRegistration === true */}
             {canShowSelfRegistration ? (
               <div className="border-b border-border bg-surface-subtle/60 p-3">
                 <div
@@ -753,7 +729,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         : 'text-ink-secondary hover:text-ink-primary'
                     }`}
                   >
-                    Sign In
+                    {t.tabSignIn}
                   </button>
                   <button
                     type="button"
@@ -768,7 +744,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         : 'text-ink-secondary hover:text-ink-primary'
                     }`}
                   >
-                    Create Developer Account
+                    {t.tabRegister}
                   </button>
                 </div>
               </div>
@@ -794,16 +770,14 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                 >
                   <div>
                     <h1 className="text-[18px] font-semibold tracking-tight text-ink-primary">
-                      Sign in to Antigravity
+                      {t.localSignInTitle}
                     </h1>
-                    <p className="mt-0.5 text-xs text-ink-secondary">
-                      Enter your work email and password to access your workspace.
-                    </p>
+                    <p className="mt-0.5 text-xs text-ink-secondary">{t.localSignInSubtitle}</p>
                   </div>
 
                   <div>
                     <label htmlFor="auth-login-email" className="ledger-label">
-                      Work Email
+                      {t.workEmailLabel}
                     </label>
                     <input
                       id="auth-login-email"
@@ -811,7 +785,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       type="email"
                       autoComplete="email"
                       required
-                      placeholder="you@company.example.com"
+                      placeholder="you@organization.example"
                       value={loginEmail}
                       onChange={(e) => setLoginEmail(e.target.value)}
                       className="ledger-input"
@@ -820,7 +794,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
 
                   <div>
                     <label htmlFor="auth-login-password" className="ledger-label">
-                      Password
+                      {t.passwordLabel}
                     </label>
                     <div className="relative">
                       <input
@@ -829,7 +803,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         type={showLoginPassword ? 'text' : 'password'}
                         autoComplete="current-password"
                         required
-                        placeholder="Enter your password"
+                        placeholder={t.passwordPlaceholder}
                         value={loginPassword}
                         onChange={(e) => setLoginPassword(e.target.value)}
                         className="ledger-input pr-10"
@@ -854,9 +828,9 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     id="btn-auth-login"
                     data-testid="btn-auth-login"
                     disabled={submitting}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-blue-5 hover:border-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
                   >
-                    {submitting ? 'Signing in…' : 'Sign In'}
+                    {submitting ? t.signInBusy : t.signInIdle}
                     <ArrowRight className="h-3.5 w-3.5" />
                   </button>
 
@@ -868,7 +842,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         className="ledger-btn-secondary w-full justify-center py-2 text-xs"
                       >
                         <Lock className="h-3.5 w-3.5 text-blue-5" />
-                        Sign in with {capabilities.oidcProviderLabel}
+                        {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
                       </a>
                     </div>
                   ) : null}
@@ -876,18 +850,18 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                   <div className="border-t border-border pt-4 text-center text-xs text-ink-muted">
                     {canShowSelfRegistration ? (
                       <>
-                        Need developer gateway access?{' '}
+                        {t.needAccessPrompt}{' '}
                         <button
                           type="button"
                           onClick={() => switchTab('register')}
                           className="font-semibold text-blue-5 hover:underline"
                         >
-                          Create a developer account
+                          {t.createAccountLink}
                         </button>
                       </>
                     ) : (
                       <span data-testid="auth-admin-provisioned-note">
-                        Accounts are provisioned by your platform administrator.
+                        {t.adminProvisionedNote}
                       </span>
                     )}
                   </div>
@@ -900,12 +874,9 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                 >
                   <div>
                     <h1 className="text-[18px] font-semibold tracking-tight text-ink-primary">
-                      Create Developer Account
+                      {t.registerTitle}
                     </h1>
-                    <p className="mt-0.5 text-xs text-ink-secondary">
-                      Self-enroll into your team pool with an active personal quota ($100/mo ·
-                      $25/day).
-                    </p>
+                    <p className="mt-0.5 text-xs text-ink-secondary">{t.registerSubtitle}</p>
                   </div>
 
                   <div>
@@ -913,7 +884,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       htmlFor="auth-register-name"
                       className="mb-1.5 block text-xs font-medium text-ink-secondary"
                     >
-                      Full Name
+                      {t.fullNameLabel}
                     </label>
                     <input
                       id="auth-register-name"
@@ -934,7 +905,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       htmlFor="auth-register-email"
                       className="mb-1.5 block text-xs font-medium text-ink-secondary"
                     >
-                      Work Email
+                      {t.workEmailLabel}
                     </label>
                     <input
                       id="auth-register-email"
@@ -945,7 +916,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       placeholder={
                         capabilities.selfServeAllowedDomains[0]
                           ? `you@${capabilities.selfServeAllowedDomains[0]}`
-                          : 'you@company.example.com'
+                          : 'you@organization.example'
                       }
                       value={registerEmail}
                       onChange={(e) => setRegisterEmail(e.target.value)}
@@ -956,7 +927,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         data-testid="auth-domain-hint"
                         className="mt-1 text-[11px] text-ink-muted"
                       >
-                        Allowed email domains:{' '}
+                        {t.allowedDomainsLabel}{' '}
                         <span className="font-mono-tabular text-ink-secondary">
                           {capabilities.selfServeAllowedDomains.map((d) => `@${d}`).join(', ')}
                         </span>
@@ -970,7 +941,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         htmlFor="auth-register-password"
                         className="text-xs font-medium text-ink-secondary"
                       >
-                        Password
+                        {t.passwordLabel}
                       </label>
                       <span
                         className={`inline-flex items-center gap-1 font-mono-tabular text-[11px] ${
@@ -978,7 +949,8 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         }`}
                       >
                         {passwordMeetsLength ? <CheckCircle2 className="h-3 w-3" /> : null}
-                        {registerPassword.length}/10+ chars
+                        {registerPassword.length}
+                        {t.charsCountSuffix}
                       </span>
                     </div>
                     <div className="relative">
@@ -989,7 +961,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         autoComplete="new-password"
                         required
                         minLength={10}
-                        placeholder="Minimum 10 characters"
+                        placeholder={t.minCharsHint}
                         value={registerPassword}
                         onChange={(e) => setRegisterPassword(e.target.value)}
                         className="ledger-input pr-10"
@@ -1014,7 +986,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       htmlFor="auth-register-team"
                       className="mb-1.5 block text-xs font-medium text-ink-secondary"
                     >
-                      Engineering Team
+                      {t.teamLabel}
                     </label>
                     <select
                       id="auth-register-team"
@@ -1026,13 +998,13 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       className="ledger-input"
                     >
                       {loadingTeams ? (
-                        <option value="">Loading teams…</option>
+                        <option value="">{t.loadingTeams}</option>
                       ) : teams.length === 0 ? (
-                        <option value="">No active teams available</option>
+                        <option value="">{t.noActiveTeams}</option>
                       ) : (
-                        teams.map((t) => (
-                          <option key={t.teamId} value={t.teamId}>
-                            {t.name} — {t.buName}
+                        teams.map((teamOpt) => (
+                          <option key={teamOpt.teamId} value={teamOpt.teamId}>
+                            {teamOpt.name} — {teamOpt.buName}
                           </option>
                         ))
                       )}
@@ -1045,7 +1017,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         htmlFor="auth-register-invite"
                         className="mb-1.5 block text-xs font-medium text-ink-secondary"
                       >
-                        Organization Invite Code
+                        {t.inviteCodeLabel}
                       </label>
                       <input
                         id="auth-register-invite"
@@ -1053,7 +1025,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         type="text"
                         required
                         autoComplete="off"
-                        placeholder="Enter team invite code"
+                        placeholder={t.inviteCodePlaceholder}
                         value={inviteCode}
                         onChange={(e) => setInviteCode(e.target.value)}
                         className="ledger-input font-mono-tabular text-xs"
@@ -1066,20 +1038,20 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     id="btn-auth-register"
                     data-testid="btn-auth-register"
                     disabled={submitting || loadingTeams || teams.length === 0}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:bg-blue-5 hover:border-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
+                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
                   >
                     <UserPlus className="h-3.5 w-3.5" />
-                    {submitting ? 'Creating Account…' : 'Create Developer Account'}
+                    {submitting ? t.registerSubmitBusy : t.registerSubmitIdle}
                   </button>
 
                   <div className="border-t border-border pt-4 text-center text-xs text-ink-muted">
-                    Already have an account?{' '}
+                    {t.alreadyHaveAccount}{' '}
                     <button
                       type="button"
                       onClick={() => switchTab('login')}
                       className="font-semibold text-blue-5 hover:underline"
                     >
-                      Sign in instead
+                      {t.signInInsteadLink}
                     </button>
                   </div>
                 </form>
@@ -1092,10 +1064,13 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
       {/* Subtle Editorial Footer */}
       <footer className="border-t border-border bg-surface/50 py-3.5">
         <div className="mx-auto flex max-w-[960px] flex-wrap items-center justify-between gap-2 px-5 text-[11.5px] text-ink-muted lg:px-8">
-          <span>Antigravity Control Plane · HTTP-Only Signed Session Cookies (SameSite=Lax)</span>
-          <span className="font-mono-tabular">
-            AUTH_MODE={capabilities.authMode} · IDP={capabilities.activeIdpProvider}
-          </span>
+          <span>{t.footerSecurity}</span>
+          {!isDay0Setup ? (
+            <span className="font-mono-tabular">
+              {formatAuthModeLabel(capabilities.authMode)} ·{' '}
+              {formatIdpProviderLabel(capabilities.activeIdpProvider)}
+            </span>
+          ) : null}
         </div>
       </footer>
     </div>

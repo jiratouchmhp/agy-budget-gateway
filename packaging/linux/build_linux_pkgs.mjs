@@ -190,6 +190,7 @@ function buildDebPackage({ binaryData, desktopData, postinstData, prermData, arc
     `Installed-Size: ${installedKiB}`,
     'Section: utils',
     'Priority: optional',
+    'Recommends: zenity | kdialog',
     `Description: ${PKG_SUMMARY}`,
     ' Local loopback DPoP broker and agy-connect:// URL protocol handler',
     ' for Antigravity Enterprise and Citizen workstations.',

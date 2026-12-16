@@ -19,6 +19,8 @@ const TEMP_ENV_KEYS = [
   'AUTH_MODE',
   'SEED_MODE',
   'OIDC_ENFORCE',
+  'OIDC_SERVICE_ACCOUNT_ROLES',
+  'OIDC_ALLOWED_SERVICE_ACCOUNTS',
   'TRUST_IAP_HEADERS',
   'SESSION_SECRET',
   'CONTROL_PLANE_HOST',
@@ -1632,6 +1634,854 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
         expect(portalRes.statusCode).toBe(200);
         expect(portalRes.json().coaching.topTools[0].toolName).toBe('mcp__github__list_prs');
         expect(portalRes.json().coaching.topTools[0].invocations).toBe(1);
+      } finally {
+        await app.close();
+      }
+    });
+  });
+
+  describe('Phase 2A & 2B Enterprise Hardening Regressions (ACC-01, BUD-01/06, DASH-01/05, GW-01/04, LIVE-02/05/06/07, OBS-05, SEC-07, 6B, 6C)', () => {
+    it('preserves admin-initiated suspension across live IdP directory sync (ACC-01)', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+
+      const mockFetch = vi.fn(async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/v1/groups:lookup')) {
+          return new Response(JSON.stringify({ name: 'groups/g-payments' }), { status: 200 });
+        }
+        if (url.includes('/v1/groups/g-payments/memberships:searchTransitiveMemberships')) {
+          return new Response(
+            JSON.stringify({
+              memberships: [
+                {
+                  member: 'users/u-hannah',
+                  preferredMemberKey: [{ id: 'hannah.brooks@acme-fin.internal' }],
+                  displayName: 'Hannah Brooks',
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ groups: [] }), { status: 200 });
+      });
+
+      const cfg = loadConfig();
+      const dirSync = new IdpDirectorySyncService(cfg, {
+        fetchImpl: mockFetch as unknown as typeof fetch,
+        metadataTokenFetcher: async () => 'test-ci-token',
+        saEmailFetcher: async () => 'sa@demo.iam.gserviceaccount.com',
+      });
+      const { app, services } = await buildApp(
+        { sqlitePath: makeTempDb('agy-wh-acc01-') },
+        { idpDirectorySync: dirSync },
+      );
+
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+
+        await app.inject({
+          method: 'PUT',
+          url: '/api/v1/identity/config',
+          headers: adminHeaders,
+          payload: {
+            activeProvider: 'gcp_cloud_identity',
+            gcpCustomerId: 'C0TESTACC01',
+            autoOffboardEnabled: false,
+          },
+        });
+        await app.inject({
+          method: 'POST',
+          url: '/api/v1/identity/mappings',
+          headers: adminHeaders,
+          payload: {
+            idpProvider: 'gcp_cloud_identity',
+            idpGroupId: 'payments-devs@acme-fin.internal',
+            idpGroupName: 'Payments Devs',
+            orgId: SEED_ORG_ID,
+            buId: SEED_BU_IDS.platform,
+            teamId: SEED_TEAM_IDS.paymentsCore,
+            assignedRole: 'developer',
+            priority: 10,
+          },
+        });
+
+        // Admin suspends Hannah -> statusSource='admin'
+        const suspendRes = await app.inject({
+          method: 'PATCH',
+          url: `/api/v1/hierarchy/users/${SEED_USER_IDS.hannah}`,
+          headers: adminHeaders,
+          payload: { status: 'suspended' },
+        });
+        expect(suspendRes.statusCode).toBe(200);
+        expect(suspendRes.json().status).toBe('suspended');
+        expect(suspendRes.json().statusSource).toBe('admin');
+
+        // IdP directory sync sees Hannah as active in the mapped group, yet MUST preserve admin suspension!
+        const drySync = await app.inject({
+          method: 'POST',
+          url: '/api/v1/identity/sync?dryRun=true',
+          headers: adminHeaders,
+          payload: {},
+        });
+        expect(drySync.statusCode).toBe(200);
+        expect(
+          drySync.json().plannedActions?.some(
+            (a: { email: string; action: string }) =>
+              a.email === 'hannah.brooks@acme-fin.internal' && a.action === 'skip_admin_suspended',
+          ),
+        ).toBe(true);
+
+        const liveSync = await app.inject({
+          method: 'POST',
+          url: '/api/v1/identity/sync',
+          headers: adminHeaders,
+          payload: {},
+        });
+        expect(liveSync.statusCode).toBe(200);
+
+        const afterSyncUser = await services.repo.getUser(SEED_USER_IDS.hannah);
+        expect(afterSyncUser?.status).toBe('suspended');
+        expect(afterSyncUser?.statusSource).toBe('admin');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('enforces Segregation of Duties (BUD-01/SEC-05), strips top-ups on PUT /budgets, and supports 3-state bulk-apply + dry-run (BUD-06)', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+      const { app, services } = await buildApp({ sqlitePath: makeTempDb('agy-wh-bud01-') });
+      try {
+        const orgAdminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+        const buAdminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:marcus.vance@acme-fin.internal',
+        };
+        const tmHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:david.chen@acme-fin.internal',
+        };
+
+        // 1. team_manager cannot edit own personal cap or own team envelope (403 SELF_CAP_EDIT_FORBIDDEN)
+        const tmSelfUserPut = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/budgets/user/${SEED_USER_IDS.david}`,
+          headers: tmHeaders,
+          payload: { monthlyUsdLimit: 9999 },
+        });
+        expect(tmSelfUserPut.statusCode).toBe(403);
+        expect(tmSelfUserPut.json().code).toBe('SELF_CAP_EDIT_FORBIDDEN');
+
+        const tmSelfTeamPut = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/budgets/team/${SEED_TEAM_IDS.paymentsCore}`,
+          headers: tmHeaders,
+          payload: { monthlyUsdLimit: 9999 },
+        });
+        expect(tmSelfTeamPut.statusCode).toBe(403);
+        expect(tmSelfTeamPut.json().code).toBe('SELF_CAP_EDIT_FORBIDDEN');
+
+        // bu_admin cannot edit own BU envelope (403 SELF_CAP_EDIT_FORBIDDEN)
+        const buSelfEnvPut = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/budgets/bu/${SEED_BU_IDS.digital}`,
+          headers: buAdminHeaders,
+          payload: { monthlyUsdLimit: 99999 },
+        });
+        expect(buSelfEnvPut.statusCode).toBe(403);
+        expect(buSelfEnvPut.json().code).toBe('SELF_CAP_EDIT_FORBIDDEN');
+
+        // 2. Direct PUT /budgets strips tempTopupUsd and tempTopupExpiresAt (cannot forge top-ups!)
+        const spoofTopupPut = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/budgets/user/${SEED_USER_IDS.hannah}`,
+          headers: tmHeaders,
+          payload: {
+            monthlyUsdLimit: 450,
+            dailyUsdLimit: 55,
+            tempTopupUsd: 5000,
+            tempTopupExpiresAt: '2030-01-01T00:00:00.000Z',
+          },
+        });
+        expect(spoofTopupPut.statusCode).toBe(200);
+        expect(spoofTopupPut.json().monthlyUsdLimit).toBe(450);
+        expect(spoofTopupPut.json().tempTopupUsd).toBe(0);
+        expect(spoofTopupPut.json().tempTopupExpiresAt).toBeNull();
+
+        // 3. team_manager requesting a team top-up gets requesterUserId locked to self & CANNOT self-approve (403 SELF_APPROVAL_FORBIDDEN)
+        const tmTopupReq = await app.inject({
+          method: 'POST',
+          url: '/api/v1/topups',
+          headers: tmHeaders,
+          payload: {
+            requesterUserId: SEED_USER_IDS.hannah, // spoof attempt must be ignored for non-org_admin
+            scopeType: 'team',
+            scopeId: SEED_TEAM_IDS.paymentsCore,
+            requestedUsd: 300,
+            durationDays: 7,
+            justification: 'Sprint load test surge',
+          },
+        });
+        expect(tmTopupReq.statusCode).toBe(201);
+        expect(tmTopupReq.json().requesterUserId).toBe(SEED_USER_IDS.david);
+        const tmReqId = tmTopupReq.json().requestId as string;
+
+        const tmSelfApprove = await app.inject({
+          method: 'POST',
+          url: `/api/v1/topups/${tmReqId}/decide`,
+          headers: tmHeaders,
+          payload: { decision: 'approved' },
+        });
+        expect(tmSelfApprove.statusCode).toBe(403);
+        expect(tmSelfApprove.json().code).toBe('SELF_APPROVAL_FORBIDDEN');
+
+        // bu_admin cannot approve own BU top-up request (403 SELF_APPROVAL_FORBIDDEN)
+        const buTopupReq = await app.inject({
+          method: 'POST',
+          url: '/api/v1/topups',
+          headers: orgAdminHeaders,
+          payload: {
+            requesterUserId: SEED_USER_IDS.maya,
+            scopeType: 'bu',
+            scopeId: SEED_BU_IDS.digital,
+            requestedUsd: 1000,
+            durationDays: 14,
+            justification: 'Q4 product launch',
+          },
+        });
+        expect(buTopupReq.statusCode).toBe(201);
+        const buReqId = buTopupReq.json().requestId as string;
+
+        const buSelfApprove = await app.inject({
+          method: 'POST',
+          url: `/api/v1/topups/${buReqId}/decide`,
+          headers: buAdminHeaders,
+          payload: { decision: 'approved' },
+        });
+        expect(buSelfApprove.statusCode).toBe(403);
+        expect(buSelfApprove.json().code).toBe('SELF_APPROVAL_FORBIDDEN');
+
+        // 4. BUD-06: 3-state dailyCapMode ('keep' | 'set' | 'remove') + dryRun preview without mutating DB
+        const dryRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/budgets/bulk-apply',
+          headers: orgAdminHeaders,
+          payload: {
+            teamId: SEED_TEAM_IDS.paymentsCore,
+            monthlyUsdLimit: 600,
+            dailyCapMode: 'keep',
+            dryRun: true,
+          },
+        });
+        expect(dryRes.statusCode).toBe(200);
+        expect(dryRes.json().dryRun).toBe(true);
+        expect(dryRes.json().updatedCount).toBe(0);
+        expect(dryRes.json().affectedCount).toBeGreaterThanOrEqual(2);
+        expect(typeof dryRes.json().customCapsOverriddenCount).toBe('number');
+        expect(Array.isArray(dryRes.json().sampleUsers)).toBe(true);
+        // Verify dryRun did NOT mutate Hannah's $450 monthly cap
+        const hannahAfterDry = await services.repo.getBudgetPolicy('user', SEED_USER_IDS.hannah);
+        expect(hannahAfterDry?.monthlyUsdLimit).toBe(450);
+        expect(hannahAfterDry?.dailyUsdLimit).toBe(55);
+
+        // dailyCapMode='keep' preserves Hannah's $55 daily cap while updating monthly to $600
+        const keepRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/budgets/bulk-apply',
+          headers: orgAdminHeaders,
+          payload: {
+            teamId: SEED_TEAM_IDS.paymentsCore,
+            monthlyUsdLimit: 600,
+            dailyCapMode: 'keep',
+          },
+        });
+        expect(keepRes.statusCode).toBe(200);
+        const hannahAfterKeep = await services.repo.getBudgetPolicy('user', SEED_USER_IDS.hannah);
+        expect(hannahAfterKeep?.monthlyUsdLimit).toBe(600);
+        expect(hannahAfterKeep?.dailyUsdLimit).toBe(55);
+
+        // dailyCapMode='set' updates daily cap explicitly
+        const setRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/budgets/bulk-apply',
+          headers: orgAdminHeaders,
+          payload: {
+            teamId: SEED_TEAM_IDS.paymentsCore,
+            monthlyUsdLimit: 600,
+            dailyCapMode: 'set',
+            dailyUsdLimit: 80,
+          },
+        });
+        expect(setRes.statusCode).toBe(200);
+        expect((await services.repo.getBudgetPolicy('user', SEED_USER_IDS.hannah))?.dailyUsdLimit).toBe(80);
+
+        // dailyCapMode='remove' clears daily cap to null
+        const removeRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/budgets/bulk-apply',
+          headers: orgAdminHeaders,
+          payload: {
+            teamId: SEED_TEAM_IDS.paymentsCore,
+            monthlyUsdLimit: 600,
+            dailyCapMode: 'remove',
+          },
+        });
+        expect(removeRes.statusCode).toBe(200);
+        expect((await services.repo.getBudgetPolicy('user', SEED_USER_IDS.hannah))?.dailyUsdLimit).toBeNull();
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('clamps team_manager chargeback, FOCUS 1.2 CSV, and digest strictly to own team with zero cross-team emails (DASH-01)', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+      const { app } = await buildApp({ sqlitePath: makeTempDb('agy-wh-dash01-') });
+      try {
+        // David Chen manages team-payments-core inside bu-platform; sibling team-cloud-infra has Elena & Alex
+        const tmHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:david.chen@acme-fin.internal',
+        };
+
+        const cbRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/chargeback?range=30d',
+          headers: tmHeaders,
+        });
+        expect(cbRes.statusCode).toBe(200);
+        const cb = cbRes.json();
+        expect(cb.scope.scopeType).toBe('team');
+        expect(cb.scope.scopeId).toBe(SEED_TEAM_IDS.paymentsCore);
+        const previewJson = JSON.stringify(cb.focusPreview);
+        expect(previewJson).not.toContain('elena.rostova@acme-fin.internal');
+        expect(previewJson).not.toContain('alex.rivera@acme-fin.internal');
+        expect(previewJson).not.toContain('marcus.vance@acme-fin.internal');
+
+        const focusRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/focus/export.csv?range=30d',
+          headers: tmHeaders,
+        });
+        expect(focusRes.statusCode).toBe(200);
+        expect(focusRes.body).not.toContain('elena.rostova@acme-fin.internal');
+        expect(focusRes.body).not.toContain('alex.rivera@acme-fin.internal');
+        expect(focusRes.body).not.toContain('team-cloud-infra');
+
+        const digestRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/digest/preview?range=7d',
+          headers: tmHeaders,
+        });
+        expect(digestRes.statusCode).toBe(200);
+        expect(digestRes.json().scopeName).not.toContain('Platform');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('enforces optimistic concurrency lock on ops settings (GW-01), browser security headers (LIVE-06), and directory_sync SA role isolation (LIVE-07)', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+      process.env.OIDC_SERVICE_ACCOUNT_ROLES =
+        'sync-bot@demo.iam.gserviceaccount.com=directory_sync';
+      const { app } = await buildApp({ sqlitePath: makeTempDb('agy-wh-gw01-') });
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+        const syncSaHeaders = {
+          'x-goog-authenticated-user-email':
+            'accounts.google.com:sync-bot@demo.iam.gserviceaccount.com',
+        };
+
+        // LIVE-06: Security headers present on responses
+        const initialRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/settings',
+          headers: adminHeaders,
+        });
+        expect(initialRes.statusCode).toBe(200);
+        expect(initialRes.headers['x-frame-options']).toBe('DENY');
+        expect(initialRes.headers['x-content-type-options']).toBe('nosniff');
+        expect(String(initialRes.headers['content-security-policy'] ?? '')).toContain("default-src 'self'");
+        expect(String(initialRes.headers['cache-control'] ?? '')).toContain('no-store');
+
+        const initialUpdatedAt = initialRes.json().updatedAt as string;
+
+        // First update with matching expectedUpdatedAt succeeds
+        const firstUpdate = await app.inject({
+          method: 'PATCH',
+          url: '/api/v1/ops/settings',
+          headers: adminHeaders,
+          payload: {
+            expectedUpdatedAt: initialUpdatedAt,
+            cacheTargetPct: 72,
+          },
+        });
+        expect(firstUpdate.statusCode).toBe(200);
+        const newUpdatedAt = firstUpdate.json().updatedAt as string;
+
+        // GW-01: Concurrent stale expectedUpdatedAt fails with 409 STALE_SETTINGS
+        const staleUpdate = await app.inject({
+          method: 'PUT',
+          url: '/api/v1/ops/settings',
+          headers: adminHeaders,
+          payload: {
+            expectedUpdatedAt: '2020-01-01T00:00:00.000Z',
+            cacheTargetPct: 60,
+          },
+        });
+        expect(staleUpdate.statusCode).toBe(409);
+        expect(staleUpdate.json().code).toBe('STALE_SETTINGS');
+        expect(staleUpdate.json().currentUpdatedAt).toBe(newUpdatedAt);
+
+        // LIVE-07: directory_sync SA can invoke POST /api/v1/identity/sync & GET /api/v1/health,
+        // but is strictly denied (403 FORBIDDEN_ROLE) on admin settings and SOC logs!
+        const saSyncRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/identity/sync',
+          headers: syncSaHeaders,
+          payload: {},
+        });
+        expect(saSyncRes.statusCode).toBe(200);
+
+        const saSettingsDenied = await app.inject({
+          method: 'PUT',
+          url: '/api/v1/ops/settings',
+          headers: syncSaHeaders,
+          payload: { cacheTargetPct: 50 },
+        });
+        expect(saSettingsDenied.statusCode).toBe(403);
+        expect(saSettingsDenied.json().code).toBe('FORBIDDEN_ROLE');
+
+        const saSocDenied = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/soc',
+          headers: syncSaHeaders,
+        });
+        expect(saSocDenied.statusCode).toBe(403);
+        expect(saSocDenied.json().code).toBe('FORBIDDEN_ROLE');
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('computes accurate 24h availability excluding 429 blocks (LIVE-05), flags degraded IdP health (LIVE-02), audits simulate/SOC/exports (GW-04, SEC-07), and isolates bu_admin audit logs (OBS-05)', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'bootstrap';
+      const { app, services } = await buildApp({
+        sqlitePath: makeTempDb('agy-wh-live05-'),
+        bootstrapAdminEmail: 'org-admin@corp.local',
+      });
+      try {
+        const users = await services.repo.listUsers({ status: 'active' });
+        const admin = users.find((u) => u.role === 'org_admin')!;
+        const orgs = await services.repo.listOrganizations();
+        const bus = await services.repo.listBusinessUnits();
+        const teams = await services.repo.listTeams();
+
+        const otherBu = await services.repo.createBusinessUnit({
+          orgId: orgs[0].orgId,
+          name: 'Digital Channels',
+          costCenter: 'CC-DIG-01',
+        });
+        const otherTeam = await services.repo.createTeam({
+          orgId: orgs[0].orgId,
+          buId: otherBu.buId,
+          name: 'Mobile Apps',
+          managerEmail: 'mobile-lead@corp.local',
+        });
+        const buAdmin = await services.repo.createUser({
+          email: 'buadmin.dig@corp.local',
+          displayName: 'Digital BU Admin',
+          orgId: orgs[0].orgId,
+          buId: otherBu.buId,
+          teamId: otherTeam.teamId,
+          role: 'bu_admin',
+          status: 'active',
+        });
+        const targetDev = await services.repo.createUser({
+          email: 'dev.primary@corp.local',
+          displayName: 'Primary Dev',
+          orgId: orgs[0].orgId,
+          buId: bus[0].buId,
+          teamId: teams[0].teamId,
+          role: 'developer',
+          status: 'active',
+        });
+        await services.repo.upsertBudgetPolicy('user', targetDev.userId, {
+          monthlyUsdLimit: 200,
+          dailyUsdLimit: 50,
+          updatedBy: admin.email,
+        });
+
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': `accounts.google.com:${admin.email}`,
+        };
+        const buAdminHeaders = {
+          'x-goog-authenticated-user-email': `accounts.google.com:${buAdmin.email}`,
+        };
+
+        // Insert 8 HTTP 200 events + 2 HTTP 429 budget-block events within the last 24h (0 HTTP 5xx)
+        const nowIso = new Date().toISOString();
+        for (let i = 0; i < 10; i += 1) {
+          const isBlock = i >= 8;
+          await services.repo.insertFinOpsEvent({
+            eventId: `evt-slo-${i}`,
+            requestId: `req-slo-${i}`,
+            traceId: `tr-slo-${i}`,
+            eventTs: nowIso,
+            orgId: orgs[0].orgId,
+            buId: bus[0].buId,
+            teamId: teams[0].teamId,
+            userId: targetDev.userId,
+            userEmail: targetDev.email,
+            clientSurface: 'antigravity-ide',
+            requestedModel: 'gemini-4-hydrogen',
+            servedModel: 'gemini-4-hydrogen',
+            provider: 'google',
+            budgetAction: isBlock ? 'BLOCK' : 'ALLOW',
+            triggeredScope: isBlock ? 'user_monthly' : null,
+            wasDowngraded: false,
+            inputTokens: isBlock ? 0 : 1000,
+            cachedInputTokens: 0,
+            outputTokens: isBlock ? 0 : 200,
+            thinkingTokens: 0,
+            costMicroUsd: isBlock ? 0 : 1000,
+            estimatedUsd: isBlock ? 0 : 0.001,
+            cacheSavingsUsd: 0,
+            latencyMs: 120,
+            httpStatus: isBlock ? 429 : 200,
+          });
+        }
+
+        // LIVE-05: 429 budget blocks MUST NOT penalize Gateway 24h availability (100% availability, 80% 2xx share, 2 governance blocks)
+        const health1 = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/health-summary',
+          headers: adminHeaders,
+        });
+        expect(health1.statusCode).toBe(200);
+        const slo1 = health1.json().slo24h;
+        expect(slo1.totalRequests).toBe(10);
+        expect(slo1.budgetBlock429Count).toBe(2);
+        expect(slo1.error5xxCount).toBe(0);
+        expect(slo1.availabilityPct).toBe(100);
+        expect(slo1.successRatePct).toBe(100);
+        expect(slo1.governanceBlocksCount).toBe(2);
+        expect(slo1.success2xxSharePct).toBe(80);
+
+        // Inserting 1 HTTP 500 error drops availabilityPct below 100 while preserving 429 exclusion
+        await services.repo.insertFinOpsEvent({
+          eventId: 'evt-slo-500',
+          requestId: 'req-slo-500',
+          traceId: 'tr-slo-500',
+          eventTs: nowIso,
+          orgId: orgs[0].orgId,
+          buId: bus[0].buId,
+          teamId: teams[0].teamId,
+          userId: targetDev.userId,
+          userEmail: targetDev.email,
+          clientSurface: 'antigravity-ide',
+          requestedModel: 'gemini-4-hydrogen',
+          servedModel: 'gemini-4-hydrogen',
+          provider: 'google',
+          budgetAction: 'ALLOW',
+          triggeredScope: null,
+          wasDowngraded: false,
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          costMicroUsd: 0,
+          estimatedUsd: 0,
+          cacheSavingsUsd: 0,
+          latencyMs: 300,
+          httpStatus: 500,
+        });
+        const healthWith500 = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/health-summary',
+          headers: adminHeaders,
+        });
+        expect(healthWith500.json().slo24h.error5xxCount).toBe(1);
+        expect(healthWith500.json().slo24h.availabilityPct).toBeCloseTo(90.91, 1);
+
+        // LIVE-02: Mark idp_sync degraded when lastSyncMode === 'jit_claims_only'
+        await services.repo.upsertIdpConfig({
+          activeProvider: 'gcp_cloud_identity',
+          lastSyncMode: 'jit_claims_only',
+          lastSyncGroupsDiscovered: 0,
+        });
+        const health2 = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/health-summary',
+          headers: adminHeaders,
+        });
+        const idpComp = health2
+          .json()
+          .components.find((c: { id: string }) => c.id === 'idp_sync');
+        expect(idpComp?.status).toBe('degraded');
+
+        // GW-04: Executing /api/v1/gateway/simulate billed to another user writes gateway.simulate_as_user audit
+        const simRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/gateway/simulate',
+          headers: adminHeaders,
+          payload: {
+            userId: targetDev.userId,
+            modelId: 'gemini-4-hydrogen',
+            prompt: 'Audit check prompt',
+          },
+        });
+        expect(simRes.statusCode).toBe(200);
+
+        // SEC-07: Full-body SOC query and CSV export record soc.view and logs.export audits
+        const socRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/soc?includeFullBody=true',
+          headers: adminHeaders,
+        });
+        expect(socRes.statusCode).toBe(200);
+
+        const csvRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/finops/export.csv',
+          headers: adminHeaders,
+        });
+        expect(csvRes.statusCode).toBe(200);
+
+        const simAudits = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/admin?action=gateway.simulate_as_user',
+          headers: adminHeaders,
+        });
+        expect(simAudits.statusCode).toBe(200);
+        expect(simAudits.json().events.some((e: { targetId: string }) => e.targetId === targetDev.userId)).toBe(true);
+
+        const socAudits = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/admin?action=soc.view',
+          headers: adminHeaders,
+        });
+        expect(socAudits.json().events.length).toBeGreaterThanOrEqual(1);
+
+        const exportAudits = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/admin?action=logs.export',
+          headers: adminHeaders,
+        });
+        expect(exportAudits.json().events.length).toBeGreaterThanOrEqual(1);
+
+        // OBS-05: bu_admin audit log query strictly excludes targets outside their own BU
+        const buAdminAudits = await app.inject({
+          method: 'GET',
+          url: '/api/v1/logs/admin?action=gateway.simulate_as_user',
+          headers: buAdminHeaders,
+        });
+        expect(buAdminAudits.statusCode).toBe(200);
+        expect(
+          buAdminAudits.json().events.some((e: { targetId: string }) => e.targetId === targetDev.userId),
+        ).toBe(false);
+      } finally {
+        await app.close();
+      }
+    });
+
+    it('serves Org-Wide Top Spenders + formula-safe CSV (6B), uncapped scope flags (DASH-05), and Tenant Config Export/Import round-trip (6C)', async () => {
+      process.env.AUTH_MODE = 'gcp_identity';
+      process.env.TRUST_IAP_HEADERS = 'true';
+      process.env.SEED_MODE = 'demo';
+      const { app, services } = await buildApp({ sqlitePath: makeTempDb('agy-wh-6bc-') });
+      try {
+        const adminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:priya.nair@acme-fin.internal',
+        };
+        const buAdminHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:marcus.vance@acme-fin.internal',
+        };
+        const tmHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:david.chen@acme-fin.internal',
+        };
+        const devHeaders = {
+          'x-goog-authenticated-user-email': 'accounts.google.com:hannah.brooks@acme-fin.internal',
+        };
+
+        // DASH-05: Uncapped org policy reports monthlyUncapped=true / uncapped=true and 0% utilization
+        const uncappedPut = await app.inject({
+          method: 'PUT',
+          url: `/api/v1/budgets/org/${SEED_ORG_ID}`,
+          headers: adminHeaders,
+          payload: { monthlyUsdLimit: 0, monthlyUncapped: true },
+        });
+        expect(uncappedPut.statusCode).toBe(200);
+
+        const usageRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/usage?scopeType=org&range=mtd',
+          headers: adminHeaders,
+        });
+        expect(usageRes.statusCode).toBe(200);
+        expect(usageRes.json().scope.monthlyUncapped).toBe(true);
+        expect(usageRes.json().scope.uncapped).toBe(true);
+        expect(usageRes.json().scope.utilizationPct).toBe(0);
+        expect(usageRes.json().summary.uncapped).toBe(true);
+
+        const ovRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/overview?range=mtd',
+          headers: adminHeaders,
+        });
+        expect(ovRes.statusCode).toBe(200);
+        expect(ovRes.json().kpis.orgMonthlyUncapped).toBe(true);
+        expect(ovRes.json().kpis.uncapped).toBe(true);
+        expect(ovRes.json().kpis.orgUtilizationPct).toBe(0);
+
+        // Workstream 6B: Org-Wide Top Spenders endpoint + RBAC + formula-safe CSV export
+        await services.repo.updateUser(SEED_USER_IDS.hannah, { displayName: '=CMD|Hannah' });
+
+        const topAdmin = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/top-spenders?range=30d&page=1&pageSize=5',
+          headers: adminHeaders,
+        });
+        expect(topAdmin.statusCode).toBe(200);
+        const topBody = topAdmin.json();
+        expect(topBody.items.length).toBeGreaterThan(0);
+        expect(topBody.items.length).toBeLessThanOrEqual(5);
+        expect(topBody.total).toBeGreaterThanOrEqual(topBody.items.length);
+        const first = topBody.items[0];
+        expect(first.userId).toBeTruthy();
+        expect(first.userEmail).toBe(first.email);
+        expect(typeof first.spendUsd).toBe('number');
+        expect(typeof first.monthlyLimitUsd).toBe('number');
+        expect(typeof first.utilizationPct).toBe('number');
+        expect(typeof first.cacheHitRatePct).toBe('number');
+
+        const topTm = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/top-spenders?range=30d',
+          headers: tmHeaders,
+        });
+        expect(topTm.statusCode).toBe(200);
+        expect(topTm.json().scope.scopeType).toBe('team');
+        expect(
+          topTm.json().items.every((u: { teamId: string }) => u.teamId === SEED_TEAM_IDS.paymentsCore),
+        ).toBe(true);
+
+        const topDev = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/top-spenders?range=30d',
+          headers: devHeaders,
+        });
+        expect(topDev.statusCode).toBe(403);
+
+        const topCsv = await app.inject({
+          method: 'GET',
+          url: '/api/v1/analytics/top-spenders/export.csv?range=30d',
+          headers: adminHeaders,
+        });
+        expect(topCsv.statusCode).toBe(200);
+        expect(topCsv.headers['content-type']).toContain('text/csv');
+        expect(topCsv.body).toContain("'=CMD|Hannah");
+
+        // Workstream 6C: Tenant Config Export (sanitized — omits webhook secrets) & Idempotent Import round-trip
+        await app.inject({
+          method: 'PATCH',
+          url: '/api/v1/ops/settings',
+          headers: adminHeaders,
+          payload: { slackWebhookUrl: 'https://hooks.slack.com/services/T00/B00/SECRET123' },
+        });
+
+        const buExportDenied = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/export-config',
+          headers: buAdminHeaders,
+        });
+        expect(buExportDenied.statusCode).toBe(403);
+
+        const exportRes = await app.inject({
+          method: 'GET',
+          url: '/api/v1/ops/export-config',
+          headers: adminHeaders,
+        });
+        expect(exportRes.statusCode).toBe(200);
+        const exported = exportRes.json();
+        expect(exported.schemaVersion).toBe('1.0');
+        expect(exported.organizations.length).toBeGreaterThanOrEqual(1);
+        expect(exported.models.length).toBeGreaterThanOrEqual(1);
+        expect(exported.opsSettings.slackWebhookUrl).toBeUndefined();
+        expect(JSON.stringify(exported)).not.toContain('SECRET123');
+
+        // Dry-run import with a new team reports creates without mutating DB
+        const modifiedConfig = {
+          ...exported,
+          teams: [
+            ...exported.teams,
+            {
+              teamId: 'team-imported-cohort',
+              buId: SEED_BU_IDS.platform,
+              orgId: SEED_ORG_ID,
+              name: 'Imported Cohort Team',
+              managerEmail: 'imported-lead@acme-fin.internal',
+              active: true,
+              expiresAt: null,
+            },
+          ],
+          budgetPolicies: [
+            ...exported.budgetPolicies,
+            {
+              scopeType: 'team',
+              scopeId: 'team-imported-cohort',
+              monthlyUsdLimit: 1800,
+              dailyUsdLimit: null,
+            },
+          ],
+        };
+
+        const dryImport = await app.inject({
+          method: 'POST',
+          url: '/api/v1/ops/import-config?dryRun=true',
+          headers: adminHeaders,
+          payload: { config: modifiedConfig },
+        });
+        expect(dryImport.statusCode).toBe(200);
+        expect(dryImport.json().dryRun).toBe(true);
+        expect(dryImport.json().diff.creates).toContain('team:team-imported-cohort');
+        expect(await services.repo.getTeam('team-imported-cohort')).toBeNull();
+
+        // Live import creates team & policy cleanly; second import is idempotent
+        const liveImport = await app.inject({
+          method: 'POST',
+          url: '/api/v1/ops/import-config',
+          headers: adminHeaders,
+          payload: { dryRun: false, config: modifiedConfig },
+        });
+        expect(liveImport.statusCode).toBe(200);
+        expect(liveImport.json().dryRun).toBe(false);
+        const importedTeam = await services.repo.getTeam('team-imported-cohort');
+        expect(importedTeam?.name).toBe('Imported Cohort Team');
+        const importedPolicy = await services.repo.getBudgetPolicy('team', 'team-imported-cohort');
+        expect(importedPolicy?.monthlyUsdLimit).toBe(1800);
+
+        const repeatImport = await app.inject({
+          method: 'POST',
+          url: '/api/v1/ops/import-config',
+          headers: adminHeaders,
+          payload: { dryRun: false, config: modifiedConfig },
+        });
+        expect(repeatImport.statusCode).toBe(200);
+        expect(repeatImport.json().diff.creates).not.toContain('team:team-imported-cohort');
+        expect(repeatImport.json().diff.updates).toContain('team:team-imported-cohort');
       } finally {
         await app.close();
       }

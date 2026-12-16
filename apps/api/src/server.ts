@@ -1,12 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import type { Redis } from 'ioredis';
 import type { User, UserRole } from '@agy/shared';
-import { isPostgresUrl, loadConfig, type AppConfig } from './config.js';
+import {
+  isPostgresUrl,
+  loadConfig,
+  type AppConfig,
+  type ServiceAccountRole,
+} from './config.js';
 import { bootstrapProductionData } from './db/bootstrap.js';
 import { PgControlPlaneRepository } from './db/pgRepository.js';
 import {
@@ -16,11 +23,21 @@ import {
 import { seedIfEmpty } from './db/seed.js';
 import { BigQueryTelemetryService } from './services/bigqueryTelemetry.js';
 import { BrokerCryptoService } from './services/brokerCrypto.js';
-import { BudgetEngine, BudgetServiceUnavailableError } from './services/budgetEngine.js';
+import {
+  BudgetEngine,
+  BudgetServiceUnavailableError,
+  buildRedisOptions,
+} from './services/budgetEngine.js';
 import { CloudTraceClient } from './services/cloudTraceClient.js';
 import { IdpAdapter, type VerifiedOidcClaims } from './services/idpAdapter.js';
 import { IdpDirectorySyncService } from './services/idpDirectorySync.js';
 import { LiteLlmClient, LiteLlmUpstreamError, type FetchImpl } from './services/litellmClient.js';
+import {
+  FixedWindowRateLimiter,
+  extractClientIp,
+  sendRateLimitedReply,
+  setAppRateLimiter,
+} from './services/rateLimiter.js';
 import {
   SESSION_COOKIE_NAME,
   parseCookieHeader,
@@ -70,7 +87,87 @@ export interface BuildAppServiceOverrides {
   oidcFetchImpl?: FetchImpl;
 }
 
-const HEALTH_PROBE_PATHS = new Set(['/healthz', '/health', '/api/v1/health']);
+const HEALTH_PROBE_PATHS = new Set(['/livez', '/healthz', '/health', '/api/v1/health']);
+
+const BROWSER_CSP_POLICY =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+const COMPRESS_MIN_BYTES = 1024;
+
+function isHttpsRequest(req: FastifyRequest): boolean {
+  const rawProto = req.headers['x-forwarded-proto'];
+  const proto = (Array.isArray(rawProto) ? rawProto[0] : rawProto)?.split(',')[0]?.trim();
+  return proto === 'https' || req.protocol === 'https';
+}
+
+function isCompressibleContentType(rawHeader: unknown): boolean {
+  if (typeof rawHeader !== 'string' || !rawHeader.trim()) return false;
+  const mime = rawHeader.split(';', 1)[0].trim().toLowerCase();
+  if (!mime) return false;
+  if (mime.startsWith('text/')) return true;
+  if (
+    mime === 'application/javascript' ||
+    mime === 'application/json' ||
+    mime === 'image/svg+xml'
+  ) {
+    return true;
+  }
+  return mime.endsWith('+json');
+}
+
+function selectContentEncoding(
+  acceptEncodingHeader: string | string[] | undefined,
+): 'br' | 'gzip' | null {
+  const raw = Array.isArray(acceptEncodingHeader)
+    ? acceptEncodingHeader.join(',')
+    : acceptEncodingHeader;
+  if (!raw || !raw.trim()) return null;
+
+  let brQ = 0;
+  let gzipQ = 0;
+  let wildcardQ = 0;
+
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim().toLowerCase();
+    if (!trimmed) continue;
+    const [token, ...params] = trimmed.split(';').map((s) => s.trim());
+    let q = 1;
+    for (const p of params) {
+      if (p.startsWith('q=')) {
+        const parsed = Number.parseFloat(p.slice(2));
+        if (Number.isFinite(parsed)) {
+          q = Math.max(0, Math.min(1, parsed));
+        }
+      }
+    }
+    if (token === 'br') brQ = q;
+    else if (token === 'gzip') gzipQ = q;
+    else if (token === '*') wildcardQ = q;
+  }
+
+  const effectiveBr = brQ > 0 ? brQ : wildcardQ;
+  const effectiveGzip = gzipQ > 0 ? gzipQ : wildcardQ;
+  if (effectiveBr <= 0 && effectiveGzip <= 0) return null;
+  if (effectiveBr >= effectiveGzip && effectiveBr > 0) return 'br';
+  if (effectiveGzip > 0) return 'gzip';
+  return null;
+}
+
+function appendVaryHeader(reply: FastifyReply, directive: string): void {
+  const existing = reply.getHeader('vary');
+  const tokens: string[] = [];
+  if (typeof existing === 'string') {
+    tokens.push(...existing.split(',').map((s) => s.trim()).filter(Boolean));
+  } else if (Array.isArray(existing)) {
+    for (const entry of existing) {
+      tokens.push(...String(entry).split(',').map((s) => s.trim()).filter(Boolean));
+    }
+  }
+  if (!tokens.some((t) => t.toLowerCase() === directive.toLowerCase())) {
+    tokens.push(directive);
+    reply.header('Vary', tokens.join(', '));
+  }
+}
 
 function mapPinoLevelToCloudSeverity(label: string): string {
   switch (label.toLowerCase()) {
@@ -166,13 +263,20 @@ const PUBLIC_API_PATHS = new Set([
   '/api/v1/broker/device/complete-bootstrap',
   '/api/v1/broker/bootstrap/complete',
   '/api/v1/broker/token',
+  '/api/v1/broker/token/refresh',
   '/api/v1/broker/revoke',
   '/api/v1/portal/whoami',
 ]);
 
 const PUBLIC_OIDC_ENFORCE_PATHS = new Set([
-  '/api/v1/auth/exchange',
+  '/livez',
   '/api/v1/health',
+  '/api/v1/ops/capabilities',
+  '/api/v1/auth/login',
+  '/api/v1/auth/logout',
+  '/api/v1/auth/exchange',
+  '/api/v1/auth/oidc/start',
+  '/api/v1/auth/oidc/callback',
   '/api/v1/auth/partner/handoff',
   '/api/v1/auth/partner/sso',
   '/api/v1/broker/.well-known/jwks.json',
@@ -182,8 +286,87 @@ const PUBLIC_OIDC_ENFORCE_PATHS = new Set([
   '/api/v1/broker/device/complete-bootstrap',
   '/api/v1/broker/bootstrap/complete',
   '/api/v1/broker/token',
+  '/api/v1/broker/token/refresh',
+  '/api/v1/broker/revoke',
+  '/api/v1/portal/whoami',
+]);
+
+const CSRF_EXEMPT_NON_BROWSER_PATHS = new Set([
+  '/api/v1/auth/partner/handoff',
+  '/api/v1/auth/partner/sso',
+  '/api/v1/auth/exchange',
+  '/api/v1/broker/device/start',
+  '/api/v1/broker/device/complete',
+  '/api/v1/broker/device/complete-bootstrap',
+  '/api/v1/broker/bootstrap/complete',
+  '/api/v1/broker/token',
+  '/api/v1/broker/token/refresh',
   '/api/v1/broker/revoke',
 ]);
+
+function hasBrowserSessionOrIapAuth(req: FastifyRequest): boolean {
+  if (req.headers['x-goog-authenticated-user-email']) {
+    return true;
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  if (cookies[SESSION_COOKIE_NAME]) {
+    return true;
+  }
+  for (const key of Object.keys(cookies)) {
+    const upper = key.toUpperCase();
+    if (upper.includes('GCP_IAAP_AUTH_TOKEN') || upper.includes('GCP_IAP_AUTH_TOKEN')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getServiceAccountRole(
+  config: AppConfig,
+  authUser: User | undefined,
+): ServiceAccountRole | null {
+  if (!authUser || !authUser.userId.startsWith('sa:')) {
+    return null;
+  }
+  if ((authUser.role as string) === 'directory_sync') {
+    return 'directory_sync';
+  }
+  const configured = config.oidcServiceAccountRoles[authUser.email.trim().toLowerCase()];
+  return configured ?? 'org_admin';
+}
+
+function checkRouteRbac(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  pathname: string,
+  authUser: User,
+  config: AppConfig,
+): FastifyReply | null {
+  const m = req.method.toUpperCase();
+  const saRole = getServiceAccountRole(config, authUser);
+  if (saRole === 'directory_sync') {
+    const allowedForDirectorySync =
+      (m === 'POST' && pathname === '/api/v1/identity/sync') ||
+      (m === 'GET' &&
+        (pathname === '/api/v1/health' || pathname === '/health' || pathname === '/healthz'));
+    if (!allowedForDirectorySync) {
+      return reply.code(403).send({
+        error: `Service account role 'directory_sync' is strictly limited to POST /api/v1/identity/sync and GET /api/v1/health`,
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+    return null;
+  }
+
+  const requiredRoles = getRequiredRolesForRoute(m, pathname);
+  if (requiredRoles && !requiredRoles.includes(authUser.role)) {
+    return reply.code(403).send({
+      error: `Insufficient role '${authUser.role}' for ${m} ${pathname}`,
+      code: 'FORBIDDEN_ROLE',
+    });
+  }
+  return null;
+}
 
 function isPublicSetupPath(pathname: string): boolean {
   return pathname.startsWith('/api/v1/setup/');
@@ -274,6 +457,10 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   ) {
     return ['org_admin', 'bu_admin'];
   }
+  // Sanitized Tenant Config Export is strictly org_admin
+  if (m === 'GET' && pathname === '/api/v1/ops/export-config') {
+    return ['org_admin'];
+  }
   // SRE System Health & SLO Summary
   if (m === 'GET' && pathname === '/api/v1/ops/health-summary') {
     return ['org_admin', 'bu_admin', 'finops_viewer'];
@@ -303,6 +490,8 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
       pathname === '/api/v1/analytics/digest/preview' ||
       pathname === '/api/v1/analytics/tools' ||
       pathname === '/api/v1/analytics/tools/export.csv' ||
+      pathname === '/api/v1/analytics/top-spenders' ||
+      pathname === '/api/v1/analytics/top-spenders/export.csv' ||
       pathname.startsWith('/api/v1/logs/finops') ||
       pathname.startsWith('/api/v1/logs/tools') ||
       pathname.startsWith('/api/v1/logs/alerts') ||
@@ -313,12 +502,18 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' || m === 'HEAD') {
     return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
   }
-  // Platform-wide Identity provider config/mappings, Partner Federation writes, Ops guardrail settings, and Phase 1 kill-switch are strictly org_admin
+  // Platform-wide Identity provider config/mappings/sync, Partner Federation writes, Model Catalog writes,
+  // Ops guardrail settings, Tenant Config Import, and Phase 1 kill-switch are strictly org_admin (SEC-06).
   if (
     pathname === '/api/v1/identity/config' ||
+    pathname === '/api/v1/identity/sync' ||
     pathname.startsWith('/api/v1/identity/mappings') ||
     pathname.startsWith('/api/v1/identity/partners') ||
+    pathname === '/api/v1/models' ||
+    pathname.startsWith('/api/v1/models/') ||
     pathname === '/api/v1/ops/settings' ||
+    pathname === '/api/v1/ops/export-config' ||
+    pathname === '/api/v1/ops/import-config' ||
     pathname === '/api/v1/ops/test-webhook' ||
     pathname === '/api/v1/ops/revoke-phase1-keys' ||
     pathname.startsWith('/api/v1/hierarchy/orgs') ||
@@ -328,7 +523,6 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   }
   if (
     pathname.startsWith('/api/v1/hierarchy') ||
-    pathname.startsWith('/api/v1/models') ||
     pathname.startsWith('/api/v1/ops') ||
     pathname.startsWith('/api/v1/identity') ||
     pathname === '/api/v1/topups/emergency' ||
@@ -477,6 +671,13 @@ export async function buildApp(
   const budgetEngine = new BudgetEngine(repo, config, serviceOverrides.redisClient);
   await budgetEngine.init();
 
+  const rateLimiter = new FixedWindowRateLimiter({
+    redis: serviceOverrides.redisClient ?? null,
+    redisUrl: serviceOverrides.redisClient ? undefined : config.redisUrl,
+    redisOptions: buildRedisOptions(config),
+  });
+  await rateLimiter.init();
+
   const brokerCrypto = serviceOverrides.brokerCrypto ?? new BrokerCryptoService(config);
   await budgetEngine.syncBrokerJwksToRedis(brokerCrypto.getPublicJwks());
 
@@ -522,6 +723,97 @@ export async function buildApp(
     disableRequestLogging: true,
     trustProxy: true,
     bodyLimit: 2 * 1024 * 1024,
+  });
+
+  setAppRateLimiter(app, rateLimiter);
+
+  // Browser Security Headers (LIVE-06) & Zero-Dep Gzip/Brotli Compression (LIVE-09)
+  app.addHook('onSend', async (req, reply, payload) => {
+    const pathname = (req.url || '').split('?')[0];
+
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    if (!reply.getHeader('referrer-policy')) {
+      reply.header('Referrer-Policy', 'strict-origin-when-cross-origin');
+    }
+    reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (config.nodeEnv === 'production' || isHttpsRequest(req)) {
+      reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    reply.header('Content-Security-Policy', BROWSER_CSP_POLICY);
+
+    if (pathname.startsWith('/api/')) {
+      const existingCacheControl = reply.getHeader('cache-control');
+      const hasExplicitPublicCache =
+        typeof existingCacheControl === 'string' &&
+        existingCacheControl.toLowerCase().includes('public');
+      if (!hasExplicitPublicCache && !existingCacheControl) {
+        reply.header('Cache-Control', 'no-store');
+      }
+    }
+
+    if (
+      req.method.toUpperCase() === 'HEAD' ||
+      reply.statusCode === 204 ||
+      reply.statusCode === 304 ||
+      reply.getHeader('content-encoding') ||
+      payload === null ||
+      payload === undefined
+    ) {
+      return payload;
+    }
+
+    if (!isCompressibleContentType(reply.getHeader('content-type'))) {
+      return payload;
+    }
+
+    if (typeof payload === 'string' || Buffer.isBuffer(payload)) {
+      const rawBuf = typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload;
+      if (rawBuf.byteLength <= COMPRESS_MIN_BYTES) {
+        return payload;
+      }
+      appendVaryHeader(reply, 'Accept-Encoding');
+      const encoding = selectContentEncoding(req.headers['accept-encoding']);
+      if (!encoding) {
+        return payload;
+      }
+      const compressed =
+        encoding === 'br'
+          ? zlib.brotliCompressSync(rawBuf, {
+              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+            })
+          : zlib.gzipSync(rawBuf, { level: 6 });
+      reply.header('Content-Encoding', encoding);
+      reply.header('Content-Length', String(compressed.byteLength));
+      return compressed;
+    }
+
+    if (payload instanceof Readable) {
+      const rawLen = Number(reply.getHeader('content-length') ?? 0);
+      if (rawLen <= COMPRESS_MIN_BYTES) {
+        return payload;
+      }
+      appendVaryHeader(reply, 'Accept-Encoding');
+      const encoding = selectContentEncoding(req.headers['accept-encoding']);
+      if (!encoding) {
+        return payload;
+      }
+      reply.header('Content-Encoding', encoding);
+      reply.removeHeader('content-length');
+      const existingEtag = reply.getHeader('etag');
+      if (typeof existingEtag === 'string' && !existingEtag.startsWith('W/')) {
+        reply.header('ETag', `W/${existingEtag}`);
+      }
+      const transform =
+        encoding === 'br'
+          ? zlib.createBrotliCompress({
+              params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
+            })
+          : zlib.createGzip({ level: 6 });
+      return payload.pipe(transform);
+    }
+
+    return payload;
   });
 
   // Correlate Control Plane structured logs with Google Cloud Trace and suppress 200 /healthz probe noise
@@ -592,9 +884,45 @@ export async function buildApp(
         },
   );
 
+  // Fixed-Window IP Rate Limiting for High-Risk Public Auth & Device Start Endpoints (SEC-08)
+  app.addHook('onRequest', async (req, reply) => {
+    if (req.method.toUpperCase() !== 'POST') return;
+    const pathname = (req.url || '').split('?')[0];
+    const clientIp = extractClientIp(req);
+
+    if (pathname === '/api/v1/auth/login') {
+      const res = await rateLimiter.consume(`login-ip:${clientIp}`, 10, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many login attempts from this IP address. Please retry later.',
+        );
+      }
+    } else if (pathname === '/api/v1/auth/partner/handoff') {
+      const res = await rateLimiter.consume(`partner-handoff-ip:${clientIp}`, 60, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many partner handoff requests from this IP address. Please retry later.',
+        );
+      }
+    } else if (pathname === '/api/v1/broker/device/start') {
+      const res = await rateLimiter.consume(`broker-device-start-ip:${clientIp}`, 20, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many device enrollment start requests from this IP address. Please retry later.',
+        );
+      }
+    }
+  });
+
   // Identity Extraction Hook:
   // 1) Google Cloud IAP headers when TRUST_IAP_HEADERS=true
-  // 2) Signed HTTP-only `agy_session` cookie (attached when valid so /portal/whoami & protected routes see it)
+  // 2) Signed HTTP-only `agy_session` cookie (attached in ALL modes including OIDC_ENFORCE=true)
   app.addHook('onRequest', async (req) => {
     if (config.trustIapHeaders) {
       const iapIdentity = extractIapIdentity(req);
@@ -603,20 +931,141 @@ export async function buildApp(
       }
     }
 
-    if (!config.oidcEnforce) {
-      const cookies = parseCookieHeader(req.headers.cookie);
-      const rawSession = cookies[SESSION_COOKIE_NAME];
-      if (rawSession) {
-        const claims = await verifySessionToken(rawSession, services.sessionSecret);
-        if (claims) {
-          const user = await services.repo.getUser(claims.userId);
-          if (user && user.status === 'active') {
-            setAuthenticatedUser(req, user, 'session');
-          }
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const rawSession = cookies[SESSION_COOKIE_NAME];
+    if (rawSession) {
+      const claims = await verifySessionToken(rawSession, services.sessionSecret);
+      if (claims) {
+        const user = await services.repo.getUser(claims.userId);
+        if (user && user.status === 'active') {
+          setAuthenticatedUser(req, user, 'session');
         }
       }
     }
   });
+
+  // Cross-Mode CSRF Protection (SEC-03):
+  // Enforces Origin / Referer / Sec-Fetch-Site validation on EVERY non-GET /api/v1/* browser
+  // request across ALL auth modes (including gcp_identity IAP and OIDC_ENFORCE=true), exempting
+  // only explicit Authorization: Bearer calls and server-to-server / broker CLI endpoints carrying
+  // no browser session or IAP cookie.
+  app.addHook('onRequest', async (req, reply) => {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      return;
+    }
+    const pathname = (req.url || '').split('?')[0];
+    if (!pathname.startsWith('/api/v1/')) {
+      return;
+    }
+    if (extractBearerToken(req)) {
+      return;
+    }
+    const hasBrowserAuth = hasBrowserSessionOrIapAuth(req);
+    if (!hasBrowserAuth && CSRF_EXEMPT_NON_BROWSER_PATHS.has(pathname)) {
+      return;
+    }
+
+    const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+    if (fetchSite === 'cross-site') {
+      return reply.code(403).send({
+        error: 'Cross-site request blocked by CSRF policy.',
+        code: 'CSRF_ORIGIN_MISMATCH',
+      });
+    }
+
+    const rawOrigin = req.headers.origin;
+    const rawReferer = req.headers.referer;
+    const originHeader = (Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin)?.trim();
+    const refererHeader = (Array.isArray(rawReferer) ? rawReferer[0] : rawReferer)?.trim();
+
+    if (originHeader) {
+      const candidateOrigin = normalizeOrigin(originHeader);
+      const derived = deriveRequestOrigin(req);
+      const okOrigin =
+        candidateOrigin !== null &&
+        ((derived !== null && candidateOrigin === derived) ||
+          (corsAllowlist !== null && corsAllowlist.has(candidateOrigin)));
+      if (!okOrigin) {
+        return reply.code(403).send({
+          error: 'Cross-site request blocked by CSRF origin policy.',
+          code: 'CSRF_ORIGIN_MISMATCH',
+        });
+      }
+    } else if (refererHeader) {
+      const candidateReferer = normalizeOrigin(refererHeader);
+      const derived = deriveRequestOrigin(req);
+      const okReferer =
+        candidateReferer !== null &&
+        ((derived !== null && candidateReferer === derived) ||
+          (corsAllowlist !== null && corsAllowlist.has(candidateReferer)));
+      if (!okReferer) {
+        return reply.code(403).send({
+          error: 'Cross-site request blocked by CSRF referer policy.',
+          code: 'CSRF_ORIGIN_MISMATCH',
+        });
+      }
+    }
+  });
+
+  // Helper to resolve an IAP-authenticated identity to an active User (or reply 403)
+  const resolveIapAuthenticatedUser = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    pathname: string,
+    iapIdentity: IapIdentity,
+  ): Promise<
+    | { kind: 'user'; user: User }
+    | { kind: 'allow_self_enroll' }
+    | { kind: 'replied'; reply: FastifyReply }
+  > => {
+    let matched = await services.repo.getUserByEmail(iapIdentity.email);
+    if (!matched) {
+      matched = resolveAllowlistedServiceAccountUser(services, {
+        email: iapIdentity.email,
+        subject: iapIdentity.subject,
+        provider: 'gcp_cloud_identity',
+      });
+    }
+    if (!matched) {
+      matched = await tryAutoProvisionIapUser(services, iapIdentity);
+    }
+    if (!matched) {
+      const idpConfig = await services.repo.getIdpConfig();
+      if (idpConfig.unmappedUserPolicy === 'jit_default_team') {
+        if (req.method === 'POST' && pathname === '/api/v1/portal/self-enroll') {
+          return { kind: 'allow_self_enroll' };
+        }
+        return {
+          kind: 'replied',
+          reply: reply.code(403).send({
+            error:
+              'Your Google Cloud Identity account is not yet enrolled. Complete self-enrollment in the Developer Portal.',
+            code: 'USER_NOT_ENROLLED',
+          }),
+        };
+      }
+      return {
+        kind: 'replied',
+        reply: reply.code(403).send({
+          error:
+            'Your Google Cloud Identity account is not a member of any mapped AI Gateway IdP group. Ask your organization administrator for access.',
+          code: 'UNMAPPED_IDP_GROUP',
+        }),
+      };
+    }
+    if (matched.status !== 'active') {
+      return {
+        kind: 'replied',
+        reply: reply.code(403).send({
+          error: `Access denied: enterprise account is '${matched.status}'`,
+          code: 'USER_INACTIVE',
+        }),
+      };
+    }
+    setAuthenticatedUser(req, matched, 'iap');
+    return { kind: 'user', user: matched };
+  };
 
   // Unified Authentication & RBAC Enforcement Hook
   const isSessionOrOidcMode =
@@ -632,33 +1081,60 @@ export async function buildApp(
         return;
       }
 
-      // 1. Strict OIDC_ENFORCE mode (preserves mandatory OIDC Bearer check including on /portal/whoami)
+      // 1. OIDC_ENFORCE=true mode (SEC-02):
+      // Accepts OIDC Bearer tokens, verified signed `agy_session` cookies, AND verified Cloud Run
+      // IAP identities (when TRUST_IAP_HEADERS=true) so browser users are never locked out.
       if (config.oidcEnforce) {
         if (PUBLIC_OIDC_ENFORCE_PATHS.has(pathname) || isPublicSetupPath(pathname)) {
           return;
         }
+        let authUser: User | undefined;
         const bearerToken = extractBearerToken(req);
-        if (!bearerToken) {
+        if (bearerToken) {
+          const resolved = await resolveOidcUser(bearerToken, services);
+          if (!resolved.user) {
+            return reply.code(resolved.statusCode ?? 401).send({
+              error: resolved.errorMessage ?? 'Invalid OIDC token',
+              code: resolved.errorCode ?? 'INVALID_OIDC_TOKEN',
+            });
+          }
+          authUser = resolved.user;
+          setAuthenticatedUser(req, authUser, 'oidc');
+        } else {
+          const sessionUser = getAuthenticatedUser(req);
+          if (sessionUser) {
+            if (sessionUser.status !== 'active') {
+              return reply.code(403).send({
+                error: `Access denied: enterprise account is '${sessionUser.status}'`,
+                code: 'USER_INACTIVE',
+              });
+            }
+            authUser = sessionUser;
+          } else if (config.trustIapHeaders) {
+            const iapIdentity = getIapIdentity(req);
+            if (iapIdentity) {
+              const iapResolved = await resolveIapAuthenticatedUser(
+                req,
+                reply,
+                pathname,
+                iapIdentity,
+              );
+              if (iapResolved.kind === 'allow_self_enroll') return;
+              if (iapResolved.kind === 'replied') return iapResolved.reply;
+              authUser = iapResolved.user;
+            }
+          }
+        }
+
+        if (!authUser) {
           return reply.code(401).send({
-            error: 'OIDC Bearer token is required when OIDC_ENFORCE=true',
+            error:
+              'OIDC Bearer token, verified session cookie, or trusted IAP identity is required when OIDC_ENFORCE=true',
             code: 'MISSING_OIDC_TOKEN',
           });
         }
-        const resolved = await resolveOidcUser(bearerToken, services);
-        if (!resolved.user) {
-          return reply.code(resolved.statusCode ?? 401).send({
-            error: resolved.errorMessage ?? 'Invalid OIDC token',
-            code: resolved.errorCode ?? 'INVALID_OIDC_TOKEN',
-          });
-        }
-        setAuthenticatedUser(req, resolved.user, 'oidc');
-        const requiredRoles = getRequiredRolesForRoute(req.method, pathname);
-        if (requiredRoles && !requiredRoles.includes(resolved.user.role)) {
-          return reply.code(403).send({
-            error: `Insufficient role '${resolved.user.role}' for ${req.method} ${pathname}`,
-            code: 'FORBIDDEN_ROLE',
-          });
-        }
+        const denied = checkRouteRbac(req, reply, pathname, authUser, config);
+        if (denied) return denied;
         return;
       }
 
@@ -698,47 +1174,8 @@ export async function buildApp(
           });
         }
 
-        // CSRF origin defense for cookie-authenticated state-changing requests
-        const isMutating = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
-        const cookies = parseCookieHeader(req.headers.cookie);
-        if (isMutating && Boolean(cookies[SESSION_COOKIE_NAME]) && !extractBearerToken(req)) {
-          const fetchSite = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
-          if (fetchSite === 'cross-site') {
-            return reply.code(403).send({
-              error: 'Cross-site request blocked by CSRF policy.',
-              code: 'CSRF_ORIGIN_MISMATCH',
-            });
-          }
-          const rawOrigin = req.headers.origin;
-          const rawReferer = req.headers.referer;
-          const originHeader = (Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin)?.trim();
-          const refererHeader = (Array.isArray(rawReferer) ? rawReferer[0] : rawReferer)?.trim();
-          const candidateOrigin = originHeader
-            ? normalizeOrigin(originHeader)
-            : refererHeader
-              ? normalizeOrigin(refererHeader)
-              : null;
-          if (candidateOrigin) {
-            const derived = deriveRequestOrigin(req);
-            const okOrigin =
-              (derived !== null && candidateOrigin === derived) ||
-              (corsAllowlist !== null && corsAllowlist.has(candidateOrigin));
-            if (!okOrigin) {
-              return reply.code(403).send({
-                error: 'Cross-site request blocked by CSRF origin policy.',
-                code: 'CSRF_ORIGIN_MISMATCH',
-              });
-            }
-          }
-        }
-
-        const requiredRoles = getRequiredRolesForRoute(req.method, pathname);
-        if (requiredRoles && !requiredRoles.includes(authUser.role)) {
-          return reply.code(403).send({
-            error: `Insufficient role '${authUser.role}' for ${req.method} ${pathname}`,
-            code: 'FORBIDDEN_ROLE',
-          });
-        }
+        const denied = checkRouteRbac(req, reply, pathname, authUser, config);
+        if (denied) return denied;
         return;
       }
 
@@ -764,53 +1201,19 @@ export async function buildApp(
               code: 'UNAUTHENTICATED',
             });
           }
-          let matched = await services.repo.getUserByEmail(iapIdentity.email);
-          if (!matched) {
-            matched = resolveAllowlistedServiceAccountUser(services, {
-              email: iapIdentity.email,
-              subject: iapIdentity.subject,
-              provider: 'gcp_cloud_identity',
-            });
-          }
-          if (!matched) {
-            // Attempt live Cloud Identity group lookup -> JIT provision mapped BU/Team/Role
-            matched = await tryAutoProvisionIapUser(services, iapIdentity);
-          }
-          if (!matched) {
-            const idpConfig = await services.repo.getIdpConfig();
-            if (idpConfig.unmappedUserPolicy === 'jit_default_team') {
-              if (req.method === 'POST' && pathname === '/api/v1/portal/self-enroll') {
-                return;
-              }
-              return reply.code(403).send({
-                error:
-                  'Your Google Cloud Identity account is not yet enrolled. Complete self-enrollment in the Developer Portal.',
-                code: 'USER_NOT_ENROLLED',
-              });
-            }
-            return reply.code(403).send({
-              error:
-                'Your Google Cloud Identity account is not a member of any mapped AI Gateway IdP group. Ask your organization administrator for access.',
-              code: 'UNMAPPED_IDP_GROUP',
-            });
-          }
-          if (matched.status !== 'active') {
-            return reply.code(403).send({
-              error: `Access denied: enterprise account is '${matched.status}'`,
-              code: 'USER_INACTIVE',
-            });
-          }
-          authUser = matched;
-          setAuthenticatedUser(req, authUser, 'iap');
+          const iapResolved = await resolveIapAuthenticatedUser(
+            req,
+            reply,
+            pathname,
+            iapIdentity,
+          );
+          if (iapResolved.kind === 'allow_self_enroll') return;
+          if (iapResolved.kind === 'replied') return iapResolved.reply;
+          authUser = iapResolved.user;
         }
 
-        const requiredRoles = getRequiredRolesForRoute(req.method, pathname);
-        if (requiredRoles && !requiredRoles.includes(authUser.role)) {
-          return reply.code(403).send({
-            error: `Insufficient role '${authUser.role}' for ${req.method} ${pathname}`,
-            code: 'FORBIDDEN_ROLE',
-          });
-        }
+        const denied = checkRouteRbac(req, reply, pathname, authUser, config);
+        if (denied) return denied;
       }
     });
   }
@@ -868,7 +1271,19 @@ export async function buildApp(
     });
   });
 
-  // Deep readiness / healthcheck endpoint (pings DB & Memorystore Redis).
+  // Process liveness probe (SRE-1): returns 200 whenever Node is alive, independent of DB/Redis
+  app.get('/livez', async (_req, reply) => {
+    return reply.code(200).send({
+      status: 'alive',
+      service: 'agy-control-plane',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Readiness / healthcheck endpoint (SRE-1):
+  // Returns 200 whenever PostgreSQL/SQLite DB is reachable (status: 'degraded' when Redis is
+  // temporarily unreachable so Cloud Run never crash-loops the Control Plane during a Redis
+  // incident); returns 503 ONLY if the DB itself is unreachable.
   // Registered on /healthz (internal Cloud Run probes), /health, and /api/v1/health
   // because Google Frontend (GFE) intercepts external /healthz requests on *.run.app.
   const handleHealthCheck = async (_req: FastifyRequest, reply: FastifyReply) => {
@@ -890,12 +1305,12 @@ export async function buildApp(
     const redisConfigured = budgetEngine.mode === 'redis';
     const redisConnected = redisConfigured ? redisPingOk : false;
     const policiesSynced = redisConfigured ? budgetEngine.policiesSynced : true;
-    const healthy =
+    const fullyHealthy =
       dbConnected &&
       (!redisConfigured || !failClosedOnRedisError || (redisConnected && policiesSynced));
 
-    return reply.code(healthy ? 200 : 503).send({
-      status: healthy ? 'ok' : 'degraded',
+    return reply.code(dbConnected ? 200 : 503).send({
+      status: fullyHealthy ? 'ok' : 'degraded',
       service: 'agy-control-plane',
       authMode: config.authMode,
       seedMode: config.seedMode,
@@ -933,13 +1348,22 @@ export async function buildApp(
   registerLogRoutes(app, services);
   registerLiveGatewayRoutes(app, services);
 
-  // Serve built React SPA (`apps/web/dist`) + client-side history fallback when available
+  // Serve built React SPA (`apps/web/dist`) + client-side history fallback when available (LIVE-09)
   const webIndexPath = path.join(config.webDistDir, 'index.html');
   if (fs.existsSync(webIndexPath)) {
     await app.register(fastifyStatic, {
       root: config.webDistDir,
       prefix: '/',
       wildcard: false,
+      cacheControl: false,
+      setHeaders: (res, filePath) => {
+        const normalized = filePath.split(path.sep).join('/');
+        if (normalized.includes('/assets/')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else if (path.basename(filePath) === 'index.html') {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
     });
 
     app.setNotFoundHandler((req, reply) => {
@@ -948,8 +1372,10 @@ export async function buildApp(
         req.method === 'GET' &&
         !url.startsWith('/api/') &&
         !url.startsWith('/gateway/') &&
-        !url.startsWith('/healthz')
+        !url.startsWith('/healthz') &&
+        !url.startsWith('/livez')
       ) {
+        reply.header('Cache-Control', 'no-cache');
         return reply.type('text/html; charset=utf-8').sendFile('index.html');
       }
       return reply.code(404).send({
@@ -967,6 +1393,7 @@ export async function buildApp(
   }
 
   app.addHook('onClose', async () => {
+    await rateLimiter.close();
     await budgetEngine.close();
     await repo.close();
   });

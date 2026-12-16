@@ -33,6 +33,7 @@ import {
 
 const PARTNER_ASSERTION_MAX_TTL_SECONDS = 300;
 const PARTNER_BOOTSTRAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const PARTNER_SSO_CODE_TTL_MS = 60 * 1000; // 60 seconds single-use browser SSO code
 const PARTNER_JWKS_TIMEOUT_MS = 8_000;
 const SAFE_ENROLLMENT_ID_REGEX = /^[A-Za-z0-9._-]{4,128}$/;
 
@@ -404,23 +405,41 @@ async function resolveOrProvisionPartnerCitizen(
   requestedTeamId: string | undefined,
   services: AppServices,
 ): Promise<{ user: User; team: Team; isNewCitizen: boolean }> {
-  // 1. Strict 1-Citizen = 1-Grant lookup by HMAC citizenIdHash BEFORE email
+  const partnerSubjectPrefix = `partner:${verified.partner.partnerId}:`;
+  const fallbackDomain = (verified.partner.emailDomainFallback || 'citizen.gov.local')
+    .trim()
+    .replace(/^@/, '')
+    .toLowerCase();
+  const pseudonymousEmail = `citizen-${verified.citizenIdHash.slice(0, 16)}@${fallbackDomain}`;
+  let effectiveEmail = verified.email;
+
+  // 1. Strict 1-Citizen = 1-Grant lookup by HMAC citizenIdHash BEFORE email.
+  // SEC-01: Never link a partner assertion by email to an org_admin, bu_admin, team_manager,
+  // enterprise staff, or different-partner account. Only link by email when the existing user
+  // is already a developer provisioned by this exact partner (`partner:<partnerId>:*`).
   let user = await services.repo.getUserByCitizenIdHash(verified.citizenIdHash);
   if (!user) {
     const byEmail = await services.repo.getUserByEmail(verified.email);
     if (byEmail) {
-      if (byEmail.citizenIdHash && byEmail.citizenIdHash !== verified.citizenIdHash) {
-        throw new PartnerAuthError(
-          'Email is already bound to a different verified citizen identity',
-          'CITIZEN_ID_CONFLICT',
-          409,
-        );
+      const ownedBySamePartnerDeveloper =
+        byEmail.idpSubject.startsWith(partnerSubjectPrefix) && byEmail.role === 'developer';
+      if (ownedBySamePartnerDeveloper) {
+        if (byEmail.citizenIdHash && byEmail.citizenIdHash !== verified.citizenIdHash) {
+          throw new PartnerAuthError(
+            'Email is already bound to a different verified citizen identity',
+            'CITIZEN_ID_CONFLICT',
+            409,
+          );
+        }
+        user =
+          (await services.repo.updateUser(byEmail.userId, {
+            citizenIdHash: verified.citizenIdHash,
+            lastIdpSyncAt: new Date().toISOString(),
+          })) ?? byEmail;
+      } else {
+        // Isolate citizen identity cleanly with a pseudonymous email instead of taking over an existing account
+        effectiveEmail = pseudonymousEmail;
       }
-      user =
-        (await services.repo.updateUser(byEmail.userId, {
-          citizenIdHash: verified.citizenIdHash,
-          lastIdpSyncAt: new Date().toISOString(),
-        })) ?? byEmail;
     }
   }
 
@@ -451,7 +470,7 @@ async function resolveOrProvisionPartnerCitizen(
     return { user, team, isNewCitizen: false };
   }
 
-  // 2. Auto-provision new citizen into target cohort team
+  // 2. Auto-provision new citizen into an allowed cohort team (SEC-01)
   if (!verified.partner.allowAutoProvision) {
     throw new PartnerAuthError(
       'Automatic citizen provisioning is disabled for this partner',
@@ -460,11 +479,38 @@ async function resolveOrProvisionPartnerCitizen(
     );
   }
 
-  const targetTeamId =
-    verified.claimTeamId ||
-    verified.partner.defaultTeamId ||
-    requestedTeamId?.trim() ||
-    null;
+  const allowedTeamIds = (verified.partner.allowedTeamIds ?? [])
+    .map((id) => id.trim())
+    .filter((id) => id.length > 0);
+  const explicitTeamId = verified.claimTeamId || requestedTeamId?.trim() || null;
+
+  let targetTeamId: string | null = null;
+  if (explicitTeamId) {
+    if (allowedTeamIds.length > 0) {
+      if (!allowedTeamIds.includes(explicitTeamId)) {
+        throw new PartnerAuthError(
+          `Team '${explicitTeamId}' is not in the allowed team list for partner '${verified.partner.partnerId}'`,
+          'TEAM_NOT_ALLOWED_FOR_PARTNER',
+          403,
+        );
+      }
+      targetTeamId = explicitTeamId;
+    } else if (verified.partner.defaultTeamId) {
+      if (explicitTeamId !== verified.partner.defaultTeamId) {
+        throw new PartnerAuthError(
+          `Team '${explicitTeamId}' is not allowed for partner '${verified.partner.partnerId}' (locked to defaultTeamId)`,
+          'TEAM_NOT_ALLOWED_FOR_PARTNER',
+          403,
+        );
+      }
+      targetTeamId = verified.partner.defaultTeamId;
+    } else {
+      targetTeamId = explicitTeamId;
+    }
+  } else {
+    targetTeamId =
+      verified.partner.defaultTeamId || (allowedTeamIds.length > 0 ? allowedTeamIds[0] : null);
+  }
 
   let targetTeam: Team | null = null;
   if (targetTeamId) {
@@ -515,7 +561,7 @@ async function resolveOrProvisionPartnerCitizen(
   let createdUser: User;
   try {
     createdUser = await services.repo.createUser({
-      email: verified.email,
+      email: effectiveEmail,
       displayName: verified.displayName,
       orgId: targetTeam.orgId,
       buId: targetTeam.buId,
@@ -523,14 +569,20 @@ async function resolveOrProvisionPartnerCitizen(
       role: 'developer',
       status: 'active',
       idpProvider: 'generic_oidc',
-      idpSubject: `partner:${verified.partner.partnerId}:${verified.citizenIdHash}`,
+      idpSubject: `${partnerSubjectPrefix}${verified.citizenIdHash}`,
       citizenIdHash: verified.citizenIdHash,
       lastIdpSyncAt: nowIso,
     });
   } catch (err) {
+    const racedByHash = await services.repo.getUserByCitizenIdHash(verified.citizenIdHash);
+    const racedByEmail = racedByHash ? null : await services.repo.getUserByEmail(effectiveEmail);
     const raced =
-      (await services.repo.getUserByCitizenIdHash(verified.citizenIdHash)) ??
-      (await services.repo.getUserByEmail(verified.email));
+      racedByHash ??
+      (racedByEmail &&
+      racedByEmail.idpSubject.startsWith(partnerSubjectPrefix) &&
+      racedByEmail.role === 'developer'
+        ? racedByEmail
+        : null);
     if (raced) {
       const racedTeam = (await services.repo.getTeam(raced.teamId)) ?? targetTeam;
       if (isCohortExpired(racedTeam.expiresAt)) {
@@ -587,6 +639,15 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
         });
       }
     }
+    for (const allowedTeamId of input.allowedTeamIds ?? []) {
+      const team = await services.repo.getTeam(allowedTeamId);
+      if (!team) {
+        return reply.code(404).send({
+          error: `Allowed team '${allowedTeamId}' not found`,
+          code: 'TEAM_NOT_FOUND',
+        });
+      }
+    }
 
     if (input.verificationMethod === 'public_key_pem' && input.publicKeyPem) {
       try {
@@ -610,6 +671,7 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
         audience: created.audience,
         verificationMethod: created.verificationMethod,
         defaultTeamId: created.defaultTeamId,
+        allowedTeamIds: created.allowedTeamIds ?? [],
       },
     });
     return reply.code(201).send(created);
@@ -634,6 +696,15 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
         if (!team) {
           return reply.code(404).send({
             error: `Default team '${input.defaultTeamId}' not found`,
+            code: 'TEAM_NOT_FOUND',
+          });
+        }
+      }
+      for (const allowedTeamId of input.allowedTeamIds ?? []) {
+        const team = await services.repo.getTeam(allowedTeamId);
+        if (!team) {
+          return reply.code(404).send({
+            error: `Allowed team '${allowedTeamId}' not found`,
             code: 'TEAM_NOT_FOUND',
           });
         }
@@ -773,6 +844,17 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
         expiresAt,
       });
 
+      // ACC-08: Issue 60s single-use opaque SSO exchange code so browser redirects never leak JWTs in URLs
+      const ssoCode = `sso_${generateOpaqueToken(32)}`;
+      const ssoCodeHash = services.brokerCrypto.hashOpaqueToken(ssoCode);
+      const ssoExpiresAt = new Date(Date.now() + PARTNER_SSO_CODE_TTL_MS).toISOString();
+      await services.repo.createPartnerSsoCode({
+        codeHash: ssoCodeHash,
+        userId: user.userId,
+        enrollmentId: null,
+        expiresAt: ssoExpiresAt,
+      });
+
       const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
       const encodedCode = encodeURIComponent(bootstrapCode);
       const pipeToShellAllowed = Boolean(opsSettings.allowPipeToShellInstallers);
@@ -801,7 +883,8 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
         teamId: team.teamId,
         teamName: team.name,
         isNewCitizen,
-        ssoLaunchUrl: `${endpoints.controlPlaneHost}/?mode=portal`,
+        ssoLaunchUrl: `${endpoints.controlPlaneHost}/api/v1/auth/partner/sso?code=${encodeURIComponent(ssoCode)}`,
+        ssoCode,
         primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
         pipeToShellAllowed,
         deepLinks,
@@ -822,20 +905,35 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
   });
 
   // -------------------------------------------------------------------------
-  // Seamless Browser SSO Redirect from Partner Portal (Zero Second Login!)
+  // Seamless Browser SSO Redirect from Partner Portal (ACC-08: 2-Step ?code= & POST body)
   // -------------------------------------------------------------------------
 
-  app.get<{
-    Querystring: { partnerId?: string; assertion?: string; enrollmentId?: string };
-  }>('/api/v1/auth/partner/sso', async (req, reply) => {
-    const assertion = req.query.assertion?.trim() ?? '';
-    if (!assertion) {
-      return reply.code(400).send({
-        error: 'assertion query parameter is required',
-        code: 'MISSING_ASSERTION',
-      });
-    }
+  const issuePartnerSsoRedirect = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    user: User,
+    safeEnrollmentId: string,
+  ) => {
+    const sessionToken = await createSessionToken(user, services.sessionSecret);
+    const secure = isSecureCookieRequest(req, services.config.nodeEnv);
+    reply.header('Set-Cookie', buildSessionCookieHeader(sessionToken, { secure }));
+    reply.header('Cache-Control', 'no-store');
+    reply.header('Referrer-Policy', 'no-referrer');
 
+    const redirectTarget = safeEnrollmentId
+      ? `/?mode=approve-device&enrollmentId=${encodeURIComponent(safeEnrollmentId)}`
+      : '/?mode=portal';
+    return reply.code(302).redirect(redirectTarget);
+  };
+
+  app.get<{
+    Querystring: {
+      code?: string;
+      partnerId?: string;
+      assertion?: string;
+      enrollmentId?: string;
+    };
+  }>('/api/v1/auth/partner/sso', async (req, reply) => {
     const rawEnrollmentId = req.query.enrollmentId?.trim() ?? '';
     let safeEnrollmentId = '';
     if (rawEnrollmentId) {
@@ -848,6 +946,67 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
       safeEnrollmentId = rawEnrollmentId;
     }
 
+    // Preferred 2-step flow: atomic single-use opaque ?code=sso_... (60s TTL, zero JWT in URL)
+    const ssoCode = req.query.code?.trim() ?? '';
+    if (ssoCode) {
+      const codeHash = services.brokerCrypto.hashOpaqueToken(ssoCode);
+      const consumed = await services.repo.consumePartnerSsoCode(codeHash);
+      if (!consumed) {
+        return reply.code(401).send({
+          error: 'Invalid, expired, or already used partner SSO code',
+          code: 'INVALID_SSO_CODE',
+        });
+      }
+
+      const user = await services.repo.getUser(consumed.userId);
+      if (!user) {
+        return reply.code(404).send({
+          error: 'Partner citizen user not found',
+          code: 'USER_NOT_FOUND',
+        });
+      }
+      if (user.status !== 'active') {
+        return reply.code(403).send({
+          error: `Access denied: citizen account is '${user.status}'`,
+          code: 'USER_INACTIVE',
+        });
+      }
+      const team = await services.repo.getTeam(user.teamId);
+      if (!team || !team.active) {
+        return reply.code(403).send({
+          error: 'Assigned program cohort team is inactive',
+          code: 'TEAM_INACTIVE',
+        });
+      }
+      if (isCohortExpired(team.expiresAt)) {
+        return reply.code(403).send({
+          error: 'Your program cohort grant has expired',
+          code: 'COHORT_EXPIRED',
+        });
+      }
+
+      const effectiveEnrollmentId =
+        safeEnrollmentId ||
+        (consumed.enrollmentId && SAFE_ENROLLMENT_ID_REGEX.test(consumed.enrollmentId)
+          ? consumed.enrollmentId
+          : '');
+      return issuePartnerSsoRedirect(req, reply, user, effectiveEnrollmentId);
+    }
+
+    // Legacy ?assertion= fallback (kept strictly for backward compatibility with deprecation warning)
+    const assertion = req.query.assertion?.trim() ?? '';
+    if (!assertion) {
+      return reply.code(400).send({
+        error: 'code (from /handoff) or assertion query parameter is required',
+        code: 'MISSING_ASSERTION',
+      });
+    }
+
+    req.log.warn(
+      { partnerId: req.query.partnerId ?? null },
+      'DEPRECATED: GET /api/v1/auth/partner/sso?assertion= exposes assertion JWT in URL query; migrate to ?code= from /api/v1/auth/partner/handoff or POST /api/v1/auth/partner/sso',
+    );
+
     try {
       const partner = await resolvePartnerConfigForAssertion(
         assertion,
@@ -856,16 +1015,50 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
       );
       const verified = await verifyPartnerAssertion(assertion, partner, services);
       const { user } = await resolveOrProvisionPartnerCitizen(verified, undefined, services);
+      return issuePartnerSsoRedirect(req, reply, user, safeEnrollmentId);
+    } catch (err) {
+      return replyPartnerError(reply, err);
+    }
+  });
 
-      const sessionToken = await createSessionToken(user, services.sessionSecret);
-      const secure = isSecureCookieRequest(req, services.config.nodeEnv);
-      reply.header('Set-Cookie', buildSessionCookieHeader(sessionToken, { secure }));
-      reply.header('Cache-Control', 'no-store');
+  app.post('/api/v1/auth/partner/sso', async (req, reply) => {
+    const rawBody =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const bearer = extractBearerToken(req);
+    const assertion =
+      (typeof rawBody.assertion === 'string' ? rawBody.assertion.trim() : '') || bearer;
+    const partnerId =
+      typeof rawBody.partnerId === 'string' && rawBody.partnerId.trim().length > 0
+        ? rawBody.partnerId.trim()
+        : undefined;
+    const rawEnrollmentId =
+      typeof rawBody.enrollmentId === 'string' ? rawBody.enrollmentId.trim() : '';
 
-      const redirectTarget = safeEnrollmentId
-        ? `/?mode=approve-device&enrollmentId=${encodeURIComponent(safeEnrollmentId)}`
-        : '/?mode=portal';
-      return reply.code(302).redirect(redirectTarget);
+    if (!assertion) {
+      return reply.code(400).send({
+        error: 'assertion field in request body is required',
+        code: 'MISSING_ASSERTION',
+      });
+    }
+
+    let safeEnrollmentId = '';
+    if (rawEnrollmentId) {
+      if (!SAFE_ENROLLMENT_ID_REGEX.test(rawEnrollmentId)) {
+        return reply.code(400).send({
+          error: 'Invalid enrollmentId format',
+          code: 'INVALID_ENROLLMENT_ID',
+        });
+      }
+      safeEnrollmentId = rawEnrollmentId;
+    }
+
+    try {
+      const partner = await resolvePartnerConfigForAssertion(assertion, partnerId, services);
+      const verified = await verifyPartnerAssertion(assertion, partner, services);
+      const { user } = await resolveOrProvisionPartnerCitizen(verified, undefined, services);
+      return issuePartnerSsoRedirect(req, reply, user, safeEnrollmentId);
     } catch (err) {
       return replyPartnerError(reply, err);
     }

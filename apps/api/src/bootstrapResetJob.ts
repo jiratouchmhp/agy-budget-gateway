@@ -65,9 +65,47 @@ async function flushScopedAgyRedisKeys(config: AppConfig): Promise<number> {
 }
 
 /**
+ * Guards against accidental destructive reset executions in production.
+ * Requires `CONFIRM_RESET` to match `GCP_PROJECT_ID` (or `GOOGLE_CLOUD_PROJECT`)
+ * or `FORCE_RESET_CONFIRMED=true` whenever `NODE_ENV=production`.
+ */
+function assertBootstrapResetConfirmed(config: AppConfig): void {
+  const env = process.env;
+  const confirmReset = env.CONFIRM_RESET?.trim() ?? '';
+  const expectedProject =
+    env.GCP_PROJECT_ID?.trim() || env.GOOGLE_CLOUD_PROJECT?.trim() || '';
+  const forceConfirmed =
+    (env.FORCE_RESET_CONFIRMED?.trim().toLowerCase() ?? '') === 'true';
+
+  if (config.nodeEnv === 'production') {
+    if (expectedProject) {
+      if (confirmReset !== expectedProject && !forceConfirmed) {
+        throw new Error(
+          `Refusing destructive bootstrap reset in production: set CONFIRM_RESET=${expectedProject} (or FORCE_RESET_CONFIRMED=true) to confirm.`,
+        );
+      }
+      return;
+    }
+    if (!forceConfirmed && confirmReset !== 'FORCE_RESET_CONFIRMED') {
+      throw new Error(
+        'Refusing destructive bootstrap reset in production: set CONFIRM_RESET=<GCP_PROJECT_ID> or FORCE_RESET_CONFIRMED=true to confirm.',
+      );
+    }
+    return;
+  }
+
+  if (confirmReset && expectedProject && confirmReset !== expectedProject && !forceConfirmed) {
+    throw new Error(
+      `CONFIRM_RESET mismatch: expected '${expectedProject}' to match GCP_PROJECT_ID.`,
+    );
+  }
+}
+
+/**
  * Standalone Cloud Run Job entrypoint that cleanly resets legacy `agy_control_plane`
- * demo tables, flushes scoped `agy:*` Redis budget keys, runs `bootstrapProductionData`,
- * and syncs all starter policies to Memorystore Redis.
+ * operational tables (preserving append-only `admin_audit_events`), flushes scoped `agy:*`
+ * Redis budget keys, runs `bootstrapProductionData`, records an explicit
+ * `system.bootstrap_reset` admin audit entry, and syncs all starter policies to Memorystore Redis.
  *
  * Strictly scoped to `agy_control_plane` tables and `agy:*` Redis keys — NEVER touches
  * LiteLLM schema tables or non-`agy-*` resources.
@@ -76,6 +114,8 @@ export async function runBootstrapResetJob(
   configOverrides: Partial<AppConfig> = {},
 ): Promise<BootstrapResetJobResult> {
   const config = loadConfig({ ...configOverrides, seedMode: 'bootstrap' });
+  assertBootstrapResetConfirmed(config);
+
   const repo: ControlPlaneRepository = isPostgresUrl(config.databaseUrl)
     ? new PgControlPlaneRepository(config.databaseUrl)
     : new SqliteControlPlaneRepository(config.sqlitePath);
@@ -94,6 +134,29 @@ export async function runBootstrapResetJob(
         repo.listUsers(),
         repo.getIdpConfig(),
       ]);
+
+      const actorEmail =
+        config.bootstrapAdminEmail ||
+        process.env.RESET_ACTOR_EMAIL?.trim().toLowerCase() ||
+        'system-bootstrap-reset@internal';
+      await repo.recordAdminAuditEvent({
+        actorEmail,
+        actorRole: 'org_admin',
+        action: 'system.bootstrap_reset',
+        targetType: 'system',
+        targetId: 'control_plane',
+        summary: `Reset operational control plane tables (${redisKeysDeleted} Redis keys deleted) and re-bootstrapped org '${orgs[0]?.name ?? 'none'}'`,
+        afterJson: JSON.stringify({
+          redisKeysDeleted,
+          seededHierarchy: bootstrapResult.seededHierarchy,
+          organizationName: orgs[0]?.name ?? null,
+          buCount: bus.length,
+          teamCount: teams.length,
+          userCount: users.length,
+          idpActiveProvider: idpConfig.activeProvider,
+        }),
+      });
+
       return {
         redisKeysDeleted,
         bootstrapResult,

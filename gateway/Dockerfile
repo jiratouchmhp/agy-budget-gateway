@@ -39,6 +39,7 @@ ENV PORT=8080 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
     NO_DOCS=True \
+    DISABLE_ADMIN_UI=True \
     PATH="/app/.venv/bin:${PATH}"
 
 EXPOSE 8080

@@ -179,13 +179,13 @@ litellm_settings:
   modify_params: true
   set_verbose: false
   # 1. AntigravityCompatCallback: protojson normalization + User-Agent/X-Goog-* preservation
-  # 2. NativeGenAIModelArmorCallback: direct regional Model Armor SDP on native GenAI prompts & SSE
-  # 3. HierarchicalBudgetCallback: atomic Redis ZSET Org/BU/Team/User caps, 90% downgrade, split-plane BQ
+  # 2. HierarchicalBudgetCallback: atomic O(1) Redis Org/BU/Team/User caps, 90% downgrade, split-plane BQ (fails fast before Model Armor)
+  # 3. NativeGenAIModelArmorCallback: incremental regional Model Armor SDP on native GenAI & OpenAI/Anthropic prompts & SSE
   # 4. otel: OTLP trace spans to local Cloud Run sidecar -> Google Cloud Trace
   callbacks:
     - callbacks.antigravity_compat
-    - callbacks.native_model_armor
     - callbacks.hierarchical_budget
+    - callbacks.native_model_armor
     - otel
   # Prevent raw prompt/completion bodies from leaking into Cloud Trace spans
   turn_off_message_logging: true

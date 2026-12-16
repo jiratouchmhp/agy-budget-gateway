@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react';
 
@@ -59,13 +59,18 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     },
   };
 
+  const contextValue = useMemo(
+    () => ({ pushToast, dismissToast }),
+    [pushToast, dismissToast],
+  );
+
   return (
-    <ToastContext.Provider value={{ pushToast, dismissToast }}>
+    <ToastContext.Provider value={contextValue}>
       {children}
       <div
         id="global-toast-region"
         aria-live="polite"
-        className="pointer-events-none fixed right-5 bottom-5 z-50 flex w-full max-w-sm flex-col gap-2"
+        className="pointer-events-none fixed inset-x-4 bottom-5 z-50 flex flex-col gap-2 sm:left-auto sm:right-5 sm:w-full sm:max-w-sm"
       >
         <AnimatePresence initial={false}>
           {toasts.map((t) => {

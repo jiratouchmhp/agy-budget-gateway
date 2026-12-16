@@ -15,7 +15,12 @@ import {
   sendFinOpsDigest,
 } from '../../api/client';
 import { cn } from '../../utils/cn';
-import { formatCurrency, formatPercent } from '../../utils/format';
+import {
+  formatCurrency,
+  formatDisplayCurrency,
+  formatPercent,
+  formatUsdSubtitle,
+} from '../../utils/format';
 import { DownloadIcon } from '../icons/ShadcnIcons';
 import { EmptyState } from '../PageState';
 import { useToast } from '../ToastProvider';
@@ -51,14 +56,23 @@ export function ChargebackFocusTab({
   const [sendingDigest, setSendingDigest] = useState(false);
 
   const { summary, costCenterRows, focusPreview } = report;
+  const effectiveCalendarRange: UsageTimeRange =
+    month ? 'mtd' : range === 'last_month' ? 'last_month' : 'mtd';
+  const wasRollingRange = !month && range !== 'mtd' && range !== 'last_month';
+  const effectiveCbScopeType: 'org' | 'bu' | 'team' =
+    report.scope.scopeType === 'team'
+      ? 'team'
+      : report.scope.scopeType === 'bu'
+        ? 'bu'
+        : 'org';
 
   async function handleDownloadFocusCsv() {
     setExportingFocus(true);
     try {
       const url = buildFocusExportCsvUrl({
-        scopeType: report.scope.scopeType === 'bu' ? 'bu' : 'org',
+        scopeType: effectiveCbScopeType,
         scopeId: report.scope.scopeId,
-        range,
+        range: effectiveCalendarRange,
         month: month || undefined,
         source,
         provider,
@@ -96,9 +110,9 @@ export function ChargebackFocusTab({
     try {
       const res = await sendFinOpsDigest({
         target: digestTarget,
-        scopeType: report.scope.scopeType === 'bu' ? 'bu' : 'org',
+        scopeType: effectiveCbScopeType,
         scopeId: report.scope.scopeId,
-        range,
+        range: effectiveCalendarRange,
         month: month || undefined,
       });
       pushToast({
@@ -125,23 +139,29 @@ export function ChargebackFocusTab({
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <article className="ledger-surface p-5">
           <span className="text-[12.5px] font-medium text-mid">Effective budget pool</span>
-          <p className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold text-ink">
-            {formatCurrency(summary.totalEffectiveBudgetUsd, 0)}
+          <p
+            title={formatUsdSubtitle(summary.totalEffectiveBudgetUsd, 0) ?? undefined}
+            className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold text-ink"
+          >
+            {formatDisplayCurrency(summary.totalEffectiveBudgetUsd, { decimals: 0 })}
           </p>
           <p className="mt-2.5 text-[11.5px] text-mid tabular-nums">
-            Base {formatCurrency(summary.totalAllocatedBudgetUsd, 0)} +{' '}
-            {formatCurrency(summary.totalTopUpsGrantedUsd, 0)} top-ups
+            Base {formatDisplayCurrency(summary.totalAllocatedBudgetUsd, { decimals: 0 })} +{' '}
+            {formatDisplayCurrency(summary.totalTopUpsGrantedUsd, { decimals: 0 })} top-ups
           </p>
         </article>
 
         <article className="ledger-surface p-5">
-          <span className="text-[12.5px] font-medium text-mid">Actual PAYG spend</span>
-          <p className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold text-ink">
-            {formatCurrency(summary.totalActualSpendUsd, 2)}
+          <span className="text-[12.5px] font-medium text-mid">Actual PAYG spend (calendar month)</span>
+          <p
+            title={formatUsdSubtitle(summary.totalActualSpendUsd, 2) ?? undefined}
+            className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold text-ink"
+          >
+            {formatDisplayCurrency(summary.totalActualSpendUsd)}
           </p>
           <p className="mt-2.5 text-[11.5px] text-mid tabular-nums">
             {summary.unallocatedDirectVertexUsd > 0
-              ? `Includes ${formatCurrency(summary.unallocatedDirectVertexUsd, 2)} unallocated direct Vertex`
+              ? `Includes ${formatDisplayCurrency(summary.unallocatedDirectVertexUsd)} unallocated direct Vertex`
               : '100% attributed to enterprise cost centers'}
           </p>
         </article>
@@ -149,13 +169,14 @@ export function ChargebackFocusTab({
         <article className="ledger-surface p-5">
           <span className="text-[12.5px] font-medium text-mid">Budget variance (BvA)</span>
           <p
+            title={formatUsdSubtitle(summary.netVarianceUsd, 0) ?? undefined}
             className={cn(
               'mt-2 font-mono-tabular text-[26px] leading-8 font-bold',
               summary.netVarianceUsd <= 0 ? 'text-positive' : 'text-status-alert',
             )}
           >
             {summary.netVarianceUsd <= 0 ? '-' : '+'}
-            {formatCurrency(Math.abs(summary.netVarianceUsd), 0)}
+            {formatDisplayCurrency(Math.abs(summary.netVarianceUsd), { decimals: 0 })}
           </p>
           <p className="mt-2.5 text-[11.5px] text-mid">
             {summary.netVarianceUsd <= 0 ? 'Under allocated budget' : 'Over base allocation'}
@@ -164,8 +185,11 @@ export function ChargebackFocusTab({
 
         <article className="ledger-surface p-5">
           <span className="text-[12.5px] font-medium text-mid">Stranded allocation</span>
-          <p className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold text-ink">
-            {formatCurrency(summary.strandedBudgetUsd, 0)}
+          <p
+            title={formatUsdSubtitle(summary.strandedBudgetUsd, 0) ?? undefined}
+            className="mt-2 font-mono-tabular text-[26px] leading-8 font-bold text-ink"
+          >
+            {formatDisplayCurrency(summary.strandedBudgetUsd, { decimals: 0 })}
           </p>
           <p className="mt-2.5 text-[11.5px] text-mid tabular-nums">
             {summary.underUtilizedCount} under-utilized (&lt;25%) · {summary.constrainedCount}{' '}
@@ -178,12 +202,24 @@ export function ChargebackFocusTab({
       <section className="ledger-surface overflow-hidden" data-testid="cost-center-bva-table">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-6 py-4">
           <div>
-            <h2 className="text-[15.5px] font-semibold text-ink">
-              Cost-center showback &amp; chargeback (BvA)
-            </h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[15.5px] font-semibold text-ink">
+                Cost-center showback &amp; chargeback (BvA)
+              </h2>
+              <span
+                data-testid="chargeback-calendar-scope-pill"
+                className="rounded-md border border-line bg-paper px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-mid"
+              >
+                {month
+                  ? `Calendar month ${month}`
+                  : range === 'last_month'
+                    ? 'Previous calendar month'
+                    : 'Current calendar month (MTD)'}
+              </span>
+            </div>
             <p className="mt-0.5 text-[12px] text-muted">
               Period {report.billingPeriodStart.slice(0, 10)} to {report.billingPeriodEnd.slice(0, 10)}{' '}
-              ({report.timezone}) · Ready for monthly ERP / Finance close.
+              ({report.timezone}) · {wasRollingRange ? 'BvA always aligns to full calendar months rather than rolling windows.' : 'Ready for monthly ERP / Finance close.'}
             </p>
           </div>
           <span className="font-mono-tabular text-[12px] text-mid">
@@ -224,15 +260,28 @@ export function ChargebackFocusTab({
                       {row.activeUsers} / {row.provisionedUsers}
                     </td>
                     <td className="px-4 py-3 text-right font-mono-tabular text-ink">
-                      <div>{formatCurrency(row.effectiveBudgetUsd, 0)}</div>
-                      {row.topUpsGrantedUsd > 0 ? (
-                        <div className="text-[11px] text-muted">
-                          incl. +{formatCurrency(row.topUpsGrantedUsd, 0)} top-up
-                        </div>
-                      ) : null}
+                      {row.utilizationPct === null && row.effectiveBudgetUsd === 0 ? (
+                        <span className="rounded bg-well px-1.5 py-0.5 text-[11px] font-medium text-mid">
+                          Uncapped
+                        </span>
+                      ) : (
+                        <>
+                          <div title={formatUsdSubtitle(row.effectiveBudgetUsd, 0) ?? undefined}>
+                            {formatDisplayCurrency(row.effectiveBudgetUsd, { decimals: 0 })}
+                          </div>
+                          {row.topUpsGrantedUsd > 0 ? (
+                            <div className="text-[11px] text-muted">
+                              incl. +{formatDisplayCurrency(row.topUpsGrantedUsd, { decimals: 0 })}{' '}
+                              top-up
+                            </div>
+                          ) : null}
+                        </>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right font-mono-tabular font-semibold text-ink">
-                      <div>{formatCurrency(row.actualSpendUsd, 2)}</div>
+                      <div title={formatUsdSubtitle(row.actualSpendUsd, 2) ?? undefined}>
+                        {formatDisplayCurrency(row.actualSpendUsd)}
+                      </div>
                       {row.utilizationPct !== null ? (
                         <div className="text-[11px] font-normal text-muted">
                           {formatPercent(row.utilizationPct)} used
@@ -240,15 +289,20 @@ export function ChargebackFocusTab({
                       ) : null}
                     </td>
                     <td className="px-4 py-3 text-right font-mono-tabular">
-                      <span
-                        className={cn(
-                          'font-medium',
-                          row.varianceUsd <= 0 ? 'text-positive' : 'text-status-alert',
-                        )}
-                      >
-                        {row.varianceUsd <= 0 ? '-' : '+'}
-                        {formatCurrency(Math.abs(row.varianceUsd), 0)}
-                      </span>
+                      {row.utilizationPct === null && row.effectiveBudgetUsd === 0 ? (
+                        <span className="text-muted">—</span>
+                      ) : (
+                        <span
+                          title={formatUsdSubtitle(row.varianceUsd, 0) ?? undefined}
+                          className={cn(
+                            'font-medium',
+                            row.varianceUsd <= 0 ? 'text-positive' : 'text-status-alert',
+                          )}
+                        >
+                          {row.varianceUsd <= 0 ? '-' : '+'}
+                          {formatDisplayCurrency(Math.abs(row.varianceUsd), { decimals: 0 })}
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right font-mono-tabular">
                       {row.paygVsSeatsSavingsUsd !== null ? (

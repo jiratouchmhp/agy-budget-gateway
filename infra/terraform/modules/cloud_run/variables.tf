@@ -261,6 +261,12 @@ variable "soc_audit_table_fqn" {
   type        = string
 }
 
+variable "prompt_audit_retention_days" {
+  description = "Deployed Plane B BigQuery SOC prompt audit retention window in days (passed to Control Plane as PROMPT_AUDIT_RETENTION_DAYS)."
+  type        = number
+  default     = 90
+}
+
 variable "idp_provider" {
   description = "Active enterprise IdP adapter ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', or legacy 'self_serve')."
   type        = string
@@ -286,6 +292,18 @@ variable "oidc_enforce" {
   description = "When true, passes OIDC_ENFORCE=true to the Control Plane to require cryptographic OIDC verification in production (set false only for local dev or pilot E2E testing)."
   type        = bool
   default     = true
+}
+
+variable "oidc_service_account_roles" {
+  description = "Optional comma-separated per-service-account role mapping passed as OIDC_SERVICE_ACCOUNT_ROLES (e.g., 'sa@proj.iam.gserviceaccount.com=directory_sync')."
+  type        = string
+  default     = ""
+}
+
+variable "enable_bootstrap_reset_job" {
+  description = "When true, provisions the on-demand destructive Cloud Run v2 Job (agy-bootstrap-reset-job-<env>). Defaults to false."
+  type        = bool
+  default     = false
 }
 
 variable "gateway_public_url" {

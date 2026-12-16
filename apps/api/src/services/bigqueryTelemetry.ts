@@ -46,6 +46,12 @@ const BQ_MAX_POLL_ATTEMPTS = 12;
 const BQ_MAX_RESULT_PAGES = 200;
 const BQ_SUMMARY_CACHE_TTL_MS = 45_000;
 
+export type ExtendedGatewaySloSummary = GatewaySloSummary & {
+  availabilityPct: number;
+  governanceBlocksCount: number;
+  success2xxSharePct: number;
+};
+
 export function normalizeIanaTimeZone(raw?: string | null): string {
   const candidate = (raw ?? '').trim();
   if (!candidate || candidate.toUpperCase() === 'UTC') return 'UTC';
@@ -1371,6 +1377,8 @@ export class BigQueryTelemetryService {
     limit?: number;
     offset?: number;
     sinceIso?: string;
+    fromIso?: string;
+    toIso?: string;
     maxLimit?: number;
   }): Promise<{ events: FinOpsEvent[]; total: number }> {
     if (!this.finopsTable) return { events: [], total: 0 };
@@ -1430,6 +1438,22 @@ export class BigQueryTelemetryService {
         name: 'sinceTs',
         parameterType: { type: 'TIMESTAMP' },
         parameterValue: { value: filter.sinceIso },
+      });
+    }
+    if (filter?.fromIso) {
+      clauses.push('event_ts >= @fromTs');
+      params.push({
+        name: 'fromTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.fromIso },
+      });
+    }
+    if (filter?.toIso) {
+      clauses.push('event_ts <= @toTs');
+      params.push({
+        name: 'toTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: filter.toIso },
       });
     }
     if (filter?.search) {
@@ -1781,6 +1805,10 @@ export class BigQueryTelemetryService {
     buId?: string;
     verdict?: ModelArmorVerdict;
     search?: string;
+    sinceIso?: string;
+    untilIso?: string;
+    fromIso?: string;
+    toIso?: string;
     limit?: number;
     offset?: number;
     includeFullBody?: boolean;
@@ -1800,6 +1828,24 @@ export class BigQueryTelemetryService {
         name: 'verdict',
         parameterType: { type: 'STRING' },
         parameterValue: { value: filter.verdict },
+      });
+    }
+    const effectiveFrom = filter?.fromIso ?? filter?.sinceIso;
+    if (effectiveFrom) {
+      clauses.push('event_ts >= @fromTs');
+      params.push({
+        name: 'fromTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: effectiveFrom },
+      });
+    }
+    const effectiveTo = filter?.toIso ?? filter?.untilIso;
+    if (effectiveTo) {
+      clauses.push('event_ts <= @toTs');
+      params.push({
+        name: 'toTs',
+        parameterType: { type: 'TIMESTAMP' },
+        parameterValue: { value: effectiveTo },
       });
     }
     if (filter?.search) {
@@ -1907,12 +1953,15 @@ export class BigQueryTelemetryService {
   public async getGatewaySloSummary(
     sinceIso: string,
     windowHours = 24,
-  ): Promise<GatewaySloSummary> {
-    const empty: GatewaySloSummary = {
+  ): Promise<ExtendedGatewaySloSummary> {
+    const empty: ExtendedGatewaySloSummary = {
       windowHours,
       totalRequests: 0,
       successCount: 0,
       successRatePct: 100,
+      availabilityPct: 100,
+      success2xxSharePct: 100,
+      governanceBlocksCount: 0,
       error5xxCount: 0,
       budgetBlock429Count: 0,
       policyBlock403Count: 0,
@@ -1973,6 +2022,18 @@ export class BigQueryTelemetryService {
     if (!r) return empty;
     const totalRequests = Math.round(toNum(r.total_requests));
     const successCount = Math.round(toNum(r.success_count));
+    const error5xxCount = Math.round(toNum(r.error_5xx_count));
+    const budgetBlock429Count = Math.round(toNum(r.budget_block_429_count));
+    const policyBlock403Count = Math.round(toNum(r.policy_block_403_count));
+    const modelArmorBlock400Count = Math.round(toNum(r.model_armor_block_400_count));
+    const availabilityPct =
+      totalRequests > 0
+        ? Number((((totalRequests - error5xxCount) / totalRequests) * 100).toFixed(2))
+        : 100;
+    const success2xxSharePct =
+      totalRequests > 0 ? Number(((successCount / totalRequests) * 100).toFixed(2)) : 100;
+    const governanceBlocksCount =
+      budgetBlock429Count + policyBlock403Count + modelArmorBlock400Count;
     const authMethodCounts: Record<string, number> = {};
     for (const ar of authRows) {
       const k = toStr(ar.auth_method, 'virtual_key');
@@ -1983,12 +2044,14 @@ export class BigQueryTelemetryService {
       windowHours,
       totalRequests,
       successCount,
-      successRatePct:
-        totalRequests > 0 ? Number(((successCount / totalRequests) * 100).toFixed(2)) : 100,
-      error5xxCount: Math.round(toNum(r.error_5xx_count)),
-      budgetBlock429Count: Math.round(toNum(r.budget_block_429_count)),
-      policyBlock403Count: Math.round(toNum(r.policy_block_403_count)),
-      modelArmorBlock400Count: Math.round(toNum(r.model_armor_block_400_count)),
+      successRatePct: availabilityPct,
+      availabilityPct,
+      success2xxSharePct,
+      governanceBlocksCount,
+      error5xxCount,
+      budgetBlock429Count,
+      policyBlock403Count,
+      modelArmorBlock400Count,
       downgradeCount: Math.round(toNum(r.downgrade_count)),
       p50LatencyMs: toOptNum(r.p50_latency_ms),
       p95LatencyMs: toOptNum(r.p95_latency_ms),
@@ -2379,6 +2442,14 @@ export class BigQueryTelemetryService {
     if (filter?.untilIso) {
       clauses.push('event_ts < @untilTs');
       params.push({ name: 'untilTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.untilIso } });
+    }
+    if (filter?.fromIso) {
+      clauses.push('event_ts >= @fromTs');
+      params.push({ name: 'fromTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.fromIso } });
+    }
+    if (filter?.toIso) {
+      clauses.push('event_ts <= @toTs');
+      params.push({ name: 'toTs', parameterType: { type: 'TIMESTAMP' }, parameterValue: { value: filter.toIso } });
     }
     if (filter?.toolCategory) {
       clauses.push('tool_category = @toolCategory');

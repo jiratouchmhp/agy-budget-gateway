@@ -18,6 +18,9 @@ MODEL_ARMOR_LOCATION="${MODEL_ARMOR_LOCATION:-$(resolve_model_armor_location "${
 ENV_NAME="${ENV_NAME:-prod}"
 MODEL_ARMOR_TEMPLATE="${MODEL_ARMOR_TEMPLATE_ID:-agy-enterprise-sdp-template}"
 AR_REPO="${AR_REPO:-agy-governance}"
+# Pin to an immutable @sha256 digest in production (INFRA-06), e.g.:
+#   crane digest --platform=linux/amd64 ghcr.io/berriai/litellm:main-stable
+#   LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<VERIFIED_DIGEST>"
 LITELLM_BASE_IMAGE="${LITELLM_BASE_IMAGE:-ghcr.io/berriai/litellm:main-stable}"
 GW_IMAGE_TAG="${GW_IMAGE_TAG:-main-stable}"
 CP_IMAGE_TAG="${CP_IMAGE_TAG:-v1.0.0}"
@@ -369,6 +372,7 @@ else
   echo "  Secret ${BROKER_KEY_SECRET} already has an enabled version; skipping."
 fi
 seed_secret "agy-citizen-id-pepper-${ENV_NAME}" "$(openssl rand -hex 32)"
+seed_secret "agy-client-ip-hash-salt-${ENV_NAME}" "$(openssl rand -hex 32)"
 
 GW_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-litellm-gateway:${GW_IMAGE_TAG}"
 CP_IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/agy-control-plane:${CP_IMAGE_TAG}"
@@ -380,8 +384,9 @@ Bootstrap complete for project: ${PROJECT_ID} (region=${REGION}, model_armor=${M
 ================================================================================
 
 Pre-flight 1-time items:
-  1. Replace the placeholder Entra ID / Google Cloud Identity OIDC Client Secret (for production SSO):
+  1. Replace the placeholder Entra ID / Google Cloud Identity OIDC Client Secret (for production SSO) and roll a fresh Control Plane revision:
      printf '%s' '<YOUR_OIDC_CLIENT_SECRET>' | gcloud secrets versions add agy-oidc-client-secret-${ENV_NAME} --data-file=- --project=${PROJECT_ID} --quiet
+     gcloud run services update agy-control-plane-${ENV_NAME} --region=${REGION} --project=${PROJECT_ID} --update-labels=secret-rev=\$(date +%s)
   2. Enable 3P partner models (Anthropic Claude, OpenAI) in Vertex AI Model Garden console.
   3. Enable Data Access audit logs (DATA_READ / DATA_WRITE) for aiplatform.googleapis.com to verify Enterprise Gateway attribution.
 
@@ -410,11 +415,12 @@ CBEOF
 
 --- Step 2: Configure Terraform Variables & Import Pre-Seeded Secret Shells ---
 cd infra/terraform
-cp terraform.tfvars.example terraform.tfvars
-# Edit terraform.tfvars (project_id, gateway_image, control_plane_image, IAM groups, OIDC)
+cp terraform.tfvars.example ../../environments/${ENV_NAME}/overrides.tfvars
+# Edit environments/${ENV_NAME}/overrides.tfvars (or run infra/scripts/deploy.sh)
 terraform init
-for s in agy-pg-password agy-litellm-master-key agy-litellm-salt-key agy-oidc-client-secret agy-session-secret agy-bootstrap-admin-password agy-self-serve-invite-code agy-broker-signing-key agy-citizen-id-pepper; do
-  terraform import "module.security.google_secret_manager_secret.secrets[\"\${s}\"]" "projects/${PROJECT_ID}/secrets/\${s}-${ENV_NAME}" || true
+terraform workspace select -or-create "${ENV_NAME}"
+for s in agy-pg-password agy-litellm-master-key agy-litellm-salt-key agy-oidc-client-secret agy-session-secret agy-bootstrap-admin-password agy-self-serve-invite-code agy-broker-signing-key agy-citizen-id-pepper agy-client-ip-hash-salt; do
+  terraform import -var-file="../../environments/${ENV_NAME}/overrides.tfvars" "module.security.google_secret_manager_secret.secrets[\"\${s}\"]" "projects/${PROJECT_ID}/secrets/\${s}-${ENV_NAME}" || true
 done
 
 --- Step 3: Validate, Plan & Apply Modular Terraform ---

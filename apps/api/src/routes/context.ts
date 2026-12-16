@@ -42,9 +42,10 @@ import type { BigQueryTelemetryService } from '../services/bigqueryTelemetry.js'
 import type { BrokerCryptoService } from '../services/brokerCrypto.js';
 import type { CloudTraceClient } from '../services/cloudTraceClient.js';
 import {
-  getUtcBillingMonth,
-  getUtcDayStartIso,
-  getUtcMonthStartIso,
+  getBillingMonthInTz,
+  getDayStartIsoInTz,
+  getMonthStartIsoInTz,
+  normalizeTimeZone,
   type BudgetEngine,
 } from '../services/budgetEngine.js';
 import type { IdpAdapter } from '../services/idpAdapter.js';
@@ -175,6 +176,8 @@ export function buildEnrollmentDeepLinks(params: {
   return {
     antigravityIde: `antigravity://${publisherId}/enroll?${query}`,
     desktopApp: `agy-connect://enroll?${query}`,
+    vscode: `vscode://${publisherId}/enroll?${query}`,
+    vscodeInsiders: `vscode-insiders://${publisherId}/enroll?${query}`,
   };
 }
 
@@ -219,11 +222,19 @@ export function resolveAllowlistedServiceAccountUser(
   },
 ): User | null {
   const emailLower = params.email?.trim().toLowerCase() ?? '';
-  if (!emailLower || !services.config.oidcAllowedServiceAccounts.includes(emailLower)) {
+  if (!emailLower) {
+    return null;
+  }
+  const configuredRole = services.config.oidcServiceAccountRoles?.[emailLower];
+  const isAllowlisted =
+    Boolean(configuredRole) ||
+    services.config.oidcAllowedServiceAccounts.includes(emailLower);
+  if (!isAllowlisted) {
     return null;
   }
   const nowIso = new Date().toISOString();
   const subject = params.subject?.trim() || emailLower;
+  const effectiveRole = (configuredRole ?? 'org_admin') as UserRole;
   return {
     userId: `sa:${subject}`,
     idpProvider: params.provider,
@@ -233,7 +244,7 @@ export function resolveAllowlistedServiceAccountUser(
     orgId: 'system',
     buId: 'system',
     teamId: 'system',
-    role: 'org_admin',
+    role: effectiveRole,
     status: 'active',
     lastIdpSyncAt: nowIso,
     createdAt: nowIso,
@@ -490,7 +501,7 @@ const BUDGET_STATUS_RANK: Record<BudgetStatus, number> = {
   blocked: 3,
 };
 
-function computeEffectiveUserStatus(params: {
+export function computeEffectiveUserStatus(params: {
   userMetrics: ScopeBudgetMetrics;
   teamMetrics?: ScopeBudgetMetrics;
   buMetrics?: ScopeBudgetMetrics;
@@ -581,7 +592,7 @@ function emptyRollup(): ScopeSpendRollup {
   };
 }
 
-function buildMetrics(params: {
+export function buildMetrics(params: {
   policy: BudgetPolicy;
   agg: ScopeAggregate | undefined;
   dailyMicroUsd: number;
@@ -592,6 +603,7 @@ function buildMetrics(params: {
   const monthlySpendUsd = microUsdToUsd(monthlyMicro);
   const inflightUsd = microUsdToUsd(params.inflightMicroUsd);
   const baseLimitUsd = params.policy.monthlyUsdLimit;
+  const monthlyUncapped = Boolean(params.policy.monthlyUncapped);
   const activeTopupUsd = computeActiveTopupUsd(params.policy, params.now);
   const effectiveLimitUsd = computeEffectiveLimitUsd(params.policy, params.now);
   const dailySpendUsd = microUsdToUsd(params.dailyMicroUsd);
@@ -599,7 +611,11 @@ function buildMetrics(params: {
     params.policy.dailyUsdLimit !== null && params.policy.dailyUsdLimit > 0
       ? Number((params.policy.dailyUsdLimit + activeTopupUsd).toFixed(6))
       : params.policy.dailyUsdLimit;
-  const utilizationPct = computeUtilizationPct(monthlySpendUsd, effectiveLimitUsd);
+  const utilizationPct = computeUtilizationPct(
+    monthlySpendUsd,
+    effectiveLimitUsd,
+    monthlyUncapped,
+  );
   const dailyUtilizationPct =
     dailyLimitUsd !== null && dailyLimitUsd > 0
       ? computeUtilizationPct(dailySpendUsd, dailyLimitUsd)
@@ -613,6 +629,7 @@ function buildMetrics(params: {
     baseLimitUsd,
     activeTopupUsd,
     effectiveLimitUsd,
+    monthlyUncapped,
     topupExpiresAt: activeTopupUsd > 0 ? params.policy.tempTopupExpiresAt : null,
     dailySpendUsd,
     dailyLimitUsd,
@@ -632,9 +649,11 @@ export async function buildHierarchyTree(
   const includeUsers = options.includeUsers !== false;
   const authUser = options.authUser;
   const now = new Date();
-  const billingMonth = getUtcBillingMonth(now);
-  const monthStartIso = getUtcMonthStartIso(now);
-  const dayStartIso = getUtcDayStartIso(now);
+  const opsSettings = await services.repo.getOpsSettings();
+  const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+  const billingMonth = getBillingMonthInTz(now, timeZone);
+  const monthStartIso = getMonthStartIsoInTz(now, timeZone);
+  const dayStartIso = getDayStartIsoInTz(now, timeZone);
 
   const [orgs, allBus, allTeams, allUsers, policies, rollup, bqRollup, activeKeys] = await Promise.all([
     services.repo.listOrganizations(),
@@ -877,9 +896,11 @@ export async function queryPaginatedUsers(
   authUser?: User,
 ): Promise<PaginatedUsersResponse> {
   const now = new Date();
-  const billingMonth = getUtcBillingMonth(now);
-  const monthStartIso = getUtcMonthStartIso(now);
-  const dayStartIso = getUtcDayStartIso(now);
+  const opsSettings = await services.repo.getOpsSettings();
+  const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+  const billingMonth = getBillingMonthInTz(now, timeZone);
+  const monthStartIso = getMonthStartIsoInTz(now, timeZone);
+  const dayStartIso = getDayStartIsoInTz(now, timeZone);
 
   const effectiveTeamId =
     authUser?.role === 'team_manager' ? authUser.teamId : query.teamId || undefined;

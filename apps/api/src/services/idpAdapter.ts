@@ -7,6 +7,8 @@ import {
   type IdpGroupMapping,
   type IdpProvider,
   type IdpSyncResult,
+  type User,
+  type UserRole,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 import { loadStarterBootstrapConfig } from '../db/bootstrap.js';
@@ -14,6 +16,22 @@ import type { ControlPlaneRepository } from '../db/repository.js';
 import type { BudgetEngine } from './budgetEngine.js';
 import { IdpDirectorySyncService } from './idpDirectorySync.js';
 import type { LiteLlmClient } from './litellmClient.js';
+
+export interface IdpSyncPlannedAction {
+  email: string;
+  action: 'create' | 'update' | 'offboard' | 'reactivate' | 'skip_admin_suspended';
+  fromTeam: string | null;
+  toTeam: string | null;
+  fromRole: UserRole | null;
+  toRole: UserRole | null;
+  reason: string;
+}
+
+export interface DetailedIdpSyncResult extends IdpSyncResult {
+  plannedActions: IdpSyncPlannedAction[];
+}
+
+const MAX_PLANNED_ACTIONS = 100;
 
 export interface VerifiedOidcClaims {
   provider: IdpProvider;
@@ -308,9 +326,27 @@ export class IdpAdapter {
     return keysRevoked;
   }
 
+  private async revokeUserDevicesAndRedis(
+    repo: ControlPlaneRepository,
+    budgetEngine: BudgetEngine | undefined,
+    user: User,
+    reason: string,
+    syncedAt: string,
+  ): Promise<number> {
+    const revokedDevices = await repo.revokeAllDevicesForUser(user.userId, reason, syncedAt);
+    if (budgetEngine) {
+      await budgetEngine.revokeUserInRedis(
+        user.userId,
+        revokedDevices.map((d) => d.deviceId),
+      );
+      await budgetEngine.syncUserIdentityToRedis(user);
+    }
+    return revokedDevices.length;
+  }
+
   /**
    * Runs live IdP directory reconciliation (Google Cloud Identity Groups API or
-   * Microsoft Entra ID Graph API when configured) and enforces key revocation for
+   * Microsoft Entra ID Graph API when configured) and enforces key & device revocation for
    * offboarded, disabled, or removed users when `autoOffboardEnabled` is true.
    */
   public async runDirectorySync(
@@ -320,7 +356,7 @@ export class IdpAdapter {
     configOverride?: AppConfig,
     directorySyncService?: IdpDirectorySyncService,
     options?: { dryRun?: boolean; forceOffboard?: boolean },
-  ): Promise<IdpSyncResult> {
+  ): Promise<DetailedIdpSyncResult> {
     const dryRun = options?.dryRun === true;
     const forceOffboard = options?.forceOffboard === true;
     const effectiveConfig = configOverride ?? this.config;
@@ -356,6 +392,12 @@ export class IdpAdapter {
     let plannedOffboards = 0;
     let offboardSkippedReason: string | null = null;
     const processedUserIds = new Set<string>();
+    const plannedActions: IdpSyncPlannedAction[] = [];
+    const pushPlannedAction = (action: IdpSyncPlannedAction) => {
+      if (plannedActions.length < MAX_PLANNED_ACTIONS) {
+        plannedActions.push(action);
+      }
+    };
 
     // Track remaining active org_admins so sync never offboards the final org_admin
     const activeOrgAdminIds = new Set(
@@ -384,16 +426,29 @@ export class IdpAdapter {
           if (existing) {
             processedUserIds.add(existing.userId);
             if (
+              existing.status !== 'offboarded' &&
               emailLower !== bootstrapAdminEmail &&
               idpConfig.autoOffboardEnabled &&
               canSafelyOffboardUser(existing.userId)
             ) {
               plannedOffboards += 1;
+              plannedUpdates += 1;
+              pushPlannedAction({
+                email: existing.email,
+                action: 'offboard',
+                fromTeam: existing.teamId,
+                toTeam: null,
+                fromRole: existing.role,
+                toRole: null,
+                reason: 'idp_account_disabled',
+              });
               if (!dryRun) {
-                await repo.updateUser(existing.userId, {
-                  status: 'offboarded',
-                  lastIdpSyncAt: syncedAt,
-                });
+                const updated =
+                  (await repo.updateUser(existing.userId, {
+                    status: 'offboarded',
+                    statusSource: 'idp',
+                    lastIdpSyncAt: syncedAt,
+                  })) ?? { ...existing, status: 'offboarded', statusSource: 'idp' as const };
                 activeOrgAdminIds.delete(existing.userId);
                 keysRevoked += await this.revokeUserVirtualKeys(
                   repo,
@@ -403,13 +458,36 @@ export class IdpAdapter {
                   'idp_sync_account_disabled',
                   syncedAt,
                 );
+                await this.revokeUserDevicesAndRedis(
+                  repo,
+                  budgetEngine,
+                  updated,
+                  'idp_sync_account_disabled',
+                  syncedAt,
+                );
                 usersOffboarded += 1;
+                usersUpdated += 1;
               }
             } else if (!dryRun) {
               await repo.updateUser(existing.userId, { lastIdpSyncAt: syncedAt });
+              if (existing.status === 'offboarded' && idpConfig.autoOffboardEnabled) {
+                keysRevoked += await this.revokeUserVirtualKeys(
+                  repo,
+                  litellmClient,
+                  existing.userId,
+                  existing.email,
+                  'idp_sync_account_disabled',
+                  syncedAt,
+                );
+                await this.revokeUserDevicesAndRedis(
+                  repo,
+                  budgetEngine,
+                  existing,
+                  'idp_sync_account_disabled',
+                  syncedAt,
+                );
+              }
             }
-            plannedUpdates += 1;
-            if (!dryRun) usersUpdated += 1;
           }
           continue;
         }
@@ -430,6 +508,15 @@ export class IdpAdapter {
 
         if (!existing) {
           plannedCreates += 1;
+          pushPlannedAction({
+            email: emailLower,
+            action: 'create',
+            fromTeam: null,
+            toTeam: targetTeam.teamId,
+            fromRole: null,
+            toRole: bestMapping.assignedRole,
+            reason: `matched_group:${bestMapping.idpGroupId}`,
+          });
           if (!dryRun) {
             const created = await repo.createUser({
               email: emailLower,
@@ -439,6 +526,7 @@ export class IdpAdapter {
               teamId: targetTeam.teamId,
               role: bestMapping.assignedRole,
               status: 'active',
+              statusSource: 'idp',
               idpProvider: activeProvider,
               idpSubject: member.idpSubject,
               lastIdpSyncAt: syncedAt,
@@ -463,21 +551,72 @@ export class IdpAdapter {
             processedUserIds.add(created.userId);
           }
         } else {
-          const nextStatus = existing.status === 'suspended' ? 'active' : existing.status;
+          // ACC-01: Preserve admin-initiated suspensions durably — IdP sync MUST NEVER reactivate them
+          const isAdminSuspended =
+            existing.status === 'suspended' && existing.statusSource === 'admin';
+          const nextStatus: User['status'] = isAdminSuspended
+            ? 'suspended'
+            : existing.status === 'suspended'
+              ? 'active'
+              : existing.status;
+          const nextStatusSource = isAdminSuspended
+            ? ('admin' as const)
+            : existing.status === 'suspended' && nextStatus === 'active'
+              ? ('idp' as const)
+              : existing.statusSource;
+          const nextDisplayName = member.displayName || existing.displayName;
           const nextRole =
             existing.role === 'org_admin' &&
             bestMapping.assignedRole !== 'org_admin' &&
             activeOrgAdminIds.size <= 1
               ? 'org_admin'
               : bestMapping.assignedRole;
-          plannedUpdates += 1;
+          const nextBuId = targetTeam.buId;
+          const nextTeamId = targetTeam.teamId;
+          const statusReactivated = existing.status === 'suspended' && nextStatus === 'active';
+          const hasFieldChange =
+            nextDisplayName !== existing.displayName ||
+            nextBuId !== existing.buId ||
+            nextTeamId !== existing.teamId ||
+            nextRole !== existing.role ||
+            nextStatus !== existing.status;
+
+          if (isAdminSuspended) {
+            pushPlannedAction({
+              email: existing.email,
+              action: 'skip_admin_suspended',
+              fromTeam: existing.teamId,
+              toTeam: nextTeamId,
+              fromRole: existing.role,
+              toRole: nextRole,
+              reason: 'admin_suspension_preserved',
+            });
+          } else if (hasFieldChange) {
+            pushPlannedAction({
+              email: existing.email,
+              action: statusReactivated ? 'reactivate' : 'update',
+              fromTeam: existing.teamId,
+              toTeam: nextTeamId,
+              fromRole: existing.role,
+              toRole: nextRole,
+              reason: statusReactivated
+                ? 'idp_member_reactivated'
+                : `matched_group:${bestMapping.idpGroupId}`,
+            });
+          }
+
+          if (hasFieldChange) {
+            plannedUpdates += 1;
+          }
+
           if (!dryRun) {
             await repo.updateUser(existing.userId, {
-              displayName: member.displayName || existing.displayName,
-              buId: targetTeam.buId,
-              teamId: targetTeam.teamId,
+              displayName: nextDisplayName,
+              buId: nextBuId,
+              teamId: nextTeamId,
               role: nextRole,
               status: nextStatus,
+              ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
               lastIdpSyncAt: syncedAt,
             });
             if (nextRole === 'org_admin' && nextStatus === 'active') {
@@ -498,7 +637,9 @@ export class IdpAdapter {
                 await budgetEngine.syncPolicyToRedis(policy);
               }
             }
-            usersUpdated += 1;
+            if (hasFieldChange) {
+              usersUpdated += 1;
+            }
           }
           processedUserIds.add(existing.userId);
         }
@@ -538,17 +679,35 @@ export class IdpAdapter {
               if (!canSafelyOffboardUser(user.userId)) continue;
               plannedOffboards += 1;
               plannedUpdates += 1;
+              pushPlannedAction({
+                email: user.email,
+                action: 'offboard',
+                fromTeam: user.teamId,
+                toTeam: null,
+                fromRole: user.role,
+                toRole: null,
+                reason: 'removed_from_mapped_groups',
+              });
               if (!dryRun) {
-                await repo.updateUser(user.userId, {
-                  status: 'offboarded',
-                  lastIdpSyncAt: syncedAt,
-                });
+                const updated =
+                  (await repo.updateUser(user.userId, {
+                    status: 'offboarded',
+                    statusSource: 'idp',
+                    lastIdpSyncAt: syncedAt,
+                  })) ?? { ...user, status: 'offboarded', statusSource: 'idp' as const };
                 activeOrgAdminIds.delete(user.userId);
                 keysRevoked += await this.revokeUserVirtualKeys(
                   repo,
                   litellmClient,
                   user.userId,
                   user.email,
+                  'idp_sync_removed_from_mapped_groups',
+                  syncedAt,
+                );
+                await this.revokeUserDevicesAndRedis(
+                  repo,
+                  budgetEngine,
+                  updated,
                   'idp_sync_removed_from_mapped_groups',
                   syncedAt,
                 );
@@ -567,9 +726,6 @@ export class IdpAdapter {
       if (processedUserIds.has(user.userId)) continue;
 
       if (user.status === 'offboarded' || user.status === 'suspended') {
-        if (user.status === 'offboarded') {
-          if (!dryRun) usersOffboarded += 1;
-        }
         if (!dryRun && idpConfig.autoOffboardEnabled) {
           keysRevoked += await this.revokeUserVirtualKeys(
             repo,
@@ -579,10 +735,16 @@ export class IdpAdapter {
             `idp_sync_${user.status}`,
             syncedAt,
           );
+          await this.revokeUserDevicesAndRedis(
+            repo,
+            budgetEngine,
+            user,
+            `idp_sync_${user.status}`,
+            syncedAt,
+          );
         }
         if (!dryRun) {
           await repo.updateUser(user.userId, { lastIdpSyncAt: syncedAt });
-          usersUpdated += 1;
         }
         continue;
       }
@@ -590,21 +752,37 @@ export class IdpAdapter {
       const teamMapping = mappings.find(
         (m) => m.idpProvider === activeProvider && m.teamId === user.teamId,
       );
-      if (!dryRun) {
-        if (teamMapping && teamMapping.buId !== user.buId) {
+      if (teamMapping && teamMapping.buId !== user.buId) {
+        plannedUpdates += 1;
+        pushPlannedAction({
+          email: user.email,
+          action: 'update',
+          fromTeam: user.teamId,
+          toTeam: user.teamId,
+          fromRole: user.role,
+          toRole: user.role,
+          reason: 'bu_alignment_with_team_mapping',
+        });
+        if (!dryRun) {
           await repo.updateUser(user.userId, {
             buId: teamMapping.buId,
             lastIdpSyncAt: syncedAt,
           });
-        } else {
-          await repo.updateUser(user.userId, { lastIdpSyncAt: syncedAt });
+          usersUpdated += 1;
         }
-        usersUpdated += 1;
+      } else if (!dryRun) {
+        // No-op sync: refresh timestamp without inflating usersUpdated counter (ACC-05)
+        await repo.updateUser(user.userId, { lastIdpSyncAt: syncedAt });
       }
     }
 
     if (!dryRun) {
-      await repo.upsertIdpConfig({ lastSyncAt: syncedAt });
+      await repo.updateIdpConfigSyncDiagnostics({
+        lastSyncMode: liveResult.syncMode,
+        lastSyncGroupsDiscovered: liveResult.groupsDiscovered,
+        lastOffboardSkippedReason: offboardSkippedReason,
+        lastSyncAt: syncedAt,
+      });
       if (budgetEngine) {
         await budgetEngine.syncAllUserIdentitiesToRedis();
       }
@@ -632,6 +810,7 @@ export class IdpAdapter {
       plannedCreates,
       plannedUpdates,
       plannedOffboards,
+      plannedActions,
     };
   }
 }

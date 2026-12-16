@@ -127,6 +127,16 @@ const LEGACY_DOWNGRADE_TARGETS = new Set([
   'gemini-3.1-flash-lite',
 ]);
 
+const PLACEHOLDER_IDP_GROUP_PATTERNS = [
+  'company.example',
+  '00000000-0000-0000-0000-000000000000',
+] as const;
+
+function isPlaceholderIdpGroupId(groupId: string): boolean {
+  const normalized = groupId.trim().toLowerCase();
+  return PLACEHOLDER_IDP_GROUP_PATTERNS.some((pattern) => normalized.includes(pattern));
+}
+
 function needsCanonicalCatalogRefresh(
   existing: ModelCatalogEntry,
   canonical: ModelCatalogEntry,
@@ -276,7 +286,7 @@ export async function bootstrapProductionData(
           defaultResetTimezone: 'UTC',
           gatewayPublicHost: config.gatewayPublicHost,
           controlPlaneHost: config.controlPlaneHost,
-          promptAuditRetentionDays: 90,
+          promptAuditRetentionDays: config.deployedPromptAuditRetentionDays,
           autoDowngradeEnabled: true,
           allowPhase1StaticKeys: config.allowPhase1StaticKeysDefault,
           bqBillingExportTable: config.bqBillingExportTable || null,
@@ -454,31 +464,33 @@ export async function bootstrapProductionData(
       const allTeams = await repo.listTeams();
       const firstActiveTeam = allTeams.find((t) => t.active) ?? allTeams[0] ?? null;
 
-      // 4b. Idempotently seed starter IdP group-to-role mappings from starter.roleMappings
+      // 4b. Seed starter IdP group-to-role mappings ONLY when idp_group_mappings has 0 rows,
+      //     and skip template placeholder groups containing `company.example` or nil GUIDs.
       let roleMappingsSeeded = 0;
       if (starter.roleMappings && starter.roleMappings.length > 0) {
         const existingMappings = await repo.listIdpGroupMappings();
-        const existingKeys = new Set(
-          existingMappings.map((m) => `${m.idpProvider}:${m.idpGroupId.toLowerCase()}`),
-        );
-        for (const rm of starter.roleMappings) {
-          const team = allTeams.find((t) => t.teamId === rm.teamId);
-          if (!team) continue;
-          const mappingProvider: IdpProvider = rm.idpProvider ?? activeProvider;
-          const dedupKey = `${mappingProvider}:${rm.idpGroupId.toLowerCase()}`;
-          if (existingKeys.has(dedupKey)) continue;
-          await repo.createIdpGroupMapping({
-            idpProvider: mappingProvider,
-            idpGroupId: rm.idpGroupId,
-            idpGroupName: rm.idpGroupName,
-            orgId: team.orgId,
-            buId: team.buId,
-            teamId: team.teamId,
-            assignedRole: rm.assignedRole ?? 'developer',
-            priority: rm.priority ?? 100,
-          });
-          existingKeys.add(dedupKey);
-          roleMappingsSeeded += 1;
+        if (existingMappings.length === 0) {
+          const seededKeys = new Set<string>();
+          for (const rm of starter.roleMappings) {
+            if (isPlaceholderIdpGroupId(rm.idpGroupId)) continue;
+            const team = allTeams.find((t) => t.teamId === rm.teamId);
+            if (!team) continue;
+            const mappingProvider: IdpProvider = rm.idpProvider ?? activeProvider;
+            const dedupKey = `${mappingProvider}:${rm.idpGroupId.toLowerCase()}`;
+            if (seededKeys.has(dedupKey)) continue;
+            await repo.createIdpGroupMapping({
+              idpProvider: mappingProvider,
+              idpGroupId: rm.idpGroupId,
+              idpGroupName: rm.idpGroupName,
+              orgId: team.orgId,
+              buId: team.buId,
+              teamId: team.teamId,
+              assignedRole: rm.assignedRole ?? 'developer',
+              priority: rm.priority ?? 100,
+            });
+            seededKeys.add(dedupKey);
+            roleMappingsSeeded += 1;
+          }
         }
       }
 

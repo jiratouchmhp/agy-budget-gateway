@@ -59,47 +59,6 @@
     "allowLocalSelfRegistration": false,
     "autoOffboardEnabled": true
   },
-  "roleMappings": [
-    {
-      "idpProvider": "generic_oidc",
-      "idpGroupId": "agy-org-admins",
-      "idpGroupName": "AI Gateway Org Admins",
-      "teamId": "team-platform",
-      "assignedRole": "org_admin",
-      "priority": 10
-    },
-    {
-      "idpProvider": "generic_oidc",
-      "idpGroupId": "agy-finops-viewers",
-      "idpGroupName": "AI FinOps Viewers",
-      "teamId": "team-platform",
-      "assignedRole": "finops_viewer",
-      "priority": 20
-    },
-    {
-      "idpProvider": "generic_oidc",
-      "idpGroupId": "agy-platform-leads",
-      "idpGroupName": "Platform Team Leads",
-      "teamId": "team-platform",
-      "assignedRole": "team_manager",
-      "priority": 30
-    },
-    {
-      "idpProvider": "generic_oidc",
-      "idpGroupId": "agy-platform-engineers",
-      "idpGroupName": "Platform Engineers",
-      "teamId": "team-platform",
-      "assignedRole": "developer",
-      "priority": 40
-    },
-    {
-      "idpProvider": "generic_oidc",
-      "idpGroupId": "agy-product-engineers",
-      "idpGroupName": "Product Engineers",
-      "teamId": "team-product",
-      "assignedRole": "developer",
-      "priority": 50
-    }
-  ],
+  "roleMappings": [],
   "initialAdmins": []
 }

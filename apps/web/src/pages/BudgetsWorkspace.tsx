@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BudgetStatus,
+  BulkApplyDailyCapMode,
   HierarchyTreeResponse,
   ModelCatalogEntry,
   PaginatedUsersResponse,
@@ -21,13 +22,14 @@ import {
 } from 'lucide-react';
 import {
   buildUsersExportCsvUrl,
-  bulkApplyBudget,
+  bulkApplyCap,
   getHierarchy,
   getModels,
   getOpsSettings,
   getPaginatedUsers,
   revokeUser,
   updateUser,
+  type BulkApplyCapResponse,
 } from '../api/client';
 import { BudgetBar } from '../components/BudgetBar';
 import { CreateEntityDrawer, type EntityDrawerState } from '../components/CreateEntityDrawer';
@@ -40,13 +42,21 @@ import { BudgetStatusTag, StatusTag, UserStatusTag } from '../components/StatusT
 import { useToast } from '../components/ToastProvider';
 import { TopUpDrawer, type TopUpDrawerTarget } from '../components/TopUpDrawer';
 import { cn } from '../utils/cn';
-import { formatCurrency, formatPercent, formatRoleLabel } from '../utils/format';
+import {
+  formatCurrency,
+  formatDisplayCurrency,
+  formatPercent,
+  formatRoleLabel,
+  formatShortDate,
+  formatUsdSubtitle,
+} from '../utils/format';
 import { TopUpsPage } from './TopUpsPage';
 
 export type BudgetsTab = 'structure' | 'people' | 'approvals';
 
 interface BudgetsWorkspaceProps {
   initialTab?: BudgetsTab;
+  onTabChange?: (tab: BudgetsTab) => void;
   initialStatusFilter?: 'all' | BudgetStatus;
   userRole?: UserRole | null;
   userTeamId?: string | null;
@@ -64,6 +74,7 @@ interface BudgetsWorkspaceProps {
  */
 export function BudgetsWorkspace({
   initialTab = 'structure',
+  onTabChange,
   initialStatusFilter = 'all',
   userRole = null,
   userTeamId = null,
@@ -108,7 +119,7 @@ export function BudgetsWorkspace({
   const [entityDrawer, setEntityDrawer] = useState<EntityDrawerState>(null);
   const [topUpTarget, setTopUpTarget] = useState<TopUpDrawerTarget | null>(null);
 
-  // Bulk Apply Cap Drawer
+  // Bulk Apply Cap Drawer (BUD-06: 3-state dailyCapMode + dryRun Preview Impact)
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkTargetType, setBulkTargetType] = useState<'users_in_team' | 'users_in_bu'>(
     'users_in_team',
@@ -116,9 +127,17 @@ export function BudgetsWorkspace({
   const [bulkParentId, setBulkParentId] = useState(isTeamManager && userTeamId ? userTeamId : '');
   const [bulkMonthlyUsd, setBulkMonthlyUsd] = useState('250');
   const [bulkMonthlyUncapped, setBulkMonthlyUncapped] = useState(false);
+  const [bulkDailyCapMode, setBulkDailyCapMode] = useState<BulkApplyDailyCapMode>('keep');
   const [bulkDailyUsd, setBulkDailyUsd] = useState('35');
+  const [bulkPreview, setBulkPreview] = useState<BulkApplyCapResponse | null>(null);
+  const [bulkPreviewing, setBulkPreviewing] = useState(false);
   const [bulkSaving, setBulkSaving] = useState(false);
   const [bulkError, setBulkError] = useState<string | null>(null);
+
+  function selectBudgetsTab(next: BudgetsTab) {
+    setActiveTab(next);
+    onTabChange?.(next);
+  }
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -266,6 +285,8 @@ export function BudgetsWorkspace({
 
   function openBulkApply() {
     setBulkError(null);
+    setBulkPreview(null);
+    setBulkDailyCapMode('keep');
     if (isTeamManager && userTeamId) {
       setBulkTargetType('users_in_team');
       setBulkParentId(userTeamId);
@@ -285,38 +306,88 @@ export function BudgetsWorkspace({
     setBulkOpen(true);
   }
 
-  async function handleBulkApplySubmit(e: React.FormEvent) {
-    e.preventDefault();
+  function validateBulkInput(): {
+    monthlyNum: number;
+    dailyNum: number | null | undefined;
+  } | null {
     if (!bulkParentId) {
       setBulkError('Select a target Business Unit or Team.');
-      return;
+      return null;
     }
     const monthlyNum = bulkMonthlyUncapped ? 0 : Number(bulkMonthlyUsd);
     if (!bulkMonthlyUncapped && (!Number.isFinite(monthlyNum) || monthlyNum < 0)) {
       setBulkError('Monthly cap must be 0 or greater.');
+      return null;
+    }
+    let dailyNum: number | null | undefined = undefined;
+    if (bulkDailyCapMode === 'set') {
+      const parsedDaily = Number(bulkDailyUsd);
+      if (bulkDailyUsd.trim() === '' || !Number.isFinite(parsedDaily) || parsedDaily < 0) {
+        setBulkError('Enter a valid non-negative daily cap when "Set cap" is selected.');
+        return null;
+      }
+      dailyNum = parsedDaily;
+    } else if (bulkDailyCapMode === 'remove') {
+      dailyNum = null;
+    }
+    return { monthlyNum, dailyNum };
+  }
+
+  async function handleBulkPreviewImpact() {
+    const validated = validateBulkInput();
+    if (!validated) return;
+    setBulkPreviewing(true);
+    setBulkError(null);
+    try {
+      const preview = await bulkApplyCap({
+        ...(bulkTargetType === 'users_in_team'
+          ? { teamId: bulkParentId }
+          : { buId: bulkParentId }),
+        monthlyUsdLimit: validated.monthlyNum,
+        monthlyUncapped: bulkMonthlyUncapped,
+        dailyCapMode: bulkDailyCapMode,
+        ...(bulkDailyCapMode === 'set' ? { dailyUsdLimit: validated.dailyNum } : {}),
+        dryRun: true,
+      });
+      setBulkPreview(preview);
+    } catch (err) {
+      setBulkError(err instanceof Error ? err.message : 'Preview impact failed');
+    } finally {
+      setBulkPreviewing(false);
+    }
+  }
+
+  async function handleBulkApplySubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!bulkPreview) {
+      await handleBulkPreviewImpact();
       return;
     }
-    const dailyNum = bulkDailyUsd.trim() !== '' ? Number(bulkDailyUsd) : null;
+    const validated = validateBulkInput();
+    if (!validated) return;
 
     setBulkSaving(true);
     setBulkError(null);
     try {
-      const res = await bulkApplyBudget({
+      const res = await bulkApplyCap({
         ...(bulkTargetType === 'users_in_team'
           ? { teamId: bulkParentId }
           : { buId: bulkParentId }),
-        monthlyUsdLimit: monthlyNum,
+        monthlyUsdLimit: validated.monthlyNum,
         monthlyUncapped: bulkMonthlyUncapped,
-        dailyUsdLimit: dailyNum,
+        dailyCapMode: bulkDailyCapMode,
+        ...(bulkDailyCapMode === 'set' ? { dailyUsdLimit: validated.dailyNum } : {}),
+        dryRun: false,
       });
       pushToast({
         variant: 'success',
         title: `Updated ${res.updatedCount} ${res.updatedCount === 1 ? 'policy' : 'policies'}`,
         description: bulkMonthlyUncapped
           ? `Set uncapped user policy across ${bulkParentId} and synced Redis.`
-          : `Applied $${monthlyNum}/mo across ${bulkParentId} and synced Redis.`,
+          : `Applied $${validated.monthlyNum}/mo (daily: ${bulkDailyCapMode}) across ${bulkParentId} and synced Redis.`,
       });
       setBulkOpen(false);
+      setBulkPreview(null);
       await Promise.all([
         loadStructure(true),
         activeTab === 'people' ? loadPeople() : Promise.resolve(),
@@ -347,7 +418,7 @@ export function BudgetsWorkspace({
               id="budgets-tab-structure"
               role="tab"
               aria-selected={activeTab === 'structure'}
-              onClick={() => setActiveTab('structure')}
+              onClick={() => selectBudgetsTab('structure')}
               className={cn(
                 'rounded-md px-3 py-1 font-medium transition-colors',
                 activeTab === 'structure'
@@ -362,7 +433,7 @@ export function BudgetsWorkspace({
               id="budgets-tab-people"
               role="tab"
               aria-selected={activeTab === 'people'}
-              onClick={() => setActiveTab('people')}
+              onClick={() => selectBudgetsTab('people')}
               className={cn(
                 'flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors',
                 activeTab === 'people'
@@ -382,7 +453,7 @@ export function BudgetsWorkspace({
               id="budgets-tab-approvals"
               role="tab"
               aria-selected={activeTab === 'approvals'}
-              onClick={() => setActiveTab('approvals')}
+              onClick={() => selectBudgetsTab('approvals')}
               className={cn(
                 'flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors',
                 activeTab === 'approvals'
@@ -536,12 +607,21 @@ export function BudgetsWorkspace({
 
                 <div className="flex flex-wrap items-center gap-3">
                   <div className="text-right font-mono-tabular">
-                    <p className="text-[24px] leading-7 font-bold text-ink">
-                      {formatCurrency(primaryOrg.monthlySpendUsd, 2)}
+                    <p
+                      title={formatUsdSubtitle(primaryOrg.monthlySpendUsd, 2) ?? undefined}
+                      className="text-[24px] leading-7 font-bold text-ink"
+                    >
+                      {formatDisplayCurrency(primaryOrg.monthlySpendUsd)}
                     </p>
                     <p className="text-[12px] text-muted">
-                      of {formatCurrency(primaryOrg.effectiveLimitUsd, 0)} monthly cap (
-                      {formatPercent(primaryOrg.utilizationPct)})
+                      {primaryOrg.policy.monthlyUncapped ? (
+                        <span className="font-medium text-mid">Uncapped monthly ceiling</span>
+                      ) : (
+                        <>
+                          of {formatDisplayCurrency(primaryOrg.effectiveLimitUsd, { decimals: 0 })}{' '}
+                          monthly cap ({formatPercent(primaryOrg.utilizationPct)})
+                        </>
+                      )}
                     </p>
                   </div>
                   {isAdmin ? (
@@ -566,15 +646,22 @@ export function BudgetsWorkspace({
                 </div>
               </div>
               <div className="mt-4">
-                <BudgetBar
-                  utilizationPct={primaryOrg.utilizationPct}
-                  status={primaryOrg.status}
-                  alertPct1={primaryOrg.policy.alertPct1}
-                  alertPct2={primaryOrg.policy.alertPct2}
-                  downgradePct={primaryOrg.policy.downgradePct}
-                  hardStopPct={primaryOrg.policy.hardStopPct}
-                  showTickLabels
-                />
+                {primaryOrg.policy.monthlyUncapped ? (
+                  <div
+                    aria-label="Uncapped monthly budget"
+                    className="h-2.5 w-full rounded-full bg-well"
+                  />
+                ) : (
+                  <BudgetBar
+                    utilizationPct={primaryOrg.utilizationPct}
+                    status={primaryOrg.status}
+                    alertPct1={primaryOrg.policy.alertPct1}
+                    alertPct2={primaryOrg.policy.alertPct2}
+                    downgradePct={primaryOrg.policy.downgradePct}
+                    hardStopPct={primaryOrg.policy.hardStopPct}
+                    showTickLabels
+                  />
+                )}
               </div>
             </section>
 
@@ -625,14 +712,31 @@ export function BudgetsWorkspace({
                     <div className="flex flex-wrap items-center gap-4">
                       <div className="w-44">
                         <div className="flex justify-between font-mono-tabular text-[12px]">
-                          <span className="font-semibold text-ink">
-                            {formatCurrency(bu.monthlySpendUsd, 0)}
+                          <span
+                            title={formatUsdSubtitle(bu.monthlySpendUsd, 0) ?? undefined}
+                            className="font-semibold text-ink"
+                          >
+                            {formatDisplayCurrency(bu.monthlySpendUsd, { decimals: 0 })}
                           </span>
                           <span className="text-muted">
-                            / {formatCurrency(bu.effectiveLimitUsd, 0)}
+                            {bu.policy.monthlyUncapped
+                              ? 'Uncapped'
+                              : `/ ${formatDisplayCurrency(bu.effectiveLimitUsd, { decimals: 0 })}`}
                           </span>
                         </div>
-                        <BudgetBar utilizationPct={bu.utilizationPct} status={bu.status} compact className="mt-1" />
+                        {bu.policy.monthlyUncapped ? (
+                          <div
+                            aria-label="Uncapped monthly budget"
+                            className="mt-1 h-2 w-full rounded-full bg-well"
+                          />
+                        ) : (
+                          <BudgetBar
+                            utilizationPct={bu.utilizationPct}
+                            status={bu.status}
+                            compact
+                            className="mt-1"
+                          />
+                        )}
                       </div>
 
                       <div className="flex items-center gap-1.5">
@@ -665,7 +769,9 @@ export function BudgetsWorkspace({
                                   policy: bu.policy,
                                   monthlySpendUsd: bu.monthlySpendUsd,
                                   activeTopupUsd: bu.activeTopupUsd,
-                                  parentLimitUsd: primaryOrg.effectiveLimitUsd,
+                                  parentLimitUsd: primaryOrg.policy.monthlyUncapped
+                                    ? null
+                                    : primaryOrg.effectiveLimitUsd,
                                 })
                               }
                               className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
@@ -684,16 +790,31 @@ export function BudgetsWorkspace({
                     <p className="px-6 py-5 text-[13px] text-muted">No teams in this business unit.</p>
                   ) : (
                     <div className="divide-y divide-line">
-                      {bu.teams.map((tm) => (
+                      {bu.teams.map((tm) => {
+                        const isExpiredCohort = Boolean(
+                          tm.expiresAt && Date.parse(tm.expiresAt) <= Date.now(),
+                        );
+                        return (
                         <div
                           key={tm.teamId}
                           className="flex flex-wrap items-center justify-between gap-4 px-6 py-3.5 transition-colors hover:bg-surface-hover"
                         >
                           <div className="min-w-0">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <Users className="size-3.5 text-muted" strokeWidth={1.75} />
                               <span className="text-[14px] font-medium text-ink">{tm.name}</span>
                               <BudgetStatusTag status={tm.status} />
+                              {tm.expiresAt ? (
+                                <StatusTag
+                                  label={
+                                    isExpiredCohort
+                                      ? `Expired ${formatShortDate(tm.expiresAt)}`
+                                      : `Expires ${formatShortDate(tm.expiresAt)}`
+                                  }
+                                  tone={isExpiredCohort ? 'blocked' : 'neutral'}
+                                  mono
+                                />
+                              ) : null}
                             </div>
                             <p className="mt-0.5 text-[12px] text-muted">
                               {tm.userCount.toLocaleString('en-US')} people · Lead {tm.managerEmail}
@@ -703,14 +824,31 @@ export function BudgetsWorkspace({
                           <div className="flex flex-wrap items-center gap-4">
                             <div className="w-40">
                               <div className="flex justify-between font-mono-tabular text-[11.5px]">
-                                <span className="font-medium text-ink">
-                                  {formatCurrency(tm.monthlySpendUsd, 0)}
+                                <span
+                                  title={formatUsdSubtitle(tm.monthlySpendUsd, 0) ?? undefined}
+                                  className="font-medium text-ink"
+                                >
+                                  {formatDisplayCurrency(tm.monthlySpendUsd, { decimals: 0 })}
                                 </span>
                                 <span className="text-muted">
-                                  / {formatCurrency(tm.effectiveLimitUsd, 0)}
+                                  {tm.policy.monthlyUncapped
+                                    ? 'Uncapped'
+                                    : `/ ${formatDisplayCurrency(tm.effectiveLimitUsd, { decimals: 0 })}`}
                                 </span>
                               </div>
-                              <BudgetBar utilizationPct={tm.utilizationPct} status={tm.status} compact className="mt-1" />
+                              {tm.policy.monthlyUncapped ? (
+                                <div
+                                  aria-label="Uncapped monthly budget"
+                                  className="mt-1 h-2 w-full rounded-full bg-well"
+                                />
+                              ) : (
+                                <BudgetBar
+                                  utilizationPct={tm.utilizationPct}
+                                  status={tm.status}
+                                  compact
+                                  className="mt-1"
+                                />
+                              )}
                             </div>
 
                             <div className="flex items-center gap-1.5">
@@ -720,7 +858,7 @@ export function BudgetsWorkspace({
                                   setFilterBuId(bu.buId);
                                   setFilterTeamId(tm.teamId);
                                   setPage(1);
-                                  setActiveTab('people');
+                                  selectBudgetsTab('people');
                                 }}
                                 className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
                               >
@@ -758,7 +896,9 @@ export function BudgetsWorkspace({
                                         policy: tm.policy,
                                         monthlySpendUsd: tm.monthlySpendUsd,
                                         activeTopupUsd: tm.activeTopupUsd,
-                                        parentLimitUsd: bu.effectiveLimitUsd,
+                                        parentLimitUsd: bu.policy.monthlyUncapped
+                                          ? null
+                                          : bu.effectiveLimitUsd,
                                       })
                                     }
                                     className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
@@ -785,7 +925,8 @@ export function BudgetsWorkspace({
                             </div>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </section>
@@ -973,23 +1114,46 @@ export function BudgetsWorkspace({
                           </td>
                           <td className="px-4 py-3 text-mid">{formatRoleLabel(u.role)}</td>
                           <td className="px-4 py-3 text-right font-mono-tabular">
-                            <p className="font-semibold text-ink">
-                              {formatCurrency(u.monthlySpendUsd, 2)}
+                            <p
+                              title={formatUsdSubtitle(u.monthlySpendUsd, 2) ?? undefined}
+                              className="font-semibold text-ink"
+                            >
+                              {formatDisplayCurrency(u.monthlySpendUsd)}
                             </p>
                             <p className="text-[11px] text-muted">
                               {u.requestCount.toLocaleString('en-US')} reqs
                             </p>
                           </td>
                           <td className="px-4 py-3">
-                            <div className="flex justify-between font-mono-tabular text-[11px]">
-                              <span className="text-muted">
-                                {formatCurrency(u.effectiveLimitUsd, 0)}
-                              </span>
-                              <span className="font-medium text-ink">
-                                {formatPercent(u.utilizationPct)}
-                              </span>
-                            </div>
-                            <BudgetBar utilizationPct={u.utilizationPct} status={u.status} compact className="mt-1" />
+                            {u.monthlyUncapped || u.policy.monthlyUncapped ? (
+                              <>
+                                <div className="flex justify-between font-mono-tabular text-[11px]">
+                                  <span className="font-medium text-mid">Uncapped</span>
+                                  <span className="text-muted">No cap</span>
+                                </div>
+                                <div
+                                  aria-label="Uncapped monthly budget"
+                                  className="mt-1 h-2 w-full rounded-full bg-well"
+                                />
+                              </>
+                            ) : (
+                              <>
+                                <div className="flex justify-between font-mono-tabular text-[11px]">
+                                  <span className="text-muted">
+                                    {formatDisplayCurrency(u.effectiveLimitUsd, { decimals: 0 })}
+                                  </span>
+                                  <span className="font-medium text-ink">
+                                    {formatPercent(u.utilizationPct)}
+                                  </span>
+                                </div>
+                                <BudgetBar
+                                  utilizationPct={u.utilizationPct}
+                                  status={u.status}
+                                  compact
+                                  className="mt-1"
+                                />
+                              </>
+                            )}
                           </td>
                           <td className="px-4 py-3">
                             <div className="flex flex-wrap items-center gap-1">
@@ -1044,7 +1208,9 @@ export function BudgetsWorkspace({
                                         policy: u.policy,
                                         monthlySpendUsd: u.monthlySpendUsd,
                                         activeTopupUsd: u.activeTopupUsd,
-                                        parentLimitUsd: parentTeam?.effectiveLimitUsd ?? null,
+                                        parentLimitUsd: parentTeam?.policy.monthlyUncapped
+                                          ? null
+                                          : (parentTeam?.effectiveLimitUsd ?? null),
                                       });
                                     }}
                                     className="rounded-md px-2 py-1 text-[12px] font-medium text-mid hover:bg-well hover:text-ink"
@@ -1159,12 +1325,12 @@ export function BudgetsWorkspace({
         }}
       />
 
-      {/* Bulk Apply Budget Policy Drawer */}
+      {/* Bulk Apply Budget Policy Drawer (BUD-06: 3-state dailyCapMode + Preview Impact) */}
       <SlideOverDrawer
         open={bulkOpen}
         onClose={() => setBulkOpen(false)}
         title="Bulk Apply Budget Cap"
-        subtitle="Update monthly/daily caps and LiteLLM velocity limits across all users in a Team or Business Unit in one transaction."
+        subtitle="Preview affected engineers and custom-cap overrides before updating monthly and daily limits across a Team or Business Unit."
         testId="bulk-apply-drawer"
         footer={
           <>
@@ -1172,18 +1338,46 @@ export function BudgetsWorkspace({
               type="button"
               onClick={() => setBulkOpen(false)}
               className="ledger-btn-secondary"
-              disabled={bulkSaving}
+              disabled={bulkSaving || bulkPreviewing}
             >
               Cancel
             </button>
-            <button
-              type="submit"
-              form="bulk-apply-form"
-              className="ledger-btn-primary"
-              disabled={bulkSaving}
-            >
-              {bulkSaving ? 'Applying…' : 'Apply to Selected Scope'}
-            </button>
+            {bulkPreview ? (
+              <>
+                <button
+                  type="button"
+                  id="btn-bulk-repreview"
+                  onClick={() => void handleBulkPreviewImpact()}
+                  className="ledger-btn-secondary"
+                  disabled={bulkSaving || bulkPreviewing}
+                >
+                  {bulkPreviewing ? 'Refreshing…' : 'Refresh Preview'}
+                </button>
+                <button
+                  type="submit"
+                  form="bulk-apply-form"
+                  id="btn-bulk-confirm-apply"
+                  data-testid="btn-bulk-confirm-apply"
+                  className="ledger-btn-primary"
+                  disabled={bulkSaving || bulkPreviewing}
+                >
+                  {bulkSaving
+                    ? 'Applying…'
+                    : `Apply to ${bulkPreview.affectedCount ?? bulkPreview.affectedUserCount ?? 0} User(s)`}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                id="btn-bulk-preview-impact"
+                data-testid="btn-bulk-preview-impact"
+                onClick={() => void handleBulkPreviewImpact()}
+                className="ledger-btn-primary"
+                disabled={bulkPreviewing}
+              >
+                {bulkPreviewing ? 'Calculating Impact…' : 'Preview Impact'}
+              </button>
+            )}
           </>
         }
       >
@@ -1204,6 +1398,7 @@ export function BudgetsWorkspace({
               onChange={(e) => {
                 const next = e.target.value as 'users_in_team' | 'users_in_bu';
                 setBulkTargetType(next);
+                setBulkPreview(null);
                 if (next === 'users_in_team') {
                   setBulkParentId(
                     isTeamManager && userTeamId ? userTeamId : (allTeams[0]?.teamId ?? ''),
@@ -1228,7 +1423,10 @@ export function BudgetsWorkspace({
             <select
               id="bulk-parent-id"
               value={bulkParentId}
-              onChange={(e) => setBulkParentId(e.target.value)}
+              onChange={(e) => {
+                setBulkParentId(e.target.value);
+                setBulkPreview(null);
+              }}
               required
               className="ledger-input"
             >
@@ -1248,51 +1446,188 @@ export function BudgetsWorkspace({
             </select>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <div className="flex items-center justify-between gap-2">
-                <label htmlFor="bulk-monthly" className="ledger-label">
-                  Monthly Ceiling (USD)
-                </label>
-                <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-mid">
-                  <input
-                    type="checkbox"
-                    checked={bulkMonthlyUncapped}
-                    onChange={(e) => setBulkMonthlyUncapped(e.target.checked)}
-                    className="rounded border-line accent-plot"
-                  />
-                  Uncapped
-                </label>
-              </div>
-              <input
-                id="bulk-monthly"
-                type="number"
-                min="0"
-                step="1"
-                required={!bulkMonthlyUncapped}
-                disabled={bulkMonthlyUncapped}
-                value={bulkMonthlyUncapped ? '' : bulkMonthlyUsd}
-                placeholder={bulkMonthlyUncapped ? 'Inherit parent cap' : '250'}
-                onChange={(e) => setBulkMonthlyUsd(e.target.value)}
-                className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
-              />
-            </div>
-            <div>
-              <label htmlFor="bulk-daily" className="ledger-label">
-                Daily Loop Cap (USD)
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="bulk-monthly" className="ledger-label">
+                Monthly Ceiling (USD)
               </label>
-              <input
-                id="bulk-daily"
-                type="number"
-                min="0"
-                step="1"
-                placeholder="Optional"
-                value={bulkDailyUsd}
-                onChange={(e) => setBulkDailyUsd(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
+              <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-mid">
+                <input
+                  type="checkbox"
+                  checked={bulkMonthlyUncapped}
+                  onChange={(e) => {
+                    setBulkMonthlyUncapped(e.target.checked);
+                    setBulkPreview(null);
+                  }}
+                  className="rounded border-line accent-plot"
+                />
+                Uncapped
+              </label>
             </div>
+            <input
+              id="bulk-monthly"
+              type="number"
+              min="0"
+              step="1"
+              required={!bulkMonthlyUncapped}
+              disabled={bulkMonthlyUncapped}
+              value={bulkMonthlyUncapped ? '' : bulkMonthlyUsd}
+              placeholder={bulkMonthlyUncapped ? 'Inherit parent cap' : '250'}
+              onChange={(e) => {
+                setBulkMonthlyUsd(e.target.value);
+                setBulkPreview(null);
+              }}
+              className="ledger-input font-mono-tabular disabled:bg-well disabled:text-muted"
+            />
           </div>
+
+          {/* 3-State Daily Limit Control (BUD-06) */}
+          <div className="space-y-2.5 rounded-lg border border-line bg-paper p-3.5">
+            <span className="ledger-label">Daily Loop Cap Action</span>
+            <div
+              role="radiogroup"
+              aria-label="Bulk daily cap action"
+              data-testid="bulk-daily-cap-mode"
+              className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+            >
+              {(
+                [
+                  {
+                    id: 'keep' as BulkApplyDailyCapMode,
+                    label: 'Keep existing',
+                    hint: 'Preserve each user’s current daily limit',
+                  },
+                  {
+                    id: 'set' as BulkApplyDailyCapMode,
+                    label: 'Set cap',
+                    hint: 'Apply uniform daily USD limit',
+                  },
+                  {
+                    id: 'remove' as BulkApplyDailyCapMode,
+                    label: 'Remove daily cap',
+                    hint: 'Clear daily cap (unlimited/day)',
+                  },
+                ] as const
+              ).map((opt) => {
+                const selected = bulkDailyCapMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    id={`bulk-daily-mode-${opt.id}`}
+                    data-testid={`bulk-daily-mode-${opt.id}`}
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => {
+                      setBulkDailyCapMode(opt.id);
+                      setBulkPreview(null);
+                    }}
+                    className={cn(
+                      'rounded-lg border px-2.5 py-2 text-left transition-colors',
+                      selected
+                        ? 'border-plot bg-card shadow-xs'
+                        : 'border-line bg-card/60 hover:bg-card',
+                    )}
+                  >
+                    <p className="text-xs font-semibold text-ink">{opt.label}</p>
+                    <p className="mt-0.5 text-[10.5px] leading-snug text-muted">{opt.hint}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {bulkDailyCapMode === 'set' ? (
+              <div className="pt-1">
+                <label htmlFor="bulk-daily" className="ledger-label">
+                  Daily Loop Cap (USD)
+                </label>
+                <input
+                  id="bulk-daily"
+                  data-testid="bulk-daily-input"
+                  type="number"
+                  min="0"
+                  step="1"
+                  required
+                  placeholder="35"
+                  value={bulkDailyUsd}
+                  onChange={(e) => {
+                    setBulkDailyUsd(e.target.value);
+                    setBulkPreview(null);
+                  }}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+            ) : null}
+          </div>
+
+          {/* Dry-Run Impact Preview Box */}
+          {bulkPreview ? (
+            <div
+              data-testid="bulk-apply-preview"
+              className="space-y-3 rounded-xl border border-accent-border bg-accent-subtle/40 p-4 text-xs"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-ink">
+                  Dry-Run Impact Preview
+                </span>
+                <span className="rounded-md bg-card px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-plot">
+                  {bulkPreview.affectedCount ?? bulkPreview.affectedUserCount ?? 0} active user(s)
+                </span>
+              </div>
+
+              {(bulkPreview.customCapsOverriddenCount ?? 0) > 0 ? (
+                <p className="rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-3 py-2 text-[11.5px] text-status-alert">
+                  <strong>{bulkPreview.customCapsOverriddenCount} user(s)</strong> currently have
+                  custom caps that will be overwritten by this change.
+                </p>
+              ) : null}
+
+              {bulkPreview.sampleUsers && bulkPreview.sampleUsers.length > 0 ? (
+                <div className="space-y-1">
+                  <span className="text-[10.5px] font-semibold tracking-wider text-muted uppercase">
+                    Sample Changes (up to 10 users)
+                  </span>
+                  <ul className="divide-y divide-line rounded-lg border border-line bg-card">
+                    {bulkPreview.sampleUsers.slice(0, 6).map((su) => (
+                      <li
+                        key={su.userId}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 font-mono-tabular text-[11px]"
+                      >
+                        <span className="truncate font-sans font-medium text-ink">
+                          {su.displayName}
+                        </span>
+                        <span className="text-mid">
+                          {su.currentMonthlyUncapped
+                            ? 'Uncapped'
+                            : formatCurrency(su.currentMonthlyUsdLimit, 0)}{' '}
+                          →{' '}
+                          <strong className="text-ink">
+                            {bulkMonthlyUncapped
+                              ? 'Uncapped'
+                              : formatCurrency(su.nextMonthlyUsdLimit, 0)}
+                          </strong>
+                          {' · daily '}
+                          {su.currentDailyUsdLimit === null
+                            ? 'none'
+                            : formatCurrency(su.currentDailyUsdLimit, 0)}{' '}
+                          →{' '}
+                          <strong className="text-ink">
+                            {su.nextDailyUsdLimit === null
+                              ? 'none'
+                              : formatCurrency(su.nextDailyUsdLimit, 0)}
+                          </strong>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className="text-[11.5px] text-mid">
+                  No active users match this scope.
+                </p>
+              )}
+            </div>
+          ) : null}
         </form>
       </SlideOverDrawer>
 

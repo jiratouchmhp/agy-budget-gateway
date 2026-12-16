@@ -24,6 +24,7 @@
   ],
   "main": "./src/extension.js",
   "scripts": {
+    "vscode:uninstall": "node ./src/uninstallHook.js",
     "test": "node --test test/extension.test.mjs",
     "package": "node scripts/build_vsix.mjs"
   },

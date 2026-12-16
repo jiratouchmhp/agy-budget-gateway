@@ -6,8 +6,8 @@ Official VS Code / Antigravity IDE extension for zero-key-exposure ES256 + RFC 9
 
 - **Zero static API keys on disk:** Generates an EC P-256 device keypair locally, stores only the device keypair and rotating refresh token in OS Keychain via VS Code `SecretStorage`, and keeps short-lived `agy_bt_<jwt>` access tokens strictly in RAM.
 - **Zero external npm dependencies:** Implemented exclusively with Node.js >= 20 built-ins (`node:crypto`, `node:http`, `node:https`, `node:fs`, `node:path`, `node:os`, `node:url`, `node:zlib`) for deterministic offline builds and minimal supply-chain surface.
-- **Hardened 127.0.0.1 loopback proxy:** Enforces loopback-only binding, DNS-rebinding (`Host`) and CSRF (`Origin` / `Sec-Fetch-Site`) checks, constant-time `X-AGY-Local-Secret` validation, single-flight refresh token rotation, unbuffered SSE streaming, and `/agy-otel/*` OTLP telemetry forwarding.
-- **Automatic backup & surgical revert:** Snapshots `~/.gemini/config/config.json` once to `~/.config/antigravity/backups/original-config.json` before first modification (compatible with the standalone `agy-connect` CLI). Reverting restores the exact original file, deletes it if it was created fresh, or surgically strips only `gateway` and `models` while preserving newer user keys (such as `plugins`).
+- **Hardened 127.0.0.1 loopback proxy:** Enforces loopback-only binding, DNS-rebinding (`Host`) and CSRF (`Origin` / `Sec-Fetch-Site`) checks, constant-time `X-AGY-Local-Secret` validation, `deviceId` port-ownership detection (falling back to an ephemeral port with its own `X-AGY-Local-Secret` on conflict), single-flight refresh token rotation, actionable `401`/`403` permanent refresh errors with 60-second backoff and live status bar updates, unbuffered SSE streaming, live `allowedModels` sync, and `/agy-otel/*` OTLP telemetry forwarding.
+- **Automatic backup, surgical revert & uninstall cleanup:** Snapshots `~/.gemini/config/config.json` once to `~/.config/antigravity/backups/original-config.json` before first modification (compatible with the standalone `agy-connect` CLI). Reverting—or uninstalling the extension via the `vscode:uninstall` hook (`src/uninstallHook.js`)—restores the exact original file, deletes it if created fresh, or surgically strips only `gateway` and `models` while preserving newer user keys (such as `plugins`).
 
 ## Enrollment flows
 
@@ -15,16 +15,22 @@ Official VS Code / Antigravity IDE extension for zero-key-exposure ES256 + RFC 9
    ```text
    antigravity://gov-agy.agy-connect/enroll?code=<bootstrapCode>&broker=<https://broker-url>&gateway=<https://gateway-url>
    ```
-   The extension validates the scheme, enrollment code format, HTTPS URLs (no embedded credentials), and `agyConnect.trustedBrokerHosts` pinning, then displays a modal confirmation dialog naming the exact broker hostname before modifying any files.
-2. **Manual Enrollment Code:**
-   Run **Antigravity Connect: Connect with Enrollment Code** (`agyConnect.connectWithCode`) from the Command Palette and enter your broker URL and 5-minute single-use bootstrap code.
+   The extension validates the scheme, enrollment code format, HTTPS URLs (no embedded credentials), and `agyConnect.trustedBrokerHosts` pinning, then displays a modal confirmation dialog clearly labeled **Verified Trusted Host** (when pinned) or **Unverified Host** (warning modal with **Cancel** as the default safe option when `trustedBrokerHosts` is empty) before modifying any files.
+2. **Paste Full Deep Link or Manual Enrollment Code:**
+   Run **Antigravity Connect: Connect with Enrollment Code** (`agyConnect.connectWithCode`) from the Command Palette and paste either a full `antigravity://...` / `vscode://...` enrollment link (auto-parsed without a separate Broker URL prompt) or a 5-minute single-use bootstrap code (using `agyConnect.defaultBrokerUrl` when set, or prompting for the Broker URL only when needed).
+
+## Runtime resilience & live sync
+
+- **Port ownership guard:** Before reusing an existing healthy daemon on `agyConnect.localPort`, the extension verifies that `/healthz` reports the same `deviceId`. If another device owns that port, the in-process proxy binds an ephemeral port (`0`), updates `~/.gemini/config/config.json` with its own `X-AGY-Local-Secret`, and logs the fallback.
+- **Actionable refresh errors & status bar:** Permanent broker errors (`DEVICE_REVOKED`, `TOKEN_REUSE_DETECTED` → `401`; `COHORT_EXPIRED`, `USER_INACTIVE`, `BROKER_DISABLED` → `403`) return plain-language JSON remediation with the portal URL (never masked as `502`), cache the failure for 60 seconds, expose `lastErrorCode` and `lastErrorMessage` on `/healthz` and `/_agy_connect/health`, and immediately switch the status bar to `$(warning) AI Grant: Re-enroll Required`.
+- **Live allowed-model sync:** When `/bootstrap/complete` or `/token/refresh` returns `allowedModels`, `models.list` in `~/.gemini/config/config.json` is updated atomically without disturbing the original backup manifest.
 
 ## Commands
 
 | Command ID | Title | Description |
 | --- | --- | --- |
 | `agyConnect.connect` | Antigravity Connect: Sign In & Connect | Quick menu to enroll with code, open portal, or view status |
-| `agyConnect.connectWithCode` | Antigravity Connect: Connect with Enrollment Code | Enroll directly using a broker URL and bootstrap code |
+| `agyConnect.connectWithCode` | Antigravity Connect: Connect with Enrollment Code | Enroll by pasting a full `antigravity://` / `vscode://` link or a bootstrap code |
 | `agyConnect.status` | Antigravity Connect: Connection & Grant Status | View user, team, grant expiry, proxy health, backup state, and 1-click revert |
 | `agyConnect.revert` | Antigravity Connect: Disconnect & Restore Original Config | Revoke device (best-effort), stop proxy, clear secrets, and restore `~/.gemini/config/config.json` |
 

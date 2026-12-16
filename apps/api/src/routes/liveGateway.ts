@@ -21,7 +21,12 @@ import {
   sanitizeResponseWithModelArmor,
   scanPromptWithModelArmor,
 } from '../services/modelArmorSim.js';
-import { getAuthenticatedUser, parseOrReply, type AppServices } from './context.js';
+import {
+  getAuthenticatedUser,
+  parseOrReply,
+  recordAdminAudit,
+  type AppServices,
+} from './context.js';
 
 interface GenaiBody {
   contents?: Array<{
@@ -366,6 +371,28 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
           alertsEmitted,
           spans,
         };
+        if (!authUser || authUser.userId !== user.userId) {
+          await recordAdminAudit(services, req, {
+            action: 'gateway.simulate_as_user',
+            targetType: 'user',
+            targetId: user.userId,
+            summary: `Executed live gateway test billed to '${user.email}' (model=${servedModel}, status=${liveRes.httpStatus}, cost=$${cost.costUsd.toFixed(4)})`,
+            after: {
+              executionMode: 'live_gateway',
+              targetUserId: user.userId,
+              targetUserEmail: user.email,
+              buId: user.buId,
+              teamId: user.teamId,
+              requestedModel,
+              servedModel,
+              httpStatus: liveRes.httpStatus,
+              budgetAction,
+              estimatedUsd: cost.costUsd,
+              requestId,
+              traceId,
+            },
+          });
+        }
         return result;
       } finally {
         if (ephemeralKeyHash) {
@@ -402,11 +429,37 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
     });
 
     const parsed = localInject.json() as Record<string, unknown>;
+    const auditLocalSimulate = async (resObj: GatewaySimulateResult) => {
+      if (!authUser || authUser.userId !== user.userId) {
+        await recordAdminAudit(services, req, {
+          action: 'gateway.simulate_as_user',
+          targetType: 'user',
+          targetId: user.userId,
+          summary: `Executed local gateway test billed to '${user.email}' (model=${resObj.servedModel}, status=${resObj.httpStatus}, cost=$${resObj.usage.estimatedUsd.toFixed(4)})`,
+          after: {
+            executionMode: 'local_dev',
+            targetUserId: user.userId,
+            targetUserEmail: user.email,
+            buId: user.buId,
+            teamId: user.teamId,
+            requestedModel: resObj.requestedModel,
+            servedModel: resObj.servedModel,
+            httpStatus: resObj.httpStatus,
+            budgetAction: resObj.budgetAction,
+            estimatedUsd: resObj.usage.estimatedUsd,
+            requestId: resObj.requestId,
+            traceId: resObj.traceId,
+          },
+        });
+      }
+    };
     if (parsed && typeof parsed === 'object' && parsed._agyMetadata) {
-      return {
+      const localResult: GatewaySimulateResult = {
         ...(parsed._agyMetadata as GatewaySimulateResult),
         executionMode: 'local_dev' as const,
       };
+      await auditLocalSimulate(localResult);
+      return localResult;
     }
     if (parsed && typeof parsed === 'object' && typeof parsed.requestId === 'string') {
       const responseHeaders: Record<string, string> = {};
@@ -475,6 +528,7 @@ export function registerLiveGatewayRoutes(app: FastifyInstance, services: AppSer
           : [],
         spans: Array.isArray(parsed.spans) ? (parsed.spans as TraceSpan[]) : [],
       };
+      await auditLocalSimulate(normalized);
       return normalized;
     }
     return reply.code(localInject.statusCode).send(parsed);

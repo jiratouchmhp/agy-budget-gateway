@@ -81,10 +81,39 @@ PAYLOAD_ROOT="${WORK_DIR}/root"
 SCRIPTS_DIR="${WORK_DIR}/scripts"
 APP_DIR="${PAYLOAD_ROOT}/Applications/AgyConnect.app"
 MACOS_DIR="${APP_DIR}/Contents/MacOS"
+APP_SUPPORT_DIR="${PAYLOAD_ROOT}/Library/Application Support/Antigravity"
+LAUNCHER_SCRIPT="${WORK_DIR}/agy-connect-url-handler.applescript"
 COMPONENT_PKG="${WORK_DIR}/agy-connect-component.pkg"
 DIST_XML="${WORK_DIR}/distribution.xml"
 
-mkdir -p "${MACOS_DIR}" "${PAYLOAD_ROOT}/usr/local/bin" "${SCRIPTS_DIR}"
+mkdir -p "${PAYLOAD_ROOT}/Applications" "${PAYLOAD_ROOT}/usr/local/bin" "${APP_SUPPORT_DIR}" "${SCRIPTS_DIR}"
+
+# Compile a native universal AppleScript launcher applet as CFBundleExecutable so
+# macOS LaunchServices GURL/open-location Apple Events invoke `agy-connect enroll-uri`.
+cat > "${LAUNCHER_SCRIPT}" <<'APPLESCRIPT'
+on open location this_URL
+  try
+    do shell script "/usr/local/bin/agy-connect enroll-uri " & quoted form of this_URL
+  on error errMsg
+    if errMsg does not contain "Error:" then
+      display dialog "Antigravity Connect could not complete enrollment:" & return & return & errMsg with title "Antigravity Connect" buttons {"OK"} default button "OK" with icon stop
+    end if
+  end try
+end open location
+
+on run
+  try
+    set statusOut to do shell script "/usr/local/bin/agy-connect status"
+    display dialog statusOut with title "Antigravity Connect Status" buttons {"OK"} default button "OK" with icon note
+  on error errMsg
+    display dialog "Antigravity Connect is installed at /usr/local/bin/agy-connect." & return & return & errMsg with title "Antigravity Connect" buttons {"OK"} default button "OK"
+  end try
+end run
+APPLESCRIPT
+
+echo "==> Compiling native Apple Event URL handler applet via osacompile..."
+osacompile -o "${APP_DIR}" "${LAUNCHER_SCRIPT}"
+chmod 0755 "${MACOS_DIR}/applet"
 
 if [ -n "${SINGLE_BIN}" ]; then
   cp "${SINGLE_BIN}" "${MACOS_DIR}/agy-connect"
@@ -101,6 +130,9 @@ chmod 0644 "${APP_DIR}/Contents/Info.plist"
 
 ln -sf "/Applications/AgyConnect.app/Contents/MacOS/agy-connect" "${PAYLOAD_ROOT}/usr/local/bin/agy-connect"
 
+# Bundle clean uninstaller in /Library/Application Support/Antigravity/
+install -m 0755 "${SCRIPT_DIR}/uninstall.sh" "${APP_SUPPORT_DIR}/uninstall-agy-connect.sh"
+
 install -m 0755 "${SCRIPT_DIR}/postinstall" "${SCRIPTS_DIR}/postinstall"
 
 if [ -n "${APPLE_DEV_ID_APP:-}" ]; then
@@ -108,6 +140,9 @@ if [ -n "${APPLE_DEV_ID_APP:-}" ]; then
   codesign --force --options runtime --timestamp \
     --sign "${APPLE_DEV_ID_APP}" \
     "${MACOS_DIR}/agy-connect"
+  codesign --force --options runtime --timestamp \
+    --sign "${APPLE_DEV_ID_APP}" \
+    "${MACOS_DIR}/applet"
   codesign --force --options runtime --timestamp \
     --sign "${APPLE_DEV_ID_APP}" \
     "${APP_DIR}"

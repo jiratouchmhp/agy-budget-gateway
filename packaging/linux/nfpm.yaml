@@ -19,6 +19,12 @@ description: |
 vendor: "Antigravity Enterprise Platform"
 homepage: "https://github.com/agy-budget-gateway/agy-budget-gateway"
 license: "Apache-2.0"
+recommends: ["zenity | kdialog"]
+
+overrides:
+  rpm:
+    recommends:
+      - "(zenity or kdialog)"
 
 contents:
   - src: "${BINARY_PATH:-./dist/agy-connect-linux-amd64}"

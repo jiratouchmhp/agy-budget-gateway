@@ -17,7 +17,14 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { cn } from '../../utils/cn';
-import { formatCurrency, formatDateTime, formatPercent, formatTokens } from '../../utils/format';
+import {
+  formatCurrency,
+  formatDateTime,
+  formatDisplayCurrency,
+  formatPercent,
+  formatTokens,
+  formatUsdSubtitle,
+} from '../../utils/format';
 import {
   ModelEfficiencyMatrixChart,
   ParetoConcentrationCard,
@@ -130,8 +137,13 @@ export function FinOpsEfficiencyTab({
             <span className="text-[12px] text-muted">of output spend</span>
           </div>
           <p className="mt-3 text-[11.5px] text-mid tabular-nums">
-            <strong className="text-ink">{formatCurrency(kpis.thinkingTaxUsd, 2)}</strong> hidden
-            reasoning · {kpis.thinkingToOutputRatio.toFixed(1)}× think:output ratio
+            <strong
+              title={formatUsdSubtitle(kpis.thinkingTaxUsd, 2) ?? undefined}
+              className="text-ink"
+            >
+              {formatDisplayCurrency(kpis.thinkingTaxUsd)}
+            </strong>{' '}
+            hidden reasoning · {kpis.thinkingToOutputRatio.toFixed(1)}× think:output ratio
           </p>
         </article>
 
@@ -143,12 +155,13 @@ export function FinOpsEfficiencyTab({
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
             <span
+              title={formatUsdSubtitle(kpis.missedCacheOpportunityUsd, 2) ?? undefined}
               className={cn(
                 'font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em]',
                 kpis.missedCacheOpportunityUsd > 0 ? 'text-plot' : 'text-positive',
               )}
             >
-              {formatCurrency(kpis.missedCacheOpportunityUsd, 2)}
+              {formatDisplayCurrency(kpis.missedCacheOpportunityUsd)}
             </span>
             <span className="text-[12px] text-muted">recoverable</span>
           </div>

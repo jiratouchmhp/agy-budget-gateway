@@ -369,8 +369,14 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         : query.page !== undefined
           ? (query.page - 1) * query.limit
           : 0;
+    const defaultFromIso =
+      services.bqTelemetry.isFinOpsEnabled && !query.from && !query.to && !query.search
+        ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+        : undefined;
     const effectiveFilter = {
       ...query,
+      fromIso: query.from ?? defaultFromIso,
+      toIso: query.to,
       offset,
       teamId: authUser?.role === 'team_manager' ? authUser.teamId : query.teamId,
       buId:
@@ -395,8 +401,14 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     const query = parseOrReply(FinOpsLogsQuerySchema, req.query, reply);
     if (!query) return;
     const authUser = getAuthenticatedUser(req);
+    const defaultFromIso =
+      services.bqTelemetry.isFinOpsEnabled && !query.from && !query.to && !query.search
+        ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+        : undefined;
     const effectiveFilter = {
       ...query,
+      fromIso: query.from ?? defaultFromIso,
+      toIso: query.to,
       limit: 25_000,
       maxLimit: 25_000,
       offset: 0,
@@ -474,6 +486,22 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
       );
     }
 
+    await recordAdminAudit(services, req, {
+      action: 'logs.export',
+      targetType: 'finops_csv',
+      targetId: effectiveFilter.teamId ?? effectiveFilter.buId ?? 'org',
+      summary: `Exported FinOps ledger CSV (${res.events.length} rows)`,
+      after: {
+        rows: res.events.length,
+        buId: effectiveFilter.buId ?? null,
+        teamId: effectiveFilter.teamId ?? null,
+        from: effectiveFilter.fromIso ?? null,
+        to: effectiveFilter.toIso ?? null,
+        httpStatusClass: query.httpStatusClass ?? null,
+        budgetAction: query.budgetAction ?? null,
+      },
+    });
+
     return reply
       .header('Content-Type', 'text/csv; charset=utf-8')
       .header('Content-Disposition', 'attachment; filename="agy-finops-ledger.csv"')
@@ -491,8 +519,14 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         : query.page !== undefined
           ? (query.page - 1) * query.limit
           : 0;
+    const defaultFromIso =
+      services.bqTelemetry.isSocEnabled && !query.from && !query.to && !query.search
+        ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+        : undefined;
     const effectiveFilter = {
       ...query,
+      fromIso: query.from ?? defaultFromIso,
+      toIso: query.to,
       offset,
       includeFullBody: query.includeFullBody ?? false,
       buId: authUser?.role === 'bu_admin' ? authUser.buId : query.buId,
@@ -500,6 +534,24 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
     const res = services.bqTelemetry.isSocEnabled
       ? await services.bqTelemetry.listSocAuditEvents(effectiveFilter)
       : await services.repo.listSocAuditEvents(effectiveFilter);
+
+    if (effectiveFilter.includeFullBody) {
+      await recordAdminAudit(services, req, {
+        action: 'soc.view',
+        targetType: 'soc_audit_log',
+        targetId: effectiveFilter.buId ?? 'org',
+        summary: `Viewed full-body Plane B SOC audit records (${res.events.length} returned)`,
+        after: {
+          includeFullBody: true,
+          buId: effectiveFilter.buId ?? null,
+          verdict: query.verdict ?? null,
+          from: effectiveFilter.fromIso ?? null,
+          to: effectiveFilter.toIso ?? null,
+          returnedCount: res.events.length,
+        },
+      });
+    }
+
     return {
       ...res,
       page: query.page ?? Math.floor(offset / query.limit) + 1,
@@ -522,23 +574,40 @@ export function registerLogRoutes(app: FastifyInstance, services: AppServices): 
         code: 'FORBIDDEN_BU_SCOPE',
       });
     }
+    await recordAdminAudit(services, req, {
+      action: 'soc.view',
+      targetType: 'soc_audit_event',
+      targetId: record.auditId,
+      summary: `Expanded full-body Plane B SOC audit event '${record.auditId}' (${record.userEmail})`,
+      after: {
+        auditId: record.auditId,
+        requestId: record.requestId,
+        buId: record.buId,
+        verdict: record.modelArmorVerdict,
+      },
+    });
     return record;
   });
 
-  // Append-Only Control Plane Admin Audit Trail (org_admin / bu_admin)
+  // Append-Only Control Plane Admin Audit Trail (org_admin / bu_admin; bu_admin strictly BU-scoped)
   app.get('/api/v1/logs/admin', async (req, reply) => {
     const query = parseOrReply(AdminAuditLogsQuerySchema, req.query, reply);
     if (!query) return;
+    const authUser = getAuthenticatedUser(req);
     const offset =
       query.offset !== undefined
         ? query.offset
         : query.page !== undefined
           ? (query.page - 1) * query.limit
           : 0;
+    const effectiveBuId = authUser?.role === 'bu_admin' ? authUser.buId : query.buId;
     const res = await services.repo.listAdminAuditEvents({
       action: query.action,
       actorEmail: query.actorEmail,
+      buId: effectiveBuId,
       search: query.search,
+      fromIso: query.from,
+      toIso: query.to,
       limit: query.limit,
       offset,
     });

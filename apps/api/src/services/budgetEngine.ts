@@ -786,6 +786,42 @@ export class BudgetEngine {
   }
 
   /**
+   * Immediately flags all enrolled devices for a user (and a user-level tombstone
+   * `agy:revoked:user:<userId>`) in Redis so short-lived DPoP broker access tokens
+   * are rejected instantly on the Gateway upon suspension or offboarding.
+   */
+  public async revokeUserInRedis(
+    userId: string,
+    deviceIdsOrEmail?: string[] | string,
+    ttlSeconds = 3600,
+  ): Promise<void> {
+    const trimmed = userId.trim();
+    if (!trimmed) return;
+    const ttl = Math.max(60, Math.floor(ttlSeconds));
+    let ids: string[];
+    if (Array.isArray(deviceIdsOrEmail)) {
+      ids = deviceIdsOrEmail;
+    } else {
+      const devicesRes = await this.repo
+        .listEnrolledDevices({ userId: trimmed, status: 'all', page: 1, pageSize: 200 })
+        .catch(() => null);
+      ids = devicesRes ? devicesRes.items.map((d) => d.deviceId) : [];
+    }
+    for (const did of ids) {
+      await this.revokeDeviceInRedis(did, ttl);
+    }
+    if (!this.redis) return;
+    try {
+      await this.redis.set(`agy:revoked:user:${trimmed}`, '1', 'EX', ttl);
+    } catch (err) {
+      console.error(
+        `[BudgetEngine] revokeUserInRedis failed for user '${trimmed}':`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  /**
    * Checks whether a DPoP proof `jti` is fresh and atomically records it for 180s
    * (`SET agy:dpop:jti:<sha256hex(jti)> 1 EX 180 NX`), falling back to an in-memory
    * TTL map when Redis is absent. Returns `true` if fresh (unused), `false` if replayed.
@@ -828,6 +864,7 @@ export class BudgetEngine {
     user: User,
     policy?: BudgetPolicy | null,
     cohortExpiresAt?: string | null,
+    teamActive = true,
   ): string {
     return JSON.stringify({
       org_id: user.orgId,
@@ -837,7 +874,8 @@ export class BudgetEngine {
       user_email: user.email.toLowerCase(),
       display_name: user.displayName,
       role: user.role,
-      status: user.status,
+      status: teamActive ? user.status : 'suspended',
+      team_active: teamActive,
       tpm_limit: policy?.tpmLimit ?? null,
       rpm_limit: policy?.rpmLimit ?? null,
       max_parallel_requests: policy?.maxParallelRequests ?? null,
@@ -862,6 +900,7 @@ export class BudgetEngine {
         user,
         policy,
         team?.expiresAt ?? null,
+        team ? team.active : true,
       );
       const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
       const userIdKey = `agy:user_id:${user.userId}`;
@@ -899,10 +938,12 @@ export class BudgetEngine {
     for (const user of users) {
       const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
       const userIdKey = `agy:user_id:${user.userId}`;
+      const team = teamById.get(user.teamId);
       const serialized = BudgetEngine.serializeUserIdentityForRedis(
         user,
         userPolicyById.get(user.userId),
-        teamById.get(user.teamId)?.expiresAt ?? null,
+        team?.expiresAt ?? null,
+        team ? team.active : true,
       );
       pipe.set(emailKey, serialized);
       pipe.set(userIdKey, serialized);

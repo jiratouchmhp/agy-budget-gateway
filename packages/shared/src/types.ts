@@ -37,6 +37,12 @@ export type UserRole =
 
 export type UserStatus = 'active' | 'suspended' | 'offboarded';
 
+export type UserStatusSource = 'idp' | 'admin';
+
+export type DisplayCurrency = 'USD' | 'THB' | 'SGD' | 'IDR' | 'JPY' | 'AUD';
+
+export type BulkApplyDailyCapMode = 'keep' | 'set' | 'remove';
+
 export type ScopeType = 'org' | 'bu' | 'team' | 'user';
 
 export type EnforcementScope =
@@ -142,6 +148,7 @@ export interface User {
   teamId: string;
   role: UserRole;
   status: UserStatus;
+  statusSource?: UserStatusSource;
   citizenIdHash?: string | null;
   lastIdpSyncAt: string;
   createdAt: string;
@@ -205,6 +212,7 @@ export interface CreateUserInput {
   teamId: string;
   role?: UserRole;
   status?: UserStatus;
+  statusSource?: UserStatusSource;
   idpProvider?: IdpProvider;
   idpSubject?: string;
   citizenIdHash?: string | null;
@@ -218,6 +226,7 @@ export interface UpdateUserInput {
   teamId?: string;
   role?: UserRole;
   status?: UserStatus;
+  statusSource?: UserStatusSource;
   citizenIdHash?: string | null;
 }
 
@@ -288,15 +297,22 @@ export interface BulkApplyBudgetInput {
   monthlyUsdLimit: number;
   monthlyUncapped?: boolean;
   dailyUsdLimit?: number | null;
+  dailyCapMode?: BulkApplyDailyCapMode;
+  dryRun?: boolean;
   alertPct1?: number;
   alertPct2?: number;
   downgradePct?: number;
   hardStopPct?: number;
 }
 
+export type BulkApplyCapInput = BulkApplyBudgetInput;
+
 export interface BulkApplyBudgetResponse {
   updatedCount: number;
   syncedRedisCount: number;
+  dryRun?: boolean;
+  affectedUserCount?: number;
+  sampleUserEmails?: string[];
 }
 
 /** Live spend and enforcement state attached to every Org/BU/Team/User tree node. */
@@ -308,6 +324,7 @@ export interface ScopeBudgetMetrics {
   baseLimitUsd: number;
   activeTopupUsd: number;
   effectiveLimitUsd: number;
+  monthlyUncapped?: boolean;
   topupExpiresAt: string | null;
   dailySpendUsd: number;
   dailyLimitUsd: number | null;
@@ -525,6 +542,10 @@ export interface OpsSettings {
   officialDownloadDomain?: string | null;
   /** Optional safe https:// URL for a hosted browser cloud IDE workspace. */
   hostedCloudIdeUrl?: string | null;
+  /** Preferred display currency for executive & developer UI formatting (canonical accounting remains USD). */
+  displayCurrency?: DisplayCurrency;
+  /** Units of displayCurrency per 1 USD (e.g. 35.0 for THB, 1.0 for USD). */
+  exchangeRateToUsd?: number;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -568,6 +589,10 @@ export interface UpdateOpsSettingsInput {
   extensionMarketplaceUrl?: string | null;
   officialDownloadDomain?: string | null;
   hostedCloudIdeUrl?: string | null;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
+  /** Optional optimistic concurrency guard: must match current `opsSettings.updatedAt` or fail with 409 STALE_SETTINGS. */
+  expectedUpdatedAt?: string;
   updatedBy?: string;
 }
 
@@ -656,6 +681,11 @@ export interface IdpConfig {
   bootstrapAdminRetired: boolean;
   syncIntervalMinutes: number;
   lastSyncAt: string | null;
+  lastVerifiedAdminSsoAt?: string | null;
+  lastVerifiedAdminSsoEmail?: string | null;
+  lastSyncMode?: string | null;
+  lastSyncGroupsDiscovered?: number | null;
+  lastOffboardSkippedReason?: string | null;
   autoOffboardEnabled: boolean;
   updatedAt: string;
 }
@@ -1061,6 +1091,7 @@ export interface BillingReconciliationRow {
 export interface OverviewKpis {
   monthlySpendUsd: number;
   orgMonthlyLimitUsd: number;
+  orgMonthlyUncapped?: boolean;
   orgUtilizationPct: number;
   activeDowngradesCount: number;
   activeBlocksCount: number;
@@ -1128,6 +1159,7 @@ export interface RankedScopeSummary {
   mtdSpendUsd?: number;
   windowSpendUsd?: number;
   effectiveLimitUsd: number;
+  monthlyUncapped?: boolean;
   utilizationPct: number;
   status: BudgetStatus;
   userCount: number;
@@ -1421,6 +1453,9 @@ export interface OpsCapabilities {
   extensionMarketplaceUrl?: string | null;
   officialDownloadDomain?: string | null;
   hostedCloudIdeUrl?: string | null;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
+  deployedPromptAuditRetentionDays?: number;
 }
 
 export interface RevokePhase1KeysResponse {
@@ -1612,6 +1647,7 @@ export interface ScopeUsageRow extends TokenCostBreakdown {
   downgradedCount: number;
   blockedCount: number;
   effectiveLimitUsd: number | null;
+  monthlyUncapped?: boolean;
   utilizationPct: number | null;
   avgCostPerRequestUsd: number;
   tpmLimit?: number | null;
@@ -1639,6 +1675,7 @@ export interface SpendForecast {
   daysInMonth: number;
   mtdSpendUsd: number;
   effectiveBudgetUsd: number | null;
+  monthlyUncapped?: boolean;
   avgDailyBurnUsd: number;
   projectedEomUsd: number;
   projectedEomPct: number | null;
@@ -1825,6 +1862,7 @@ export interface TokenUsageAnalyticsResponse {
     scopeName: string;
     costCenter: string | null;
     effectiveLimitUsd: number | null;
+    monthlyUncapped?: boolean;
     utilizationPct: number | null;
     tpmLimit: number | null;
     rpmLimit: number | null;
@@ -2607,6 +2645,7 @@ export interface PartnerFederationConfig {
   citizenIdClaim: string;
   emailDomainFallback: string;
   defaultTeamId: string | null;
+  allowedTeamIds?: string[];
   allowAutoProvision: boolean;
   defaultMonthlyUsdLimit: number;
   defaultDailyUsdLimit: number;
@@ -2628,6 +2667,7 @@ export interface CreatePartnerFederationInput {
   citizenIdClaim?: string;
   emailDomainFallback?: string;
   defaultTeamId?: string | null;
+  allowedTeamIds?: string[];
   allowAutoProvision?: boolean;
   defaultMonthlyUsdLimit?: number;
   defaultDailyUsdLimit?: number;
@@ -2646,6 +2686,7 @@ export interface UpdatePartnerFederationInput {
   citizenIdClaim?: string;
   emailDomainFallback?: string;
   defaultTeamId?: string | null;
+  allowedTeamIds?: string[];
   allowAutoProvision?: boolean;
   defaultMonthlyUsdLimit?: number;
   defaultDailyUsdLimit?: number;
@@ -2655,6 +2696,8 @@ export interface UpdatePartnerFederationInput {
 export interface EnrollmentDeepLinks {
   antigravityIde: string;
   desktopApp: string;
+  vscode?: string;
+  vscodeInsiders?: string;
 }
 
 export interface PartnerHandoffDownloads {
@@ -2683,6 +2726,7 @@ export interface PartnerHandoffResponse {
   teamName: string;
   isNewCitizen: boolean;
   ssoLaunchUrl: string;
+  ssoCode?: string;
   primaryDistributionChannel: PrimaryDistributionChannel;
   pipeToShellAllowed: boolean;
   deepLinks: EnrollmentDeepLinks;
@@ -2741,6 +2785,7 @@ export interface PortalScopeSummary {
   name: string;
   monthlySpendUsd: number;
   effectiveLimitUsd: number;
+  monthlyUncapped?: boolean;
   utilizationPct: number;
   status: UserNode['status'];
 }
@@ -2772,6 +2817,8 @@ export interface PortalMeResponse {
   extensionMarketplaceUrl?: string | null;
   officialDownloadDomain?: string | null;
   hostedCloudIdeUrl?: string | null;
+  displayCurrency?: DisplayCurrency;
+  exchangeRateToUsd?: number;
   allowPhase1StaticKeys?: boolean;
   mtlsEnabled?: boolean;
   effectiveAllowedModels?: Array<{
@@ -2804,4 +2851,134 @@ export interface MdmBundleResponse {
   detectOrServiceFilename?: string;
   detectOrServiceContent?: string;
   notes: string[];
+}
+
+// ---------------------------------------------------------------------------
+// (m) Org-Wide Top Spenders Leaderboard (Workstream 6B) & Tenant Config Export/Import (6C)
+// ---------------------------------------------------------------------------
+
+export interface TopSpenderRow {
+  rank: number;
+  userId: string;
+  email: string;
+  displayName: string;
+  buId: string;
+  buName: string;
+  teamId: string;
+  teamName: string;
+  role: UserRole;
+  userStatus: UserStatus;
+  spendUsd: number;
+  mtdSpendUsd: number;
+  effectiveLimitUsd: number;
+  monthlyUncapped?: boolean;
+  utilizationPct: number;
+  status: BudgetStatus;
+  requestCount: number;
+  totalTokens: number;
+  cacheHitRatePct: number;
+  cacheSavingsUsd: number;
+  topModelId: string | null;
+  topModelName: string | null;
+  avgCostPerRequestUsd: number;
+}
+
+export interface TopSpendersResponse {
+  generatedAt: string;
+  timezone: string;
+  source: 'bigquery' | 'sql';
+  range: UsageTimeRange;
+  month: string | null;
+  scope: {
+    scopeType: ScopeType;
+    scopeId: string;
+    scopeName: string;
+    clamped?: boolean;
+  };
+  items: TopSpenderRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  summary: {
+    totalSpendUsd: number;
+    totalRequests: number;
+    totalTokens: number;
+    activeUsersCount: number;
+  };
+}
+
+export interface TenantConfigExport {
+  schemaVersion: string;
+  exportedAt?: string;
+  exportedBy?: string | null;
+  organizations: Array<{
+    orgId: string;
+    name: string;
+    costCenter?: string | null;
+    active?: boolean;
+  }>;
+  businessUnits: Array<{
+    buId: string;
+    orgId: string;
+    name: string;
+    costCenter?: string | null;
+    buAdminEmail?: string | null;
+    active?: boolean;
+  }>;
+  teams: Array<{
+    teamId: string;
+    buId: string;
+    orgId: string;
+    name: string;
+    managerEmail: string;
+    litellmTeamId?: string | null;
+    active?: boolean;
+    expiresAt?: string | null;
+  }>;
+  budgetPolicies: Array<{
+    scopeType: ScopeType;
+    scopeId: string;
+    monthlyUsdLimit: number;
+    monthlyUncapped?: boolean;
+    dailyUsdLimit?: number | null;
+    alertPct1?: number;
+    alertPct2?: number;
+    downgradePct?: number;
+    hardStopPct?: number;
+    downgradeMap?: Record<string, string>;
+    resetTimezone?: string;
+    tpmLimit?: number | null;
+    rpmLimit?: number | null;
+    maxParallelRequests?: number | null;
+    allowedModelIds?: string[] | null;
+  }>;
+  models: CreateModelCatalogInput[];
+  opsSettings?: UpdateOpsSettingsInput;
+  idpConfig?: UpdateIdpConfigInput;
+  idpGroupMappings?: CreateIdpGroupMappingInput[];
+  partnerConfigs?: CreatePartnerFederationInput[];
+}
+
+export interface TenantConfigImportInput {
+  dryRun?: boolean;
+  replaceIdpGroupMappings?: boolean;
+  config: TenantConfigExport;
+}
+
+export interface TenantConfigImportResult {
+  dryRun: boolean;
+  appliedAt: string;
+  summary: {
+    organizationsUpserted: number;
+    businessUnitsUpserted: number;
+    teamsUpserted: number;
+    policiesUpserted: number;
+    modelsUpserted: number;
+    opsSettingsUpdated: boolean;
+    idpConfigUpdated: boolean;
+    idpGroupMappingsUpserted: number;
+    partnerConfigsUpserted: number;
+  };
+  warnings: string[];
 }

@@ -13,6 +13,11 @@ import {
   isStandaloneIdpProvider,
 } from '../config.js';
 import {
+  extractClientIp,
+  getAppRateLimiter,
+  sendRateLimitedReply,
+} from '../services/rateLimiter.js';
+import {
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   createSessionToken,
@@ -191,7 +196,9 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
 
   // Email + Password Login (Day-0 Bootstrap Admin OR Standalone Local Mode; retired once external IdP takes over)
   app.post('/api/v1/auth/login', async (req, reply) => {
-    if (services.config.authMode === 'gcp_identity') {
+    const allowBootstrapRecovery = services.config.allowBootstrapRecovery === true;
+
+    if (services.config.authMode === 'gcp_identity' && !allowBootstrapRecovery) {
       return reply.code(403).send({
         error: 'Password login is disabled when AUTH_MODE=gcp_identity. Sign in via Google Cloud Identity SSO.',
         code: 'SELF_SERVE_DISABLED',
@@ -203,10 +210,13 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       services.repo.getIdpConfig(),
     ]);
 
-    if (
-      idpConfig.bootstrapAdminRetired &&
-      isExternalIdpProvider(idpConfig.activeProvider)
-    ) {
+    const bootstrapRetiredActive =
+      idpConfig.bootstrapAdminRetired && isExternalIdpProvider(idpConfig.activeProvider);
+    const isRecoveryBypass =
+      allowBootstrapRecovery &&
+      (bootstrapRetiredActive || services.config.authMode === 'gcp_identity');
+
+    if (bootstrapRetiredActive && !allowBootstrapRecovery) {
       return reply.code(403).send({
         error: 'Local bootstrap password has been retired. Sign in with your enterprise IdP.',
         code: 'BOOTSTRAP_ADMIN_RETIRED',
@@ -216,15 +226,40 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     const input = parseOrReply(AuthLoginInputSchema, req.body, reply);
     if (!input) return;
 
+    // SEC-08: Per-email brute-force lockout (5 failed attempts per 15 minutes)
+    const rateLimiter = getAppRateLimiter(app);
+    const emailFailBucket = `login-fail-email:${input.email}`;
+    if (rateLimiter) {
+      const emailCheck = await rateLimiter.peek(emailFailBucket, 5, 900);
+      if (!emailCheck.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          emailCheck,
+          'Too many failed login attempts for this email. Please retry later.',
+        );
+      }
+    }
+
     const [user, storedHash] = await Promise.all([
       services.repo.getUserByEmail(input.email),
       services.repo.getUserPasswordHashByEmail(input.email),
     ]);
 
     if (!user || !storedHash || !verifyPassword(input.password, storedHash)) {
+      if (rateLimiter) {
+        await rateLimiter.recordFailure(emailFailBucket, 5, 900);
+      }
       return reply.code(401).send({
         error: 'Invalid email or password',
         code: 'INVALID_CREDENTIALS',
+      });
+    }
+
+    if (isRecoveryBypass && user.role !== 'org_admin') {
+      return reply.code(403).send({
+        error:
+          'Bootstrap recovery login is restricted strictly to organization administrators. Sign in with your enterprise IdP.',
+        code: 'BOOTSTRAP_ADMIN_RETIRED',
       });
     }
 
@@ -233,6 +268,39 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
         error: `Access denied: enterprise account is '${user.status}'`,
         code: 'USER_INACTIVE',
       });
+    }
+
+    if (rateLimiter) {
+      await rateLimiter.reset(emailFailBucket, 900);
+    }
+
+    // ONB-01: Emit high-visibility admin audit log whenever ALLOW_BOOTSTRAP_RECOVERY=true bypasses retirement
+    if (isRecoveryBypass) {
+      req.log.warn(
+        { email: user.email, userId: user.userId, clientIp: extractClientIp(req) },
+        'SECURITY ALERT: Emergency bootstrap recovery password login used while ALLOW_BOOTSTRAP_RECOVERY=true',
+      );
+      try {
+        await services.repo.recordAdminAuditEvent({
+          actorEmail: user.email,
+          actorRole: user.role,
+          action: 'auth.bootstrap_recovery_login',
+          targetType: 'user',
+          targetId: user.userId,
+          summary: `Emergency bootstrap recovery login used for org_admin '${user.email}' while bootstrapAdminRetired=${idpConfig.bootstrapAdminRetired} (ALLOW_BOOTSTRAP_RECOVERY=true)`,
+          afterJson: JSON.stringify({
+            allowBootstrapRecovery: true,
+            bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
+            authMode: services.config.authMode,
+            clientIp: extractClientIp(req),
+          }),
+        });
+      } catch (err) {
+        req.log.error(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Failed to write auth.bootstrap_recovery_login audit record',
+        );
+      }
     }
 
     const token = await createSessionToken(user, services.sessionSecret);

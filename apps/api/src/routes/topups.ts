@@ -6,6 +6,7 @@ import {
   TopUpsQuerySchema,
   computeEffectiveLimitUsd,
   computeUtilizationPct,
+  isSafeHttpsIssuerUrl,
   microUsdToUsd,
   type BudgetPolicy,
   type TopUpRequest,
@@ -65,15 +66,17 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     const computeCanDecide = (t: TopUpRequest): boolean => {
       if (t.status !== 'pending') return false;
       if (!authUser) return true; // dev_open
+      if (authUser.userId === t.requesterUserId) return false;
       if (authUser.role === 'org_admin') return true;
       if (authUser.role === 'bu_admin') {
-        if (t.scopeType === 'bu') return t.scopeId === authUser.buId;
+        if (t.scopeType === 'bu') return false;
+        if (t.scopeType === 'user' && t.scopeId === authUser.userId) return false;
         if (t.scopeType === 'team') return teamBuById?.get(t.scopeId) === authUser.buId;
         return userById?.get(t.scopeId)?.buId === authUser.buId;
       }
       if (authUser.role === 'team_manager') {
-        if (t.scopeType === 'bu') return false;
-        if (t.scopeType === 'team') return t.scopeId === authUser.teamId;
+        if (t.scopeType === 'bu' || t.scopeType === 'team') return false;
+        if (t.scopeType === 'user' && t.scopeId === authUser.userId) return false;
         return userById?.get(t.scopeId)?.teamId === authUser.teamId;
       }
       return false;
@@ -215,7 +218,13 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       }
     }
 
-    let requesterUserId = isSelfScopedRole && authUser ? authUser.userId : input.requesterUserId;
+    // Derive requesterUserId strictly from authenticated user unless caller is org_admin
+    let requesterUserId: string | undefined;
+    if (authUser && authUser.role !== 'org_admin') {
+      requesterUserId = authUser.userId;
+    } else {
+      requesterUserId = input.requesterUserId;
+    }
     if (!requesterUserId) {
       if (authUser) {
         requesterUserId = authUser.userId;
@@ -254,6 +263,61 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
       status: 'pending',
     });
 
+    // Non-blocking approver notification via configured Slack/Teams webhooks (BUD-05)
+    void (async () => {
+      try {
+        const opsSettings = await services.repo.getOpsSettings();
+        const slackUrl = opsSettings.slackWebhookUrl?.trim() || '';
+        const teamsUrl = opsSettings.teamsWebhookUrl?.trim() || '';
+        if (!slackUrl && !teamsUrl) return;
+
+        const baseHost = (opsSettings.controlPlaneHost || services.config.controlPlaneHost || '')
+          .trim()
+          .replace(/\/+$/, '');
+        const approvalLink = baseHost
+          ? `${baseHost}/?tab=budgets&sub=approvals`
+          : '/?tab=budgets&sub=approvals';
+        const scopeLabel = `${created.scopeType}:${created.scopeName || created.scopeId}`;
+        const requesterLabel = `${requester.displayName} (${requester.email})`;
+        const summaryText =
+          `Top-Up Approval Requested: ${requesterLabel} requested +$${created.requestedUsd.toFixed(2)} ` +
+          `(${created.durationDays}d) for ${scopeLabel}. ` +
+          `Justification: "${created.justification}". Review: ${approvalLink}`;
+
+        const deliveries: Array<Promise<unknown>> = [];
+        if (slackUrl && isSafeHttpsIssuerUrl(slackUrl)) {
+          deliveries.push(
+            fetch(slackUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ text: summaryText }),
+              signal: AbortSignal.timeout(5_000),
+            }).catch(() => {}),
+          );
+        }
+        if (teamsUrl && isSafeHttpsIssuerUrl(teamsUrl)) {
+          deliveries.push(
+            fetch(teamsUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                '@type': 'MessageCard',
+                '@context': 'http://schema.org/extensions',
+                summary: `Top-Up Request (+$${created.requestedUsd.toFixed(2)}) — ${scopeLabel}`,
+                themeColor: '2E6FFF',
+                title: `Budget Top-Up Approval Needed (+$${created.requestedUsd.toFixed(2)})`,
+                text: `**Requester:** ${requesterLabel}\n\n**Scope:** ${scopeLabel}\n\n**Duration:** ${created.durationDays} days\n\n**Justification:** ${created.justification}\n\n[Review & Decide](${approvalLink})`,
+              }),
+              signal: AbortSignal.timeout(5_000),
+            }).catch(() => {}),
+          );
+        }
+        await Promise.all(deliveries);
+      } catch {
+        // Non-blocking notification — never fail request creation
+      }
+    })();
+
     return reply.code(201).send(created);
   });
 
@@ -263,7 +327,7 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
-    if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
+    if (authUser) {
       const targetReq = await services.repo.getTopUpRequest(req.params.id);
       if (!targetReq) {
         return reply.code(404).send({ error: 'Top-up request not found', code: 'NOT_FOUND' });
@@ -314,6 +378,26 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
               code: 'FORBIDDEN_BU_SCOPE',
             });
           }
+        }
+      }
+
+      // Segregation of Duties (BUD-01 / SEC-05): prohibit self-approval & own-envelope approval
+      if (input.decision === 'approved') {
+        const isSelfRequester = authUser.userId === targetReq.requesterUserId;
+        const isManagerOwnEnvelope =
+          authUser.role === 'team_manager' &&
+          ((targetReq.scopeType === 'team' && targetReq.scopeId === authUser.teamId) ||
+            (targetReq.scopeType === 'user' && targetReq.scopeId === authUser.userId));
+        const isBuAdminOwnEnvelope =
+          authUser.role === 'bu_admin' &&
+          ((targetReq.scopeType === 'bu' && targetReq.scopeId === authUser.buId) ||
+            (targetReq.scopeType === 'user' && targetReq.scopeId === authUser.userId));
+        if (isSelfRequester || isManagerOwnEnvelope || isBuAdminOwnEnvelope) {
+          return reply.code(403).send({
+            error:
+              'Segregation of duties violation: you cannot approve your own top-up request or your own managed budget envelope.',
+            code: 'SELF_APPROVAL_FORBIDDEN',
+          });
         }
       }
     }

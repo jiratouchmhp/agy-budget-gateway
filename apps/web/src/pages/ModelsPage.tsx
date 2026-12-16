@@ -56,7 +56,7 @@ interface ModelsPageProps {
 }
 
 export function ModelsPage({ userRole = null }: ModelsPageProps) {
-  const canManageModels = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
+  const canManageModels = !userRole || userRole === 'org_admin';
   const { pushToast } = useToast();
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -117,6 +117,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
   }, [loadModels]);
 
   function openCreateDrawer() {
+    if (!canManageModels) return;
     setEditorMode('create');
     setEditingModelId('');
     setDisplayName('');
@@ -134,6 +135,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
   }
 
   function openEditDrawer(m: ModelCatalogEntry) {
+    if (!canManageModels) return;
     setEditorMode('edit');
     setEditingModelId(m.modelId);
     setDisplayName(m.displayName);
@@ -196,6 +198,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
   }
 
   async function handleToggleEnabled(m: ModelCatalogEntry, force = false) {
+    if (!canManageModels) return;
     setBusyModelId(m.modelId);
     setForceDisableConflict(null);
     try {
@@ -228,7 +231,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
   }
 
   async function handleConfirmDelete() {
-    if (!deleteTarget) return;
+    if (!canManageModels || !deleteTarget) return;
     setDeleting(true);
     try {
       await deleteModel(deleteTarget.modelId);
@@ -421,6 +424,11 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         </div>
 
         <div className="flex items-center gap-2">
+          {!canManageModels ? (
+            <span data-testid="models-readonly-notice">
+              <StatusTag label="Read-only · Org Admin required to edit" tone="neutral" />
+            </span>
+          ) : null}
           <button
             type="button"
             id="models-refresh-btn"
@@ -826,7 +834,10 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                       tone={testResult.ok ? 'healthy' : 'blocked'}
                       mono
                     />
-                    <BudgetDecisionTag decision={testResult.budgetAction} />
+                    <BudgetDecisionTag
+                      decision={testResult.budgetAction}
+                      httpStatus={testResult.httpStatus}
+                    />
                   </div>
                   <div className="flex items-center gap-1.5">
                     <Shield className="h-3.5 w-3.5 text-ink-muted" />

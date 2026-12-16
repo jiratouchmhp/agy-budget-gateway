@@ -59,55 +59,6 @@
     "allowLocalSelfRegistration": false,
     "autoOffboardEnabled": true
   },
-  "roleMappings": [
-    {
-      "idpProvider": "gcp_cloud_identity",
-      "idpGroupId": "ai-platform-admins@company.example",
-      "idpGroupName": "AI Platform Admins",
-      "teamId": "team-platform",
-      "assignedRole": "org_admin",
-      "priority": 10
-    },
-    {
-      "idpProvider": "gcp_cloud_identity",
-      "idpGroupId": "ai-finops-viewers@company.example",
-      "idpGroupName": "AI FinOps Analysts",
-      "teamId": "team-platform",
-      "assignedRole": "finops_viewer",
-      "priority": 20
-    },
-    {
-      "idpProvider": "gcp_cloud_identity",
-      "idpGroupId": "eng-platform-leads@company.example",
-      "idpGroupName": "Platform Engineering Leads",
-      "teamId": "team-platform",
-      "assignedRole": "team_manager",
-      "priority": 30
-    },
-    {
-      "idpProvider": "gcp_cloud_identity",
-      "idpGroupId": "eng-platform@company.example",
-      "idpGroupName": "Platform Engineering",
-      "teamId": "team-platform",
-      "assignedRole": "developer",
-      "priority": 40
-    },
-    {
-      "idpProvider": "gcp_cloud_identity",
-      "idpGroupId": "eng-product@company.example",
-      "idpGroupName": "Product Engineering",
-      "teamId": "team-product",
-      "assignedRole": "developer",
-      "priority": 50
-    },
-    {
-      "idpProvider": "gcp_cloud_identity",
-      "idpGroupId": "ai-pilot-users@company.example",
-      "idpGroupName": "AI Early Adopters",
-      "teamId": "team-early-adopters",
-      "assignedRole": "developer",
-      "priority": 100
-    }
-  ],
+  "roleMappings": [],
   "initialAdmins": []
 }

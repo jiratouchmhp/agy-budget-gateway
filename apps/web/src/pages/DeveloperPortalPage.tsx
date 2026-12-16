@@ -16,7 +16,9 @@ import type {
 } from '@agy/shared';
 import {
   AlertTriangle,
+  CalendarClock,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cloud,
@@ -30,6 +32,7 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Terminal,
   TrendingUp,
   UserPlus,
@@ -58,7 +61,16 @@ import { EnrolledDevicesPanel } from '../components/EnrolledDevicesPanel';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { BudgetStatusTag, StatusTag, TopUpStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
-import { TopUpDrawer, type TopUpDrawerTarget } from '../components/TopUpDrawer';
+import {
+  TopUpDrawer,
+  type TopUpDrawerTarget,
+  type TopUpScopeOption,
+} from '../components/TopUpDrawer';
+import {
+  PortalLocaleToggle,
+  formatNextMonthlyResetDate,
+  usePortalLocale,
+} from '../i18n/portalCopy';
 import {
   formatCurrency,
   formatDateTime,
@@ -156,6 +168,9 @@ export function DeveloperPortalPage({
   onEnrolled,
 }: DeveloperPortalPageProps) {
   const { pushToast } = useToast();
+  const { locale, setLocale, copy } = usePortalLocale();
+  const tp = copy.portal;
+
   const [demoUsers, setDemoUsers] = useState<PaginatedUsersResponse['items']>([]);
   const [portalMe, setPortalMe] = useState<PortalMeResponse | null>(null);
   const [setupManifest, setSetupManifest] = useState<SetupManifestResponse | null>(null);
@@ -171,14 +186,8 @@ export function DeveloperPortalPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Phase 1 Key Issuance
-  const [keyAlias, setKeyAlias] = useState('macbook-pro-antigravity');
-  const [durationDays, setDurationDays] = useState('30');
-  const [issuingKey, setIssuingKey] = useState(false);
-  const [issuedResult, setIssuedResult] = useState<IssueKeyResponse | null>(null);
-  const [setupOs, setSetupOs] = useState<SetupOsTab>('unix');
-  const [copiedKey, setCopiedKey] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState(false);
+  // Returning-user Connect Card collapse state (null = auto: collapsed if >=1 active device)
+  const [connectExpandedOverride, setConnectExpandedOverride] = useState<boolean | null>(null);
 
   // Zero-Terminal Citizen & Developer Connect state
   const [activeConnectChannel, setActiveConnectChannel] = useState<PrimaryDistributionChannel>(
@@ -197,14 +206,23 @@ export function DeveloperPortalPage({
   const [bootstrapError, setBootstrapError] = useState<string | null>(null);
   const [copiedBootstrapCode, setCopiedBootstrapCode] = useState(false);
   const [copiedDeepLink, setCopiedDeepLink] = useState(false);
+  const [copiedDesktopCli, setCopiedDesktopCli] = useState(false);
+  const [copiedBinarySteps, setCopiedBinarySteps] = useState(false);
   const [copiedShaId, setCopiedShaId] = useState<string | null>(null);
   const [copiedJetBrainsCmd, setCopiedJetBrainsCmd] = useState(false);
   const [copiedShellCmd, setCopiedShellCmd] = useState<'install' | 'uninstall' | null>(null);
   const [revertOpen, setRevertOpen] = useState(false);
   const [copiedRevertKey, setCopiedRevertKey] = useState<string | null>(null);
 
-  // Phase 2 Loopback Token Broker (tucked under Advanced disclosure by default)
-  const [phase2Open, setPhase2Open] = useState(false);
+  // Advanced / Legacy Access (single collapsed disclosure — hidden if gov citizen or Phase 1 closed)
+  const [advancedLegacyOpen, setAdvancedLegacyOpen] = useState(false);
+  const [keyAlias, setKeyAlias] = useState('macbook-pro-antigravity');
+  const [durationDays, setDurationDays] = useState('30');
+  const [issuingKey, setIssuingKey] = useState(false);
+  const [issuedResult, setIssuedResult] = useState<IssueKeyResponse | null>(null);
+  const [setupOs, setSetupOs] = useState<SetupOsTab>('unix');
+  const [copiedKey, setCopiedKey] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
   const [exchanging, setExchanging] = useState(false);
   const [brokerResult, setBrokerResult] = useState<TokenExchangeResponse | null>(null);
   const [copiedBroker, setCopiedBroker] = useState(false);
@@ -215,70 +233,73 @@ export function DeveloperPortalPage({
 
   const isDemoSeed = capabilities?.seedMode === 'demo';
 
-  const loadHierarchy = useCallback(async (silent = false, forceSelectUserId?: string) => {
-    if (!silent) setLoading(true);
-    setError(null);
-    try {
-      const [who, teamsList, manifest] = await Promise.all([
-        getPortalWhoAmI().catch(() => null),
-        getAuthTeams().catch(() => []),
-        getSetupManifest().catch(() => null),
-      ]);
-      if (manifest) {
-        setSetupManifest(manifest);
-      }
-      if (who) {
-        setWhoami(who);
-        if (who.defaultTeamId) {
-          setEnrollTeamId((prev) => prev || who.defaultTeamId || '');
-        }
-      }
-      if (teamsList.length > 0) {
-        setPublicTeams(teamsList);
-        setEnrollTeamId((prev) => prev || teamsList[0].teamId);
-      }
-
-      const isUnenrolledIap = Boolean(who?.authenticated && who.authSource === 'iap' && !who.user);
-      if (isUnenrolledIap) {
-        setDemoUsers([]);
-        setPortalMe(null);
-        return;
-      }
-
-      const canLoadDemoList = isDemoSeed && who?.user?.role !== 'developer';
-      if (canLoadDemoList) {
-        const [usersPage, me] = await Promise.all([
-          getPaginatedUsers({ page: 1, pageSize: 25, sortBy: 'spend_desc' }).catch(() => null),
-          getPortalMe(forceSelectUserId || who?.user?.userId).catch(() => null),
+  const loadHierarchy = useCallback(
+    async (silent = false, forceSelectUserId?: string) => {
+      if (!silent) setLoading(true);
+      setError(null);
+      try {
+        const [who, teamsList, manifest] = await Promise.all([
+          getPortalWhoAmI().catch(() => null),
+          getAuthTeams().catch(() => []),
+          getSetupManifest().catch(() => null),
         ]);
-        const items = usersPage?.items ?? [];
-        setDemoUsers(items);
-        setPortalMe(me);
-        if (me) setUserKeys(me.keys ?? []);
-        setSelectedUserId((prev) => {
-          if (forceSelectUserId) return forceSelectUserId;
-          if (who?.authenticated && who.user && !prev) return who.user.userId;
-          if (prev) return prev;
-          return me?.user.userId ?? items[0]?.userId ?? '';
-        });
-      } else {
-        const me = await getPortalMe(forceSelectUserId || who?.user?.userId);
-        setDemoUsers([]);
-        setPortalMe(me);
-        setUserKeys(me.keys ?? []);
-        setSelectedUserId(me.user.userId);
+        if (manifest) {
+          setSetupManifest(manifest);
+        }
+        if (who) {
+          setWhoami(who);
+          if (who.defaultTeamId) {
+            setEnrollTeamId((prev) => prev || who.defaultTeamId || '');
+          }
+        }
+        if (teamsList.length > 0) {
+          setPublicTeams(teamsList);
+          setEnrollTeamId((prev) => prev || teamsList[0].teamId);
+        }
+
+        const isUnenrolledIap = Boolean(who?.authenticated && who.authSource === 'iap' && !who.user);
+        if (isUnenrolledIap) {
+          setDemoUsers([]);
+          setPortalMe(null);
+          return;
+        }
+
+        const canLoadDemoList = isDemoSeed && who?.user?.role !== 'developer';
+        if (canLoadDemoList) {
+          const [usersPage, me] = await Promise.all([
+            getPaginatedUsers({ page: 1, pageSize: 25, sortBy: 'spend_desc' }).catch(() => null),
+            getPortalMe(forceSelectUserId || who?.user?.userId).catch(() => null),
+          ]);
+          const items = usersPage?.items ?? [];
+          setDemoUsers(items);
+          setPortalMe(me);
+          if (me) setUserKeys(me.keys ?? []);
+          setSelectedUserId((prev) => {
+            if (forceSelectUserId) return forceSelectUserId;
+            if (who?.authenticated && who.user && !prev) return who.user.userId;
+            if (prev) return prev;
+            return me?.user.userId ?? items[0]?.userId ?? '';
+          });
+        } else {
+          const me = await getPortalMe(forceSelectUserId || who?.user?.userId);
+          setDemoUsers([]);
+          setPortalMe(me);
+          setUserKeys(me.keys ?? []);
+          setSelectedUserId(me.user.userId);
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'USER_NOT_ENROLLED') {
+          setDemoUsers([]);
+          setPortalMe(null);
+        } else {
+          setError(err instanceof Error ? err.message : 'Failed to load Workspace');
+        }
+      } finally {
+        setLoading(false);
       }
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'USER_NOT_ENROLLED') {
-        setDemoUsers([]);
-        setPortalMe(null);
-      } else {
-        setError(err instanceof Error ? err.message : 'Failed to load Developer Portal');
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [isDemoSeed]);
+    },
+    [isDemoSeed],
+  );
 
   useEffect(() => {
     void loadHierarchy(false);
@@ -386,19 +407,66 @@ export function DeveloperPortalPage({
   ]);
 
   const currentUserId = currentCtx?.user.userId ?? '';
-  // Deep-link support from HTTP 429 error messages: /?mode=portal&action=topup
+
+  // EUX-10: Scope-aware deep-link from HTTP 429 error messages:
+  // /?mode=portal&action=topup&scope=<user_monthly|user_daily|team_monthly|team|bu_monthly|bu>
   useEffect(() => {
     if (!currentCtx) return;
     const params = new URLSearchParams(window.location.search);
     if (params.get('action')?.toLowerCase() === 'topup') {
-      setTopUpTarget({
-        mode: 'request',
-        scopeType: 'user',
-        scopeId: currentCtx.user.userId,
-        scopeName: currentCtx.user.displayName,
-        requesterUserId: currentCtx.user.userId,
-      });
+      const rawScope = (params.get('scope') || '').trim().toLowerCase();
+      const scopes: TopUpScopeOption[] = [
+        {
+          scopeType: 'user',
+          scopeId: currentCtx.user.userId,
+          scopeName: currentCtx.user.displayName || currentCtx.user.email,
+        },
+        {
+          scopeType: 'team',
+          scopeId: currentCtx.team.teamId,
+          scopeName: currentCtx.team.name,
+        },
+        {
+          scopeType: 'bu',
+          scopeId: currentCtx.bu.buId,
+          scopeName: currentCtx.bu.name,
+        },
+      ];
+      if (rawScope === 'team' || rawScope === 'team_monthly') {
+        setTopUpTarget({
+          mode: 'request',
+          scopeType: 'team',
+          scopeId: currentCtx.team.teamId,
+          scopeName: currentCtx.team.name,
+          requesterUserId: currentCtx.user.userId,
+          availableScopes: scopes,
+        });
+      } else if (
+        rawScope === 'bu' ||
+        rawScope === 'bu_monthly' ||
+        rawScope === 'org' ||
+        rawScope === 'org_monthly'
+      ) {
+        setTopUpTarget({
+          mode: 'request',
+          scopeType: 'bu',
+          scopeId: currentCtx.bu.buId,
+          scopeName: currentCtx.bu.name,
+          requesterUserId: currentCtx.user.userId,
+          availableScopes: scopes,
+        });
+      } else {
+        setTopUpTarget({
+          mode: 'request',
+          scopeType: 'user',
+          scopeId: currentCtx.user.userId,
+          scopeName: currentCtx.user.displayName,
+          requesterUserId: currentCtx.user.userId,
+          availableScopes: scopes,
+        });
+      }
       params.delete('action');
+      params.delete('scope');
       const nextUrl = `${window.location.pathname}${params.toString() ? `?${params.toString()}` : ''}${window.location.hash}`;
       window.history.replaceState({}, '', nextUrl);
     }
@@ -422,6 +490,16 @@ export function DeveloperPortalPage({
     };
   }, [currentUserId]);
 
+  const deploymentProfile =
+    setupManifest?.deploymentProfile ??
+    portalMe?.deploymentProfile ??
+    capabilities?.deploymentProfile ??
+    'enterprise';
+  const isGovCitizenProfile = deploymentProfile === 'government_citizen';
+  const allowPhase1KeyMinting =
+    (portalMe?.allowPhase1StaticKeys ?? capabilities?.allowPhase1StaticKeys ?? true) &&
+    !isGovCitizenProfile;
+
   async function handleSelfEnroll() {
     setEnrolling(true);
     try {
@@ -432,18 +510,36 @@ export function DeveloperPortalPage({
       await onEnrolled?.();
       await loadHierarchy(true, res.user.userId);
       await loadUserKeys(res.user.userId);
+
+      // Build accurate quota summary directly from returned policy (never hardcode $100/$25 or key minting)
+      const quotaParts: string[] = [];
+      if (res.policy) {
+        if (res.policy.monthlyUncapped) {
+          quotaParts.push(copy.common.uncapped);
+        } else {
+          quotaParts.push(`${formatCurrency(res.policy.monthlyUsdLimit, 0)}/mo`);
+        }
+        if (res.policy.dailyUsdLimit !== null && res.policy.dailyUsdLimit !== undefined) {
+          quotaParts.push(`${formatCurrency(res.policy.dailyUsdLimit, 0)}/day`);
+        }
+      }
+      const quotaDetail = quotaParts.length > 0 ? ` (${quotaParts.join(' · ')})` : '';
+      const nextStepCopy = allowPhase1KeyMinting
+        ? tp.toastEnrolledKeysSuffix
+        : tp.toastEnrolledConnectSuffix;
+
       pushToast({
         variant: 'success',
-        title: res.created ? 'Developer account enrolled' : 'Account already registered',
+        title: res.created ? tp.toastEnrolledTitle : tp.toastAlreadyEnrolledTitle,
         description: res.created
-          ? `Signed in as ${res.user.email} ($100/mo, $25/day default quota). You can now mint personal keys.`
-          : `Selected existing account for ${res.user.email}.`,
+          ? `${res.user.email}${quotaDetail}. ${nextStepCopy}`
+          : res.user.email,
       });
     } catch (err) {
       pushToast({
         variant: 'error',
         title: 'Self-enrollment failed',
-        description: err instanceof Error ? err.message : 'Unable to enroll developer account',
+        description: err instanceof Error ? err.message : 'Unable to enroll account',
       });
     } finally {
       setEnrolling(false);
@@ -467,7 +563,7 @@ export function DeveloperPortalPage({
       pushToast({
         variant: 'success',
         title: `Downloaded ${a.download}`,
-        description: `${phase === 'phase1' ? 'Phase 1' : 'Phase 2 Loopback'} MDM configuration fetched live from Control Plane.`,
+        description: 'Configuration fetched live from Control Plane.',
       });
     } catch (err) {
       pushToast({
@@ -526,7 +622,7 @@ export function DeveloperPortalPage({
       pushToast({
         variant: 'success',
         title: 'Minted 4-hour memory-only ephemeral key',
-        description: `Loopback broker TTL: ${Math.round(res.ttlSeconds / 3600)}h · Zero static key persisted to disk.`,
+        description: `TTL: ${Math.round(res.ttlSeconds / 3600)}h · Zero static key persisted to disk.`,
       });
       await loadUserKeys(currentCtx.user.userId);
     } catch (err) {
@@ -540,23 +636,29 @@ export function DeveloperPortalPage({
     }
   }
 
-  async function handleOneClickConnect(target: 'ide' | 'desktop') {
+  async function handleOneClickConnect(target: 'ide' | 'desktop', launchProtocol = true) {
     setBootstrappingTarget(target);
     setBootstrapError(null);
     try {
       const res = await createSelfBootstrap();
       setSelfBootstrap({ target, data: res });
-      const deepLinkUrl =
-        target === 'ide' ? res.deepLinks.antigravityIde : res.deepLinks.desktopApp;
-      launchCustomProtocolUrl(deepLinkUrl);
+      if (launchProtocol) {
+        const deepLinkUrl =
+          target === 'ide' ? res.deepLinks.antigravityIde : res.deepLinks.desktopApp;
+        launchCustomProtocolUrl(deepLinkUrl);
+      }
       pushToast({
         variant: 'success',
         title:
           target === 'ide'
-            ? 'Opening Antigravity IDE enrollment…'
-            : 'Opening Desktop App enrollment…',
+            ? tp.btnConnectIde
+            : launchProtocol
+              ? tp.btnConnectDesktop
+              : tp.btnGenerateCliLogin,
         description:
-          'Minted a 5-minute single-use bootstrap code. If your browser blocked the prompt, copy the fallback code below.',
+          locale === 'th'
+            ? 'สร้างรหัสเชื่อมต่อใช้ครั้งเดียว (อายุ 5 นาที) เรียบร้อยแล้ว'
+            : 'Minted a 5-minute single-use connection code. Fallback details are shown below.',
       });
     } catch (err) {
       const msg =
@@ -564,7 +666,7 @@ export function DeveloperPortalPage({
       setBootstrapError(msg);
       pushToast({
         variant: 'error',
-        title: 'One-click connect failed',
+        title: 'Connection failed',
         description: msg,
       });
     } finally {
@@ -613,13 +715,13 @@ export function DeveloperPortalPage({
           <div className="flex flex-wrap items-center gap-2">
             <StatusTag label="Google IAP" tone="cobalt" />
             <span className="text-xs font-semibold tracking-wide text-ink-secondary uppercase">
-              Self-Serve Developer Enrollment
+              {tp.iapEnrollBadge}
             </span>
           </div>
           <p className="mt-1 text-sm font-medium text-ink-primary">
-            Signed in via Google IAP as{' '}
-            <code className="font-mono-tabular font-semibold text-accent">{whoami?.email}</code> —
-            Enroll your developer account to track your own budget and mint personal keys
+            {tp.iapEnrollTitlePrefix}{' '}
+            <code className="font-mono-tabular font-semibold text-accent">{whoami?.email}</code> —{' '}
+            {allowPhase1KeyMinting ? tp.iapEnrollDescWithKeys : tp.iapEnrollDescNoKeys}
           </p>
         </div>
       </div>
@@ -650,7 +752,7 @@ export function DeveloperPortalPage({
           className="ledger-btn-primary py-2 text-xs"
         >
           <UserPlus className="h-3.5 w-3.5" />
-          {enrolling ? 'Enrolling…' : 'Enroll My Account'}
+          {enrolling ? tp.btnEnrolling : tp.btnEnrollAccount}
         </button>
       </div>
     </section>
@@ -659,14 +761,25 @@ export function DeveloperPortalPage({
   if (!currentCtx) {
     return showIapEnrollBanner ? (
       <div className="space-y-6" data-testid="developer-portal-page">
+        <div className="flex items-center justify-between gap-3">
+          <h1 className="text-[22px] leading-8 font-semibold tracking-[-0.02em] text-ink">
+            {tp.pageTitle}
+          </h1>
+          <PortalLocaleToggle locale={locale} onChange={setLocale} />
+        </div>
         {iapEnrollBanner}
       </div>
     ) : (
-      <div className="ledger-surface" data-testid="developer-portal-page">
-        <EmptyState
-          title="No developer profile provisioned yet"
-          description="Ask an Org Admin to complete the 4-Step Setup Wizard or provision your account before minting personal virtual keys."
-        />
+      <div className="space-y-4" data-testid="developer-portal-page">
+        <div className="flex items-center justify-between gap-3">
+          <h1 className="text-[22px] leading-8 font-semibold tracking-[-0.02em] text-ink">
+            {tp.pageTitle}
+          </h1>
+          <PortalLocaleToggle locale={locale} onChange={setLocale} />
+        </div>
+        <div className="ledger-surface">
+          <EmptyState title={tp.noProfileTitle} description={tp.noProfileDesc} />
+        </div>
       </div>
     );
   }
@@ -680,6 +793,11 @@ export function DeveloperPortalPage({
     setupManifest?.controlPlaneUrl ??
     portalMe?.controlPlaneHost ??
     (typeof window !== 'undefined' ? window.location.origin : 'https://ai-portal.corp.internal');
+  const brokerPublicUrl =
+    setupManifest?.brokerUrl ??
+    portalMe?.brokerPublicUrl ??
+    capabilities?.brokerPublicUrl ??
+    `${controlPlaneUrl.replace(/\/+$/, '')}/api/v1/broker`;
   const normalizedControlPlaneUrl = controlPlaneUrl.replace(/\/+$/, '');
   const setupBaseUrl = (
     portalMe?.setupBaseUrl ??
@@ -687,25 +805,102 @@ export function DeveloperPortalPage({
     `${normalizedControlPlaneUrl}/api/v1/setup`
   ).replace(/\/+$/, '');
   const checksumsUrl = setupManifest?.checksumsUrl ?? `${setupBaseUrl}/checksums.txt`;
-  const deploymentProfile =
-    setupManifest?.deploymentProfile ??
-    portalMe?.deploymentProfile ??
-    capabilities?.deploymentProfile ??
-    'enterprise';
-  const isGovCitizenProfile = deploymentProfile === 'government_citizen';
   const zeroExposureEnabled =
     portalMe?.zeroExposureBrokerEnabled ?? capabilities?.zeroExposureBrokerEnabled ?? true;
   const maxDevicesPerUser =
     portalMe?.maxDevicesPerUser ?? capabilities?.maxDevicesPerUser ?? 2;
-  const allowPhase1KeyMinting =
-    (portalMe?.allowPhase1StaticKeys ?? capabilities?.allowPhase1StaticKeys ?? true) &&
-    !isGovCitizenProfile;
 
-  const extensionPublisherId =
-    setupManifest?.extensionPublisherId ??
-    portalMe?.extensionPublisherId ??
-    capabilities?.extensionPublisherId ??
-    'gov-agy.agy-connect';
+  const enrolledDevices = portalMe?.enrolledDevices ?? [];
+  const activeEnrolledDevices = enrolledDevices.filter((d) => d.status === 'active');
+  const hasActiveDevices = activeEnrolledDevices.length > 0;
+  const isConnectCardExpanded =
+    connectExpandedOverride !== null ? connectExpandedOverride : !hasActiveDevices;
+
+  // Quota & grant metadata (R12 uncapped handling + reset timezone + active top-up expiry)
+  const userMonthlyUncapped = Boolean(
+    currentCtx.user.monthlyUncapped ?? currentCtx.user.policy?.monthlyUncapped,
+  );
+  const teamMonthlyUncapped = Boolean(currentCtx.team.monthlyUncapped);
+  const buMonthlyUncapped = Boolean(currentCtx.bu.monthlyUncapped);
+  const resetInfo = formatNextMonthlyResetDate(
+    currentCtx.user.policy?.resetTimezone || myUsage?.timezone || 'UTC',
+    locale,
+  );
+  const activeTopupUsd = currentCtx.user.activeTopupUsd ?? 0;
+  const topupExpiresAt =
+    currentCtx.user.topupExpiresAt ??
+    currentCtx.user.policy?.tempTopupExpiresAt ??
+    currentCtx.user.policy?.activeTopupGrants?.[0]?.expiresAt ??
+    null;
+
+  const availableTopUpScopes: TopUpScopeOption[] = [
+    {
+      scopeType: 'user',
+      scopeId: currentCtx.user.userId,
+      scopeName: currentCtx.user.displayName || currentCtx.user.email,
+    },
+    {
+      scopeType: 'team',
+      scopeId: currentCtx.team.teamId,
+      scopeName: currentCtx.team.name,
+    },
+    {
+      scopeType: 'bu',
+      scopeId: currentCtx.bu.buId,
+      scopeName: currentCtx.bu.name,
+    },
+  ];
+
+  // Scope-aware default top-up button target (EUX-10)
+  const defaultTopUpTarget: TopUpDrawerTarget = (() => {
+    const lim = currentCtx.user.limitingScope;
+    if (
+      lim === 'team_monthly' ||
+      ((currentCtx.team.status === 'blocked' || currentCtx.team.status === 'downgraded') &&
+        currentCtx.user.status === 'healthy')
+    ) {
+      return {
+        mode: 'request',
+        scopeType: 'team',
+        scopeId: currentCtx.team.teamId,
+        scopeName: currentCtx.team.name,
+        requesterUserId: currentCtx.user.userId,
+        availableScopes: availableTopUpScopes,
+      };
+    }
+    if (
+      lim === 'bu_monthly' ||
+      lim === 'org_monthly' ||
+      ((currentCtx.bu.status === 'blocked' || currentCtx.bu.status === 'downgraded') &&
+        currentCtx.user.status === 'healthy' &&
+        currentCtx.team.status === 'healthy')
+    ) {
+      return {
+        mode: 'request',
+        scopeType: 'bu',
+        scopeId: currentCtx.bu.buId,
+        scopeName: currentCtx.bu.name,
+        requesterUserId: currentCtx.user.userId,
+        availableScopes: availableTopUpScopes,
+      };
+    }
+    return {
+      mode: 'request',
+      scopeType: 'user',
+      scopeId: currentCtx.user.userId,
+      scopeName: currentCtx.user.displayName,
+      requesterUserId: currentCtx.user.userId,
+      availableScopes: availableTopUpScopes,
+    };
+  })();
+
+  const primaryTopUpBtnLabel =
+    defaultTopUpTarget.scopeType === 'team'
+      ? tp.requestTeamTopupBtn
+      : defaultTopUpTarget.scopeType === 'bu'
+        ? tp.requestBuTopupBtn
+        : tp.requestTopupBtn;
+
   const extensionMarketplaceUrl = (
     setupManifest?.extensionMarketplaceUrl ??
     portalMe?.extensionMarketplaceUrl ??
@@ -728,10 +923,18 @@ export function DeveloperPortalPage({
       : manifestArtifacts.filter(
           (a) => a.kind === 'binary' && a.os === desktopOs && a.available,
         );
+  const hasNativeDesktopInstaller = desktopInstallersForOs.length > 0;
+  const primaryBinaryForOs = desktopBinariesForOs[0] ?? null;
 
-  const jetBrainsEnvSnippet = `AGY_LLM_GATEWAY_URL=http://127.0.0.1:8787
-AGY_LLM_GATEWAY_API_KEY=agy-connect-local-broker
-AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai`;
+  const binaryTwoLineSetup = primaryBinaryForOs
+    ? desktopOs === 'windows'
+      ? `.\\${primaryBinaryForOs.filename} login --broker-url "${brokerPublicUrl}" --gateway-url "${gatewayUrl}"`
+      : `chmod +x ./${primaryBinaryForOs.filename}\n./${primaryBinaryForOs.filename} login --broker-url "${brokerPublicUrl}" --gateway-url "${gatewayUrl}"`
+    : desktopOs === 'windows'
+      ? `.\\agy-connect.exe login --broker-url "${brokerPublicUrl}" --gateway-url "${gatewayUrl}"`
+      : `chmod +x ./agy-connect\n./agy-connect login --broker-url "${brokerPublicUrl}" --gateway-url "${gatewayUrl}"`;
+
+  const jetBrainsEnvCommand = 'agy-connect env --format jetbrains';
 
   const shellInstallCmd =
     shellOs === 'windows'
@@ -744,6 +947,9 @@ AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai`;
   const revertCliCmd = 'agy-connect revert --yes';
   const revertUnixCmd = `curl -fsSL "${setupBaseUrl}/uninstall.sh" | bash`;
   const revertWindowsCmd = `irm "${setupBaseUrl}/uninstall.ps1" | iex`;
+
+  // Legacy / Advanced Access (hidden when isGovCitizenProfile || !allowPhase1KeyMinting)
+  const showAdvancedLegacyAccess = !isGovCitizenProfile && allowPhase1KeyMinting;
   const activeKeyToken = issuedResult?.apiKey ?? 'sk-agy-xxxxxxxxxxxxxxxxxxxxxxxx';
   const phase2LaunchCommand = [
     `AGY_CONTROL_PLANE_URL="${controlPlaneUrl}" \\`,
@@ -754,14 +960,14 @@ AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai`;
   const setupCommands: Record<SetupOsTab, { label: string; note: string; code: string }> = {
     unix: {
       label: 'macOS / Linux (App + CLI)',
-      note: 'Merges gateway + models into ~/.gemini/config/config.json (chmod 600, read by Antigravity Desktop App, VS Code, Visual Studio & agy CLI without sudo) AND saves ~/.config/antigravity/gateway.env.',
+      note: 'Merges gateway + models into ~/.gemini/config/config.json (chmod 600) AND saves ~/.config/antigravity/gateway.env.',
       code: `# 1-command unified setup (App + CLI + VS Code — zero sudo required):
 bash client/setup/setup_laptop_unix.sh \\
   --gateway-url "${gatewayUrl}" \\
   --api-key "${activeKeyToken}" \\
   --profile ~/.zshrc
 
-# Or paste-only without cloning the repo (includes native Client OTLP tool telemetry):
+# Or shell env vars:
 export AGY_LLM_GATEWAY_URL="${gatewayUrl}"
 export AGY_LLM_GATEWAY_API_KEY="${activeKeyToken}"
 export AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai"
@@ -772,19 +978,18 @@ agy models && agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only 
     },
     windows: {
       label: 'Windows (App + CLI)',
-      note: 'Merges gateway + models into %USERPROFILE%\\.gemini\\config\\config.json (owner-only ACL, covers Antigravity Desktop App, VS Code, Visual Studio & agy CLI) AND sets User env vars.',
+      note: 'Merges gateway + models into %USERPROFILE%\\.gemini\\config\\config.json AND sets User env vars.',
       code: `# 1-command unified setup (App + CLI + VS Code — zero admin elevation required):
 .\\client\\setup\\setup_laptop_windows.ps1 \`
   -GatewayUrl "${gatewayUrl}" \`
   -ApiKey "${activeKeyToken}"
 
-# Verify via Antigravity CLI (or open Antigravity Desktop App directly — no sign-in needed):
 agy models
 agy --model gemini-4-hydrogen -p "What is 2 + 2? Answer with only the digit 4."`,
     },
     jetbrains: {
       label: 'JetBrains / Zed (ACP)',
-      note: 'JetBrains IDEs & Zed (ACP 1.3.0+) read MDM admin_settings.json + env vars (they do NOT read ~/.gemini/config/config.json). Set these in IDE Agent Server Environment Variables:',
+      note: 'Set these in IDE Agent Server Environment Variables:',
       code: `# JetBrains Settings → Tools → AI / ACP Agents → Antigravity → Environment Variables:
 AGY_LLM_GATEWAY_URL=${gatewayUrl}
 AGY_LLM_GATEWAY_API_KEY=${activeKeyToken}
@@ -795,9 +1000,7 @@ AGY_LLM_GATEWAY_TIER_FLASH=gemini-4-hydrogen
 AGY_LLM_GATEWAY_TIER_PRO=gemini-4-neon
 ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=${gatewayUrl}/agy-otel
 ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL=http/json
-ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
-
-# Note: ACP requires wireProtocol "genai" (pinned in MDM admin_settings.json).`,
+ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
     },
   };
 
@@ -856,55 +1059,41 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
     URL.revokeObjectURL(url);
     pushToast({
       variant: 'success',
-      title: 'Downloaded ~/.gemini/config/config.json',
+      title: 'Downloaded config.json',
       description:
-        'Save to ~/.gemini/config/config.json (chmod 600) or %USERPROFILE%\\.gemini\\config\\config.json, then launch Antigravity App, VS Code, or agy directly.',
+        'Save to ~/.gemini/config/config.json (chmod 600) or %USERPROFILE%\\.gemini\\config\\config.json.',
     });
   }
 
-  return (
-    <div className="space-y-6" data-testid="developer-portal-page">
-      {/* Pocket Studio Page Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.02em] text-ink">
-          My Workspace
-        </h1>
-        <button
-          type="button"
-          id="portal-request-topup-btn"
-          data-testid="portal-request-topup-btn"
-          onClick={() =>
-            setTopUpTarget({
-              mode: 'request',
-              scopeType: 'user',
-              scopeId: currentCtx.user.userId,
-              scopeName: currentCtx.user.displayName,
-              requesterUserId: currentCtx.user.userId,
-            })
-          }
-          className="ledger-btn-secondary h-9 text-[13px]"
-        >
-          <PlusCircle className="size-3.5 text-plot" strokeWidth={1.75} />
-          Request Top-Up
-        </button>
-      </div>
+  const ideVsCodeDeepLink = selfBootstrap
+    ? selfBootstrap.data.deepLinks.vscode ||
+      selfBootstrap.data.deepLinks.antigravityIde.replace(/^antigravity:\/\//i, 'vscode://')
+    : '';
 
-      {iapEnrollBanner}
-      {/* SSO Identity & Persona Switch Strip */}
-      <section className="ledger-surface flex flex-wrap items-center justify-between gap-4 p-4">
-        <div className="flex flex-wrap items-center gap-3">
-          <span className="flex h-9 w-9 items-center justify-center rounded-full border border-accent-border bg-accent-subtle font-semibold text-accent">
+  const desktopFallbackCliCmd = selfBootstrap
+    ? `agy-connect login --broker-url "${selfBootstrap.data.brokerUrl}" --gateway-url "${selfBootstrap.data.gatewayUrl}" --code "${selfBootstrap.data.bootstrapCode}"`
+    : '';
+
+  return (
+    <div className="space-y-5" data-testid="developer-portal-page">
+      {/* ================================================================= */}
+      {/* 1) CALM HEADER BAR WITH IDENTITY + EN | ไทย SWITCHER              */}
+      {/* ================================================================= */}
+      <section className="ledger-surface flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-3">
+          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-accent-border bg-accent-subtle text-sm font-semibold text-accent">
             {currentCtx.user.displayName
               .split(' ')
               .map((p) => p[0])
               .slice(0, 2)
               .join('')}
           </span>
-          <div>
+          <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold text-ink-primary">
+              <h1 className="text-[18px] leading-6 font-semibold tracking-[-0.02em] text-ink">
                 {currentCtx.user.displayName}
-              </span>
+              </h1>
+              <BudgetStatusTag status={currentCtx.user.effectiveStatus ?? currentCtx.user.status} />
               <StatusTag
                 label={formatIdpProviderLabel(currentCtx.user.idpProvider)}
                 tone={
@@ -916,624 +1105,928 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
                       : 'cobalt'
                 }
               />
-              {whoami?.authenticated &&
-              whoami.authSource === 'iap' &&
-              whoami.user?.userId === currentCtx.user.userId ? (
-                <StatusTag label="Google IAP" tone="healthy" />
-              ) : null}
-              {whoami?.authenticated &&
-              whoami.authSource === 'session' &&
-              whoami.user?.userId === currentCtx.user.userId ? (
-                <StatusTag label="Session Auth" tone="healthy" />
-              ) : null}
-              <BudgetStatusTag status={currentCtx.user.status} />
             </div>
-            <p className="font-mono-tabular text-[11.5px] text-ink-muted">
+            <p className="mt-0.5 truncate font-mono-tabular text-[11.5px] text-ink-muted">
               {currentCtx.user.email} · {currentCtx.bu.name} / {currentCtx.team.name} ·{' '}
               {formatRoleLabel(currentCtx.user.role)}
-              {currentCtx.team.expiresAt
-                ? ` · Grant ends ${formatDateTime(currentCtx.team.expiresAt)}`
-                : ''}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
           {showDemoPersonaSelector && demoUsers.length > 0 ? (
-            <>
-              <label htmlFor="portal-persona-select" className="text-xs font-medium text-ink-muted">
-                Preview as:
-              </label>
-              <select
-                id="portal-persona-select"
-                data-testid="portal-persona-select"
-                value={selectedUserId}
-                onChange={(e) => setSelectedUserId(e.target.value)}
-                className="ledger-input w-56 py-1.5 text-xs"
-              >
-                {demoUsers.map((item) => (
-                  <option key={item.userId} value={item.userId}>
-                    {item.displayName} ({item.teamName})
-                  </option>
-                ))}
-              </select>
-            </>
+            <select
+              id="portal-persona-select"
+              data-testid="portal-persona-select"
+              aria-label="Preview persona"
+              value={selectedUserId}
+              onChange={(e) => setSelectedUserId(e.target.value)}
+              className="ledger-input h-8 w-52 py-1 text-xs"
+            >
+              {demoUsers.map((item) => (
+                <option key={item.userId} value={item.userId}>
+                  {item.displayName} ({item.teamName})
+                </option>
+              ))}
+            </select>
           ) : null}
+          <PortalLocaleToggle locale={locale} onChange={setLocale} />
         </div>
       </section>
 
-      {/* Connect Antigravity (Zero-Key-Exposure, Citizen-Safe Distribution Channels) */}
-      {zeroExposureEnabled ? (
-        <section
-          data-testid="portal-zero-exposure-connect"
-          className="ledger-surface space-y-5 p-5"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-3.5">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Laptop className="h-4 w-4 text-plot" strokeWidth={1.75} />
-                <h2 className="text-[15px] font-semibold text-ink">
-                  Connect Antigravity (Zero-Key-Exposure)
-                </h2>
-              </div>
-              <p className="mt-0.5 text-xs text-mid">
-                Zero-terminal hardware-bound DPoP enrollment — your personal config is backed up
-                automatically and zero static API keys ever touch disk.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <StatusTag label="ZERO STATIC KEY" tone="healthy" mono />
-              {isGovCitizenProfile ? (
-                <StatusTag label="CITIZEN PROFILE" tone="cobalt" mono />
+      {iapEnrollBanner}
+
+      {/* ================================================================= */}
+      {/* 2) QUOTA & GRANT STATUS STRIP FIRST                               */}
+      {/* ================================================================= */}
+      <section
+        aria-label={tp.quotaSectionTitle}
+        data-testid="portal-quota-strip"
+        className="ledger-surface overflow-hidden"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-paper px-5 py-3.5">
+          <div>
+            <h2 className="text-[14.5px] font-semibold text-ink">{tp.quotaSectionTitle}</h2>
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-mid">
+              <span
+                data-testid="portal-reset-date"
+                className="inline-flex items-center gap-1 font-mono-tabular"
+              >
+                <CalendarClock className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
+                {tp.resetsLabel} {resetInfo.dateLabel} ({resetInfo.timeZone})
+              </span>
+              {activeTopupUsd > 0 ? (
+                <span
+                  data-testid="portal-active-topup-badge"
+                  className="inline-flex items-center gap-1 rounded-md bg-positive-soft px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-positive"
+                >
+                  {tp.tempTopupPrefix} +{formatCurrency(activeTopupUsd, 2)}
+                  {topupExpiresAt
+                    ? ` · ${tp.topupExpiresPrefix} ${formatDateTime(topupExpiresAt)}`
+                    : ''}
+                </span>
+              ) : null}
+              {currentCtx.team.expiresAt ? (
+                <span
+                  data-testid="portal-grant-expiry"
+                  className="inline-flex items-center gap-1 rounded-md bg-accent-subtle px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-blue-5"
+                >
+                  {tp.grantEndsLabel} {formatDateTime(currentCtx.team.expiresAt)}
+                </span>
               ) : null}
             </div>
           </div>
 
-          {enabledConnectChannels.length === 0 ? (
-            <div
-              data-testid="portal-no-distribution-channels"
-              className="rounded-lg border border-line bg-paper px-4 py-5 text-center text-xs text-mid"
-            >
-              No self-serve client distribution channels are currently enabled by your administrator.
-              Contact IT if your workstation is provisioned via MDM.
+          <button
+            type="button"
+            id="portal-request-topup-btn"
+            data-testid="portal-request-topup-btn"
+            onClick={() => setTopUpTarget(defaultTopUpTarget)}
+            className="ledger-btn-secondary h-9 text-[12.5px]"
+          >
+            <PlusCircle className="size-3.5 text-plot" strokeWidth={1.75} />
+            {primaryTopUpBtnLabel}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4">
+          {/* My Daily Quota */}
+          <div className="border-b border-border p-4 md:border-r xl:border-b-0">
+            <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+              <span>{tp.myDailyQuota}</span>
+              <span className="font-mono-tabular text-ink-secondary">
+                {currentCtx.user.dailyLimitUsd === null
+                  ? copy.common.uncapped
+                  : currentCtx.user.dailyUtilizationPct !== null
+                    ? formatPercent(currentCtx.user.dailyUtilizationPct)
+                    : '—'}
+              </span>
             </div>
+            <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
+              {formatCurrency(currentCtx.user.dailySpendUsd, 2)}{' '}
+              <span className="text-xs font-normal text-ink-muted">
+                /{' '}
+                {currentCtx.user.dailyLimitUsd !== null
+                  ? formatCurrency(currentCtx.user.dailyLimitUsd, 0)
+                  : copy.common.uncapped}
+              </span>
+            </p>
+            <div className="mt-2.5">
+              {currentCtx.user.dailyLimitUsd === null ? (
+                <div className="h-2 w-full rounded-full bg-well" />
+              ) : (
+                <BudgetBar utilizationPct={currentCtx.user.dailyUtilizationPct ?? 0} compact />
+              )}
+            </div>
+          </div>
+
+          {/* My Monthly Quota */}
+          <div className="border-b border-border p-4 xl:border-r xl:border-b-0">
+            <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+              <span>{tp.myMonthlyQuota}</span>
+              <span className="font-mono-tabular text-ink-secondary">
+                {userMonthlyUncapped
+                  ? copy.common.uncapped
+                  : formatPercent(currentCtx.user.utilizationPct)}
+              </span>
+            </div>
+            <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
+              {formatCurrency(currentCtx.user.monthlySpendUsd, 2)}{' '}
+              <span className="text-xs font-normal text-ink-muted">
+                /{' '}
+                {userMonthlyUncapped
+                  ? copy.common.uncapped
+                  : formatCurrency(currentCtx.user.effectiveLimitUsd, 0)}
+              </span>
+            </p>
+            <div className="mt-2.5">
+              {userMonthlyUncapped ? (
+                <div className="h-2 w-full rounded-full bg-well" />
+              ) : (
+                <BudgetBar
+                  utilizationPct={currentCtx.user.utilizationPct}
+                  status={currentCtx.user.status}
+                  compact
+                />
+              )}
+            </div>
+          </div>
+
+          {/* Team Pool */}
+          <div className="border-b border-border p-4 md:border-r md:border-b-0">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+              <span className="truncate">
+                {tp.teamPool} ({currentCtx.team.name})
+              </span>
+              <span className="shrink-0 font-mono-tabular text-ink-secondary">
+                {teamMonthlyUncapped
+                  ? copy.common.uncapped
+                  : formatPercent(currentCtx.team.utilizationPct)}
+              </span>
+            </div>
+            <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
+              {formatCurrency(currentCtx.team.monthlySpendUsd, 2)}{' '}
+              <span className="text-xs font-normal text-ink-muted">
+                /{' '}
+                {teamMonthlyUncapped
+                  ? copy.common.uncapped
+                  : formatCurrency(currentCtx.team.effectiveLimitUsd, 0)}
+              </span>
+            </p>
+            <div className="mt-2.5">
+              {teamMonthlyUncapped ? (
+                <div className="h-2 w-full rounded-full bg-well" />
+              ) : (
+                <BudgetBar
+                  utilizationPct={currentCtx.team.utilizationPct}
+                  status={currentCtx.team.status}
+                  compact
+                />
+              )}
+            </div>
+            {!teamMonthlyUncapped ? (
+              <div className="mt-2 flex justify-end">
+                <button
+                  type="button"
+                  data-testid="portal-request-team-topup-btn"
+                  onClick={() =>
+                    setTopUpTarget({
+                      mode: 'request',
+                      scopeType: 'team',
+                      scopeId: currentCtx.team.teamId,
+                      scopeName: currentCtx.team.name,
+                      requesterUserId: currentCtx.user.userId,
+                      availableScopes: availableTopUpScopes,
+                    })
+                  }
+                  className="text-[11px] font-medium text-plot hover:underline"
+                >
+                  {tp.requestScopeLink}
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          {/* BU Pool */}
+          <div className="p-4">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+              <span className="truncate">
+                {tp.buPool} ({currentCtx.bu.name})
+              </span>
+              <span className="shrink-0 font-mono-tabular text-ink-secondary">
+                {buMonthlyUncapped
+                  ? copy.common.uncapped
+                  : formatPercent(currentCtx.bu.utilizationPct)}
+              </span>
+            </div>
+            <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
+              {formatCurrency(currentCtx.bu.monthlySpendUsd, 2)}{' '}
+              <span className="text-xs font-normal text-ink-muted">
+                /{' '}
+                {buMonthlyUncapped
+                  ? copy.common.uncapped
+                  : formatCurrency(currentCtx.bu.effectiveLimitUsd, 0)}
+              </span>
+            </p>
+            <div className="mt-2.5">
+              {buMonthlyUncapped ? (
+                <div className="h-2 w-full rounded-full bg-well" />
+              ) : (
+                <BudgetBar
+                  utilizationPct={currentCtx.bu.utilizationPct}
+                  status={currentCtx.bu.status}
+                  compact
+                />
+              )}
+            </div>
+            {!buMonthlyUncapped ? (
+              <div className="mt-2 flex justify-end">
+                <button
+                  type="button"
+                  data-testid="portal-request-bu-topup-btn"
+                  onClick={() =>
+                    setTopUpTarget({
+                      mode: 'request',
+                      scopeType: 'bu',
+                      scopeId: currentCtx.bu.buId,
+                      scopeName: currentCtx.bu.name,
+                      requesterUserId: currentCtx.user.userId,
+                      availableScopes: availableTopUpScopes,
+                    })
+                  }
+                  className="text-[11px] font-medium text-plot hover:underline"
+                >
+                  {tp.requestScopeLink}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </section>
+
+      {/* ================================================================= */}
+      {/* 3) SINGLE PRIMARY CONNECT CARD (COLLAPSIBLE FOR RETURNING USERS)  */}
+      {/* ================================================================= */}
+      {zeroExposureEnabled ? (
+        <section
+          data-testid="portal-zero-exposure-connect"
+          className="ledger-surface overflow-hidden"
+        >
+          {/* Returning-user calm 1-line summary bar when >= 1 active device is connected */}
+          {hasActiveDevices && !isConnectCardExpanded ? (
+            <button
+              type="button"
+              id="portal-connect-summary-toggle"
+              data-testid="portal-connect-summary-bar"
+              aria-expanded={false}
+              onClick={() => setConnectExpandedOverride(true)}
+              className="flex w-full flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors hover:bg-surface-hover"
+            >
+              <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-status-healthy" strokeWidth={1.75} />
+                <span className="font-semibold text-ink">
+                  {tp.connectedSummaryPrefix} {activeEnrolledDevices.length}{' '}
+                  {activeEnrolledDevices.length === 1
+                    ? tp.connectedDeviceSingular
+                    : tp.connectedDevicePlural}
+                </span>
+                <span className="text-muted">·</span>
+                <span className="font-medium text-plot">{tp.addAnotherDevice}</span>
+              </div>
+              <ChevronRight className="h-4 w-4 shrink-0 text-muted" strokeWidth={1.75} />
+            </button>
           ) : (
-            <div className="space-y-4">
-              {/* Admin-Enabled Distribution Channel Tabs */}
-              <div
-                role="tablist"
-                aria-label="Antigravity connection channels"
-                data-testid="portal-connect-channel-tabs"
-                className="flex flex-wrap gap-1.5 rounded-lg border border-line bg-paper p-1"
-              >
-                {enabledConnectChannels.map((channel) => {
-                  const isActive = activeConnectChannel === channel;
-                  const isPrimary = resolvedPrimaryChannel === channel;
-                  const meta =
-                    channel === 'ide_extension'
-                      ? {
-                          label: 'Antigravity IDE Extension',
-                          badge: isPrimary ? 'Recommended' : null,
-                          icon: Puzzle,
-                        }
-                      : channel === 'desktop_installer'
-                        ? {
-                            label: 'Desktop Installer (IDE + CLI)',
-                            badge: isPrimary ? 'Primary' : null,
-                            icon: Download,
-                          }
-                        : channel === 'browser_workspace'
-                          ? {
-                              label: 'Browser Cloud Workspace',
-                              badge: isPrimary ? 'Primary' : 'Zero Install',
-                              icon: Cloud,
-                            }
-                          : {
-                              label: 'Shell Script (Dev Lab Only)',
-                              badge: 'Internal Only',
-                              icon: Terminal,
-                            };
-                  const Icon = meta.icon;
-                  return (
+            <div className="space-y-5 p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-3.5">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Laptop className="h-4 w-4 text-plot" strokeWidth={1.75} />
+                    <h2 className="text-[15px] font-semibold text-ink">{tp.connectCardTitle}</h2>
+                  </div>
+                  <p className="mt-0.5 text-xs text-mid">{tp.connectCardSubtitle}</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusTag label={tp.connectZeroKeyTag} tone="healthy" mono />
+                  {isGovCitizenProfile ? (
+                    <StatusTag label={tp.connectCitizenTag} tone="cobalt" mono />
+                  ) : null}
+                  {hasActiveDevices ? (
                     <button
-                      key={channel}
                       type="button"
-                      id={`portal-channel-tab-${channel}`}
-                      data-testid={`portal-channel-tab-${channel}`}
-                      role="tab"
-                      aria-selected={isActive}
-                      onClick={() => {
-                        setActiveConnectChannel(channel);
-                        setUserSelectedChannel(true);
-                      }}
-                      className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                        isActive
-                          ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                          : 'text-mid hover:text-ink'
-                      }`}
+                      data-testid="portal-connect-collapse-btn"
+                      onClick={() => setConnectExpandedOverride(false)}
+                      className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
                     >
-                      <Icon
-                        className={`h-3.5 w-3.5 ${
-                          channel === 'pipe_to_shell'
-                            ? 'text-status-alert'
-                            : isActive
-                              ? 'text-plot'
-                              : 'text-muted'
-                        }`}
-                        strokeWidth={1.75}
-                      />
-                      <span>{meta.label}</span>
-                      {meta.badge ? (
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                            channel === 'pipe_to_shell'
-                              ? 'bg-status-alert-bg text-status-alert'
-                              : 'bg-accent-subtle text-blue-5'
-                          }`}
-                        >
-                          {meta.badge}
-                        </span>
-                      ) : null}
+                      {tp.hideSetup}
                     </button>
-                  );
-                })}
+                  ) : null}
+                </div>
               </div>
 
-              {bootstrapError ? (
-                <div className="rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked">
-                  {bootstrapError}
-                </div>
-              ) : null}
-
-              {/* TAB 1: Antigravity IDE Extension (Zero-Terminal, Recommended) */}
-              {activeConnectChannel === 'ide_extension' ? (
+              {enabledConnectChannels.length === 0 ? (
                 <div
-                  data-testid="portal-channel-panel-ide_extension"
-                  className="space-y-4 rounded-xl border border-line bg-paper p-4"
+                  data-testid="portal-no-distribution-channels"
+                  className="rounded-lg border border-line bg-paper px-4 py-5 text-center text-xs text-mid"
                 >
-                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                    {/* Step 1: Install Extension */}
-                    <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
-                      <div className="space-y-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
-                            Step 1 · Install Extension
-                          </span>
-                          {vsixArtifact?.available ? (
-                            <StatusTag
-                              label={`VSIX READY · ${formatArtifactBytes(vsixArtifact.sizeBytes)}`}
-                              tone="healthy"
-                              mono
-                            />
-                          ) : null}
-                        </div>
-                        <p className="text-xs leading-relaxed text-mid">
-                          {extensionMarketplaceUrl
-                            ? 'Install the official Antigravity Connect extension from Open VSX Marketplace, or download the verified offline .vsix package.'
-                            : 'Download the verified agy-connect.vsix extension package and install it directly inside Antigravity IDE.'}
-                        </p>
-
-                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                          {extensionMarketplaceUrl ? (
-                            <>
-                              <a
-                                href={extensionMarketplaceUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                data-testid="btn-open-vsx-marketplace"
-                                className="ledger-btn-primary text-xs"
-                              >
-                                <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                Install from Open VSX
-                              </a>
-                              <a
-                                href={vsixDownloadUrl}
-                                download="agy-connect.vsix"
-                                data-testid="btn-download-vsix"
-                                className="ledger-btn-secondary text-xs"
-                              >
-                                <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                Download .vsix
-                              </a>
-                            </>
-                          ) : (
-                            <a
-                              href={vsixDownloadUrl}
-                              download="agy-connect.vsix"
-                              data-testid="btn-download-vsix"
-                              className="ledger-btn-primary text-xs"
-                            >
-                              <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
-                              Download agy-connect.vsix
-                            </a>
-                          )}
-                        </div>
-
-                        {!extensionMarketplaceUrl ? (
-                          <ol className="list-decimal space-y-1 pl-4 text-[11.5px] leading-relaxed text-mid">
-                            <li>
-                              Open Antigravity IDE → <strong className="text-ink">Extensions</strong>{' '}
-                              (<code className="font-mono-tabular text-ink">⇧⌘X</code> /{' '}
-                              <code className="font-mono-tabular text-ink">Ctrl+Shift+X</code>).
-                            </li>
-                            <li>
-                              Click <code className="font-mono-tabular text-ink">...</code> →{' '}
-                              <strong className="text-ink">Install from VSIX…</strong> and select{' '}
-                              <code className="font-mono-tabular text-ink">agy-connect.vsix</code>.
-                            </li>
-                          </ol>
-                        ) : null}
-                      </div>
-
-                      {/* Verified SHA-256 Checksum */}
-                      {vsixArtifact?.sha256 ? (
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-paper px-2.5 py-2 text-[11px]">
-                          <span className="truncate font-mono-tabular text-muted" title={vsixArtifact.sha256}>
-                            SHA-256: <strong className="text-ink">{vsixArtifact.sha256.slice(0, 16)}…</strong>
-                          </span>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const sha = vsixArtifact?.sha256;
-                                if (!sha) return;
-                                void navigator.clipboard.writeText(sha);
-                                setCopiedShaId('vsix');
-                                window.setTimeout(() => setCopiedShaId(null), 1600);
-                              }}
-                              className="inline-flex items-center gap-1 rounded border border-line bg-card px-1.5 py-0.5 font-medium text-mid hover:text-ink"
-                            >
-                              {copiedShaId === 'vsix' ? (
-                                <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
-                              ) : (
-                                <Copy className="h-3 w-3" strokeWidth={1.75} />
-                              )}
-                              {copiedShaId === 'vsix' ? 'Copied' : 'Copy SHA-256'}
-                            </button>
-                            <a
-                              href={checksumsUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="font-mono-tabular text-[10.5px] text-plot hover:underline"
-                            >
-                              checksums.txt
-                            </a>
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
-
-                    {/* Step 2: 1-Click Connect Antigravity IDE */}
-                    <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
-                      <div className="space-y-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
-                            Step 2 · 1-Click Connect
-                          </span>
-                          <StatusTag label="5-MIN SINGLE-USE CODE" tone="cobalt" mono />
-                        </div>
-                        <p className="text-xs leading-relaxed text-mid">
-                          Mints a single-use enrollment code and launches{' '}
-                          <code className="font-mono-tabular text-ink">
-                            antigravity://{extensionPublisherId}/enroll
-                          </code>{' '}
-                          to bind a Keychain P-256 key inside Antigravity IDE automatically.
-                        </p>
-
-                        <button
-                          type="button"
-                          id="btn-connect-ide-1click"
-                          data-testid="btn-connect-ide-1click"
-                          disabled={
-                            bootstrappingTarget !== null || currentCtx.user.userStatus !== 'active'
-                          }
-                          onClick={() => void handleOneClickConnect('ide')}
-                          className="ledger-btn-primary w-full py-2.5 text-xs"
-                        >
-                          <Zap className="h-3.5 w-3.5" strokeWidth={1.75} />
-                          {bootstrappingTarget === 'ide'
-                            ? 'Minting Single-Use Enrollment Link…'
-                            : 'Connect Antigravity IDE (1-Click)'}
-                        </button>
-
-                        {/* Calm Fallback Panel when Browser Popup is Blocked */}
-                        {selfBootstrap && selfBootstrap.target === 'ide' ? (
-                          <div
-                            data-testid="portal-bootstrap-fallback-ide"
-                            className="space-y-2 rounded-lg border border-accent-border bg-accent-subtle/45 p-3 text-[11.5px]"
-                          >
-                            <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <span className="font-semibold text-ink">
-                                Didn&apos;t open automatically?
-                              </span>
-                              <span className="font-mono-tabular text-[10.5px] text-mid">
-                                Expires {formatDateTime(selfBootstrap.data.expiresAt)}
-                              </span>
-                            </div>
-                            <p className="text-mid">
-                              Copy this temporary code into Antigravity IDE&apos;s{' '}
-                              <strong className="text-ink">AI Grant → Paste Enrollment Code</strong>{' '}
-                              prompt, or click launch again:
-                            </p>
-                            <div className="flex items-center gap-1.5">
-                              <code className="flex-1 truncate rounded border border-line bg-card px-2 py-1 font-mono-tabular text-[11px] font-semibold text-ink">
-                                {selfBootstrap.data.bootstrapCode}
-                              </code>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const code = selfBootstrap?.data.bootstrapCode;
-                                  if (!code) return;
-                                  void navigator.clipboard.writeText(code);
-                                  setCopiedBootstrapCode(true);
-                                  window.setTimeout(() => setCopiedBootstrapCode(false), 1800);
-                                }}
-                                className="ledger-btn-secondary px-2 py-1 text-[11px]"
-                              >
-                                {copiedBootstrapCode ? (
-                                  <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
-                                ) : (
-                                  <Copy className="h-3 w-3" strokeWidth={1.75} />
-                                )}
-                                {copiedBootstrapCode ? 'Copied' : 'Copy Code'}
-                              </button>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-3 pt-0.5">
-                              <a
-                                href={selfBootstrap.data.deepLinks.antigravityIde}
-                                className="inline-flex items-center gap-1 font-medium text-plot hover:underline"
-                              >
-                                <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
-                                Launch antigravity:// again
-                              </a>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const link = selfBootstrap?.data.deepLinks.antigravityIde;
-                                  if (!link) return;
-                                  void navigator.clipboard.writeText(link);
-                                  setCopiedDeepLink(true);
-                                  window.setTimeout(() => setCopiedDeepLink(false), 1800);
-                                }}
-                                className="text-mid hover:text-ink"
-                              >
-                                {copiedDeepLink ? 'Deep link copied' : 'Copy deep link URL'}
-                              </button>
-                            </div>
-                          </div>
-                        ) : null}
-                      </div>
-
-                      <p className="border-t border-line pt-2.5 text-[11.5px] text-mid">
-                        <strong className="font-semibold text-ink">Clean Revert:</strong> Click{' '}
-                        <strong className="text-ink">AI Grant</strong> in Antigravity IDE&apos;s
-                        bottom status bar →{' '}
-                        <strong className="text-ink">Disconnect &amp; Restore Original Config</strong>.
-                      </p>
-                    </div>
-                  </div>
+                  {tp.noChannelsEnabled}
                 </div>
-              ) : null}
-
-              {/* TAB 2: Signed Desktop Installer (OS-Aware, IDE + CLI) */}
-              {activeConnectChannel === 'desktop_installer' ? (
-                <div
-                  data-testid="portal-channel-panel-desktop_installer"
-                  className="space-y-4 rounded-xl border border-line bg-paper p-4"
-                >
-                  {/* OS Switcher */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div
-                      role="tablist"
-                      aria-label="Desktop installer operating system"
-                      className="inline-flex flex-wrap rounded-md border border-line bg-card p-0.5"
-                    >
-                      {(
-                        [
-                          { id: 'macos' as DesktopOsTab, label: 'macOS' },
-                          { id: 'windows' as DesktopOsTab, label: 'Windows' },
-                          { id: 'linux' as DesktopOsTab, label: 'Linux' },
-                          { id: 'jetbrains' as DesktopOsTab, label: 'JetBrains / Zed' },
-                        ] as const
-                      ).map((tab) => (
+              ) : (
+                <div className="space-y-4">
+                  {/* Admin-Enabled Distribution Channel Tabs */}
+                  <div
+                    role="tablist"
+                    aria-label={tp.connectCardTitle}
+                    data-testid="portal-connect-channel-tabs"
+                    className="flex flex-wrap gap-1.5 rounded-lg border border-line bg-paper p-1"
+                  >
+                    {enabledConnectChannels.map((channel) => {
+                      const isActive = activeConnectChannel === channel;
+                      const isPrimary = resolvedPrimaryChannel === channel;
+                      const meta =
+                        channel === 'ide_extension'
+                          ? {
+                              label: tp.channelIdeExtension,
+                              badge: isPrimary ? tp.badgeRecommended : null,
+                              icon: Puzzle,
+                            }
+                          : channel === 'desktop_installer'
+                            ? {
+                                label: tp.channelDesktopInstaller,
+                                badge: isPrimary ? tp.badgePrimary : null,
+                                icon: Download,
+                              }
+                            : channel === 'browser_workspace'
+                              ? {
+                                  label: tp.channelBrowserWorkspace,
+                                  badge: isPrimary ? tp.badgePrimary : tp.badgeZeroInstall,
+                                  icon: Cloud,
+                                }
+                              : {
+                                  label: tp.channelShellScript,
+                                  badge: tp.badgeInternalOnly,
+                                  icon: Terminal,
+                                };
+                      const Icon = meta.icon;
+                      return (
                         <button
-                          key={tab.id}
+                          key={channel}
                           type="button"
-                          id={`portal-desktop-os-${tab.id}`}
-                          data-testid={`portal-desktop-os-${tab.id}`}
+                          id={`portal-channel-tab-${channel}`}
+                          data-testid={`portal-channel-tab-${channel}`}
                           role="tab"
-                          aria-selected={desktopOs === tab.id}
-                          onClick={() => setDesktopOs(tab.id)}
-                          className={`rounded px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-                            desktopOs === tab.id
-                              ? 'bg-well text-ink'
+                          aria-selected={isActive}
+                          onClick={() => {
+                            setActiveConnectChannel(channel);
+                            setUserSelectedChannel(true);
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                            isActive
+                              ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                               : 'text-mid hover:text-ink'
                           }`}
                         >
-                          {tab.label}
+                          <Icon
+                            className={`h-3.5 w-3.5 ${
+                              channel === 'pipe_to_shell'
+                                ? 'text-status-alert'
+                                : isActive
+                                  ? 'text-plot'
+                                  : 'text-muted'
+                            }`}
+                            strokeWidth={1.75}
+                          />
+                          <span>{meta.label}</span>
+                          {meta.badge ? (
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                channel === 'pipe_to_shell'
+                                  ? 'bg-status-alert-bg text-status-alert'
+                                  : 'bg-accent-subtle text-blue-5'
+                              }`}
+                            >
+                              {meta.badge}
+                            </span>
+                          ) : null}
                         </button>
-                      ))}
-                    </div>
-
-                    <a
-                      href={checksumsUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="font-mono-tabular text-[11px] text-plot hover:underline"
-                    >
-                      View SHA-256 checksums.txt
-                    </a>
+                      );
+                    })}
                   </div>
 
-                  {desktopOs === 'jetbrains' ? (
-                    <div className="space-y-3 rounded-lg border border-line bg-card p-4">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <h3 className="text-xs font-semibold text-ink">
-                            JetBrains IDEs &amp; Zed (ACP Local Broker)
-                          </h3>
-                          <p className="mt-0.5 text-[11.5px] text-mid">
-                            First install and connect via macOS, Windows, or Linux above so{' '}
-                            <code className="font-mono-tabular text-ink">agy-connect</code> runs on{' '}
-                            <code className="font-mono-tabular text-ink">127.0.0.1:8787</code>,
-                            then add these Agent Server environment variables:
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          id="btn-copy-jetbrains-env"
-                          data-testid="btn-copy-jetbrains-env"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(jetBrainsEnvSnippet);
-                            setCopiedJetBrainsCmd(true);
-                            window.setTimeout(() => setCopiedJetBrainsCmd(false), 1800);
-                          }}
-                          className="ledger-btn-secondary px-2.5 py-1 text-xs"
-                        >
-                          {copiedJetBrainsCmd ? (
-                            <Check className="h-3.5 w-3.5 text-positive" strokeWidth={1.75} />
-                          ) : (
-                            <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
-                          )}
-                          {copiedJetBrainsCmd ? 'Copied' : 'Copy Env Vars'}
-                        </button>
-                      </div>
-
-                      <pre
-                        data-testid="portal-jetbrains-snippet"
-                        className="overflow-x-auto rounded-lg border border-line bg-paper px-3.5 py-3 font-mono-tabular text-[12px] leading-relaxed text-ink"
-                      >
-                        {jetBrainsEnvSnippet}
-                      </pre>
+                  {bootstrapError ? (
+                    <div className="rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked">
+                      {bootstrapError}
                     </div>
-                  ) : (
-                    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                      {/* Step 1: Download Signed Package or Verified Binary */}
-                      <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
-                        <div className="space-y-3">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
-                              Step 1 · Install Desktop Helper
-                            </span>
-                            <StatusTag
-                              label={
-                                desktopInstallersForOs.length > 0
-                                  ? 'SIGNED PACKAGE READY'
-                                  : 'VERIFIED BINARY'
-                              }
-                              tone={desktopInstallersForOs.length > 0 ? 'healthy' : 'cobalt'}
-                              mono
-                            />
+                  ) : null}
+
+                  {/* TAB 1: Antigravity IDE Extension (Zero-Terminal, Recommended) */}
+                  {activeConnectChannel === 'ide_extension' ? (
+                    <div
+                      data-testid="portal-channel-panel-ide_extension"
+                      className="space-y-4 rounded-xl border border-line bg-paper p-4"
+                    >
+                      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                        {/* Step 1: Install Extension */}
+                        <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                          <div className="space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                                {tp.step1InstallExtension}
+                              </span>
+                              {vsixArtifact?.available ? (
+                                <StatusTag
+                                  label={`${tp.vsixReadyTag} · ${formatArtifactBytes(vsixArtifact.sizeBytes)}`}
+                                  tone="healthy"
+                                  mono
+                                />
+                              ) : null}
+                            </div>
+                            <p className="text-xs leading-relaxed text-mid">
+                              {extensionMarketplaceUrl ? tp.ideMarketplaceDesc : tp.ideOfflineDesc}
+                            </p>
+
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              {extensionMarketplaceUrl ? (
+                                <>
+                                  <a
+                                    href={extensionMarketplaceUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    data-testid="btn-open-vsx-marketplace"
+                                    className="ledger-btn-primary text-xs"
+                                  >
+                                    <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                    {tp.btnInstallOpenVsx}
+                                  </a>
+                                  <a
+                                    href={vsixDownloadUrl}
+                                    download="agy-connect.vsix"
+                                    data-testid="btn-download-vsix"
+                                    className="ledger-btn-secondary text-xs"
+                                  >
+                                    <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                    {tp.btnDownloadVsix}
+                                  </a>
+                                </>
+                              ) : (
+                                <a
+                                  href={vsixDownloadUrl}
+                                  download="agy-connect.vsix"
+                                  data-testid="btn-download-vsix"
+                                  className="ledger-btn-primary text-xs"
+                                >
+                                  <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                  {tp.btnDownloadFullVsix}
+                                </a>
+                              )}
+                            </div>
+
+                            {!extensionMarketplaceUrl ? (
+                              <ol className="list-decimal space-y-1 pl-4 text-[11.5px] leading-relaxed text-mid">
+                                <li>
+                                  {tp.vsixStep1} (
+                                  <code className="font-mono-tabular text-ink">⇧⌘X</code> /{' '}
+                                  <code className="font-mono-tabular text-ink">Ctrl+Shift+X</code>).
+                                </li>
+                                <li>
+                                  {tp.vsixStep2Prefix}{' '}
+                                  <code className="font-mono-tabular text-ink">...</code>{' '}
+                                  {tp.vsixStep2Middle}{' '}
+                                  <code className="font-mono-tabular text-ink">
+                                    agy-connect.vsix
+                                  </code>
+                                  .
+                                </li>
+                              </ol>
+                            ) : null}
                           </div>
 
-                          {desktopInstallersForOs.length > 0 ? (
-                            <div className="space-y-2.5">
-                              <p className="text-xs leading-relaxed text-mid">
-                                Download and double-click the signed native installer. It registers{' '}
-                                <code className="font-mono-tabular text-ink">agy-connect://</code>{' '}
-                                and configures Antigravity App, VS Code, and CLI without touching a
-                                terminal.
-                              </p>
-                              <div className="space-y-2">
-                                {desktopInstallersForOs.map((art) => (
-                                  <div
-                                    key={art.id}
-                                    className="space-y-1.5 rounded-lg border border-line bg-paper p-2.5"
-                                  >
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
-                                      <a
-                                        href={art.downloadUrl}
-                                        download={art.filename}
-                                        data-testid={`btn-download-pkg-${art.id}`}
-                                        className="ledger-btn-primary py-1.5 text-xs"
-                                      >
-                                        <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                        {formatDesktopArtifactLabel(art)}
-                                        {art.sizeBytes ? (
-                                          <span className="font-mono-tabular text-[10.5px] opacity-85">
-                                            ({formatArtifactBytes(art.sizeBytes)})
-                                          </span>
-                                        ) : null}
-                                      </a>
-                                      {art.sha256 ? (
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            if (!art.sha256) return;
-                                            void navigator.clipboard.writeText(art.sha256);
-                                            setCopiedShaId(art.id);
-                                            window.setTimeout(() => setCopiedShaId(null), 1600);
-                                          }}
-                                          className="inline-flex items-center gap-1 rounded border border-line bg-card px-2 py-1 text-[10.5px] font-medium text-mid hover:text-ink"
-                                        >
-                                          {copiedShaId === art.id ? (
-                                            <Check
-                                              className="h-3 w-3 text-positive"
-                                              strokeWidth={1.75}
-                                            />
-                                          ) : (
-                                            <Copy className="h-3 w-3" strokeWidth={1.75} />
-                                          )}
-                                          {copiedShaId === art.id ? 'Copied' : 'Copy SHA-256'}
-                                        </button>
-                                      ) : null}
-                                    </div>
-                                    {art.sha256 ? (
-                                      <p className="truncate font-mono-tabular text-[10.5px] text-muted">
-                                        SHA-256: {art.sha256}
-                                      </p>
-                                    ) : null}
-                                  </div>
-                                ))}
+                          {vsixArtifact?.sha256 ? (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-paper px-2.5 py-2 text-[11px]">
+                              <span
+                                className="truncate font-mono-tabular text-muted"
+                                title={vsixArtifact.sha256}
+                              >
+                                SHA-256:{' '}
+                                <strong className="text-ink">
+                                  {vsixArtifact.sha256.slice(0, 16)}…
+                                </strong>
+                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const sha = vsixArtifact?.sha256;
+                                    if (!sha) return;
+                                    void navigator.clipboard.writeText(sha);
+                                    setCopiedShaId('vsix');
+                                    window.setTimeout(() => setCopiedShaId(null), 1600);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-line bg-card px-1.5 py-0.5 font-medium text-mid hover:text-ink"
+                                >
+                                  {copiedShaId === 'vsix' ? (
+                                    <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                                  ) : (
+                                    <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                  )}
+                                  {copiedShaId === 'vsix' ? copy.common.copied : tp.copySha256}
+                                </button>
+                                <a
+                                  href={checksumsUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="font-mono-tabular text-[10.5px] text-plot hover:underline"
+                                >
+                                  checksums.txt
+                                </a>
                               </div>
                             </div>
-                          ) : (
-                            <div className="space-y-2.5">
-                              <p className="text-xs leading-relaxed text-mid">
-                                {desktopOs === 'macos'
-                                  ? 'Signed macOS .pkg installers and Homebrew casks are published by multi-OS Release CI. Download the SHA-256 verified standalone agy-connect binary below (zero shell scripts):'
-                                  : desktopOs === 'windows'
-                                    ? 'Signed Windows .msi installers and winget packages are published by multi-OS Release CI. Download the SHA-256 verified standalone agy-connect.exe binary below (zero PowerShell scripts):'
-                                    : 'Signed .deb and .rpm packages are published by Release CI. Download the SHA-256 verified standalone agy-connect binary below (zero shell scripts):'}
-                              </p>
+                          ) : null}
+                        </div>
 
-                              {desktopBinariesForOs.length > 0 ? (
-                                <div className="space-y-2">
-                                  {desktopBinariesForOs.map((bin) => (
-                                    <div
-                                      key={bin.id}
-                                      className="space-y-1.5 rounded-lg border border-line bg-paper p-2.5"
-                                    >
-                                      <div className="flex flex-wrap items-center justify-between gap-2">
-                                        <a
-                                          href={bin.downloadUrl}
-                                          download={bin.filename}
-                                          data-testid={`btn-download-bin-${bin.id}`}
-                                          className="ledger-btn-secondary py-1.5 text-xs"
-                                        >
-                                          <Download
-                                            className="h-3.5 w-3.5 text-plot"
-                                            strokeWidth={1.75}
-                                          />
-                                          {formatDesktopArtifactLabel(bin)}
-                                          {bin.sizeBytes ? (
-                                            <span className="font-mono-tabular text-[10.5px] text-muted">
-                                              · {formatArtifactBytes(bin.sizeBytes)}
-                                            </span>
+                        {/* Step 2: 1-Click Connect Antigravity IDE */}
+                        <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                          <div className="space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                                {tp.step2OneClickConnect}
+                              </span>
+                              <StatusTag label={tp.singleUseCodeTag} tone="cobalt" mono />
+                            </div>
+                            <p className="text-xs leading-relaxed text-mid">{tp.ideConnectDesc}</p>
+
+                            <button
+                              type="button"
+                              id="btn-connect-ide-1click"
+                              data-testid="btn-connect-ide-1click"
+                              disabled={
+                                bootstrappingTarget !== null ||
+                                currentCtx.user.userStatus !== 'active'
+                              }
+                              onClick={() => void handleOneClickConnect('ide', true)}
+                              className="ledger-btn-primary w-full py-2.5 text-xs"
+                            >
+                              <Zap className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              {bootstrappingTarget === 'ide' ? tp.btnMintingLink : tp.btnConnectIde}
+                            </button>
+
+                            {/* EUX-02: Complete IDE Extension Manual Fallback */}
+                            {selfBootstrap && selfBootstrap.target === 'ide' ? (
+                              <div
+                                data-testid="portal-bootstrap-fallback-ide"
+                                className="space-y-2.5 rounded-lg border border-accent-border bg-accent-subtle/45 p-3 text-[11.5px]"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                  <span className="font-semibold text-ink">
+                                    {tp.fallbackHeading}
+                                  </span>
+                                  <span className="font-mono-tabular text-[10.5px] text-mid">
+                                    {copy.common.expires}{' '}
+                                    {formatDateTime(selfBootstrap.data.expiresAt)}
+                                  </span>
+                                </div>
+                                <p className="text-mid">{tp.ideFallbackDesc}</p>
+                                <div className="rounded border border-line bg-card px-2.5 py-1.5 font-mono-tabular text-[11px] font-semibold text-ink">
+                                  {tp.ideFallbackCommandName}
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  <code
+                                    data-testid="portal-ide-fallback-deeplink"
+                                    className="flex-1 truncate rounded border border-line bg-card px-2 py-1 font-mono-tabular text-[11px] text-ink"
+                                  >
+                                    {selfBootstrap.data.deepLinks.antigravityIde}
+                                  </code>
+                                  <button
+                                    type="button"
+                                    data-testid="btn-copy-ide-deeplink"
+                                    onClick={() => {
+                                      const link = selfBootstrap?.data.deepLinks.antigravityIde;
+                                      if (!link) return;
+                                      void navigator.clipboard.writeText(link);
+                                      setCopiedDeepLink(true);
+                                      window.setTimeout(() => setCopiedDeepLink(false), 1800);
+                                    }}
+                                    className="ledger-btn-secondary shrink-0 px-2 py-1 text-[11px]"
+                                  >
+                                    {copiedDeepLink ? (
+                                      <Check
+                                        className="h-3 w-3 text-positive"
+                                        strokeWidth={1.75}
+                                      />
+                                    ) : (
+                                      <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                    )}
+                                    {copiedDeepLink ? tp.deepLinkCopied : tp.btnCopyDeepLink}
+                                  </button>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                  <a
+                                    href={selfBootstrap.data.deepLinks.antigravityIde}
+                                    className="ledger-btn-secondary px-2.5 py-1 text-[11px]"
+                                  >
+                                    <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+                                    {tp.btnLaunchAntigravityAgain}
+                                  </a>
+                                  <a
+                                    href={ideVsCodeDeepLink}
+                                    data-testid="btn-open-vscode-deeplink"
+                                    className="ledger-btn-secondary px-2.5 py-1 text-[11px]"
+                                  >
+                                    <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+                                    {tp.btnLaunchVsCode}
+                                  </a>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const code = selfBootstrap?.data.bootstrapCode;
+                                      if (!code) return;
+                                      void navigator.clipboard.writeText(code);
+                                      setCopiedBootstrapCode(true);
+                                      window.setTimeout(() => setCopiedBootstrapCode(false), 1800);
+                                    }}
+                                    className="text-[11px] font-medium text-mid hover:text-ink"
+                                  >
+                                    {copiedBootstrapCode ? copy.common.copied : tp.btnCopyCode}
+                                  </button>
+                                </div>
+                              </div>
+                            ) : null}
+                          </div>
+
+                          <p className="border-t border-line pt-2.5 text-[11.5px] text-mid">
+                            <strong className="font-semibold text-ink">
+                              {tp.revertToggleTitle}:
+                            </strong>{' '}
+                            {tp.revertIdeDesc}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {/* TAB 2: Desktop Installer / Local Security Helper (OS-Aware) */}
+                  {activeConnectChannel === 'desktop_installer' ? (
+                    <div
+                      data-testid="portal-channel-panel-desktop_installer"
+                      className="space-y-4 rounded-xl border border-line bg-paper p-4"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div
+                          role="tablist"
+                          aria-label="Desktop operating system"
+                          className="inline-flex flex-wrap rounded-md border border-line bg-card p-0.5"
+                        >
+                          {(
+                            [
+                              { id: 'macos' as DesktopOsTab, label: 'macOS' },
+                              { id: 'windows' as DesktopOsTab, label: 'Windows' },
+                              { id: 'linux' as DesktopOsTab, label: 'Linux' },
+                              { id: 'jetbrains' as DesktopOsTab, label: 'JetBrains / Zed' },
+                            ] as const
+                          ).map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              id={`portal-desktop-os-${tab.id}`}
+                              data-testid={`portal-desktop-os-${tab.id}`}
+                              role="tab"
+                              aria-selected={desktopOs === tab.id}
+                              onClick={() => setDesktopOs(tab.id)}
+                              className={`rounded px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                                desktopOs === tab.id
+                                  ? 'bg-well text-ink'
+                                  : 'text-mid hover:text-ink'
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        <a
+                          href={checksumsUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-mono-tabular text-[11px] text-plot hover:underline"
+                        >
+                          checksums.txt
+                        </a>
+                      </div>
+
+                      {/* EUX-02: JetBrains / Zed uses `agy-connect env --format jetbrains` */}
+                      {desktopOs === 'jetbrains' ? (
+                        <div className="space-y-3 rounded-lg border border-line bg-card p-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <h3 className="text-xs font-semibold text-ink">
+                                {tp.jetbrainsTitle}
+                              </h3>
+                              <p className="mt-0.5 text-[11.5px] text-mid">{tp.jetbrainsDesc}</p>
+                            </div>
+                            <button
+                              type="button"
+                              id="btn-copy-jetbrains-env"
+                              data-testid="btn-copy-jetbrains-env"
+                              onClick={() => {
+                                void navigator.clipboard.writeText(jetBrainsEnvCommand);
+                                setCopiedJetBrainsCmd(true);
+                                window.setTimeout(() => setCopiedJetBrainsCmd(false), 1800);
+                              }}
+                              className="ledger-btn-secondary px-2.5 py-1 text-xs"
+                            >
+                              {copiedJetBrainsCmd ? (
+                                <Check className="h-3.5 w-3.5 text-positive" strokeWidth={1.75} />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              )}
+                              {copiedJetBrainsCmd ? copy.common.copied : tp.btnCopyEnvCmd}
+                            </button>
+                          </div>
+
+                          <pre
+                            data-testid="portal-jetbrains-snippet"
+                            className="overflow-x-auto rounded-lg border border-line bg-paper px-3.5 py-3 font-mono-tabular text-[12px] font-semibold text-ink"
+                          >
+                            {jetBrainsEnvCommand}
+                          </pre>
+
+                          <p className="text-[11.5px] leading-relaxed text-mid">
+                            {tp.jetbrainsHint}
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                          {/* Step 1: Signed Package OR Raw Binary + 2-Line Setup (EUX-01) */}
+                          <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                            <div className="space-y-3">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                                  {tp.step1InstallHelper}
+                                </span>
+                                <StatusTag
+                                  label={
+                                    hasNativeDesktopInstaller
+                                      ? tp.signedPackageReady
+                                      : tp.verifiedBinaryTag
+                                  }
+                                  tone={hasNativeDesktopInstaller ? 'healthy' : 'cobalt'}
+                                  mono
+                                />
+                              </div>
+
+                              {hasNativeDesktopInstaller ? (
+                                <div className="space-y-2.5">
+                                  <p className="text-xs leading-relaxed text-mid">
+                                    {tp.desktopInstallerDesc}
+                                  </p>
+                                  <div className="space-y-2">
+                                    {desktopInstallersForOs.map((art) => (
+                                      <div
+                                        key={art.id}
+                                        className="space-y-1.5 rounded-lg border border-line bg-paper p-2.5"
+                                      >
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <a
+                                            href={art.downloadUrl}
+                                            download={art.filename}
+                                            data-testid={`btn-download-pkg-${art.id}`}
+                                            className="ledger-btn-primary py-1.5 text-xs"
+                                          >
+                                            <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                            {formatDesktopArtifactLabel(art)}
+                                            {art.sizeBytes ? (
+                                              <span className="font-mono-tabular text-[10.5px] opacity-85">
+                                                ({formatArtifactBytes(art.sizeBytes)})
+                                              </span>
+                                            ) : null}
+                                          </a>
+                                          {art.sha256 ? (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                if (!art.sha256) return;
+                                                void navigator.clipboard.writeText(art.sha256);
+                                                setCopiedShaId(art.id);
+                                                window.setTimeout(() => setCopiedShaId(null), 1600);
+                                              }}
+                                              className="inline-flex items-center gap-1 rounded border border-line bg-card px-2 py-1 text-[10.5px] font-medium text-mid hover:text-ink"
+                                            >
+                                              {copiedShaId === art.id ? (
+                                                <Check
+                                                  className="h-3 w-3 text-positive"
+                                                  strokeWidth={1.75}
+                                                />
+                                              ) : (
+                                                <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                              )}
+                                              {copiedShaId === art.id
+                                                ? copy.common.copied
+                                                : tp.copySha256}
+                                            </button>
                                           ) : null}
-                                        </a>
-                                        {bin.sha256 ? (
+                                        </div>
+                                        {art.sha256 ? (
+                                          <p className="truncate font-mono-tabular text-[10.5px] text-muted">
+                                            SHA-256: {art.sha256}
+                                          </p>
+                                        ) : null}
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div className="space-y-3">
+                                  <p className="text-xs leading-relaxed text-mid">
+                                    {tp.desktopBinaryOnlyDesc}
+                                  </p>
+
+                                  {desktopBinariesForOs.length > 0 ? (
+                                    <>
+                                      <div className="space-y-2">
+                                        {desktopBinariesForOs.map((bin) => (
+                                          <div
+                                            key={bin.id}
+                                            className="space-y-1.5 rounded-lg border border-line bg-paper p-2.5"
+                                          >
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <a
+                                                href={bin.downloadUrl}
+                                                download={bin.filename}
+                                                data-testid={`btn-download-bin-${bin.id}`}
+                                                className="ledger-btn-secondary py-1.5 text-xs"
+                                              >
+                                                <Download
+                                                  className="h-3.5 w-3.5 text-plot"
+                                                  strokeWidth={1.75}
+                                                />
+                                                {formatDesktopArtifactLabel(bin)}
+                                                {bin.sizeBytes ? (
+                                                  <span className="font-mono-tabular text-[10.5px] text-muted">
+                                                    · {formatArtifactBytes(bin.sizeBytes)}
+                                                  </span>
+                                                ) : null}
+                                              </a>
+                                              {bin.sha256 ? (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    if (!bin.sha256) return;
+                                                    void navigator.clipboard.writeText(bin.sha256);
+                                                    setCopiedShaId(bin.id);
+                                                    window.setTimeout(
+                                                      () => setCopiedShaId(null),
+                                                      1600,
+                                                    );
+                                                  }}
+                                                  className="inline-flex items-center gap-1 rounded border border-line bg-card px-2 py-1 text-[10.5px] font-medium text-mid hover:text-ink"
+                                                >
+                                                  {copiedShaId === bin.id ? (
+                                                    <Check
+                                                      className="h-3 w-3 text-positive"
+                                                      strokeWidth={1.75}
+                                                    />
+                                                  ) : (
+                                                    <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                                  )}
+                                                  {copiedShaId === bin.id
+                                                    ? copy.common.copied
+                                                    : tp.copySha256}
+                                                </button>
+                                              ) : null}
+                                            </div>
+                                            {bin.sha256 ? (
+                                              <p className="truncate font-mono-tabular text-[10.5px] text-muted">
+                                                SHA-256: {bin.sha256}
+                                              </p>
+                                            ) : null}
+                                          </div>
+                                        ))}
+                                      </div>
+
+                                      {/* EUX-01: Concise 2-line setup command for raw binaries */}
+                                      <div
+                                        data-testid="portal-binary-2line-instructions"
+                                        className="rounded-lg border border-line bg-paper p-3"
+                                      >
+                                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                                          <span className="text-[11px] font-semibold text-ink">
+                                            {tp.desktopQuickStepsTitle}
+                                          </span>
                                           <button
                                             type="button"
                                             onClick={() => {
-                                              if (!bin.sha256) return;
-                                              void navigator.clipboard.writeText(bin.sha256);
-                                              setCopiedShaId(bin.id);
-                                              window.setTimeout(() => setCopiedShaId(null), 1600);
+                                              void navigator.clipboard.writeText(
+                                                binaryTwoLineSetup,
+                                              );
+                                              setCopiedBinarySteps(true);
+                                              window.setTimeout(
+                                                () => setCopiedBinarySteps(false),
+                                                1800,
+                                              );
                                             }}
-                                            className="inline-flex items-center gap-1 rounded border border-line bg-card px-2 py-1 text-[10.5px] font-medium text-mid hover:text-ink"
+                                            className="inline-flex items-center gap-1 rounded border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid hover:text-ink"
                                           >
-                                            {copiedShaId === bin.id ? (
+                                            {copiedBinarySteps ? (
                                               <Check
                                                 className="h-3 w-3 text-positive"
                                                 strokeWidth={1.75}
@@ -1541,516 +2034,420 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
                                             ) : (
                                               <Copy className="h-3 w-3" strokeWidth={1.75} />
                                             )}
-                                            {copiedShaId === bin.id ? 'Copied' : 'Copy SHA-256'}
+                                            {copiedBinarySteps
+                                              ? copy.common.copied
+                                              : copy.common.copy}
                                           </button>
-                                        ) : null}
+                                        </div>
+                                        <pre className="overflow-x-auto font-mono-tabular text-[11px] leading-relaxed text-ink">
+                                          {binaryTwoLineSetup}
+                                        </pre>
                                       </div>
-                                      {bin.sha256 ? (
-                                        <p className="truncate font-mono-tabular text-[10.5px] text-muted">
-                                          SHA-256: {bin.sha256}
-                                        </p>
-                                      ) : null}
-                                    </div>
-                                  ))}
+                                    </>
+                                  ) : (
+                                    <p className="rounded-lg border border-line bg-paper px-3 py-2.5 text-[11.5px] text-mid">
+                                      {tp.desktopNoArtifacts}
+                                    </p>
+                                  )}
                                 </div>
-                              ) : (
-                                <p className="rounded-lg border border-line bg-paper px-3 py-2.5 text-[11.5px] text-mid">
-                                  No prebuilt desktop packages or binaries for {desktopOs} are
-                                  mounted on this server yet. Ask your administrator to mount the
-                                  signed Release artifacts or use the Antigravity IDE Extension tab.
-                                </p>
                               )}
                             </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Step 2: 1-Click Connect Desktop App */}
-                      <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
-                        <div className="space-y-2.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
-                              Step 2 · 1-Click Connect
-                            </span>
-                            <StatusTag label="agy-connect://" tone="cobalt" mono />
                           </div>
-                          <p className="text-xs leading-relaxed text-mid">
-                            After installing, click below to mint a 5-minute single-use code and
-                            open <code className="font-mono-tabular text-ink">agy-connect://enroll</code>{' '}
-                            to bind your OS Keychain / Credential Manager key automatically.
-                          </p>
 
-                          <button
-                            type="button"
-                            id="btn-connect-desktop-1click"
-                            data-testid="btn-connect-desktop-1click"
-                            disabled={
-                              bootstrappingTarget !== null ||
-                              currentCtx.user.userStatus !== 'active'
-                            }
-                            onClick={() => void handleOneClickConnect('desktop')}
-                            className="ledger-btn-primary w-full py-2.5 text-xs"
-                          >
-                            <Zap className="h-3.5 w-3.5" strokeWidth={1.75} />
-                            {bootstrappingTarget === 'desktop'
-                              ? 'Minting Single-Use Enrollment Link…'
-                              : 'Connect Desktop App (1-Click)'}
-                          </button>
-
-                          {selfBootstrap && selfBootstrap.target === 'desktop' ? (
-                            <div
-                              data-testid="portal-bootstrap-fallback-desktop"
-                              className="space-y-2 rounded-lg border border-accent-border bg-accent-subtle/45 p-3 text-[11.5px]"
-                            >
-                              <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                <span className="font-semibold text-ink">
-                                  Didn&apos;t open automatically?
+                          {/* Step 2: Connect Desktop App (1-Click if installer exists; 1-line code command if raw binary) */}
+                          <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                            <div className="space-y-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                                  {tp.desktopConnectStep2Title}
                                 </span>
-                                <span className="font-mono-tabular text-[10.5px] text-mid">
-                                  Expires {formatDateTime(selfBootstrap.data.expiresAt)}
-                                </span>
+                                <StatusTag
+                                  label={
+                                    hasNativeDesktopInstaller
+                                      ? 'agy-connect://'
+                                      : tp.singleUseCodeTag
+                                  }
+                                  tone="cobalt"
+                                  mono
+                                />
                               </div>
-                              <p className="text-mid">
-                                Launch the link again or pass this single-use code to{' '}
-                                <code className="font-mono-tabular text-ink">agy-connect login --code</code>:
+                              <p className="text-xs leading-relaxed text-mid">
+                                {hasNativeDesktopInstaller
+                                  ? tp.desktopOneClickDesc
+                                  : tp.desktopBinaryConnectDesc}
                               </p>
-                              <div className="flex items-center gap-1.5">
-                                <code className="flex-1 truncate rounded border border-line bg-card px-2 py-1 font-mono-tabular text-[11px] font-semibold text-ink">
-                                  {selfBootstrap.data.bootstrapCode}
-                                </code>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const code = selfBootstrap?.data.bootstrapCode;
-                                    if (!code) return;
-                                    void navigator.clipboard.writeText(code);
-                                    setCopiedBootstrapCode(true);
-                                    window.setTimeout(() => setCopiedBootstrapCode(false), 1800);
-                                  }}
-                                  className="ledger-btn-secondary px-2 py-1 text-[11px]"
-                                >
-                                  {copiedBootstrapCode ? (
-                                    <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
-                                  ) : (
-                                    <Copy className="h-3 w-3" strokeWidth={1.75} />
-                                  )}
-                                  {copiedBootstrapCode ? 'Copied' : 'Copy Code'}
-                                </button>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-3 pt-0.5">
-                                <a
-                                  href={selfBootstrap.data.deepLinks.desktopApp}
-                                  className="inline-flex items-center gap-1 font-medium text-plot hover:underline"
-                                >
-                                  <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
-                                  Launch agy-connect:// again
-                                </a>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const link = selfBootstrap?.data.deepLinks.desktopApp;
-                                    if (!link) return;
-                                    void navigator.clipboard.writeText(link);
-                                    setCopiedDeepLink(true);
-                                    window.setTimeout(() => setCopiedDeepLink(false), 1800);
-                                  }}
-                                  className="text-mid hover:text-ink"
-                                >
-                                  {copiedDeepLink ? 'Deep link copied' : 'Copy deep link URL'}
-                                </button>
-                              </div>
-                            </div>
-                          ) : null}
-                        </div>
 
-                        <p className="border-t border-line pt-2.5 text-[11.5px] text-mid">
-                          <strong className="font-semibold text-ink">Clean Revert:</strong> Uninstall
-                          via OS Apps / Programs or run{' '}
-                          <code className="font-mono-tabular text-ink">agy-connect revert --yes</code>.
+                              <button
+                                type="button"
+                                id="btn-connect-desktop-1click"
+                                data-testid="btn-connect-desktop-1click"
+                                disabled={
+                                  bootstrappingTarget !== null ||
+                                  currentCtx.user.userStatus !== 'active'
+                                }
+                                onClick={() =>
+                                  void handleOneClickConnect('desktop', hasNativeDesktopInstaller)
+                                }
+                                className="ledger-btn-primary w-full py-2.5 text-xs"
+                              >
+                                <Zap className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                {bootstrappingTarget === 'desktop'
+                                  ? tp.btnMintingLink
+                                  : hasNativeDesktopInstaller
+                                    ? tp.btnConnectDesktop
+                                    : tp.btnGenerateCliLogin}
+                              </button>
+
+                              {/* EUX-02: Complete Desktop CLI fallback command from self-bootstrap response */}
+                              {selfBootstrap && selfBootstrap.target === 'desktop' ? (
+                                <div
+                                  data-testid="portal-bootstrap-fallback-desktop"
+                                  className="space-y-2 rounded-lg border border-accent-border bg-accent-subtle/45 p-3 text-[11.5px]"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                    <span className="font-semibold text-ink">
+                                      {hasNativeDesktopInstaller
+                                        ? tp.fallbackHeading
+                                        : tp.desktopQuickStepsTitle}
+                                    </span>
+                                    <span className="font-mono-tabular text-[10.5px] text-mid">
+                                      {copy.common.expires}{' '}
+                                      {formatDateTime(selfBootstrap.data.expiresAt)}
+                                    </span>
+                                  </div>
+                                  <p className="text-mid">{tp.desktopFallbackDesc}</p>
+                                  <div className="space-y-1.5">
+                                    <pre
+                                      data-testid="portal-desktop-fallback-cli"
+                                      className="overflow-x-auto rounded border border-line bg-card px-2.5 py-2 font-mono-tabular text-[11px] leading-relaxed text-ink"
+                                    >
+                                      {desktopFallbackCliCmd}
+                                    </pre>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <button
+                                        type="button"
+                                        data-testid="btn-copy-desktop-cli"
+                                        onClick={() => {
+                                          void navigator.clipboard.writeText(desktopFallbackCliCmd);
+                                          setCopiedDesktopCli(true);
+                                          window.setTimeout(() => setCopiedDesktopCli(false), 1800);
+                                        }}
+                                        className="ledger-btn-secondary px-2.5 py-1 text-[11px]"
+                                      >
+                                        {copiedDesktopCli ? (
+                                          <Check
+                                            className="h-3 w-3 text-positive"
+                                            strokeWidth={1.75}
+                                          />
+                                        ) : (
+                                          <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                        )}
+                                        {copiedDesktopCli ? copy.common.copied : tp.btnCopyCliCommand}
+                                      </button>
+                                      {hasNativeDesktopInstaller ? (
+                                        <a
+                                          href={selfBootstrap.data.deepLinks.desktopApp}
+                                          className="inline-flex items-center gap-1 font-medium text-plot hover:underline"
+                                        >
+                                          <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+                                          {tp.btnLaunchDesktopAgain}
+                                        </a>
+                                      ) : null}
+                                    </div>
+                                  </div>
+                                </div>
+                              ) : null}
+                            </div>
+
+                            <p className="border-t border-line pt-2.5 text-[11.5px] text-mid">
+                              <strong className="font-semibold text-ink">
+                                {tp.revertToggleTitle}:
+                              </strong>{' '}
+                              {tp.revertDesktopDesc}{' '}
+                              <code className="font-mono-tabular text-ink">{revertCliCmd}</code>
+                            </p>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : null}
+
+                  {/* TAB 3: Browser Cloud Workspace */}
+                  {activeConnectChannel === 'browser_workspace' && resolvedHostedCloudIdeUrl ? (
+                    <div
+                      data-testid="portal-channel-panel-browser_workspace"
+                      className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-line bg-paper p-5"
+                    >
+                      <div className="max-w-2xl space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Cloud className="h-4 w-4 text-plot" strokeWidth={1.75} />
+                          <h3 className="text-sm font-semibold text-ink">
+                            {tp.browserWorkspaceTitle}
+                          </h3>
+                          <StatusTag label={tp.badgeZeroInstall.toUpperCase()} tone="healthy" mono />
+                        </div>
+                        <p className="text-xs leading-relaxed text-mid">
+                          {tp.browserWorkspaceDesc}
+                        </p>
+                        <p className="font-mono-tabular text-[11px] text-muted">
+                          {tp.browserWorkspaceEndpoint} {resolvedHostedCloudIdeUrl}
                         </p>
                       </div>
+
+                      <a
+                        href={resolvedHostedCloudIdeUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        id="btn-launch-browser-workspace"
+                        data-testid="btn-launch-browser-workspace"
+                        className="ledger-btn-primary py-2.5 text-xs"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        {tp.btnLaunchBrowserWorkspace}
+                      </a>
                     </div>
-                  )}
-                </div>
-              ) : null}
+                  ) : null}
 
-              {/* TAB 3: Browser Cloud Workspace (Zero Local Install) */}
-              {activeConnectChannel === 'browser_workspace' && resolvedHostedCloudIdeUrl ? (
-                <div
-                  data-testid="portal-channel-panel-browser_workspace"
-                  className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-line bg-paper p-5"
-                >
-                  <div className="max-w-2xl space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Cloud className="h-4 w-4 text-plot" strokeWidth={1.75} />
-                      <h3 className="text-sm font-semibold text-ink">
-                        Browser Cloud Workspace
-                      </h3>
-                      <StatusTag label="ZERO LOCAL INSTALL" tone="healthy" mono />
-                    </div>
-                    <p className="text-xs leading-relaxed text-mid">
-                      Code directly in your browser using your organization&apos;s hosted Cloud IDE
-                      with zero local downloads, zero admin permissions, and zero changes to your
-                      device configuration.
-                    </p>
-                    <p className="font-mono-tabular text-[11px] text-muted">
-                      Workspace endpoint: {resolvedHostedCloudIdeUrl}
-                    </p>
-                  </div>
-
-                  <a
-                    href={resolvedHostedCloudIdeUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    id="btn-launch-browser-workspace"
-                    data-testid="btn-launch-browser-workspace"
-                    className="ledger-btn-primary py-2.5 text-xs"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    Launch Browser Workspace
-                  </a>
-                </div>
-              ) : null}
-
-              {/* TAB 4: Shell Script (Internal Developer Lab Only — shown ONLY when allowPipeToShellInstallers === true) */}
-              {activeConnectChannel === 'pipe_to_shell' && resolvedChannelFlags.pipeToShell ? (
-                <div
-                  data-testid="portal-channel-panel-pipe_to_shell"
-                  className="space-y-3 rounded-xl border border-status-alert-border bg-status-alert-bg/25 p-4"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <StatusTag label="INTERNAL DEVELOPER ONLY" tone="alert" mono />
-                      <span className="text-xs text-mid">
-                        Dev lab opt-in enabled by administrator. Prefer the IDE Extension or signed
-                        Desktop Installer for general users.
-                      </span>
-                    </div>
-
+                  {/* TAB 4: Shell Script (Dev Lab Only — when explicitly enabled by admin) */}
+                  {activeConnectChannel === 'pipe_to_shell' && resolvedChannelFlags.pipeToShell ? (
                     <div
-                      role="tablist"
-                      aria-label="Shell script platform"
-                      className="inline-flex rounded-md border border-line bg-card p-0.5"
+                      data-testid="portal-channel-panel-pipe_to_shell"
+                      className="space-y-3 rounded-xl border border-status-alert-border bg-status-alert-bg/25 p-4"
                     >
-                      {(
-                        [
-                          { id: 'unix' as ShellScriptOsTab, label: 'macOS / Linux' },
-                          { id: 'windows' as ShellScriptOsTab, label: 'Windows PowerShell' },
-                        ] as const
-                      ).map((tab) => (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          role="tab"
-                          aria-selected={shellOs === tab.id}
-                          onClick={() => setShellOs(tab.id)}
-                          className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                            shellOs === tab.id ? 'bg-well text-ink' : 'text-mid hover:text-ink'
-                          }`}
-                        >
-                          {tab.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <StatusTag label={tp.shellDevOnlyTag} tone="alert" mono />
+                          <span className="text-xs text-mid">{tp.shellDevOnlyNote}</span>
+                        </div>
 
-                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                    <div className="space-y-1.5 rounded-lg border border-line bg-card p-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold text-ink">
-                          Install &amp; Enroll ({shellOs === 'windows' ? 'PowerShell' : 'Bash'})
-                        </span>
-                        <button
-                          type="button"
-                          id="btn-copy-connect-cmd"
-                          data-testid="btn-copy-connect-cmd"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(shellInstallCmd);
-                            setCopiedShellCmd('install');
-                            window.setTimeout(() => setCopiedShellCmd(null), 1800);
-                          }}
-                          className="ledger-btn-secondary px-2 py-0.5 text-[11px]"
+                        <div
+                          role="tablist"
+                          aria-label="Shell script platform"
+                          className="inline-flex rounded-md border border-line bg-card p-0.5"
                         >
-                          {copiedShellCmd === 'install' ? (
-                            <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
-                          ) : (
-                            <Copy className="h-3 w-3" strokeWidth={1.75} />
-                          )}
-                          {copiedShellCmd === 'install' ? 'Copied' : 'Copy'}
-                        </button>
+                          {(
+                            [
+                              { id: 'unix' as ShellScriptOsTab, label: 'macOS / Linux' },
+                              { id: 'windows' as ShellScriptOsTab, label: 'Windows PowerShell' },
+                            ] as const
+                          ).map((tab) => (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={shellOs === tab.id}
+                              onClick={() => setShellOs(tab.id)}
+                              className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                shellOs === tab.id ? 'bg-well text-ink' : 'text-mid hover:text-ink'
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                      <pre
-                        data-testid="portal-connect-command"
-                        className="overflow-x-auto rounded border border-line bg-paper px-3 py-2.5 font-mono-tabular text-[11.5px] text-ink"
-                      >
-                        {shellInstallCmd}
-                      </pre>
-                    </div>
 
-                    <div className="space-y-1.5 rounded-lg border border-line bg-card p-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold text-ink">
-                          Clean Revert ({shellOs === 'windows' ? 'PowerShell' : 'Bash'})
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(shellUninstallCmd);
-                            setCopiedShellCmd('uninstall');
-                            window.setTimeout(() => setCopiedShellCmd(null), 1800);
-                          }}
-                          className="ledger-btn-secondary px-2 py-0.5 text-[11px]"
-                        >
-                          {copiedShellCmd === 'uninstall' ? (
-                            <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
-                          ) : (
-                            <Copy className="h-3 w-3" strokeWidth={1.75} />
-                          )}
-                          {copiedShellCmd === 'uninstall' ? 'Copied' : 'Copy'}
-                        </button>
+                      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                        <div className="space-y-1.5 rounded-lg border border-line bg-card p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-ink">
+                              Install &amp; Connect ({shellOs === 'windows' ? 'PowerShell' : 'Bash'})
+                            </span>
+                            <button
+                              type="button"
+                              id="btn-copy-connect-cmd"
+                              data-testid="btn-copy-connect-cmd"
+                              onClick={() => {
+                                void navigator.clipboard.writeText(shellInstallCmd);
+                                setCopiedShellCmd('install');
+                                window.setTimeout(() => setCopiedShellCmd(null), 1800);
+                              }}
+                              className="ledger-btn-secondary px-2 py-0.5 text-[11px]"
+                            >
+                              {copiedShellCmd === 'install' ? (
+                                <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                              ) : (
+                                <Copy className="h-3 w-3" strokeWidth={1.75} />
+                              )}
+                              {copiedShellCmd === 'install' ? copy.common.copied : copy.common.copy}
+                            </button>
+                          </div>
+                          <pre
+                            data-testid="portal-connect-command"
+                            className="overflow-x-auto rounded border border-line bg-paper px-3 py-2.5 font-mono-tabular text-[11.5px] text-ink"
+                          >
+                            {shellInstallCmd}
+                          </pre>
+                        </div>
+
+                        <div className="space-y-1.5 rounded-lg border border-line bg-card p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-ink">
+                              {tp.revertToggleTitle} ({shellOs === 'windows' ? 'PowerShell' : 'Bash'})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard.writeText(shellUninstallCmd);
+                                setCopiedShellCmd('uninstall');
+                                window.setTimeout(() => setCopiedShellCmd(null), 1800);
+                              }}
+                              className="ledger-btn-secondary px-2 py-0.5 text-[11px]"
+                            >
+                              {copiedShellCmd === 'uninstall' ? (
+                                <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                              ) : (
+                                <Copy className="h-3 w-3" strokeWidth={1.75} />
+                              )}
+                              {copiedShellCmd === 'uninstall'
+                                ? copy.common.copied
+                                : copy.common.copy}
+                            </button>
+                          </div>
+                          <pre className="overflow-x-auto rounded border border-line bg-paper px-3 py-2.5 font-mono-tabular text-[11.5px] text-ink">
+                            {shellUninstallCmd}
+                          </pre>
+                        </div>
                       </div>
-                      <pre className="overflow-x-auto rounded border border-line bg-paper px-3 py-2.5 font-mono-tabular text-[11.5px] text-ink">
-                        {shellUninstallCmd}
-                      </pre>
                     </div>
-                  </div>
+                  ) : null}
                 </div>
-              ) : null}
-            </div>
-          )}
-
-          {/* Inline Clean Revert Disclosure */}
-          <div className="rounded-lg border border-line bg-paper/75">
-            <button
-              type="button"
-              id="portal-revert-toggle"
-              data-testid="portal-revert-toggle"
-              aria-expanded={revertOpen}
-              onClick={() => setRevertOpen((v) => !v)}
-              className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-mid transition-colors hover:text-ink"
-            >
-              <span className="inline-flex items-center gap-2">
-                <RotateCcw className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
-                <span>Need to switch back? Clean Revert &amp; Restore Original Config</span>
-              </span>
-              {revertOpen ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} />
               )}
-            </button>
 
-            {revertOpen ? (
-              <div
-                data-testid="portal-revert-panel"
-                className="space-y-3 border-t border-line bg-card px-4 py-3.5 text-xs"
-              >
-                <p className="leading-relaxed text-mid">
-                  Your original{' '}
-                  <code className="font-mono-tabular text-ink">~/.gemini/config/config.json</code>{' '}
-                  (or{' '}
-                  <code className="font-mono-tabular text-ink">
-                    %USERPROFILE%\.gemini\config\config.json
-                  </code>{' '}
-                  on Windows) is backed up automatically before enrollment. Reverting stops local
-                  token rotation, removes gateway overrides, and restores your previous personal
-                  configuration cleanly.
-                </p>
+              {/* Inline Clean Revert Disclosure */}
+              <div className="rounded-lg border border-line bg-paper/75">
+                <button
+                  type="button"
+                  id="portal-revert-toggle"
+                  data-testid="portal-revert-toggle"
+                  aria-expanded={revertOpen}
+                  onClick={() => setRevertOpen((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs font-medium text-mid transition-colors hover:text-ink"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <RotateCcw className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
+                    <span>{tp.revertToggleTitle}</span>
+                  </span>
+                  {revertOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} />
+                  )}
+                </button>
 
-                <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
-                  <div className="rounded-lg border border-line bg-paper p-3">
-                    <span className="block text-[11px] font-semibold text-ink">
-                      In Antigravity IDE Extension (Zero Terminal)
-                    </span>
-                    <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
-                      Click <strong className="text-ink">AI Grant</strong> in Antigravity
-                      IDE&apos;s bottom status bar →{' '}
-                      <strong className="text-ink">Disconnect &amp; Restore Original Config</strong>.
-                    </p>
-                  </div>
+                {revertOpen ? (
+                  <div
+                    data-testid="portal-revert-panel"
+                    className="space-y-3 border-t border-line bg-card px-4 py-3.5 text-xs"
+                  >
+                    <p className="leading-relaxed text-mid">{tp.revertBody}</p>
 
-                  <div className="rounded-lg border border-line bg-paper p-3">
-                    <div className="mb-1 flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-semibold text-ink">
-                        Desktop App / CLI Clean Revert
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(revertCliCmd);
-                          setCopiedRevertKey('cli');
-                          window.setTimeout(() => setCopiedRevertKey(null), 1800);
-                        }}
-                        className="inline-flex items-center gap-1 rounded border border-line bg-card px-1.5 py-0.5 text-[10.5px] font-medium text-mid hover:text-ink"
-                      >
-                        {copiedRevertKey === 'cli' ? (
-                          <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
-                        ) : (
-                          <Copy className="h-3 w-3" strokeWidth={1.75} />
-                        )}
-                        {copiedRevertKey === 'cli' ? 'Copied' : 'Copy'}
-                      </button>
-                    </div>
-                    <p className="mb-1.5 text-[11.5px] text-mid">
-                      Uninstall via OS Apps / Programs, or run:
-                    </p>
-                    <code className="block overflow-x-auto font-mono-tabular text-[11px] text-ink">
-                      {revertCliCmd}
-                    </code>
-                  </div>
-                </div>
+                    <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+                      <div className="rounded-lg border border-line bg-paper p-3">
+                        <span className="block text-[11px] font-semibold text-ink">
+                          {tp.revertIdeTitle}
+                        </span>
+                        <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
+                          {tp.revertIdeDesc}
+                        </p>
+                      </div>
 
-                {resolvedChannelFlags.pipeToShell ? (
-                  <div className="grid grid-cols-1 gap-2.5 border-t border-line pt-3 lg:grid-cols-2">
-                    {[
-                      { key: 'unix', label: 'Dev Lab: macOS / Linux Revert', cmd: revertUnixCmd },
-                      {
-                        key: 'win',
-                        label: 'Dev Lab: Windows PowerShell Revert',
-                        cmd: revertWindowsCmd,
-                      },
-                    ].map((item) => (
-                      <div
-                        key={item.key}
-                        className="rounded-lg border border-line bg-paper p-2.5"
-                      >
-                        <div className="mb-1.5 flex items-center justify-between gap-2">
-                          <span className="text-[11px] font-semibold text-mid">{item.label}</span>
+                      <div className="rounded-lg border border-line bg-paper p-3">
+                        <div className="mb-1 flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-ink">
+                            {tp.revertDesktopTitle}
+                          </span>
                           <button
                             type="button"
                             onClick={() => {
-                              void navigator.clipboard.writeText(item.cmd);
-                              setCopiedRevertKey(item.key);
+                              void navigator.clipboard.writeText(revertCliCmd);
+                              setCopiedRevertKey('cli');
                               window.setTimeout(() => setCopiedRevertKey(null), 1800);
                             }}
                             className="inline-flex items-center gap-1 rounded border border-line bg-card px-1.5 py-0.5 text-[10.5px] font-medium text-mid hover:text-ink"
                           >
-                            {copiedRevertKey === item.key ? (
+                            {copiedRevertKey === 'cli' ? (
                               <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
                             ) : (
                               <Copy className="h-3 w-3" strokeWidth={1.75} />
                             )}
-                            {copiedRevertKey === item.key ? 'Copied' : 'Copy'}
+                            {copiedRevertKey === 'cli' ? copy.common.copied : copy.common.copy}
                           </button>
                         </div>
+                        <p className="mb-1.5 text-[11.5px] text-mid">{tp.revertDesktopDesc}</p>
                         <code className="block overflow-x-auto font-mono-tabular text-[11px] text-ink">
-                          {item.cmd}
+                          {revertCliCmd}
                         </code>
                       </div>
-                    ))}
+                    </div>
+
+                    {resolvedChannelFlags.pipeToShell ? (
+                      <div className="grid grid-cols-1 gap-2.5 border-t border-line pt-3 lg:grid-cols-2">
+                        {[
+                          { key: 'unix', label: 'macOS / Linux Revert', cmd: revertUnixCmd },
+                          {
+                            key: 'win',
+                            label: 'Windows PowerShell Revert',
+                            cmd: revertWindowsCmd,
+                          },
+                        ].map((item) => (
+                          <div
+                            key={item.key}
+                            className="rounded-lg border border-line bg-paper p-2.5"
+                          >
+                            <div className="mb-1.5 flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-mid">
+                                {item.label}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void navigator.clipboard.writeText(item.cmd);
+                                  setCopiedRevertKey(item.key);
+                                  window.setTimeout(() => setCopiedRevertKey(null), 1800);
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-line bg-card px-1.5 py-0.5 text-[10.5px] font-medium text-mid hover:text-ink"
+                              >
+                                {copiedRevertKey === item.key ? (
+                                  <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                                ) : (
+                                  <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                )}
+                                {copiedRevertKey === item.key
+                                  ? copy.common.copied
+                                  : copy.common.copy}
+                              </button>
+                            </div>
+                            <code className="block overflow-x-auto font-mono-tabular text-[11px] text-ink">
+                              {item.cmd}
+                            </code>
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
               </div>
-            ) : null}
-          </div>
 
-          {/* Embedded Self-Service Enrolled Laptops Panel */}
-          <div className="border-t border-line pt-4">
-            <EnrolledDevicesPanel
-              mode="self"
-              userId={currentCtx.user.userId}
-              userRole={currentCtx.user.role}
-              maxDevicesPerUser={maxDevicesPerUser}
-              initialDevices={portalMe?.enrolledDevices}
-              onDeviceRevoked={() => void loadHierarchy(true)}
-            />
-          </div>
+              {/* Embedded Connected Devices Panel */}
+              <div className="border-t border-line pt-4">
+                <EnrolledDevicesPanel
+                  mode="self"
+                  userId={currentCtx.user.userId}
+                  userRole={currentCtx.user.role}
+                  maxDevicesPerUser={maxDevicesPerUser}
+                  initialDevices={portalMe?.enrolledDevices}
+                  onDeviceRevoked={() => void loadHierarchy(true)}
+                />
+              </div>
+            </div>
+          )}
         </section>
       ) : null}
 
-      {/* Personal & Inherited Quota Strip */}
-      <section
-        aria-label="Personal and team budget status"
-        className="ledger-surface grid grid-cols-1 overflow-hidden md:grid-cols-2 xl:grid-cols-4"
-      >
-        <div className="border-b border-border p-4 md:border-r xl:border-b-0">
-          <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-            <span>My Daily Guardrail</span>
-            <span className="font-mono-tabular text-ink-secondary">
-              {currentCtx.user.dailyUtilizationPct !== null
-                ? formatPercent(currentCtx.user.dailyUtilizationPct)
-                : '—'}
-            </span>
-          </div>
-          <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
-            {formatCurrency(currentCtx.user.dailySpendUsd, 2)}{' '}
-            <span className="text-xs font-normal text-ink-muted">
-              / {currentCtx.user.dailyLimitUsd !== null ? formatCurrency(currentCtx.user.dailyLimitUsd, 0) : '∞'}
-            </span>
-          </p>
-          <div className="mt-2.5">
-            <BudgetBar utilizationPct={currentCtx.user.dailyUtilizationPct ?? 0} compact />
-          </div>
-        </div>
-
-        <div className="border-b border-border p-4 xl:border-r xl:border-b-0">
-          <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-            <span>My Monthly Quota</span>
-            <span className="font-mono-tabular text-ink-secondary">
-              {formatPercent(currentCtx.user.utilizationPct)}
-            </span>
-          </div>
-          <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
-            {formatCurrency(currentCtx.user.monthlySpendUsd, 2)}{' '}
-            <span className="text-xs font-normal text-ink-muted">
-              / {formatCurrency(currentCtx.user.effectiveLimitUsd, 0)}
-            </span>
-          </p>
-          <div className="mt-2.5">
-            <BudgetBar
-              utilizationPct={currentCtx.user.utilizationPct}
-              status={currentCtx.user.status}
-              compact
-            />
-          </div>
-        </div>
-
-        <div className="border-b border-border p-4 md:border-r md:border-b-0">
-          <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-            <span>Team Pool ({currentCtx.team.name})</span>
-            <span className="font-mono-tabular text-ink-secondary">
-              {formatPercent(currentCtx.team.utilizationPct)}
-            </span>
-          </div>
-          <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
-            {formatCurrency(currentCtx.team.monthlySpendUsd, 2)}{' '}
-            <span className="text-xs font-normal text-ink-muted">
-              / {formatCurrency(currentCtx.team.effectiveLimitUsd, 0)}
-            </span>
-          </p>
-          <div className="mt-2.5">
-            <BudgetBar
-              utilizationPct={currentCtx.team.utilizationPct}
-              status={currentCtx.team.status}
-              compact
-            />
-          </div>
-        </div>
-
-        <div className="p-4">
-          <div className="flex items-center justify-between text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-            <span>BU Pool ({currentCtx.bu.name})</span>
-            <span className="font-mono-tabular text-ink-secondary">
-              {formatPercent(currentCtx.bu.utilizationPct)}
-            </span>
-          </div>
-          <p className="mt-1.5 font-mono-tabular text-lg font-semibold text-ink-primary">
-            {formatCurrency(currentCtx.bu.monthlySpendUsd, 2)}{' '}
-            <span className="text-xs font-normal text-ink-muted">
-              / {formatCurrency(currentCtx.bu.effectiveLimitUsd, 0)}
-            </span>
-          </p>
-          <div className="mt-2.5">
-            <BudgetBar
-              utilizationPct={currentCtx.bu.utilizationPct}
-              status={currentCtx.bu.status}
-              compact
-            />
-          </div>
-        </div>
-      </section>
-
-      {/* Personal Token & Pricing Breakdown (MTD) */}
+      {/* ================================================================= */}
+      {/* 4) PERSONAL USAGE BREAKDOWN, COACHING & TOP-UP HISTORY            */}
+      {/* ================================================================= */}
       {(() => {
         const s = myUsage?.summary;
         const totalTokens = s?.totalTokens ?? 0;
@@ -2077,21 +2474,18 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
 
         return (
           <section
-            aria-label="Personal token and pricing breakdown"
+            aria-label={tp.tokenBreakdownTitle}
             data-testid="portal-token-breakdown"
             className="ledger-surface space-y-3 p-4"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-[13px] font-semibold text-ink-primary">
-                  My Token &amp; Pricing Breakdown (MTD)
+                <h2 className="text-[13.5px] font-semibold text-ink-primary">
+                  {tp.tokenBreakdownTitle}
                 </h2>
-                <p className="text-[11.5px] text-ink-muted">
-                  Exact token metering separated into uncached prompt, prompt cache reads, visible
-                  completion, and reasoning tokens.
-                </p>
+                <p className="text-[11.5px] text-ink-muted">{tp.tokenBreakdownSubtitle}</p>
               </div>
-              <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-tabular">
+              <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-[11px]">
                 <StatusTag
                   label={`${formatTokens(totalTokens)} tok · ${s?.requestCount ?? 0} req`}
                   tone="neutral"
@@ -2120,7 +2514,6 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
               </div>
             </div>
 
-            {/* Pocket Studio 4-segment hatched blue-ramp bar */}
             <div className="flex h-5 w-full gap-1">
               {totalTokens === 0 ? (
                 <div className="h-full w-full rounded-md bg-well" />
@@ -2221,10 +2614,10 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
         );
       })()}
 
-      {/* Personal Spend Pace, Allowed Models & Deterministic Cost Coaching */}
+      {/* Spend Pace & Cost Coaching */}
       {portalMe?.coaching ? (
         <section
-          aria-label="Personal spend pace and cost coaching"
+          aria-label={tp.coachingTitle}
           data-testid="portal-cost-coaching"
           className="ledger-surface space-y-4 p-5"
         >
@@ -2232,12 +2625,9 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
             <div>
               <h2 className="flex items-center gap-1.5 text-[14px] font-semibold text-ink">
                 <TrendingUp className="size-4 text-plot" strokeWidth={1.75} />
-                My Spend Pace &amp; Cost Coaching
+                {tp.coachingTitle}
               </h2>
-              <p className="mt-0.5 text-[12px] text-muted">
-                14-day burn trajectory, effective allowed models, and quota-stretching tips based on
-                your live telemetry.
-              </p>
+              <p className="mt-0.5 text-[12px] text-muted">{tp.coachingSubtitle}</p>
             </div>
             <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-[12px]">
               <span className="rounded-md bg-well px-2 py-0.5 text-ink">
@@ -2254,7 +2644,6 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
           </div>
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            {/* 14-day Personal Burn Sparkline */}
             <div className="rounded-xl border border-line bg-paper p-4 lg:col-span-5">
               <div className="flex items-center justify-between text-[11.5px] text-mid">
                 <span className="font-medium text-ink">14-day daily spend</span>
@@ -2271,7 +2660,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
                 return (
                   <div className="mt-3 flex h-16 items-end gap-1">
                     {bars.map((b) => {
-                      const pct =
+                      const barPct =
                         b.spendUsd > 0 ? Math.max(8, Math.round((b.spendUsd / maxUsd) * 100)) : 4;
                       return (
                         <div
@@ -2280,7 +2669,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
                           className="flex h-full flex-1 items-end rounded-sm bg-well/60"
                         >
                           <span
-                            style={{ height: `${pct}%` }}
+                            style={{ height: `${barPct}%` }}
                             className={`w-full rounded-sm ${b.spendUsd > 0 ? 'bg-blue-4' : 'bg-line'}`}
                           />
                         </div>
@@ -2295,7 +2684,6 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
               </div>
             </div>
 
-            {/* Top Cost-Driving Models + Effective Allowed Models */}
             <div className="space-y-3 rounded-xl border border-line bg-paper p-4 lg:col-span-7">
               <div>
                 <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
@@ -2323,7 +2711,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
               {portalMe.effectiveAllowedModels && portalMe.effectiveAllowedModels.length > 0 ? (
                 <div className="border-t border-line pt-2.5">
                   <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
-                    Effective allowed models ({portalMe.effectiveAllowedModels.length})
+                    Allowed models ({portalMe.effectiveAllowedModels.length})
                   </h3>
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
                     {portalMe.effectiveAllowedModels.map((m) => (
@@ -2341,7 +2729,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
               {portalMe.coaching.topTools && portalMe.coaching.topTools.length > 0 ? (
                 <div className="border-t border-line pt-2.5">
                   <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
-                    My top tools used (30D)
+                    Top tools used (30D)
                   </h3>
                   <div className="mt-1.5 flex flex-wrap gap-1.5">
                     {portalMe.coaching.topTools.map((t) => (
@@ -2384,617 +2772,446 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
         </section>
       ) : null}
 
-      {/* Governed Pay-As-You-Go & Zero-Sign-In Guidance Banner */}
-      <section
-        data-testid="portal-payg-guidance"
-        className="ledger-surface flex flex-wrap items-start justify-between gap-3 border-accent-border bg-accent-subtle/65 p-4 text-xs"
-      >
-        <div className="flex items-start gap-2.5">
-          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-plot" strokeWidth={1.75} />
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-semibold text-ink-primary">
-                Governed Vertex AI Pay-As-You-Go — Skip Antigravity&apos;s Google Cloud / WIF Sign-In Screen
-              </span>
-              <StatusTag label="PAY-AS-YOU-GO · NO SEAT LICENSE" tone="cobalt" mono />
-            </div>
-            <p className="leading-relaxed text-ink-secondary">
-              Your corporate SSO login here already authenticates you for Pay-As-You-Go Vertex AI
-              models with real-time budget guardrails and Model Armor SDP. After configuring{' '}
-              <code className="font-mono-tabular text-ink-primary">~/.gemini/config/config.json</code>{' '}
-              (Phase 1) or MDM <code className="font-mono-tabular text-ink-primary">admin_settings.json</code>{' '}
-              (Phase 2), launch Antigravity App, VS Code, or{' '}
-              <code className="font-mono-tabular text-ink-primary">agy</code> directly —{' '}
-              <strong className="font-semibold text-ink-primary">
-                do NOT click &ldquo;Continue with Google Cloud&rdquo;, &ldquo;Use Advanced SSO / WIF
-                Config&rdquo;, or &ldquo;Select Billing Model&rdquo;
-              </strong>{' '}
-              (doing so bypasses the gateway).
-            </p>
-          </div>
-        </div>
-      </section>
-
-      {/* Primary Workstation Access + My Top-Up Requests */}
-      <div className="space-y-6">
-        {/* WORKSTATION ACCESS: Managed mTLS (Enterprise Production) or Legacy Phase 1 Static Key (Hidden for Citizen Profile or when closed) */}
-        {!isGovCitizenProfile ? (
-        <section className="ledger-surface space-y-4 p-5" data-testid="portal-phase1">
-          {allowPhase1KeyMinting ? (
-            <>
-              <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <KeyRound className="h-4 w-4 text-accent" />
-                    <h2 className="text-[14.5px] font-semibold text-ink-primary">
-                      Phase 1: Personal Virtual Key (Testing / POC Only)
-                    </h2>
-                  </div>
-                  <p className="mt-0.5 text-xs text-ink-secondary">
-                    Temporary expiring key for pilot evaluation. For full production rollout, IT
-                    provisions corporate mTLS workstation certificates and closes Phase 1.
-                  </p>
-                </div>
-                <StatusTag label="TESTING / POC ONLY" tone="alert" mono />
-              </div>
-
-          <form
-            onSubmit={handleGeneratePhase1Key}
-            className="grid grid-cols-1 items-end gap-3 sm:grid-cols-12"
-          >
-            <div className="sm:col-span-6">
-              <label htmlFor="portal-key-alias" className="ledger-label">
-                Workstation / Key Alias
-              </label>
-              <input
-                id="portal-key-alias"
-                data-testid="portal-key-alias"
-                type="text"
-                required
-                value={keyAlias}
-                onChange={(e) => setKeyAlias(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-            </div>
-            <div className="sm:col-span-3">
-              <label htmlFor="portal-key-ttl" className="ledger-label">
-                Expiry TTL
-              </label>
-              <select
-                id="portal-key-ttl"
-                value={durationDays}
-                onChange={(e) => setDurationDays(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              >
-                <option value="7">7 days</option>
-                <option value="14">14 days</option>
-                <option value="30">30 days</option>
-                <option value="60">60 days</option>
-                <option value="90">90 days</option>
-              </select>
-            </div>
-            <div className="sm:col-span-3">
-              <button
-                type="submit"
-                id="btn-generate-personal-key"
-                data-testid="btn-generate-personal-key"
-                disabled={issuingKey || currentCtx.user.userStatus !== 'active'}
-                className="ledger-btn-primary h-9 w-full text-xs"
-              >
-                {issuingKey ? 'Minting…' : 'Generate Key'}
-              </button>
-            </div>
-          </form>
-
-          {issuedResult ? (
-            <div
-              data-testid="portal-issued-key-box"
-              className="rounded-lg border border-status-healthy-border bg-status-healthy-bg/65 p-3.5 text-xs"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-status-healthy">
-                  New Virtual Key Issued (Copy Now — Displayed Once)
-                </span>
-                <span className="font-mono-tabular text-[11px] text-ink-secondary">
-                  Expires {formatDateTime(issuedResult.expiresAt)}
-                </span>
-              </div>
-              <div className="mt-2 flex items-center gap-2">
-                <code className="flex-1 truncate rounded border border-border bg-surface px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-ink-primary">
-                  {issuedResult.apiKey}
-                </code>
-                <button
-                  type="button"
-                  id="btn-copy-issued-key"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(issuedResult.apiKey);
-                    setCopiedKey(true);
-                    window.setTimeout(() => setCopiedKey(false), 1800);
-                  }}
-                  className="ledger-btn-secondary shrink-0 px-2.5 py-1.5 text-xs"
-                >
-                  {copiedKey ? (
-                    <Check className="h-3.5 w-3.5 text-status-healthy" />
-                  ) : (
-                    <Copy className="h-3.5 w-3.5" />
-                  )}
-                  {copiedKey ? 'Copied' : 'Copy'}
-                </button>
-              </div>
-            </div>
-          ) : null}
-
-          {/* One-Click Antigravity Setup Commands */}
-          <div className="overflow-hidden rounded-lg border border-border">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-3.5 py-2">
-              <div className="inline-flex rounded-md border border-border bg-canvas p-0.5">
-                {(['unix', 'windows', 'jetbrains'] as SetupOsTab[]).map((tab) => (
-                  <button
-                    key={tab}
-                    type="button"
-                    id={`portal-setup-${tab}`}
-                    onClick={() => setSetupOs(tab)}
-                    className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      setupOs === tab
-                        ? 'bg-surface text-ink-primary shadow-xs'
-                        : 'text-ink-secondary hover:text-ink-primary'
-                    }`}
-                  >
-                    {setupCommands[tab].label}
-                  </button>
-                ))}
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  id="btn-download-user-config-json"
-                  data-testid="btn-download-user-config-json"
-                  onClick={handleDownloadUserConfigJson}
-                  className="ledger-btn-secondary px-2 py-1 text-[11px]"
-                >
-                  <Download className="h-3 w-3" />
-                  Download User config.json
-                </button>
-                <button
-                  type="button"
-                  id="btn-download-mdm-json"
-                  data-testid="btn-download-mdm-json"
-                  disabled={downloadingMdm}
-                  onClick={() => void handleDownloadMdmConfig('phase1')}
-                  className="ledger-btn-secondary px-2 py-1 text-[11px]"
-                >
-                  <Download className="h-3 w-3" />
-                  {downloadingMdm ? 'Downloading…' : 'MDM admin_settings.json'}
-                </button>
-                <button
-                  type="button"
-                  id="btn-copy-setup-cmd"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(setupCommands[setupOs].code);
-                    setCopiedCmd(true);
-                    window.setTimeout(() => setCopiedCmd(false), 1800);
-                  }}
-                  className="ledger-btn-secondary px-2 py-1 text-[11px]"
-                >
-                  {copiedCmd ? (
-                    <Check className="h-3 w-3 text-status-healthy" />
-                  ) : (
-                    <Copy className="h-3 w-3" />
-                  )}
-                  {copiedCmd ? 'Copied' : 'Copy Command'}
-                </button>
-              </div>
-            </div>
-            <div className="bg-paper p-3.5">
-              <p className="mb-2 text-[11.5px] text-ink-secondary">{setupCommands[setupOs].note}</p>
-              <pre className="overflow-x-auto font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary">
-                {setupCommands[setupOs].code}
-              </pre>
-            </div>
-          </div>
-
-          {/* Personal Issued Keys List */}
+      {/* My Top-Up Requests History */}
+      <section className="ledger-surface overflow-hidden" data-testid="portal-topups-history">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
           <div>
-            <p className="mb-2 text-xs font-semibold text-ink-secondary">
-              Your Issued Keys ({userKeys.length})
-            </p>
-            {userKeys.length === 0 ? (
-              <p className="rounded-lg border border-border bg-surface-subtle/40 px-3.5 py-3 text-xs text-ink-muted">
-                No keys issued yet for {currentCtx.user.displayName}.
-              </p>
-            ) : (
-              <div className="divide-y divide-border rounded-lg border border-border text-xs">
-                {userKeys.slice(0, 5).map((k) => (
-                  <div
-                    key={k.keyId}
-                    className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
-                  >
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono-tabular font-semibold text-ink-primary">
-                        {k.keyPrefix}…
-                      </span>
-                      <span className="text-ink-secondary">{k.keyAlias}</span>
-                      <StatusTag
-                        label={k.authPhase === 'phase2_broker' ? '4h Ephemeral' : 'Phase 1'}
-                        tone={k.authPhase === 'phase2_broker' ? 'cobalt' : 'neutral'}
-                        mono
-                      />
-                    </div>
-                    <div className="flex items-center gap-2 font-mono-tabular text-[11px] text-ink-muted">
-                      {k.revokedAt ? (
-                        <StatusTag label="REVOKED" tone="blocked" mono />
-                      ) : (
-                        <>
-                          <span>Expires {formatDateTime(k.expiresAt)}</span>
-                          <button
-                            type="button"
-                            id={`portal-revoke-key-${k.keyId}`}
-                            onClick={() => void handleRevokeSingleKey(k.keyId)}
-                            className="rounded border border-status-blocked-border bg-status-blocked-bg/70 px-1.5 py-0.5 text-[10.5px] font-medium text-status-blocked hover:bg-status-blocked-bg"
-                          >
-                            Revoke
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
+            <h2 className="text-[14.5px] font-semibold text-ink-primary">
+              {tp.topupsHistoryTitle} ({(portalMe?.recentTopups ?? []).length})
+            </h2>
+            <p className="text-xs text-ink-secondary">{tp.topupsHistorySubtitle}</p>
           </div>
-            </>
-          ) : (
-            <div data-testid="portal-mtls-managed-card" className="space-y-4">
-              <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck className="h-4 w-4 text-status-healthy" />
-                    <h2 className="text-[14.5px] font-semibold text-ink-primary">
-                      Managed by Corporate Workstation Certificate (mTLS)
-                    </h2>
-                  </div>
-                  <p className="mt-0.5 text-xs text-ink-secondary">
-                    Phase 1 static personal API keys are closed by organization security policy.
-                    Your workstation authenticates automatically using your IT-managed certificate.
-                  </p>
-                </div>
-                <StatusTag label="MTLS PRODUCTION" tone="healthy" mono />
-              </div>
-
-              <div className="rounded-lg border border-blue-2 bg-blue-1/35 p-4 text-xs leading-relaxed text-ink-secondary">
-                <p className="font-semibold text-ink-primary">
-                  Zero API keys · Zero sign-in required
-                </p>
-                <p className="mt-1">
-                  Open Antigravity App, VS Code, or run{' '}
-                  <code className="font-mono-tabular text-ink-primary">agy models</code> directly.
-                  Your device certificate proves your identity ({currentCtx.user.email}) to the
-                  Gateway and enforces your personal, team, BU, and org budgets automatically.
-                </p>
-              </div>
-
-              <div className="overflow-hidden rounded-lg border border-border">
-                <div className="flex items-center justify-between border-b border-border bg-surface-subtle px-3.5 py-2 text-xs">
-                  <span className="font-medium text-ink-primary">Verify Workstation Connection</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(
-                        'agy models && agy --model gemini-4-hydrogen -p "Reply OK"',
-                      );
-                      setCopiedCmd(true);
-                      window.setTimeout(() => setCopiedCmd(false), 1800);
-                    }}
-                    className="ledger-btn-secondary px-2 py-1 text-[11px]"
-                  >
-                    {copiedCmd ? (
-                      <Check className="h-3 w-3 text-status-healthy" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                    {copiedCmd ? 'Copied' : 'Copy'}
-                  </button>
-                </div>
-                <pre className="overflow-x-auto bg-paper p-3.5 font-mono-tabular text-[11.5px] text-ink-primary">
-{`agy models
-agy --model gemini-4-hydrogen -p "Reply OK"`}
-                </pre>
-              </div>
-
-              {userKeys.length > 0 ? (
-                <div>
-                  <p className="mb-2 text-xs font-semibold text-ink-secondary">
-                    Historical / Previous Keys ({userKeys.length})
-                  </p>
-                  <div className="divide-y divide-border rounded-lg border border-border text-xs">
-                    {userKeys.slice(0, 5).map((k) => (
-                      <div
-                        key={k.keyId}
-                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2"
-                      >
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono-tabular font-semibold text-ink-primary">
-                            {k.keyPrefix}…
-                          </span>
-                          <span className="text-ink-secondary">{k.keyAlias}</span>
-                        </div>
-                        <StatusTag
-                          label={k.revokedAt ? 'REVOKED' : 'BLOCKED BY POLICY'}
-                          tone="blocked"
-                          mono
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          )}
-        </section>
-        ) : null}
-
-        {/* My Top-Up Requests History */}
-        <section className="ledger-surface overflow-hidden" data-testid="portal-topups-history">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
-            <div>
-              <h2 className="text-[14.5px] font-semibold text-ink-primary">
-                My Top-Up Requests ({(portalMe?.recentTopups ?? []).length})
-              </h2>
-              <p className="text-xs text-ink-secondary">
-                Track approval status, temporary headroom expiry, and manager notes.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() =>
-                setTopUpTarget({
-                  mode: 'request',
-                  scopeType: 'user',
-                  scopeId: currentCtx.user.userId,
-                  scopeName: currentCtx.user.displayName,
-                })
-              }
-              className="ledger-btn-secondary text-xs"
-            >
-              <PlusCircle className="h-3.5 w-3.5" />
-              Request Top-Up
-            </button>
-          </div>
-          {(portalMe?.recentTopups ?? []).length === 0 ? (
-            <p className="px-5 py-6 text-center text-xs text-ink-muted">
-              No top-up requests submitted yet. If you hit 90% auto-downgrade or 100% hard stop,
-              submit a request above for manager approval.
-            </p>
-          ) : (
-            <div className="divide-y divide-border text-xs">
-              {(portalMe?.recentTopups ?? []).slice(0, 8).map((req) => (
-                <div
-                  key={req.requestId}
-                  className="flex flex-wrap items-start justify-between gap-3 px-5 py-3"
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono-tabular font-semibold text-ink-primary">
-                        +{formatCurrency(req.requestedUsd, 2)} · {req.durationDays}d
-                      </span>
-                      <TopUpStatusTag status={req.status} />
-                      <span className="text-[11px] text-ink-muted">{req.scopeName}</span>
-                    </div>
-                    <p className="text-ink-secondary">{req.justification}</p>
-                    {req.decisionNote ? (
-                      <p className="text-[11px] text-ink-muted">
-                        Manager note: <span className="text-ink-secondary">{req.decisionNote}</span>
-                      </p>
-                    ) : null}
-                  </div>
-                  <div className="shrink-0 text-right font-mono-tabular text-[11px] text-ink-muted">
-                    <div>Requested {formatDateTime(req.createdAt)}</div>
-                    {req.expiresAt ? <div>Expires {formatDateTime(req.expiresAt)}</div> : null}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {/* PHASE 2: Collapsible Alternative Local Loopback SSO Token Broker (Enterprise only) */}
-        {!isGovCitizenProfile ? (
-        <section className="ledger-surface overflow-hidden" data-testid="portal-phase2">
           <button
             type="button"
-            id="portal-phase2-toggle"
-            aria-expanded={phase2Open}
-            onClick={() => setPhase2Open((v) => !v)}
+            onClick={() => setTopUpTarget(defaultTopUpTarget)}
+            className="ledger-btn-secondary text-xs"
+          >
+            <PlusCircle className="h-3.5 w-3.5" />
+            {primaryTopUpBtnLabel}
+          </button>
+        </div>
+        {(portalMe?.recentTopups ?? []).length === 0 ? (
+          <p className="px-5 py-6 text-center text-xs text-ink-muted">{tp.topupsEmpty}</p>
+        ) : (
+          <div className="divide-y divide-border text-xs">
+            {(portalMe?.recentTopups ?? []).slice(0, 8).map((req) => (
+              <div
+                key={req.requestId}
+                className="flex flex-wrap items-start justify-between gap-3 px-5 py-3"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono-tabular font-semibold text-ink-primary">
+                      +{formatCurrency(req.requestedUsd, 2)} · {req.durationDays}d
+                    </span>
+                    <TopUpStatusTag status={req.status} />
+                    <span className="text-[11px] text-ink-muted">{req.scopeName}</span>
+                  </div>
+                  <p className="text-ink-secondary">{req.justification}</p>
+                  {req.decisionNote ? (
+                    <p className="text-[11px] text-ink-muted">
+                      Note: <span className="text-ink-secondary">{req.decisionNote}</span>
+                    </p>
+                  ) : null}
+                </div>
+                <div className="shrink-0 text-right font-mono-tabular text-[11px] text-ink-muted">
+                  <div>{formatDateTime(req.createdAt)}</div>
+                  {req.expiresAt ? (
+                    <div>
+                      {copy.common.expires} {formatDateTime(req.expiresAt)}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* ================================================================= */}
+      {/* 5) SINGLE COLLAPSED "ADVANCED / LEGACY ACCESS" DISCLOSURE         */}
+      {/*    Completely hidden when isGovCitizenProfile || !allowPhase1Keys */}
+      {/* ================================================================= */}
+      {showAdvancedLegacyAccess ? (
+        <section
+          data-testid="portal-advanced-legacy-access"
+          className="ledger-surface overflow-hidden"
+        >
+          <button
+            type="button"
+            id="portal-advanced-legacy-toggle"
+            data-testid="portal-advanced-legacy-toggle"
+            aria-expanded={advancedLegacyOpen}
+            onClick={() => setAdvancedLegacyOpen((v) => !v)}
             className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors hover:bg-surface-hover"
           >
             <div className="flex items-center gap-2.5">
-              <Terminal className="h-4 w-4 text-accent" />
+              <SlidersHorizontal className="h-4 w-4 text-muted" strokeWidth={1.75} />
               <div>
-                <h2 className="text-[14px] font-semibold text-ink-primary">
-                  Alternative: Local OIDC Loopback Helper (Advanced)
-                </h2>
-                <p className="text-[11.5px] text-ink-secondary">
-                  Optional <code className="font-mono-tabular">127.0.0.1:8787</code> daemon for
-                  4-hour memory-only OIDC key rotation when corporate mTLS certificates are not deployed.
-                </p>
+                <h2 className="text-[13.5px] font-semibold text-ink">{tp.advancedLegacyTitle}</h2>
+                <p className="text-[11.5px] text-muted">{tp.advancedLegacySubtitle}</p>
               </div>
             </div>
-            {phase2Open ? (
-              <ChevronDown className="h-4 w-4 shrink-0 text-ink-muted" />
+            {advancedLegacyOpen ? (
+              <ChevronDown className="h-4 w-4 shrink-0 text-muted" />
             ) : (
-              <ChevronRight className="h-4 w-4 shrink-0 text-ink-muted" />
+              <ChevronRight className="h-4 w-4 shrink-0 text-muted" />
             )}
           </button>
 
-          {phase2Open ? (
-            <div className="space-y-4 border-t border-border p-5">
-
-          <div className="rounded-lg border border-border bg-surface-subtle/50 p-3.5 text-xs leading-relaxed text-ink-secondary">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-semibold text-ink-primary">
-                <ShieldCheck className="h-3.5 w-3.5 text-accent" />
-                Endpoint: <code className="font-mono-tabular">POST /api/v1/auth/exchange</code>
-              </div>
-              <StatusTag label="NO GCP WIF POOL NEEDED" tone="healthy" mono />
-            </div>
-            <p className="mt-1">
-              Validates the developer&apos;s Google Workspace, Microsoft Entra ID, or Okta OIDC JWT
-              directly against your corporate IdP (no GCP Workforce Identity Federation pool setup
-              required) and returns a 4-hour virtual key held only in helper RAM.
-            </p>
-          </div>
-
-          {isDemoSeed ? (
-            <>
-              <button
-                type="button"
-                id="btn-test-phase2-broker"
-                data-testid="btn-test-phase2-broker"
-                disabled={exchanging || currentCtx.user.userStatus !== 'active'}
-                onClick={() => void handleTestPhase2Exchange()}
-                className="ledger-btn-primary w-full py-2.5"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${exchanging ? 'animate-spin' : ''}`} />
-                {exchanging
-                  ? 'Exchanging OIDC Token…'
-                  : 'Test Local Loopback Token Broker (Mint 4h Key)'}
-              </button>
-
-              {brokerResult ? (
-                <div
-                  data-testid="portal-broker-result"
-                  className="space-y-3 rounded-xl border border-accent-border bg-accent-subtle/60 p-4 text-xs"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-blue-5">
-                      Ephemeral 4-Hour Key Active (Memory-Only)
-                    </span>
-                    <span className="font-mono-tabular text-[11px] font-semibold text-blue-5">
-                      TTL {brokerResult.ttlSeconds.toLocaleString()}s
-                    </span>
+          {advancedLegacyOpen ? (
+            <div className="space-y-6 border-t border-line p-5">
+              {/* Legacy Phase 1 Static Virtual Keys & MDM Downloads */}
+              <div className="space-y-4" data-testid="portal-phase1">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <KeyRound className="h-4 w-4 text-accent" />
+                      <h3 className="text-[14px] font-semibold text-ink-primary">
+                        Personal Static Virtual Keys (Testing / POC Only)
+                      </h3>
+                    </div>
+                    <p className="mt-0.5 text-xs text-ink-secondary">
+                      Temporary expiring key for pilot evaluation. Prefer the hardware-bound
+                      connection above for everyday use.
+                    </p>
                   </div>
+                  <StatusTag label="TESTING / POC ONLY" tone="alert" mono />
+                </div>
 
-                  <div className="flex items-center gap-2">
-                    <code className="flex-1 truncate rounded border border-border bg-surface px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-ink-primary">
-                      {brokerResult.ephemeralKey}
-                    </code>
-                    <button
-                      type="button"
-                      id="btn-copy-broker-key"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(brokerResult.ephemeralKey);
-                        setCopiedBroker(true);
-                        window.setTimeout(() => setCopiedBroker(false), 1800);
-                      }}
-                      className="ledger-btn-secondary shrink-0 px-2.5 py-1.5 text-xs"
+                <form
+                  onSubmit={handleGeneratePhase1Key}
+                  className="grid grid-cols-1 items-end gap-3 sm:grid-cols-12"
+                >
+                  <div className="sm:col-span-6">
+                    <label htmlFor="portal-key-alias" className="ledger-label">
+                      Workstation / Key Alias
+                    </label>
+                    <input
+                      id="portal-key-alias"
+                      data-testid="portal-key-alias"
+                      type="text"
+                      required
+                      value={keyAlias}
+                      onChange={(e) => setKeyAlias(e.target.value)}
+                      className="ledger-input font-mono-tabular"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label htmlFor="portal-key-ttl" className="ledger-label">
+                      Expiry TTL
+                    </label>
+                    <select
+                      id="portal-key-ttl"
+                      value={durationDays}
+                      onChange={(e) => setDurationDays(e.target.value)}
+                      className="ledger-input font-mono-tabular"
                     >
-                      {copiedBroker ? (
-                        <Check className="h-3.5 w-3.5 text-status-healthy" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      {copiedBroker ? 'Copied' : 'Copy'}
+                      <option value="7">7 days</option>
+                      <option value="14">14 days</option>
+                      <option value="30">30 days</option>
+                      <option value="60">60 days</option>
+                      <option value="90">90 days</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-3">
+                    <button
+                      type="submit"
+                      id="btn-generate-personal-key"
+                      data-testid="btn-generate-personal-key"
+                      disabled={issuingKey || currentCtx.user.userStatus !== 'active'}
+                      className="ledger-btn-primary h-9 w-full text-xs"
+                    >
+                      {issuingKey ? 'Minting…' : 'Generate Key'}
                     </button>
                   </div>
+                </form>
 
-                  <dl className="grid grid-cols-2 gap-2 border-t border-accent-border/70 pt-2.5 font-mono-tabular text-[11px]">
-                    <div>
-                      <dt className="text-ink-muted">Resolved Org / BU</dt>
-                      <dd className="font-medium text-ink-primary">
-                        {brokerResult.hierarchy.orgId} / {brokerResult.hierarchy.buId}
-                      </dd>
+                {issuedResult ? (
+                  <div
+                    data-testid="portal-issued-key-box"
+                    className="rounded-lg border border-status-healthy-border bg-status-healthy-bg/65 p-3.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-status-healthy">
+                        New Virtual Key Issued (Copy Now — Displayed Once)
+                      </span>
+                      <span className="font-mono-tabular text-[11px] text-ink-secondary">
+                        Expires {formatDateTime(issuedResult.expiresAt)}
+                      </span>
                     </div>
-                    <div>
-                      <dt className="text-ink-muted">Resolved Team</dt>
-                      <dd className="font-medium text-ink-primary">
-                        {brokerResult.hierarchy.teamId}
-                      </dd>
+                    <div className="mt-2 flex items-center gap-2">
+                      <code className="flex-1 truncate rounded border border-border bg-surface px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-ink-primary">
+                        {issuedResult.apiKey}
+                      </code>
+                      <button
+                        type="button"
+                        id="btn-copy-issued-key"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(issuedResult.apiKey);
+                          setCopiedKey(true);
+                          window.setTimeout(() => setCopiedKey(false), 1800);
+                        }}
+                        className="ledger-btn-secondary shrink-0 px-2.5 py-1.5 text-xs"
+                      >
+                        {copiedKey ? (
+                          <Check className="h-3.5 w-3.5 text-status-healthy" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        {copiedKey ? 'Copied' : 'Copy'}
+                      </button>
                     </div>
-                    <div>
-                      <dt className="text-ink-muted">Key Prefix</dt>
-                      <dd className="font-medium text-ink-primary">{brokerResult.keyPrefix}</dd>
+                  </div>
+                ) : null}
+
+                {/* Static Key Setup Commands + MDM Downloads */}
+                <div className="overflow-hidden rounded-lg border border-border">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-3.5 py-2">
+                    <div className="inline-flex rounded-md border border-border bg-canvas p-0.5">
+                      {(['unix', 'windows', 'jetbrains'] as SetupOsTab[]).map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          id={`portal-setup-${tab}`}
+                          onClick={() => setSetupOs(tab)}
+                          className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            setupOs === tab
+                              ? 'bg-surface text-ink-primary shadow-xs'
+                              : 'text-ink-secondary hover:text-ink-primary'
+                          }`}
+                        >
+                          {setupCommands[tab].label}
+                        </button>
+                      ))}
                     </div>
-                    <div>
-                      <dt className="text-ink-muted">Expires At</dt>
-                      <dd className="font-medium text-ink-primary">
-                        {formatDateTime(brokerResult.expiresAt)}
-                      </dd>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        id="btn-download-user-config-json"
+                        data-testid="btn-download-user-config-json"
+                        onClick={handleDownloadUserConfigJson}
+                        className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                      >
+                        <Download className="h-3 w-3" />
+                        Download User config.json
+                      </button>
+                      <button
+                        type="button"
+                        id="btn-download-mdm-json"
+                        data-testid="btn-download-mdm-json"
+                        disabled={downloadingMdm}
+                        onClick={() => void handleDownloadMdmConfig('phase1')}
+                        className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                      >
+                        <Download className="h-3 w-3" />
+                        {downloadingMdm ? 'Downloading…' : 'MDM admin_settings.json'}
+                      </button>
+                      <button
+                        type="button"
+                        id="btn-copy-setup-cmd"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(setupCommands[setupOs].code);
+                          setCopiedCmd(true);
+                          window.setTimeout(() => setCopiedCmd(false), 1800);
+                        }}
+                        className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                      >
+                        {copiedCmd ? (
+                          <Check className="h-3 w-3 text-status-healthy" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedCmd ? 'Copied' : 'Copy Command'}
+                      </button>
                     </div>
-                  </dl>
+                  </div>
+                  <div className="bg-paper p-3.5">
+                    <p className="mb-2 text-[11.5px] text-ink-secondary">
+                      {setupCommands[setupOs].note}
+                    </p>
+                    <pre className="overflow-x-auto font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary">
+                      {setupCommands[setupOs].code}
+                    </pre>
+                  </div>
                 </div>
-              ) : null}
-            </>
-          ) : (
-            <div
-              data-testid="portal-phase2-prod-instructions"
-              className="space-y-3 rounded-lg border border-border bg-surface p-3.5 text-xs"
-            >
-              <p className="font-semibold text-ink-primary">
-                Workstation Setup (OIDC Loopback Helper)
-              </p>
-              <ol className="list-decimal space-y-1.5 pl-4 leading-relaxed text-ink-secondary">
-                <li>
-                  Install the Phase 2 MDM profile pointing Antigravity to{' '}
-                  <code className="font-mono-tabular text-ink-primary">http://127.0.0.1:8787</code>.
-                </li>
-                <li>
-                  Run <code className="font-mono-tabular text-ink-primary">agy_auth_helper.py</code>{' '}
-                  locally so it presents your live OIDC identity token to{' '}
-                  <code className="font-mono-tabular text-ink-primary">/api/v1/auth/exchange</code>.
-                </li>
-                <li>
-                  The helper rotates 4-hour virtual keys automatically in memory with zero secrets
-                  stored on disk.
-                </li>
-              </ol>
-              <button
-                type="button"
-                id="btn-download-phase2-mdm"
-                disabled={downloadingPhase2Mdm}
-                onClick={() => void handleDownloadMdmConfig('phase2')}
-                className="ledger-btn-secondary w-full py-1.5 text-xs"
-              >
-                <Download className="h-3.5 w-3.5" />
-                {downloadingPhase2Mdm
-                  ? 'Downloading…'
-                  : 'Download Phase 2 admin_settings.json (127.0.0.1:8787)'}
-              </button>
-            </div>
-          )}
 
-          {/* Local Helper Launch Snippet */}
-          <div className="rounded-lg border border-line bg-paper p-3.5">
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <p className="text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-                Run Local Loopback Helper (127.0.0.1:8787)
-              </p>
-              <button
-                type="button"
-                id="btn-copy-phase2-helper"
-                onClick={() => {
-                  void navigator.clipboard.writeText(phase2LaunchCommand);
-                  setCopiedHelperCmd(true);
-                  window.setTimeout(() => setCopiedHelperCmd(false), 1800);
-                }}
-                className="ledger-btn-secondary px-2 py-0.5 text-[11px]"
-              >
-                {copiedHelperCmd ? (
-                  <Check className="h-3 w-3 text-status-healthy" />
+                {/* Personal Issued Keys List */}
+                <div>
+                  <p className="mb-2 text-xs font-semibold text-ink-secondary">
+                    Your Issued Keys ({userKeys.length})
+                  </p>
+                  {userKeys.length === 0 ? (
+                    <p className="rounded-lg border border-border bg-surface-subtle/40 px-3.5 py-3 text-xs text-ink-muted">
+                      No static keys issued for {currentCtx.user.displayName}.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-border rounded-lg border border-border text-xs">
+                      {userKeys.slice(0, 5).map((k) => (
+                        <div
+                          key={k.keyId}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono-tabular font-semibold text-ink-primary">
+                              {k.keyPrefix}…
+                            </span>
+                            <span className="text-ink-secondary">{k.keyAlias}</span>
+                            <StatusTag
+                              label={k.authPhase === 'phase2_broker' ? '4h Ephemeral' : 'Static Key'}
+                              tone={k.authPhase === 'phase2_broker' ? 'cobalt' : 'neutral'}
+                              mono
+                            />
+                          </div>
+                          <div className="flex items-center gap-2 font-mono-tabular text-[11px] text-ink-muted">
+                            {k.revokedAt ? (
+                              <StatusTag label="REVOKED" tone="blocked" mono />
+                            ) : (
+                              <>
+                                <span>Expires {formatDateTime(k.expiresAt)}</span>
+                                <button
+                                  type="button"
+                                  id={`portal-revoke-key-${k.keyId}`}
+                                  onClick={() => void handleRevokeSingleKey(k.keyId)}
+                                  className="rounded border border-status-blocked-border bg-status-blocked-bg/70 px-1.5 py-0.5 text-[10.5px] font-medium text-status-blocked hover:bg-status-blocked-bg"
+                                >
+                                  Revoke
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Legacy Python Loopback Helper & Phase 2 MDM Download */}
+              <div className="space-y-4 border-t border-line pt-5" data-testid="portal-phase2">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Terminal className="h-4 w-4 text-accent" />
+                      <h3 className="text-[14px] font-semibold text-ink-primary">
+                        Legacy Python Local Helper (127.0.0.1:8787)
+                      </h3>
+                    </div>
+                    <p className="mt-0.5 text-xs text-ink-secondary">
+                      Exchanges an OIDC JWT via{' '}
+                      <code className="font-mono-tabular">POST /api/v1/auth/exchange</code> for a
+                      4-hour memory-only key.
+                    </p>
+                  </div>
+                  <StatusTag label="LEGACY PYTHON HELPER" tone="neutral" mono />
+                </div>
+
+                {isDemoSeed ? (
+                  <>
+                    <button
+                      type="button"
+                      id="btn-test-phase2-broker"
+                      data-testid="btn-test-phase2-broker"
+                      disabled={exchanging || currentCtx.user.userStatus !== 'active'}
+                      onClick={() => void handleTestPhase2Exchange()}
+                      className="ledger-btn-secondary w-full py-2 text-xs"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${exchanging ? 'animate-spin' : ''}`} />
+                      {exchanging
+                        ? 'Exchanging OIDC Token…'
+                        : 'Test Local OIDC Exchange (Mint 4h Key)'}
+                    </button>
+
+                    {brokerResult ? (
+                      <div
+                        data-testid="portal-broker-result"
+                        className="space-y-2.5 rounded-lg border border-accent-border bg-accent-subtle/60 p-3.5 text-xs"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-blue-5">
+                            Ephemeral 4-Hour Key Active
+                          </span>
+                          <span className="font-mono-tabular text-[11px] font-semibold text-blue-5">
+                            TTL {brokerResult.ttlSeconds.toLocaleString()}s
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <code className="flex-1 truncate rounded border border-border bg-surface px-2.5 py-1.5 font-mono-tabular text-xs font-semibold text-ink-primary">
+                            {brokerResult.ephemeralKey}
+                          </code>
+                          <button
+                            type="button"
+                            id="btn-copy-broker-key"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(brokerResult.ephemeralKey);
+                              setCopiedBroker(true);
+                              window.setTimeout(() => setCopiedBroker(false), 1800);
+                            }}
+                            className="ledger-btn-secondary shrink-0 px-2.5 py-1.5 text-xs"
+                          >
+                            {copiedBroker ? (
+                              <Check className="h-3.5 w-3.5 text-status-healthy" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
+                            {copiedBroker ? 'Copied' : 'Copy'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+                  </>
                 ) : (
-                  <Copy className="h-3 w-3" />
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-paper p-3 text-xs">
+                    <span className="flex items-center gap-1.5 text-ink-secondary">
+                      <ShieldCheck className="h-3.5 w-3.5 text-plot" />
+                      Download MDM profile pointing Antigravity to{' '}
+                      <code className="font-mono-tabular text-ink">http://127.0.0.1:8787</code>.
+                    </span>
+                    <button
+                      type="button"
+                      id="btn-download-phase2-mdm"
+                      disabled={downloadingPhase2Mdm}
+                      onClick={() => void handleDownloadMdmConfig('phase2')}
+                      className="ledger-btn-secondary px-2.5 py-1 text-[11px]"
+                    >
+                      <Download className="h-3 w-3" />
+                      {downloadingPhase2Mdm ? 'Downloading…' : 'Download Phase 2 admin_settings.json'}
+                    </button>
+                  </div>
                 )}
-                {copiedHelperCmd ? 'Copied' : 'Copy'}
-              </button>
-            </div>
-            <pre className="overflow-x-auto font-mono-tabular text-[11px] leading-relaxed text-ink-primary">
-              {phase2LaunchCommand}
-            </pre>
-          </div>
+
+                <div className="rounded-lg border border-line bg-paper p-3.5">
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                      Run Python Local Helper
+                    </p>
+                    <button
+                      type="button"
+                      id="btn-copy-phase2-helper"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(phase2LaunchCommand);
+                        setCopiedHelperCmd(true);
+                        window.setTimeout(() => setCopiedHelperCmd(false), 1800);
+                      }}
+                      className="ledger-btn-secondary px-2 py-0.5 text-[11px]"
+                    >
+                      {copiedHelperCmd ? (
+                        <Check className="h-3 w-3 text-status-healthy" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedHelperCmd ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <pre className="overflow-x-auto font-mono-tabular text-[11px] leading-relaxed text-ink-primary">
+                    {phase2LaunchCommand}
+                  </pre>
+                </div>
+              </div>
             </div>
           ) : null}
         </section>
-        ) : null}
-      </div>
+      ) : null}
 
       <TopUpDrawer
         target={topUpTarget}

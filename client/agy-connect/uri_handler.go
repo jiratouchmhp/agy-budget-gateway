@@ -34,6 +34,7 @@ type EnrollURIParams struct {
 	BrokerHost           string
 	GatewayHost          string
 	ControlPlaneHost     string
+	HostVerifiedByPin    bool
 }
 
 type enrollURIFlags struct {
@@ -50,6 +51,7 @@ type enrollURIFlags struct {
 var (
 	enrollURIConfirmFunc       = confirmEnrollURI
 	enrollURIRunEnrollmentFunc = runBootstrapEnrollment
+	enrollURINotifyFunc        = notifyEnrollResult
 )
 
 // ParseAndValidateEnrollURI strictly validates an agy-connect://enroll?... deep link,
@@ -173,6 +175,7 @@ func ParseAndValidateEnrollURI(rawURI string, pinnedHostsCSV string, allowInsecu
 		BrokerHost:           brokerHost,
 		GatewayHost:          gatewayHost,
 		ControlPlaneHost:     controlPlaneHost,
+		HostVerifiedByPin:    len(pinnedPatterns) > 0,
 	}, nil
 }
 
@@ -462,12 +465,16 @@ func cmdEnrollURI(args []string) error {
 
 	params, err := ParseAndValidateEnrollURI(opts.RawURI, PinnedBrokerHosts, opts.AllowInsecureLocalhost)
 	if err != nil {
+		if !opts.Yes {
+			enrollURINotifyFunc(false, "Antigravity Connect Enrollment Failed", err.Error())
+		}
 		return err
 	}
 
 	if !opts.Yes {
 		confirmed, confirmErr := enrollURIConfirmFunc(params)
 		if confirmErr != nil {
+			enrollURINotifyFunc(false, "Antigravity Connect Enrollment Failed", confirmErr.Error())
 			return confirmErr
 		}
 		if !confirmed {
@@ -476,7 +483,7 @@ func cmdEnrollURI(args []string) error {
 		}
 	}
 
-	return enrollURIRunEnrollmentFunc(enrollmentOptions{
+	runErr := enrollURIRunEnrollmentFunc(enrollmentOptions{
 		ControlPlaneURL:        params.ControlPlaneURL,
 		BrokerURL:              params.BrokerURL,
 		GatewayURL:             params.GatewayURL,
@@ -490,12 +497,34 @@ func cmdEnrollURI(args []string) error {
 		PinnedHostsCSV:         PinnedBrokerHosts,
 		AllowInsecureLocalhost: opts.AllowInsecureLocalhost,
 	})
+	if runErr != nil {
+		if !opts.Yes {
+			enrollURINotifyFunc(false, "Antigravity Connect Enrollment Failed", runErr.Error())
+		}
+		return runErr
+	}
+
+	if !opts.Yes {
+		successMsg := fmt.Sprintf(
+			"Workstation enrolled with %s.\n\nGateway: %s\nLocal proxy: http://127.0.0.1:%d\n\nYou can now launch Antigravity App, VS Code, or 'agy'. Revert any time with: agy-connect revert --yes",
+			params.BrokerHost,
+			params.GatewayURL,
+			opts.Port,
+		)
+		enrollURINotifyFunc(true, "Antigravity Connect Enrolled", successMsg)
+	}
+	return nil
 }
 
 func formatEnrollConfirmationMessage(params *EnrollURIParams) string {
 	var b strings.Builder
 	b.WriteString("Enroll this workstation with Antigravity Connect?\n\n")
-	fmt.Fprintf(&b, "Verified Broker Host: %s\n", params.BrokerHost)
+	if params.HostVerifiedByPin {
+		fmt.Fprintf(&b, "Verified Trusted Host: %s\n", params.BrokerHost)
+	} else {
+		fmt.Fprintf(&b, "Unverified Broker Host: %s\n", params.BrokerHost)
+		b.WriteString("Warning: This binary has no compile-time pinned broker host allowlist. Only proceed if you trust this host.\n")
+	}
 	fmt.Fprintf(&b, "Broker URL: %s\n", params.BrokerURL)
 	if params.GatewayURL != "" {
 		fmt.Fprintf(&b, "Gateway URL: %s\n", params.GatewayURL)
@@ -509,23 +538,27 @@ func formatEnrollConfirmationMessage(params *EnrollURIParams) string {
 }
 
 // confirmEnrollURI prompts the user via native OS dialog (macOS osascript, Windows PowerShell
-// MessageBox, Linux zenity when DISPLAY/WAYLAND_DISPLAY is set) and falls back cleanly to
+// MessageBox, Linux zenity/kdialog when DISPLAY/WAYLAND_DISPLAY is set) and falls back cleanly to
 // stdin TTY confirmation when a GUI session is unavailable.
 func confirmEnrollURI(params *EnrollURIParams) (bool, error) {
 	msg := formatEnrollConfirmationMessage(params)
+	defaultCancel := !params.HostVerifiedByPin
 
 	switch runtime.GOOS {
 	case "darwin":
-		if confirmed, handled := confirmWithMacOSDialog(msg); handled {
+		if confirmed, handled := confirmWithMacOSDialog(msg, defaultCancel); handled {
 			return confirmed, nil
 		}
 	case "windows":
-		if confirmed, handled := confirmWithWindowsDialog(msg); handled {
+		if confirmed, handled := confirmWithWindowsDialog(msg, defaultCancel); handled {
 			return confirmed, nil
 		}
 	default:
 		if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" {
-			if confirmed, handled := confirmWithLinuxZenity(msg); handled {
+			if confirmed, handled := confirmWithLinuxZenity(msg, defaultCancel); handled {
+				return confirmed, nil
+			}
+			if confirmed, handled := confirmWithLinuxKdialog(msg, defaultCancel); handled {
 				return confirmed, nil
 			}
 		}
@@ -534,23 +567,43 @@ func confirmEnrollURI(params *EnrollURIParams) (bool, error) {
 	return confirmEnrollURITTY(params, os.Stdin, os.Stdout)
 }
 
-func confirmWithMacOSDialog(msg string) (confirmed bool, handled bool) {
+func buildMacOSConfirmArgs(msg string, defaultCancel bool) []string {
+	defaultBtn := "Enroll"
+	iconClause := ""
+	if defaultCancel {
+		defaultBtn = "Cancel"
+		iconClause = " with icon caution"
+	}
+	dialogLine := fmt.Sprintf(
+		`display dialog (item 1 of argv) with title "Antigravity Connect Enrollment" buttons {"Cancel", "Enroll"} default button "%s"%s`,
+		defaultBtn,
+		iconClause,
+	)
+	return []string{
+		"-e", "on run argv",
+		"-e", dialogLine,
+		"-e", "end run",
+		"--",
+		msg,
+	}
+}
+
+func confirmWithMacOSDialog(msg string, defaultCancel bool) (confirmed bool, handled bool) {
 	if _, err := exec.LookPath("osascript"); err != nil {
 		return false, false
 	}
-	escaped := strings.ReplaceAll(msg, `\`, `\\`)
-	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
-	escaped = strings.ReplaceAll(escaped, "\n", `\n`)
-	script := fmt.Sprintf(
-		`display dialog "%s" with title "Antigravity Connect Enrollment" buttons {"Cancel", "Enroll"} default button "Enroll"`,
-		escaped,
-	)
-	var stderr bytes.Buffer
-	cmd := exec.Command("osascript", "-e", script)
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command("osascript", buildMacOSConfirmArgs(msg, defaultCancel)...)
+	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err == nil {
-		return true, true
+		// When Cancel is clicked, AppleScript exits with -128 ("User canceled");
+		// additionally verify Enroll was selected.
+		if strings.Contains(stdout.String(), "button returned:Enroll") || !strings.Contains(stdout.String(), "button returned:Cancel") {
+			return true, true
+		}
+		return false, true
 	}
 	errOut := strings.ToLower(stderr.String())
 	if strings.Contains(errOut, "user canceled") || strings.Contains(errOut, "-128") {
@@ -559,7 +612,21 @@ func confirmWithMacOSDialog(msg string) (confirmed bool, handled bool) {
 	return false, false
 }
 
-func confirmWithWindowsDialog(msg string) (confirmed bool, handled bool) {
+func buildWindowsConfirmScript(defaultCancel bool) string {
+	image := "Question"
+	defaultResult := "Yes"
+	if defaultCancel {
+		image = "Warning"
+		defaultResult = "No"
+	}
+	return fmt.Sprintf(
+		`Add-Type -AssemblyName PresentationFramework; $r = [System.Windows.MessageBox]::Show($env:AGY_DIALOG_MSG, 'Antigravity Connect Enrollment', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::%s, [System.Windows.MessageBoxResult]::%s); Write-Output $r`,
+		image,
+		defaultResult,
+	)
+}
+
+func confirmWithWindowsDialog(msg string, defaultCancel bool) (confirmed bool, handled bool) {
 	psPath, err := exec.LookPath("powershell.exe")
 	if err != nil {
 		psPath, err = exec.LookPath("powershell")
@@ -567,12 +634,9 @@ func confirmWithWindowsDialog(msg string) (confirmed bool, handled bool) {
 			return false, false
 		}
 	}
-	escaped := strings.ReplaceAll(msg, "'", "''")
-	script := fmt.Sprintf(
-		`Add-Type -AssemblyName PresentationFramework; $r = [System.Windows.MessageBox]::Show('%s', 'Antigravity Connect Enrollment', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question); Write-Output $r`,
-		escaped,
-	)
-	out, runErr := exec.Command(psPath, "-NoProfile", "-NonInteractive", "-STA", "-Command", script).Output()
+	cmd := exec.Command(psPath, "-NoProfile", "-NonInteractive", "-STA", "-Command", buildWindowsConfirmScript(defaultCancel))
+	cmd.Env = append(os.Environ(), "AGY_DIALOG_MSG="+msg)
+	out, runErr := cmd.Output()
 	if runErr != nil {
 		return false, false
 	}
@@ -586,20 +650,27 @@ func confirmWithWindowsDialog(msg string) (confirmed bool, handled bool) {
 	}
 }
 
-func confirmWithLinuxZenity(msg string) (confirmed bool, handled bool) {
-	zenityPath, err := exec.LookPath("zenity")
-	if err != nil {
-		return false, false
-	}
-	cmd := exec.Command(
-		zenityPath,
+func buildLinuxZenityConfirmArgs(msg string, defaultCancel bool) []string {
+	args := []string{
 		"--question",
 		"--no-markup",
 		"--title=Antigravity Connect Enrollment",
 		"--ok-label=Enroll",
 		"--cancel-label=Cancel",
-		"--text="+msg,
-	)
+	}
+	if defaultCancel {
+		args = append(args, "--default-cancel")
+	}
+	args = append(args, "--text="+msg)
+	return args
+}
+
+func confirmWithLinuxZenity(msg string, defaultCancel bool) (confirmed bool, handled bool) {
+	zenityPath, err := exec.LookPath("zenity")
+	if err != nil {
+		return false, false
+	}
+	cmd := exec.Command(zenityPath, buildLinuxZenityConfirmArgs(msg, defaultCancel)...)
 	err = cmd.Run()
 	if err == nil {
 		return true, true
@@ -612,6 +683,148 @@ func confirmWithLinuxZenity(msg string) (confirmed bool, handled bool) {
 		}
 	}
 	return false, false
+}
+
+func buildLinuxKdialogConfirmArgs(msg string, defaultCancel bool) []string {
+	mode := "--yesno"
+	if defaultCancel {
+		mode = "--warningyesno"
+	}
+	args := []string{
+		mode, msg,
+		"--title", "Antigravity Connect Enrollment",
+		"--yes-label", "Enroll",
+		"--no-label", "Cancel",
+	}
+	if defaultCancel {
+		args = append(args, "--defaultno")
+	}
+	return args
+}
+
+func confirmWithLinuxKdialog(msg string, defaultCancel bool) (confirmed bool, handled bool) {
+	kdialogPath, err := exec.LookPath("kdialog")
+	if err != nil {
+		return false, false
+	}
+	cmd := exec.Command(kdialogPath, buildLinuxKdialogConfirmArgs(msg, defaultCancel)...)
+	err = cmd.Run()
+	if err == nil {
+		return true, true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if exitErr.ExitCode() == 1 {
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// notifyEnrollResult shows a native OS dialog with enrollment outcome for GUI/browser-launched
+// invocations, falling back to stdout/stderr in headless environments.
+func notifyEnrollResult(success bool, title, message string) {
+	switch runtime.GOOS {
+	case "darwin":
+		if notifyWithMacOSDialog(success, title, message) {
+			return
+		}
+	case "windows":
+		if notifyWithWindowsDialog(success, title, message) {
+			return
+		}
+	default:
+		if os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" {
+			if notifyWithLinuxZenity(success, title, message) {
+				return
+			}
+			if notifyWithLinuxKdialog(success, title, message) {
+				return
+			}
+		}
+	}
+
+	if success {
+		fmt.Fprintf(os.Stdout, "%s: %s\n", title, message)
+	} else {
+		fmt.Fprintf(os.Stderr, "%s: %s\n", title, message)
+	}
+}
+
+func buildMacOSNotifyArgs(success bool, title, message string) []string {
+	icon := "stop"
+	if success {
+		icon = "note"
+	}
+	dialogLine := fmt.Sprintf(
+		`display dialog (item 1 of argv) with title (item 2 of argv) buttons {"OK"} default button "OK" with icon %s`,
+		icon,
+	)
+	return []string{
+		"-e", "on run argv",
+		"-e", dialogLine,
+		"-e", "end run",
+		"--",
+		message,
+		title,
+	}
+}
+
+func notifyWithMacOSDialog(success bool, title, message string) bool {
+	if _, err := exec.LookPath("osascript"); err != nil {
+		return false
+	}
+	return exec.Command("osascript", buildMacOSNotifyArgs(success, title, message)...).Run() == nil
+}
+
+func buildWindowsNotifyScript(success bool) string {
+	image := "Error"
+	if success {
+		image = "Information"
+	}
+	return fmt.Sprintf(
+		`Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show($env:AGY_DIALOG_MSG, $env:AGY_DIALOG_TITLE, [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::%s)`,
+		image,
+	)
+}
+
+func notifyWithWindowsDialog(success bool, title, message string) bool {
+	psPath, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		psPath, err = exec.LookPath("powershell")
+		if err != nil {
+			return false
+		}
+	}
+	cmd := exec.Command(psPath, "-NoProfile", "-NonInteractive", "-STA", "-Command", buildWindowsNotifyScript(success))
+	cmd.Env = append(os.Environ(), "AGY_DIALOG_MSG="+message, "AGY_DIALOG_TITLE="+title)
+	return cmd.Run() == nil
+}
+
+func notifyWithLinuxZenity(success bool, title, message string) bool {
+	zenityPath, err := exec.LookPath("zenity")
+	if err != nil {
+		return false
+	}
+	mode := "--error"
+	if success {
+		mode = "--info"
+	}
+	cmd := exec.Command(zenityPath, mode, "--no-markup", "--title="+title, "--text="+message)
+	return cmd.Run() == nil
+}
+
+func notifyWithLinuxKdialog(success bool, title, message string) bool {
+	kdialogPath, err := exec.LookPath("kdialog")
+	if err != nil {
+		return false
+	}
+	mode := "--error"
+	if success {
+		mode = "--msgbox"
+	}
+	cmd := exec.Command(kdialogPath, mode, message, "--title", title)
+	return cmd.Run() == nil
 }
 
 func confirmEnrollURITTY(params *EnrollURIParams, in io.Reader, out io.Writer) (bool, error) {

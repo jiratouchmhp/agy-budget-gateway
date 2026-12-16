@@ -82,12 +82,14 @@ locals {
     "agy-self-serve-invite-code",
     "agy-broker-signing-key",
     "agy-citizen-id-pepper",
+    "agy-client-ip-hash-salt",
   ]
 
   gateway_secret_names = [
     "agy-litellm-master-key",
     "agy-litellm-salt-key",
     "agy-pg-password",
+    "agy-client-ip-hash-salt",
   ]
 
   control_plane_secret_names = [

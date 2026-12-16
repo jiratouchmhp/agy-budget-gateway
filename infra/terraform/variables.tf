@@ -305,6 +305,18 @@ variable "oidc_enforce" {
   default     = true
 }
 
+variable "oidc_service_account_roles" {
+  description = "Optional comma-separated per-service-account role mapping passed as OIDC_SERVICE_ACCOUNT_ROLES (e.g., 'agy-idp-sync-sa-prod@proj.iam.gserviceaccount.com=directory_sync'). Supported roles: 'directory_sync' or 'org_admin'."
+  type        = string
+  default     = ""
+}
+
+variable "enable_bootstrap_reset_job" {
+  description = "When true, provisions the destructive on-demand Cloud Run v2 Job (agy-bootstrap-reset-job-<env>) for wiping and re-bootstrapping pilot/staging Control Plane databases. Defaults to false for production safety."
+  type        = bool
+  default     = false
+}
+
 # ------------------------------------------------------------------------------
 # Optional Private IAP-Accessible Antigravity CLI Test VM
 # ------------------------------------------------------------------------------

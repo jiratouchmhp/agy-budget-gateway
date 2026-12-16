@@ -364,6 +364,19 @@ resource "google_cloud_run_v2_service" "litellm_gateway" {
         value = "false"
       }
       env {
+        name  = "DISABLE_ADMIN_UI"
+        value = "true"
+      }
+      env {
+        name = "CLIENT_IP_HASH_SALT"
+        value_source {
+          secret_key_ref {
+            secret  = var.gateway_secret_ids["agy-client-ip-hash-salt"]
+            version = "latest"
+          }
+        }
+      }
+      env {
         name  = "MTLS_TRUST_PROXY_HEADERS"
         value = var.enable_gateway_mtls ? "true" : "false"
       }
@@ -566,7 +579,7 @@ resource "google_cloud_run_v2_service" "control_plane" {
 
       liveness_probe {
         http_get {
-          path = "/healthz"
+          path = "/livez"
           port = 8080
         }
         period_seconds    = 30
@@ -633,6 +646,13 @@ resource "google_cloud_run_v2_service" "control_plane" {
       env {
         name  = "OIDC_ALLOWED_SERVICE_ACCOUNTS"
         value = var.idp_sync_sa_email
+      }
+      dynamic "env" {
+        for_each = trimspace(var.oidc_service_account_roles) != "" ? [1] : []
+        content {
+          name  = "OIDC_SERVICE_ACCOUNT_ROLES"
+          value = trimspace(var.oidc_service_account_roles)
+        }
       }
       env {
         name  = "CORS_ALLOWED_ORIGINS"
@@ -753,6 +773,10 @@ resource "google_cloud_run_v2_service" "control_plane" {
       env {
         name  = "BQ_SOC_AUDIT_TABLE"
         value = var.enable_console_soc_audit_viewer ? var.soc_audit_table_fqn : ""
+      }
+      env {
+        name  = "PROMPT_AUDIT_RETENTION_DAYS"
+        value = tostring(var.prompt_audit_retention_days)
       }
       env {
         name  = "BQ_BILLING_EXPORT_TABLE"
@@ -1165,6 +1189,7 @@ resource "google_cloud_scheduler_job" "idp_directory_sync" {
 # the `litellm` database or any non-`agy-*` resources:
 #   gcloud run jobs execute agy-bootstrap-reset-job-<env> --region=<region> --wait
 resource "google_cloud_run_v2_job" "bootstrap_reset" {
+  count               = var.enable_bootstrap_reset_job ? 1 : 0
   project             = var.project_id
   name                = "agy-bootstrap-reset-job-${var.environment}"
   location            = var.region
@@ -1438,10 +1463,10 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
 }
 
 resource "google_cloud_run_v2_job_iam_member" "bootstrap_reset_admin_invoker" {
-  count    = var.admin_user_email != "" ? 1 : 0
+  count    = var.enable_bootstrap_reset_job && var.admin_user_email != "" ? 1 : 0
   project  = var.project_id
   location = var.region
-  name     = google_cloud_run_v2_job.bootstrap_reset.name
+  name     = google_cloud_run_v2_job.bootstrap_reset[0].name
   role     = "roles/run.invoker"
   member   = "user:${var.admin_user_email}"
 }

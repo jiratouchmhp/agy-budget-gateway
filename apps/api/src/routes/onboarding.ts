@@ -1,6 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
 import {
   DEFAULT_DOWNGRADE_MAP,
+  DeploymentProfileSchema,
   OnboardingCompleteInputSchema,
   OnboardingSaveBillingInputSchema,
   OnboardingSaveIdpInputSchema,
@@ -8,6 +10,7 @@ import {
   OnboardingSaveUsersInputSchema,
   OnboardingTestBillingInputSchema,
   OnboardingTestIdpInputSchema,
+  TenantConfigImportInputSchema,
   isSafeHttpsIssuerUrl,
   type BudgetPolicy,
   type IdpConfig,
@@ -15,20 +18,35 @@ import {
   type OnboardingStatusResponse,
   type OnboardingTestBillingResponse,
   type OnboardingTestIdpResponse,
+  type OpsSettings,
   type RolePermissionEntry,
   type Team,
+  type TenantConfigExport,
+  type TenantConfigImportResult,
   type User,
 } from '@agy/shared';
 import { isExternalIdpProvider, isStandaloneIdpProvider } from '../config.js';
 import { hashPassword } from '../services/sessionAuth.js';
 import {
   getAuthenticatedUser,
+  getIapIdentity,
   parseOrReply,
   recordAdminAudit,
   resolveActorEmail,
   type AppServices,
 } from './context.js';
 import { buildOpsCapabilities } from './models.js';
+
+const OnboardingSaveIdpExtendedSchema = OnboardingSaveIdpInputSchema.extend({
+  deploymentProfile: DeploymentProfileSchema.optional(),
+});
+
+const OnboardingCompleteExtendedSchema = OnboardingCompleteInputSchema.extend({
+  deploymentProfile: DeploymentProfileSchema.optional(),
+  oidcScopes: z.string().trim().max(512).optional(),
+  oidcAcrValues: z.string().trim().max(256).optional(),
+  oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+});
 
 export const ROLE_PERMISSIONS_MATRIX: RolePermissionEntry[] = [
   {
@@ -337,7 +355,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
   // Step 1 Save: Identity Provider configuration -> advances to Step 2 (Org, Teams & Billing)
   app.post('/api/v1/onboarding/idp', async (req, reply) => {
     if (!assertOrgAdmin(req, reply)) return;
-    const input = parseOrReply(OnboardingSaveIdpInputSchema, req.body, reply);
+    const input = parseOrReply(OnboardingSaveIdpExtendedSchema, req.body, reply);
     if (!input) return;
 
     const idpConfig = await services.repo.upsertIdpConfig({
@@ -351,6 +369,9 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       oidcIssuerUrl: input.oidcIssuerUrl,
       oidcClientId: input.oidcClientId,
       oidcGroupsClaim: input.oidcGroupsClaim,
+      oidcScopes: input.oidcScopes,
+      oidcAcrValues: input.oidcAcrValues,
+      oidcCitizenIdClaim: input.oidcCitizenIdClaim,
       allowLocalSelfRegistration: input.allowLocalSelfRegistration,
       unmappedUserPolicy: input.unmappedUserPolicy,
       defaultTeamId: input.defaultTeamId,
@@ -358,13 +379,29 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       autoOffboardEnabled: input.autoOffboardEnabled,
     });
 
+    let opsSettings: OpsSettings | undefined;
+    if (input.deploymentProfile !== undefined) {
+      opsSettings = await services.repo.upsertOpsSettings({
+        deploymentProfile: input.deploymentProfile,
+        ...(input.deploymentProfile === 'government_citizen'
+          ? { allowPhase1StaticKeys: false }
+          : {}),
+        updatedBy: resolveActorEmail(req, 'onboarding-wizard'),
+      });
+      await services.budgetEngine.syncOpsSettingsToRedis(opsSettings);
+    }
+
     const prev = await services.repo.getOnboardingState();
     const onboardingState = await services.repo.upsertOnboardingState({
       currentStep: Math.max(prev.currentStep, 2),
       stepsCompleted: { ...prev.stepsCompleted, '1': true },
     });
 
-    return { idpConfig, onboardingState };
+    return {
+      idpConfig,
+      onboardingState,
+      ...(opsSettings ? { opsSettings } : {}),
+    };
   });
 
   // Step 2 Test: Validate BigQuery Cloud Billing Export table read access
@@ -804,11 +841,65 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
   // Mark Onboarding Complete (optionally rotates local admin password or retires bootstrap admin password)
   app.post('/api/v1/onboarding/complete', async (req, reply) => {
     if (!assertOrgAdmin(req, reply)) return;
-    const input = parseOrReply(OnboardingCompleteInputSchema, req.body ?? {}, reply);
+    const input = parseOrReply(OnboardingCompleteExtendedSchema, req.body ?? {}, reply);
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
     let idpConfig = await services.repo.getIdpConfig();
+
+    // ONB-07: Persist citizen OIDC claims if supplied during Step 4 completion
+    if (
+      input.oidcScopes !== undefined ||
+      input.oidcAcrValues !== undefined ||
+      input.oidcCitizenIdClaim !== undefined
+    ) {
+      idpConfig = await services.repo.upsertIdpConfig({
+        ...(input.oidcScopes !== undefined ? { oidcScopes: input.oidcScopes } : {}),
+        ...(input.oidcAcrValues !== undefined ? { oidcAcrValues: input.oidcAcrValues } : {}),
+        ...(input.oidcCitizenIdClaim !== undefined
+          ? { oidcCitizenIdClaim: input.oidcCitizenIdClaim }
+          : {}),
+      });
+    }
+
+    // ONB-01: Safe Bootstrap Retirement Guard — refuse retirement until an org_admin has
+    // completed a verified SSO login AND an org_admin group mapping exists (or an active IAP
+    // org_admin exists in gcp_identity mode).
+    if (input.retireBootstrapAdmin === true && isExternalIdpProvider(idpConfig.activeProvider)) {
+      const [mappings, activeUsers] = await Promise.all([
+        services.repo.listIdpGroupMappings(),
+        services.repo.listUsers({ status: 'active' }),
+      ]);
+      const hasOrgAdminMapping = mappings.some(
+        (m) => m.idpProvider === idpConfig.activeProvider && m.assignedRole === 'org_admin',
+      );
+      const hasVerifiedAdminSso =
+        Boolean(idpConfig.lastVerifiedAdminSsoAt && idpConfig.lastVerifiedAdminSsoAt.trim()) &&
+        hasOrgAdminMapping;
+      const iapIdentity = getIapIdentity(req);
+      const hasActiveIapOrgAdmin =
+        services.config.authMode === 'gcp_identity' &&
+        activeUsers.some(
+          (u) =>
+            u.role === 'org_admin' &&
+            u.status === 'active' &&
+            (u.idpProvider === 'gcp_cloud_identity' ||
+              u.idpSubject.startsWith('iap:') ||
+              (iapIdentity !== undefined && u.email.toLowerCase() === iapIdentity.email.toLowerCase())),
+        );
+
+      if (!hasVerifiedAdminSso && !hasActiveIapOrgAdmin) {
+        return reply.code(409).send({
+          error:
+            'Cannot retire bootstrap admin password until an org_admin completes a verified SSO login and at least one org_admin group mapping exists (or an active IAP org_admin exists in gcp_identity mode).',
+          code: 'SSO_ADMIN_UNVERIFIED',
+        });
+      }
+
+      idpConfig = await services.repo.upsertIdpConfig({
+        bootstrapAdminRetired: true,
+      });
+    }
 
     if (input.newAdminPassword) {
       const targetUser =
@@ -824,20 +915,21 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       }
     }
 
-    if (input.retireBootstrapAdmin === true && isExternalIdpProvider(idpConfig.activeProvider)) {
-      idpConfig = await services.repo.upsertIdpConfig({
-        bootstrapAdminRetired: true,
-      });
-    }
-
     let opsSettings = await services.repo.getOpsSettings();
-    if (
+    const shouldUpdateOps =
       input.allowPhase1StaticKeys !== undefined ||
-      (input.gatewayPublicHost && input.gatewayPublicHost.trim().length > 0)
-    ) {
+      input.deploymentProfile !== undefined ||
+      (input.gatewayPublicHost && input.gatewayPublicHost.trim().length > 0);
+    if (shouldUpdateOps) {
       opsSettings = await services.repo.upsertOpsSettings({
         ...(input.allowPhase1StaticKeys !== undefined
           ? { allowPhase1StaticKeys: input.allowPhase1StaticKeys }
+          : {}),
+        ...(input.deploymentProfile !== undefined
+          ? { deploymentProfile: input.deploymentProfile }
+          : {}),
+        ...(input.deploymentProfile === 'government_citizen'
+          ? { allowPhase1StaticKeys: false }
           : {}),
         ...(input.gatewayPublicHost ? { gatewayPublicHost: input.gatewayPublicHost.trim() } : {}),
         updatedBy: authUser?.email ?? 'org-admin',
@@ -867,5 +959,512 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       completedAt: null,
     });
     return { onboardingState };
+  });
+
+  // -------------------------------------------------------------------------
+  // Workstream 6C: Sanitized Tenant Config Export & Idempotent Dry-Run Import
+  // -------------------------------------------------------------------------
+
+  app.get('/api/v1/ops/export-config', async (req, reply) => {
+    if (!assertOrgAdmin(req, reply)) return;
+
+    const [orgs, bus, teams, policies, models, opsSettings, idpConfig, mappings, partners] =
+      await Promise.all([
+        services.repo.listOrganizations(),
+        services.repo.listBusinessUnits(),
+        services.repo.listTeams(),
+        services.repo.listBudgetPolicies(),
+        services.repo.listModels(),
+        services.repo.getOpsSettings(),
+        services.repo.getIdpConfig(),
+        services.repo.listIdpGroupMappings(),
+        services.repo.listPartnerConfigs(),
+      ]);
+
+    const exported: TenantConfigExport = {
+      schemaVersion: '1.0',
+      exportedAt: new Date().toISOString(),
+      exportedBy: resolveActorEmail(req, 'org-admin'),
+      organizations: orgs.map((o) => ({
+        orgId: o.orgId,
+        name: o.name,
+        costCenter: o.costCenter,
+        active: o.active,
+      })),
+      businessUnits: bus.map((b) => ({
+        buId: b.buId,
+        orgId: b.orgId,
+        name: b.name,
+        costCenter: b.costCenter,
+        buAdminEmail: b.buAdminEmail,
+        active: b.active,
+      })),
+      teams: teams.map((t) => ({
+        teamId: t.teamId,
+        buId: t.buId,
+        orgId: t.orgId,
+        name: t.name,
+        managerEmail: t.managerEmail,
+        litellmTeamId: t.litellmTeamId,
+        active: t.active,
+        expiresAt: t.expiresAt ?? null,
+      })),
+      budgetPolicies: policies
+        .filter((p) => p.scopeType !== 'user')
+        .map((p) => ({
+          scopeType: p.scopeType,
+          scopeId: p.scopeId,
+          monthlyUsdLimit: p.monthlyUsdLimit,
+          ...(p.monthlyUncapped !== undefined ? { monthlyUncapped: p.monthlyUncapped } : {}),
+          dailyUsdLimit: p.dailyUsdLimit,
+          alertPct1: p.alertPct1,
+          alertPct2: p.alertPct2,
+          downgradePct: p.downgradePct,
+          hardStopPct: p.hardStopPct,
+          downgradeMap: p.downgradeMap,
+          resetTimezone: p.resetTimezone,
+          tpmLimit: p.tpmLimit ?? null,
+          rpmLimit: p.rpmLimit ?? null,
+          maxParallelRequests: p.maxParallelRequests ?? null,
+          allowedModelIds: p.allowedModelIds ?? null,
+        })),
+      models: models.map((m) => ({
+        modelId: m.modelId,
+        displayName: m.displayName,
+        provider: m.provider,
+        tier: m.tier,
+        enabled: m.enabled,
+        inputUsdPer1m: m.inputUsdPer1m,
+        outputUsdPer1m: m.outputUsdPer1m,
+        cachedInputUsdPer1m: m.cachedInputUsdPer1m,
+        thinkingOutputUsdPer1m: m.thinkingOutputUsdPer1m,
+        longContextThreshold: m.longContextThreshold,
+        longContextMultiplier: m.longContextMultiplier,
+        downgradeTargetModelId: m.downgradeTargetModelId,
+      })),
+      // Strictly omit webhook URLs (slackWebhookUrl / teamsWebhookUrl) from export
+      opsSettings: {
+        modelArmorMode: opsSettings.modelArmorMode,
+        modelArmorTemplateId: opsSettings.modelArmorTemplateId,
+        failClosedOnRedisError: opsSettings.failClosedOnRedisError,
+        alertEmailRecipients: [...opsSettings.alertEmailRecipients],
+        defaultResetTimezone: opsSettings.defaultResetTimezone,
+        gatewayPublicHost: opsSettings.gatewayPublicHost,
+        controlPlaneHost: opsSettings.controlPlaneHost,
+        promptAuditRetentionDays: opsSettings.promptAuditRetentionDays,
+        autoDowngradeEnabled: opsSettings.autoDowngradeEnabled,
+        allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+        defaultUserMonthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit,
+        defaultUserDailyUsdLimit: opsSettings.defaultUserDailyUsdLimit,
+        seatBenchmarkUsdPerUser: opsSettings.seatBenchmarkUsdPerUser,
+        cacheTargetPct: opsSettings.cacheTargetPct,
+        runawayHourlyUsdThreshold: opsSettings.runawayHourlyUsdThreshold,
+        runawayHourlyReqThreshold: opsSettings.runawayHourlyReqThreshold,
+        bqBillingExportTable: opsSettings.bqBillingExportTable,
+        bqAgyVertexDirectTable: opsSettings.bqAgyVertexDirectTable ?? null,
+        bqAgyVertexAuditTable: opsSettings.bqAgyVertexAuditTable ?? null,
+        deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
+        zeroExposureBrokerEnabled: opsSettings.zeroExposureBrokerEnabled ?? true,
+        brokerAccessTokenTtlSeconds: opsSettings.brokerAccessTokenTtlSeconds ?? 900,
+        brokerRefreshTokenTtlDays: opsSettings.brokerRefreshTokenTtlDays ?? 30,
+        maxDevicesPerUser: opsSettings.maxDevicesPerUser ?? 2,
+        enforceAntigravityClientOnly: opsSettings.enforceAntigravityClientOnly ?? false,
+        requireCitizenIdDedup: opsSettings.requireCitizenIdDedup ?? false,
+        distIdeExtensionEnabled: opsSettings.distIdeExtensionEnabled ?? true,
+        distDesktopInstallerEnabled: opsSettings.distDesktopInstallerEnabled ?? true,
+        distMdmKitsEnabled: opsSettings.distMdmKitsEnabled ?? true,
+        distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
+        allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
+        primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
+        extensionPublisherId: opsSettings.extensionPublisherId ?? 'gov-agy.agy-connect',
+        extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,
+        officialDownloadDomain: opsSettings.officialDownloadDomain ?? null,
+        hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,
+        displayCurrency: opsSettings.displayCurrency ?? 'USD',
+        exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
+      },
+      // Strictly omit secrets & ephemeral sync timestamps from IdP export
+      idpConfig: {
+        activeProvider: idpConfig.activeProvider,
+        entraTenantId: idpConfig.entraTenantId,
+        entraClientId: idpConfig.entraClientId,
+        entraIssuerUrl: idpConfig.entraIssuerUrl,
+        gcpClientId: idpConfig.gcpClientId,
+        gcpDomain: idpConfig.gcpDomain,
+        gcpCustomerId: idpConfig.gcpCustomerId,
+        oidcIssuerUrl: idpConfig.oidcIssuerUrl,
+        oidcClientId: idpConfig.oidcClientId,
+        oidcGroupsClaim: idpConfig.oidcGroupsClaim,
+        oidcScopes: idpConfig.oidcScopes ?? '',
+        oidcAcrValues: idpConfig.oidcAcrValues ?? '',
+        oidcCitizenIdClaim: idpConfig.oidcCitizenIdClaim ?? '',
+        unmappedUserPolicy: idpConfig.unmappedUserPolicy,
+        defaultTeamId: idpConfig.defaultTeamId,
+        allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
+        syncIntervalMinutes: idpConfig.syncIntervalMinutes,
+        autoOffboardEnabled: idpConfig.autoOffboardEnabled,
+      },
+      idpGroupMappings: mappings.map((m) => ({
+        idpProvider: m.idpProvider,
+        idpGroupId: m.idpGroupId,
+        idpGroupName: m.idpGroupName,
+        orgId: m.orgId,
+        buId: m.buId,
+        teamId: m.teamId,
+        assignedRole: m.assignedRole,
+        priority: m.priority,
+      })),
+      partnerConfigs: partners.map((p) => ({
+        partnerId: p.partnerId,
+        name: p.name,
+        enabled: p.enabled,
+        issuer: p.issuer,
+        audience: p.audience,
+        verificationMethod: p.verificationMethod,
+        jwksUrl: p.jwksUrl,
+        publicKeyPem: p.publicKeyPem,
+        secretEnvVar: p.secretEnvVar,
+        citizenIdClaim: p.citizenIdClaim,
+        emailDomainFallback: p.emailDomainFallback,
+        defaultTeamId: p.defaultTeamId,
+        allowedTeamIds: [...(p.allowedTeamIds ?? [])],
+        allowAutoProvision: p.allowAutoProvision,
+        defaultMonthlyUsdLimit: p.defaultMonthlyUsdLimit,
+        defaultDailyUsdLimit: p.defaultDailyUsdLimit,
+        maxParallelRequests: p.maxParallelRequests,
+      })),
+    };
+
+    await recordAdminAudit(services, req, {
+      action: 'ops.config_export',
+      targetType: 'tenant_config',
+      targetId: exported.schemaVersion,
+      summary: `Exported sanitized tenant config (${exported.organizations.length} org, ${exported.businessUnits.length} BUs, ${exported.teams.length} teams, ${exported.models.length} models)`,
+    });
+
+    reply.header('Cache-Control', 'no-store');
+    return exported;
+  });
+
+  app.post<{ Querystring: { dryRun?: string } }>('/api/v1/ops/import-config', async (req, reply) => {
+    if (!assertOrgAdmin(req, reply)) return;
+
+    const rawBody =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const normalizedBody =
+      'config' in rawBody && rawBody.config && typeof rawBody.config === 'object'
+        ? rawBody
+        : { config: rawBody };
+
+    const input = parseOrReply(TenantConfigImportInputSchema, normalizedBody, reply);
+    if (!input) return;
+
+    const queryDryRun = String(req.query?.dryRun ?? '').trim().toLowerCase() === 'true';
+    const dryRun = queryDryRun || input.dryRun === true;
+    const cfg = input.config;
+    const actorEmail = resolveActorEmail(req, 'org-admin');
+    const warnings: string[] = [];
+
+    const [
+      existingOrgs,
+      existingBus,
+      existingTeams,
+      existingPolicies,
+      existingModels,
+      existingMappings,
+      existingPartners,
+    ] = await Promise.all([
+      services.repo.listOrganizations(),
+      services.repo.listBusinessUnits(),
+      services.repo.listTeams(),
+      services.repo.listBudgetPolicies(),
+      services.repo.listModels(),
+      services.repo.listIdpGroupMappings(),
+      services.repo.listPartnerConfigs(),
+    ]);
+
+    const existingOrgMap = new Map(existingOrgs.map((o) => [o.orgId, o]));
+    const existingBuMap = new Map(existingBus.map((b) => [b.buId, b]));
+    const existingTeamMap = new Map(existingTeams.map((t) => [t.teamId, t]));
+    const existingPolicyMap = new Map(
+      existingPolicies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]),
+    );
+    const existingModelMap = new Map(existingModels.map((m) => [m.modelId, m]));
+    const existingMappingMap = new Map(
+      existingMappings.map((m) => [`${m.idpProvider}:${m.idpGroupId.toLowerCase()}`, m]),
+    );
+    const existingPartnerById = new Map(existingPartners.map((p) => [p.partnerId, p]));
+    const existingPartnerByIssuer = new Map(existingPartners.map((p) => [p.issuer, p]));
+
+    const diff: {
+      creates: string[];
+      updates: string[];
+    } = { creates: [], updates: [] };
+
+    for (const o of cfg.organizations) {
+      (existingOrgMap.has(o.orgId) ? diff.updates : diff.creates).push(`org:${o.orgId}`);
+    }
+    for (const b of cfg.businessUnits) {
+      (existingBuMap.has(b.buId) ? diff.updates : diff.creates).push(`bu:${b.buId}`);
+    }
+    for (const t of cfg.teams) {
+      (existingTeamMap.has(t.teamId) ? diff.updates : diff.creates).push(`team:${t.teamId}`);
+    }
+    for (const p of cfg.budgetPolicies) {
+      const key = `${p.scopeType}:${p.scopeId}`;
+      (existingPolicyMap.has(key) ? diff.updates : diff.creates).push(`policy:${key}`);
+    }
+    for (const m of cfg.models) {
+      (existingModelMap.has(m.modelId) ? diff.updates : diff.creates).push(`model:${m.modelId}`);
+    }
+    if (cfg.opsSettings) {
+      diff.updates.push('ops_settings:default');
+      if (cfg.opsSettings.slackWebhookUrl || cfg.opsSettings.teamsWebhookUrl) {
+        warnings.push(
+          'Imported opsSettings contains webhook URLs; webhooks are intentionally omitted from standard exports.',
+        );
+      }
+    }
+    if (cfg.idpConfig) {
+      diff.updates.push(`idp_config:${cfg.idpConfig.activeProvider ?? 'default'}`);
+    }
+    for (const m of cfg.idpGroupMappings ?? []) {
+      const key = `${m.idpProvider}:${m.idpGroupId.toLowerCase()}`;
+      (existingMappingMap.has(key) && !input.replaceIdpGroupMappings
+        ? diff.updates
+        : diff.creates
+      ).push(`idp_mapping:${key}`);
+    }
+    for (const p of cfg.partnerConfigs ?? []) {
+      const exists =
+        (p.partnerId && existingPartnerById.has(p.partnerId)) ||
+        existingPartnerByIssuer.has(p.issuer);
+      (exists ? diff.updates : diff.creates).push(`partner:${p.partnerId ?? p.issuer}`);
+    }
+
+    const summary: TenantConfigImportResult['summary'] = {
+      organizationsUpserted: cfg.organizations.length,
+      businessUnitsUpserted: cfg.businessUnits.length,
+      teamsUpserted: cfg.teams.length,
+      policiesUpserted: cfg.budgetPolicies.length,
+      modelsUpserted: cfg.models.length,
+      opsSettingsUpdated: Boolean(cfg.opsSettings),
+      idpConfigUpdated: Boolean(cfg.idpConfig),
+      idpGroupMappingsUpserted: (cfg.idpGroupMappings ?? []).length,
+      partnerConfigsUpserted: (cfg.partnerConfigs ?? []).length,
+    };
+
+    const appliedAt = new Date().toISOString();
+
+    if (!dryRun) {
+      const policiesToSync: BudgetPolicy[] = [];
+
+      const updatedOpsSettings = await services.repo.withTransaction(async () => {
+        let savedOpsSettings: OpsSettings | null = null;
+        for (const o of cfg.organizations) {
+          if (await services.repo.getOrganization(o.orgId)) {
+            await services.repo.updateOrganization(o.orgId, {
+              name: o.name,
+              costCenter: o.costCenter ?? null,
+              active: o.active,
+            });
+          } else {
+            await services.repo.createOrganization({
+              orgId: o.orgId,
+              name: o.name,
+              costCenter: o.costCenter ?? null,
+            });
+            if (o.active === false) {
+              await services.repo.updateOrganization(o.orgId, { active: false });
+            }
+          }
+        }
+
+        for (const b of cfg.businessUnits) {
+          if (await services.repo.getBusinessUnit(b.buId)) {
+            await services.repo.updateBusinessUnit(b.buId, {
+              name: b.name,
+              costCenter: b.costCenter ?? null,
+              buAdminEmail: b.buAdminEmail ?? null,
+              active: b.active,
+            });
+          } else {
+            await services.repo.createBusinessUnit({
+              buId: b.buId,
+              orgId: b.orgId,
+              name: b.name,
+              costCenter: b.costCenter ?? null,
+              buAdminEmail: b.buAdminEmail ?? null,
+            });
+            if (b.active === false) {
+              await services.repo.updateBusinessUnit(b.buId, { active: false });
+            }
+          }
+        }
+
+        for (const t of cfg.teams) {
+          if (await services.repo.getTeam(t.teamId)) {
+            await services.repo.updateTeam(t.teamId, {
+              buId: t.buId,
+              name: t.name,
+              managerEmail: t.managerEmail,
+              litellmTeamId: t.litellmTeamId ?? null,
+              active: t.active,
+              expiresAt: t.expiresAt ?? null,
+            });
+          } else {
+            await services.repo.createTeam({
+              teamId: t.teamId,
+              orgId: t.orgId,
+              buId: t.buId,
+              name: t.name,
+              managerEmail: t.managerEmail,
+              litellmTeamId: t.litellmTeamId ?? null,
+              expiresAt: t.expiresAt ?? null,
+            });
+            if (t.active === false) {
+              await services.repo.updateTeam(t.teamId, { active: false });
+            }
+          }
+        }
+
+        for (const p of cfg.budgetPolicies) {
+          const existing = await services.repo.getBudgetPolicy(p.scopeType, p.scopeId);
+          const saved = await services.repo.upsertBudgetPolicy(p.scopeType, p.scopeId, {
+            monthlyUsdLimit: p.monthlyUsdLimit,
+            monthlyUncapped: p.monthlyUncapped,
+            dailyUsdLimit: p.dailyUsdLimit,
+            alertPct1: p.alertPct1,
+            alertPct2: p.alertPct2,
+            downgradePct: p.downgradePct,
+            hardStopPct: p.hardStopPct,
+            downgradeMap: p.downgradeMap ?? existing?.downgradeMap ?? { ...DEFAULT_DOWNGRADE_MAP },
+            resetTimezone: p.resetTimezone ?? existing?.resetTimezone,
+            tpmLimit: p.tpmLimit,
+            rpmLimit: p.rpmLimit,
+            maxParallelRequests: p.maxParallelRequests,
+            allowedModelIds: p.allowedModelIds,
+            updatedBy: actorEmail,
+          });
+          policiesToSync.push(saved);
+        }
+
+        for (const m of cfg.models) {
+          if (await services.repo.getModel(m.modelId)) {
+            await services.repo.updateModel(m.modelId, {
+              displayName: m.displayName,
+              provider: m.provider,
+              tier: m.tier,
+              enabled: m.enabled,
+              inputUsdPer1m: m.inputUsdPer1m,
+              outputUsdPer1m: m.outputUsdPer1m,
+              cachedInputUsdPer1m: m.cachedInputUsdPer1m,
+              thinkingOutputUsdPer1m: m.thinkingOutputUsdPer1m,
+              longContextThreshold: m.longContextThreshold,
+              longContextMultiplier: m.longContextMultiplier,
+              downgradeTargetModelId: m.downgradeTargetModelId,
+            });
+          } else {
+            await services.repo.createModel(m);
+          }
+        }
+
+        if (cfg.opsSettings) {
+          const { expectedUpdatedAt: _ignoreExpected, ...safeOpsPatch } = cfg.opsSettings;
+          savedOpsSettings = await services.repo.upsertOpsSettings({
+            ...safeOpsPatch,
+            updatedBy: actorEmail,
+          });
+        }
+
+        if (cfg.idpConfig) {
+          await services.repo.upsertIdpConfig(cfg.idpConfig);
+        }
+
+        if (input.replaceIdpGroupMappings) {
+          await services.repo.deleteAllIdpGroupMappings();
+        }
+        const currentMappings = await services.repo.listIdpGroupMappings();
+        const currentByKey = new Map(
+          currentMappings.map((m) => [`${m.idpProvider}:${m.idpGroupId.toLowerCase()}`, m]),
+        );
+        for (const m of cfg.idpGroupMappings ?? []) {
+          const key = `${m.idpProvider}:${m.idpGroupId.toLowerCase()}`;
+          const existing = currentByKey.get(key);
+          if (existing) {
+            await services.repo.updateIdpGroupMapping(existing.mappingId, {
+              idpGroupName: m.idpGroupName,
+              buId: m.buId,
+              teamId: m.teamId,
+              assignedRole: m.assignedRole,
+              priority: m.priority,
+            });
+          } else {
+            const created = await services.repo.createIdpGroupMapping(m);
+            currentByKey.set(key, created);
+          }
+        }
+
+        for (const p of cfg.partnerConfigs ?? []) {
+          const existing =
+            (p.partnerId ? await services.repo.getPartnerConfig(p.partnerId) : null) ??
+            (await services.repo.getPartnerConfigByIssuer(p.issuer));
+          if (existing) {
+            await services.repo.updatePartnerConfig(existing.partnerId, {
+              name: p.name,
+              enabled: p.enabled,
+              issuer: p.issuer,
+              audience: p.audience,
+              verificationMethod: p.verificationMethod,
+              jwksUrl: p.jwksUrl,
+              publicKeyPem: p.publicKeyPem,
+              secretEnvVar: p.secretEnvVar,
+              citizenIdClaim: p.citizenIdClaim,
+              emailDomainFallback: p.emailDomainFallback,
+              defaultTeamId: p.defaultTeamId,
+              allowedTeamIds: p.allowedTeamIds,
+              allowAutoProvision: p.allowAutoProvision,
+              defaultMonthlyUsdLimit: p.defaultMonthlyUsdLimit,
+              defaultDailyUsdLimit: p.defaultDailyUsdLimit,
+              maxParallelRequests: p.maxParallelRequests,
+            });
+          } else {
+            await services.repo.createPartnerConfig(p);
+          }
+        }
+        return savedOpsSettings;
+      });
+
+      for (const pol of policiesToSync) {
+        await services.budgetEngine.syncPolicyToRedis(pol);
+      }
+      if (cfg.models.length > 0) {
+        await services.budgetEngine.syncAllModelsToRedis();
+      }
+      if (updatedOpsSettings) {
+        await services.budgetEngine.syncOpsSettingsToRedis(updatedOpsSettings);
+      }
+
+      await recordAdminAudit(services, req, {
+        action: 'ops.config_import',
+        targetType: 'tenant_config',
+        targetId: cfg.schemaVersion,
+        summary: `Imported tenant config v${cfg.schemaVersion}: orgs=${summary.organizationsUpserted}, bus=${summary.businessUnitsUpserted}, teams=${summary.teamsUpserted}, policies=${summary.policiesUpserted}, models=${summary.modelsUpserted}`,
+        after: { summary, warnings },
+      });
+    }
+
+    const result: TenantConfigImportResult & {
+      diff: { creates: string[]; updates: string[] };
+    } = {
+      dryRun,
+      appliedAt,
+      summary,
+      warnings,
+      diff,
+    };
+    return result;
   });
 }

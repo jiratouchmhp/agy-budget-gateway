@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -638,5 +640,292 @@ func TestInteractiveDeviceEnrollmentWireContract(t *testing.T) {
 	}
 	if res.DeviceID != "dev-interactive-1" || res.UserEmail != "bob@example.com" {
 		t.Fatalf("unexpected interactive enrollment response: %+v", res)
+	}
+}
+
+func TestProxyPermanentRefreshErrorMappingAnd60sBackoff(t *testing.T) {
+	cases := []struct {
+		code           string
+		brokerStatus   int
+		wantHTTPStatus int
+		wantGRPCStatus string
+	}{
+		{code: "DEVICE_REVOKED", brokerStatus: http.StatusUnauthorized, wantHTTPStatus: http.StatusUnauthorized, wantGRPCStatus: "UNAUTHENTICATED"},
+		{code: "TOKEN_REUSE_DETECTED", brokerStatus: http.StatusUnauthorized, wantHTTPStatus: http.StatusUnauthorized, wantGRPCStatus: "UNAUTHENTICATED"},
+		{code: "COHORT_EXPIRED", brokerStatus: http.StatusForbidden, wantHTTPStatus: http.StatusForbidden, wantGRPCStatus: "PERMISSION_DENIED"},
+		{code: "USER_INACTIVE", brokerStatus: http.StatusForbidden, wantHTTPStatus: http.StatusForbidden, wantGRPCStatus: "PERMISSION_DENIED"},
+		{code: "BROKER_DISABLED", brokerStatus: http.StatusForbidden, wantHTTPStatus: http.StatusForbidden, wantGRPCStatus: "PERMISSION_DENIED"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			priv, _ := GenerateP256KeyPair()
+			pkcs8, _ := EncodePrivateKeyPKCS8Base64(priv)
+			clock := &testClock{now: time.Unix(1760000000, 0).UTC()}
+			var brokerHits atomic.Int32
+			var recoverNow atomic.Bool
+
+			upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"recovered":true}`))
+			}))
+			defer upstreamSrv.Close()
+
+			brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				brokerHits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				if recoverNow.Load() {
+					tok := makeFakeBrokerJWT(clock.Now().Add(15*time.Minute), 99)
+					_ = json.NewEncoder(w).Encode(TokenRefreshResponse{
+						DeviceID:     "dev-backoff-1",
+						AccessToken:  tok,
+						RefreshToken: "rt-recovered",
+						ExpiresIn:    900,
+						GatewayURL:   upstreamSrv.URL,
+					})
+					return
+				}
+				w.WriteHeader(tc.brokerStatus)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error": "broker rejected",
+					"code":  tc.code,
+				})
+			}))
+			defer brokerSrv.Close()
+
+			const portalURL = "https://portal.agency.go.th"
+			const localSecret = "backoff-local-secret"
+			creds := &StoredCredentials{
+				DevicePrivateKeyPKCS8: pkcs8,
+				DeviceID:              "dev-backoff-1",
+				RefreshToken:          "rt-initial",
+				ControlPlaneURL:       portalURL,
+				BrokerURL:             brokerSrv.URL + "/agy-broker",
+				GatewayURL:            upstreamSrv.URL,
+				UserEmail:             "alice@agency.go.th",
+				LocalSecret:           localSecret,
+				Port:                  8787,
+			}
+			tm, err := NewTokenManager(NewMemorySecretStore(creds), creds, brokerSrv.Client())
+			if err != nil {
+				t.Fatalf("NewTokenManager: %v", err)
+			}
+			tm.nowFn = clock.Now
+
+			proxySrv := httptest.NewServer(NewLoopbackProxy(tm, upstreamSrv.Client()))
+			defer proxySrv.Close()
+
+			doInference := func() (*http.Response, []byte) {
+				req, _ := http.NewRequest(http.MethodPost, proxySrv.URL+"/v1beta/models/gemini-4-hydrogen:generateContent", strings.NewReader("{}"))
+				req.Header.Set(LocalSecretHeaderName, localSecret)
+				resp, err := proxySrv.Client().Do(req)
+				if err != nil {
+					t.Fatalf("proxy request failed: %v", err)
+				}
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				return resp, body
+			}
+
+			// 1. First call hits broker -> returns 401/403 (NOT 502) with Google-style JSON + portal URL
+			resp, body := doInference()
+			if resp.StatusCode != tc.wantHTTPStatus {
+				t.Fatalf("expected HTTP %d for %s, got %d: %s", tc.wantHTTPStatus, tc.code, resp.StatusCode, string(body))
+			}
+			var gErr struct {
+				Error struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+					Status  string `json:"status"`
+					Details []struct {
+						Reason   string            `json:"reason"`
+						Metadata map[string]string `json:"metadata"`
+					} `json:"details"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(body, &gErr); err != nil {
+				t.Fatalf("parse Google-style error JSON: %v\nbody=%s", err, string(body))
+			}
+			if gErr.Error.Code != tc.wantHTTPStatus || gErr.Error.Status != tc.wantGRPCStatus {
+				t.Fatalf("unexpected Google error code/status: %+v", gErr.Error)
+			}
+			if !strings.Contains(gErr.Error.Message, portalURL) {
+				t.Errorf("error message must include Control Plane portal URL %q, got: %q", portalURL, gErr.Error.Message)
+			}
+			if len(gErr.Error.Details) == 0 || gErr.Error.Details[0].Reason != tc.code || gErr.Error.Details[0].Metadata["controlPlaneUrl"] != portalURL {
+				t.Errorf("unexpected error details: %+v", gErr.Error.Details)
+			}
+
+			// 2. /_agy_connect/health exposes lastErrorCode & lastErrorMessage with zero secret leakage
+			hResp, err := proxySrv.Client().Get(proxySrv.URL + "/_agy_connect/health")
+			if err != nil {
+				t.Fatalf("health GET: %v", err)
+			}
+			hBody, _ := io.ReadAll(hResp.Body)
+			hResp.Body.Close()
+			if strings.Contains(string(hBody), localSecret) || strings.Contains(string(hBody), "rt-") {
+				t.Fatalf("health leaked secret material: %s", string(hBody))
+			}
+			var health HealthResponse
+			if err := json.Unmarshal(hBody, &health); err != nil {
+				t.Fatalf("parse health: %v", err)
+			}
+			if health.LastErrorCode != tc.code || !strings.Contains(health.LastErrorMessage, portalURL) {
+				t.Fatalf("expected lastErrorCode=%s & message on health, got %+v", tc.code, health)
+			}
+
+			// 3. Repeated calls within 60s MUST be served from permanent-error backoff cache (zero extra broker hits)
+			clock.Advance(30 * time.Second)
+			for i := 0; i < 4; i++ {
+				r2, _ := doInference()
+				if r2.StatusCode != tc.wantHTTPStatus {
+					t.Fatalf("expected cached HTTP %d during backoff, got %d", tc.wantHTTPStatus, r2.StatusCode)
+				}
+			}
+			if got := brokerHits.Load(); got != 1 {
+				t.Fatalf("expected exactly 1 broker hit during 60s backoff, got %d", got)
+			}
+
+			// 4. Advance clock past 60s -> broker is retried, recovers, and health clears lastError*
+			recoverNow.Store(true)
+			clock.Advance(31 * time.Second)
+			r3, _ := doInference()
+			if r3.StatusCode != http.StatusOK {
+				t.Fatalf("expected HTTP 200 after backoff expiry and recovery, got %d", r3.StatusCode)
+			}
+			if got := brokerHits.Load(); got != 2 {
+				t.Fatalf("expected 2nd broker hit after 60s backoff expired, got %d", got)
+			}
+
+			hResp2, _ := proxySrv.Client().Get(proxySrv.URL + "/_agy_connect/health")
+			var health2 HealthResponse
+			_ = json.NewDecoder(hResp2.Body).Decode(&health2)
+			hResp2.Body.Close()
+			if health2.LastErrorCode != "" || health2.LastErrorMessage != "" {
+				t.Fatalf("expected lastError cleared on recovery, got %+v", health2)
+			}
+		})
+	}
+}
+
+func TestLiveAllowedModelsSyncOnRefreshAndEnrollmentPreservesBackup(t *testing.T) {
+	home := t.TempDir()
+	cfgMgr := &ConfigManager{
+		HomeDir:       home,
+		ShellProfiles: []string{filepath.Join(home, ".bashrc")},
+		GOOS:          "linux",
+	}
+
+	origUserCfg := "{\n  \"theme\": \"solarized-light\",\n  \"mcpServers\": {\"git\": {\"command\": \"uvx\"}}\n}\n"
+	if err := writeFileAtomic(cfgMgr.GeminiConfigPath(), []byte(origUserCfg), 0o600, 0o700); err != nil {
+		t.Fatalf("seed original config.json: %v", err)
+	}
+
+	// 1. Apply initial config with initial allowedModels (e.g. from deviceCompleteResponse)
+	if err := cfgMgr.ApplyConfig(ApplyConfigOptions{
+		Port:        18787,
+		LocalSecret: "sync-secret-1",
+		NoOtel:      true,
+		AllowedModels: []AllowedModelEntry{
+			{ModelID: "gemini-4-hydrogen", DisplayName: "Hydrogen Pilot", Provider: "google", SupportsThinking: true},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	// Verify initial models.list has 1 model
+	readModelIDs := func() []string {
+		raw, err := os.ReadFile(cfgMgr.GeminiConfigPath())
+		if err != nil {
+			t.Fatalf("read config.json: %v", err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("parse config.json: %v", err)
+		}
+		if obj["theme"] != "solarized-light" {
+			t.Fatalf("unrelated user theme lost: %v", obj["theme"])
+		}
+		modelsObj, _ := obj["models"].(map[string]any)
+		list, _ := modelsObj["list"].([]any)
+		var ids []string
+		for _, item := range list {
+			m, _ := item.(map[string]any)
+			if id, ok := m["modelId"].(string); ok {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+
+	if got := readModelIDs(); len(got) != 1 || got[0] != "gemini-4-hydrogen" {
+		t.Fatalf("expected initial 1 allowed model, got %v", got)
+	}
+
+	// 2. Simulate live /token refresh returning updated allowedModels
+	priv, _ := GenerateP256KeyPair()
+	pkcs8, _ := EncodePrivateKeyPKCS8Base64(priv)
+	clock := &testClock{now: time.Unix(1760000000, 0).UTC()}
+
+	brokerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(TokenRefreshResponse{
+			DeviceID:     "dev-sync-1",
+			AccessToken:  makeFakeBrokerJWT(clock.Now().Add(15*time.Minute), 1),
+			RefreshToken: "rt-sync-2",
+			ExpiresIn:    900,
+			GatewayURL:   "https://gw.example.com",
+			AllowedModels: []AllowedModelEntry{
+				{ModelID: "gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen", Provider: "google", SupportsThinking: true},
+				{ModelID: "gemini-4-neon", DisplayName: "Gemini 4 Neon", Provider: "google", SupportsThinking: true},
+			},
+		})
+	}))
+	defer brokerSrv.Close()
+
+	creds := &StoredCredentials{
+		DevicePrivateKeyPKCS8: pkcs8,
+		DeviceID:              "dev-sync-1",
+		RefreshToken:          "rt-sync-1",
+		BrokerURL:             brokerSrv.URL + "/agy-broker",
+		GatewayURL:            "https://gw.example.com",
+		UserEmail:             "sync@example.com",
+		LocalSecret:           "sync-secret-1",
+		Port:                  18787,
+	}
+	tm, err := NewTokenManager(NewMemorySecretStore(creds), creds, brokerSrv.Client())
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	tm.nowFn = clock.Now
+	tm.SetConfigManager(cfgMgr)
+
+	if _, err := tm.GetToken(context.Background()); err != nil {
+		t.Fatalf("GetToken: %v", err)
+	}
+
+	gotIDs := readModelIDs()
+	if len(gotIDs) != 2 || gotIDs[0] != "gemini-4-hydrogen" || gotIDs[1] != "gemini-4-neon" {
+		t.Fatalf("expected live synced models [gemini-4-hydrogen gemini-4-neon], got %v", gotIDs)
+	}
+
+	// 3. Verify pre-install backup manifest is STILL exact original pre-install config, and Revert restores it cleanly!
+	backupRaw, err := os.ReadFile(cfgMgr.BackupConfigPath())
+	if err != nil {
+		t.Fatalf("read backup: %v", err)
+	}
+	if string(backupRaw) != origUserCfg {
+		t.Fatalf("model sync altered pre-install backup!\ngot:\n%s\nwant:\n%s", string(backupRaw), origUserCfg)
+	}
+
+	if _, err := cfgMgr.Revert(); err != nil {
+		t.Fatalf("Revert after model sync: %v", err)
+	}
+	revertedRaw, err := os.ReadFile(cfgMgr.GeminiConfigPath())
+	if err != nil {
+		t.Fatalf("read reverted config: %v", err)
+	}
+	if string(revertedRaw) != origUserCfg {
+		t.Fatalf("expected exact original config restored after sync+revert:\ngot:\n%s\nwant:\n%s", string(revertedRaw), origUserCfg)
 	}
 }

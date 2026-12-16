@@ -10,6 +10,9 @@ import type { FetchImpl } from './litellmClient.js';
 const CLOUD_IDENTITY_BASE_URL = 'https://cloudidentity.googleapis.com/v1';
 const CLOUD_IDENTITY_SCOPE =
   'https://www.googleapis.com/auth/cloud-identity.groups.readonly';
+const ADMIN_DIRECTORY_BASE_URL = 'https://admin.googleapis.com/admin/directory/v1';
+const ADMIN_DIRECTORY_USER_READONLY_SCOPE =
+  'https://www.googleapis.com/auth/admin.directory.user.readonly';
 const GRAPH_BASE_URL = 'https://graph.microsoft.com/v1.0';
 const GCE_METADATA_TOKEN_URL =
   'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token';
@@ -94,6 +97,13 @@ interface CloudIdentitySearchGroupDoc {
   displayName?: string;
 }
 
+interface AdminDirectoryUserDoc {
+  primaryEmail?: string;
+  suspended?: boolean;
+  archived?: boolean;
+  emails?: Array<{ address?: string }>;
+}
+
 interface GraphGroupDoc {
   id?: string;
   displayName?: string;
@@ -153,6 +163,7 @@ export class IdpDirectorySyncService {
   private saEmailResolved = false;
   private cachedSaEmail: string | null = null;
   private cachedGcpToken: { token: string; expiresAtMs: number } | null = null;
+  private cachedGcpAdminDirToken: { token: string; expiresAtMs: number } | null = null;
   private readonly cachedEntraTokens = new Map<
     string,
     { token: string; expiresAtMs: number }
@@ -253,6 +264,136 @@ export class IdpDirectorySyncService {
         : TOKEN_CACHE_TTL_MS;
     this.cachedGcpToken = { token, expiresAtMs: nowMs + ttlMs };
     return token;
+  }
+
+  private async getGoogleAdminDirectoryToken(): Promise<string> {
+    const nowMs = this.now();
+    if (this.cachedGcpAdminDirToken && this.cachedGcpAdminDirToken.expiresAtMs > nowMs) {
+      return this.cachedGcpAdminDirToken.token;
+    }
+
+    if (this.customTokenFetcher) {
+      const token = (await this.customTokenFetcher(ADMIN_DIRECTORY_USER_READONLY_SCOPE)).trim();
+      if (!token) {
+        throw new Error('Metadata token fetcher returned an empty Admin Directory token');
+      }
+      this.cachedGcpAdminDirToken = { token, expiresAtMs: nowMs + TOKEN_CACHE_TTL_MS };
+      return token;
+    }
+
+    if (!this.hasCustomFetch && this.config.nodeEnv === 'test') {
+      throw new Error('GCE metadata server is unavailable in local test environment');
+    }
+
+    const tokenUrl = `${GCE_METADATA_TOKEN_URL}?scopes=${encodeURIComponent(ADMIN_DIRECTORY_USER_READONLY_SCOPE)}`;
+    const res = await this.fetchImpl(tokenUrl, {
+      method: 'GET',
+      headers: { 'Metadata-Flavor': 'Google' },
+      signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      throw new Error(`GCE metadata Admin Directory token returned HTTP ${res.status}`);
+    }
+    const payload = (await res.json()) as { access_token?: string; expires_in?: number };
+    const token = payload.access_token?.trim();
+    if (!token) {
+      throw new Error('GCE metadata Admin Directory token response missing access_token');
+    }
+    const ttlMs =
+      typeof payload.expires_in === 'number' && payload.expires_in > 180
+        ? Math.min(TOKEN_CACHE_TTL_MS, (payload.expires_in - 120) * 1000)
+        : TOKEN_CACHE_TTL_MS;
+    this.cachedGcpAdminDirToken = { token, expiresAtMs: nowMs + ttlMs };
+    return token;
+  }
+
+  /**
+   * ACC-02: Optional Google Workspace Admin SDK Directory lookup for suspended/archived users.
+   * Gracefully warns and falls back when the Control Plane SA lacks `admin.directory.user.readonly`
+   * scope or Workspace User Management Reader role.
+   */
+  private async fetchGoogleSuspendedUserEmails(
+    customerId: string,
+  ): Promise<{ ok: boolean; suspendedEmails: Set<string>; warning: string | null }> {
+    const suspendedEmails = new Set<string>();
+    let token: string;
+    try {
+      token = await this.getGoogleAdminDirectoryToken();
+    } catch {
+      return {
+        ok: false,
+        suspendedEmails,
+        warning:
+          'Google Admin SDK Directory suspended-user check skipped (SA lacks admin.directory.user.readonly scope); continuing with Cloud Identity group memberships.',
+      };
+    }
+
+    let pageToken = '';
+    try {
+      for (let page = 0; page < 20; page += 1) {
+        const url = new URL(`${ADMIN_DIRECTORY_BASE_URL}/users`);
+        url.searchParams.set('customer', customerId);
+        url.searchParams.set('query', 'isSuspended=true');
+        url.searchParams.set('projection', 'basic');
+        url.searchParams.set('maxResults', '500');
+        if (pageToken) {
+          url.searchParams.set('pageToken', pageToken);
+        }
+
+        const res = await this.fetchImpl(url.toString(), {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(API_TIMEOUT_MS),
+        });
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          return {
+            ok: false,
+            suspendedEmails: new Set<string>(),
+            warning:
+              `Google Admin SDK Directory suspended-user lookup unavailable (HTTP ${res.status}; ` +
+              `grant admin.directory.user.readonly / User Management Reader to detect suspended Workspace users while still in groups).`,
+          };
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            suspendedEmails: new Set<string>(),
+            warning: `Google Admin SDK Directory suspended-user lookup returned HTTP ${res.status}; continuing with group memberships.`,
+          };
+        }
+
+        const body = (await res.json()) as {
+          users?: AdminDirectoryUserDoc[];
+          nextPageToken?: string;
+        };
+        for (const u of body.users ?? []) {
+          if (u.suspended === true || u.archived === true) {
+            const primary = u.primaryEmail?.trim().toLowerCase();
+            if (primary && primary.includes('@')) {
+              suspendedEmails.add(primary);
+            }
+            for (const alias of u.emails ?? []) {
+              const addr = alias.address?.trim().toLowerCase();
+              if (addr && addr.includes('@')) {
+                suspendedEmails.add(addr);
+              }
+            }
+          }
+        }
+
+        pageToken = body.nextPageToken?.trim() || '';
+        if (!pageToken) break;
+      }
+      return { ok: true, suspendedEmails, warning: null };
+    } catch (err) {
+      return {
+        ok: false,
+        suspendedEmails: new Set<string>(),
+        warning:
+          `Google Admin SDK Directory suspended-user check unavailable (${err instanceof Error ? err.message : 'network error'}); ` +
+          `continuing with Cloud Identity group memberships.`,
+      };
+    }
   }
 
   private async getEntraGraphToken(
@@ -813,6 +954,20 @@ export class IdpDirectorySyncService {
         actionRequired: buildCloudIdentityActionRequired(saEmail),
         serviceAccountEmail: saEmail,
       };
+    }
+
+    // ACC-02: Optional Admin SDK Directory check to flag suspended Workspace accounts as accountEnabled=false
+    if (memberByEmail.size > 0) {
+      const suspendedCheck = await this.fetchGoogleSuspendedUserEmails(customerId);
+      if (suspendedCheck.ok) {
+        for (const member of memberByEmail.values()) {
+          if (suspendedCheck.suspendedEmails.has(member.email.toLowerCase())) {
+            member.accountEnabled = false;
+          }
+        }
+      } else if (suspendedCheck.warning) {
+        groupWarnings.push(suspendedCheck.warning);
+      }
     }
 
     return {

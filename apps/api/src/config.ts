@@ -4,6 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AuthMode, IdpProvider, SeedMode } from '@agy/shared';
 
+export type ServiceAccountRole = 'directory_sync' | 'org_admin';
+
 export interface AppConfig {
   nodeEnv: string;
   port: number;
@@ -43,6 +45,12 @@ export interface AppConfig {
   gcpDirectoryCustomerId: string;
   /** Allowlisted GCP service account emails permitted to invoke admin/sync routes when OIDC_ENFORCE=true */
   oidcAllowedServiceAccounts: string[];
+  /** Per-SA role assignments parsed from `OIDC_SERVICE_ACCOUNT_ROLES` (legacy `OIDC_ALLOWED_SERVICE_ACCOUNTS` defaults to `org_admin`). */
+  oidcServiceAccountRoles: Record<string, ServiceAccountRole>;
+  /** Explicitly allows Day-0 bootstrap admin recovery when all org_admins are locked out (default false). */
+  allowBootstrapRecovery: boolean;
+  /** Deployed BigQuery Plane B SOC prompt audit retention in days (`PROMPT_AUDIT_RETENTION_DAYS`, default 90). */
+  deployedPromptAuditRetentionDays: number;
   /** Trust Cloud Run / Load Balancer IAP identity headers (`X-Goog-Authenticated-User-Email`) */
   trustIapHeaders: boolean;
   /** Sync `gatewayPublicHost` and `controlPlaneHost` from env vars into `ops_settings` on startup */
@@ -145,6 +153,24 @@ function parseCsvList(val: string | undefined): string[] {
     .split(',')
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
+}
+
+export function parseServiceAccountRoles(
+  val: string | undefined,
+): Record<string, ServiceAccountRole> {
+  const result: Record<string, ServiceAccountRole> = {};
+  if (!val) return result;
+  for (const entry of parseCsvList(val)) {
+    const eqIdx = entry.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const email = entry.slice(0, eqIdx).trim().toLowerCase();
+    const role = entry.slice(eqIdx + 1).trim().toLowerCase();
+    if (!email) continue;
+    if (role === 'directory_sync' || role === 'org_admin') {
+      result[email] = role;
+    }
+  }
+  return result;
 }
 
 function parseAuthMode(raw: string | undefined): AuthMode | undefined {
@@ -291,6 +317,30 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       ? defaultContainerDownloadsDir
       : path.join(repoRoot, 'client-downloads'));
 
+  const legacyAllowedSas =
+    overrides.oidcAllowedServiceAccounts ??
+    parseCsvList(env.OIDC_ALLOWED_SERVICE_ACCOUNTS).map((e) => e.toLowerCase());
+  const explicitSaRoles =
+    overrides.oidcServiceAccountRoles ??
+    parseServiceAccountRoles(env.OIDC_SERVICE_ACCOUNT_ROLES);
+  const oidcServiceAccountRoles: Record<string, ServiceAccountRole> = {};
+  for (const sa of legacyAllowedSas) {
+    const norm = sa.trim().toLowerCase();
+    if (norm) oidcServiceAccountRoles[norm] = 'org_admin';
+  }
+  for (const [sa, role] of Object.entries(explicitSaRoles)) {
+    const norm = sa.trim().toLowerCase();
+    if (norm && (role === 'directory_sync' || role === 'org_admin')) {
+      oidcServiceAccountRoles[norm] = role;
+    }
+  }
+  const oidcAllowedServiceAccounts = Array.from(new Set(Object.keys(oidcServiceAccountRoles)));
+
+  const deployedPromptAuditRetentionDays = Math.min(
+    3650,
+    Math.max(1, Math.round(parseNumber(env.PROMPT_AUDIT_RETENTION_DAYS, 90))),
+  );
+
   const base: AppConfig = {
     nodeEnv,
     port: parseNumber(env.PORT, 8080),
@@ -316,9 +366,10 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     oidcJwksUri: env.OIDC_JWKS_URI?.trim() ?? '',
     oidcGcpDomain: env.OIDC_GCP_DOMAIN?.trim() ?? '',
     gcpDirectoryCustomerId: env.GCP_DIRECTORY_CUSTOMER_ID?.trim() ?? '',
-    oidcAllowedServiceAccounts: parseCsvList(env.OIDC_ALLOWED_SERVICE_ACCOUNTS).map((e) =>
-      e.toLowerCase(),
-    ),
+    oidcAllowedServiceAccounts,
+    oidcServiceAccountRoles,
+    allowBootstrapRecovery: parseBool(env.ALLOW_BOOTSTRAP_RECOVERY, false),
+    deployedPromptAuditRetentionDays,
     trustIapHeaders,
     syncPublicHostsFromEnv: parseBool(env.SYNC_PUBLIC_HOSTS_FROM_ENV, hasExplicitPublicHostEnv),
     gatewayPublicHost:
@@ -376,7 +427,12 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     logLevel: env.LOG_LEVEL?.trim() || (nodeEnv === 'test' ? 'silent' : 'info'),
   };
 
-  return { ...base, ...overrides };
+  return {
+    ...base,
+    ...overrides,
+    oidcAllowedServiceAccounts,
+    oidcServiceAccountRoles,
+  };
 }
 
 export function isPostgresUrl(url: string): boolean {

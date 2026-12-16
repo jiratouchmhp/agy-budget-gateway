@@ -19,8 +19,8 @@ output "idp_sync_job_name" {
 }
 
 output "bootstrap_reset_job_name" {
-  description = "Cloud Run v2 Job name for cleanly purging demo rows and re-bootstrapping starter configuration."
-  value       = google_cloud_run_v2_job.bootstrap_reset.name
+  description = "Cloud Run v2 Job name for cleanly purging demo rows and re-bootstrapping starter configuration (empty when enable_bootstrap_reset_job is false)."
+  value       = try(google_cloud_run_v2_job.bootstrap_reset[0].name, "")
 }
 
 output "control_plane_sa_email" {

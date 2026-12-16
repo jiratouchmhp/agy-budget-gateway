@@ -10,15 +10,19 @@ const {
 } = require('./dpopCrypto');
 const {
   ENROLL_CODE_RE,
+  isDeepLinkEnrollInput,
   isTrustedHost,
+  normalizeTrustedBrokerHosts,
   parseEnrollUri,
   validateEndpointUrl,
 } = require('./uriValidator');
 const {
   applyGatewayConfig,
   getBackupStatus,
+  readConfiguredGatewayInfo,
   readConfiguredLocalSecret,
   revertGatewayConfig,
+  syncAllowedModelsConfig,
 } = require('./configBackup');
 const {
   DEFAULT_PORT,
@@ -38,8 +42,20 @@ const BROKER_DOMAIN_404_CODES = new Set([
 ]);
 
 let activeProxy = null;
+let activePort = DEFAULT_PORT;
 let statusBarItem = null;
+let outputChannel = null;
 let externalDaemonHealthy = false;
+let lastAuthError = null;
+
+function logMessage(level, message) {
+  const line = `[${new Date().toISOString()}] [${level}] ${message}`;
+  if (outputChannel && typeof outputChannel.appendLine === 'function') {
+    outputChannel.appendLine(line);
+  } else if (level === 'WARN' || level === 'ERROR') {
+    console.warn(`[agy-connect] ${message}`);
+  }
+}
 
 function normalizePlatform(platform) {
   if (platform === 'win32') return 'windows';
@@ -57,6 +73,9 @@ function normalizeArch(arch) {
  * @param {Record<string, any>} raw
  */
 function sanitizePersistedCredentials(raw) {
+  const cleanedControlPlane = raw.controlPlaneUrl
+    ? String(raw.controlPlaneUrl).trim().replace(/\/+$/, '')
+    : null;
   return {
     deviceId: String(raw.deviceId || ''),
     privateJwk: raw.privateJwk,
@@ -64,10 +83,74 @@ function sanitizePersistedCredentials(raw) {
     refreshToken: String(raw.refreshToken || ''),
     brokerUrl: String(raw.brokerUrl || '').trim().replace(/\/+$/, ''),
     gatewayUrl: String(raw.gatewayUrl || '').trim().replace(/\/+$/, ''),
+    controlPlaneUrl: cleanedControlPlane || null,
     userEmail: String(raw.userEmail || ''),
     teamName: String(raw.teamName || ''),
     cohortExpiresAt: raw.cohortExpiresAt || null,
   };
+}
+
+/**
+ * Builds the host verification modal specification for enrollment confirmation (`EUX-09`):
+ * - When `trustedBrokerHosts` is non-empty and does not match -> blocked.
+ * - When `trustedBrokerHosts` matches -> labeled "Verified Trusted Host" (info modal).
+ * - When `trustedBrokerHosts` is empty -> labeled "Unverified Host" (warning modal with
+ *   Cancel first as the default safe option).
+ *
+ * @param {string} brokerHost
+ * @param {string[]} [trustedBrokerHosts=[]]
+ */
+function buildEnrollmentConfirmation(brokerHost, trustedBrokerHosts = []) {
+  const cleanedTrusted = normalizeTrustedBrokerHosts(trustedBrokerHosts);
+  const hostPinned = cleanedTrusted.length > 0;
+  const hostVerified = hostPinned && isTrustedHost(brokerHost, cleanedTrusted);
+
+  if (hostPinned && !hostVerified) {
+    return {
+      blocked: true,
+      hostPinned: true,
+      hostVerified: false,
+      error: `Blocked untrusted broker host "${brokerHost}" (not in agyConnect.trustedBrokerHosts).`,
+    };
+  }
+
+  if (hostVerified) {
+    return {
+      blocked: false,
+      hostPinned: true,
+      hostVerified: true,
+      severity: 'info',
+      label: 'Verified Trusted Host',
+      message: `Verified Trusted Host: Connect Antigravity to '${brokerHost}'? Your current ~/.gemini/config/config.json will be backed up automatically.`,
+      detail: `Host '${brokerHost}' matched agyConnect.trustedBrokerHosts.`,
+      buttons: [
+        { title: 'Connect' },
+        { title: 'Cancel', isCloseAffordance: true },
+      ],
+    };
+  }
+
+  return {
+    blocked: false,
+    hostPinned: false,
+    hostVerified: false,
+    severity: 'warning',
+    label: 'Unverified Host',
+    message: `Unverified Host: Connect Antigravity to unverified host '${brokerHost}'? Only continue if this is your organization's official domain. Your current ~/.gemini/config/config.json will be backed up automatically.`,
+    detail:
+      'agyConnect.trustedBrokerHosts is empty, so this broker domain has not been pinned by your organization.',
+    buttons: [
+      { title: 'Cancel', isCloseAffordance: true },
+      { title: 'Connect' },
+    ],
+  };
+}
+
+function isConnectConfirmed(choice) {
+  return (
+    choice === 'Connect' ||
+    Boolean(choice && typeof choice === 'object' && choice.title === 'Connect')
+  );
 }
 
 function getExtensionConfig() {
@@ -249,12 +332,36 @@ async function saveStoredCredentials(context, creds) {
   return sanitized;
 }
 
-function updateStatusBar(state, creds = null, port = DEFAULT_PORT) {
+function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = null) {
   if (!statusBarItem) return;
 
   if (state === 'connecting') {
     statusBarItem.text = '$(sync~spin) AI Grant: Connecting...';
     statusBarItem.tooltip = 'Completing zero-key-exposure Antigravity enrollment...';
+    statusBarItem.backgroundColor = undefined;
+    statusBarItem.show();
+    return;
+  }
+
+  if (state === 're_enroll') {
+    const err = authError || lastAuthError;
+    const lines = ['Antigravity Zero-Key Connect — Re-enrollment Required'];
+    if (err && err.code) {
+      lines.push(`Reason: ${err.code}`);
+    }
+    if (err && (err.fix || err.message)) {
+      lines.push(err.fix || err.message);
+    }
+    if (err && err.portalUrl) {
+      lines.push(`Portal: ${err.portalUrl}`);
+    }
+    lines.push('Click to view status or re-enroll.');
+
+    statusBarItem.text = '$(warning) AI Grant: Re-enroll Required';
+    statusBarItem.tooltip = lines.join('\n');
+    if (typeof vscode.ThemeColor === 'function') {
+      statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+    }
     statusBarItem.show();
     return;
   }
@@ -280,12 +387,14 @@ function updateStatusBar(state, creds = null, port = DEFAULT_PORT) {
 
     statusBarItem.text = '$(shield) AI Grant: Connected';
     statusBarItem.tooltip = lines.join('\n');
+    statusBarItem.backgroundColor = undefined;
     statusBarItem.show();
     return;
   }
 
   statusBarItem.text = '$(shield) AI Grant: Disconnected';
   statusBarItem.tooltip = 'Antigravity Zero-Key Connect — click to sign in or check status';
+  statusBarItem.backgroundColor = undefined;
   statusBarItem.show();
 }
 
@@ -302,78 +411,226 @@ async function stopActiveProxy() {
   externalDaemonHealthy = false;
 }
 
-async function ensureLoopbackProxyRunning(context, creds, initialToken = null, initialExpiresInSec = 0) {
+async function ensureLoopbackProxyRunning(
+  context,
+  creds,
+  initialToken = null,
+  initialExpiresInSec = 0,
+  options = {},
+) {
   const { localPort } = getExtensionConfig();
+  const homeDir = options.homeDir || os.homedir();
+  const allowedModels = Array.isArray(options.allowedModels) ? options.allowedModels : undefined;
+  const otlpEndpoint = options.otlpEndpoint || null;
 
-  // Check if a standalone `agy-connect` daemon (or another window) is already healthy on the port.
+  let bindPort = localPort;
+  let portConflict = false;
+  let conflictingDeviceId = null;
+
+  // Check if a standalone `agy-connect` daemon (or another window) is already healthy on the port,
+  // verifying strict `deviceId` ownership before reusing (`EUX-07`).
   if (!activeProxy || !activeProxy.isRunning) {
     const probe = await probeLocalHealth(localPort);
     if (probe.healthy) {
-      externalDaemonHealthy = true;
-      updateStatusBar('connected', creds, localPort);
-      return { port: localPort, externalDaemon: true };
+      const probeDeviceId =
+        probe.data && typeof probe.data.deviceId === 'string' ? probe.data.deviceId : '';
+      if (probeDeviceId && probeDeviceId === creds.deviceId) {
+        externalDaemonHealthy = true;
+        activePort = localPort;
+        if (probe.data && probe.data.lastErrorCode) {
+          lastAuthError = {
+            code: probe.data.lastErrorCode,
+            message: probe.data.lastErrorMessage || probe.data.lastErrorCode,
+          };
+          updateStatusBar('re_enroll', creds, localPort, lastAuthError);
+        } else {
+          lastAuthError = null;
+          updateStatusBar('connected', creds, localPort);
+        }
+        logMessage(
+          'INFO',
+          `Reusing healthy loopback proxy on 127.0.0.1:${localPort} owned by matching deviceId ${creds.deviceId}`,
+        );
+        return {
+          port: localPort,
+          externalDaemon: true,
+          portConflict: false,
+          conflictingDeviceId: null,
+        };
+      }
+
+      // Different deviceId owns localPort: do NOT reuse; start in-process proxy on ephemeral port 0.
+      portConflict = true;
+      conflictingDeviceId = probeDeviceId || null;
+      bindPort = 0;
+      logMessage(
+        'WARN',
+        `Loopback port 127.0.0.1:${localPort} is owned by another device (${conflictingDeviceId || 'unknown'} !== ${creds.deviceId}); falling back to an ephemeral port with our own X-AGY-Local-Secret.`,
+      );
     }
   }
 
   await stopActiveProxy();
 
-  let localSecret =
-    (await context.secrets.get(LOCAL_SECRET_KEY)) ||
-    readConfiguredLocalSecret({ homeDir: os.homedir() });
+  let localSecret = await context.secrets.get(LOCAL_SECRET_KEY);
+  if (!localSecret && !portConflict) {
+    localSecret = readConfiguredLocalSecret({ homeDir });
+  }
+  let needsConfigUpdate = portConflict || Boolean(options.forceConfigUpdate);
   if (!localSecret) {
     localSecret = generateLocalSecret(32);
     await context.secrets.store(LOCAL_SECRET_KEY, localSecret);
-    applyGatewayConfig({
-      homeDir: os.homedir(),
-      port: localPort,
-      localSecret,
-      gatewayUrl: creds.gatewayUrl,
-    });
+    needsConfigUpdate = true;
   }
 
   const initialExpiresAt =
     initialToken && initialExpiresInSec > 0 ? Date.now() + initialExpiresInSec * 1000 : null;
 
-  const proxy = createLoopbackProxy({
-    port: localPort,
-    localSecret,
-    deviceId: creds.deviceId,
-    privateJwk: creds.privateJwk,
-    publicJwk: creds.publicJwk,
-    brokerUrl: creds.brokerUrl,
-    gatewayUrl: creds.gatewayUrl,
-    refreshToken: creds.refreshToken,
-    accessToken: initialToken,
-    accessTokenExpiresAt: initialExpiresAt,
-    userEmail: creds.userEmail,
-    teamName: creds.teamName,
-    cohortExpiresAt: creds.cohortExpiresAt,
-    secretStore: {
-      saveCredentials: async (updated) => {
-        await saveStoredCredentials(context, updated);
+  const buildProxy = (portToBind) => {
+    let createdProxy = null;
+    createdProxy = createLoopbackProxy({
+      port: portToBind,
+      localSecret,
+      deviceId: creds.deviceId,
+      privateJwk: creds.privateJwk,
+      publicJwk: creds.publicJwk,
+      brokerUrl: creds.brokerUrl,
+      gatewayUrl: creds.gatewayUrl,
+      portalUrl: creds.controlPlaneUrl || null,
+      refreshToken: creds.refreshToken,
+      accessToken: initialToken,
+      accessTokenExpiresAt: initialExpiresAt,
+      userEmail: creds.userEmail,
+      teamName: creds.teamName,
+      cohortExpiresAt: creds.cohortExpiresAt,
+      secretStore: {
+        saveCredentials: async (updated) => {
+          await saveStoredCredentials(context, {
+            ...creds,
+            ...updated,
+          });
+        },
       },
-    },
-  });
+      onAuthFailure: (err) => {
+        lastAuthError = err;
+        logMessage('WARN', `Broker refresh failed [${err.code}]: ${err.message}`);
+        updateStatusBar('re_enroll', creds, (createdProxy && createdProxy.port) || activePort, err);
+      },
+      onAuthRecovered: () => {
+        if (lastAuthError) {
+          lastAuthError = null;
+          logMessage('INFO', 'Broker token refresh recovered.');
+          updateStatusBar('connected', creds, (createdProxy && createdProxy.port) || activePort);
+        }
+      },
+      onAllowedModels: (modelsList) => {
+        try {
+          const syncRes = syncAllowedModelsConfig({ homeDir, allowedModels: modelsList });
+          if (syncRes.updated) {
+            logMessage(
+              'INFO',
+              `Synced ${syncRes.modelCount} allowed model(s) to ${syncRes.configPath}`,
+            );
+          }
+        } catch (syncErr) {
+          logMessage(
+            'WARN',
+            `Failed to sync allowedModels to config.json: ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+          );
+        }
+      },
+    });
+    return createdProxy;
+  };
 
-  const started = await proxy.start();
+  let proxy = buildProxy(bindPort);
+  let started;
+  try {
+    started = await proxy.start();
+  } catch (err) {
+    if (bindPort !== 0 && err && err.code === 'EADDRINUSE') {
+      portConflict = true;
+      needsConfigUpdate = true;
+      logMessage(
+        'WARN',
+        `Loopback port 127.0.0.1:${bindPort} is already in use (EADDRINUSE); falling back to an ephemeral free port.`,
+      );
+      proxy = buildProxy(0);
+      started = await proxy.start();
+    } else {
+      throw err;
+    }
+  }
+
+  const expectedLocalUrl = `http://127.0.0.1:${started.port}`;
+  if (!needsConfigUpdate) {
+    const gwInfo = readConfiguredGatewayInfo({ homeDir });
+    if (!gwInfo || gwInfo.url !== expectedLocalUrl || gwInfo.localSecret !== localSecret) {
+      needsConfigUpdate = true;
+    }
+  }
+
+  if (needsConfigUpdate) {
+    applyGatewayConfig({
+      homeDir,
+      port: started.port,
+      localSecret,
+      gatewayUrl: creds.gatewayUrl,
+      otlpEndpoint,
+      allowedModels,
+    });
+    if (portConflict) {
+      logMessage(
+        'INFO',
+        `Started in-process DPoP proxy on ephemeral port 127.0.0.1:${started.port} and updated config.json with our own X-AGY-Local-Secret.`,
+      );
+    }
+  }
+
   activeProxy = proxy;
+  activePort = started.port;
   externalDaemonHealthy = false;
+  lastAuthError = null;
   updateStatusBar('connected', creds, started.port);
-  return { port: started.port, externalDaemon: false };
+  return {
+    port: started.port,
+    externalDaemon: false,
+    portConflict,
+    conflictingDeviceId,
+  };
 }
 
 /**
  * End-to-end enrollment flow shared by URI handler and manual Enrollment Code command.
  */
-async function performEnrollment(context, { code, brokerUrl, gatewayUrl, brokerHost }) {
+async function performEnrollment(
+  context,
+  { code, brokerUrl, gatewayUrl, controlPlaneUrl = null, brokerHost },
+  options = {},
+) {
   const cfg = getExtensionConfig();
+  const homeDir = options.homeDir || os.homedir();
 
-  const choice = await vscode.window.showInformationMessage(
-    `Connect Antigravity to ${brokerHost}? Your current ~/.gemini/config/config.json will be backed up automatically.`,
-    { modal: true },
-    'Connect',
-  );
-  if (choice !== 'Connect') {
+  const confirmSpec = buildEnrollmentConfirmation(brokerHost, cfg.trustedBrokerHosts);
+  if (confirmSpec.blocked) {
+    vscode.window.showErrorMessage(confirmSpec.error);
+    return false;
+  }
+
+  const modalOptions = { modal: true, detail: confirmSpec.detail };
+  const choice =
+    confirmSpec.severity === 'warning'
+      ? await vscode.window.showWarningMessage(
+          confirmSpec.message,
+          modalOptions,
+          ...confirmSpec.buttons,
+        )
+      : await vscode.window.showInformationMessage(
+          confirmSpec.message,
+          modalOptions,
+          ...confirmSpec.buttons,
+        );
+  if (!isConnectConfirmed(choice)) {
     return false;
   }
 
@@ -400,6 +657,12 @@ async function performEnrollment(context, { code, brokerUrl, gatewayUrl, brokerH
       );
     }
 
+    const finalControlPlaneUrl = String(
+      enrolled.controlPlaneUrl || enrolled.portalUrl || controlPlaneUrl || '',
+    )
+      .trim()
+      .replace(/\/+$/, '') || null;
+
     const creds = await saveStoredCredentials(context, {
       deviceId: enrolled.deviceId,
       privateJwk,
@@ -407,6 +670,7 @@ async function performEnrollment(context, { code, brokerUrl, gatewayUrl, brokerH
       refreshToken: enrolled.refreshToken,
       brokerUrl: finalBrokerUrl,
       gatewayUrl: finalGatewayUrl,
+      controlPlaneUrl: finalControlPlaneUrl,
       userEmail: enrolled.userEmail || '',
       teamName: enrolled.teamName || '',
       cohortExpiresAt: enrolled.cohortExpiresAt || null,
@@ -418,21 +682,34 @@ async function performEnrollment(context, { code, brokerUrl, gatewayUrl, brokerH
       await context.secrets.store(LOCAL_SECRET_KEY, localSecret);
     }
 
-    applyGatewayConfig({
-      homeDir: os.homedir(),
-      port: cfg.localPort,
-      localSecret,
-      gatewayUrl: creds.gatewayUrl,
-      otlpEndpoint: enrolled.otlpEndpoint || null,
-    });
+    const allowedModels = Array.isArray(enrolled.allowedModels)
+      ? enrolled.allowedModels
+      : undefined;
 
     await stopActiveProxy();
-    await ensureLoopbackProxyRunning(
+    const started = await ensureLoopbackProxyRunning(
       context,
       creds,
       enrolled.accessToken || null,
       Number(enrolled.expiresIn) || 0,
+      {
+        homeDir,
+        otlpEndpoint: enrolled.otlpEndpoint || null,
+        allowedModels,
+        forceConfigUpdate: true,
+      },
     );
+
+    if (started.externalDaemon) {
+      applyGatewayConfig({
+        homeDir,
+        port: started.port,
+        localSecret,
+        gatewayUrl: creds.gatewayUrl,
+        otlpEndpoint: enrolled.otlpEndpoint || null,
+        allowedModels,
+      });
+    }
 
     const teamSuffix = creds.teamName ? ` (${creds.teamName})` : '';
     vscode.window.showInformationMessage(
@@ -441,7 +718,11 @@ async function performEnrollment(context, { code, brokerUrl, gatewayUrl, brokerH
     return true;
   } catch (err) {
     const existing = await loadStoredCredentials(context);
-    updateStatusBar(existing && (activeProxy?.isRunning || externalDaemonHealthy) ? 'connected' : 'disconnected', existing, cfg.localPort);
+    updateStatusBar(
+      existing && (activeProxy?.isRunning || externalDaemonHealthy) ? 'connected' : 'disconnected',
+      existing,
+      activePort || cfg.localPort,
+    );
     vscode.window.showErrorMessage(
       `Antigravity Connect enrollment failed: ${err instanceof Error ? err.message : String(err)}`,
     );
@@ -449,65 +730,149 @@ async function performEnrollment(context, { code, brokerUrl, gatewayUrl, brokerH
   }
 }
 
-async function handleConnectWithCode(context) {
+async function handleConnectWithCode(context, options = {}) {
   const cfg = getExtensionConfig();
-  const rawBroker = await vscode.window.showInputBox({
-    title: 'Antigravity Connect: Broker URL',
-    prompt: 'Enter your organization or government program Token Broker URL (https://...)',
-    value: cfg.defaultBrokerUrl,
-    placeHolder: 'https://ai-portal.example.go.th/api/v1/broker',
+  const cleanedTrusted = normalizeTrustedBrokerHosts(cfg.trustedBrokerHosts);
+
+  const rawInput = await vscode.window.showInputBox({
+    title: 'Antigravity Connect: Paste Enrollment Link or Code',
+    prompt:
+      'Paste a full antigravity:// or vscode:// enrollment link from your portal, OR a 5-minute enrollment code (boot_...)',
+    placeHolder:
+      'antigravity://gov-agy.agy-connect/enroll?code=boot_...&broker=https://...  or  boot_...',
     ignoreFocusOut: true,
     validateInput: (val) => {
-      try {
-        const parsed = validateEndpointUrl(val, 'broker');
-        if (cfg.trustedBrokerHosts.length > 0 && !isTrustedHost(parsed.hostname, cfg.trustedBrokerHosts)) {
-          return `Broker host "${parsed.hostname}" is not allowed by agyConnect.trustedBrokerHosts`;
-        }
-        return null;
-      } catch (err) {
-        return err instanceof Error ? err.message : String(err);
+      const trimmed = String(val || '').trim();
+      if (!trimmed) {
+        return 'Paste a full antigravity:// or vscode:// enrollment link, or an enrollment code';
       }
-    },
-  });
-  if (!rawBroker) return;
-
-  const validatedBroker = validateEndpointUrl(rawBroker, 'broker');
-  if (cfg.trustedBrokerHosts.length > 0 && !isTrustedHost(validatedBroker.hostname, cfg.trustedBrokerHosts)) {
-    vscode.window.showErrorMessage(
-      `Blocked untrusted broker host "${validatedBroker.hostname}" (not in agyConnect.trustedBrokerHosts).`,
-    );
-    return;
-  }
-
-  const rawCode = await vscode.window.showInputBox({
-    title: 'Antigravity Connect: Enrollment Code',
-    prompt: 'Paste your 5-minute single-use Enrollment / Bootstrap Code from the citizen or enterprise portal',
-    placeHolder: 'boot_...',
-    password: true,
-    ignoreFocusOut: true,
-    validateInput: (val) => {
-      if (!ENROLL_CODE_RE.test(String(val || '').trim())) {
-        return 'Enrollment code must be 8-256 characters (letters, digits, "_", or "-")';
+      if (isDeepLinkEnrollInput(trimmed)) {
+        try {
+          parseEnrollUri(trimmed, {
+            trustedBrokerHosts: cleanedTrusted,
+            allowInsecureLocalhost: false,
+          });
+          return null;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      }
+      if (!ENROLL_CODE_RE.test(trimmed)) {
+        return 'Enter a valid antigravity:// / vscode:// enrollment link or an 8-256 character enrollment code (letters, digits, "_", or "-")';
       }
       return null;
     },
   });
-  if (!rawCode) return;
+  if (!rawInput) return false;
 
-  await performEnrollment(context, {
-    code: rawCode.trim(),
-    brokerUrl: validatedBroker.url,
-    gatewayUrl: cfg.defaultGatewayUrl || null,
-    brokerHost: validatedBroker.hostname,
-  });
+  const trimmedInput = String(rawInput).trim();
+
+  // EUX-02: Full antigravity:// or vscode:// enrollment link pasted — auto-parse without a separate Broker URL prompt.
+  if (isDeepLinkEnrollInput(trimmedInput)) {
+    let parsed;
+    try {
+      parsed = parseEnrollUri(trimmedInput, {
+        trustedBrokerHosts: cleanedTrusted,
+        allowInsecureLocalhost: false,
+      });
+    } catch (err) {
+      const errCode = err && typeof err.code === 'string' ? ` [${err.code}]` : '';
+      vscode.window.showErrorMessage(
+        `Antigravity Connect rejected enrollment link${errCode}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+
+    return performEnrollment(
+      context,
+      {
+        code: parsed.code,
+        brokerUrl: parsed.brokerUrl,
+        gatewayUrl: parsed.gatewayUrl,
+        controlPlaneUrl: parsed.controlPlaneUrl,
+        brokerHost: parsed.brokerHost,
+      },
+      options,
+    );
+  }
+
+  // Raw enrollment code pasted: validate format, then fall back to defaultBrokerUrl or prompt only when missing.
+  if (!ENROLL_CODE_RE.test(trimmedInput)) {
+    vscode.window.showErrorMessage(
+      'Enrollment code must be 8-256 characters (letters, digits, "_", or "-") or a full antigravity:// enrollment link.',
+    );
+    return false;
+  }
+
+  let validatedBroker = null;
+  if (cfg.defaultBrokerUrl) {
+    try {
+      validatedBroker = validateEndpointUrl(cfg.defaultBrokerUrl, 'broker');
+    } catch (err) {
+      vscode.window.showWarningMessage(
+        `Configured agyConnect.defaultBrokerUrl is invalid (${err instanceof Error ? err.message : String(err)}). Please enter your Broker URL.`,
+      );
+      validatedBroker = null;
+    }
+  }
+
+  if (!validatedBroker) {
+    const rawBroker = await vscode.window.showInputBox({
+      title: 'Antigravity Connect: Broker URL',
+      prompt: 'Enter your organization or government program Token Broker URL (https://...)',
+      value: cfg.defaultBrokerUrl,
+      placeHolder: 'https://ai-portal.example.go.th/api/v1/broker',
+      ignoreFocusOut: true,
+      validateInput: (val) => {
+        try {
+          const parsed = validateEndpointUrl(val, 'broker');
+          if (cleanedTrusted.length > 0 && !isTrustedHost(parsed.hostname, cleanedTrusted)) {
+            return `Broker host "${parsed.hostname}" is not allowed by agyConnect.trustedBrokerHosts`;
+          }
+          return null;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      },
+    });
+    if (!rawBroker) return false;
+
+    try {
+      validatedBroker = validateEndpointUrl(rawBroker, 'broker');
+    } catch (err) {
+      vscode.window.showErrorMessage(
+        `Invalid Broker URL: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return false;
+    }
+  }
+
+  if (cleanedTrusted.length > 0 && !isTrustedHost(validatedBroker.hostname, cleanedTrusted)) {
+    vscode.window.showErrorMessage(
+      `Blocked untrusted broker host "${validatedBroker.hostname}" (not in agyConnect.trustedBrokerHosts).`,
+    );
+    return false;
+  }
+
+  return performEnrollment(
+    context,
+    {
+      code: trimmedInput,
+      brokerUrl: validatedBroker.url,
+      gatewayUrl: cfg.defaultGatewayUrl || null,
+      controlPlaneUrl: null,
+      brokerHost: validatedBroker.hostname,
+    },
+    options,
+  );
 }
 
 async function handleConnectMenu(context) {
   const cfg = getExtensionConfig();
   const items = [
     {
-      label: '$(key) Connect with Enrollment Code',
-      description: 'Paste a 5-minute bootstrap code from your portal',
+      label: '$(key) Connect with Enrollment Link or Code',
+      description: 'Paste a full antigravity:// link or 5-minute bootstrap code from your portal',
       action: 'code',
     },
     {
@@ -559,11 +924,29 @@ async function handleConnectMenu(context) {
 async function handleStatus(context) {
   const cfg = getExtensionConfig();
   const creds = await loadStoredCredentials(context);
-  const health = await probeLocalHealth(cfg.localPort);
+  const currentPort =
+    activeProxy && activeProxy.isRunning ? activeProxy.port : activePort || cfg.localPort;
+  const health = await probeLocalHealth(currentPort);
   const backup = getBackupStatus({ homeDir: os.homedir() });
 
   const items = [];
   if (creds) {
+    const activeErrorCode =
+      (lastAuthError && lastAuthError.code) ||
+      (health.data && health.data.lastErrorCode) ||
+      null;
+    const activeErrorMessage =
+      (lastAuthError && (lastAuthError.fix || lastAuthError.message)) ||
+      (health.data && health.data.lastErrorMessage) ||
+      null;
+
+    if (activeErrorCode) {
+      items.push({
+        label: `$(warning) Re-enroll Required (${activeErrorCode})`,
+        description: activeErrorMessage || 'Select to re-enroll this workstation',
+        action: 'connect',
+      });
+    }
     items.push({
       label: `$(account) User: ${creds.userEmail || 'Unknown'}`,
       description: creds.teamName ? `Team: ${creds.teamName}` : undefined,
@@ -576,8 +959,8 @@ async function handleStatus(context) {
     });
     items.push({
       label: health.healthy
-        ? `$(pulse) Loopback Proxy: Healthy on 127.0.0.1:${cfg.localPort}`
-        : `$(warning) Loopback Proxy: Stopped (port ${cfg.localPort})`,
+        ? `$(pulse) Loopback Proxy: Healthy on 127.0.0.1:${currentPort}`
+        : `$(warning) Loopback Proxy: Stopped (port ${currentPort})`,
       description: health.healthy
         ? externalDaemonHealthy
           ? 'Standalone agy-connect daemon'
@@ -606,7 +989,7 @@ async function handleStatus(context) {
       action: 'noop',
     });
     items.push({
-      label: '$(plug) Connect with Enrollment Code',
+      label: '$(plug) Connect with Enrollment Link or Code',
       description: 'Enroll this workstation with zero static API keys',
       action: 'connect',
     });
@@ -633,9 +1016,9 @@ async function handleStatus(context) {
     await handleConnectWithCode(context);
   } else if (picked.action === 'restart' && creds) {
     try {
-      await ensureLoopbackProxyRunning(context, creds);
+      const restarted = await ensureLoopbackProxyRunning(context, creds);
       vscode.window.showInformationMessage(
-        `Antigravity Connect: Local DPoP proxy running on 127.0.0.1:${cfg.localPort}.`,
+        `Antigravity Connect: Local DPoP proxy running on 127.0.0.1:${restarted.port}.`,
       );
     } catch (err) {
       vscode.window.showErrorMessage(
@@ -647,6 +1030,7 @@ async function handleStatus(context) {
 
 async function handleRevert(context, options = {}) {
   const cfg = getExtensionConfig();
+  const homeDir = options.homeDir || os.homedir();
   if (!options.skipConfirm) {
     const confirm = await vscode.window.showWarningMessage(
       'Disconnect Antigravity Zero-Key Connect, revoke this device, clear saved credentials, and restore your original ~/.gemini/config/config.json?',
@@ -667,6 +1051,8 @@ async function handleRevert(context, options = {}) {
 
   // 2. Stop in-process loopback proxy
   await stopActiveProxy();
+  lastAuthError = null;
+  activePort = cfg.localPort;
 
   // 3. Clear VS Code SecretStorage entries
   await context.secrets.delete(CREDENTIALS_SECRET_KEY);
@@ -675,7 +1061,7 @@ async function handleRevert(context, options = {}) {
   // 4. Cleanly restore or surgically revert ~/.gemini/config/config.json
   let revertSummary = 'Original configuration restored.';
   try {
-    const revertResult = revertGatewayConfig({ homeDir: os.homedir() });
+    const revertResult = revertGatewayConfig({ homeDir });
     revertSummary = revertResult.description || revertSummary;
   } catch (err) {
     vscode.window.showErrorMessage(
@@ -697,9 +1083,16 @@ async function handleRevert(context, options = {}) {
  * @param {import('vscode').ExtensionContext} context
  */
 async function activate(context) {
+  if (typeof vscode.window.createOutputChannel === 'function') {
+    outputChannel = vscode.window.createOutputChannel('Antigravity Zero-Key Connect');
+    context.subscriptions.push(outputChannel);
+  }
+
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBarItem.command = 'agyConnect.status';
   context.subscriptions.push(statusBarItem);
+  lastAuthError = null;
+  activePort = getExtensionConfig().localPort;
   updateStatusBar('disconnected');
 
   // Register URI handler for antigravity://gov-agy.agy-connect/enroll?...
@@ -724,6 +1117,7 @@ async function activate(context) {
         code: parsed.code,
         brokerUrl: parsed.brokerUrl,
         gatewayUrl: parsed.gatewayUrl,
+        controlPlaneUrl: parsed.controlPlaneUrl,
         brokerHost: parsed.brokerHost,
       });
     },
@@ -741,7 +1135,8 @@ async function activate(context) {
   );
 
   // On startup: if credentials exist in SecretStorage, check if standalone agy-connect daemon
-  // is already healthy on 127.0.0.1:<port>/healthz; if not, auto-start in-process loopbackProxy.
+  // is already healthy on 127.0.0.1:<port>/healthz with matching deviceId; if not, auto-start
+  // in-process loopbackProxy (falling back to an ephemeral port on deviceId conflict).
   try {
     const existingCreds = await loadStoredCredentials(context);
     if (existingCreds) {
@@ -758,9 +1153,17 @@ async function activate(context) {
 
 async function deactivate() {
   await stopActiveProxy();
+  lastAuthError = null;
+  activePort = DEFAULT_PORT;
   if (statusBarItem) {
     statusBarItem.dispose();
     statusBarItem = null;
+  }
+  if (outputChannel) {
+    if (typeof outputChannel.dispose === 'function') {
+      outputChannel.dispose();
+    }
+    outputChannel = null;
   }
 }
 
@@ -770,7 +1173,11 @@ module.exports = {
   CREDENTIALS_SECRET_KEY,
   LOCAL_SECRET_KEY,
   sanitizePersistedCredentials,
+  buildEnrollmentConfirmation,
   probeLocalHealth,
   completeBootstrapEnrollment,
   revokeDeviceBestEffort,
+  ensureLoopbackProxyRunning,
+  performEnrollment,
+  handleConnectWithCode,
 };

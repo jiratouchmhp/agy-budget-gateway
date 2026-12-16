@@ -50,14 +50,74 @@ export function BudgetStatusTag({ status }: { status: BudgetStatus }) {
   }
 }
 
-export function BudgetDecisionTag({ decision }: { decision: BudgetDecision }) {
+export interface BudgetDecisionTagProps {
+  decision: BudgetDecision;
+  httpStatus?: number | null;
+  errorCode?: string | null;
+}
+
+export function BudgetDecisionTag({
+  decision,
+  httpStatus,
+  errorCode,
+}: BudgetDecisionTagProps) {
+  const code = (errorCode ?? '').toUpperCase();
+
+  if (
+    httpStatus === 503 ||
+    code.includes('FAIL_CLOSED') ||
+    code.includes('REDIS_UNAVAILABLE') ||
+    code.includes('BUDGET_SERVICE_UNAVAILABLE')
+  ) {
+    return <StatusTag label="Fail-closed 503" tone="blocked" mono />;
+  }
+
+  if (
+    httpStatus === 400 ||
+    code.includes('MODEL_ARMOR') ||
+    code.includes('PROMPT_BLOCKED') ||
+    code.includes('CONTENT_BLOCKED')
+  ) {
+    return <StatusTag label="Model Armor 400" tone="blocked" mono />;
+  }
+
+  if (
+    httpStatus === 403 ||
+    code.includes('POLICY') ||
+    code.includes('MODEL_NOT_ALLOWED') ||
+    code.includes('FORBIDDEN') ||
+    code.includes('CLIENT_ONLY') ||
+    code.includes('SUSPENDED') ||
+    code.includes('OFFBOARDED')
+  ) {
+    return <StatusTag label="Policy 403" tone="alert" mono />;
+  }
+
+  if (httpStatus === 429) {
+    const isUpstreamRateLimit =
+      code.includes('UPSTREAM') ||
+      code.includes('VERTEX') ||
+      code.includes('RATE_LIMIT') ||
+      code.includes('RESOURCE_EXHAUSTED') ||
+      (code.includes('QUOTA') && !code.includes('BUDGET')) ||
+      (decision !== 'BLOCK' && !code.includes('BUDGET'));
+    if (isUpstreamRateLimit) {
+      return <StatusTag label="Upstream 429" tone="alert" mono />;
+    }
+    return <StatusTag label="Budget 429" tone="blocked" mono />;
+  }
+
+  if (typeof httpStatus === 'number' && httpStatus >= 500) {
+    return <StatusTag label={`Upstream ${httpStatus}`} tone="blocked" mono />;
+  }
+
   switch (decision) {
     case 'ALLOW':
       return <StatusTag label="ALLOW" tone="healthy" mono />;
     case 'DOWNGRADE':
       return <StatusTag label="DOWNGRADE" tone="downgraded" mono />;
     case 'BLOCK':
-      return <StatusTag label="BLOCK 429" tone="blocked" mono />;
+      return <StatusTag label="Budget 429" tone="blocked" mono />;
   }
 }
 

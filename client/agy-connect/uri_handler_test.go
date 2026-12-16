@@ -556,3 +556,167 @@ func TestRunBootstrapEnrollmentRejectsUnpinnedServerRedirect(t *testing.T) {
 		t.Errorf("expected error mentioning rejected redirect host, got: %v", err)
 	}
 }
+
+func TestRunCLIAutoDispatchesAgyConnectURIAsArg0(t *testing.T) {
+	origPinned := PinnedBrokerHosts
+	origConfirm := enrollURIConfirmFunc
+	origRun := enrollURIRunEnrollmentFunc
+	origNotify := enrollURINotifyFunc
+	t.Cleanup(func() {
+		PinnedBrokerHosts = origPinned
+		enrollURIConfirmFunc = origConfirm
+		enrollURIRunEnrollmentFunc = origRun
+		enrollURINotifyFunc = origNotify
+	})
+
+	PinnedBrokerHosts = "ai.agency.go.th"
+	var gotOpts enrollmentOptions
+	enrollURIRunEnrollmentFunc = func(opts enrollmentOptions) error {
+		gotOpts = opts
+		return nil
+	}
+	notifyCalled := false
+	enrollURINotifyFunc = func(bool, string, string) {
+		notifyCalled = true
+	}
+
+	// Upper-case scheme prefix should also match case-insensitively.
+	uri := "AGY-CONNECT://enroll?code=Arg0Dispatch_999&broker=" + url.QueryEscape("https://ai.agency.go.th/agy-broker")
+	if err := runCLI([]string{uri, "--yes", "--no-service"}); err != nil {
+		t.Fatalf("runCLI arg0 URI dispatch failed: %v", err)
+	}
+	if gotOpts.BootstrapCode != "Arg0Dispatch_999" || gotOpts.BrokerURL != "https://ai.agency.go.th/agy-broker" {
+		t.Fatalf("unexpected enrollmentOptions from arg0 dispatch: %+v", gotOpts)
+	}
+	if notifyCalled {
+		t.Error("expected notifyEnrollResult NOT to be called when --yes is passed")
+	}
+}
+
+func TestUnpinnedHostWarningAndDefaultCancelDialogs(t *testing.T) {
+	uri := buildTestEnrollURI("ValidCode1234", "https://custom.example.org/agy-broker", "", "")
+
+	// 1. Unpinned (PinnedBrokerHosts == "") -> "Unverified Broker Host" & Cancel default button
+	unpinnedParams, err := ParseAndValidateEnrollURI(uri, "", false)
+	if err != nil {
+		t.Fatalf("ParseAndValidateEnrollURI unpinned: %v", err)
+	}
+	if unpinnedParams.HostVerifiedByPin {
+		t.Fatal("expected HostVerifiedByPin=false when pinnedHostsCSV is empty")
+	}
+	unpinnedMsg := formatEnrollConfirmationMessage(unpinnedParams)
+	if !strings.Contains(unpinnedMsg, "Unverified Broker Host: custom.example.org") {
+		t.Errorf("expected 'Unverified Broker Host' label, got:\n%s", unpinnedMsg)
+	}
+	if strings.Contains(unpinnedMsg, "Verified Broker Host") || strings.Contains(unpinnedMsg, "Verified Trusted Host") {
+		t.Errorf("unpinned confirmation message must NOT say Verified:\n%s", unpinnedMsg)
+	}
+
+	macArgsUnpinned := strings.Join(buildMacOSConfirmArgs(unpinnedMsg, true), " ")
+	if !strings.Contains(macArgsUnpinned, `default button "Cancel"`) || !strings.Contains(macArgsUnpinned, "with icon caution") {
+		t.Errorf("macOS unpinned dialog must default to Cancel with caution icon: %s", macArgsUnpinned)
+	}
+	winScriptUnpinned := buildWindowsConfirmScript(true)
+	if !strings.Contains(winScriptUnpinned, "MessageBoxResult]::No") || !strings.Contains(winScriptUnpinned, "MessageBoxImage]::Warning") {
+		t.Errorf("Windows unpinned dialog must default to No with Warning icon: %s", winScriptUnpinned)
+	}
+	zenityArgsUnpinned := strings.Join(buildLinuxZenityConfirmArgs(unpinnedMsg, true), " ")
+	if !strings.Contains(zenityArgsUnpinned, "--default-cancel") {
+		t.Errorf("Linux zenity unpinned dialog must include --default-cancel: %s", zenityArgsUnpinned)
+	}
+	kdialogArgsUnpinned := strings.Join(buildLinuxKdialogConfirmArgs(unpinnedMsg, true), " ")
+	if !strings.Contains(kdialogArgsUnpinned, "--defaultno") || !strings.Contains(kdialogArgsUnpinned, "--warningyesno") {
+		t.Errorf("Linux kdialog unpinned dialog must include --warningyesno --defaultno: %s", kdialogArgsUnpinned)
+	}
+
+	// 2. Pinned -> "Verified Trusted Host" & Enroll default button
+	pinnedParams, err := ParseAndValidateEnrollURI(uri, "custom.example.org", false)
+	if err != nil {
+		t.Fatalf("ParseAndValidateEnrollURI pinned: %v", err)
+	}
+	if !pinnedParams.HostVerifiedByPin {
+		t.Fatal("expected HostVerifiedByPin=true when pinnedHostsCSV matches")
+	}
+	pinnedMsg := formatEnrollConfirmationMessage(pinnedParams)
+	if !strings.Contains(pinnedMsg, "Verified Trusted Host: custom.example.org") {
+		t.Errorf("expected 'Verified Trusted Host' label, got:\n%s", pinnedMsg)
+	}
+	macArgsPinned := strings.Join(buildMacOSConfirmArgs(pinnedMsg, false), " ")
+	if !strings.Contains(macArgsPinned, `default button "Enroll"`) {
+		t.Errorf("macOS pinned dialog should default to Enroll: %s", macArgsPinned)
+	}
+	winScriptPinned := buildWindowsConfirmScript(false)
+	if !strings.Contains(winScriptPinned, "MessageBoxResult]::Yes") {
+		t.Errorf("Windows pinned dialog should default to Yes: %s", winScriptPinned)
+	}
+}
+
+func TestCmdEnrollURINativeResultDialogWithoutYes(t *testing.T) {
+	origPinned := PinnedBrokerHosts
+	origConfirm := enrollURIConfirmFunc
+	origRun := enrollURIRunEnrollmentFunc
+	origNotify := enrollURINotifyFunc
+	t.Cleanup(func() {
+		PinnedBrokerHosts = origPinned
+		enrollURIConfirmFunc = origConfirm
+		enrollURIRunEnrollmentFunc = origRun
+		enrollURINotifyFunc = origNotify
+	})
+
+	PinnedBrokerHosts = "ai.agency.go.th"
+	uri := buildTestEnrollURI("ValidCode_Dialog99", "https://ai.agency.go.th/agy-broker", "", "")
+
+	type notifyCall struct {
+		success bool
+		title   string
+		message string
+	}
+	var calls []notifyCall
+	enrollURINotifyFunc = func(success bool, title, message string) {
+		calls = append(calls, notifyCall{success: success, title: title, message: message})
+	}
+	enrollURIConfirmFunc = func(p *EnrollURIParams) (bool, error) {
+		return true, nil
+	}
+
+	// 1. Success without --yes -> shows native success dialog
+	enrollURIRunEnrollmentFunc = func(opts enrollmentOptions) error { return nil }
+	if err := cmdEnrollURI([]string{uri}); err != nil {
+		t.Fatalf("expected success, got %v", err)
+	}
+	if len(calls) != 1 || !calls[0].success || !strings.Contains(calls[0].message, "ai.agency.go.th") {
+		t.Fatalf("expected 1 success notification, got %+v", calls)
+	}
+
+	// 2. Enrollment failure without --yes -> shows native error dialog
+	calls = nil
+	enrollURIRunEnrollmentFunc = func(opts enrollmentOptions) error {
+		return os.ErrPermission
+	}
+	if err := cmdEnrollURI([]string{uri}); err == nil {
+		t.Fatal("expected enrollment error")
+	}
+	if len(calls) != 1 || calls[0].success {
+		t.Fatalf("expected 1 error notification, got %+v", calls)
+	}
+
+	// 3. Validation failure (unpinned host rejected) without --yes -> shows native error dialog
+	calls = nil
+	badURI := buildTestEnrollURI("ValidCode_Dialog99", "https://evil.example.net/agy-broker", "", "")
+	if err := cmdEnrollURI([]string{badURI}); err == nil {
+		t.Fatal("expected pinned host rejection error")
+	}
+	if len(calls) != 1 || calls[0].success || !strings.Contains(calls[0].message, "evil.example.net") {
+		t.Fatalf("expected 1 error notification for rejected URI, got %+v", calls)
+	}
+
+	// 4. User cancels confirmation -> no result dialog
+	calls = nil
+	enrollURIConfirmFunc = func(p *EnrollURIParams) (bool, error) { return false, nil }
+	if err := cmdEnrollURI([]string{uri}); err != nil {
+		t.Fatalf("expected nil on cancel, got %v", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("expected 0 notifications on user cancel, got %+v", calls)
+	}
+}

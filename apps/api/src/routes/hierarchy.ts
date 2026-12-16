@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   BulkApplyBudgetInputSchema,
   CreateBUInputSchema,
@@ -130,6 +130,21 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
 
     const today = new Date().toISOString().slice(0, 10);
+    await recordAdminAudit(services, req, {
+      action: 'logs.export',
+      targetType: 'users_csv',
+      targetId: authUser?.role === 'team_manager'
+        ? authUser.teamId
+        : authUser?.role === 'bu_admin'
+          ? authUser.buId
+          : 'org',
+      summary: `Exported People & Budgets CSV (${lines.length - 1} rows)`,
+      after: {
+        rows: lines.length - 1,
+        buId: authUser?.role === 'bu_admin' ? authUser.buId : (parsed.buId ?? null),
+        teamId: authUser?.role === 'team_manager' ? authUser.teamId : (parsed.teamId ?? null),
+      },
+    });
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header('Content-Disposition', `attachment; filename="agy-people-budgets-${today}.csv"`);
     return reply.send(lines.join('\n') + '\n');
@@ -305,6 +320,19 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
     await syncTeamToLiteLlm(services, updated.teamId);
     const refreshed = (await services.repo.getTeam(updated.teamId)) ?? updated;
+    if (
+      before.buId !== refreshed.buId ||
+      (before.expiresAt ?? null) !== (refreshed.expiresAt ?? null) ||
+      before.active !== refreshed.active
+    ) {
+      const activeTeamUsers = await services.repo.listUsers({
+        teamId: refreshed.teamId,
+        status: 'active',
+      });
+      await Promise.all(
+        activeTeamUsers.map((u) => services.budgetEngine.syncUserIdentityToRedis(u)),
+      );
+    }
     await recordAdminAudit(services, req, {
       action: 'team.update',
       targetType: 'team',
@@ -424,6 +452,11 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
 
     const patch = { ...input };
+    if (patch.status === 'suspended' || patch.status === 'offboarded') {
+      patch.statusSource = input.statusSource ?? 'admin';
+    } else if (patch.status === 'active' && existing.status !== 'active') {
+      patch.statusSource = input.statusSource ?? 'idp';
+    }
     if (patch.teamId) {
       const targetTeam = await services.repo.getTeam(patch.teamId);
       if (!targetTeam) {
@@ -463,10 +496,15 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     }
     await services.budgetEngine.syncUserIdentityToRedis(updated);
 
-    // Immediately revoke all active virtual keys in DB and LiteLLM on offboarding OR suspension
+    // Immediately revoke all active virtual keys and DPoP enrolled devices on offboarding OR suspension
     if (patch.status === 'offboarded' || patch.status === 'suspended') {
       const reason =
         patch.status === 'offboarded' ? 'user_status_offboarded' : 'user_status_suspended';
+      const revokedDevices = await services.repo.revokeAllDevicesForUser(updated.userId, reason);
+      await services.budgetEngine.revokeUserInRedis(
+        updated.userId,
+        revokedDevices.map((d) => d.deviceId),
+      );
       const revoked = await services.repo.revokeAllUserKeys(updated.userId, reason);
       let firstDeleteError: unknown = null;
       for (const k of revoked) {
@@ -493,10 +531,18 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     return updated;
   });
 
-  // Bulk apply user monthly/daily budget caps to a team, BU, or explicit user list
-  app.post('/api/v1/budgets/bulk-apply', async (req, reply) => {
+  // Bulk apply user monthly/daily budget caps to a team, BU, or explicit user list (3-state dailyCapMode + dryRun)
+  const handleBulkApplyBudget = async (req: FastifyRequest, reply: FastifyReply) => {
     const input = parseOrReply(BulkApplyBudgetInputSchema, req.body, reply);
     if (!input) return;
+
+    const dailyCapMode = input.dailyCapMode ?? 'keep';
+    if (dailyCapMode === 'set' && (input.dailyUsdLimit === undefined || input.dailyUsdLimit === null)) {
+      return reply.code(400).send({
+        error: 'dailyUsdLimit is required when dailyCapMode is "set"',
+        code: 'VALIDATION_ERROR',
+      });
+    }
 
     const authUser = getAuthenticatedUser(req);
     let targetUsers = await services.repo.listUsers({ status: 'active' });
@@ -536,19 +582,109 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       targetUsers = targetUsers.filter((u) => idSet.has(u.userId));
     }
 
+    // Segregation of Duties: team_manager and bu_admin cannot alter their own personal cap via bulk-apply
+    if (authUser && (authUser.role === 'team_manager' || authUser.role === 'bu_admin')) {
+      if (
+        input.userIds &&
+        input.userIds.length > 0 &&
+        input.userIds.every((id) => id === authUser.userId)
+      ) {
+        return reply.code(403).send({
+          error: 'Managers and BU admins cannot edit their own personal budget cap (segregation of duties).',
+          code: 'SELF_CAP_EDIT_FORBIDDEN',
+        });
+      }
+      targetUsers = targetUsers.filter((u) => u.userId !== authUser.userId);
+    }
+
+    const resolveNextDaily = (existingDaily: number | null | undefined): number | null => {
+      if (dailyCapMode === 'remove') return null;
+      if (dailyCapMode === 'set') return input.dailyUsdLimit ?? null;
+      return existingDaily ?? null;
+    };
+
+    const nextMonthlyLimit = input.monthlyUncapped ? 0 : input.monthlyUsdLimit;
+    const nextMonthlyUncapped = Boolean(input.monthlyUncapped);
+
+    if (input.dryRun === true) {
+      const [opsSettings, existingPolicies] = await Promise.all([
+        services.repo.getOpsSettings(),
+        Promise.all(targetUsers.map((u) => services.repo.getBudgetPolicy('user', u.userId))),
+      ]);
+      const defaultMonthly = opsSettings.defaultUserMonthlyUsdLimit ?? 100;
+      const defaultDaily = opsSettings.defaultUserDailyUsdLimit ?? null;
+      let customCapsOverriddenCount = 0;
+      const sampleUsers: Array<{
+        userId: string;
+        email: string;
+        displayName: string;
+        currentMonthlyUsdLimit: number;
+        currentMonthlyUncapped: boolean;
+        currentDailyUsdLimit: number | null;
+        nextMonthlyUsdLimit: number;
+        nextDailyUsdLimit: number | null;
+      }> = [];
+
+      for (let i = 0; i < targetUsers.length; i += 1) {
+        const u = targetUsers[i];
+        const existing = existingPolicies[i];
+        const curMonthly = existing?.monthlyUsdLimit ?? defaultMonthly;
+        const curUncapped = Boolean(existing?.monthlyUncapped);
+        const curDaily = existing?.dailyUsdLimit ?? null;
+        const nextDaily = resolveNextDaily(curDaily);
+
+        const isCustom =
+          existing !== null &&
+          (curMonthly !== defaultMonthly || curUncapped || curDaily !== defaultDaily);
+        const wouldChange =
+          curUncapped !== nextMonthlyUncapped ||
+          (!nextMonthlyUncapped && curMonthly !== nextMonthlyLimit) ||
+          curDaily !== nextDaily;
+        if (isCustom && wouldChange) {
+          customCapsOverriddenCount += 1;
+        }
+        if (sampleUsers.length < 10) {
+          sampleUsers.push({
+            userId: u.userId,
+            email: u.email,
+            displayName: u.displayName,
+            currentMonthlyUsdLimit: curMonthly,
+            currentMonthlyUncapped: curUncapped,
+            currentDailyUsdLimit: curDaily,
+            nextMonthlyUsdLimit: nextMonthlyLimit,
+            nextDailyUsdLimit: nextDaily,
+          });
+        }
+      }
+
+      const dryRunResponse: BulkApplyBudgetResponse & {
+        affectedCount: number;
+        customCapsOverriddenCount: number;
+        sampleUsers: typeof sampleUsers;
+      } = {
+        dryRun: true,
+        updatedCount: 0,
+        syncedRedisCount: 0,
+        affectedCount: targetUsers.length,
+        affectedUserCount: targetUsers.length,
+        customCapsOverriddenCount,
+        sampleUsers,
+        sampleUserEmails: sampleUsers.map((s) => s.email),
+      };
+      return dryRunResponse;
+    }
+
     const actorEmail = resolveActorEmail(req, 'ops-admin');
     let updatedCount = 0;
     let syncedRedisCount = 0;
 
     for (const u of targetUsers) {
       const existing = await services.repo.getBudgetPolicy('user', u.userId);
+      const nextDaily = resolveNextDaily(existing?.dailyUsdLimit);
       const saved = await services.repo.upsertBudgetPolicy('user', u.userId, {
-        monthlyUsdLimit: input.monthlyUncapped ? 0 : input.monthlyUsdLimit,
-        monthlyUncapped: input.monthlyUncapped ?? false,
-        dailyUsdLimit:
-          input.dailyUsdLimit !== undefined
-            ? input.dailyUsdLimit
-            : (existing?.dailyUsdLimit ?? null),
+        monthlyUsdLimit: nextMonthlyLimit,
+        monthlyUncapped: nextMonthlyUncapped,
+        dailyUsdLimit: nextDaily,
         alertPct1: input.alertPct1 ?? existing?.alertPct1,
         alertPct2: input.alertPct2 ?? existing?.alertPct2,
         downgradePct: input.downgradePct ?? existing?.downgradePct,
@@ -569,18 +705,28 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       action: 'budget.bulk_apply',
       targetType: input.teamId ? 'team' : input.buId ? 'bu' : 'user_batch',
       targetId: input.teamId ?? input.buId ?? `batch:${updatedCount}`,
-      summary: `Bulk-applied ${input.monthlyUncapped ? 'uncapped' : `$${input.monthlyUsdLimit}/mo`} cap to ${updatedCount} user(s)`,
+      summary: `Bulk-applied ${nextMonthlyUncapped ? 'uncapped' : `$${input.monthlyUsdLimit}/mo`} cap (dailyCapMode=${dailyCapMode}) to ${updatedCount} user(s)`,
       after: {
         updatedCount,
         monthlyUsdLimit: input.monthlyUsdLimit,
-        monthlyUncapped: input.monthlyUncapped ?? false,
-        dailyUsdLimit: input.dailyUsdLimit ?? null,
+        monthlyUncapped: nextMonthlyUncapped,
+        dailyCapMode,
+        dailyUsdLimit: dailyCapMode === 'set' ? (input.dailyUsdLimit ?? null) : null,
       },
     });
 
-    const response: BulkApplyBudgetResponse = { updatedCount, syncedRedisCount };
+    const response: BulkApplyBudgetResponse & { affectedCount: number } = {
+      dryRun: false,
+      updatedCount,
+      syncedRedisCount,
+      affectedCount: updatedCount,
+      affectedUserCount: updatedCount,
+    };
     return response;
-  });
+  };
+
+  app.post('/api/v1/budgets/bulk-apply', handleBulkApplyBudget);
+  app.post('/api/v1/hierarchy/bulk-apply-cap', handleBulkApplyBudget);
 
   // Hierarchical Budget Policy Update (Org / BU / Team / User) + Immediate Redis Sync
   app.put<{ Params: { scopeType: string; scopeId: string } }>(
@@ -596,14 +742,28 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       if (authUser && authUser.role === 'team_manager') {
         if (scopeParsed === 'org' || scopeParsed === 'bu') {
           return reply.code(403).send({
-            error: 'Team managers can only modify budgets for their own team and team members',
+            error: 'Team managers can only modify budgets for their own team members',
             code: 'FORBIDDEN_TEAM_SCOPE',
           });
         }
-        if (scopeParsed === 'team' && scopeId !== authUser.teamId) {
+        if (scopeParsed === 'team') {
+          if (scopeId !== authUser.teamId) {
+            return reply.code(403).send({
+              error: 'Team managers cannot modify another team budget policy',
+              code: 'FORBIDDEN_TEAM_SCOPE',
+            });
+          }
           return reply.code(403).send({
-            error: 'Team managers cannot modify another team budget policy',
-            code: 'FORBIDDEN_TEAM_SCOPE',
+            error:
+              'Team managers cannot edit their own team budget envelope (segregation of duties). Request a top-up or contact your BU/Org admin.',
+            code: 'SELF_CAP_EDIT_FORBIDDEN',
+          });
+        }
+        if (scopeParsed === 'user' && scopeId === authUser.userId) {
+          return reply.code(403).send({
+            error:
+              'Team managers cannot edit their own personal budget cap (segregation of duties). Request a top-up instead.',
+            code: 'SELF_CAP_EDIT_FORBIDDEN',
           });
         }
       }
@@ -614,10 +774,24 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
             code: 'FORBIDDEN_BU_SCOPE',
           });
         }
-        if (scopeParsed === 'bu' && scopeId !== authUser.buId) {
+        if (scopeParsed === 'bu') {
+          if (scopeId !== authUser.buId) {
+            return reply.code(403).send({
+              error: 'BU admins cannot modify another business unit budget policy',
+              code: 'FORBIDDEN_BU_SCOPE',
+            });
+          }
           return reply.code(403).send({
-            error: 'BU admins cannot modify another business unit budget policy',
-            code: 'FORBIDDEN_BU_SCOPE',
+            error:
+              'BU admins cannot edit their own business unit budget envelope (segregation of duties). Escalate to an organization administrator.',
+            code: 'SELF_CAP_EDIT_FORBIDDEN',
+          });
+        }
+        if (scopeParsed === 'user' && scopeId === authUser.userId) {
+          return reply.code(403).send({
+            error:
+              'BU admins cannot edit their own personal budget cap (segregation of duties). Request a top-up instead.',
+            code: 'SELF_CAP_EDIT_FORBIDDEN',
           });
         }
       }
@@ -661,10 +835,19 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         targetUserObj = targetUser;
       }
 
+      // Segregation of Duties: strip temporary top-up fields from direct PUT /budgets
+      // (top-ups MUST go through POST /api/v1/topups + approval workflow or emergency top-up)
+      const {
+        tempTopupUsd: _strippedTempTopupUsd,
+        tempTopupExpiresAt: _strippedTempTopupExpiresAt,
+        ...sanitizedPolicyInput
+      } = input;
+      delete (sanitizedPolicyInput as Record<string, unknown>).activeTopupGrants;
+
       const beforePolicy = await services.repo.getBudgetPolicy(scopeParsed, scopeId);
-      const actorEmail = resolveActorEmail(req, 'ops-admin', input.updatedBy);
+      const actorEmail = resolveActorEmail(req, 'ops-admin', sanitizedPolicyInput.updatedBy);
       const policy = await services.repo.upsertBudgetPolicy(scopeParsed, scopeId, {
-        ...input,
+        ...sanitizedPolicyInput,
         updatedBy: actorEmail,
       });
       await services.budgetEngine.syncPolicyToRedis(policy);

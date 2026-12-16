@@ -5,8 +5,10 @@ import type {
   BudgetDecision,
   FinOpsEvent,
   FinOpsStatusClass,
+  HierarchyTreeResponse,
   ModelArmorVerdict,
   OpsCapabilities,
+  ScopeType,
   SocAuditEvent,
   ToolCategory,
   ToolExecutionStatus,
@@ -29,6 +31,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
   ApiError,
@@ -38,10 +41,12 @@ import {
   getAdminAuditLogs,
   getBudgetAlerts,
   getFinOpsLogsPage,
+  getHierarchy,
   getSocLogDetail,
   getSocLogsPage,
   getToolLogsPage,
 } from '../api/client';
+import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
 import {
@@ -61,6 +66,20 @@ import {
 
 type AuditPlane = 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
 type AlertAckFilter = 'all' | 'unacked' | 'acked';
+type AuditTimeWindow = '24h' | '7d' | '30d' | 'all';
+
+const AUDIT_TIME_WINDOWS: Array<{ id: AuditTimeWindow; label: string; hours: number | null }> = [
+  { id: '24h', label: '24h', hours: 24 },
+  { id: '7d', label: '7d', hours: 24 * 7 },
+  { id: '30d', label: '30d', hours: 24 * 30 },
+  { id: 'all', label: 'All', hours: null },
+];
+
+function computeFromIso(windowId: AuditTimeWindow): string | undefined {
+  const entry = AUDIT_TIME_WINDOWS.find((w) => w.id === windowId);
+  if (!entry || entry.hours === null) return undefined;
+  return new Date(Date.now() - entry.hours * 3_600_000).toISOString();
+}
 
 // Matches real Cloud DLP InfoType tags (e.g. [US_SOCIAL_SECURITY_NUMBER], [GCP_API_KEY], [PASSPORT]),
 // legacy mock tags ([..._REDACTED]), and Model Armor block markers ([BLOCKED_BY_MODEL_ARMOR:...]).
@@ -149,6 +168,9 @@ export function AuditLogsPage({
 
   // Filters
   const [search, setSearch] = useState('');
+  const [timeWindow, setTimeWindow] = useState<AuditTimeWindow>('24h');
+  const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
+  const [scopeFilter, setScopeFilter] = useState<ScopeSelection | null>(null);
   const [actionFilter, setActionFilter] = useState<'' | BudgetDecision>('');
   const [statusClassFilter, setStatusClassFilter] = useState<'' | FinOpsStatusClass>(
     initialStatusClass,
@@ -157,6 +179,20 @@ export function AuditLogsPage({
   const [alertAckFilter, setAlertAckFilter] = useState<AlertAckFilter>('all');
   const [expandedSocIds, setExpandedSocIds] = useState<Record<string, boolean>>({});
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getHierarchy({ includeUsers: false })
+      .then((h) => {
+        if (active) setTree(h);
+      })
+      .catch(() => {
+        // Non-fatal scope filter lookup
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     setPlane(initialPlane);
@@ -175,6 +211,21 @@ export function AuditLogsPage({
   const roleDeniedSoc =
     Boolean(userRole) && userRole !== 'org_admin' && userRole !== 'bu_admin';
   const canViewAdminAudit = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
+  const deployedRetentionDays = capabilities?.deployedPromptAuditRetentionDays ?? 90;
+
+  const baseScopeTypes: ScopeType[] =
+    userRole === 'team_manager' ? ['team', 'user'] : ['bu', 'team', 'user'];
+  const pickerScopeTypes: ScopeType[] =
+    plane === 'soc' || plane === 'admin'
+      ? userRole === 'team_manager'
+        ? []
+        : ['bu']
+      : baseScopeTypes;
+  const activeScopeMatchesPlane =
+    scopeFilter !== null && pickerScopeTypes.includes(scopeFilter.scopeType);
+  const filterBuId = scopeFilter?.scopeType === 'bu' ? scopeFilter.scopeId : undefined;
+  const filterTeamId = scopeFilter?.scopeType === 'team' ? scopeFilter.scopeId : undefined;
+  const filterUserId = scopeFilter?.scopeType === 'user' ? scopeFilter.scopeId : undefined;
 
   // Fetch unacknowledged alert badge quietly on mount
   useEffect(() => {
@@ -212,8 +263,13 @@ export function AuditLogsPage({
       }
 
       try {
+        const fromIso = computeFromIso(timeWindow);
         if (plane === 'finops') {
           const res = await getFinOpsLogsPage({
+            buId: filterBuId,
+            teamId: filterTeamId,
+            userId: filterUserId,
+            from: fromIso,
             search: search.trim() || undefined,
             budgetAction: actionFilter || undefined,
             httpStatusClass: statusClassFilter || undefined,
@@ -224,6 +280,10 @@ export function AuditLogsPage({
           setFinopsTotal(res.total);
         } else if (plane === 'tools') {
           const res = await getToolLogsPage({
+            buId: filterBuId,
+            teamId: filterTeamId,
+            userId: filterUserId,
+            from: fromIso,
             search: search.trim() || undefined,
             toolCategory: toolCategoryFilter || undefined,
             status: toolStatusFilter || undefined,
@@ -235,6 +295,8 @@ export function AuditLogsPage({
           setToolTotal(res.total);
         } else if (plane === 'soc') {
           const res = await getSocLogsPage({
+            buId: filterBuId,
+            from: fromIso,
             search: search.trim() || undefined,
             verdict: verdictFilter || undefined,
             limit: pageSize,
@@ -244,6 +306,8 @@ export function AuditLogsPage({
           setSocTotal(res.total);
         } else if (plane === 'admin') {
           const res = await getAdminAuditLogs({
+            buId: filterBuId,
+            from: fromIso,
             search: search.trim() || undefined,
             limit: pageSize,
             page,
@@ -258,15 +322,19 @@ export function AuditLogsPage({
                 ? undefined
                 : alertAckFilter === 'acked',
           });
+          const fromMs = fromIso ? Date.parse(fromIso) : null;
           const q = search.trim().toLowerCase();
-          const filteredAlerts = q
-            ? res.alerts.filter((a) =>
-                [a.scopeName, a.scopeId, a.requestedModel, a.userEmail ?? '', a.actionTaken]
-                  .join(' ')
-                  .toLowerCase()
-                  .includes(q),
-              )
-            : res.alerts;
+          const filteredAlerts = res.alerts.filter((a) => {
+            if (fromMs !== null && Number.isFinite(fromMs)) {
+              const ts = Date.parse(a.eventTs);
+              if (Number.isFinite(ts) && ts < fromMs) return false;
+            }
+            if (!q) return true;
+            return [a.scopeName, a.scopeId, a.requestedModel, a.userEmail ?? '', a.actionTaken]
+              .join(' ')
+              .toLowerCase()
+              .includes(q);
+          });
           setAlerts(filteredAlerts);
           if (alertAckFilter === 'all') {
             setUnackedCount(res.alerts.filter((a) => !a.acknowledged).length);
@@ -288,6 +356,10 @@ export function AuditLogsPage({
     [
       plane,
       search,
+      timeWindow,
+      filterBuId,
+      filterTeamId,
+      filterUserId,
       actionFilter,
       statusClassFilter,
       toolCategoryFilter,
@@ -328,6 +400,10 @@ export function AuditLogsPage({
   function handleExportFinOpsCsv() {
     if (finopsTotal === 0) return;
     const url = buildFinOpsExportCsvUrl({
+      buId: filterBuId,
+      teamId: filterTeamId,
+      userId: filterUserId,
+      from: computeFromIso(timeWindow),
       search: search.trim() || undefined,
       budgetAction: actionFilter || undefined,
       httpStatusClass: statusClassFilter || undefined,
@@ -597,7 +673,74 @@ export function AuditLogsPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-full sm:w-64">
+          {/* Compact Time-Range Pills (24h default) */}
+          <div
+            role="group"
+            aria-label="Log time range"
+            data-testid="audit-time-window"
+            className="inline-flex h-9 items-center rounded-lg border border-border bg-surface-subtle p-0.5"
+          >
+            {AUDIT_TIME_WINDOWS.map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                id={`audit-window-${w.id}`}
+                data-testid={`audit-window-${w.id}`}
+                onClick={() => {
+                  setTimeWindow(w.id);
+                  setPage(1);
+                }}
+                className={`rounded-md px-2.5 py-1 font-mono-tabular text-[11.5px] font-medium transition-colors ${
+                  timeWindow === w.id
+                    ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                    : 'text-ink-secondary hover:text-ink-primary'
+                }`}
+              >
+                {w.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Async Scope Picker (BU / Team / Engineer) */}
+          {tree && plane !== 'alerts' && pickerScopeTypes.length > 0 ? (
+            <div className="flex items-center gap-1" data-testid="audit-scope-picker">
+              <AsyncScopePicker
+                tree={tree}
+                allowedScopeTypes={pickerScopeTypes}
+                value={
+                  activeScopeMatchesPlane && scopeFilter
+                    ? scopeFilter
+                    : {
+                        scopeType: pickerScopeTypes[0],
+                        scopeId: '',
+                        label: pickerScopeTypes.length === 1 ? 'All BUs' : 'All scopes',
+                      }
+                }
+                onChange={(next) => {
+                  setScopeFilter(next);
+                  setPage(1);
+                }}
+              />
+              {activeScopeMatchesPlane ? (
+                <button
+                  type="button"
+                  id="audit-clear-scope-btn"
+                  data-testid="audit-clear-scope-btn"
+                  aria-label="Clear scope filter"
+                  title="Clear scope filter"
+                  onClick={() => {
+                    setScopeFilter(null);
+                    setPage(1);
+                  }}
+                  className="inline-flex h-9 w-8 items-center justify-center rounded-lg border border-border bg-surface text-ink-muted transition-colors hover:border-border-strong hover:text-ink-primary"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          <div className="relative w-full sm:w-56">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
             <input
               id="audit-search-input"
@@ -854,9 +997,15 @@ export function AuditLogsPage({
                 Plane B (BigQuery ag_audit_prompts) — InfoSec Separation-of-Duties Restricted View
               </p>
               <p className="mt-0.5 text-ink-secondary">
-                Encrypted at rest with Cloud KMS CMEK (90-day rotation &amp; table TTL). Inline Google
-                Cloud Model Armor SDP redacts detected secrets and PII tokens prior to write. Every
-                read is logged to Cloud Audit Logs.
+                Encrypted at rest with Cloud KMS CMEK (deployed table retention:{' '}
+                <strong
+                  data-testid="soc-retention-days"
+                  className="font-mono-tabular font-semibold text-ink-primary"
+                >
+                  {deployedRetentionDays} days
+                </strong>{' '}
+                via Terraform partition TTL). Inline Google Cloud Model Armor SDP redacts detected
+                secrets and PII tokens prior to write. Every read is logged to Cloud Audit Logs.
               </p>
             </div>
           </div>
@@ -983,7 +1132,11 @@ export function AuditLogsPage({
                         ) : null}
                       </td>
                       <td className="px-3.5 py-2.5 whitespace-nowrap">
-                        <BudgetDecisionTag decision={ev.budgetAction} />
+                        <BudgetDecisionTag
+                          decision={ev.budgetAction}
+                          httpStatus={ev.httpStatus}
+                          errorCode={ev.errorCode}
+                        />
                       </td>
                       <td className="px-3.5 py-2.5 text-right font-mono-tabular text-[11px] whitespace-nowrap">
                         <div className="text-ink-primary">

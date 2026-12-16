@@ -21,6 +21,7 @@ import {
   type CreateTeamInput,
   type CreateUserInput,
   type DeploymentProfile,
+  type DisplayCurrency,
   type EnforcementScope,
   type EnrolledDevice,
   type EnrolledDeviceStatus,
@@ -67,6 +68,7 @@ import {
   type User,
   type UserRole,
   type UserStatus,
+  type UserStatusSource,
 } from '@agy/shared';
 
 export interface ScopeAggregate {
@@ -212,6 +214,8 @@ export interface ToolUsageQueryFilter {
   userId?: string;
   sinceIso?: string;
   untilIso?: string;
+  fromIso?: string;
+  toIso?: string;
   toolCategory?: ToolCategory;
   mcpServer?: string;
   status?: ToolExecutionStatus;
@@ -233,6 +237,7 @@ export interface EnrolledDeviceRecord extends EnrolledDevice {
   publicJwkJson: string;
   refreshTokenHash: string;
   prevRefreshTokenHash: string | null;
+  prevRefreshRotatedAt: string | null;
   refreshFamilyId: string;
   refreshExpiresAt: string;
 }
@@ -295,6 +300,7 @@ export interface BrokerEnrollmentRecord {
   exchangeCode: string | null;
   bootstrapCodeHash: string | null;
   bootstrapTeamId: string | null;
+  requestIpPrefix?: string | null;
   expiresAt: string;
   consumedAt: string | null;
   createdAt: string;
@@ -315,8 +321,33 @@ export interface CreateBrokerEnrollmentInput {
   exchangeCode?: string | null;
   bootstrapCodeHash?: string | null;
   bootstrapTeamId?: string | null;
+  requestIpPrefix?: string | null;
   expiresAt: string;
   createdAt?: string;
+}
+
+export interface PartnerSsoCodeRecord {
+  codeHash: string;
+  userId: string;
+  enrollmentId: string | null;
+  expiresAt: string;
+  consumedAt: string | null;
+  createdAt: string;
+}
+
+export interface CreatePartnerSsoCodeInput {
+  codeHash: string;
+  userId: string;
+  enrollmentId?: string | null;
+  expiresAt: string;
+  createdAt?: string;
+}
+
+export interface UpdateIdpSyncDiagnosticsInput {
+  lastSyncMode: string | null;
+  lastSyncGroupsDiscovered: number | null;
+  lastOffboardSkippedReason: string | null;
+  lastSyncAt?: string | null;
 }
 
 export interface ApproveBrokerEnrollmentInput {
@@ -437,8 +468,17 @@ export interface ControlPlaneRepository {
   hasIdpConfig(): Promise<boolean>;
   getIdpConfig(): Promise<IdpConfig>;
   upsertIdpConfig(
-    input: UpdateIdpConfigInput & { lastSyncAt?: string | null },
+    input: UpdateIdpConfigInput & {
+      lastSyncAt?: string | null;
+      lastVerifiedAdminSsoAt?: string | null;
+      lastVerifiedAdminSsoEmail?: string | null;
+      lastSyncMode?: string | null;
+      lastSyncGroupsDiscovered?: number | null;
+      lastOffboardSkippedReason?: string | null;
+    },
   ): Promise<IdpConfig>;
+  updateIdpConfigSyncDiagnostics(input: UpdateIdpSyncDiagnosticsInput): Promise<IdpConfig>;
+  recordVerifiedAdminSsoLogin(email: string, atIso?: string): Promise<IdpConfig>;
   listIdpGroupMappings(): Promise<IdpGroupMapping[]>;
   getIdpGroupMapping(mappingId: string): Promise<IdpGroupMapping | null>;
   createIdpGroupMapping(
@@ -476,6 +516,8 @@ export interface ControlPlaneRepository {
     limit?: number;
     offset?: number;
     sinceIso?: string;
+    fromIso?: string;
+    toIso?: string;
   }): Promise<{ events: FinOpsEvent[]; total: number }>;
   getScopeSpendSummary(params: {
     monthStartIso: string;
@@ -517,6 +559,8 @@ export interface ControlPlaneRepository {
     buId?: string;
     verdict?: ModelArmorVerdict;
     search?: string;
+    fromIso?: string;
+    toIso?: string;
     limit?: number;
     offset?: number;
     includeFullBody?: boolean;
@@ -533,7 +577,10 @@ export interface ControlPlaneRepository {
   listAdminAuditEvents(filter?: {
     action?: string;
     actorEmail?: string;
+    buId?: string;
     search?: string;
+    fromIso?: string;
+    toIso?: string;
     limit?: number;
     offset?: number;
   }): Promise<{ events: AdminAuditEvent[]; total: number }>;
@@ -614,6 +661,13 @@ export interface ControlPlaneRepository {
     jti: string,
     expiresAt: string,
   ): Promise<boolean>;
+
+  // Single-Use Partner Browser SSO Exchange Codes
+  createPartnerSsoCode(input: CreatePartnerSsoCodeInput): Promise<PartnerSsoCodeRecord>;
+  consumePartnerSsoCode(
+    codeHash: string,
+    consumedAt?: string,
+  ): Promise<PartnerSsoCodeRecord | null>;
 }
 
 export function slugify(prefix: string, name: string): string {
@@ -647,6 +701,11 @@ export function makeDefaultIdpConfig(nowIso: string): IdpConfig {
     bootstrapAdminRetired: false,
     syncIntervalMinutes: 15,
     lastSyncAt: nowIso,
+    lastVerifiedAdminSsoAt: null,
+    lastVerifiedAdminSsoEmail: null,
+    lastSyncMode: null,
+    lastSyncGroupsDiscovered: null,
+    lastOffboardSkippedReason: null,
     autoOffboardEnabled: true,
     updatedAt: nowIso,
   };
@@ -743,6 +802,7 @@ function mapUserRow(r: SqlRow): User {
     teamId: toStr(r.team_id),
     role: toStr(r.role) as UserRole,
     status: toStr(r.status) as UserStatus,
+    statusSource: (toStr(r.status_source) === 'admin' ? 'admin' : 'idp') as UserStatusSource,
     citizenIdHash: toNullStr(r.citizen_id_hash),
     lastIdpSyncAt: toStr(r.last_idp_sync_at),
     createdAt: toStr(r.created_at),
@@ -816,6 +876,14 @@ function toPrimaryDistributionChannel(raw: unknown): PrimaryDistributionChannel 
     return s;
   }
   return 'ide_extension';
+}
+
+function toDisplayCurrency(raw: unknown): DisplayCurrency {
+  const s = toStr(raw).toUpperCase();
+  if (s === 'USD' || s === 'THB' || s === 'SGD' || s === 'IDR' || s === 'JPY' || s === 'AUD') {
+    return s;
+  }
+  return 'USD';
 }
 
 function mapOpsRow(r: SqlRow): OpsSettings {
@@ -918,6 +986,11 @@ function mapOpsRow(r: SqlRow): OpsSettings {
     extensionMarketplaceUrl: toNullStr(r.extension_marketplace_url),
     officialDownloadDomain: toNullStr(r.official_download_domain),
     hostedCloudIdeUrl: toNullStr(r.hosted_cloud_ide_url),
+    displayCurrency: toDisplayCurrency(r.display_currency),
+    exchangeRateToUsd: (() => {
+      const rate = toNum(r.exchange_rate_to_usd, 1);
+      return rate > 0 ? rate : 1;
+    })(),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -961,6 +1034,14 @@ function mapIdpConfigRow(r: SqlRow): IdpConfig {
     bootstrapAdminRetired: toBool(r.bootstrap_admin_retired),
     syncIntervalMinutes: toNum(r.sync_interval_minutes, 15),
     lastSyncAt: toNullStr(r.last_sync_at),
+    lastVerifiedAdminSsoAt: toNullStr(r.last_verified_admin_sso_at),
+    lastVerifiedAdminSsoEmail: toNullStr(r.last_verified_admin_sso_email),
+    lastSyncMode: toNullStr(r.last_sync_mode),
+    lastSyncGroupsDiscovered:
+      r.last_sync_groups_discovered === null || r.last_sync_groups_discovered === undefined
+        ? null
+        : Math.round(toNum(r.last_sync_groups_discovered)),
+    lastOffboardSkippedReason: toNullStr(r.last_offboard_skipped_reason),
     autoOffboardEnabled: toBool(r.auto_offboard_enabled),
     updatedAt: toStr(r.updated_at),
   };
@@ -1158,6 +1239,7 @@ function mapEnrolledDeviceRecordRow(r: SqlRow): EnrolledDeviceRecord {
     jwkThumbprint: toStr(r.jwk_thumbprint),
     refreshTokenHash: toStr(r.refresh_token_hash),
     prevRefreshTokenHash: toNullStr(r.prev_refresh_token_hash),
+    prevRefreshRotatedAt: toNullStr(r.prev_refresh_rotated_at),
     refreshFamilyId: toStr(r.refresh_family_id),
     refreshExpiresAt: toStr(r.refresh_expires_at),
     status: (toStr(r.status, 'active') === 'revoked' ? 'revoked' : 'active') as EnrolledDeviceStatus,
@@ -1205,6 +1287,7 @@ function mapBrokerEnrollmentRow(r: SqlRow): BrokerEnrollmentRecord {
     exchangeCode: toNullStr(r.exchange_code),
     bootstrapCodeHash: toNullStr(r.bootstrap_code_hash),
     bootstrapTeamId: toNullStr(r.bootstrap_team_id),
+    requestIpPrefix: toNullStr(r.request_ip_prefix),
     expiresAt: toStr(r.expires_at),
     consumedAt: toNullStr(r.consumed_at),
     createdAt: toStr(r.created_at),
@@ -1225,12 +1308,24 @@ function mapPartnerConfigRow(r: SqlRow): PartnerFederationConfig {
     citizenIdClaim: toStr(r.citizen_id_claim, 'pid'),
     emailDomainFallback: toStr(r.email_domain_fallback, 'citizen.gov.local'),
     defaultTeamId: toNullStr(r.default_team_id),
+    allowedTeamIds: parseJson<string[]>(r.allowed_team_ids_json, []),
     allowAutoProvision: toBool(r.allow_auto_provision),
     defaultMonthlyUsdLimit: toNum(r.default_monthly_usd_limit, 10),
     defaultDailyUsdLimit: toNum(r.default_daily_usd_limit, 2),
     maxParallelRequests: Math.round(toNum(r.max_parallel_requests, 2)),
     createdAt: toStr(r.created_at),
     updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapPartnerSsoCodeRow(r: SqlRow): PartnerSsoCodeRecord {
+  return {
+    codeHash: toStr(r.code_hash),
+    userId: toStr(r.user_id),
+    enrollmentId: toNullStr(r.enrollment_id),
+    expiresAt: toStr(r.expires_at),
+    consumedAt: toNullStr(r.consumed_at),
+    createdAt: toStr(r.created_at),
   };
 }
 
@@ -1310,6 +1405,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         team_id           TEXT NOT NULL REFERENCES teams(team_id),
         role              TEXT NOT NULL DEFAULT 'developer',
         status            TEXT NOT NULL DEFAULT 'active',
+        status_source     TEXT NOT NULL DEFAULT 'idp',
         last_idp_sync_at  TEXT NOT NULL,
         created_at        TEXT NOT NULL,
         updated_at        TEXT NOT NULL,
@@ -1337,6 +1433,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         bootstrap_admin_retired        INTEGER NOT NULL DEFAULT 0,
         sync_interval_minutes          INTEGER NOT NULL DEFAULT 15,
         last_sync_at                   TEXT,
+        last_verified_admin_sso_at     TEXT,
+        last_verified_admin_sso_email  TEXT,
+        last_sync_mode                 TEXT,
+        last_sync_groups_discovered    INTEGER,
+        last_offboard_skipped_reason   TEXT,
         auto_offboard_enabled          INTEGER NOT NULL DEFAULT 1,
         updated_at                     TEXT NOT NULL
       );
@@ -1427,6 +1528,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         extension_marketplace_url       TEXT,
         official_download_domain        TEXT,
         hosted_cloud_ide_url            TEXT,
+        display_currency                TEXT NOT NULL DEFAULT 'USD',
+        exchange_rate_to_usd            REAL NOT NULL DEFAULT 1,
         updated_by                      TEXT,
         updated_at                      TEXT NOT NULL
       );
@@ -1465,6 +1568,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         jwk_thumbprint          TEXT NOT NULL,
         refresh_token_hash      TEXT NOT NULL,
         prev_refresh_token_hash TEXT,
+        prev_refresh_rotated_at TEXT,
         refresh_family_id       TEXT NOT NULL,
         refresh_expires_at      TEXT NOT NULL,
         status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
@@ -1489,6 +1593,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         exchange_code       TEXT,
         bootstrap_code_hash TEXT UNIQUE,
         bootstrap_team_id   TEXT,
+        request_ip_prefix   TEXT,
         expires_at          TEXT NOT NULL,
         consumed_at         TEXT,
         created_at          TEXT NOT NULL
@@ -1507,6 +1612,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         citizen_id_claim          TEXT NOT NULL DEFAULT 'pid',
         email_domain_fallback     TEXT NOT NULL DEFAULT 'citizen.gov.local',
         default_team_id           TEXT,
+        allowed_team_ids_json     TEXT NOT NULL DEFAULT '[]',
         allow_auto_provision      INTEGER NOT NULL DEFAULT 1,
         default_monthly_usd_limit REAL NOT NULL DEFAULT 10,
         default_daily_usd_limit   REAL NOT NULL DEFAULT 2,
@@ -1521,6 +1627,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         expires_at  TEXT NOT NULL,
         created_at  TEXT NOT NULL,
         PRIMARY KEY (partner_id, jti)
+      );
+
+      CREATE TABLE IF NOT EXISTS partner_sso_codes (
+        code_hash       TEXT PRIMARY KEY,
+        user_id         TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        enrollment_id   TEXT,
+        expires_at      TEXT NOT NULL,
+        consumed_at     TEXT,
+        created_at      TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS topup_requests (
@@ -1685,6 +1800,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_broker_enrollments_bootstrap ON broker_enrollments (bootstrap_code_hash);
       CREATE INDEX IF NOT EXISTS idx_broker_enrollments_expires ON broker_enrollments (expires_at);
       CREATE INDEX IF NOT EXISTS idx_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_partner_sso_codes_expires ON partner_sso_codes (expires_at);
     `);
 
     // Idempotent column migrations for existing local SQLite databases
@@ -1698,6 +1814,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     }
     if (!userCols.some((c) => toStr(c.name) === 'citizen_id_hash')) {
       this.db.exec('ALTER TABLE users ADD COLUMN citizen_id_hash TEXT;');
+    }
+    if (!userCols.some((c) => toStr(c.name) === 'status_source')) {
+      this.db.exec("ALTER TABLE users ADD COLUMN status_source TEXT NOT NULL DEFAULT 'idp';");
     }
     this.db.exec(
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_citizen_id_hash ON users (citizen_id_hash) WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';",
@@ -1826,6 +1945,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!opsCols.some((c) => toStr(c.name) === 'hosted_cloud_ide_url')) {
       this.db.exec('ALTER TABLE ops_settings ADD COLUMN hosted_cloud_ide_url TEXT;');
     }
+    if (!opsCols.some((c) => toStr(c.name) === 'display_currency')) {
+      this.db.exec(
+        "ALTER TABLE ops_settings ADD COLUMN display_currency TEXT NOT NULL DEFAULT 'USD';",
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'exchange_rate_to_usd')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN exchange_rate_to_usd REAL NOT NULL DEFAULT 1;',
+      );
+    }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
     const idpColNames = new Set(idpCols.map((c) => toStr(c.name)));
     const idpMigrations: Array<[string, string]> = [
@@ -1840,6 +1969,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       ['default_team_id', 'ALTER TABLE idp_config ADD COLUMN default_team_id TEXT;'],
       ['allow_local_self_registration', 'ALTER TABLE idp_config ADD COLUMN allow_local_self_registration INTEGER NOT NULL DEFAULT 0;'],
       ['bootstrap_admin_retired', 'ALTER TABLE idp_config ADD COLUMN bootstrap_admin_retired INTEGER NOT NULL DEFAULT 0;'],
+      ['last_verified_admin_sso_at', 'ALTER TABLE idp_config ADD COLUMN last_verified_admin_sso_at TEXT;'],
+      ['last_verified_admin_sso_email', 'ALTER TABLE idp_config ADD COLUMN last_verified_admin_sso_email TEXT;'],
+      ['last_sync_mode', 'ALTER TABLE idp_config ADD COLUMN last_sync_mode TEXT;'],
+      ['last_sync_groups_discovered', 'ALTER TABLE idp_config ADD COLUMN last_sync_groups_discovered INTEGER;'],
+      ['last_offboard_skipped_reason', 'ALTER TABLE idp_config ADD COLUMN last_offboard_skipped_reason TEXT;'],
     ];
     for (const [colName, alterSql] of idpMigrations) {
       if (!idpColNames.has(colName)) {
@@ -1873,6 +2007,22 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       if (!finopsColNames.has(colName)) {
         this.db.exec(alterSql);
       }
+    }
+    const devCols = this.db.prepare('PRAGMA table_info(enrolled_devices)').all() as SqlRow[];
+    if (!devCols.some((c) => toStr(c.name) === 'prev_refresh_rotated_at')) {
+      this.db.exec('ALTER TABLE enrolled_devices ADD COLUMN prev_refresh_rotated_at TEXT;');
+    }
+    const enrCols = this.db.prepare('PRAGMA table_info(broker_enrollments)').all() as SqlRow[];
+    if (!enrCols.some((c) => toStr(c.name) === 'request_ip_prefix')) {
+      this.db.exec('ALTER TABLE broker_enrollments ADD COLUMN request_ip_prefix TEXT;');
+    }
+    const partnerCols = this.db
+      .prepare('PRAGMA table_info(partner_federation_configs)')
+      .all() as SqlRow[];
+    if (!partnerCols.some((c) => toStr(c.name) === 'allowed_team_ids_json')) {
+      this.db.exec(
+        "ALTER TABLE partner_federation_configs ADD COLUMN allowed_team_ids_json TEXT NOT NULL DEFAULT '[]';",
+      );
     }
   }
 
@@ -1928,14 +2078,15 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async resetAllControlPlaneTables(): Promise<void> {
     await this.withTransaction(async () => {
       const db = this.conn();
+      // NOTE: `admin_audit_events` is intentionally preserved (append-only audit trail).
       const tables = [
-        'admin_audit_events',
         'budget_alerts',
         'trace_spans',
         'soc_audit_events',
         'tool_usage_events',
         'finops_events',
         'topup_requests',
+        'partner_sso_codes',
         'partner_assertion_jtis',
         'partner_federation_configs',
         'broker_enrollments',
@@ -2226,12 +2377,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const provider: IdpProvider = input.idpProvider ?? 'entra_id';
     const subject = input.idpSubject?.trim() || `${provider}:${crypto.randomUUID()}`;
     const citizenIdHash = input.citizenIdHash?.trim() || null;
+    const statusSource: UserStatusSource = input.statusSource ?? 'idp';
     this.conn()
       .prepare(
         `INSERT INTO users (
            user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
-           org_id, bu_id, team_id, role, status, last_idp_sync_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           org_id, bu_id, team_id, role, status, status_source, last_idp_sync_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         userId,
@@ -2245,6 +2397,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.teamId,
         input.role ?? 'developer',
         input.status ?? 'active',
+        statusSource,
         input.lastIdpSyncAt ?? now,
         now,
         now,
@@ -2263,10 +2416,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       input.citizenIdHash !== undefined
         ? (input.citizenIdHash?.trim() || null)
         : (existing.citizenIdHash ?? null);
+    const nextStatusSource: UserStatusSource =
+      input.statusSource ?? existing.statusSource ?? 'idp';
     this.conn()
       .prepare(
         `UPDATE users
-         SET display_name = ?, bu_id = ?, team_id = ?, role = ?, status = ?, citizen_id_hash = ?, last_idp_sync_at = ?, updated_at = ?
+         SET display_name = ?, bu_id = ?, team_id = ?, role = ?, status = ?, status_source = ?, citizen_id_hash = ?, last_idp_sync_at = ?, updated_at = ?
          WHERE user_id = ?`,
       )
       .run(
@@ -2275,6 +2430,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.teamId ?? existing.teamId,
         input.role ?? existing.role,
         input.status ?? existing.status,
+        nextStatusSource,
         nextCitizenIdHash,
         input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
         now,
@@ -2682,6 +2838,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.hostedCloudIdeUrl !== undefined
           ? input.hostedCloudIdeUrl
           : (current.hostedCloudIdeUrl ?? null),
+      displayCurrency: input.displayCurrency ?? current.displayCurrency ?? 'USD',
+      exchangeRateToUsd:
+        input.exchangeRateToUsd !== undefined && input.exchangeRateToUsd > 0
+          ? input.exchangeRateToUsd
+          : (current.exchangeRateToUsd ?? 1),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -2701,8 +2862,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            require_citizen_id_dedup, dist_ide_extension_enabled, dist_desktop_installer_enabled,
            dist_mdm_kits_enabled, dist_browser_workspace_enabled, allow_pipe_to_shell_installers,
            primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
-           official_download_domain, hosted_cloud_ide_url, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
+           updated_by, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -2742,6 +2904,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            extension_marketplace_url = excluded.extension_marketplace_url,
            official_download_domain = excluded.official_download_domain,
            hosted_cloud_ide_url = excluded.hosted_cloud_ide_url,
+           display_currency = excluded.display_currency,
+           exchange_rate_to_usd = excluded.exchange_rate_to_usd,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -2784,6 +2948,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.extensionMarketplaceUrl ?? null,
         next.officialDownloadDomain ?? null,
         next.hostedCloudIdeUrl ?? null,
+        next.displayCurrency ?? 'USD',
+        next.exchangeRateToUsd ?? 1,
         next.updatedBy ?? null,
         next.updatedAt,
       );
@@ -3063,7 +3229,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   }
 
   public async upsertIdpConfig(
-    input: UpdateIdpConfigInput & { lastSyncAt?: string | null },
+    input: UpdateIdpConfigInput & {
+      lastSyncAt?: string | null;
+      lastVerifiedAdminSsoAt?: string | null;
+      lastVerifiedAdminSsoEmail?: string | null;
+      lastSyncMode?: string | null;
+      lastSyncGroupsDiscovered?: number | null;
+      lastOffboardSkippedReason?: string | null;
+    },
   ): Promise<IdpConfig> {
     const row = this.conn()
       .prepare("SELECT * FROM idp_config WHERE id = 'default'")
@@ -3092,6 +3265,24 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       bootstrapAdminRetired: input.bootstrapAdminRetired ?? current.bootstrapAdminRetired,
       syncIntervalMinutes: input.syncIntervalMinutes ?? current.syncIntervalMinutes,
       lastSyncAt: input.lastSyncAt !== undefined ? input.lastSyncAt : current.lastSyncAt,
+      lastVerifiedAdminSsoAt:
+        input.lastVerifiedAdminSsoAt !== undefined
+          ? input.lastVerifiedAdminSsoAt
+          : (current.lastVerifiedAdminSsoAt ?? null),
+      lastVerifiedAdminSsoEmail:
+        input.lastVerifiedAdminSsoEmail !== undefined
+          ? input.lastVerifiedAdminSsoEmail
+          : (current.lastVerifiedAdminSsoEmail ?? null),
+      lastSyncMode:
+        input.lastSyncMode !== undefined ? input.lastSyncMode : (current.lastSyncMode ?? null),
+      lastSyncGroupsDiscovered:
+        input.lastSyncGroupsDiscovered !== undefined
+          ? input.lastSyncGroupsDiscovered
+          : (current.lastSyncGroupsDiscovered ?? null),
+      lastOffboardSkippedReason:
+        input.lastOffboardSkippedReason !== undefined
+          ? input.lastOffboardSkippedReason
+          : (current.lastOffboardSkippedReason ?? null),
       autoOffboardEnabled: input.autoOffboardEnabled ?? current.autoOffboardEnabled,
       updatedAt: now,
     };
@@ -3104,8 +3295,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            oidc_groups_claim, oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
            unmapped_user_policy, default_team_id,
            allow_local_self_registration, bootstrap_admin_retired,
-           sync_interval_minutes, last_sync_at, auto_offboard_enabled, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           sync_interval_minutes, last_sync_at,
+           last_verified_admin_sso_at, last_verified_admin_sso_email,
+           last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
+           auto_offboard_enabled, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            active_provider = excluded.active_provider,
            entra_tenant_id = excluded.entra_tenant_id,
@@ -3126,6 +3320,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            bootstrap_admin_retired = excluded.bootstrap_admin_retired,
            sync_interval_minutes = excluded.sync_interval_minutes,
            last_sync_at = excluded.last_sync_at,
+           last_verified_admin_sso_at = excluded.last_verified_admin_sso_at,
+           last_verified_admin_sso_email = excluded.last_verified_admin_sso_email,
+           last_sync_mode = excluded.last_sync_mode,
+           last_sync_groups_discovered = excluded.last_sync_groups_discovered,
+           last_offboard_skipped_reason = excluded.last_offboard_skipped_reason,
            auto_offboard_enabled = excluded.auto_offboard_enabled,
            updated_at = excluded.updated_at`,
       )
@@ -3149,10 +3348,40 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.bootstrapAdminRetired ? 1 : 0,
         next.syncIntervalMinutes,
         next.lastSyncAt,
+        next.lastVerifiedAdminSsoAt ?? null,
+        next.lastVerifiedAdminSsoEmail ?? null,
+        next.lastSyncMode ?? null,
+        next.lastSyncGroupsDiscovered ?? null,
+        next.lastOffboardSkippedReason ?? null,
         next.autoOffboardEnabled ? 1 : 0,
         next.updatedAt,
       );
     return next;
+  }
+
+  public async updateIdpConfigSyncDiagnostics(
+    input: UpdateIdpSyncDiagnosticsInput,
+  ): Promise<IdpConfig> {
+    const current = await this.getIdpConfig();
+    return this.upsertIdpConfig({
+      lastSyncMode: input.lastSyncMode,
+      lastSyncGroupsDiscovered: input.lastSyncGroupsDiscovered,
+      lastOffboardSkippedReason: input.lastOffboardSkippedReason,
+      ...(input.lastSyncAt !== undefined
+        ? { lastSyncAt: input.lastSyncAt }
+        : { lastSyncAt: current.lastSyncAt }),
+    });
+  }
+
+  public async recordVerifiedAdminSsoLogin(
+    email: string,
+    atIso = new Date().toISOString(),
+  ): Promise<IdpConfig> {
+    await this.getIdpConfig();
+    return this.upsertIdpConfig({
+      lastVerifiedAdminSsoEmail: email.trim().toLowerCase(),
+      lastVerifiedAdminSsoAt: atIso,
+    });
   }
 
   public async listIdpGroupMappings(): Promise<IdpGroupMapping[]> {
@@ -3411,6 +3640,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     limit?: number;
     offset?: number;
     sinceIso?: string;
+    fromIso?: string;
+    toIso?: string;
   }): Promise<{ events: FinOpsEvent[]; total: number }> {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
@@ -3446,6 +3677,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.sinceIso) {
       clauses.push('event_ts >= ?');
       params.push(filter.sinceIso);
+    }
+    if (filter?.fromIso) {
+      clauses.push('event_ts >= ?');
+      params.push(filter.fromIso);
+    }
+    if (filter?.toIso) {
+      clauses.push('event_ts <= ?');
+      params.push(filter.toIso);
     }
     if (filter?.search) {
       const q = `%${filter.search.toLowerCase()}%`;
@@ -3923,6 +4162,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     buId?: string;
     verdict?: ModelArmorVerdict;
     search?: string;
+    fromIso?: string;
+    toIso?: string;
     limit?: number;
     offset?: number;
     includeFullBody?: boolean;
@@ -3937,6 +4178,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.verdict) {
       clauses.push('model_armor_verdict = ?');
       params.push(filter.verdict);
+    }
+    if (filter?.fromIso) {
+      clauses.push('event_ts >= ?');
+      params.push(filter.fromIso);
+    }
+    if (filter?.toIso) {
+      clauses.push('event_ts <= ?');
+      params.push(filter.toIso);
     }
     if (filter?.search) {
       const q = `%${filter.search.toLowerCase()}%`;
@@ -4029,7 +4278,10 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   public async listAdminAuditEvents(filter?: {
     action?: string;
     actorEmail?: string;
+    buId?: string;
     search?: string;
+    fromIso?: string;
+    toIso?: string;
     limit?: number;
     offset?: number;
   }): Promise<{ events: AdminAuditEvent[]; total: number }> {
@@ -4042,6 +4294,37 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (filter?.actorEmail) {
       clauses.push('LOWER(actor_email) = ?');
       params.push(filter.actorEmail.toLowerCase());
+    }
+    if (filter?.buId) {
+      const jsonNeedle = `"buId":"${filter.buId}"`;
+      clauses.push(
+        `(` +
+          `(target_type = 'bu' AND target_id = ?) OR ` +
+          `(target_type = 'team' AND target_id IN (SELECT team_id FROM teams WHERE bu_id = ?)) OR ` +
+          `(target_type = 'user' AND target_id IN (SELECT user_id FROM users WHERE bu_id = ?)) OR ` +
+          `(target_type = 'enrolled_device' AND target_id IN (SELECT d.device_id FROM enrolled_devices d INNER JOIN users u ON u.user_id = d.user_id WHERE u.bu_id = ?)) OR ` +
+          `(target_type = 'issued_key' AND target_id IN (SELECT k.key_id FROM issued_keys k INNER JOIN users u ON u.user_id = k.user_id WHERE u.bu_id = ?)) OR ` +
+          `INSTR(COALESCE(after_json, ''), ?) > 0 OR ` +
+          `INSTR(COALESCE(before_json, ''), ?) > 0` +
+          `)`,
+      );
+      params.push(
+        filter.buId,
+        filter.buId,
+        filter.buId,
+        filter.buId,
+        filter.buId,
+        jsonNeedle,
+        jsonNeedle,
+      );
+    }
+    if (filter?.fromIso) {
+      clauses.push('event_ts >= ?');
+      params.push(filter.fromIso);
+    }
+    if (filter?.toIso) {
+      clauses.push('event_ts <= ?');
+      params.push(filter.toIso);
     }
     if (filter?.search) {
       const q = `%${filter.search.toLowerCase()}%`;
@@ -4289,6 +4572,14 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       clauses.push('event_ts < ?');
       params.push(filter.untilIso);
     }
+    if (filter?.fromIso) {
+      clauses.push('event_ts >= ?');
+      params.push(filter.fromIso);
+    }
+    if (filter?.toIso) {
+      clauses.push('event_ts <= ?');
+      params.push(filter.toIso);
+    }
     if (filter?.toolCategory) {
       clauses.push('tool_category = ?');
       params.push(filter.toolCategory);
@@ -4524,12 +4815,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     deviceId: string,
     input: RotateDeviceRefreshTokenInput,
   ): Promise<EnrolledDeviceRecord | null> {
-    const lastSeenAt = input.lastSeenAt ?? new Date().toISOString();
+    const nowIso = input.lastSeenAt ?? new Date().toISOString();
     const clauses = ["device_id = ?", "status = 'active'"];
     const params: Array<string> = [
+      nowIso,
       input.newRefreshTokenHash,
       input.newRefreshExpiresAt,
-      lastSeenAt,
+      nowIso,
       deviceId,
     ];
     if (input.expectedRefreshTokenHash !== undefined) {
@@ -4540,6 +4832,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare(
         `UPDATE enrolled_devices
          SET prev_refresh_token_hash = refresh_token_hash,
+             prev_refresh_rotated_at = ?,
              refresh_token_hash = ?,
              refresh_expires_at = ?,
              last_seen_at = ?
@@ -4634,8 +4927,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            enrollment_id, user_code, device_name, os, arch, client_version,
            public_jwk_json, jwk_thumbprint, code_challenge, status,
            approved_user_id, exchange_code, bootstrap_code_hash, bootstrap_team_id,
-           expires_at, consumed_at, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+           request_ip_prefix, expires_at, consumed_at, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
       )
       .run(
         enrollmentId,
@@ -4652,6 +4945,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.exchangeCode ?? null,
         input.bootstrapCodeHash ?? null,
         input.bootstrapTeamId ?? null,
+        input.requestIpPrefix ?? null,
         input.expiresAt,
         now,
       );
@@ -4754,15 +5048,18 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<PartnerFederationConfig> {
     const now = new Date().toISOString();
     const partnerId = input.partnerId?.trim() || slugify('partner', input.name);
+    const allowedTeamIds = Array.from(
+      new Set((input.allowedTeamIds ?? []).map((id) => id.trim()).filter(Boolean)),
+    );
     this.conn()
       .prepare(
         `INSERT INTO partner_federation_configs (
            partner_id, name, enabled, issuer, audience, verification_method,
            jwks_url, public_key_pem, secret_env_var, citizen_id_claim,
-           email_domain_fallback, default_team_id, allow_auto_provision,
+           email_domain_fallback, default_team_id, allowed_team_ids_json, allow_auto_provision,
            default_monthly_usd_limit, default_daily_usd_limit, max_parallel_requests,
            created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         partnerId,
@@ -4777,6 +5074,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.citizenIdClaim ?? 'pid',
         input.emailDomainFallback ?? 'citizen.gov.local',
         input.defaultTeamId ?? null,
+        JSON.stringify(allowedTeamIds),
         (input.allowAutoProvision ?? true) ? 1 : 0,
         input.defaultMonthlyUsdLimit ?? 10,
         input.defaultDailyUsdLimit ?? 2,
@@ -4794,13 +5092,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const existing = await this.getPartnerConfig(partnerId);
     if (!existing) return null;
     const now = new Date().toISOString();
+    const nextAllowedTeamIds =
+      input.allowedTeamIds !== undefined
+        ? Array.from(new Set(input.allowedTeamIds.map((id) => id.trim()).filter(Boolean)))
+        : (existing.allowedTeamIds ?? []);
     this.conn()
       .prepare(
         `UPDATE partner_federation_configs
          SET name = ?, enabled = ?, issuer = ?, audience = ?, verification_method = ?,
              jwks_url = ?, public_key_pem = ?, secret_env_var = ?, citizen_id_claim = ?,
-             email_domain_fallback = ?, default_team_id = ?, allow_auto_provision = ?,
-             default_monthly_usd_limit = ?, default_daily_usd_limit = ?,
+             email_domain_fallback = ?, default_team_id = ?, allowed_team_ids_json = ?,
+             allow_auto_provision = ?, default_monthly_usd_limit = ?, default_daily_usd_limit = ?,
              max_parallel_requests = ?, updated_at = ?
          WHERE partner_id = ?`,
       )
@@ -4816,6 +5118,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.citizenIdClaim ?? existing.citizenIdClaim,
         input.emailDomainFallback ?? existing.emailDomainFallback,
         input.defaultTeamId !== undefined ? input.defaultTeamId : existing.defaultTeamId,
+        JSON.stringify(nextAllowedTeamIds),
         (input.allowAutoProvision ?? existing.allowAutoProvision) ? 1 : 0,
         input.defaultMonthlyUsdLimit ?? existing.defaultMonthlyUsdLimit,
         input.defaultDailyUsdLimit ?? existing.defaultDailyUsdLimit,
@@ -4849,5 +5152,49 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       )
       .run(jti, partnerId, expiresAt, nowIso);
     return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Single-Use Partner Browser SSO Exchange Codes
+  // -------------------------------------------------------------------------
+
+  public async createPartnerSsoCode(
+    input: CreatePartnerSsoCodeInput,
+  ): Promise<PartnerSsoCodeRecord> {
+    const nowIso = input.createdAt ?? new Date().toISOString();
+    this.conn()
+      .prepare('DELETE FROM partner_sso_codes WHERE expires_at <= ?')
+      .run(nowIso);
+    this.conn()
+      .prepare(
+        `INSERT INTO partner_sso_codes (
+           code_hash, user_id, enrollment_id, expires_at, consumed_at, created_at
+         ) VALUES (?, ?, ?, ?, NULL, ?)`,
+      )
+      .run(input.codeHash, input.userId, input.enrollmentId ?? null, input.expiresAt, nowIso);
+    const row = this.conn()
+      .prepare('SELECT * FROM partner_sso_codes WHERE code_hash = ?')
+      .get(input.codeHash) as SqlRow;
+    return mapPartnerSsoCodeRow(row);
+  }
+
+  public async consumePartnerSsoCode(
+    codeHash: string,
+    consumedAt = new Date().toISOString(),
+  ): Promise<PartnerSsoCodeRecord | null> {
+    const trimmed = codeHash.trim();
+    if (!trimmed) return null;
+    const result = this.conn()
+      .prepare(
+        `UPDATE partner_sso_codes
+         SET consumed_at = ?
+         WHERE code_hash = ? AND consumed_at IS NULL AND expires_at > ?`,
+      )
+      .run(consumedAt, trimmed, consumedAt);
+    if (Number(result.changes) === 0) return null;
+    const row = this.conn()
+      .prepare('SELECT * FROM partner_sso_codes WHERE code_hash = ?')
+      .get(trimmed) as SqlRow | undefined;
+    return row ? mapPartnerSsoCodeRow(row) : null;
   }
 }

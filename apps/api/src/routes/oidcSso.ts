@@ -22,7 +22,11 @@ import {
   createSessionToken,
   parseCookieHeader,
 } from '../services/sessionAuth.js';
-import { isCohortExpired, type AppServices } from './context.js';
+import {
+  isCohortExpired,
+  wouldLeaveZeroActiveOrgAdmins,
+  type AppServices,
+} from './context.js';
 
 export const OIDC_STATE_COOKIE_NAME = 'agy_oidc_state';
 const OIDC_STATE_TTL_SECONDS = 10 * 60; // 10 minutes
@@ -529,11 +533,14 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       return redirectWithError(reply, 'missing_email', clearStateCookie);
     }
 
+    const emailVerified =
+      verifiedPayload.email_verified === true || userInfoDoc?.email_verified === true;
+
     if (verifiedPayload.email_verified === false) {
       return redirectWithError(reply, 'email_unverified', clearStateCookie);
     }
     if (stateData.provider === 'gcp_cloud_identity') {
-      if (verifiedPayload.email_verified !== true) {
+      if (!emailVerified) {
         return redirectWithError(reply, 'email_unverified', clearStateCookie);
       }
       const requiredDomain = (idpConfig.gcpDomain || services.config.oidcGcpDomain || '')
@@ -585,7 +592,9 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       // Fallback to built-in default user policy
     }
 
-    // Strict 1-Citizen = 1-Grant lookup: match citizenIdHash first when present
+    // Strict 1-Citizen = 1-Grant lookup: match citizenIdHash first, then immutable (provider, subject).
+    // ACC-07: Only link to an existing account by email when email_verified === true (strictly true)
+    // AND the existing account has role === 'developer' (never hijack org_admin/bu_admin/team_manager).
     let user: User | null = null;
     if (citizenIdHash) {
       const existingByCitizen = await services.repo.getUserByCitizenIdHash(citizenIdHash);
@@ -604,7 +613,16 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       user = await services.repo.getUserByIdpSubject(stateData.provider, subject);
     }
     if (!user) {
-      user = await services.repo.getUserByEmail(email);
+      const byEmail = await services.repo.getUserByEmail(email);
+      if (byEmail) {
+        if (emailVerified !== true) {
+          return redirectWithError(reply, 'email_unverified', clearStateCookie);
+        }
+        if (byEmail.role !== 'developer') {
+          return redirectWithError(reply, 'account_link_denied', clearStateCookie);
+        }
+        user = byEmail;
+      }
     }
     if (user && citizenIdHash && user.citizenIdHash && user.citizenIdHash !== citizenIdHash) {
       return redirectWithError(reply, 'citizen_id_conflict', clearStateCookie);
@@ -626,12 +644,21 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
           if (isCohortExpired(targetTeam.expiresAt)) {
             return redirectWithError(reply, 'cohort_expired', clearStateCookie);
           }
+          // ONB-02: Never demote the last active org_admin during OIDC SSO group sync
+          let nextRole = matchedMapping.assignedRole;
+          if (
+            user.role === 'org_admin' &&
+            nextRole !== 'org_admin' &&
+            (await wouldLeaveZeroActiveOrgAdmins(services, user.userId, nextRole, user.status))
+          ) {
+            nextRole = 'org_admin';
+          }
           user =
             (await services.repo.updateUser(user.userId, {
               displayName,
               buId: targetTeam.buId,
               teamId: targetTeam.teamId,
-              role: matchedMapping.assignedRole,
+              role: nextRole,
               ...citizenPatch,
               lastIdpSyncAt: nowIso,
             })) ?? user;
@@ -678,7 +705,17 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         ) {
           return redirectWithError(reply, 'duplicate_citizen', clearStateCookie);
         }
-        const raced = racedByHash ?? (await services.repo.getUserByEmail(email));
+        const racedBySub = racedByHash
+          ? null
+          : await services.repo.getUserByIdpSubject(stateData.provider, subject);
+        const racedByEmail =
+          !racedByHash && !racedBySub && emailVerified === true
+            ? await services.repo.getUserByEmail(email)
+            : null;
+        const raced =
+          racedByHash ??
+          racedBySub ??
+          (racedByEmail && racedByEmail.role === 'developer' ? racedByEmail : null);
         if (!raced) {
           return redirectWithError(reply, 'provisioning_failed', clearStateCookie);
         }
@@ -739,7 +776,17 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
         ) {
           return redirectWithError(reply, 'duplicate_citizen', clearStateCookie);
         }
-        const raced = racedByHash ?? (await services.repo.getUserByEmail(email));
+        const racedBySub = racedByHash
+          ? null
+          : await services.repo.getUserByIdpSubject(stateData.provider, subject);
+        const racedByEmail =
+          !racedByHash && !racedBySub && emailVerified === true
+            ? await services.repo.getUserByEmail(email)
+            : null;
+        const raced =
+          racedByHash ??
+          racedBySub ??
+          (racedByEmail && racedByEmail.role === 'developer' ? racedByEmail : null);
         if (!raced) {
           return redirectWithError(reply, 'provisioning_failed', clearStateCookie);
         }
@@ -761,6 +808,11 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       await services.budgetEngine.syncUserIdentityToRedis(user);
     } else {
       return redirectWithError(reply, 'unmapped_group', clearStateCookie, { email });
+    }
+
+    // ONB-01: Record verified org_admin SSO sign-in so bootstrap retirement guard unlocks cleanly
+    if (user.role === 'org_admin') {
+      await services.repo.recordVerifiedAdminSsoLogin(user.email, nowIso);
     }
 
     const sessionToken = await createSessionToken(user, services.sessionSecret);

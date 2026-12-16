@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS users (
                       CHECK (role IN ('developer', 'team_manager', 'bu_admin', 'org_admin', 'finops_viewer')),
     status            TEXT NOT NULL DEFAULT 'active'
                       CHECK (status IN ('active', 'suspended', 'offboarded')),
+    status_source     TEXT NOT NULL DEFAULT 'idp'
+                      CHECK (status_source IN ('idp', 'admin')),
     last_idp_sync_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -81,6 +83,11 @@ CREATE TABLE IF NOT EXISTS idp_config (
     bootstrap_admin_retired        BOOLEAN NOT NULL DEFAULT FALSE,
     sync_interval_minutes          INT NOT NULL DEFAULT 15,
     last_sync_at                   TIMESTAMPTZ,
+    last_verified_admin_sso_at     TIMESTAMPTZ,
+    last_verified_admin_sso_email  TEXT,
+    last_sync_mode                 TEXT,
+    last_sync_groups_discovered    INT,
+    last_offboard_skipped_reason   TEXT,
     auto_offboard_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
     updated_at                     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -193,6 +200,8 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     extension_marketplace_url       TEXT,
     official_download_domain        TEXT,
     hosted_cloud_ide_url            TEXT,
+    display_currency                TEXT NOT NULL DEFAULT 'USD',
+    exchange_rate_to_usd            DOUBLE PRECISION NOT NULL DEFAULT 1,
     updated_by                      TEXT,
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -234,6 +243,7 @@ CREATE TABLE IF NOT EXISTS enrolled_devices (
     jwk_thumbprint          TEXT NOT NULL,
     refresh_token_hash      TEXT NOT NULL,
     prev_refresh_token_hash TEXT,
+    prev_refresh_rotated_at TIMESTAMPTZ,
     refresh_family_id       TEXT NOT NULL,
     refresh_expires_at      TIMESTAMPTZ NOT NULL,
     status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
@@ -259,6 +269,7 @@ CREATE TABLE IF NOT EXISTS broker_enrollments (
     exchange_code       TEXT,
     bootstrap_code_hash TEXT UNIQUE,
     bootstrap_team_id   TEXT,
+    request_ip_prefix   TEXT,
     expires_at          TIMESTAMPTZ NOT NULL,
     consumed_at         TIMESTAMPTZ,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -278,6 +289,7 @@ CREATE TABLE IF NOT EXISTS partner_federation_configs (
     citizen_id_claim          TEXT NOT NULL DEFAULT 'pid',
     email_domain_fallback     TEXT NOT NULL DEFAULT 'citizen.gov.local',
     default_team_id           TEXT,
+    allowed_team_ids_json     TEXT NOT NULL DEFAULT '[]',
     allow_auto_provision      BOOLEAN NOT NULL DEFAULT TRUE,
     default_monthly_usd_limit NUMERIC(12, 4) NOT NULL DEFAULT 10,
     default_daily_usd_limit   NUMERIC(12, 4) NOT NULL DEFAULT 2,
@@ -293,6 +305,16 @@ CREATE TABLE IF NOT EXISTS partner_assertion_jtis (
     expires_at  TIMESTAMPTZ NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (partner_id, jti)
+);
+
+-- 6f. Single-Use Short-Lived Partner Browser SSO Exchange Codes (replaces raw JWT query params)
+CREATE TABLE IF NOT EXISTS partner_sso_codes (
+    code_hash       TEXT PRIMARY KEY,
+    user_id         UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    enrollment_id   TEXT,
+    expires_at      TIMESTAMPTZ NOT NULL,
+    consumed_at     TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- 7. Self-Service Manager Top-Up Approval Workflow
@@ -470,3 +492,4 @@ CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_user_code ON broker_enrollm
 CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_bootstrap ON broker_enrollments (bootstrap_code_hash);
 CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_expires ON broker_enrollments (expires_at);
 CREATE INDEX IF NOT EXISTS idx_pg_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
+CREATE INDEX IF NOT EXISTS idx_pg_partner_sso_codes_expires ON partner_sso_codes (expires_at);

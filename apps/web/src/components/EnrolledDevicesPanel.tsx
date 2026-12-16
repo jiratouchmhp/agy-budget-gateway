@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { EnrolledDevice, PaginatedDevicesResponse, UserRole } from '@agy/shared';
 import { Laptop, RefreshCw, Search, ShieldOff } from 'lucide-react';
 import { getBrokerDevices, revokeBrokerDevice } from '../api/client';
+import { usePortalLocale } from '../i18n/portalCopy';
 import { EmptyState, ErrorBanner, LoadingLedger } from './PageState';
 import { PaginationBar } from './PaginationBar';
 import { StatusTag } from './StatusTag';
@@ -46,6 +47,8 @@ export function EnrolledDevicesPanel({
   onDeviceRevoked,
 }: EnrolledDevicesPanelProps) {
   const { pushToast } = useToast();
+  const { copy } = usePortalLocale();
+  const td = copy.devices;
   const [data, setData] = useState<PaginatedDevicesResponse | null>(() =>
     mode === 'self' && initialDevices
       ? {
@@ -133,10 +136,10 @@ export function EnrolledDevicesPanel({
       setConfirmRevokeId(null);
       pushToast({
         variant: 'success',
-        title: `Revoked ${device.deviceName}`,
+        title: mode === 'self' ? `${td.toastRevokedTitle} ${device.deviceName}` : `Revoked ${device.deviceName}`,
         description:
           mode === 'self'
-            ? 'Device tokens were invalidated immediately across gateway nodes.'
+            ? td.toastRevokedDesc
             : `Revoked DPoP device for ${device.userEmail} and blocked active tokens in Redis.`,
       });
       await loadDevices();
@@ -144,7 +147,7 @@ export function EnrolledDevicesPanel({
     } catch (err) {
       pushToast({
         variant: 'error',
-        title: 'Device revocation failed',
+        title: mode === 'self' ? td.toastRevokeFailed : 'Device revocation failed',
         description: err instanceof Error ? err.message : 'Unable to revoke enrolled device',
       });
     } finally {
@@ -162,12 +165,12 @@ export function EnrolledDevicesPanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <Laptop className="h-3.5 w-3.5 text-mid" strokeWidth={1.75} />
-            <h3 className="text-xs font-semibold text-ink">Enrolled Laptops (DPoP)</h3>
+            <h3 className="text-xs font-semibold text-ink">{td.title}</h3>
             <span
               data-testid="enrolled-devices-quota"
               className="rounded-md border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-ink"
             >
-              {activeSelfCount} / {maxDevicesPerUser} devices
+              {activeSelfCount} / {maxDevicesPerUser} {td.quotaUnit}
             </span>
           </div>
           <button
@@ -178,7 +181,7 @@ export function EnrolledDevicesPanel({
             className="ledger-btn-secondary h-7 px-2 text-[11px]"
           >
             <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
-            Refresh
+            {copy.common.refresh}
           </button>
         </div>
 
@@ -186,8 +189,7 @@ export function EnrolledDevicesPanel({
           <ErrorBanner message={error} onRetry={() => void loadDevices()} />
         ) : items.length === 0 ? (
           <div className="rounded-lg border border-line bg-paper px-4 py-4 text-xs text-muted">
-            No laptops enrolled yet. Run the 1-command setup above to bind this laptop with a
-            hardware-backed DPoP key — zero static API keys required.
+            {td.empty}
           </div>
         ) : (
           <div className="divide-y divide-line rounded-lg border border-line bg-card text-xs">
@@ -204,7 +206,7 @@ export function EnrolledDevicesPanel({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-semibold text-ink">{dev.deviceName}</span>
                       <StatusTag
-                        label={isActive ? 'ACTIVE' : 'REVOKED'}
+                        label={isActive ? copy.common.active : copy.common.revoked}
                         tone={isActive ? 'healthy' : 'blocked'}
                         mono
                       />
@@ -218,10 +220,10 @@ export function EnrolledDevicesPanel({
                       ) : null}
                     </div>
                     <p className="font-mono-tabular text-[11px] text-muted">
-                      Key {truncateThumbprint(dev.jwkThumbprint)} ·{' '}
+                      {td.keyPrefix} {truncateThumbprint(dev.jwkThumbprint)} ·{' '}
                       {isActive
-                        ? `Last seen ${formatRelativeTime(dev.lastSeenAt)}`
-                        : `Revoked ${formatDateTime(dev.revokedAt)}${dev.revokeReason ? ` (${dev.revokeReason})` : ''}`}
+                        ? `${td.lastSeenPrefix} ${formatRelativeTime(dev.lastSeenAt)}`
+                        : `${td.revokedPrefix} ${formatDateTime(dev.revokedAt)}${dev.revokeReason ? ` (${dev.revokeReason})` : ''}`}
                     </p>
                   </div>
 
@@ -235,14 +237,14 @@ export function EnrolledDevicesPanel({
                           onClick={() => void handleRevoke(dev)}
                           className="rounded-md bg-status-blocked px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
                         >
-                          {revokingId === dev.deviceId ? 'Revoking…' : 'Confirm Revoke'}
+                          {revokingId === dev.deviceId ? td.btnRevoking : td.btnConfirmRevoke}
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmRevokeId(null)}
                           className="ledger-btn-secondary px-2 py-1 text-[11px]"
                         >
-                          Cancel
+                          {copy.common.cancel}
                         </button>
                       </div>
                     ) : (
@@ -253,7 +255,7 @@ export function EnrolledDevicesPanel({
                         className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2.5 py-1 text-[11px] font-medium text-status-blocked transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg"
                       >
                         <ShieldOff className="h-3 w-3" strokeWidth={1.75} />
-                        Revoke Device
+                        {td.btnRevoke}
                       </button>
                     )
                   ) : null}

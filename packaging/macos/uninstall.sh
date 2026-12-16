@@ -44,4 +44,10 @@ if command -v pkgutil >/dev/null 2>&1; then
   pkgutil --forget com.antigravity.connect.pkg >/dev/null 2>&1 || true
 fi
 
+UNINSTALL_SCRIPT="/Library/Application Support/Antigravity/uninstall-agy-connect.sh"
+if [ -f "${UNINSTALL_SCRIPT}" ]; then
+  rm -f "${UNINSTALL_SCRIPT}" || true
+  rmdir "/Library/Application Support/Antigravity" 2>/dev/null || true
+fi
+
 echo "[OK] Antigravity Connect uninstalled cleanly."

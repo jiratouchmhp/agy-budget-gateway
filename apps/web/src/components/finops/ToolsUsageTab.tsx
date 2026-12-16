@@ -2,7 +2,6 @@ import { useState } from 'react';
 import type {
   ToolCategory,
   ToolTelemetrySource,
-  ToolUsageAnalyticsResponse,
 } from '@agy/shared';
 import {
   Check,
@@ -10,9 +9,11 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Info,
   Search,
   Terminal,
 } from 'lucide-react';
+import type { ExtendedToolUsageAnalyticsResponse } from '../../api/client';
 import { cn } from '../../utils/cn';
 import { formatCurrency, formatLatency, formatPercent, formatTokens } from '../../utils/format';
 import { PaginationBar } from '../PaginationBar';
@@ -26,7 +27,7 @@ import {
 type BreakdownView = 'tools' | 'mcp' | 'scope';
 
 interface ToolsUsageTabProps {
-  data: ToolUsageAnalyticsResponse;
+  data: ExtendedToolUsageAnalyticsResponse;
   categoryFilter: 'all' | ToolCategory;
   onCategoryFilterChange: (cat: 'all' | ToolCategory) => void;
   sourceFilter: 'all' | ToolTelemetrySource;
@@ -147,6 +148,20 @@ export function ToolsUsageTab({
             </button>
           </div>
         </div>
+
+        {coverage.truncated ? (
+          <div
+            data-testid="tools-truncated-notice"
+            className="mt-2.5 flex items-center gap-2 rounded-lg border border-line bg-paper px-3 py-2 text-[11.5px] text-mid"
+          >
+            <Info className="size-3.5 shrink-0 text-plot" strokeWidth={1.75} />
+            <span>
+              Showing the most recent <strong className="font-mono-tabular text-ink">20,000</strong>{' '}
+              tool events in this window. Narrow the date range or scope for exact totals across
+              high-volume periods.
+            </span>
+          </div>
+        ) : null}
 
         {otelHelpOpen ? (
           <div className="mt-3 rounded-lg border border-line bg-paper p-3 text-[12px]">

@@ -13,7 +13,190 @@ const DEFAULT_PORT = 8787;
 const DEFAULT_REFRESH_LEAD_MS = 2 * 60 * 1000; // 2 minutes
 const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_BROKER_TIMEOUT_MS = 30 * 1000;
+const DEFAULT_PERMANENT_ERROR_BACKOFF_MS = 60 * 1000; // 60 seconds
 const LOCAL_SECRET_HEADER = 'x-agy-local-secret';
+
+const PERMANENT_REFRESH_ERRORS = Object.freeze({
+  DEVICE_REVOKED: Object.freeze({
+    httpStatus: 401,
+    grpcStatus: 'UNAUTHENTICATED',
+    title: 'Device enrollment revoked or expired',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `This workstation's enrollment was revoked or expired. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to re-enroll.`
+        : 'This workstation\'s enrollment was revoked or expired. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
+  }),
+  TOKEN_REUSE_DETECTED: Object.freeze({
+    httpStatus: 401,
+    grpcStatus: 'UNAUTHENTICATED',
+    title: 'Session revoked for security (refresh token reuse detected)',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `A previously rotated refresh token was replayed, so this device session was revoked for security. Visit ${portalUrl} and run "Antigravity Connect: Sign In & Connect" to re-enroll.`
+        : 'A previously rotated refresh token was replayed, so this device session was revoked for security. Run "Antigravity Connect: Sign In & Connect" to re-enroll.',
+  }),
+  COHORT_EXPIRED: Object.freeze({
+    httpStatus: 403,
+    grpcStatus: 'PERMISSION_DENIED',
+    title: 'AI Grant cohort has expired',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `Your program or team AI Grant cohort has expired. Check grant renewal options at ${portalUrl}, or run "Antigravity Connect: Disconnect & Restore Original Config" to restore your personal config.`
+        : 'Your program or team AI Grant cohort has expired. Contact your program administrator for renewal or run "Antigravity Connect: Disconnect & Restore Original Config".',
+  }),
+  USER_INACTIVE: Object.freeze({
+    httpStatus: 403,
+    grpcStatus: 'PERMISSION_DENIED',
+    title: 'User account is inactive',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `Your user account is currently inactive or suspended. Check your account status at ${portalUrl} or contact your organization administrator.`
+        : 'Your user account is currently inactive or suspended. Contact your organization administrator.',
+  }),
+  BROKER_DISABLED: Object.freeze({
+    httpStatus: 403,
+    grpcStatus: 'PERMISSION_DENIED',
+    title: 'Token broker disabled by organization policy',
+    buildFix: (portalUrl) =>
+      portalUrl
+        ? `The zero-key-exposure token broker is currently disabled by organization policy. Check ${portalUrl} or contact your administrator.`
+        : 'The zero-key-exposure token broker is currently disabled by organization policy. Contact your administrator.',
+  }),
+});
+
+/**
+ * Extracts normalized error code and server message from either flat broker JSON
+ * (`{ code, error }`) or nested Google-style error JSON (`{ error: { message, details: [{ reason }] } }`).
+ * @param {any} json
+ * @param {string} bodyText
+ * @param {number} statusCode
+ * @returns {{ code: string, message: string }}
+ */
+function extractBrokerErrorCodeAndMessage(json, bodyText, statusCode) {
+  let code = '';
+  let message = '';
+  if (json && typeof json === 'object' && !Array.isArray(json)) {
+    if (typeof json.code === 'string' && json.code.trim()) {
+      code = json.code.trim().toUpperCase();
+    } else if (typeof json.errorCode === 'string' && json.errorCode.trim()) {
+      code = json.errorCode.trim().toUpperCase();
+    }
+
+    if (typeof json.error === 'string' && json.error.trim()) {
+      message = json.error.trim();
+    } else if (json.error && typeof json.error === 'object' && !Array.isArray(json.error)) {
+      if (typeof json.error.message === 'string' && json.error.message.trim()) {
+        message = json.error.message.trim();
+      }
+      if (!code && Array.isArray(json.error.details)) {
+        for (const detail of json.error.details) {
+          if (detail && typeof detail === 'object' && typeof detail.reason === 'string' && detail.reason.trim()) {
+            code = detail.reason.trim().toUpperCase();
+            break;
+          }
+        }
+      }
+    }
+
+    if (!message && typeof json.message === 'string' && json.message.trim()) {
+      message = json.message.trim();
+    }
+  }
+  if (!message) {
+    message = String(bodyText || '').trim().slice(0, 300) || `HTTP ${statusCode}`;
+  }
+  return { code, message };
+}
+
+/**
+ * Resolves the user-facing AI Grant Portal URL for actionable auth error guidance.
+ * Prefers explicit `portalUrl` / `controlPlaneUrl`, falling back to `brokerUrl` origin.
+ * @param {string | null | undefined} explicitPortalUrl
+ * @param {string | null | undefined} brokerUrl
+ * @returns {string}
+ */
+function resolvePortalUrl(explicitPortalUrl, brokerUrl) {
+  const explicit =
+    typeof explicitPortalUrl === 'string' ? explicitPortalUrl.trim().replace(/\/+$/, '') : '';
+  if (explicit) {
+    return explicit;
+  }
+  if (typeof brokerUrl === 'string' && brokerUrl.trim()) {
+    try {
+      return new URL(brokerUrl.trim()).origin;
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+/**
+ * Permanent broker authentication / authorization error mapped directly to HTTP 401/403
+ * with plain-language remediation and portal URL (never masked as HTTP 502).
+ */
+class BrokerAuthError extends Error {
+  /**
+   * @param {{
+   *   code: string,
+   *   httpStatus: number,
+   *   title: string,
+   *   fix: string,
+   *   portalUrl: string,
+   *   brokerMessage?: string,
+   *   retryAfterSec?: number
+   * }} details
+   */
+  constructor(details) {
+    const combinedMessage = `${details.title}. ${details.fix}`;
+    super(combinedMessage);
+    this.name = 'BrokerAuthError';
+    this.code = details.code;
+    this.httpStatus = details.httpStatus;
+    this.grpcStatus =
+      details.grpcStatus || (details.httpStatus === 401 ? 'UNAUTHENTICATED' : 'PERMISSION_DENIED');
+    this.permanent = true;
+    this.title = details.title;
+    this.fix = details.fix;
+    this.portalUrl = details.portalUrl || '';
+    this.brokerMessage = details.brokerMessage || '';
+    this.reEnrollRequired = true;
+    this.retryAfterSec =
+      typeof details.retryAfterSec === 'number' && details.retryAfterSec > 0
+        ? details.retryAfterSec
+        : Math.ceil(DEFAULT_PERMANENT_ERROR_BACKOFF_MS / 1000);
+  }
+}
+
+/**
+ * Maps known permanent broker refresh error codes (`DEVICE_REVOKED`, `COHORT_EXPIRED`,
+ * `USER_INACTIVE`, `TOKEN_REUSE_DETECTED`, `BROKER_DISABLED`) into a structured
+ * `BrokerAuthError`, or returns `null` for transient / unrecognized errors.
+ *
+ * @param {string} errorCode
+ * @param {string} brokerMessage
+ * @param {string} portalUrl
+ * @param {number} [retryAfterSec=60]
+ * @returns {BrokerAuthError | null}
+ */
+function mapPermanentBrokerError(errorCode, brokerMessage, portalUrl, retryAfterSec = 60) {
+  const normalizedCode = typeof errorCode === 'string' ? errorCode.trim().toUpperCase() : '';
+  if (!normalizedCode || !Object.prototype.hasOwnProperty.call(PERMANENT_REFRESH_ERRORS, normalizedCode)) {
+    return null;
+  }
+  const spec = PERMANENT_REFRESH_ERRORS[normalizedCode];
+  const fix = spec.buildFix(portalUrl || '');
+  return new BrokerAuthError({
+    code: normalizedCode,
+    httpStatus: spec.httpStatus,
+    grpcStatus: spec.grpcStatus,
+    title: spec.title,
+    fix,
+    portalUrl: portalUrl || '',
+    brokerMessage: brokerMessage || '',
+    retryAfterSec,
+  });
+}
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -306,6 +489,8 @@ class LoopbackProxy {
    *   publicJwk: object,
    *   brokerUrl: string,
    *   gatewayUrl: string,
+   *   portalUrl?: string | null,
+   *   controlPlaneUrl?: string | null,
    *   refreshToken: string,
    *   accessToken?: string | null,
    *   accessTokenExpiresAt?: number | string | null,
@@ -313,7 +498,11 @@ class LoopbackProxy {
    *   teamName?: string,
    *   cohortExpiresAt?: string | null,
    *   secretStore?: { saveCredentials?: (creds: object) => Promise<void> | void, save?: (creds: object) => Promise<void> | void } | ((creds: object) => Promise<void> | void),
+   *   onAuthFailure?: (err: BrokerAuthError) => void,
+   *   onAuthRecovered?: () => void,
+   *   onAllowedModels?: (allowedModels: Array<object>) => Promise<void> | void,
    *   refreshLeadMs?: number,
+   *   permanentErrorBackoffMs?: number,
    *   maxBodyBytes?: number,
    *   brokerTimeoutMs?: number,
    *   nowFn?: () => number,
@@ -342,13 +531,25 @@ class LoopbackProxy {
     this._publicJwk = options.publicJwk;
     this._brokerUrl = String(options.brokerUrl).trim().replace(/\/+$/, '');
     this._gatewayUrl = String(options.gatewayUrl).trim().replace(/\/+$/, '');
+    this._portalUrl = resolvePortalUrl(options.portalUrl || options.controlPlaneUrl, this._brokerUrl);
     this._refreshToken = String(options.refreshToken || '');
     this._userEmail = String(options.userEmail || '');
     this._teamName = String(options.teamName || '');
     this._cohortExpiresAt = options.cohortExpiresAt || null;
     this._secretStore = options.secretStore || null;
+    this._onAuthFailure = typeof options.onAuthFailure === 'function' ? options.onAuthFailure : null;
+    this._onAuthRecovered =
+      typeof options.onAuthRecovered === 'function' ? options.onAuthRecovered : null;
+    this._onAllowedModels =
+      typeof options.onAllowedModels === 'function' ? options.onAllowedModels : null;
     this._refreshLeadMs =
       options.refreshLeadMs !== undefined ? options.refreshLeadMs : DEFAULT_REFRESH_LEAD_MS;
+    this._permanentErrorBackoffMs =
+      typeof options.permanentErrorBackoffMs === 'number' &&
+      Number.isFinite(options.permanentErrorBackoffMs) &&
+      options.permanentErrorBackoffMs > 0
+        ? options.permanentErrorBackoffMs
+        : DEFAULT_PERMANENT_ERROR_BACKOFF_MS;
     this._maxBodyBytes = options.maxBodyBytes || DEFAULT_MAX_BODY_BYTES;
     this._brokerTimeoutMs = options.brokerTimeoutMs || DEFAULT_BROKER_TIMEOUT_MS;
     this._nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
@@ -363,6 +564,10 @@ class LoopbackProxy {
       this._accessToken,
       options.accessTokenExpiresAt,
     );
+    this._permanentError = null;
+    this._permanentErrorExpiresAtMs = 0;
+    this._lastErrorCode = null;
+    this._lastErrorMessage = null;
     this._refreshInFlight = null;
     this._server = null;
   }
@@ -412,6 +617,8 @@ class LoopbackProxy {
       port: this._boundPort || this._configuredPort,
       tokenExpiresAt: hasToken ? new Date(this._tokenExpiresAtMs).toISOString() : null,
       tokenExpiresInSec: remainingSec,
+      lastErrorCode: this._lastErrorCode,
+      lastErrorMessage: this._lastErrorMessage,
     };
   }
 
@@ -439,6 +646,15 @@ class LoopbackProxy {
       nowMs + this._refreshLeadMs < this._tokenExpiresAtMs
     ) {
       return this._accessToken;
+    }
+
+    if (this._permanentError && nowMs < this._permanentErrorExpiresAtMs) {
+      const remainingSec = Math.max(
+        1,
+        Math.ceil((this._permanentErrorExpiresAtMs - nowMs) / 1000),
+      );
+      this._permanentError.retryAfterSec = remainingSec;
+      throw this._permanentError;
     }
 
     if (this._refreshInFlight) {
@@ -514,6 +730,42 @@ class LoopbackProxy {
       }
 
       if (resp.statusCode !== 200 || !resp.json || typeof resp.json !== 'object') {
+        const extracted = extractBrokerErrorCodeAndMessage(
+          resp.json,
+          resp.bodyText,
+          resp.statusCode,
+        );
+        const respPortalUrl =
+          resp.json && typeof resp.json.portalUrl === 'string' && resp.json.portalUrl.trim()
+            ? resp.json.portalUrl.trim().replace(/\/+$/, '')
+            : this._portalUrl;
+        const permErr = mapPermanentBrokerError(
+          extracted.code,
+          extracted.message,
+          respPortalUrl,
+          Math.ceil(this._permanentErrorBackoffMs / 1000),
+        );
+        if (permErr) {
+          this._accessToken = null;
+          this._tokenExpiresAtMs = 0;
+          const nowMs = this._nowFn();
+          this._permanentError = permErr;
+          this._permanentErrorExpiresAtMs = nowMs + this._permanentErrorBackoffMs;
+          this._lastErrorCode = permErr.code;
+          this._lastErrorMessage = permErr.message;
+          if (this._onAuthFailure) {
+            try {
+              this._onAuthFailure(permErr);
+            } catch (cbErr) {
+              if (this._logger && typeof this._logger.warn === 'function') {
+                this._logger.warn(
+                  `onAuthFailure callback threw: ${cbErr instanceof Error ? cbErr.message : String(cbErr)}`,
+                );
+              }
+            }
+          }
+          throw permErr;
+        }
         lastError = new Error(
           `Broker refresh ${endpoint} returned HTTP ${resp.statusCode}: ${resp.bodyText.trim().slice(0, 300)}`,
         );
@@ -540,8 +792,25 @@ class LoopbackProxy {
         expMs = jwtExpMs;
       }
 
+      const hadAuthFailure = Boolean(this._lastErrorCode || this._permanentError);
       this._accessToken = data.accessToken;
       this._tokenExpiresAtMs = expMs;
+      this._permanentError = null;
+      this._permanentErrorExpiresAtMs = 0;
+      this._lastErrorCode = null;
+      this._lastErrorMessage = null;
+
+      if (hadAuthFailure && this._onAuthRecovered) {
+        try {
+          this._onAuthRecovered();
+        } catch (cbErr) {
+          if (this._logger && typeof this._logger.warn === 'function') {
+            this._logger.warn(
+              `onAuthRecovered callback threw: ${cbErr instanceof Error ? cbErr.message : String(cbErr)}`,
+            );
+          }
+        }
+      }
 
       let rotated = false;
       if (
@@ -559,6 +828,11 @@ class LoopbackProxy {
           rotated = true;
         }
       }
+      if (typeof data.portalUrl === 'string' && data.portalUrl.trim()) {
+        this._portalUrl = data.portalUrl.trim().replace(/\/+$/, '');
+      } else if (typeof data.controlPlaneUrl === 'string' && data.controlPlaneUrl.trim()) {
+        this._portalUrl = data.controlPlaneUrl.trim().replace(/\/+$/, '');
+      }
 
       if (rotated) {
         try {
@@ -567,6 +841,18 @@ class LoopbackProxy {
           if (this._logger && typeof this._logger.warn === 'function') {
             this._logger.warn(
               `Failed to persist rotated refresh token: ${persistErr instanceof Error ? persistErr.message : String(persistErr)}`,
+            );
+          }
+        }
+      }
+
+      if (Array.isArray(data.allowedModels) && data.allowedModels.length > 0 && this._onAllowedModels) {
+        try {
+          await this._onAllowedModels(data.allowedModels);
+        } catch (syncErr) {
+          if (this._logger && typeof this._logger.warn === 'function') {
+            this._logger.warn(
+              `Failed to sync allowedModels: ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
             );
           }
         }
@@ -637,6 +923,10 @@ class LoopbackProxy {
   stop() {
     this._accessToken = null;
     this._tokenExpiresAtMs = 0;
+    this._permanentError = null;
+    this._permanentErrorExpiresAtMs = 0;
+    this._lastErrorCode = null;
+    this._lastErrorMessage = null;
 
     const server = this._server;
     this._server = null;
@@ -717,6 +1007,8 @@ class LoopbackProxy {
               teamName: snap.teamName,
               port: snap.port,
               tokenExpiresAt: snap.tokenExpiresAt,
+              lastErrorCode: snap.lastErrorCode,
+              lastErrorMessage: snap.lastErrorMessage,
             }
           : {
               ok: snap.ok,
@@ -729,6 +1021,8 @@ class LoopbackProxy {
               port: snap.port,
               tokenExpiresAt: snap.tokenExpiresAt,
               tokenExpiresInSec: snap.tokenExpiresInSec,
+              lastErrorCode: snap.lastErrorCode,
+              lastErrorMessage: snap.lastErrorMessage,
             };
       writeJson(res, 200, body, { 'Cache-Control': 'no-store' });
       return;
@@ -771,6 +1065,30 @@ class LoopbackProxy {
     try {
       accessToken = await this.getValidAccessToken();
     } catch (err) {
+      if (err instanceof BrokerAuthError) {
+        const retryAfterSec =
+          typeof err.retryAfterSec === 'number' && err.retryAfterSec > 0
+            ? err.retryAfterSec
+            : Math.ceil(this._permanentErrorBackoffMs / 1000);
+        writeJson(
+          res,
+          err.httpStatus,
+          {
+            error: err.message,
+            code: err.code,
+            status: err.grpcStatus,
+            fix: err.fix,
+            portalUrl: err.portalUrl,
+            reEnrollRequired: true,
+            retryAfterSec,
+          },
+          {
+            'Cache-Control': 'no-store',
+            'Retry-After': String(retryAfterSec),
+          },
+        );
+        return;
+      }
       writeJson(res, 502, {
         error: `Unable to obtain broker access token: ${err instanceof Error ? err.message : String(err)}`,
       });
@@ -912,6 +1230,11 @@ function createLoopbackProxy(options) {
 module.exports = {
   DEFAULT_PORT,
   DEFAULT_REFRESH_LEAD_MS,
+  DEFAULT_PERMANENT_ERROR_BACKOFF_MS,
+  PERMANENT_REFRESH_ERRORS,
+  BrokerAuthError,
+  resolvePortalUrl,
+  mapPermanentBrokerError,
   LoopbackProxy,
   createLoopbackProxy,
   parseLoopbackHost,

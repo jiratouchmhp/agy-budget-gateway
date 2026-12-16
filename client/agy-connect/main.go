@@ -74,17 +74,18 @@ type deviceCompleteBootstrapRequest struct {
 }
 
 type deviceCompleteResponse struct {
-	DeviceID        string `json:"deviceId"`
-	AccessToken     string `json:"accessToken"`
-	RefreshToken    string `json:"refreshToken"`
-	ExpiresIn       int    `json:"expiresIn"`
-	GatewayURL      string `json:"gatewayUrl"`
-	OTLPEndpoint    string `json:"otlpEndpoint,omitempty"`
-	BrokerURL       string `json:"brokerUrl,omitempty"`
-	UserEmail       string `json:"userEmail"`
-	DisplayName     string `json:"displayName,omitempty"`
-	TeamName        string `json:"teamName,omitempty"`
-	CohortExpiresAt string `json:"cohortExpiresAt,omitempty"`
+	DeviceID        string              `json:"deviceId"`
+	AccessToken     string              `json:"accessToken"`
+	RefreshToken    string              `json:"refreshToken"`
+	ExpiresIn       int                 `json:"expiresIn"`
+	GatewayURL      string              `json:"gatewayUrl"`
+	OTLPEndpoint    string              `json:"otlpEndpoint,omitempty"`
+	BrokerURL       string              `json:"brokerUrl,omitempty"`
+	UserEmail       string              `json:"userEmail"`
+	DisplayName     string              `json:"displayName,omitempty"`
+	TeamName        string              `json:"teamName,omitempty"`
+	CohortExpiresAt string              `json:"cohortExpiresAt,omitempty"`
+	AllowedModels   []AllowedModelEntry `json:"allowedModels,omitempty"`
 }
 
 type revokeRequest struct {
@@ -105,6 +106,10 @@ func runCLI(args []string) error {
 		return nil
 	}
 
+	if strings.HasPrefix(strings.ToLower(args[0]), "agy-connect:") {
+		return cmdEnrollURI(args)
+	}
+
 	switch args[0] {
 	case "login":
 		return cmdLogin(args[1:])
@@ -114,6 +119,10 @@ func runCLI(args []string) error {
 		return cmdServe(args[1:])
 	case "status":
 		return cmdStatus(args[1:])
+	case "doctor":
+		return cmdDoctor(args[1:])
+	case "env":
+		return cmdEnv(args[1:])
 	case "revert":
 		return cmdRevert(args[1:], false)
 	case "uninstall":
@@ -137,6 +146,7 @@ func printUsage(w io.Writer) {
 
 Usage:
   agy-connect <command> [options]
+  agy-connect <agy-connect://enroll?...>
 
 Commands:
   login       Enroll this workstation via browser SSO or partner bootstrap code,
@@ -146,6 +156,8 @@ Commands:
               compile-time pinned host validation, user confirmation, and backup.
   serve       Run the hardened 127.0.0.1 loopback DPoP proxy daemon.
   status      Show local proxy health, device enrollment, backup status, and agy CLI path.
+  doctor      Run end-to-end diagnostics (credentials, local proxy, gateway TLS, config, agy CLI).
+  env         Print copy-ready environment variables (e.g. --format jetbrains for JetBrains/Zed ACP).
   revert      Revoke device, stop service, clear Keychain, and restore original config cleanly.
   uninstall   Alias for 'revert' (cleanly restores original config and removes background service).
   logout      Revoke device server-side and clear OS Keychain without uninstalling the binary.
@@ -214,12 +226,15 @@ type enrollmentOptions struct {
 	AllowInsecureLocalhost bool
 
 	// Optional dependency overrides for deterministic unit testing.
-	HomeDir    string
-	Store      SecretStore
-	HTTPClient *http.Client
-	InstallSvc func(binaryPath string, port int, homeDir string) (*ServiceInstallResult, error)
-	Stdout     io.Writer
-	Stderr     io.Writer
+	HomeDir           string
+	Store             SecretStore
+	HTTPClient        *http.Client
+	InstallSvc        func(binaryPath string, port int, homeDir string) (*ServiceInstallResult, error)
+	FetchHealthFn     func(port int) (*HealthResponse, error)
+	FindFreePortFn    func(startPort int) (int, error)
+	HealthWaitTimeout time.Duration
+	Stdout            io.Writer
+	Stderr            io.Writer
 }
 
 func runBootstrapEnrollment(opts enrollmentOptions) error {
@@ -371,6 +386,39 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		}
 	}
 
+	// 2b. Port ownership verification (EUX-07): detect if a different agy-connect device already
+	// owns the requested loopback port so requests never hit a stale foreign proxy.
+	fetchHealth := opts.FetchHealthFn
+	if fetchHealth == nil {
+		fetchHealth = fetchLocalHealth
+	}
+	findFreePort := opts.FindFreePortFn
+	if findFreePort == nil {
+		findFreePort = findAvailableLoopbackPort
+	}
+	healthWaitTimeout := opts.HealthWaitTimeout
+	if healthWaitTimeout <= 0 {
+		healthWaitTimeout = 3 * time.Second
+	}
+
+	targetPort := opts.Port
+	portConflict := false
+	if existingHealth, hErr := fetchHealth(targetPort); hErr == nil && existingHealth != nil &&
+		existingHealth.DeviceID != "" && existingHealth.DeviceID != enrolled.DeviceID {
+		portConflict = true
+		fmt.Fprintf(stderr,
+			"[WARN] Port 127.0.0.1:%d is currently serving a different agy-connect device (%s != %s).\n",
+			targetPort, existingHealth.DeviceID, enrolled.DeviceID,
+		)
+		if opts.NoService {
+			if altPort, pErr := findFreePort(targetPort + 1); pErr == nil && altPort != targetPort {
+				fmt.Fprintf(stderr, "[WARN] Switching to available loopback port 127.0.0.1:%d to avoid hitting a foreign proxy.\n", altPort)
+				targetPort = altPort
+				portConflict = false
+			}
+		}
+	}
+
 	// 3. Save rotating refresh token + P-256 keypair in OS Keychain (ZERO static key, ZERO access token persisted).
 	creds := &StoredCredentials{
 		DevicePrivateKeyPKCS8: privPKCS8,
@@ -385,7 +433,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		TeamName:              enrolled.TeamName,
 		CohortExpiresAt:       enrolled.CohortExpiresAt,
 		LocalSecret:           localSecret,
-		Port:                  opts.Port,
+		Port:                  targetPort,
 		UpdatedAt:             time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := store.Save(creds); err != nil {
@@ -394,11 +442,13 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 	fmt.Fprintf(stdout, "[OK] Stored device credentials in %s (zero static API keys on disk)\n", store.BackendName())
 
 	// 4. Merge ~/.gemini/config/config.json (0600) + write ~/.config/antigravity/gateway.env (0600).
-	if err := cfgMgr.ApplyConfig(ApplyConfigOptions{
-		Port:        opts.Port,
-		LocalSecret: localSecret,
-		NoOtel:      opts.NoOtel,
-	}); err != nil {
+	applyOpts := ApplyConfigOptions{
+		Port:          targetPort,
+		LocalSecret:   localSecret,
+		NoOtel:        opts.NoOtel,
+		AllowedModels: enrolled.AllowedModels,
+	}
+	if err := cfgMgr.ApplyConfig(applyOpts); err != nil {
 		return fmt.Errorf("configure Antigravity local settings: %w", err)
 	}
 	fmt.Fprintf(stdout, "[OK] Updated %s and %s (0600)\n", cfgMgr.GeminiConfigPath(), cfgMgr.GatewayEnvPath())
@@ -409,20 +459,71 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 		if installSvc == nil {
 			installSvc = InstallUserService
 		}
-		svcRes, svcErr := installSvc("", opts.Port, homeDir)
+		if portConflict {
+			fmt.Fprintf(stdout, "==> Restarting managed background service to reclaim 127.0.0.1:%d...\n", targetPort)
+		}
+		svcRes, svcErr := installSvc("", targetPort, homeDir)
+		needFallbackPort := false
+		foreignDeviceID := ""
+
 		if svcErr != nil {
 			fmt.Fprintf(stderr, "[WARN] Background service setup failed: %v\n", svcErr)
-			fmt.Fprintf(stderr, "       Start the local proxy manually with: agy-connect serve --port %d\n", opts.Port)
+			if h, hErr := fetchHealth(targetPort); hErr == nil && h != nil && h.DeviceID != "" && h.DeviceID != creds.DeviceID {
+				needFallbackPort = true
+				foreignDeviceID = h.DeviceID
+			} else {
+				fmt.Fprintf(stderr, "       Start the local proxy manually with: agy-connect serve --port %d\n", targetPort)
+			}
 		} else {
 			fmt.Fprintf(stdout, "[OK] Configured %s service (%s)\n", svcRes.Manager, svcRes.Target)
 			for _, w := range svcRes.Warnings {
 				fmt.Fprintf(stderr, "[WARN] %s\n", w)
 			}
 			if svcRes.Started {
-				if waitForLocalHealth(opts.Port, 3*time.Second) {
-					fmt.Fprintf(stdout, "[OK] Local DPoP proxy is healthy at http://127.0.0.1:%d\n", opts.Port)
+				h, matched := waitForLocalHealthDevice(targetPort, creds.DeviceID, healthWaitTimeout, fetchHealth)
+				if matched {
+					fmt.Fprintf(stdout, "[OK] Local DPoP proxy is healthy at http://127.0.0.1:%d (device=%s)\n", targetPort, creds.DeviceID)
+				} else if h != nil && h.DeviceID != "" && h.DeviceID != creds.DeviceID {
+					needFallbackPort = true
+					foreignDeviceID = h.DeviceID
 				} else {
 					fmt.Fprintf(stdout, "[INFO] Service started; verify readiness shortly with: agy-connect status\n")
+				}
+			} else if portConflict {
+				if h, hErr := fetchHealth(targetPort); hErr == nil && h != nil && h.DeviceID != "" && h.DeviceID != creds.DeviceID {
+					needFallbackPort = true
+					foreignDeviceID = h.DeviceID
+				}
+			}
+		}
+
+		// If the port is still held by a foreign proxy after restart, pick an available loopback port.
+		if needFallbackPort {
+			if altPort, pErr := findFreePort(targetPort + 1); pErr == nil && altPort != targetPort {
+				fmt.Fprintf(stderr,
+					"[WARN] Port 127.0.0.1:%d is still owned by foreign device %s; switching to available port 127.0.0.1:%d.\n",
+					targetPort, foreignDeviceID, altPort,
+				)
+				targetPort = altPort
+				creds.Port = targetPort
+				creds.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+				if err := store.Save(creds); err != nil {
+					return fmt.Errorf("update credentials port in %s: %w", store.BackendName(), err)
+				}
+				applyOpts.Port = targetPort
+				if err := cfgMgr.ApplyConfig(applyOpts); err != nil {
+					return fmt.Errorf("update Antigravity config for fallback port %d: %w", targetPort, err)
+				}
+				if svcRes2, svcErr2 := installSvc("", targetPort, homeDir); svcErr2 != nil {
+					fmt.Fprintf(stderr, "[WARN] Background service setup on fallback port %d failed: %v\n", targetPort, svcErr2)
+					fmt.Fprintf(stderr, "       Start the local proxy manually with: agy-connect serve --port %d\n", targetPort)
+				} else {
+					fmt.Fprintf(stdout, "[OK] Reconfigured %s service for http://127.0.0.1:%d\n", svcRes2.Manager, targetPort)
+					if svcRes2.Started {
+						if _, matched := waitForLocalHealthDevice(targetPort, creds.DeviceID, healthWaitTimeout, fetchHealth); matched {
+							fmt.Fprintf(stdout, "[OK] Local DPoP proxy is healthy at http://127.0.0.1:%d (device=%s)\n", targetPort, creds.DeviceID)
+						}
+					}
 				}
 			}
 		}
@@ -437,7 +538,7 @@ func runBootstrapEnrollment(opts enrollmentOptions) error {
 	fmt.Fprintln(stdout)
 	fmt.Fprintf(stdout, "  Device ID:    %s\n", creds.DeviceID)
 	fmt.Fprintf(stdout, "  Gateway URL:  %s\n", creds.GatewayURL)
-	fmt.Fprintf(stdout, "  Local Proxy:  http://127.0.0.1:%d\n", opts.Port)
+	fmt.Fprintf(stdout, "  Local Proxy:  http://127.0.0.1:%d\n", targetPort)
 	fmt.Fprintf(stdout, "  Revert any time: agy-connect revert --yes\n")
 	return nil
 }
@@ -618,6 +719,9 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	if homeDir, homeErr := os.UserHomeDir(); homeErr == nil && homeDir != "" {
+		tokenMgr.SetConfigManager(NewConfigManager(homeDir))
+	}
 	proxy := NewLoopbackProxy(tokenMgr, httpClient)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
@@ -734,6 +838,9 @@ func cmdStatus(args []string) error {
 	fmt.Printf("agy-connect %s\n", rep.Version)
 	if rep.ServiceHealthy {
 		fmt.Printf("  Service:      running (%s, RAM token TTL: %ds)\n", rep.ServiceURL, rep.Health.TokenExpiresInSec)
+		if rep.Health.LastErrorCode != "" {
+			fmt.Printf("  Last Error:   %s (%s)\n", rep.Health.LastErrorCode, rep.Health.LastErrorMessage)
+		}
 	} else {
 		fmt.Printf("  Service:      stopped (%s)\n", rep.ServiceURL)
 	}
@@ -988,15 +1095,52 @@ func fetchLocalHealth(port int) (*HealthResponse, error) {
 	return &h, nil
 }
 
-func waitForLocalHealth(port int, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if h, err := fetchLocalHealth(port); err == nil && h != nil && h.Status == "ok" {
-			return true
-		}
-		time.Sleep(250 * time.Millisecond)
+func waitForLocalHealthDevice(
+	port int,
+	expectedDeviceID string,
+	timeout time.Duration,
+	fetchFn func(int) (*HealthResponse, error),
+) (*HealthResponse, bool) {
+	if fetchFn == nil {
+		fetchFn = fetchLocalHealth
 	}
-	return false
+	deadline := time.Now().Add(timeout)
+	var lastHealth *HealthResponse
+	for {
+		if h, err := fetchFn(port); err == nil && h != nil && h.Status == "ok" {
+			lastHealth = h
+			if expectedDeviceID == "" || h.DeviceID == expectedDeviceID {
+				return h, true
+			}
+		}
+		if time.Now().After(deadline) {
+			return lastHealth, false
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
+func findAvailableLoopbackPort(startPort int) (int, error) {
+	if startPort < 1024 || startPort > 65500 {
+		startPort = DefaultListenPort + 1
+	}
+	for p := startPort; p < startPort+50 && p <= 65535; p++ {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err == nil {
+			_ = ln.Close()
+			return p, nil
+		}
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		return 0, errors.New("could not determine ephemeral loopback port")
+	}
+	return tcpAddr.Port, nil
 }
 
 func openBrowserURL(targetURL string) error {

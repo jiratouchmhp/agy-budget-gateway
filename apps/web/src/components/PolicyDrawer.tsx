@@ -283,15 +283,22 @@ export function PolicyDrawer({
               </span>
             </div>
             <div className="mt-2.5">
-              <BudgetBar
-                utilizationPct={previewPct}
-                alertPct1={Number(alertPct1) || 70}
-                alertPct2={Number(alertPct2) || 85}
-                downgradePct={Number(downgradePct) || 90}
-                hardStopPct={Number(hardStopPct) || 100}
-                showTicks
-                showTickLabels
-              />
+              {monthlyUncapped ? (
+                <div
+                  aria-label="Uncapped monthly budget"
+                  className="h-2.5 w-full rounded-full bg-well"
+                />
+              ) : (
+                <BudgetBar
+                  utilizationPct={previewPct}
+                  alertPct1={Number(alertPct1) || 70}
+                  alertPct2={Number(alertPct2) || 85}
+                  downgradePct={Number(downgradePct) || 90}
+                  hardStopPct={Number(hardStopPct) || 100}
+                  showTicks
+                  showTickLabels
+                />
+              )}
             </div>
             {target.activeTopupUsd > 0 ? (
               <p className="mt-2 font-mono-tabular text-[11px] text-status-healthy">
@@ -795,7 +802,7 @@ export function PolicyDrawer({
             <p className="mt-1 text-[11px] text-ink-muted">
               Daily and monthly budget counters reset consistently across the organization in{' '}
               <code className="font-mono-tabular">{orgTimezone}</code>. Change org-wide under{' '}
-              <strong>Gateway → Guardrails &amp; MDM</strong>.
+              <strong>Gateway → Guardrails &amp; Settings</strong>.
             </p>
           </section>
         </form>

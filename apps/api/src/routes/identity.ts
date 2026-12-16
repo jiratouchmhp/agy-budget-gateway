@@ -245,10 +245,21 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         input.reason,
         revokedAt,
       );
+      const revokedDevices = await services.repo.revokeAllDevicesForUser(
+        user.userId,
+        input.reason,
+        revokedAt,
+      );
 
+      // ACC-01: Mark statusSource='admin' so IdP sync never reactivates an admin-suspended account
       const updatedUser = await services.repo.updateUser(user.userId, {
         status: nextStatus,
+        statusSource: 'admin',
       });
+      await services.budgetEngine.revokeUserInRedis(
+        user.userId,
+        revokedDevices.map((d) => d.deviceId),
+      );
       if (updatedUser) {
         await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
       }
@@ -269,9 +280,15 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         action: input.offboard ? 'user.offboard' : 'user.suspend',
         targetType: 'user',
         targetId: user.userId,
-        summary: `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} key(s) (${input.reason})`,
-        before: { status: user.status },
-        after: { status: updatedUser?.status ?? nextStatus, revokedKeysCount: revokedKeys.length, reason: input.reason },
+        summary: `${input.offboard ? 'Offboarded' : 'Suspended'} '${user.email}' and revoked ${revokedKeys.length} key(s) & ${revokedDevices.length} device(s) (${input.reason})`,
+        before: { status: user.status, statusSource: user.statusSource ?? 'idp' },
+        after: {
+          status: updatedUser?.status ?? nextStatus,
+          statusSource: 'admin',
+          revokedKeysCount: revokedKeys.length,
+          revokedDevicesCount: revokedDevices.length,
+          reason: input.reason,
+        },
       });
 
       const response: RevokeUserResponse = {

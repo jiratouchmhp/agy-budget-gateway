@@ -113,34 +113,114 @@ fi
 
 echo "==> [1/3] Destroying Terraform-managed agy-* resources in ${TF_DIR}..."
 if command -v terraform >/dev/null 2>&1; then
-  if [[ -f "${TF_DIR}/terraform.tfvars" ]]; then
-    read -r TFVARS_PROJECT_ID TFVARS_ENV <<<"$(python3 - "${TF_DIR}/terraform.tfvars" <<'PYEOF'
-import re, sys
+  ENV_DIR="${REPO_ROOT}/environments/${ENV_NAME}"
+  GENERATED_TFVARS="${ENV_DIR}/generated.auto.tfvars"
+  OVERRIDES_TFVARS="${ENV_DIR}/overrides.tfvars"
+  LEGACY_TFVARS="${TF_DIR}/terraform.tfvars"
+  TF_VAR_FILE_ARGS=()
+  USING_LEGACY_TFVARS="false"
+
+  if [[ -f "${GENERATED_TFVARS}" ]]; then
+    TF_VAR_FILE_ARGS+=("-var-file=${GENERATED_TFVARS}")
+    if [[ -f "${OVERRIDES_TFVARS}" ]]; then
+      TF_VAR_FILE_ARGS+=("-var-file=${OVERRIDES_TFVARS}")
+      echo "  [OK] Loading custom overrides from environments/${ENV_NAME}/overrides.tfvars"
+    fi
+  elif [[ -f "${LEGACY_TFVARS}" ]]; then
+    TF_VAR_FILE_ARGS+=("-var-file=${LEGACY_TFVARS}")
+    USING_LEGACY_TFVARS="true"
+  fi
+
+  if [[ "${#TF_VAR_FILE_ARGS[@]}" -gt 0 ]]; then
+    read -r TFVARS_PROJECT_ID TFVARS_ENV <<<"$(python3 - "${GENERATED_TFVARS}" "${OVERRIDES_TFVARS}" "${LEGACY_TFVARS}" "${USING_LEGACY_TFVARS}" <<'PYEOF'
+import os, re, sys
+gen_f, ovr_f, leg_f, use_leg = sys.argv[1:5]
+files = [leg_f] if use_leg == "true" else [gen_f, ovr_f]
 proj, env = "", ""
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    for raw in fh:
-        line = raw.split("#", 1)[0].strip()
-        m1 = re.match(r'^project_id\s*=\s*"([^"]+)"\s*$', line)
-        m2 = re.match(r'^environment\s*=\s*"([^"]+)"\s*$', line)
-        if m1: proj = m1.group(1)
-        if m2: env = m2.group(1)
+for path in files:
+    if not path or not os.path.isfile(path):
+        continue
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.split("#", 1)[0].strip()
+            m1 = re.match(r'^project_id\s*=\s*"([^"]+)"\s*$', line)
+            m2 = re.match(r'^environment\s*=\s*"([^"]+)"\s*$', line)
+            if m1: proj = m1.group(1)
+            if m2: env = m2.group(1)
 print(proj or "-", env or "-")
 PYEOF
 )"
     if [[ "${TFVARS_PROJECT_ID}" != "${PROJECT_ID}" ]]; then
-      echo "ERROR: Refusing destroy — target project '${PROJECT_ID}' does not match terraform.tfvars project_id '${TFVARS_PROJECT_ID}'." >&2
+      echo "ERROR: Refusing destroy — target project '${PROJECT_ID}' does not match tfvars project_id '${TFVARS_PROJECT_ID}'." >&2
       exit 1
     fi
     if [[ "${TFVARS_ENV}" != "-" && "${TFVARS_ENV}" != "${ENV_NAME}" ]]; then
-      echo "ERROR: Refusing destroy — target env '${ENV_NAME}' does not match terraform.tfvars environment '${TFVARS_ENV}'." >&2
+      echo "ERROR: Refusing destroy — target env '${ENV_NAME}' does not match tfvars environment '${TFVARS_ENV}'." >&2
       exit 1
     fi
-    if [[ ! -d "${TF_DIR}/.terraform" ]]; then
-      terraform -chdir="${TF_DIR}" init -input=false
+
+    HAS_GCS_BACKEND="false"
+    if grep -Eq '^[[:space:]]*backend[[:space:]]+"gcs"' "${TF_DIR}"/*.tf 2>/dev/null; then
+      HAS_GCS_BACKEND="true"
     fi
-    terraform -chdir="${TF_DIR}" destroy -auto-approve -input=false
+
+    READY_TO_DESTROY="true"
+    if [[ "${HAS_GCS_BACKEND}" == "true" ]]; then
+      GCS_STATE_PREFIX="${TF_BACKEND_PREFIX:-agy/${PROJECT_ID}/${ENV_NAME}}"
+      terraform -chdir="${TF_DIR}" init -input=false -reconfigure -backend-config="prefix=${GCS_STATE_PREFIX}"
+      TF_STATE_SCOPE="gcs:${GCS_STATE_PREFIX}"
+      echo "  [OK] Selected remote GCS Terraform state prefix: ${GCS_STATE_PREFIX}"
+    else
+      terraform -chdir="${TF_DIR}" init -input=false
+      if terraform -chdir="${TF_DIR}" workspace list 2>/dev/null | grep -Eq "^[*[:space:]]+${ENV_NAME}$"; then
+        terraform -chdir="${TF_DIR}" workspace select "${ENV_NAME}"
+        TF_STATE_SCOPE="workspace:${ENV_NAME}"
+        echo "  [OK] Selected local Terraform workspace: ${ENV_NAME}"
+      elif [[ "${USING_LEGACY_TFVARS}" == "true" ]]; then
+        terraform -chdir="${TF_DIR}" workspace select default >/dev/null 2>&1 || true
+        TF_STATE_SCOPE="workspace:default"
+      else
+        echo "  [WARN] Terraform workspace '${ENV_NAME}' does not exist; skipping terraform destroy."
+        READY_TO_DESTROY="false"
+      fi
+    fi
+
+    if [[ "${READY_TO_DESTROY}" == "true" ]]; then
+      STATE_TMP="$(mktemp /tmp/agy-destroy-state-XXXXXX.json)"
+      terraform -chdir="${TF_DIR}" state pull >"${STATE_TMP}" 2>/dev/null || true
+      STATE_PROJECTS="$(python3 - "${STATE_TMP}" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        state = json.load(fh)
+except Exception:
+    sys.exit(0)
+resources = state.get("resources") or []
+if not resources:
+    sys.exit(0)
+projects = set()
+for res in resources:
+    rtype = res.get("type") or ""
+    mode = res.get("mode") or ""
+    for inst in res.get("instances") or []:
+        attrs = inst.get("attributes") or {}
+        if rtype == "google_project" and attrs.get("project_id"):
+            projects.add(str(attrs["project_id"]))
+        elif mode == "managed" and attrs.get("project"):
+            projects.add(str(attrs["project"]))
+if projects:
+    print(",".join(sorted(projects)))
+PYEOF
+)"
+      rm -f "${STATE_TMP}"
+      if [[ -n "${STATE_PROJECTS}" && "${STATE_PROJECTS}" != "${PROJECT_ID}" ]]; then
+        echo "ERROR: Refusing destroy — active Terraform state (${TF_STATE_SCOPE}) targets GCP project '${STATE_PROJECTS}', which does not match --project '${PROJECT_ID}'." >&2
+        exit 1
+      fi
+      terraform -chdir="${TF_DIR}" destroy -auto-approve -input=false "${TF_VAR_FILE_ARGS[@]}"
+    fi
   else
-    echo "  [WARN] ${TF_DIR}/terraform.tfvars not found; skipping terraform destroy."
+    echo "  [WARN] Neither environments/${ENV_NAME}/generated.auto.tfvars nor infra/terraform/terraform.tfvars was found; skipping terraform destroy."
   fi
 else
   echo "  [WARN] terraform CLI not found; skipping terraform destroy."

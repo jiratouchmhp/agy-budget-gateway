@@ -1,6 +1,7 @@
 import { DEFAULT_OPS_SETTINGS as BASE_DEFAULT_OPS_SETTINGS } from './pricing.js';
 import type {
   DeploymentProfile,
+  DisplayCurrency,
   OpsSettings,
   PrimaryDistributionChannel,
 } from './types.js';
@@ -56,6 +57,8 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   extensionMarketplaceUrl: string | null;
   officialDownloadDomain: string | null;
   hostedCloudIdeUrl: string | null;
+  displayCurrency: DisplayCurrency;
+  exchangeRateToUsd: number;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
   deploymentProfile: 'enterprise',
@@ -75,4 +78,6 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   extensionMarketplaceUrl: null,
   officialDownloadDomain: null,
   hostedCloudIdeUrl: null,
+  displayCurrency: 'USD',
+  exchangeRateToUsd: 1,
 };

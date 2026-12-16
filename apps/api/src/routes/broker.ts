@@ -7,6 +7,8 @@ import {
   BrokerRevokeInputSchema,
   BrokerTokenRefreshInputSchema,
   DevicesQuerySchema,
+  resolveModelAlias,
+  type ModelCatalogEntry,
   type OpsSettings,
   type PaginatedDevicesResponse,
   type SelfBootstrapResponse,
@@ -33,6 +35,92 @@ import {
 
 const DEVICE_ENROLLMENT_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const SELF_BOOTSTRAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const REFRESH_TOKEN_GRACE_WINDOW_MS = 60 * 1000; // 60s same-device DPoP retry grace (EUX-04)
+
+function deriveRequestIpPrefix(req: FastifyRequest): string | null {
+  const rawFwd = req.headers['x-forwarded-for'];
+  const firstFwd = (Array.isArray(rawFwd) ? rawFwd[0] : rawFwd)?.split(',')[0]?.trim();
+  const rawIp = (firstFwd || req.ip || '').trim();
+  if (!rawIp) return null;
+  const ip = rawIp.startsWith('::ffff:') ? rawIp.slice(7) : rawIp;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/.exec(ip);
+  if (v4) {
+    return `${v4[1]}.${v4[2]}.${v4[3]}.0/24`;
+  }
+  if (ip.includes(':')) {
+    const groups = ip.split(':').filter((g) => g.length > 0).slice(0, 3);
+    if (groups.length > 0) {
+      return `${groups.join(':')}::/48`;
+    }
+  }
+  return ip.slice(0, 48);
+}
+
+interface BrokerAllowedModelEntry {
+  modelId: string;
+  displayName: string;
+  provider: ModelCatalogEntry['provider'];
+  tier: ModelCatalogEntry['tier'];
+  supportsThinking: boolean;
+  supportsThoughtCirculation?: boolean;
+}
+
+/**
+ * GW-07: Computes the user's effective allowed model catalog via strict intersection
+ * across Org ∩ BU ∩ Team ∩ User policies (identical to Developer Portal `/portal/me`).
+ */
+async function computeEffectiveAllowedModelsForUser(
+  services: AppServices,
+  user: Pick<User, 'orgId' | 'buId' | 'teamId' | 'userId'>,
+): Promise<BrokerAllowedModelEntry[]> {
+  const [orgPolicy, buPolicy, teamPolicy, userPolicy, models] = await Promise.all([
+    services.repo.getBudgetPolicy('org', user.orgId),
+    services.repo.getBudgetPolicy('bu', user.buId),
+    services.repo.getBudgetPolicy('team', user.teamId),
+    services.repo.getBudgetPolicy('user', user.userId),
+    services.repo.listModels(),
+  ]);
+
+  const allowLists = [
+    orgPolicy?.allowedModelIds,
+    buPolicy?.allowedModelIds,
+    teamPolicy?.allowedModelIds,
+    userPolicy?.allowedModelIds,
+  ];
+  let effectiveAllowedSet: Set<string> | null = null;
+  for (const rawList of allowLists) {
+    if (!Array.isArray(rawList) || rawList.length === 0) continue;
+    const norm = new Set(
+      rawList.map((id) => resolveModelAlias(id.trim())).filter((id) => id.length > 0),
+    );
+    if (norm.size === 0) continue;
+    if (effectiveAllowedSet === null) {
+      effectiveAllowedSet = norm;
+    } else {
+      const next = new Set<string>();
+      for (const id of effectiveAllowedSet) {
+        if (norm.has(id)) next.add(id);
+      }
+      effectiveAllowedSet = next;
+    }
+  }
+
+  return models
+    .filter(
+      (m) =>
+        m.enabled &&
+        (effectiveAllowedSet === null ||
+          effectiveAllowedSet.has(resolveModelAlias(m.modelId))),
+    )
+    .map((m) => ({
+      modelId: m.modelId,
+      displayName: m.displayName,
+      provider: m.provider,
+      tier: m.tier,
+      supportsThinking: m.tier !== 'flash_lite',
+      ...(m.provider === 'anthropic' ? { supportsThoughtCirculation: true } : {}),
+    }));
+}
 
 function extractDpopHeader(req: FastifyRequest): string {
   const raw = req.headers.dpop;
@@ -265,13 +353,16 @@ async function enrollDeviceAndMintTokens(params: {
   await services.budgetEngine.syncUserIdentityToRedis(user);
 
   const ttlSeconds = Math.min(3600, Math.max(300, opsSettings.brokerAccessTokenTtlSeconds ?? 900));
-  const accessToken = await services.brokerCrypto.signBrokerAccessToken({
-    user,
-    deviceId: device.deviceId,
-    jwkThumbprint: params.jwkThumbprint,
-    ttlSeconds,
-    cohortExpiresAt: team.expiresAt ?? null,
-  });
+  const [accessToken, allowedModels] = await Promise.all([
+    services.brokerCrypto.signBrokerAccessToken({
+      user,
+      deviceId: device.deviceId,
+      jwkThumbprint: params.jwkThumbprint,
+      ttlSeconds,
+      cohortExpiresAt: team.expiresAt ?? null,
+    }),
+    computeEffectiveAllowedModelsForUser(services, user),
+  ]);
 
   const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
   return {
@@ -286,6 +377,7 @@ async function enrollDeviceAndMintTokens(params: {
     displayName: user.displayName,
     teamName: team.name,
     cohortExpiresAt: team.expiresAt ?? null,
+    allowedModels,
   };
 }
 
@@ -317,6 +409,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     }
 
     const expiresAt = new Date(Date.now() + DEVICE_ENROLLMENT_TTL_MS).toISOString();
+    const requestIpPrefix = deriveRequestIpPrefix(req);
     let enrollment = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const userCode = generateUserCode();
@@ -330,6 +423,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
           publicJwkJson: JSON.stringify(input.publicJwk),
           jwkThumbprint,
           codeChallenge: input.codeChallenge,
+          requestIpPrefix,
           status: 'pending',
           expiresAt,
         });
@@ -391,7 +485,61 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     },
   );
 
+  // 3b. Authenticated Pending Device Metadata Inspection (ACC-03 / SEC-04: NEVER exposes userCode!)
+  app.get<{ Querystring: { enrollmentId?: string } }>(
+    '/api/v1/broker/device/pending',
+    async (req, reply) => {
+      const authUser = await resolveRequestAuthenticatedUser(req, services);
+      if (!authUser) {
+        return reply.code(401).send({
+          error: 'Authenticated session, OIDC Bearer token, or IAP identity is required to view pending device details',
+          code: 'UNAUTHENTICATED',
+        });
+      }
+
+      const enrollmentId = req.query.enrollmentId?.trim() ?? '';
+      if (!enrollmentId) {
+        return reply.code(400).send({
+          error: 'enrollmentId query parameter is required',
+          code: 'MISSING_ENROLLMENT_ID',
+        });
+      }
+
+      const enrollment = await services.repo.getBrokerEnrollment(enrollmentId);
+      if (!enrollment) {
+        return reply.code(404).send({
+          error: 'Device enrollment request not found',
+          code: 'ENROLLMENT_NOT_FOUND',
+        });
+      }
+      if (Date.parse(enrollment.expiresAt) <= Date.now() || enrollment.status === 'expired') {
+        return reply.code(410).send({
+          error: 'Device enrollment request has expired',
+          code: 'ENROLLMENT_EXPIRED',
+        });
+      }
+      if (enrollment.status !== 'pending') {
+        return reply.code(409).send({
+          error: 'Device enrollment request has already been processed',
+          code: 'ENROLLMENT_ALREADY_PROCESSED',
+        });
+      }
+
+      return {
+        enrollmentId: enrollment.enrollmentId,
+        deviceName: enrollment.deviceName,
+        os: enrollment.os,
+        arch: enrollment.arch,
+        clientVersion: enrollment.clientVersion,
+        requestIpPrefix: enrollment.requestIpPrefix ?? null,
+        createdAt: enrollment.createdAt,
+        expiresAt: enrollment.expiresAt,
+      };
+    },
+  );
+
   // 4. Approve Device Enrollment from Authenticated Browser Session / OIDC / IAP (NEVER unauthenticated)
+  // ACC-03 / SEC-04: Strictly requires matching userCode from workstation terminal to stop phishing!
   app.post('/api/v1/broker/device/approve', async (req, reply) => {
     const input = parseOrReply(BrokerDeviceApproveInputSchema, req.body ?? {}, reply);
     if (!input) return;
@@ -418,11 +566,19 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     const validated = await validateActiveUserAndCohort(freshUser, services, reply);
     if (!validated) return;
 
+    const rawUserCode = input.userCode?.trim() ?? '';
+    if (!rawUserCode) {
+      return reply.code(400).send({
+        error:
+          'Verification userCode displayed on your workstation terminal is required to approve device enrollment',
+        code: 'USER_CODE_REQUIRED',
+      });
+    }
+    const normalizedProvidedCode = normalizeUserCode(rawUserCode);
+
     const enrollment = input.enrollmentId
       ? await services.repo.getBrokerEnrollment(input.enrollmentId)
-      : input.userCode
-        ? await services.repo.getBrokerEnrollmentByUserCode(normalizeUserCode(input.userCode))
-        : null;
+      : await services.repo.getBrokerEnrollmentByUserCode(normalizedProvidedCode);
 
     if (!enrollment) {
       return reply.code(404).send({
@@ -440,6 +596,17 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       return reply.code(409).send({
         error: 'Device enrollment request has already been processed',
         code: 'ENROLLMENT_ALREADY_PROCESSED',
+      });
+    }
+
+    const expectedCode = enrollment.userCode ? normalizeUserCode(enrollment.userCode) : '';
+    if (
+      !expectedCode ||
+      !services.brokerCrypto.timingSafeEqual(normalizedProvidedCode, expectedCode)
+    ) {
+      return reply.code(403).send({
+        error: 'Provided verification userCode does not match this device enrollment request',
+        code: 'USER_CODE_MISMATCH',
       });
     }
 
@@ -722,8 +889,44 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     handleCompleteBootstrap(req, reply, '/api/v1/broker/bootstrap/complete'),
   );
 
-  // 7. Refresh Short-Lived ES256 Broker Token with Rotating Refresh Token & Reuse Family Detection
-  app.post('/api/v1/broker/token', async (req, reply) => {
+  // 7. Refresh Short-Lived ES256 Broker Token with Rotating Refresh Token,
+  // 60s Same-Device DPoP Grace Window (EUX-04), Reuse Family Revocation, and Live Allowed Models (GW-07)
+  const revokeFamilyAndReplyReuse = async (
+    targetDevice: EnrolledDeviceRecord,
+    reason: string,
+    reply: FastifyReply,
+  ) => {
+    const revokedAt = new Date().toISOString();
+    const revokedFamily = await services.repo.revokeDeviceFamily(
+      targetDevice.refreshFamilyId,
+      reason,
+      revokedAt,
+    );
+    await services.budgetEngine.revokeDeviceInRedis(targetDevice.deviceId);
+    for (const revokedDev of revokedFamily) {
+      if (revokedDev.deviceId !== targetDevice.deviceId) {
+        await services.budgetEngine.revokeDeviceInRedis(revokedDev.deviceId);
+      }
+    }
+    return reply.code(401).send({
+      error: 'Refresh token reuse detected. Entire device session family has been revoked.',
+      code: 'TOKEN_REUSE_DETECTED',
+    });
+  };
+
+  const isWithinSameDeviceGrace = (prevRotatedAt: string | null): boolean => {
+    if (!prevRotatedAt) return false;
+    const rotatedMs = Date.parse(prevRotatedAt);
+    if (!Number.isFinite(rotatedMs)) return false;
+    const elapsedMs = Date.now() - rotatedMs;
+    return elapsedMs >= 0 && elapsedMs <= REFRESH_TOKEN_GRACE_WINDOW_MS;
+  };
+
+  const handleTokenRefresh = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    expectedUrl: string,
+  ) => {
     const input = parseOrReply(BrokerTokenRefreshInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
@@ -751,16 +954,37 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    let verifiedDpopThumbprint: string;
     try {
-      await services.brokerCrypto.verifyDpopProof({
+      const verifiedDpop = await services.brokerCrypto.verifyDpopProof({
         dpopHeader,
         expectedMethod: 'POST',
-        expectedUrl: '/api/v1/broker/token',
-        expectedJwkThumbprint: device.jwkThumbprint,
+        expectedUrl,
         replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
       });
+      verifiedDpopThumbprint = verifiedDpop.jwkThumbprint;
     } catch (err) {
       return replyBrokerCryptoError(reply, err);
+    }
+
+    const sameDeviceKey = services.brokerCrypto.timingSafeEqual(
+      verifiedDpopThumbprint,
+      device.jwkThumbprint,
+    );
+    const presentedHash = services.brokerCrypto.hashOpaqueToken(input.refreshToken);
+    const matchesPrev =
+      device.prevRefreshTokenHash !== null &&
+      services.brokerCrypto.timingSafeEqual(presentedHash, device.prevRefreshTokenHash);
+
+    if (!sameDeviceKey) {
+      // Wrong device key presenting a rotated refresh token triggers strict family revocation!
+      if (matchesPrev && device.status === 'active') {
+        return revokeFamilyAndReplyReuse(device, 'refresh_token_reuse_wrong_device_key', reply);
+      }
+      return reply.code(401).send({
+        error: 'DPoP proof JWK thumbprint does not match bound device key',
+        code: 'DPOP_THUMBPRINT_MISMATCH',
+      });
     }
 
     if (device.status !== 'active' || Date.parse(device.refreshExpiresAt) <= Date.now()) {
@@ -770,32 +994,15 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
-    const presentedHash = services.brokerCrypto.hashOpaqueToken(input.refreshToken);
-
-    // Refresh Token Reuse Detection: replay of the previously rotated refresh token revokes the entire family!
-    if (
-      device.prevRefreshTokenHash &&
-      services.brokerCrypto.timingSafeEqual(presentedHash, device.prevRefreshTokenHash)
-    ) {
-      const revokedAt = new Date().toISOString();
-      const revokedFamily = await services.repo.revokeDeviceFamily(
-        device.refreshFamilyId,
-        'refresh_token_reuse_detected',
-        revokedAt,
-      );
-      await services.budgetEngine.revokeDeviceInRedis(device.deviceId);
-      for (const revokedDev of revokedFamily) {
-        if (revokedDev.deviceId !== device.deviceId) {
-          await services.budgetEngine.revokeDeviceInRedis(revokedDev.deviceId);
-        }
+    let expectedHashForRotation = presentedHash;
+    if (matchesPrev) {
+      // EUX-04: Allow same-device DPoP retry within 60s of rotation without revoking the family;
+      // outside 60s, enforce strict family revocation.
+      if (!isWithinSameDeviceGrace(device.prevRefreshRotatedAt)) {
+        return revokeFamilyAndReplyReuse(device, 'refresh_token_reuse_detected', reply);
       }
-      return reply.code(401).send({
-        error: 'Refresh token reuse detected. Entire device session family has been revoked.',
-        code: 'TOKEN_REUSE_DETECTED',
-      });
-    }
-
-    if (!services.brokerCrypto.timingSafeEqual(presentedHash, device.refreshTokenHash)) {
+      expectedHashForRotation = device.refreshTokenHash;
+    } else if (!services.brokerCrypto.timingSafeEqual(presentedHash, device.refreshTokenHash)) {
       return reply.code(401).send({
         error: 'Invalid refresh token',
         code: 'INVALID_REFRESH_TOKEN',
@@ -811,47 +1018,49 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     const refreshTtlDays = Math.min(90, Math.max(1, opsSettings.brokerRefreshTokenTtlDays ?? 30));
     const newRefreshExpiresAt = new Date(Date.now() + refreshTtlDays * 86_400_000).toISOString();
 
-    const rotated = await services.repo.rotateDeviceRefreshToken(device.deviceId, {
-      expectedRefreshTokenHash: presentedHash,
+    let rotated = await services.repo.rotateDeviceRefreshToken(device.deviceId, {
+      expectedRefreshTokenHash: expectedHashForRotation,
       newRefreshTokenHash,
       newRefreshExpiresAt,
     });
     if (!rotated) {
-      // Handle concurrent reuse race cleanly
+      // Handle concurrent same-device refresh race cleanly within 60s grace window
       const latest = await services.repo.getEnrolledDevice(device.deviceId);
       if (
-        latest?.prevRefreshTokenHash &&
+        latest &&
+        latest.status === 'active' &&
+        latest.prevRefreshTokenHash &&
         services.brokerCrypto.timingSafeEqual(presentedHash, latest.prevRefreshTokenHash)
       ) {
-        const revokedFamily = await services.repo.revokeDeviceFamily(
-          latest.refreshFamilyId,
-          'refresh_token_reuse_detected',
-        );
-        await services.budgetEngine.revokeDeviceInRedis(latest.deviceId);
-        for (const revokedDev of revokedFamily) {
-          if (revokedDev.deviceId !== latest.deviceId) {
-            await services.budgetEngine.revokeDeviceInRedis(revokedDev.deviceId);
-          }
+        if (isWithinSameDeviceGrace(latest.prevRefreshRotatedAt)) {
+          rotated = await services.repo.rotateDeviceRefreshToken(latest.deviceId, {
+            expectedRefreshTokenHash: latest.refreshTokenHash,
+            newRefreshTokenHash,
+            newRefreshExpiresAt,
+          });
+        } else {
+          return revokeFamilyAndReplyReuse(latest, 'refresh_token_reuse_detected', reply);
         }
+      }
+      if (!rotated) {
         return reply.code(401).send({
-          error: 'Refresh token reuse detected. Entire device session family has been revoked.',
-          code: 'TOKEN_REUSE_DETECTED',
+          error: 'Device enrollment has been revoked or rotated concurrently',
+          code: 'DEVICE_REVOKED',
         });
       }
-      return reply.code(401).send({
-        error: 'Device enrollment has been revoked or rotated concurrently',
-        code: 'DEVICE_REVOKED',
-      });
     }
 
     const ttlSeconds = Math.min(3600, Math.max(300, opsSettings.brokerAccessTokenTtlSeconds ?? 900));
-    const accessToken = await services.brokerCrypto.signBrokerAccessToken({
-      user: validated.user,
-      deviceId: device.deviceId,
-      jwkThumbprint: device.jwkThumbprint,
-      ttlSeconds,
-      cohortExpiresAt: validated.team.expiresAt ?? null,
-    });
+    const [accessToken, allowedModels] = await Promise.all([
+      services.brokerCrypto.signBrokerAccessToken({
+        user: validated.user,
+        deviceId: device.deviceId,
+        jwkThumbprint: device.jwkThumbprint,
+        ttlSeconds,
+        cohortExpiresAt: validated.team.expiresAt ?? null,
+      }),
+      computeEffectiveAllowedModelsForUser(services, validated.user),
+    ]);
 
     const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
     return {
@@ -861,8 +1070,16 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       expiresIn: ttlSeconds,
       gatewayUrl: endpoints.gatewayPublicHost,
       otlpEndpoint: endpoints.otlpEndpoint,
+      allowedModels,
     };
-  });
+  };
+
+  app.post('/api/v1/broker/token', async (req, reply) =>
+    handleTokenRefresh(req, reply, '/api/v1/broker/token'),
+  );
+  app.post('/api/v1/broker/token/refresh', async (req, reply) =>
+    handleTokenRefresh(req, reply, '/api/v1/broker/token/refresh'),
+  );
 
   // 8. Revoke Device via DPoP Proof OR Authenticated Session (public route with self-enforced auth)
   app.post('/api/v1/broker/revoke', async (req, reply) => {

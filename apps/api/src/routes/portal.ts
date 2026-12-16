@@ -335,6 +335,22 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         return reply.code(404).send({ error: 'Developer profile not found', code: 'USER_NOT_FOUND' });
       }
 
+      // SEC-07: Enforce strict bu_admin BU isolation (never allow cross-BU or org_admin impersonation)
+      if (authUser?.role === 'bu_admin' && targetUser.userId !== authUser.userId) {
+        if (targetUser.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only inspect developer portal profiles within their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (targetUser.role === 'org_admin') {
+          return reply.code(403).send({
+            error: 'BU admins cannot inspect an organization administrator portal profile',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
+
       const orgNode =
         tree.organizations.find((o) => o.orgId === targetUser!.orgId) ?? tree.organizations[0];
       const buNode = orgNode?.businessUnits.find((b) => b.buId === targetUser!.buId);
@@ -704,7 +720,12 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,
         officialDownloadDomain: opsSettings.officialDownloadDomain ?? null,
         hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,
-        allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+        displayCurrency: opsSettings.displayCurrency ?? 'USD',
+        exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
+        allowPhase1StaticKeys:
+          opsSettings.deploymentProfile === 'government_citizen'
+            ? false
+            : opsSettings.allowPhase1StaticKeys,
         mtlsEnabled: services.config.mtlsEnabled,
         effectiveAllowedModels,
         coaching,
@@ -795,6 +816,13 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     if (!input) return;
 
     const opsSettings = await services.repo.getOpsSettings();
+    if (opsSettings.deploymentProfile === 'government_citizen') {
+      return reply.code(403).send({
+        error:
+          'Phase 1 static API keys are permanently disabled in Government / Citizen deployment profile. Use the Zero-Key-Exposure ES256 + DPoP broker.',
+        code: 'CITIZEN_PROFILE_STATIC_KEYS_DISABLED',
+      });
+    }
     if (!opsSettings.allowPhase1StaticKeys) {
       return reply.code(403).send({
         error:
@@ -814,6 +842,20 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
     const user = await services.repo.getUser(input.userId);
     if (!user) {
       return reply.code(404).send({ error: 'User not found', code: 'USER_NOT_FOUND' });
+    }
+    if (authUser?.role === 'bu_admin' && user.userId !== authUser.userId) {
+      if (user.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only issue virtual keys for users within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (user.role === 'org_admin') {
+        return reply.code(403).send({
+          error: 'BU admins cannot issue virtual keys for an organization administrator',
+          code: 'FORBIDDEN_ROLE_ESCALATION',
+        });
+      }
     }
     if (user.status !== 'active') {
       return reply.code(403).send({
@@ -875,6 +917,21 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         error: 'Cannot revoke another user virtual key without admin role',
         code: 'FORBIDDEN_USER_SCOPE',
       });
+    }
+    if (authUser?.role === 'bu_admin' && existing.userId !== authUser.userId) {
+      const owner = await services.repo.getUser(existing.userId);
+      if (owner && owner.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only revoke virtual keys for users within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (owner && owner.role === 'org_admin') {
+        return reply.code(403).send({
+          error: 'BU admins cannot revoke virtual keys belonging to an organization administrator',
+          code: 'FORBIDDEN_ROLE_ESCALATION',
+        });
+      }
     }
 
     const revokedAt = new Date().toISOString();

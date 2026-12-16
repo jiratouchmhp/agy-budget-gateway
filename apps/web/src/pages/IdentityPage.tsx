@@ -46,6 +46,7 @@ import {
   revokeUser,
   runIdpSync,
   updateIdpConfig,
+  updateIdpMapping,
   updatePartnerConfig,
   type DiscoverIdentityGroupsResponse,
 } from '../api/client';
@@ -81,6 +82,38 @@ function verificationMethodLabel(method: PartnerVerificationMethod): string {
       return 'Public Key PEM';
     case 'hmac_secret':
       return 'HMAC Secret';
+  }
+}
+
+interface IdpSyncPlannedAction {
+  email: string;
+  action: 'create' | 'update' | 'offboard' | 'reactivate' | 'skip_admin_suspended';
+  fromTeam: string | null;
+  toTeam: string | null;
+  fromRole: UserRole | null;
+  toRole: UserRole | null;
+  reason: string;
+}
+
+type DetailedIdpSyncResult = IdpSyncResult & {
+  plannedActions?: IdpSyncPlannedAction[];
+};
+
+function formatPlannedActionTag(action: IdpSyncPlannedAction['action']): {
+  label: string;
+  tone: 'healthy' | 'cobalt' | 'blocked' | 'alert';
+} {
+  switch (action) {
+    case 'create':
+      return { label: 'CREATE', tone: 'healthy' };
+    case 'reactivate':
+      return { label: 'REACTIVATE', tone: 'healthy' };
+    case 'update':
+      return { label: 'UPDATE', tone: 'cobalt' };
+    case 'offboard':
+      return { label: 'OFFBOARD', tone: 'blocked' };
+    case 'skip_admin_suspended':
+      return { label: 'PRESERVED (ADMIN)', tone: 'alert' };
   }
 }
 
@@ -134,10 +167,12 @@ export function IdentityPage({
   const [discovering, setDiscovering] = useState(false);
   const [discoverResult, setDiscoverResult] = useState<DiscoverIdentityGroupsResponse | null>(null);
   const [syncing, setSyncing] = useState(false);
-  const [lastSyncResult, setLastSyncResult] = useState<IdpSyncResult | null>(null);
+  const [lastSyncResult, setLastSyncResult] = useState<DetailedIdpSyncResult | null>(null);
+  const [dryRunDrawerOpen, setDryRunDrawerOpen] = useState(false);
 
-  // Add Mapping Drawer
+  // Add / Edit Mapping Drawer & Inline Delete Confirm (ACC-04)
   const [mappingDrawerOpen, setMappingDrawerOpen] = useState(false);
+  const [editingMapping, setEditingMapping] = useState<IdpGroupMapping | null>(null);
   const [mapProvider, setMapProvider] = useState<IdpProvider>('gcp_cloud_identity');
   const [mapGroupId, setMapGroupId] = useState('');
   const [mapGroupName, setMapGroupName] = useState('');
@@ -147,11 +182,14 @@ export function IdentityPage({
   const [mapPriority, setMapPriority] = useState('100');
   const [savingMapping, setSavingMapping] = useState(false);
   const [mappingError, setMappingError] = useState<string | null>(null);
+  const [confirmDeleteMappingId, setConfirmDeleteMappingId] = useState<string | null>(null);
+  const [deletingMappingId, setDeletingMappingId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [confirmOffboardUser, setConfirmOffboardUser] = useState<UserNode | null>(null);
 
-  // Partner Federation (ThaID Seamless Handoff) Drawer & Snippet state
-  const canManagePartners = !userRole || userRole === 'org_admin';
+  // RBAC: IdP Config, Group Mappings, Sync & Partner Federation writes require org_admin (ACC-06)
+  const canManageIdentity = !userRole || userRole === 'org_admin';
+  const canManagePartners = canManageIdentity;
   const [selectedSnippetPartnerId, setSelectedSnippetPartnerId] = useState('');
   const [snippetTab, setSnippetTab] = useState<'handoff' | 'sso'>('handoff');
   const [copiedPartnerSnippet, setCopiedPartnerSnippet] = useState(false);
@@ -171,6 +209,7 @@ export function IdentityPage({
   const [partnerEmailDomainFallback, setPartnerEmailDomainFallback] =
     useState('citizen.gov.local');
   const [partnerDefaultTeamId, setPartnerDefaultTeamId] = useState('');
+  const [partnerAllowedTeamIds, setPartnerAllowedTeamIds] = useState<string[]>([]);
   const [partnerAllowAutoProvision, setPartnerAllowAutoProvision] = useState(true);
   const [partnerMonthlyUsd, setPartnerMonthlyUsd] = useState('10');
   const [partnerDailyUsd, setPartnerDailyUsd] = useState('2');
@@ -264,15 +303,41 @@ export function IdentityPage({
   const availableTeams = useMemo(() => selectedBU?.teams ?? [], [selectedBU]);
 
   const allTeamsFlat = useMemo(() => {
-    const out: Array<{ teamId: string; name: string; buId: string; buName: string }> = [];
+    const out: Array<{
+      teamId: string;
+      name: string;
+      buId: string;
+      buName: string;
+      userCount: number;
+    }> = [];
     for (const bu of businessUnits) {
       for (const team of bu.teams) {
         if (team.active) {
-          out.push({ teamId: team.teamId, name: team.name, buId: bu.buId, buName: bu.name });
+          out.push({
+            teamId: team.teamId,
+            name: team.name,
+            buId: bu.buId,
+            buName: bu.name,
+            userCount: team.userCount ?? 0,
+          });
         }
       }
     }
     return out;
+  }, [businessUnits]);
+
+  const teamLookupById = useMemo(() => {
+    const map = new Map<string, { name: string; buName: string; userCount: number }>();
+    for (const bu of businessUnits) {
+      for (const team of bu.teams) {
+        map.set(team.teamId, {
+          name: team.name,
+          buName: bu.name,
+          userCount: team.userCount ?? 0,
+        });
+      }
+    }
+    return map;
   }, [businessUnits]);
 
   useEffect(() => {
@@ -360,6 +425,7 @@ export function IdentityPage({
       setPartnerCitizenIdClaim(existing.citizenIdClaim || 'pid');
       setPartnerEmailDomainFallback(existing.emailDomainFallback || 'citizen.gov.local');
       setPartnerDefaultTeamId(existing.defaultTeamId ?? '');
+      setPartnerAllowedTeamIds([...(existing.allowedTeamIds ?? [])]);
       setPartnerAllowAutoProvision(existing.allowAutoProvision);
       setPartnerMonthlyUsd(String(existing.defaultMonthlyUsdLimit));
       setPartnerDailyUsd(String(existing.defaultDailyUsdLimit));
@@ -378,6 +444,7 @@ export function IdentityPage({
       setPartnerCitizenIdClaim('pid');
       setPartnerEmailDomainFallback('citizen.gov.local');
       setPartnerDefaultTeamId(defaultTeamId || allTeamsFlat[0]?.teamId || '');
+      setPartnerAllowedTeamIds([]);
       setPartnerAllowAutoProvision(true);
       setPartnerMonthlyUsd('10');
       setPartnerDailyUsd('2');
@@ -423,6 +490,7 @@ export function IdentityPage({
         citizenIdClaim: partnerCitizenIdClaim.trim() || 'pid',
         emailDomainFallback: partnerEmailDomainFallback.trim() || 'citizen.gov.local',
         defaultTeamId: partnerDefaultTeamId.trim() || null,
+        allowedTeamIds: partnerAllowedTeamIds,
         allowAutoProvision: partnerAllowAutoProvision,
         defaultMonthlyUsdLimit: monthlyLimit,
         defaultDailyUsdLimit: dailyLimit,
@@ -501,10 +569,14 @@ export function IdentityPage({
   }
 
   async function handleRunSync(dryRun = false) {
+    if (!canManageIdentity) return;
     setSyncing(true);
     try {
-      const res = await runIdpSync({ dryRun });
+      const res = (await runIdpSync({ dryRun })) as DetailedIdpSyncResult;
       setLastSyncResult(res);
+      if (dryRun) {
+        setDryRunDrawerOpen(true);
+      }
       pushToast({
         variant: res.actionRequired || res.warning || res.offboardSkippedReason ? 'warning' : 'success',
         title: dryRun
@@ -531,48 +603,89 @@ export function IdentityPage({
   }
 
   function openMappingDrawerWithGroup(group?: DiscoveredIdpGroup) {
+    setEditingMapping(null);
     setMapProvider(group?.provider ?? activeProvider);
     setMapGroupId(group?.groupId ?? '');
     setMapGroupName(group?.displayName ?? '');
+    setMapRole('developer');
+    setMapPriority('100');
     setMappingError(null);
     setMappingDrawerOpen(true);
   }
 
-  async function handleCreateMapping(e: React.FormEvent) {
+  function openEditMappingDrawer(mapping: IdpGroupMapping) {
+    setEditingMapping(mapping);
+    setMapProvider(mapping.idpProvider);
+    setMapGroupId(mapping.idpGroupId);
+    setMapGroupName(mapping.idpGroupName);
+    setMapBuId(mapping.buId);
+    setMapTeamId(mapping.teamId);
+    setMapRole(mapping.assignedRole);
+    setMapPriority(String(mapping.priority));
+    setMappingError(null);
+    setMappingDrawerOpen(true);
+  }
+
+  async function handleSaveMapping(e: React.FormEvent) {
     e.preventDefault();
-    if (!primaryOrg) return;
+    if (!primaryOrg || !canManageIdentity) return;
     setMappingError(null);
     setSavingMapping(true);
     try {
-      await createIdpMapping({
-        idpProvider: mapProvider,
-        idpGroupId: mapGroupId.trim(),
-        idpGroupName: mapGroupName.trim(),
-        orgId: primaryOrg.orgId,
-        buId: mapBuId,
-        teamId: mapTeamId,
-        assignedRole: mapRole,
-        priority: Math.max(1, Math.round(Number(mapPriority) || 100)),
-      });
-      pushToast({
-        variant: 'success',
-        title: `Mapping rule "${mapGroupName.trim()}" added`,
-        description: 'New SSO logins and directory syncs matching this group inherit the target Team budget.',
-      });
+      if (editingMapping) {
+        await updateIdpMapping(editingMapping.mappingId, {
+          idpGroupName: mapGroupName.trim(),
+          buId: mapBuId,
+          teamId: mapTeamId,
+          assignedRole: mapRole,
+          priority: Math.max(1, Math.min(1000, Math.round(Number(mapPriority) || 100))),
+        });
+        pushToast({
+          variant: 'success',
+          title: `Updated mapping "${mapGroupName.trim()}"`,
+          description: 'Updated team, role, and priority rules for subsequent logins and syncs.',
+        });
+      } else {
+        await createIdpMapping({
+          idpProvider: mapProvider,
+          idpGroupId: mapGroupId.trim(),
+          idpGroupName: mapGroupName.trim(),
+          orgId: primaryOrg.orgId,
+          buId: mapBuId,
+          teamId: mapTeamId,
+          assignedRole: mapRole,
+          priority: Math.max(1, Math.min(1000, Math.round(Number(mapPriority) || 100))),
+        });
+        pushToast({
+          variant: 'success',
+          title: `Mapping rule "${mapGroupName.trim()}" added`,
+          description: 'New SSO logins and directory syncs matching this group inherit the target Team budget.',
+        });
+      }
       setMappingDrawerOpen(false);
+      setEditingMapping(null);
       setMapGroupId('');
       setMapGroupName('');
       await Promise.all([loadData(true), loadUsersPage()]);
     } catch (err) {
-      setMappingError(err instanceof Error ? err.message : 'Failed to create group mapping');
+      setMappingError(
+        err instanceof Error
+          ? err.message
+          : editingMapping
+            ? 'Failed to update group mapping'
+            : 'Failed to create group mapping',
+      );
     } finally {
       setSavingMapping(false);
     }
   }
 
   async function handleDeleteMapping(mapping: IdpGroupMapping) {
+    if (!canManageIdentity) return;
+    setDeletingMappingId(mapping.mappingId);
     try {
       await deleteIdpMapping(mapping.mappingId);
+      setConfirmDeleteMappingId(null);
       pushToast({
         variant: 'info',
         title: `Removed mapping "${mapping.idpGroupName}"`,
@@ -584,6 +697,8 @@ export function IdentityPage({
         title: 'Delete failed',
         description: err instanceof Error ? err.message : 'Unable to delete mapping',
       });
+    } finally {
+      setDeletingMappingId(null);
     }
   }
 
@@ -639,40 +754,57 @@ export function IdentityPage({
             <span className="font-mono-tabular text-[11px] text-ink-muted">
               Last sync: {formatRelativeTime(config.lastSyncAt)}
             </span>
-            <button
-              type="button"
-              id="btn-discover-idp-groups"
-              data-testid="btn-discover-idp-groups"
-              disabled={discovering}
-              onClick={() => void handleDiscoverGroups()}
-              className="ledger-btn-secondary"
-            >
-              <Search className={`h-3.5 w-3.5 ${discovering ? 'animate-pulse' : ''}`} />
-              {discovering ? 'Discovering Groups…' : 'Discover Live Groups'}
-            </button>
-            <button
-              type="button"
-              id="btn-dryrun-idp-sync"
-              data-testid="btn-dryrun-idp-sync"
-              disabled={syncing}
-              onClick={() => void handleRunSync(true)}
-              className="ledger-btn-secondary"
-            >
-              Preview Sync (Dry Run)
-            </button>
-            <button
-              type="button"
-              id="btn-run-idp-sync"
-              data-testid="btn-run-idp-sync"
-              disabled={syncing}
-              onClick={() => void handleRunSync(false)}
-              className="ledger-btn-secondary"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
-              {syncing ? 'Syncing Directory…' : 'Run Directory Sync Now'}
-            </button>
+            {canManageIdentity ? (
+              <>
+                <button
+                  type="button"
+                  id="btn-discover-idp-groups"
+                  data-testid="btn-discover-idp-groups"
+                  disabled={discovering}
+                  onClick={() => void handleDiscoverGroups()}
+                  className="ledger-btn-secondary"
+                >
+                  <Search className={`h-3.5 w-3.5 ${discovering ? 'animate-pulse' : ''}`} />
+                  {discovering ? 'Discovering Groups…' : 'Discover Live Groups'}
+                </button>
+                <button
+                  type="button"
+                  id="btn-dryrun-idp-sync"
+                  data-testid="btn-dryrun-idp-sync"
+                  disabled={syncing}
+                  onClick={() => void handleRunSync(true)}
+                  className="ledger-btn-secondary"
+                >
+                  Preview Sync (Dry Run)
+                </button>
+                <button
+                  type="button"
+                  id="btn-run-idp-sync"
+                  data-testid="btn-run-idp-sync"
+                  disabled={syncing}
+                  onClick={() => void handleRunSync(false)}
+                  className="ledger-btn-secondary"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                  {syncing ? 'Syncing Directory…' : 'Run Directory Sync Now'}
+                </button>
+              </>
+            ) : (
+              <StatusTag label="MANAGED BY ORG ADMINS" tone="neutral" mono />
+            )}
           </div>
         </div>
+
+        {!canManageIdentity ? (
+          <div
+            data-testid="identity-bu-admin-readonly-note"
+            className="mt-4 rounded-lg border border-line bg-paper px-4 py-2.5 text-xs text-mid"
+          >
+            <strong className="font-semibold text-ink">Read-only view:</strong> Platform-wide
+            Identity Provider configuration, directory sync, and group mappings are managed by org
+            admins. You can still offboard or revoke keys for users in your Business Unit below.
+          </div>
+        ) : null}
 
         {/* Honest Directory Sync Status Banner */}
         {lastSyncResult ? (
@@ -715,11 +847,24 @@ export function IdentityPage({
                   mono
                 />
               </div>
-              <span className="font-mono-tabular text-ink-primary">
-                {lastSyncResult.dryRun
-                  ? `${lastSyncResult.groupsDiscovered} groups · ${lastSyncResult.plannedCreates ?? 0} to create · ${lastSyncResult.plannedUpdates ?? 0} to update · ${lastSyncResult.plannedOffboards ?? 0} to offboard`
-                  : `${lastSyncResult.groupsDiscovered} groups · ${lastSyncResult.usersChecked} checked · ${lastSyncResult.usersCreated} created · ${lastSyncResult.usersUpdated} updated · ${lastSyncResult.usersOffboarded} offboarded · ${lastSyncResult.keysRevoked} keys revoked`}
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono-tabular text-ink-primary">
+                  {lastSyncResult.dryRun
+                    ? `${lastSyncResult.groupsDiscovered} groups · ${lastSyncResult.plannedCreates ?? 0} to create · ${lastSyncResult.plannedUpdates ?? 0} to update · ${lastSyncResult.plannedOffboards ?? 0} to offboard`
+                    : `${lastSyncResult.groupsDiscovered} groups · ${lastSyncResult.usersChecked} checked · ${lastSyncResult.usersCreated} created · ${lastSyncResult.usersUpdated} updated · ${lastSyncResult.usersOffboarded} offboarded · ${lastSyncResult.keysRevoked} keys revoked`}
+                </span>
+                {lastSyncResult.dryRun ? (
+                  <button
+                    type="button"
+                    id="btn-open-dryrun-diff"
+                    data-testid="btn-open-dryrun-diff"
+                    onClick={() => setDryRunDrawerOpen(true)}
+                    className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
+                  >
+                    View Planned Diff ({lastSyncResult.plannedActions?.length ?? 0})
+                  </button>
+                ) : null}
+              </div>
             </div>
 
             {lastSyncResult.truncated ? (
@@ -819,6 +964,7 @@ export function IdentityPage({
         ) : null}
 
         <form onSubmit={handleSaveIdpConfig} className="mt-5 space-y-5">
+          <fieldset disabled={!canManageIdentity} className="space-y-5 disabled:opacity-85">
           {/* Provider Switch (4 Providers) */}
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
@@ -989,16 +1135,18 @@ export function IdentityPage({
                   Generic OIDC (ThaID / Okta / Ping / Keycloak)
                 </h3>
                 <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    id="btn-apply-thaid-preset"
-                    data-testid="btn-apply-thaid-preset"
-                    onClick={handleApplyThaiIdPreset}
-                    className="inline-flex items-center gap-1 rounded-md border border-accent-border bg-accent-subtle/70 px-2 py-1 text-[11px] font-medium text-blue-5 transition-colors hover:bg-blue-1"
-                  >
-                    <Sparkles className="h-3 w-3" strokeWidth={1.75} />
-                    Apply ThaID / National Digital ID OIDC Preset
-                  </button>
+                  {canManageIdentity ? (
+                    <button
+                      type="button"
+                      id="btn-apply-thaid-preset"
+                      data-testid="btn-apply-thaid-preset"
+                      onClick={handleApplyThaiIdPreset}
+                      className="inline-flex items-center gap-1 rounded-md border border-accent-border bg-accent-subtle/70 px-2 py-1 text-[11px] font-medium text-blue-5 transition-colors hover:bg-blue-1"
+                    >
+                      <Sparkles className="h-3 w-3" strokeWidth={1.75} />
+                      Apply ThaID / National Digital ID OIDC Preset
+                    </button>
+                  ) : null}
                   {activeProvider === 'generic_oidc' ? (
                     <StatusTag label="PRIMARY" tone="healthy" mono />
                   ) : (
@@ -1198,18 +1346,22 @@ export function IdentityPage({
             </div>
           </div>
 
-          <div className="flex justify-end">
-            <button
-              type="submit"
-              id="btn-save-idp-config"
-              data-testid="btn-save-idp-config"
-              disabled={savingConfig}
-              className="ledger-btn-primary"
-            >
-              <Save className="h-3.5 w-3.5" />
-              {savingConfig ? 'Saving Config…' : 'Save IdP Configuration'}
-            </button>
-          </div>
+          </fieldset>
+
+          {canManageIdentity ? (
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                id="btn-save-idp-config"
+                data-testid="btn-save-idp-config"
+                disabled={savingConfig}
+                className="ledger-btn-primary"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {savingConfig ? 'Saving Config…' : 'Save IdP Configuration'}
+              </button>
+            </div>
+          ) : null}
         </form>
       </section>
 
@@ -1249,21 +1401,34 @@ const handoff = await res.json();
 //   bootstrapCode, expiresAt, primaryDistributionChannel, pipeToShellAllowed,
 //   deepLinks: { antigravityIde, desktopApp },
 //   downloads: { vsixUrl, macosPkgUrl, windowsMsiUrl, linuxDebUrl, linuxRpmUrl, checksumsUrl, manifestUrl },
-//   ssoLaunchUrl
+//   ssoLaunchUrl, // Safe 60s single-use opaque ?code=sso_... redirect URL (zero JWT in URL)
+//   ssoCode
 // }
 
-// 3. Render 1-click zero-terminal buttons in your citizen portal (NEVER show curl | bash to citizens):
+// 3. Render 1-click zero-terminal buttons in your citizen portal:
 //    Primary: <a href={handoff.deepLinks.antigravityIde}>Open in Antigravity</a>
 //    Desktop: <a href={handoff.deepLinks.desktopApp}>Connect Desktop App</a>
-//    First-time install (.vsix): <a href={handoff.downloads.vsixUrl}>Download Antigravity Extension (.vsix)</a>`;
+//    Open My Workspace: <a href={handoff.ssoLaunchUrl}>Open AI Quota Portal</a>
+//    First-time install (.vsix): <a href={handoff.downloads.vsixUrl}>Download Extension (.vsix)</a>`;
 
-        const ssoRedirectSnippet = `// Seamless Browser SSO Redirect (zero second ThaID login):
-// Mint a single-use signed JWT (exp - iat <= 300s, unique jti) on your agency backend,
-// then redirect the citizen's browser directly to Antigravity Portal (or Device Approval):
+        const ssoRedirectSnippet = `// Safe 2-Step Seamless Browser SSO (ACC-08 — zero JWT / pid in URLs or logs):
+// Step 1 (Server-to-server): Call POST /api/v1/auth/partner/handoff with your signed assertion JWT.
+const handoffRes = await fetch("${cpBase}/api/v1/auth/partner/handoff", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    partnerId: "${snippetPartnerId}",
+    assertion: signedPartnerAssertionJwt,
+  }),
+});
+const handoff = await handoffRes.json();
 
-${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerId)}&assertion=<SIGNED_PARTNER_ASSERTION_JWT>
+// Step 2 (Browser redirect): Redirect the citizen to handoff.ssoLaunchUrl
+// (uses an atomic 60-second single-use opaque ?code=sso_... token — NEVER puts the JWT in a query string):
+// Example: ${cpBase}/api/v1/auth/partner/sso?code=<handoff.ssoCode>
+return response.redirect(302, handoff.ssoLaunchUrl);
 
-// Optional: pass &enrollmentId=<id> to land directly on Device Approval after agy-connect login.`;
+// Optional: append &enrollmentId=<id> to handoff.ssoLaunchUrl to land directly on Device Approval.`;
 
         const activeSnippet = snippetTab === 'handoff' ? handoffSnippet : ssoRedirectSnippet;
 
@@ -1369,6 +1534,12 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
                             <p className="text-muted">
                               {teamMatch ? `${teamMatch.name} (${teamMatch.buName})` : 'Default active cohort'}
                             </p>
+                            {p.allowedTeamIds && p.allowedTeamIds.length > 0 ? (
+                              <p className="mt-0.5 font-mono-tabular text-[10.5px] text-plot">
+                                Allowlist: {p.allowedTeamIds.length} cohort team
+                                {p.allowedTeamIds.length === 1 ? '' : 's'}
+                              </p>
+                            ) : null}
                           </td>
                           <td className="px-3.5 py-3 font-mono-tabular text-[11.5px] text-mid whitespace-nowrap">
                             <p className="text-ink">
@@ -1484,7 +1655,7 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
                           : 'text-mid hover:text-ink'
                       }`}
                     >
-                      GET /api/v1/auth/partner/sso
+                      Browser SSO (2-Step ?code=)
                     </button>
                   </div>
                 </div>
@@ -1545,16 +1716,20 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
               memberships to exact budget hierarchy scopes.
             </p>
           </div>
-          <button
-            type="button"
-            id="btn-add-mapping"
-            data-testid="btn-add-mapping"
-            onClick={() => openMappingDrawerWithGroup()}
-            className="ledger-btn-primary"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Add Mapping
-          </button>
+          {canManageIdentity ? (
+            <button
+              type="button"
+              id="btn-add-mapping"
+              data-testid="btn-add-mapping"
+              onClick={() => openMappingDrawerWithGroup()}
+              className="ledger-btn-primary"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Mapping
+            </button>
+          ) : (
+            <StatusTag label="MANAGED BY ORG ADMINS" tone="neutral" mono />
+          )}
         </div>
 
         {mappings.length === 0 ? (
@@ -1576,49 +1751,106 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {mappings.map((m) => (
-                  <tr
-                    key={m.mappingId}
-                    data-testid={`mapping-row-${m.mappingId}`}
-                    className="hover:bg-surface-hover"
-                  >
-                    <td className="px-3.5 py-3">
-                      <StatusTag
-                        label={formatIdpProviderLabel(m.idpProvider)}
-                        tone={providerTagTone(m.idpProvider)}
-                      />
-                    </td>
-                    <td className="px-3.5 py-3">
-                      <p className="font-semibold text-ink-primary">{m.idpGroupName}</p>
-                      <p className="font-mono-tabular text-[11px] text-ink-muted">
-                        {m.idpGroupId}
-                      </p>
-                    </td>
-                    <td className="px-3.5 py-3">
-                      <span className="font-medium text-ink-primary">{m.buName ?? m.buId}</span>
-                      <span className="mx-1.5 text-ink-muted">/</span>
-                      <span className="text-ink-secondary">{m.teamName ?? m.teamId}</span>
-                    </td>
-                    <td className="px-3.5 py-3 text-ink-secondary">
-                      {formatRoleLabel(m.assignedRole)}
-                    </td>
-                    <td className="px-3.5 py-3 text-right font-mono-tabular text-ink-secondary">
-                      {m.priority}
-                    </td>
-                    <td className="px-3.5 py-3 text-right">
-                      <button
-                        type="button"
-                        id={`delete-mapping-${m.mappingId}`}
-                        data-testid={`delete-mapping-${m.mappingId}`}
-                        onClick={() => void handleDeleteMapping(m)}
-                        aria-label={`Delete mapping ${m.idpGroupName}`}
-                        className="rounded-md border border-border bg-surface p-1.5 text-ink-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {mappings.map((m) => {
+                  const mappedTeamInfo = teamLookupById.get(m.teamId);
+                  const mappedUserCount = mappedTeamInfo?.userCount ?? 0;
+                  const isConfirmingDelete = confirmDeleteMappingId === m.mappingId;
+
+                  return (
+                    <tr
+                      key={m.mappingId}
+                      data-testid={`mapping-row-${m.mappingId}`}
+                      className="hover:bg-surface-hover"
+                    >
+                      <td className="px-3.5 py-3">
+                        <StatusTag
+                          label={formatIdpProviderLabel(m.idpProvider)}
+                          tone={providerTagTone(m.idpProvider)}
+                        />
+                      </td>
+                      <td className="px-3.5 py-3">
+                        <p className="font-semibold text-ink-primary">{m.idpGroupName}</p>
+                        <p className="font-mono-tabular text-[11px] text-ink-muted">
+                          {m.idpGroupId}
+                        </p>
+                      </td>
+                      <td className="px-3.5 py-3">
+                        <div>
+                          <span className="font-medium text-ink-primary">
+                            {m.buName ?? m.buId}
+                          </span>
+                          <span className="mx-1.5 text-ink-muted">/</span>
+                          <span className="text-ink-secondary">{m.teamName ?? m.teamId}</span>
+                        </div>
+                        <p className="mt-0.5 font-mono-tabular text-[10.5px] text-ink-muted">
+                          {mappedUserCount} user{mappedUserCount === 1 ? '' : 's'} in team
+                        </p>
+                      </td>
+                      <td className="px-3.5 py-3 text-ink-secondary">
+                        {formatRoleLabel(m.assignedRole)}
+                      </td>
+                      <td className="px-3.5 py-3 text-right font-mono-tabular text-ink-secondary">
+                        {m.priority}
+                      </td>
+                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                        {canManageIdentity ? (
+                          isConfirmingDelete ? (
+                            <div
+                              data-testid={`confirm-delete-mapping-box-${m.mappingId}`}
+                              className="inline-flex flex-wrap items-center justify-end gap-1.5"
+                            >
+                              <span className="font-mono-tabular text-[10.5px] text-status-blocked">
+                                {mappedUserCount} user{mappedUserCount === 1 ? '' : 's'} in team
+                              </span>
+                              <button
+                                type="button"
+                                data-testid={`confirm-delete-mapping-${m.mappingId}`}
+                                disabled={deletingMappingId === m.mappingId}
+                                onClick={() => void handleDeleteMapping(m)}
+                                className="rounded-md bg-status-blocked px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                              >
+                                {deletingMappingId === m.mappingId ? 'Deleting…' : 'Confirm'}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`cancel-delete-mapping-${m.mappingId}`}
+                                onClick={() => setConfirmDeleteMappingId(null)}
+                                className="rounded-md border border-border bg-surface px-2 py-1 text-[11px] text-ink-secondary hover:bg-surface-subtle"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                id={`edit-mapping-${m.mappingId}`}
+                                data-testid={`edit-mapping-${m.mappingId}`}
+                                onClick={() => openEditMappingDrawer(m)}
+                                aria-label={`Edit mapping ${m.idpGroupName}`}
+                                className="rounded-md border border-border bg-surface p-1.5 text-ink-muted transition-colors hover:border-plot hover:text-ink-primary"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                id={`delete-mapping-${m.mappingId}`}
+                                data-testid={`delete-mapping-${m.mappingId}`}
+                                onClick={() => setConfirmDeleteMappingId(m.mappingId)}
+                                aria-label={`Delete mapping ${m.idpGroupName}`}
+                                className="rounded-md border border-border bg-surface p-1.5 text-ink-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          )
+                        ) : (
+                          <span className="text-[11px] text-ink-muted">Read-only</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -2034,6 +2266,71 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
             </select>
           </div>
 
+          {/* SEC-01: Optional Allowed Cohort Teams Multi-Select */}
+          <div>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-ink-secondary">
+                Allowed Cohort Teams (Optional)
+              </span>
+              {partnerAllowedTeamIds.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setPartnerAllowedTeamIds([])}
+                  className="text-[11px] font-medium text-plot hover:underline"
+                >
+                  Clear ({partnerAllowedTeamIds.length})
+                </button>
+              ) : null}
+            </div>
+            <div
+              data-testid="partner-allowed-teams-list"
+              className="max-h-36 space-y-1.5 overflow-y-auto rounded-lg border border-border bg-paper p-2.5"
+            >
+              {allTeamsFlat.length === 0 ? (
+                <p className="text-[11px] text-ink-muted">No active teams available.</p>
+              ) : (
+                allTeamsFlat.map((t) => {
+                  const checked = partnerAllowedTeamIds.includes(t.teamId);
+                  return (
+                    <label
+                      key={t.teamId}
+                      className="flex cursor-pointer items-center justify-between gap-2 rounded px-2 py-1 text-xs hover:bg-surface-hover"
+                    >
+                      <span className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          data-testid={`partner-allowed-team-${t.teamId}`}
+                          checked={checked}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setPartnerAllowedTeamIds((prev) =>
+                                prev.includes(t.teamId) ? prev : [...prev, t.teamId],
+                              );
+                            } else {
+                              setPartnerAllowedTeamIds((prev) =>
+                                prev.filter((id) => id !== t.teamId),
+                              );
+                            }
+                          }}
+                          className="h-3.5 w-3.5 accent-plot"
+                        />
+                        <span className="font-medium text-ink">{t.name}</span>
+                      </span>
+                      <span className="font-mono-tabular text-[10.5px] text-muted">
+                        {t.buName}
+                      </span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+            <p className="ledger-hint">
+              Restricts which teams a partner assertion&apos;s{' '}
+              <code className="font-mono-tabular">team_id</code> claim may target. Leave unchecked
+              to lock auto-provisioning strictly to the Default Program Cohort Team above.
+            </p>
+          </div>
+
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
               <label htmlFor="partner-monthly-usd" className="ledger-label">
@@ -2107,18 +2404,32 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
         </form>
       </SlideOverDrawer>
 
-      {/* Add Mapping Drawer */}
+      {/* Add / Edit Mapping Drawer (ACC-04) */}
       <SlideOverDrawer
         open={mappingDrawerOpen}
-        onClose={() => setMappingDrawerOpen(false)}
-        title="Add IdP Group Mapping Rule"
-        subtitle="Maps an IdP security group claim to a Business Unit, Team, and default RBAC role."
+        onClose={() => {
+          setMappingDrawerOpen(false);
+          setEditingMapping(null);
+        }}
+        title={
+          editingMapping
+            ? `Edit IdP Group Mapping — ${editingMapping.idpGroupName}`
+            : 'Add IdP Group Mapping Rule'
+        }
+        subtitle={
+          editingMapping
+            ? 'Update the target Business Unit, Team, RBAC role, or evaluation priority.'
+            : 'Maps an IdP security group claim to a Business Unit, Team, and default RBAC role.'
+        }
         testId="add-mapping-drawer"
         footer={
           <>
             <button
               type="button"
-              onClick={() => setMappingDrawerOpen(false)}
+              onClick={() => {
+                setMappingDrawerOpen(false);
+                setEditingMapping(null);
+              }}
               className="ledger-btn-secondary"
               disabled={savingMapping}
             >
@@ -2132,12 +2443,18 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
               className="ledger-btn-primary"
               disabled={savingMapping}
             >
-              {savingMapping ? 'Creating…' : 'Save Mapping Rule'}
+              {savingMapping
+                ? editingMapping
+                  ? 'Saving…'
+                  : 'Creating…'
+                : editingMapping
+                  ? 'Save Mapping Changes'
+                  : 'Save Mapping Rule'}
             </button>
           </>
         }
       >
-        <form id="add-mapping-form" onSubmit={handleCreateMapping} className="space-y-4">
+        <form id="add-mapping-form" onSubmit={handleSaveMapping} className="space-y-4">
           {mappingError ? (
             <div className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked">
               {mappingError}
@@ -2157,10 +2474,11 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
               htmlFor="map-provider"
               className="mb-1.5 block text-xs font-medium text-ink-secondary"
             >
-              Identity Provider
+              Identity Provider {editingMapping ? '(Read-Only)' : ''}
             </label>
             <select
               id="map-provider"
+              disabled={Boolean(editingMapping)}
               value={isStandaloneProvider(mapProvider) ? 'standalone_local' : mapProvider}
               onChange={(e) => setMapProvider(e.target.value as IdpProvider)}
               className="ledger-input"
@@ -2174,7 +2492,7 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
 
           <div>
             <label htmlFor="map-group-id" className="ledger-label">
-              IdP Group Object ID / Email
+              IdP Group Object ID / Email {editingMapping ? '(Read-Only)' : ''}
             </label>
             <input
               id="map-group-id"
@@ -2182,6 +2500,7 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
               type="text"
               list="identity-discovered-groups-list"
               required
+              disabled={Boolean(editingMapping)}
               placeholder="e.g. ai-sre@company.example.com or Entra group UUID"
               value={mapGroupId}
               onChange={(e) => {
@@ -2296,6 +2615,161 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
             </div>
           </div>
         </form>
+      </SlideOverDrawer>
+
+      {/* ACC-05: Dry-Run Directory Sync Per-User Diff Drawer */}
+      <SlideOverDrawer
+        open={dryRunDrawerOpen && Boolean(lastSyncResult?.dryRun)}
+        onClose={() => setDryRunDrawerOpen(false)}
+        title="Dry-Run Sync Preview (Planned User Diff)"
+        subtitle={
+          lastSyncResult
+            ? `${formatIdpProviderLabel(lastSyncResult.provider)} · ${formatSyncModeLabel(lastSyncResult.syncMode)} · No database or gateway writes performed`
+            : undefined
+        }
+        testId="dryrun-sync-drawer"
+        widthClass="max-w-2xl"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setDryRunDrawerOpen(false)}
+              className="ledger-btn-secondary"
+            >
+              Close
+            </button>
+            {canManageIdentity ? (
+              <button
+                type="button"
+                id="btn-apply-sync-from-dryrun"
+                data-testid="btn-apply-sync-from-dryrun"
+                disabled={syncing}
+                onClick={() => {
+                  setDryRunDrawerOpen(false);
+                  void handleRunSync(false);
+                }}
+                className="ledger-btn-primary"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                {syncing ? 'Syncing…' : 'Apply Live Directory Sync'}
+              </button>
+            ) : null}
+          </>
+        }
+      >
+        {lastSyncResult ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-3 gap-2.5">
+              <div className="rounded-lg border border-line bg-paper p-3">
+                <span className="block text-[10.5px] font-semibold text-muted uppercase">
+                  Planned Creates
+                </span>
+                <p className="mt-1 font-mono-tabular text-lg font-semibold text-status-healthy">
+                  {lastSyncResult.plannedCreates ?? 0}
+                </p>
+              </div>
+              <div className="rounded-lg border border-line bg-paper p-3">
+                <span className="block text-[10.5px] font-semibold text-muted uppercase">
+                  Planned Updates
+                </span>
+                <p className="mt-1 font-mono-tabular text-lg font-semibold text-plot">
+                  {lastSyncResult.plannedUpdates ?? 0}
+                </p>
+              </div>
+              <div className="rounded-lg border border-line bg-paper p-3">
+                <span className="block text-[10.5px] font-semibold text-muted uppercase">
+                  Planned Offboards
+                </span>
+                <p className="mt-1 font-mono-tabular text-lg font-semibold text-status-blocked">
+                  {lastSyncResult.plannedOffboards ?? 0}
+                </p>
+              </div>
+            </div>
+
+            {lastSyncResult.offboardSkippedReason ? (
+              <div className="rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-3.5 py-2.5 text-xs text-status-alert">
+                <strong className="font-semibold">Offboarding guard:</strong>{' '}
+                {lastSyncResult.offboardSkippedReason}
+              </div>
+            ) : null}
+
+            {lastSyncResult.warning ? (
+              <div className="rounded-lg border border-status-alert-border bg-status-alert-bg/45 px-3.5 py-2.5 text-xs text-ink">
+                {lastSyncResult.warning}
+              </div>
+            ) : null}
+
+            {(lastSyncResult.plannedActions?.length ?? 0) === 0 ? (
+              <div
+                data-testid="dryrun-planned-actions-empty"
+                className="rounded-lg border border-line bg-paper px-4 py-8 text-center text-xs text-mid"
+              >
+                Directory is already in sync — zero user changes planned.
+              </div>
+            ) : (
+              <div className="overflow-hidden rounded-lg border border-line">
+                <div className="overflow-x-auto">
+                  <table
+                    data-testid="dryrun-planned-actions-table"
+                    className="w-full min-w-[560px] border-collapse text-left text-xs"
+                  >
+                    <thead>
+                      <tr>
+                        <th className="ledger-th">User Email</th>
+                        <th className="ledger-th">Action</th>
+                        <th className="ledger-th">Team</th>
+                        <th className="ledger-th">Role</th>
+                        <th className="ledger-th">Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {(lastSyncResult.plannedActions ?? []).map((act, idx) => {
+                        const badge = formatPlannedActionTag(act.action);
+                        const fromTeamLabel = act.fromTeam
+                          ? (teamLookupById.get(act.fromTeam)?.name ?? act.fromTeam)
+                          : '—';
+                        const toTeamLabel = act.toTeam
+                          ? (teamLookupById.get(act.toTeam)?.name ?? act.toTeam)
+                          : '—';
+                        const teamDisplay =
+                          fromTeamLabel === toTeamLabel
+                            ? toTeamLabel
+                            : `${fromTeamLabel} → ${toTeamLabel}`;
+                        const fromRoleLabel = act.fromRole ? formatRoleLabel(act.fromRole) : '—';
+                        const toRoleLabel = act.toRole ? formatRoleLabel(act.toRole) : '—';
+                        const roleDisplay =
+                          fromRoleLabel === toRoleLabel
+                            ? toRoleLabel
+                            : `${fromRoleLabel} → ${toRoleLabel}`;
+
+                        return (
+                          <tr
+                            key={`${act.email}-${act.action}-${idx}`}
+                            className="hover:bg-surface-hover"
+                          >
+                            <td className="px-3 py-2.5 font-mono-tabular text-[11.5px] font-medium text-ink">
+                              {act.email}
+                            </td>
+                            <td className="px-3 py-2.5 whitespace-nowrap">
+                              <StatusTag label={badge.label} tone={badge.tone} mono />
+                            </td>
+                            <td className="px-3 py-2.5 text-mid">{teamDisplay}</td>
+                            <td className="px-3 py-2.5 text-mid whitespace-nowrap">
+                              {roleDisplay}
+                            </td>
+                            <td className="px-3 py-2.5 font-mono-tabular text-[10.5px] text-muted">
+                              {act.reason}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : null}
       </SlideOverDrawer>
     </div>
   );

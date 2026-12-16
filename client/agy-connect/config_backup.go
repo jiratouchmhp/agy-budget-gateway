@@ -36,11 +36,20 @@ type BackupMetadata struct {
 	ModifiedShellProfiles []string `json:"modifiedShellProfiles,omitempty"`
 }
 
+// AllowedModelEntry defines an organization-approved model synced from the broker.
+type AllowedModelEntry struct {
+	ModelID          string `json:"modelId"`
+	DisplayName      string `json:"displayName,omitempty"`
+	Provider         string `json:"provider,omitempty"`
+	SupportsThinking bool   `json:"supportsThinking"`
+}
+
 // ApplyConfigOptions configures managed Antigravity user config & gateway.env generation.
 type ApplyConfigOptions struct {
-	Port        int
-	LocalSecret string
-	NoOtel      bool
+	Port          int
+	LocalSecret   string
+	NoOtel        bool
+	AllowedModels []AllowedModelEntry
 }
 
 // RevertResult describes the exact actions performed by ConfigManager.Revert().
@@ -238,7 +247,11 @@ func (m *ConfigManager) ApplyConfig(opts ApplyConfigOptions) error {
 			LocalSecretHeaderName: opts.LocalSecret,
 		},
 	}
-	existingCfg["models"] = defaultAntigravityModelsConfig()
+	if len(opts.AllowedModels) > 0 {
+		existingCfg["models"] = buildAntigravityModelsConfig(opts.AllowedModels)
+	} else {
+		existingCfg["models"] = defaultAntigravityModelsConfig()
+	}
 
 	encodedCfg, err := json.MarshalIndent(existingCfg, "", "  ")
 	if err != nil {
@@ -393,10 +406,22 @@ func RenderGatewayEnv(opts ApplyConfigOptions) string {
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_API_KEY=%s\n", posixShellQuote(LocalBrokerManagedAPIKey))
 	b.WriteString("export AGY_LLM_GATEWAY_WIRE_PROTOCOL='genai'\n")
 	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_HEADERS=%s\n", posixShellQuote(LocalSecretHeaderName+":"+opts.LocalSecret))
-	b.WriteString("export AGY_LLM_GATEWAY_MODELS='gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon'\n")
-	b.WriteString("export AGY_LLM_GATEWAY_TIER_FLASH_LITE='gemini-4-hydrogen'\n")
-	b.WriteString("export AGY_LLM_GATEWAY_TIER_FLASH='gemini-4-hydrogen'\n")
-	b.WriteString("export AGY_LLM_GATEWAY_TIER_PRO='gemini-4-neon'\n")
+	modelsCSV := "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
+	flashTier := "gemini-4-hydrogen"
+	proTier := "gemini-4-neon"
+	if norm := normalizeAllowedModels(opts.AllowedModels); len(norm) > 0 {
+		ids := make([]string, 0, len(norm))
+		for _, m := range norm {
+			ids = append(ids, m.ModelID)
+		}
+		modelsCSV = strings.Join(ids, ",")
+		flashTier = pickPreferredModelID(norm, "gemini-4-hydrogen")
+		proTier = pickPreferredModelID(norm, "gemini-4-neon")
+	}
+	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_MODELS=%s\n", posixShellQuote(modelsCSV))
+	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_TIER_FLASH_LITE=%s\n", posixShellQuote(flashTier))
+	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_TIER_FLASH=%s\n", posixShellQuote(flashTier))
+	fmt.Fprintf(&b, "export AGY_LLM_GATEWAY_TIER_PRO=%s\n", posixShellQuote(proTier))
 	if !opts.NoOtel {
 		b.WriteString("# Antigravity Native Client OTLP/HTTP Telemetry (metadata only, routed via local DPoP broker)\n")
 		fmt.Fprintf(&b, "export ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=%s\n", posixShellQuote(localBaseURL+"/agy-otel"))
@@ -407,40 +432,181 @@ func RenderGatewayEnv(opts ApplyConfigOptions) string {
 }
 
 func defaultAntigravityModelsConfig() map[string]any {
-	return map[string]any{
-		"defaultModelId": "gemini-4-hydrogen",
-		"list": []map[string]any{
-			{
-				"modelId":          "gemini-4-hydrogen",
-				"displayName":      "Gemini 4 Hydrogen (Workhorse)",
-				"provider":         "google",
-				"supportsThinking": true,
-			},
-			{
-				"modelId":          "gemini-4-neon",
-				"displayName":      "Gemini 4 Neon (Balanced Pro)",
-				"provider":         "google",
-				"supportsThinking": true,
-			},
-			{
-				"modelId":          "gemini-4-carbon",
-				"displayName":      "Gemini 4 Carbon (Frontier Reasoning)",
-				"provider":         "google",
-				"supportsThinking": true,
-			},
-			{
-				"modelId":          "gemini-4-argon",
-				"displayName":      "Gemini 4 Argon (Frontier Reasoning)",
-				"provider":         "google",
-				"supportsThinking": true,
-			},
+	return buildAntigravityModelsConfig([]AllowedModelEntry{
+		{
+			ModelID:          "gemini-4-hydrogen",
+			DisplayName:      "Gemini 4 Hydrogen (Workhorse)",
+			Provider:         "google",
+			SupportsThinking: true,
 		},
+		{
+			ModelID:          "gemini-4-neon",
+			DisplayName:      "Gemini 4 Neon (Balanced Pro)",
+			Provider:         "google",
+			SupportsThinking: true,
+		},
+		{
+			ModelID:          "gemini-4-carbon",
+			DisplayName:      "Gemini 4 Carbon (Frontier Reasoning)",
+			Provider:         "google",
+			SupportsThinking: true,
+		},
+		{
+			ModelID:          "gemini-4-argon",
+			DisplayName:      "Gemini 4 Argon (Frontier Reasoning)",
+			Provider:         "google",
+			SupportsThinking: true,
+		},
+	})
+}
+
+func normalizeAllowedModels(entries []AllowedModelEntry) []AllowedModelEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(entries))
+	out := make([]AllowedModelEntry, 0, len(entries))
+	for _, entry := range entries {
+		id := strings.TrimSpace(entry.ModelID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		displayName := strings.TrimSpace(entry.DisplayName)
+		if displayName == "" {
+			displayName = id
+		}
+		provider := strings.TrimSpace(entry.Provider)
+		if provider == "" {
+			provider = "google"
+		}
+		out = append(out, AllowedModelEntry{
+			ModelID:          id,
+			DisplayName:      displayName,
+			Provider:         provider,
+			SupportsThinking: entry.SupportsThinking,
+		})
+	}
+	return out
+}
+
+func pickPreferredModelID(models []AllowedModelEntry, preferred string) string {
+	for _, m := range models {
+		if m.ModelID == preferred {
+			return m.ModelID
+		}
+	}
+	if len(models) > 0 {
+		return models[0].ModelID
+	}
+	return preferred
+}
+
+func buildAntigravityModelsConfig(entries []AllowedModelEntry) map[string]any {
+	norm := normalizeAllowedModels(entries)
+	if len(norm) == 0 {
+		return defaultAntigravityModelsConfig()
+	}
+
+	list := make([]map[string]any, 0, len(norm))
+	idSet := make(map[string]bool, len(norm))
+	for _, m := range norm {
+		idSet[m.ModelID] = true
+		list = append(list, map[string]any{
+			"modelId":          m.ModelID,
+			"displayName":      m.DisplayName,
+			"provider":         m.Provider,
+			"supportsThinking": m.SupportsThinking,
+		})
+	}
+
+	defaultModelID := pickPreferredModelID(norm, "gemini-4-hydrogen")
+	flashTier := []string{defaultModelID}
+	var proTier []string
+	for _, candidate := range []string{"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"} {
+		if idSet[candidate] {
+			proTier = append(proTier, candidate)
+		}
+	}
+	if len(proTier) == 0 {
+		proTier = []string{norm[0].ModelID}
+	}
+
+	return map[string]any{
+		"defaultModelId": defaultModelID,
+		"list":           list,
 		"tiers": map[string][]string{
-			"flashLite": {"gemini-4-hydrogen"},
-			"flash":     {"gemini-4-hydrogen"},
-			"pro":       {"gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"},
+			"flashLite": flashTier,
+			"flash":     flashTier,
+			"pro":       proTier,
 		},
 	}
+}
+
+// SyncAllowedModels updates `models.list` (and keeps defaultModelId/tiers valid) inside
+// ~/.gemini/config/config.json while preserving all unrelated settings and keeping the
+// existing pre-install backup manifest untouched.
+func (m *ConfigManager) SyncAllowedModels(allowed []AllowedModelEntry) (bool, error) {
+	norm := normalizeAllowedModels(allowed)
+	if len(norm) == 0 {
+		return false, nil
+	}
+
+	raw, err := os.ReadFile(m.GeminiConfigPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read %s for model sync: %w", m.GeminiConfigPath(), err)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, nil
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(trimmed, &cfg); err != nil || cfg == nil {
+		return false, fmt.Errorf("parse %s for model sync: %w", m.GeminiConfigPath(), err)
+	}
+
+	newModels := buildAntigravityModelsConfig(norm)
+	if existingModels, ok := cfg["models"].(map[string]any); ok && existingModels != nil {
+		// Preserve user/broker defaultModelId if it is still in the allowed set.
+		if curDef, ok := existingModels["defaultModelId"].(string); ok && curDef != "" {
+			for _, entry := range norm {
+				if entry.ModelID == curDef {
+					newModels["defaultModelId"] = curDef
+					break
+				}
+			}
+		}
+	}
+	cfg["models"] = newModels
+
+	encoded, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return false, fmt.Errorf("marshal synced config.json: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	if bytes.Equal(raw, encoded) {
+		return false, nil
+	}
+
+	prevHash := sha256Hex(raw)
+	if err := writeFileAtomic(m.GeminiConfigPath(), encoded, 0o600, 0o700); err != nil {
+		return false, fmt.Errorf("write synced %s: %w", m.GeminiConfigPath(), err)
+	}
+
+	// Keep metadata's WrittenConfigSHA256 in sync ONLY if the user had not edited
+	// config.json independently, without ever modifying original-config.json or ExistedBefore.
+	if meta, metaErr := m.loadMetadata(); metaErr == nil && meta != nil && meta.WrittenConfigSHA256 == prevHash {
+		meta.WrittenConfigSHA256 = sha256Hex(encoded)
+		_ = m.saveMetadata(meta)
+	}
+
+	return true, nil
 }
 
 func (m *ConfigManager) targetShellProfilesForInstall() []string {
@@ -675,15 +841,27 @@ func applyWindowsUserEnvVars(opts ApplyConfigOptions) {
 		return
 	}
 	localBaseURL := fmt.Sprintf("http://127.0.0.1:%d", opts.Port)
+	modelsCSV := "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon"
+	flashTier := "gemini-4-hydrogen"
+	proTier := "gemini-4-neon"
+	if norm := normalizeAllowedModels(opts.AllowedModels); len(norm) > 0 {
+		ids := make([]string, 0, len(norm))
+		for _, m := range norm {
+			ids = append(ids, m.ModelID)
+		}
+		modelsCSV = strings.Join(ids, ",")
+		flashTier = pickPreferredModelID(norm, "gemini-4-hydrogen")
+		proTier = pickPreferredModelID(norm, "gemini-4-neon")
+	}
 	pairs := map[string]string{
 		"AGY_LLM_GATEWAY_URL":             localBaseURL,
 		"AGY_LLM_GATEWAY_API_KEY":         LocalBrokerManagedAPIKey,
 		"AGY_LLM_GATEWAY_WIRE_PROTOCOL":   "genai",
 		"AGY_LLM_GATEWAY_HEADERS":         LocalSecretHeaderName + ":" + opts.LocalSecret,
-		"AGY_LLM_GATEWAY_MODELS":          "gemini-4-hydrogen,gemini-4-neon,gemini-4-carbon,gemini-4-argon",
-		"AGY_LLM_GATEWAY_TIER_FLASH_LITE": "gemini-4-hydrogen",
-		"AGY_LLM_GATEWAY_TIER_FLASH":      "gemini-4-hydrogen",
-		"AGY_LLM_GATEWAY_TIER_PRO":        "gemini-4-neon",
+		"AGY_LLM_GATEWAY_MODELS":          modelsCSV,
+		"AGY_LLM_GATEWAY_TIER_FLASH_LITE": flashTier,
+		"AGY_LLM_GATEWAY_TIER_FLASH":      flashTier,
+		"AGY_LLM_GATEWAY_TIER_PRO":        proTier,
 	}
 	if !opts.NoOtel {
 		pairs["ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT"] = localBaseURL + "/agy-otel"

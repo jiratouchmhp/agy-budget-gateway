@@ -20,19 +20,21 @@ import (
 )
 
 const (
-	DefaultListenPort       = 8787
-	DefaultRefreshLeadTime  = 2 * time.Minute
-	MaxProxyRequestBodySize = 64 * 1024 * 1024 // 64 MiB
+	DefaultListenPort            = 8787
+	DefaultRefreshLeadTime       = 2 * time.Minute
+	DefaultPermanentErrorBackoff = 60 * time.Second
+	MaxProxyRequestBodySize      = 64 * 1024 * 1024 // 64 MiB
 )
 
 // TokenRefreshResponse matches Control Plane POST /api/v1/broker/token & Gateway /agy-broker/token.
 type TokenRefreshResponse struct {
-	DeviceID     string `json:"deviceId"`
-	AccessToken  string `json:"accessToken"`
-	RefreshToken string `json:"refreshToken"`
-	ExpiresIn    int    `json:"expiresIn"`
-	GatewayURL   string `json:"gatewayUrl,omitempty"`
-	OTLPEndpoint string `json:"otlpEndpoint,omitempty"`
+	DeviceID      string              `json:"deviceId"`
+	AccessToken   string              `json:"accessToken"`
+	RefreshToken  string              `json:"refreshToken"`
+	ExpiresIn     int                 `json:"expiresIn"`
+	GatewayURL    string              `json:"gatewayUrl,omitempty"`
+	OTLPEndpoint  string              `json:"otlpEndpoint,omitempty"`
+	AllowedModels []AllowedModelEntry `json:"allowedModels,omitempty"`
 }
 
 // HealthResponse is returned by loopback GET /_agy_connect/health (strictly no secrets).
@@ -42,6 +44,28 @@ type HealthResponse struct {
 	UserEmail         string `json:"userEmail"`
 	GatewayURL        string `json:"gatewayUrl"`
 	TokenExpiresInSec int64  `json:"tokenExpiresInSec"`
+	LastErrorCode     string `json:"lastErrorCode,omitempty"`
+	LastErrorMessage  string `json:"lastErrorMessage,omitempty"`
+}
+
+// BrokerRefreshError captures actionable broker /token failure classifications.
+type BrokerRefreshError struct {
+	HTTPStatus      int
+	GRPCStatus      string
+	Code            string
+	Message         string
+	ControlPlaneURL string
+	Permanent       bool
+}
+
+func (e *BrokerRefreshError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Code != "" {
+		return fmt.Sprintf("%s: %s", e.Code, e.Message)
+	}
+	return e.Message
 }
 
 type refreshCall struct {
@@ -53,17 +77,23 @@ type refreshCall struct {
 // TokenManager holds short-lived `agy_bt_<jwt>` access tokens strictly in RAM and performs
 // single-flight DPoP-authenticated refreshes 2 minutes before expiry.
 type TokenManager struct {
-	mu            sync.Mutex
-	store         SecretStore
-	creds         *StoredCredentials
-	privKey       *ecdsa.PrivateKey
-	httpClient    *http.Client
-	nowFn         func() time.Time
-	refreshBefore time.Duration
+	mu               sync.Mutex
+	store            SecretStore
+	creds            *StoredCredentials
+	privKey          *ecdsa.PrivateKey
+	httpClient       *http.Client
+	nowFn            func() time.Time
+	refreshBefore    time.Duration
+	permanentBackoff time.Duration
+	configMgr        *ConfigManager
 
-	accessToken string
-	expiresAt   time.Time
-	inFlight    *refreshCall
+	accessToken       string
+	expiresAt         time.Time
+	inFlight          *refreshCall
+	lastErrorCode     string
+	lastErrorMessage  string
+	permanentErr      *BrokerRefreshError
+	permanentErrUntil time.Time
 }
 
 func NewTokenManager(store SecretStore, creds *StoredCredentials, httpClient *http.Client) (*TokenManager, error) {
@@ -78,13 +108,21 @@ func NewTokenManager(store SecretStore, creds *StoredCredentials, httpClient *ht
 		httpClient = newUpstreamHTTPClient()
 	}
 	return &TokenManager{
-		store:         store,
-		creds:         creds.Clone(),
-		privKey:       priv,
-		httpClient:    httpClient,
-		nowFn:         func() time.Time { return time.Now().UTC() },
-		refreshBefore: DefaultRefreshLeadTime,
+		store:            store,
+		creds:            creds.Clone(),
+		privKey:          priv,
+		httpClient:       httpClient,
+		nowFn:            func() time.Time { return time.Now().UTC() },
+		refreshBefore:    DefaultRefreshLeadTime,
+		permanentBackoff: DefaultPermanentErrorBackoff,
 	}, nil
+}
+
+// SetConfigManager attaches a ConfigManager used to live-sync allowedModels from /token responses.
+func (m *TokenManager) SetConfigManager(cfgMgr *ConfigManager) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.configMgr = cfgMgr
 }
 
 func (m *TokenManager) now() time.Time {
@@ -113,6 +151,28 @@ func (m *TokenManager) SnapshotMetadata() (deviceID, userEmail, gatewayURL, loca
 	return m.creds.DeviceID, m.creds.UserEmail, m.creds.GatewayURL, m.creds.LocalSecret, rem
 }
 
+// SnapshotHealth returns non-secret health and last-error telemetry safely under lock.
+func (m *TokenManager) SnapshotHealth() HealthResponse {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rem := int64(0)
+	if m.accessToken != "" && !m.expiresAt.IsZero() {
+		diff := m.expiresAt.Sub(m.now())
+		if diff > 0 {
+			rem = int64(diff.Seconds())
+		}
+	}
+	return HealthResponse{
+		Status:            "ok",
+		DeviceID:          m.creds.DeviceID,
+		UserEmail:         m.creds.UserEmail,
+		GatewayURL:        m.creds.GatewayURL,
+		TokenExpiresInSec: rem,
+		LastErrorCode:     m.lastErrorCode,
+		LastErrorMessage:  m.lastErrorMessage,
+	}
+}
+
 // Invalidate immediately clears the cached RAM access token if it matches failedToken
 // (e.g. after upstream HTTP 401).
 func (m *TokenManager) Invalidate(failedToken string) {
@@ -124,14 +184,32 @@ func (m *TokenManager) Invalidate(failedToken string) {
 	}
 }
 
+func (m *TokenManager) resolvePortalURLUnlocked() string {
+	if cp := strings.TrimRight(strings.TrimSpace(m.creds.ControlPlaneURL), "/"); cp != "" {
+		return cp
+	}
+	if b := strings.TrimSpace(m.creds.BrokerURL); b != "" {
+		if origin, err := extractOrigin(b); err == nil && origin != "" {
+			return origin
+		}
+	}
+	return strings.TrimRight(strings.TrimSpace(m.creds.GatewayURL), "/")
+}
+
 // GetToken returns a valid in-RAM `agy_bt_<jwt>` access token, executing a single-flight
 // refresh against POST <brokerUrl>/token when absent or within 2 minutes of expiry.
 func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 	m.mu.Lock()
-	if m.accessToken != "" && m.now().Add(m.refreshBefore).Before(m.expiresAt) {
+	now := m.now()
+	if m.accessToken != "" && now.Add(m.refreshBefore).Before(m.expiresAt) {
 		tok := m.accessToken
 		m.mu.Unlock()
 		return tok, nil
+	}
+	if m.permanentErr != nil && now.Before(m.permanentErrUntil) {
+		cachedErr := m.permanentErr
+		m.mu.Unlock()
+		return "", cachedErr
 	}
 	if m.inFlight != nil {
 		call := m.inFlight
@@ -149,13 +227,14 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 	brokerURL := m.creds.BrokerURL
 	deviceID := m.creds.DeviceID
 	refreshToken := m.creds.RefreshToken
+	portalURL := m.resolvePortalURLUnlocked()
 	m.mu.Unlock()
 
 	// Run refresh with bounded context so one cancelled caller cannot starve waiting callers.
 	refreshCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	resp, err := m.executeTokenRefresh(refreshCtx, brokerURL, deviceID, refreshToken)
+	resp, err := m.executeTokenRefresh(refreshCtx, brokerURL, deviceID, refreshToken, portalURL)
 
 	m.mu.Lock()
 	if err == nil {
@@ -170,6 +249,10 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 		}
 		m.accessToken = resp.AccessToken
 		m.expiresAt = exp
+		m.lastErrorCode = ""
+		m.lastErrorMessage = ""
+		m.permanentErr = nil
+		m.permanentErrUntil = time.Time{}
 
 		rotated := false
 		if resp.RefreshToken != "" && resp.RefreshToken != m.creds.RefreshToken {
@@ -189,16 +272,38 @@ func (m *TokenManager) GetToken(ctx context.Context) (string, error) {
 			m.creds.UpdatedAt = now.Format(time.RFC3339)
 			credsToPersist = m.creds.Clone()
 		}
+		cfgMgr := m.configMgr
+		allowedModels := resp.AllowedModels
 		call.token = resp.AccessToken
 		m.inFlight = nil
 		close(call.done)
 		m.mu.Unlock()
 
-		// Persist rotated refresh token outside the lock so I/O never stalls readers.
+		// Persist rotated refresh token & sync allowedModels outside the lock so I/O never stalls readers.
 		if credsToPersist != nil {
 			_ = m.store.Save(credsToPersist)
 		}
+		if len(allowedModels) > 0 && cfgMgr != nil {
+			_, _ = cfgMgr.SyncAllowedModels(allowedModels)
+		}
 		return call.token, nil
+	}
+
+	var brokerErr *BrokerRefreshError
+	if errors.As(err, &brokerErr) {
+		m.lastErrorCode = brokerErr.Code
+		m.lastErrorMessage = brokerErr.Message
+		if brokerErr.Permanent {
+			backoff := m.permanentBackoff
+			if backoff <= 0 {
+				backoff = DefaultPermanentErrorBackoff
+			}
+			m.permanentErr = brokerErr
+			m.permanentErrUntil = m.now().Add(backoff)
+		}
+	} else {
+		m.lastErrorCode = "TOKEN_REFRESH_FAILED"
+		m.lastErrorMessage = err.Error()
 	}
 
 	call.err = err
@@ -213,6 +318,7 @@ func (m *TokenManager) executeTokenRefresh(
 	brokerURL string,
 	deviceID string,
 	refreshToken string,
+	portalURL string,
 ) (*TokenRefreshResponse, error) {
 	endpoint := strings.TrimRight(strings.TrimSpace(brokerURL), "/") + "/token"
 	// Per wire contract: `ath` MUST be omitted on /token.
@@ -248,6 +354,9 @@ func (m *TokenManager) executeTokenRefresh(
 		return nil, fmt.Errorf("read /token response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		if classified := classifyBrokerRefreshError(resp.StatusCode, respBody, portalURL); classified != nil {
+			return nil, classified
+		}
 		return nil, fmt.Errorf("broker /token returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
 
@@ -259,6 +368,120 @@ func (m *TokenManager) executeTokenRefresh(
 		return nil, errors.New("broker /token returned accessToken without agy_bt_ prefix")
 	}
 	return &parsed, nil
+}
+
+func extractBrokerErrorCodeAndMsg(rawBody []byte) (code string, serverMsg string) {
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 {
+		return "", ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return "", string(trimmed)
+	}
+	if c, ok := obj["code"].(string); ok && strings.TrimSpace(c) != "" {
+		code = strings.ToUpper(strings.TrimSpace(c))
+	} else if c, ok := obj["errorCode"].(string); ok && strings.TrimSpace(c) != "" {
+		code = strings.ToUpper(strings.TrimSpace(c))
+	}
+	switch errField := obj["error"].(type) {
+	case string:
+		serverMsg = strings.TrimSpace(errField)
+	case map[string]any:
+		if m, ok := errField["message"].(string); ok {
+			serverMsg = strings.TrimSpace(m)
+		}
+		if code == "" {
+			if details, ok := errField["details"].([]any); ok {
+				for _, item := range details {
+					if dm, ok := item.(map[string]any); ok {
+						if r, ok := dm["reason"].(string); ok && strings.TrimSpace(r) != "" {
+							code = strings.ToUpper(strings.TrimSpace(r))
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if serverMsg == "" {
+		if m, ok := obj["message"].(string); ok {
+			serverMsg = strings.TrimSpace(m)
+		}
+	}
+	return code, serverMsg
+}
+
+func classifyBrokerRefreshError(httpStatus int, rawBody []byte, portalURL string) *BrokerRefreshError {
+	code, serverMsg := extractBrokerErrorCodeAndMsg(rawBody)
+	portalHint := ""
+	if strings.TrimSpace(portalURL) != "" {
+		portalHint = fmt.Sprintf(" Visit %s to re-enroll or check access.", strings.TrimRight(strings.TrimSpace(portalURL), "/"))
+	}
+
+	switch code {
+	case "DEVICE_REVOKED":
+		return &BrokerRefreshError{
+			HTTPStatus:      http.StatusUnauthorized,
+			GRPCStatus:      "UNAUTHENTICATED",
+			Code:            code,
+			Message:         "This workstation enrollment was revoked or expired. Run 'agy-connect login' or open a new enrollment link to reconnect." + portalHint,
+			ControlPlaneURL: portalURL,
+			Permanent:       true,
+		}
+	case "TOKEN_REUSE_DETECTED":
+		return &BrokerRefreshError{
+			HTTPStatus:      http.StatusUnauthorized,
+			GRPCStatus:      "UNAUTHENTICATED",
+			Code:            code,
+			Message:         "Refresh token reuse was detected and this workstation session was revoked for your security. Run 'agy-connect login' to re-authenticate." + portalHint,
+			ControlPlaneURL: portalURL,
+			Permanent:       true,
+		}
+	case "COHORT_EXPIRED":
+		return &BrokerRefreshError{
+			HTTPStatus:      http.StatusForbidden,
+			GRPCStatus:      "PERMISSION_DENIED",
+			Code:            code,
+			Message:         "Your program cohort grant has expired. Contact your program administrator or renew your cohort access." + portalHint,
+			ControlPlaneURL: portalURL,
+			Permanent:       true,
+		}
+	case "USER_INACTIVE":
+		return &BrokerRefreshError{
+			HTTPStatus:      http.StatusForbidden,
+			GRPCStatus:      "PERMISSION_DENIED",
+			Code:            code,
+			Message:         "Your Antigravity Enterprise account is currently inactive or suspended. Contact your administrator to reactivate access." + portalHint,
+			ControlPlaneURL: portalURL,
+			Permanent:       true,
+		}
+	case "BROKER_DISABLED":
+		return &BrokerRefreshError{
+			HTTPStatus:      http.StatusForbidden,
+			GRPCStatus:      "PERMISSION_DENIED",
+			Code:            code,
+			Message:         "The zero-key-exposure token broker is disabled by organization policy. Contact your administrator for current access instructions." + portalHint,
+			ControlPlaneURL: portalURL,
+			Permanent:       true,
+		}
+	default:
+		if code != "" {
+			msg := serverMsg
+			if msg == "" {
+				msg = fmt.Sprintf("broker /token returned HTTP %d (%s)", httpStatus, code)
+			}
+			return &BrokerRefreshError{
+				HTTPStatus:      http.StatusBadGateway,
+				GRPCStatus:      "UNAVAILABLE",
+				Code:            code,
+				Message:         msg,
+				ControlPlaneURL: portalURL,
+				Permanent:       false,
+			}
+		}
+		return nil
+	}
 }
 
 // LoopbackProxy is the hardened 127.0.0.1 DPoP-signing proxy server.
@@ -340,17 +563,11 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
 			return
 		}
-		deviceID, userEmail, gatewayURL, _, remSec := p.tokens.SnapshotMetadata()
+		health := p.tokens.SnapshotHealth()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(HealthResponse{
-			Status:            "ok",
-			DeviceID:          deviceID,
-			UserEmail:         userEmail,
-			GatewayURL:        gatewayURL,
-			TokenExpiresInSec: remSec,
-		})
+		_ = json.NewEncoder(w).Encode(health)
 		return
 	}
 
@@ -387,6 +604,18 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// 9. Acquire short-lived in-RAM broker access token (single-flight refresh if <2m remaining).
 	accessToken, err := p.tokens.GetToken(r.Context())
 	if err != nil {
+		var brokerErr *BrokerRefreshError
+		if errors.As(err, &brokerErr) && brokerErr.Permanent {
+			writeGoogleAPIError(
+				w,
+				brokerErr.HTTPStatus,
+				brokerErr.GRPCStatus,
+				brokerErr.Code,
+				brokerErr.Message,
+				brokerErr.ControlPlaneURL,
+			)
+			return
+		}
 		writeJSONError(w, http.StatusBadGateway, "Unable to obtain broker access token: "+err.Error())
 		return
 	}
@@ -642,4 +871,31 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+func writeGoogleAPIError(w http.ResponseWriter, httpStatus int, grpcStatus, reason, message, controlPlaneURL string) {
+	metadata := map[string]string{}
+	if strings.TrimSpace(controlPlaneURL) != "" {
+		metadata["controlPlaneUrl"] = strings.TrimRight(strings.TrimSpace(controlPlaneURL), "/")
+	}
+	detail := map[string]any{
+		"@type":  "type.googleapis.com/google.rpc.ErrorInfo",
+		"reason": reason,
+		"domain": "agy-connect.local",
+	}
+	if len(metadata) > 0 {
+		detail["metadata"] = metadata
+	}
+	payload := map[string]any{
+		"error": map[string]any{
+			"code":    httpStatus,
+			"message": message,
+			"status":  grpcStatus,
+			"details": []any{detail},
+		},
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(httpStatus)
+	_ = json.NewEncoder(w).Encode(payload)
 }

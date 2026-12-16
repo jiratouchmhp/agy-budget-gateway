@@ -882,14 +882,23 @@ describe('Production Hardening', () => {
         sqlitePath: path.join(dir, 'oidc.db'),
         redisUrl: '',
         litellmInternalUrl: '',
-        trustIapHeaders: true,
+        trustIapHeaders: false,
         oidcEnforce: true,
         webDistDir: path.join(dir, 'no-web'),
       });
       try {
-        const blocked = await oidcStrict.app.inject({
+        // SEC-02: /api/v1/portal/whoami stays reachable for SPA boot; protected routes require OIDC/session/trusted IAP
+        const whoRes = await oidcStrict.app.inject({
           method: 'GET',
           url: '/api/v1/portal/whoami',
+          headers: { 'x-goog-authenticated-user-email': 'accounts.google.com:admin@google.com' },
+        });
+        expect(whoRes.statusCode).toBe(200);
+        expect(whoRes.json().authenticated).toBe(false);
+
+        const blocked = await oidcStrict.app.inject({
+          method: 'GET',
+          url: '/api/v1/overview',
           headers: { 'x-goog-authenticated-user-email': 'accounts.google.com:admin@google.com' },
         });
         expect(blocked.statusCode).toBe(401);
@@ -938,7 +947,8 @@ describe('Production Hardening', () => {
         litellmInternalUrl: '',
       });
       expect(syncResult.usersChecked).toBeGreaterThan(0);
-      expect(syncResult.usersUpdated).toBe(syncResult.usersChecked);
+      // ACC-05: no-op sync refreshes timestamps without inflating usersUpdated counter
+      expect(syncResult.usersUpdated).toBe(0);
       expect(typeof syncResult.syncedAt).toBe('string');
     });
   });
@@ -2049,9 +2059,9 @@ describe('Production Hardening', () => {
 
         const mappingsRes = (await app.inject({ method: 'GET', url: '/api/v1/identity/mappings' })).json();
         expect(mappingsRes.mappings.length).toBe(gcpTemplate.roleMappings?.length ?? 0);
-        expect(mappingsRes.mappings.length).toBe(6);
-        expect(mappingsRes.mappings[0].idpGroupId).toBe(gcpTemplate.roleMappings?.[0]?.idpGroupId);
-        expect(mappingsRes.mappings[0].assignedRole).toBe('org_admin');
+        // ONB-03: Starter templates intentionally ship with empty roleMappings so no guessed
+        // company.example admin groups go live before an admin maps real IdP groups in Step 3.
+        expect(mappingsRes.mappings.length).toBe(0);
       } finally {
         await app.close();
       }
@@ -2670,7 +2680,77 @@ describe('Production Hardening', () => {
         });
         expect(saveMappings.statusCode).toBe(200);
 
-        // Retire temporary bootstrap admin password on completion!
+        // ONB-01: Refuses to retire bootstrap admin before an org_admin mapping + verified SSO admin login exist!
+        const unverifiedRetireRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/complete',
+          headers: { cookie: adminCookie },
+          payload: { retireBootstrapAdmin: true },
+        });
+        expect(unverifiedRetireRes.statusCode).toBe(409);
+        expect(unverifiedRetireRes.json().code).toBe('SSO_ADMIN_UNVERIFIED');
+
+        // Add org_admin SSO mapping and verify a real OIDC PKCE admin login unlocks retirement cleanly
+        const saveWithAdminMapping = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/role-mappings',
+          headers: { cookie: adminCookie },
+          payload: {
+            replaceExisting: true,
+            unmappedUserPolicy: 'deny',
+            defaultTeamId: 'team-early-adopters',
+            mappings: [
+              {
+                idpProvider: 'generic_oidc',
+                idpGroupId: 'agy-org-admins',
+                idpGroupName: 'Org Admins',
+                teamId: 'team-platform',
+                assignedRole: 'org_admin',
+                priority: 1,
+              },
+              {
+                idpProvider: 'generic_oidc',
+                idpGroupId: 'agy-platform-leads',
+                idpGroupName: 'Platform Leads',
+                teamId: 'team-platform',
+                assignedRole: 'team_manager',
+                priority: 10,
+              },
+            ],
+          },
+        });
+        expect(saveWithAdminMapping.statusCode).toBe(200);
+
+        // Still 409 until an org_admin actually completes verified SSO sign-in
+        const stillUnverifiedRes = await app.inject({
+          method: 'POST',
+          url: '/api/v1/onboarding/complete',
+          headers: { cookie: adminCookie },
+          payload: { retireBootstrapAdmin: true },
+        });
+        expect(stillUnverifiedRes.statusCode).toBe(409);
+        expect(stillUnverifiedRes.json().code).toBe('SSO_ADMIN_UNVERIFIED');
+
+        const startAdminSso = await app.inject({ method: 'GET', url: '/api/v1/auth/oidc/start' });
+        expect(startAdminSso.statusCode).toBe(302);
+        const authUrlAdmin = new URL(String(startAdminSso.headers.location));
+        const stateCookieAdmin = getSetCookieList(startAdminSso.headers['set-cookie'])[0].split(';')[0];
+        nextIdTokenSpec = {
+          sub: 'oidc-sub-org-admin-1',
+          email: 'sso.admin@enterprise.example',
+          name: 'Verified SSO Admin',
+          groups: ['agy-org-admins'],
+          nonce: authUrlAdmin.searchParams.get('nonce')!,
+        };
+        const cbAdmin = await app.inject({
+          method: 'GET',
+          url: `/api/v1/auth/oidc/callback?code=auth-code-admin&state=${encodeURIComponent(authUrlAdmin.searchParams.get('state')!)}`,
+          headers: { cookie: stateCookieAdmin },
+        });
+        expect(cbAdmin.statusCode).toBe(302);
+        expect(cbAdmin.headers.location).toBe('/');
+
+        // Retire temporary bootstrap admin password on completion now that verified SSO org_admin exists!
         const completeRes = await app.inject({
           method: 'POST',
           url: '/api/v1/onboarding/complete',

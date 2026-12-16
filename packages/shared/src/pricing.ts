@@ -343,6 +343,8 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> = {
   bqBillingExportTable: null,
   bqAgyVertexDirectTable: null,
   bqAgyVertexAuditTable: null,
+  displayCurrency: 'USD',
+  exchangeRateToUsd: 1,
   updatedBy: 'system-seed',
 };
 
@@ -564,31 +566,45 @@ export function computeEffectiveLimitUsd(
 }
 
 /** Computes rounded percentage utilization (1 decimal place).
- *  When `uncapped` is true, returns 0. When a real policy has `limitUsd === 0` (hard-stop freeze),
+ *  When `monthlyUncapped` is true, returns 0 (never 100 from a $0 uncapped sentinel).
+ *  When a real capped policy has `effectiveLimitUsd === 0` (hard-stop freeze),
  *  returns 100 so UI and Gateway agree that spend is frozen.
  */
 export function computeUtilizationPct(
   spendUsd: number,
-  limitUsd: number,
-  uncapped = false,
+  effectiveLimitUsd: number,
+  monthlyUncapped = false,
 ): number {
-  if (uncapped) return 0;
-  if (!Number.isFinite(limitUsd) || limitUsd <= 0) {
-    return limitUsd === 0 ? 100 : spendUsd > 0 ? 100 : 0;
+  if (monthlyUncapped) return 0;
+  if (!Number.isFinite(effectiveLimitUsd) || effectiveLimitUsd <= 0) {
+    return effectiveLimitUsd === 0 ? 100 : spendUsd > 0 ? 100 : 0;
   }
-  return Number(((Math.max(0, spendUsd) / limitUsd) * 100).toFixed(1));
+  return Number(((Math.max(0, spendUsd) / effectiveLimitUsd) * 100).toFixed(1));
 }
 
-/** Derives semantic budget status from monthly (and optional daily) utilization percentages. */
+/** Derives semantic budget status from monthly (and optional daily) utilization percentages.
+ *  When `policy.monthlyUncapped === true`, monthly utilization is treated as 0 so an uncapped
+ *  policy is never marked `'blocked'` from a `$0` uncapped sentinel.
+ */
 export function computeBudgetStatus(
   utilizationPct: number,
   policy: Pick<BudgetPolicy, 'alertPct1' | 'downgradePct' | 'hardStopPct' | 'monthlyUncapped'> = DEFAULT_BUDGET_THRESHOLDS,
   dailyUtilizationPct?: number | null,
 ): BudgetStatus {
-  const effectiveMonthlyPct = policy.monthlyUncapped ? 0 : utilizationPct;
+  const effectiveMonthlyPct = policy.monthlyUncapped
+    ? 0
+    : Number.isFinite(utilizationPct)
+      ? Math.max(0, utilizationPct)
+      : 0;
+  const effectiveDailyPct =
+    dailyUtilizationPct !== null &&
+    dailyUtilizationPct !== undefined &&
+    Number.isFinite(dailyUtilizationPct)
+      ? Math.max(0, dailyUtilizationPct)
+      : null;
   const effectivePct =
-    dailyUtilizationPct !== null && dailyUtilizationPct !== undefined
-      ? Math.max(effectiveMonthlyPct, dailyUtilizationPct)
+    effectiveDailyPct !== null
+      ? Math.max(effectiveMonthlyPct, effectiveDailyPct)
       : effectiveMonthlyPct;
 
   if (effectivePct >= policy.hardStopPct) return 'blocked';

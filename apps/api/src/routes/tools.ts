@@ -19,6 +19,7 @@ import {
 import {
   getAuthenticatedUser,
   parseOrReply,
+  recordAdminAudit,
   type AppServices,
 } from './context.js';
 
@@ -278,14 +279,20 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
       pageSize: query.pageSize,
     });
 
-    const response: ToolUsageAnalyticsResponse = {
+    const truncated = currentEvents.length >= 20_000;
+    const response: ToolUsageAnalyticsResponse & {
+      coverage: ToolUsageAnalyticsResponse['coverage'] & { truncated: boolean };
+    } = {
       generatedAt: now.toISOString(),
       timezone: tz,
       source: useBq ? 'bigquery' : 'sql',
       range: query.range,
       month: query.month ?? null,
       scope: { scopeType, scopeId, scopeName },
-      coverage: computed.coverage,
+      coverage: {
+        ...computed.coverage,
+        truncated,
+      },
       summary: computed.summary,
       dailyTrend: computed.dailyTrend,
       categoryMix: computed.categoryMix,
@@ -312,6 +319,17 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
     const built = await resolveScopeAndBuild(req, reply);
     if (!built) return;
     const csv = buildToolsExportCsv(built.allTools);
+    await recordAdminAudit(services, req, {
+      action: 'logs.export',
+      targetType: 'tools_usage_csv',
+      targetId: `${built.response.scope.scopeType}:${built.response.scope.scopeId}`,
+      summary: `Exported tool analytics CSV (${built.allTools.length} tools)`,
+      after: {
+        scopeType: built.response.scope.scopeType,
+        scopeId: built.response.scope.scopeId,
+        toolCount: built.allTools.length,
+      },
+    });
     return reply
       .header('Content-Type', 'text/csv; charset=utf-8')
       .header('Content-Disposition', 'attachment; filename="agy-tools-usage.csv"')
@@ -324,6 +342,11 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
     if (!query) return;
 
     const authUser = getAuthenticatedUser(req);
+    const useBq = services.bqTelemetry.isToolUsageEnabled;
+    const defaultFromIso =
+      useBq && !query.from && !query.to && !query.search
+        ? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+        : undefined;
     const effectiveFilter = {
       search: query.search,
       toolCategory: query.toolCategory,
@@ -332,6 +355,8 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
       telemetrySource: query.telemetrySource,
       eventKind: query.eventKind,
       userId: query.userId,
+      fromIso: query.from ?? defaultFromIso,
+      toIso: query.to,
       teamId: authUser?.role === 'team_manager' ? authUser.teamId : query.teamId,
       buId:
         authUser?.role === 'bu_admin'
@@ -343,7 +368,6 @@ export function registerToolRoutes(app: FastifyInstance, services: AppServices):
       offset: (query.page - 1) * query.pageSize,
     };
 
-    const useBq = services.bqTelemetry.isToolUsageEnabled;
     const res = useBq
       ? await services.bqTelemetry.listToolUsageEvents(effectiveFilter)
       : await services.repo.listToolUsageEvents(effectiveFilter);

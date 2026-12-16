@@ -6,9 +6,9 @@ Architecture, Terraform modules, IAM boundaries, Zero-Key-Exposure (G2C) DPoP au
 
 A deployment separates administration, inference proxying, private state, and observability inside one GCP project:
 
-- **Control Plane (`agy-control-plane-<env>`):** Cloud Run service (`2 vCPU`, `2 GiB` RAM, min `1`, max `5`, `300s` timeout, VPC egress `ALL_TRAFFIC`). Serves the Fastify API (`/api/*`), compiled React Admin UI and Developer Portal (`/`), OIDC Auth Code with PKCE SSO (Entra ID, Google Workspace, Okta, ThaID), Partner Federation handoff (`/api/v1/auth/partner/*`), ES256 Device Token Broker (`/api/v1/broker/*`), distribution manifest and client downloads (`/api/v1/setup/*`), live IdP directory sync, and live BigQuery REST queries (`apps/api/src/services/bigqueryTelemetry.ts`). Its multi-stage Dockerfile (`apps/api/Dockerfile`) cross-compiles all 6 zero-dependency Go 1.24 `agy-connect` binaries in Stage 1, packages `agy-connect.vsix` and Linux `.deb`/`.rpm` installers (`amd64` + `arm64`) with unified `SHA256SUMS` in Stage 2, and copies `/client-downloads` into the nonroot runtime stage at `/app/client-downloads`.
-- **Control Plane Jobs:** Cloud Run v2 Job `agy-bootstrap-reset-job-<env>` handles on-demand clean resets. In `multi_device` mode (or whenever Cloud Run IAP is enabled), `agy-idp-directory-sync-job-<env>` runs the scheduled 15-minute IdP directory sync.
-- **LiteLLM Data Plane (`agy-litellm-gateway-<env>`):** Cloud Run service (`4 vCPU`, `8 GiB` RAM, min `1`, max `20`, `cpu_idle = false`, nonroot UID `65532`, `3600s` timeout, VPC egress `PRIVATE_RANGES_ONLY`). The 60-minute timeout prevents Cloud Run from cutting off long agentic SSE turns. Mounts `gateway/custom_auth.py` (mTLS + ES256/DPoP broker auth), `gateway/otel_ingest.py` (`/agy-otel/v1/{logs,traces}` OTLP telemetry receiver + allowlisted `/agy-broker/*` IAP relay), and an `otelcol-google:0.166.0` sidecar (`1 vCPU`, `512 MiB`, `127.0.0.1:4318`) exporting trace-only spans to Cloud Trace.
+- **Control Plane (`agy-control-plane-<env>`):** Cloud Run service (`2 vCPU`, `2 GiB` RAM, min `1`, max `5`, `300s` timeout, VPC egress `ALL_TRAFFIC`, `startup_probe` on `/healthz`, `liveness_probe` on `/livez` so transient Redis blips never crash-loop the service). Serves the Fastify API (`/api/*`), compiled React Admin UI and Developer Portal (`/` with English `en` / Thai `th-TH` i18n and strict browser security headers: `CSP`, `HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store` on `/api/*`), OIDC Auth Code with PKCE SSO (Entra ID, Google Workspace, Okta, ThaID), Partner Federation handoff (`/api/v1/auth/partner/*`), ES256 Device Token Broker (`/api/v1/broker/*`), sanitized Tenant Config Export/Import (`/api/v1/ops/{export,import}-config`), distribution manifest and client downloads (`/api/v1/setup/*`), live IdP directory sync (supporting `?dryRun=true`), and live BigQuery REST queries (`apps/api/src/services/bigqueryTelemetry.ts`). Passes `PROMPT_AUDIT_RETENTION_DAYS` and optional `OIDC_SERVICE_ACCOUNT_ROLES` from Terraform. Its multi-stage Dockerfile (`apps/api/Dockerfile`) cross-compiles all 6 zero-dependency Go 1.24 `agy-connect` binaries in Stage 1, packages `agy-connect.vsix` and Linux `.deb`/`.rpm` installers (`amd64` + `arm64`) with unified `SHA256SUMS` in Stage 2, and copies `/client-downloads` into the nonroot runtime stage at `/app/client-downloads`.
+- **Control Plane Jobs:** In `multi_device` mode (or whenever Cloud Run IAP is enabled), `agy-idp-directory-sync-job-<env>` runs the scheduled 15-minute IdP directory sync. The destructive on-demand Cloud Run v2 Job `agy-bootstrap-reset-job-<env>` is gated off by default (`enable_bootstrap_reset_job = false`) and should only be enabled explicitly in pilot/staging environments.
+- **LiteLLM Data Plane (`agy-litellm-gateway-<env>`):** Cloud Run service (`4 vCPU`, `8 GiB` RAM, min `1`, max `20`, `cpu_idle = false`, nonroot UID `65532`, `3600s` timeout, VPC egress `PRIVATE_RANGES_ONLY`). Sets `DISABLE_ADMIN_UI=true` and `NO_DOCS=True` so LiteLLM's built-in `/ui` returns HTTP `404`, and mounts `CLIENT_IP_HASH_SALT` from Secret Manager (`agy-client-ip-hash-salt-<env>`). The 60-minute timeout prevents Cloud Run from cutting off long agentic SSE turns. Mounts `gateway/custom_auth.py` (mTLS + ES256/DPoP broker auth), `gateway/otel_ingest.py` (`/agy-otel/v1/{logs,traces}` OTLP telemetry receiver + allowlisted `/agy-broker/*` IAP relay), and an `otelcol-google:0.166.0` sidecar (`1 vCPU`, `512 MiB`, `127.0.0.1:4318`) exporting trace-only spans to Cloud Trace.
 - **Private VPC state:** Cloud SQL PostgreSQL 16 (`agy-budget-pg-<env>`) and Memorystore Redis 7.2 (`agy-budget-redis-<env>`) sit on a Private Service Access `/16` range with no public IPs. PostgreSQL hosts `litellm` (virtual keys) and `agy_control_plane` (hierarchy, cohorts, enrolled devices, partner configs, policies, IdP config, top-ups) with `ENCRYPTED_ONLY` SSL and PITR backups. Memorystore requires AUTH and `SERVER_AUTHENTICATION` CA-verified TLS.
 - **Split-Plane BigQuery:** FinOps analysts and SOC investigators read separate datasets with distinct IAM, encryption, and retention rules so chargeback reporting never exposes prompt text.
 
@@ -156,10 +156,10 @@ Pin your official agency domain across all three layers so citizens cannot be re
 | Module | Resources provisioned |
 | :--- | :--- |
 | `modules/networking` | VPC `agy-gateway-vpc-<env>`, subnet `10.42.0.0/20` (Private Google Access), `/16` PSA range `agy-psa-range-<env>`, Cloud Router + Cloud NAT (`ERRORS_ONLY`), IAP SSH firewall (`35.235.240.0/20`). With `enable_internal_alb = true`, adds `/23` proxy-only subnet (`10.42.240.0/23`), Serverless NEGs, Regional Internal HTTPS ALB (`INTERNAL_MANAGED`, TLS 1.2 `MODERN`), and optional self-signed CA + Private Cloud DNS `corp.internal`. With `enable_gateway_mtls = true`, provisions Certificate Manager `TrustConfig`, `ServerTlsPolicy` (`REJECT_INVALID`), and External/Internal mTLS ALB headers. |
-| `modules/security` | Dedicated service accounts, project IAM roles, Cloud KMS keyring `agy-governance-kr-<env>` and crypto key `agy-soc-prompt-audit-key` (`7776000s` rotation), and 9 Secret Manager secret shells with per-secret accessors. |
+| `modules/security` | Dedicated service accounts, project IAM roles, Cloud KMS keyring `agy-governance-kr-<env>` and crypto key `agy-soc-prompt-audit-key` (`7776000s` rotation), and 10 Secret Manager secret shells with per-secret accessors. |
 | `modules/data` | Cloud SQL PostgreSQL 16 (`agy-budget-pg-<env>`, `litellm` and `agy_control_plane` DBs, `agy` user) and Memorystore Redis 7.2 (`agy-budget-redis-<env>`). |
 | `modules/observability` | BigQuery datasets and tables (`ag_finops` and `ag_audit_prompts`), dataset IAM bindings, Pub/Sub topic `agy-budget-alerts-<env>`, subscription `agy-budget-alerts-sub-<env>` (7-day retention, 5 delivery attempts), DLQ `agy-budget-alerts-dlq-<env>`, and 4 Cloud Monitoring SRE alert policies (`enable_monitoring_alerts = true`: Gateway 5xx, Control Plane 5xx, DLQ backlog, IdP Sync Job failure) with optional email notification channel. |
-| `modules/cloud_run` | Cloud Run services (`agy-litellm-gateway-<env>`, `agy-control-plane-<env>`), runtime secrets (`agy-redis-auth-<env>`, `agy-otel-config-<env>`, optional `agy-mtls-edge-secret-<env>`), Cloud Scheduler job `agy-idp-directory-sync-<env>` (`*/15 * * * *`), Cloud Run Job `agy-idp-directory-sync-job-<env>` (in `multi_device` or IAP mode), optional weekly FinOps digest scheduler, and on-demand job `agy-bootstrap-reset-job-<env>`. |
+| `modules/cloud_run` | Cloud Run services (`agy-litellm-gateway-<env>`, `agy-control-plane-<env>`), runtime secrets (`agy-redis-auth-<env>`, `agy-otel-config-<env>`, optional `agy-mtls-edge-secret-<env>`), Cloud Scheduler job `agy-idp-directory-sync-<env>` (`*/15 * * * *`), Cloud Run Job `agy-idp-directory-sync-job-<env>` (in `multi_device` or IAP mode), optional weekly FinOps digest scheduler, and opt-in job `agy-bootstrap-reset-job-<env>` (`enable_bootstrap_reset_job = false` default). |
 | `modules/test_vm` *(opt-in)* | Shielded Debian 12 VM `agy-cli-test-vm-<env>` (`enable_test_vm = true`) with no public IP, IAP SSH, preinstalled `agy` CLI, and `agy-loopback-proxy.service` loopback helper. |
 
 ## Service Accounts, Secrets, and KMS
@@ -168,7 +168,7 @@ Every workload runs under a dedicated, non-default service account:
 
 | Service account | Project-level roles | Resource-scoped grants | Secret Manager access |
 | :--- | :--- | :--- | :--- |
-| `agy-gateway-sa-<env>` | `roles/aiplatform.user`, `roles/modelarmor.user`, `roles/cloudsql.client`, `roles/cloudtrace.agent`, `roles/logging.logWriter` | BigQuery `WRITER` on `ag_finops` and `ag_audit_prompts` only; Pub/Sub `roles/pubsub.publisher` on `agy-budget-alerts-<env>`; `roles/run.invoker` + (when IAP enabled) `roles/iap.httpsResourceAccessor` on `agy-control-plane-<env>` for `/agy-broker/*` relay | `agy-litellm-master-key`, `agy-litellm-salt-key`, `agy-pg-password`, `agy-redis-auth`, `agy-otel-config`, optional `agy-mtls-edge-secret` |
+| `agy-gateway-sa-<env>` | `roles/aiplatform.user`, `roles/modelarmor.user`, `roles/cloudsql.client`, `roles/cloudtrace.agent`, `roles/logging.logWriter` | BigQuery `WRITER` on `ag_finops` and `ag_audit_prompts` only; Pub/Sub `roles/pubsub.publisher` on `agy-budget-alerts-<env>`; `roles/run.invoker` + (when IAP enabled) `roles/iap.httpsResourceAccessor` on `agy-control-plane-<env>` for `/agy-broker/*` relay | `agy-litellm-master-key`, `agy-litellm-salt-key`, `agy-pg-password`, `agy-client-ip-hash-salt`, `agy-redis-auth`, `agy-otel-config`, optional `agy-mtls-edge-secret` |
 | `agy-control-plane-sa-<env>` | `roles/cloudsql.client`, `roles/logging.logWriter`, `roles/bigquery.jobUser`, `roles/cloudtrace.user` | BigQuery `READER` on `ag_finops`; optional `READER` on `ag_audit_prompts` + KMS `cryptoKeyDecrypter` when `enable_console_soc_audit_viewer = true`; Pub/Sub publisher on `agy-budget-alerts-<env>`; `roles/run.invoker` on Gateway | `agy-litellm-master-key`, `agy-pg-password`, `agy-oidc-client-secret`, `agy-session-secret`, `agy-bootstrap-admin-password`, `agy-self-serve-invite-code`, `agy-broker-signing-key`, `agy-citizen-id-pepper`, `agy-redis-auth` |
 | `agy-idp-sync-sa-<env>` | `roles/logging.logWriter` | `roles/run.invoker` on `agy-idp-directory-sync-job-<env>` and Control Plane; `roles/iap.httpsResourceAccessor` when IAP is enabled; Cloud Scheduler SA holds `serviceAccountTokenCreator` on it | None |
 | `agy-cloudbuild-sa-<env>` | `roles/cloudbuild.builds.builder`, `roles/artifactregistry.writer`, `roles/logging.logWriter`, `roles/storage.objectUser` | Created by `deploy.sh` for remote container builds only | None |
@@ -183,7 +183,7 @@ Google-managed service agents receive narrow grants:
 
 ### Secret Manager layout
 
-`infra/scripts/bootstrap_gcp.sh` creates and populates **9 secrets** out of band so plaintext credentials never enter Terraform HCL or `terraform.tfvars` (each suffixed with `-<env>`):
+`infra/scripts/bootstrap_gcp.sh` creates and populates **10 secrets** out of band so plaintext credentials never enter Terraform HCL or `tfvars` (each suffixed with `-<env>`, and verified for 1:1 parity against `infra/scripts/deploy.sh` by CI):
 
 1. `agy-litellm-master-key-<env>`
 2. `agy-litellm-salt-key-<env>`
@@ -194,8 +194,17 @@ Google-managed service agents receive narrow grants:
 7. `agy-self-serve-invite-code-<env>`
 8. `agy-broker-signing-key-<env>` — EC P-256 (`prime256v1`) private key PEM mounted as `BROKER_SIGNING_PRIVATE_KEY_PEM` on the Control Plane only (override secret resource ID via Terraform `broker_signing_key_secret_id`).
 9. `agy-citizen-id-pepper-<env>` — 256-bit hex pepper mounted as `CITIZEN_ID_PEPPER` on the Control Plane only for deterministic PDPA-safe HMAC-SHA256 `citizen_id_hash` computation (override via `citizen_id_pepper_secret_id`).
+10. `agy-client-ip-hash-salt-<env>` — 256-bit hex salt mounted as `CLIENT_IP_HASH_SALT` on the LiteLLM Gateway only for keyed HMAC-SHA256 hashing of `client_ip_hash` in Plane B SOC prompt audits (`ag_audit_prompts.prompt_audit_events`).
 
 Terraform provisions 2 additional runtime secrets (`agy-redis-auth-<env>` and `agy-otel-config-<env>`, plus `agy-mtls-edge-secret-<env>` when `enable_gateway_mtls = true`) and mounts all secrets into Cloud Run via `secret_key_ref` or secret volumes.
+
+### Multi-environment state isolation & variable overrides
+
+`infra/scripts/deploy.sh` and `destroy.sh` keep every environment strictly isolated:
+
+- Generated Terraform variables write to `environments/<env>/generated.auto.tfvars` (never overwriting a shared `infra/terraform/terraform.tfvars`).
+- Persistent custom variables (`enable_gateway_mtls`, `vpc_cidr`, `enable_monitoring_alerts`, `oidc_service_account_roles`, `enable_bootstrap_reset_job`, etc.) belong in `environments/<env>/overrides.tfvars` and are appended automatically via `-var-file`.
+- State is isolated per environment using `terraform workspace select -or-create <env>` (local state) or `-backend-config="prefix=agy/<PROJECT_ID>/<ENV>"` whenever `infra/terraform/backend.tf` declares `backend "gcs"`. Both scripts inspect `terraform state pull` before running and abort immediately if existing state targets a different `project_id`.
 
 ## Sizing Profiles, Ingress Modes, and Org Policies
 
@@ -211,7 +220,8 @@ Pick `pilot` to keep spend low during trials and staging. Pick `ha_prod` for pro
 | Memorystore Redis tier | `BASIC` | `STANDARD_HA` | `redis_tier` |
 | Memorystore Redis capacity | `1` GiB | `4` GiB | `redis_memory_size_gb` |
 | SOC prompt audit retention | `30` days | `90` days | `prompt_audit_retention_days` |
-| Control Plane strict OIDC guard | `false` | `true` | `oidc_enforce` |
+| Control Plane strict OIDC guard | `true` (`gcp_identity`/`oidc_sso`); `false` (`local_pilot`) | `true` | `oidc_enforce` |
+| Destructive bootstrap reset job | `false` (opt-in `--enable-bootstrap-reset-job`) | `false` | `enable_bootstrap_reset_job` |
 
 ### Ingress modes (`multi_device` vs `internal_vpc`)
 
@@ -242,7 +252,7 @@ The Terraform modules deploy under strict enterprise org policies without except
 
 ## How Runtime Enforcement Works
 
-### 5-scope micro-USD Redis Lua engine
+### 5-scope O(1) micro-USD Redis Lua engine
 
 `gateway/redis_budget.lua` executes atomically via `EVALSHA` on every request. All monetary figures use 64-bit integer micro-USD (`$1.00 = 1,000,000` micro-USD) to avoid floating-point drift.
 
@@ -254,15 +264,15 @@ Pre-call `CHECK_AND_RESERVE` evaluates five scopes from narrowest to broadest:
 4. `bu_monthly` (`YYYY-MM` in org reset timezone)
 5. `org_monthly` (`YYYY-MM` in org reset timezone)
 
-Instead of `INCRBY`/`DECRBY` counters that leak budget when a worker crashes mid-stream, inflight reservations live in per-scope Redis Sorted Sets (`agy:inflight:<scope>:<entity_id>:<period>:z`). Each member is `<request_id>:<est_micro>` scored by expiration epoch (`now + 3600s` and `$0.25` default reservation).
+To stay O(1) under high concurrency without leaking budget when a worker crashes mid-stream, inflight reservations use three per-scope keys: a running integer sum (`<inflight_key>:inflight_sum`), a request-to-amount hash (`<inflight_key>:inflight_req`), and an expiration ZSET (`<inflight_key>:inflight_exp`, scored by `now + 3600s` with a `$0.25` default reservation capped at `$0.50`).
 
-Each pre-call purges expired members, sums `projected = spend + inflight + est_micro` against `limit_micro_usd + active_topup_micro_usd`, mirrors the active inflight sum to a plain string key for Control Plane `MGET` snapshots, and enforces:
+Each pre-call prunes at most 100 expired entries (`ZRANGEBYSCORE ... LIMIT 0 100`) and decrements `inflight_sum` atomically instead of scanning the entire active set, reads `projected = spend + inflight_sum + est_micro` in O(1) against `limit_micro_usd + active_topup_micro_usd`, mirrors the live sum to `<inflight_key>` for Control Plane `MGET` snapshots, and enforces:
 
 - **70% (`alert_pct_1`) and 85% (`alert_pct_2`):** Request proceeds. `SET NX EX` dedup keys (`agy:alerted:*`) ensure each threshold emits one alert to Pub/Sub and Redis `agy:alerts:recent`.
 - **90% (`downgrade_pct`):** When `autoDowngradeEnabled` is true, Pro and Frontier models downgrade to `gemini-4-hydrogen` (or the model's configured downgrade target, respecting the effective `Org ∩ BU ∩ Team ∩ User` model allowlist) and return `X-AGY-Budget-Action: downgraded`, `X-AGY-Served-Model`, and `X-AGY-Triggered-Scope`. Economy floor models (`gemini-4-hydrogen`, `claude-haiku-5-5`) are never downgraded.
-- **100% (`hard_stop_pct`):** Short-circuits before calling Vertex AI and returns HTTP 429 citing the triggered scope, utilization percentage, and `<CONTROL_PLANE_PORTAL_URL>/?mode=portal&action=topup`. Setting a monthly cap to `$0` (without checking **Uncapped**) acts as an immediate hard-stop freeze.
+- **100% (`hard_stop_pct`):** Short-circuits before calling Model Armor or Vertex AI and returns HTTP 429 citing the triggered scope, utilization percentage, and `<CONTROL_PLANE_PORTAL_URL>/?mode=portal&action=topup`. Setting a monthly cap to `$0` (without checking **Uncapped**) acts as an immediate hard-stop freeze.
 
-Post-call `SETTLE` removes the exact `<request_id>` member from all five ZSETs and increments `agy:spend:*` by actual token cost (or `0` on failure/cancellation). `HierarchicalBudgetCallback` reloads the Lua script automatically on `NOSCRIPT` errors and fails closed with HTTP 503 if Memorystore is unreachable (`BUDGET_FAIL_OPEN=false`).
+Post-call `SETTLE` looks up the request's exact reservation in `<inflight_key>:inflight_req`, decrements `inflight_sum`, removes the member from `<inflight_key>:inflight_exp`, and increments `agy:spend:*` by actual token cost (or `0` on failure/cancellation). `HierarchicalBudgetCallback` reloads the Lua script automatically on `NOSCRIPT` errors and fails closed with HTTP 503 if Memorystore is unreachable (`BUDGET_FAIL_OPEN=false`).
 
 ### Live Redis configuration sync
 
@@ -286,12 +296,12 @@ Antigravity clients speak the native Google GenAI REST/SSE protocol (`/v1beta/mo
 1. **`callbacks.antigravity_compat` (`AntigravityCompatCallback`):**
    - Copies `User-Agent` (containing `auth_method=gateway`), `X-Goog-Api-Client`, and `X-Goog-Ext-525006001-bin` upstream so Vertex AI Data Access logs credit your Gemini Enterprise agreement.
    - Joins multi-part `systemInstruction` text while preserving binary parts, and normalizes Go `protojson` quirks for 3P partner models (stripping `propertyOrdering` and `nullable`, lowercasing schema types, converting string integers, mapping `thinkingLevel` to `thinkingBudget`, and synthesizing missing tool call IDs).
-2. **`callbacks.native_model_armor` (`NativeGenAIModelArmorCallback`):**
+2. **`callbacks.hierarchical_budget` (`HierarchicalBudgetCallback`):** Runs the O(1) Redis Lua reserve/settle cycle first so over-budget or disallowed-model requests fail fast before paying Model Armor latency/cost, injects downgrade response headers, publishes threshold alerts, and streams metadata and redacted audit rows to BigQuery asynchronously via a bounded queue.
+3. **`callbacks.native_model_armor` (`NativeGenAIModelArmorCallback`):**
    - LiteLLM's built-in `model_armor` guardrail does not inspect native GenAI `contents` arrays and classifies Gemini SSE streams as `OPAQUE_SSE` (failing with HTTP 500 when `default_on: true`). The built-in `gcp-model-armor-sdp` guardrail therefore stays opt-in (`default_on: false`).
-   - This callback invokes regional Model Armor REST (`https://modelarmor.<location>.rep.googleapis.com/v1/...:sanitizeUserPrompt` and `:sanitizeModelResponse`) directly on native GenAI prompts and SSE chunks.
+   - This callback invokes regional Model Armor REST (`https://modelarmor.<location>.rep.googleapis.com/v1/...:sanitizeUserPrompt` and `:sanitizeModelResponse`) directly on native GenAI and OpenAI/Anthropic prompts and incremental SSE windows (`MODEL_ARMOR_SSE_WINDOW_CHARS`, default `1024`, plus a 5-minute Redis verdict cache for repeated `systemInstruction` blocks).
    - It fails closed with HTTP 400 on prompt injection, jailbreak, RAI, malicious URI, or unmasked SDP hits, and HTTP 503 on Model Armor API errors.
    - It masks 11 Cloud DLP InfoTypes in place and forwards sanitized snapshots to Plane B SOC audit, while `turn_off_message_logging: true` keeps prompt text out of LiteLLM logs and Cloud Trace.
-3. **`callbacks.hierarchical_budget` (`HierarchicalBudgetCallback`):** Runs the Redis Lua reserve/settle cycle, injects downgrade response headers, publishes threshold alerts, and streams metadata and redacted audit rows to BigQuery asynchronously.
 4. **`otel`:** Sends trace-only spans to the local `otelcol-google` sidecar for Google Cloud Trace.
 
 #### Regional Model Armor filters and APAC endpoint mapping

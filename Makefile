@@ -1,8 +1,9 @@
-.PHONY: help doctor init deploy verify destroy setup dev build typecheck test test-py docker-up docker-down clean
+.PHONY: help doctor init deploy verify verify-prod destroy setup dev build typecheck test test-py docker-up docker-down clean
 
 SHELL := /usr/bin/env bash
 ENV ?= pilot
 ENV_FILE := environments/$(ENV)/deploy.env
+VERIFY_ARGS ?=
 
 help:
 	@echo "Antigravity Enterprise Budget Gateway"
@@ -10,9 +11,10 @@ help:
 	@echo "GCP Setup & Lifecycle (override with ENV=staging|prod):"
 	@echo "  make doctor            Check local prerequisites (gcloud, terraform, python3, openssl)"
 	@echo "  make init              Run interactive setup wizard to create environments/<env>/"
-	@echo "  make deploy ENV=pilot  Deploy stack to GCP using environments/\$$(ENV)/deploy.env"
-	@echo "  make verify ENV=pilot  Run live 8-gate E2E verification against deployed stack"
-	@echo "  make destroy ENV=pilot Tear down Terraform-managed agy-* resources safely"
+	@echo "  make deploy ENV=pilot       Deploy stack to GCP using environments/\$$(ENV)/deploy.env"
+	@echo "  make verify ENV=pilot       Run live 8-gate E2E verification against deployed stack"
+	@echo "  make verify-prod ENV=prod   Run read-only --prod-safe verification (safe after closing Phase 1)"
+	@echo "  make destroy ENV=pilot      Tear down Terraform-managed agy-* resources safely"
 	@echo ""
 	@echo "Local Development & Testing:"
 	@echo "  make setup             Install pnpm workspace dependencies and build @agy/shared"
@@ -45,7 +47,15 @@ verify:
 		echo "Run 'make init' (or run bash scripts/verify.sh --project <ID> --env $(ENV)) first." >&2; \
 		exit 1; \
 	fi
-	bash scripts/verify.sh --config "$(ENV_FILE)"
+	bash scripts/verify.sh --config "$(ENV_FILE)" $(VERIFY_ARGS)
+
+verify-prod:
+	@if [ ! -f "$(ENV_FILE)" ]; then \
+		echo "ERROR: Environment config '$(ENV_FILE)' not found." >&2; \
+		echo "Run 'make init' (or run bash scripts/verify.sh --project <ID> --env $(ENV) --prod-safe) first." >&2; \
+		exit 1; \
+	fi
+	bash scripts/verify.sh --config "$(ENV_FILE)" --prod-safe $(VERIFY_ARGS)
 
 destroy:
 	@if [ ! -f "$(ENV_FILE)" ]; then \

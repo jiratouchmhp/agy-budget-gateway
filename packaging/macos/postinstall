@@ -5,11 +5,19 @@ set -eu
 
 APP_PATH="/Applications/AgyConnect.app"
 BIN_TARGET="${APP_PATH}/Contents/MacOS/agy-connect"
+APPLET_TARGET="${APP_PATH}/Contents/MacOS/applet"
+UNINSTALL_SCRIPT="/Library/Application Support/Antigravity/uninstall-agy-connect.sh"
 CLI_LINK="/usr/local/bin/agy-connect"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
 if [ -f "${BIN_TARGET}" ]; then
   chmod 0755 "${BIN_TARGET}"
+fi
+if [ -f "${APPLET_TARGET}" ]; then
+  chmod 0755 "${APPLET_TARGET}"
+fi
+if [ -f "${UNINSTALL_SCRIPT}" ]; then
+  chmod 0755 "${UNINSTALL_SCRIPT}"
 fi
 
 mkdir -p /usr/local/bin

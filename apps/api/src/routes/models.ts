@@ -16,7 +16,6 @@ import {
   resolveModelAlias,
   type BudgetDecision,
   type ComponentHealthCheck,
-  type GatewaySloSummary,
   type IdpProvider,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
@@ -29,6 +28,7 @@ import {
   type User,
   type WorkstationOs,
 } from '@agy/shared';
+import type { ExtendedGatewaySloSummary } from '../services/bigqueryTelemetry.js';
 import {
   getAuthenticatedUser,
   hasAgyConnectBinaries,
@@ -140,6 +140,9 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,
     officialDownloadDomain: opsSettings.officialDownloadDomain ?? null,
     hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,
+    displayCurrency: opsSettings.displayCurrency ?? 'USD',
+    exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
+    deployedPromptAuditRetentionDays: services.config.deployedPromptAuditRetentionDays,
   };
 }
 
@@ -625,13 +628,16 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       services.repo.getOpsSettings(),
       services.repo.getIdpConfig(),
       services.repo.listIssuedKeys({ activeOnly: false }),
-      (async (): Promise<GatewaySloSummary> => {
+      (async (): Promise<ExtendedGatewaySloSummary> => {
         if (services.bqTelemetry.isFinOpsEnabled) {
           return services.bqTelemetry.getGatewaySloSummary(since24hIso, 24).catch(() => ({
             windowHours: 24,
             totalRequests: 0,
             successCount: 0,
             successRatePct: 100,
+            availabilityPct: 100,
+            success2xxSharePct: 100,
+            governanceBlocksCount: 0,
             error5xxCount: 0,
             budgetBlock429Count: 0,
             policyBlock403Count: 0,
@@ -646,7 +652,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
             authMethodCounts: {},
           }));
         }
-        const sqlRes = await services.repo.listFinOpsEvents({ limit: 5_000 });
+        const sqlRes = await services.repo.listFinOpsEvents({ limit: 5_000, fromIso: since24hIso });
         const recent = sqlRes.events.filter((e) => e.eventTs >= since24hIso);
         const latencies = recent.map((e) => e.latencyMs).filter((ms) => ms > 0);
         const ttfts = recent
@@ -659,6 +665,20 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           .map((e) => e.modelArmorMs)
           .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
         const successCount = recent.filter((e) => e.httpStatus >= 200 && e.httpStatus < 300).length;
+        const error5xxCount = recent.filter((e) => e.httpStatus >= 500).length;
+        const budgetBlock429Count = recent.filter(
+          (e) => e.httpStatus === 429 || e.budgetAction === 'BLOCK',
+        ).length;
+        const policyBlock403Count = recent.filter((e) => e.httpStatus === 403).length;
+        const modelArmorBlock400Count = recent.filter((e) => e.httpStatus === 400).length;
+        const availabilityPct =
+          recent.length > 0
+            ? Number((((recent.length - error5xxCount) / recent.length) * 100).toFixed(2))
+            : 100;
+        const success2xxSharePct =
+          recent.length > 0 ? Number(((successCount / recent.length) * 100).toFixed(2)) : 100;
+        const governanceBlocksCount =
+          budgetBlock429Count + policyBlock403Count + modelArmorBlock400Count;
         const authMethodCounts: Record<string, number> = {};
         for (const ev of recent) {
           const k = ev.authMethod || 'virtual_key';
@@ -668,14 +688,14 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           windowHours: 24,
           totalRequests: recent.length,
           successCount,
-          successRatePct:
-            recent.length > 0 ? Number(((successCount / recent.length) * 100).toFixed(2)) : 100,
-          error5xxCount: recent.filter((e) => e.httpStatus >= 500).length,
-          budgetBlock429Count: recent.filter(
-            (e) => e.httpStatus === 429 || e.budgetAction === 'BLOCK',
-          ).length,
-          policyBlock403Count: recent.filter((e) => e.httpStatus === 403).length,
-          modelArmorBlock400Count: recent.filter((e) => e.httpStatus === 400).length,
+          successRatePct: availabilityPct,
+          availabilityPct,
+          success2xxSharePct,
+          governanceBlocksCount,
+          error5xxCount,
+          budgetBlock429Count,
+          policyBlock403Count,
+          modelArmorBlock400Count,
           downgradeCount: recent.filter((e) => e.budgetAction === 'DOWNGRADE').length,
           p50LatencyMs: computePercentile(latencies, 50),
           p95LatencyMs: computePercentile(latencies, 95),
@@ -795,21 +815,51 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           : cloudTraceProbe.detail,
     });
 
-    const isLocalIdp =
-      idpConfig.activeProvider === 'standalone_local' || idpConfig.activeProvider === 'self_serve';
+    const isStandaloneLocal = idpConfig.activeProvider === 'standalone_local';
+    const isLocalIdp = isStandaloneLocal || idpConfig.activeProvider === 'self_serve';
     const lastSyncMs = idpConfig.lastSyncAt ? Date.parse(idpConfig.lastSyncAt) : Number.NaN;
     const staleThresholdMs = Math.max(idpConfig.syncIntervalMinutes * 3, 120) * 60_000;
-    const idpHealthy = Number.isFinite(lastSyncMs) && Date.now() - lastSyncMs <= staleThresholdMs;
+    const idpSyncFresh = Number.isFinite(lastSyncMs) && Date.now() - lastSyncMs <= staleThresholdMs;
+    const isJitClaimsOnly = idpConfig.lastSyncMode === 'jit_claims_only';
+    const zeroGroupsDiscovered =
+      idpConfig.lastSyncGroupsDiscovered === 0 && !isStandaloneLocal;
+    const offboardSkippedReason = (idpConfig.lastOffboardSkippedReason ?? '').trim();
+
+    const idpDegradedReasons: string[] = [];
+    if (isJitClaimsOnly) {
+      idpDegradedReasons.push('Directory API unavailable (running in jit_claims_only fallback mode)');
+    }
+    if (zeroGroupsDiscovered) {
+      idpDegradedReasons.push('Directory sync discovered 0 groups');
+    }
+    if (offboardSkippedReason) {
+      idpDegradedReasons.push(`Auto-offboarding skipped: ${offboardSkippedReason}`);
+    }
+    if (!isLocalIdp && !idpSyncFresh) {
+      idpDegradedReasons.push(
+        idpConfig.lastSyncAt
+          ? `Last synced ${idpConfig.lastSyncAt} (exceeds ${Math.round(staleThresholdMs / 60_000)}m staleness window)`
+          : 'Enterprise IdP configured but directory sync has not run yet',
+      );
+    }
+
+    const idpStatus: ComponentHealthCheck['status'] =
+      idpDegradedReasons.length > 0
+        ? 'degraded'
+        : isLocalIdp
+          ? 'unconfigured'
+          : 'healthy';
     components.push({
       id: 'idp_sync',
       label: 'IdP Directory Sync',
-      status: isLocalIdp ? 'unconfigured' : idpHealthy ? 'healthy' : 'degraded',
+      status: idpStatus,
       latencyMs: null,
-      detail: isLocalIdp
-        ? `Local directory mode (${idpConfig.activeProvider})`
-        : idpConfig.lastSyncAt
-          ? `Last synced ${idpConfig.lastSyncAt} (interval ${idpConfig.syncIntervalMinutes}m)`
-          : 'Enterprise IdP configured but directory sync has not run yet',
+      detail:
+        idpDegradedReasons.length > 0
+          ? idpDegradedReasons.join('; ')
+          : isLocalIdp
+            ? `Local directory mode (${idpConfig.activeProvider})`
+            : `Last synced ${idpConfig.lastSyncAt} (interval ${idpConfig.syncIntervalMinutes}m)`,
     });
 
     const nowMs = Date.now();
@@ -830,7 +880,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       components.some((c) => c.status === 'degraded' || c.status === 'down') ||
       slo24h.error5xxCount > 0;
 
-    const response: OpsHealthSummaryResponse = {
+    const response: Omit<OpsHealthSummaryResponse, 'slo24h'> & {
+      slo24h: ExtendedGatewaySloSummary;
+    } = {
       generatedAt: new Date().toISOString(),
       overallStatus: criticalDown ? 'down' : anyDegraded ? 'degraded' : 'healthy',
       components,
@@ -859,9 +911,21 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const input = parseOrReply(UpdateOpsSettingsInputSchema, req.body, reply);
     if (!input) return;
     const before = await services.repo.getOpsSettings();
-    const actorEmail = resolveActorEmail(req, 'ops-admin', input.updatedBy);
+    if (
+      input.expectedUpdatedAt &&
+      input.expectedUpdatedAt.trim().length > 0 &&
+      input.expectedUpdatedAt.trim() !== before.updatedAt
+    ) {
+      return reply.code(409).send({
+        code: 'STALE_SETTINGS',
+        error: 'Settings were modified in another tab or panel. Reload and retry.',
+        currentUpdatedAt: before.updatedAt,
+      });
+    }
+    const { expectedUpdatedAt: _expectedUpdatedAt, ...updatePayload } = input;
+    const actorEmail = resolveActorEmail(req, 'ops-admin', updatePayload.updatedBy);
     const updated = await services.repo.upsertOpsSettings({
-      ...input,
+      ...updatePayload,
       updatedBy: actorEmail,
     });
     await services.budgetEngine.syncOpsSettingsToRedis(updated);

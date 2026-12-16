@@ -81,7 +81,7 @@ When a scope reaches 100%, the Gateway returns HTTP 429 with a direct link to `<
 
 ### Alert webhooks, FinOps operating cadence, and Pub/Sub DLQ
 
-Configure Slack webhooks, Microsoft Teams webhooks (with live **Send Test** verification via `POST /api/v1/ops/test-webhook`), default new-user caps, fixed-seat ROI benchmark, FinOps efficiency thresholds (`cacheTargetPct`, `runawayHourlyUsdThreshold`, `runawayHourlyReqThreshold`), org-wide budget reset timezone, and alert email metadata in **Gateway → Guardrails & Settings** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts individually (`POST /api/v1/logs/alerts/:alertId/ack`) or in bulk (`POST /api/v1/logs/alerts/ack-all`).
+Configure Slack webhooks, Microsoft Teams webhooks (with live **Send Test** verification via `POST /api/v1/ops/test-webhook`), default new-user caps, fixed-seat ROI benchmark, FinOps efficiency thresholds (`cacheTargetPct`, `runawayHourlyUsdThreshold`, `runawayHourlyReqThreshold`), org-wide budget reset timezone, client distribution channels, and Tenant Config Export/Import in unified **Settings** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts individually (`POST /api/v1/logs/alerts/:alertId/ack`) or in bulk (`POST /api/v1/logs/alerts/ack-all`). The Developer **Portal** supports both **English (`en`)** and **Thai (`th-TH`)** via the header language switcher.
 
 Recommended FinOps operating cadence inside **Dashboard**:
 
@@ -163,9 +163,15 @@ Cloud Scheduler job `agy-idp-directory-sync-<env>` runs every 15 minutes (`*/15 
 
 In `directory_api_live` mode (Google Cloud Identity or Entra ID), sync creates or updates mapped group members and offboards users removed from all mapped groups (or disabled in Entra) when `autoOffboardEnabled` is true. Virtual keys are deleted immediately (`BOOTSTRAP_ADMIN_EMAIL` is excluded to avoid lockout).
 
-Run a sync manually:
+Run a dry-run preview first (`POST /api/v1/identity/sync?dryRun=true`) to inspect planned creates, updates, and offboards with zero database writes, or trigger a live sync manually:
 
 ```bash
+# Preview planned directory changes with zero mutations (also used by scripts/verify.sh --prod-safe):
+curl -fsS -X POST "${CONTROL_PLANE_URL}/api/v1/identity/sync?dryRun=true" \
+  -H "Authorization: Bearer <TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"dryRun":true}'
+
 gcloud scheduler jobs run "agy-idp-directory-sync-<ENV>" \
   --location="<REGION>" \
   --project="my-gcp-project"
@@ -176,6 +182,8 @@ gcloud run jobs execute "agy-idp-directory-sync-job-<ENV>" \
   --project="my-gcp-project" \
   --wait
 ```
+
+To restrict the automated sync service account strictly to `POST /api/v1/identity/sync` and `GET /api/v1/health` (rather than full `org_admin`), set `oidc_service_account_roles = "agy-idp-sync-sa-<env>@<project>.iam.gserviceaccount.com=directory_sync"` in `environments/<env>/overrides.tfvars` (or `OIDC_SERVICE_ACCOUNT_ROLES` in `deploy.env`).
 
 Inspect structured sync logs (`idp_directory_sync_completed`):
 
@@ -216,7 +224,7 @@ Set `"offboard": false` to suspend the user instead. All active Phase 1 (30d) an
 
 ### Rotating standard platform secrets
 
-Add a new Secret Manager version, then roll a fresh Cloud Run revision (for example, re-run `deploy.sh --skip-build` or update a revision label with `gcloud run services update`) so Cloud Run mounts `latest`:
+Add a new Secret Manager version, then roll a fresh Cloud Run revision so Cloud Run mounts `latest`:
 
 ```bash
 printf '%s' '<NEW_SECRET_VALUE>' | \
@@ -224,25 +232,55 @@ printf '%s' '<NEW_SECRET_VALUE>' | \
     --data-file=- \
     --project="my-gcp-project" \
     --quiet
+
+gcloud run services update "agy-control-plane-<ENV>" \
+  --region="<REGION>" \
+  --project="my-gcp-project" \
+  --update-labels="secret-rev=$(date +%s)"
 ```
 
-- `agy-oidc-client-secret-<env>`: Rotate before Entra ID, Okta, or ThaID OIDC client secret expiry.
-- `agy-session-secret-<env>`: Rotating invalidates all active browser sessions (`agy_session` and `agy_oidc_state`).
-- `agy-self-serve-invite-code-<env>`: Changes the required registration invite code in `local_pilot` mode.
+- `agy-oidc-client-secret-<env>`: Rotate before Entra ID, Okta, or ThaID OIDC client secret expiry (roll `agy-control-plane-<env>`).
+- `agy-session-secret-<env>`: Rotating invalidates all active browser sessions (`agy_session` and `agy_oidc_state`; roll `agy-control-plane-<env>`).
+- `agy-self-serve-invite-code-<env>`: Changes the required registration invite code in `local_pilot` mode (roll `agy-control-plane-<env>`).
 - `agy-bootstrap-admin-password-<env>`: Applies on bootstrap when the admin has no password hash yet.
+- `agy-client-ip-hash-salt-<env>`: HMAC-SHA256 salt mounted as `CLIENT_IP_HASH_SALT` on `agy-litellm-gateway-<env>` for Plane B SOC `client_ip_hash` correlation (roll `agy-litellm-gateway-<env>` after updating).
 - For **`agy-broker-signing-key-<env>`** and **`agy-citizen-id-pepper-<env>`**, follow the dedicated procedures and safety constraints in [Section 4](#rotating-agy-broker-signing-key-env-and-agy-citizen-id-pepper-env).
+
+### Tenant Config Export & Import (Promoting Configs Across Environments)
+
+`org_admin` can export a sanitized JSON snapshot of organizations, business units, teams, org/BU/team budget policies, model catalog pricing, guardrail settings, IdP configuration, group mappings, and partner configs from **Settings → Import / Export** (or via API) — with all secrets, credentials, and user rows stripped:
+
+```bash
+# 1. Export sanitized tenant configuration from pilot or staging:
+curl -fsS "${CONTROL_PLANE_URL}/api/v1/ops/export-config" \
+  -H "Authorization: Bearer <ORG_ADMIN_TOKEN>" \
+  -o tenant-config.json
+
+# 2. Preview creates/updates safely against target environment (?dryRun=true):
+curl -fsS -X POST "${TARGET_CONTROL_PLANE_URL}/api/v1/ops/import-config?dryRun=true" \
+  -H "Authorization: Bearer <TARGET_ORG_ADMIN_TOKEN>" \
+  -H "Content-Type: application/json" \
+  --data-binary @tenant-config.json
+
+# 3. Apply idempotently (re-syncs policies and settings to Redis automatically):
+curl -fsS -X POST "${TARGET_CONTROL_PLANE_URL}/api/v1/ops/import-config" \
+  -H "Authorization: Bearer <TARGET_ORG_ADMIN_TOKEN>" \
+  -H "Content-Type: application/json" \
+  --data-binary @tenant-config.json
+```
 
 ### Re-opening the wizard vs. clean staging DB reset
 
 - **Re-open the 4-Step Setup Wizard without losing data:** Call `POST /api/v1/onboarding/reset` as `org_admin`. This resets only `onboarding_state` back to Step 1 while keeping organizations, teams, users, mappings, policies, and keys intact.
-- **Cleanly reset a staging or pilot database:** Execute `agy-bootstrap-reset-job-<env>`:
+- **Cleanly reset a staging or pilot database:** For production safety, `agy-bootstrap-reset-job-<env>` is **disabled by default in Terraform** (`enable_bootstrap_reset_job = false`). To provision it in a pilot or staging environment, deploy with `--enable-bootstrap-reset-job` (or `enable_bootstrap_reset_job = true` in `environments/<env>/overrides.tfvars`). In production builds (`NODE_ENV=production`), execution also requires explicit `CONFIRM_RESET=<GCP_PROJECT_ID>`:
   ```bash
   gcloud run jobs execute "agy-bootstrap-reset-job-<ENV>" \
     --region="<REGION>" \
     --project="my-gcp-project" \
+    --update-env-vars="CONFIRM_RESET=my-gcp-project" \
     --wait
   ```
-  The job acquires the PostgreSQL bootstrap lock, truncates only `agy_control_plane` tables, scans and deletes only scoped `agy:*` Redis keys (`agy:policy:*`, `agy:spend:*`, `agy:inflight:*`, `agy:alerted:*`, `agy:model:*`, `agy:ops:*`, `agy:alerts:*` — never `FLUSHDB`), and re-runs `SEED_MODE=bootstrap` from `BOOTSTRAP_CONFIG_JSON`. It does not touch the `litellm` database or BigQuery.
+  The job acquires the PostgreSQL bootstrap lock, truncates operational `agy_control_plane` tables while **preserving append-only `admin_audit_events`** (recording a `system.bootstrap_reset` audit entry), deletes only scoped `agy:*` Redis keys (`agy:policy:*`, `agy:spend:*`, `agy:inflight:*`, `agy:alerted:*`, `agy:model:*`, `agy:ops:*`, `agy:alerts:*` — never `FLUSHDB`), and re-runs `SEED_MODE=bootstrap` from `BOOTSTRAP_CONFIG_JSON`. It does not touch the `litellm` database or BigQuery.
 
 ### Model Armor SDP tuning
 
@@ -601,7 +639,7 @@ Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes 
 1. Pull the target release tag from Git and run `make test` locally or in CI.
 2. Deploy with `bash infra/scripts/deploy.sh --config environments/<env>/deploy.env` (Cloud Build compiles all 6 `agy-connect` Go binaries into the Control Plane image, publishes immutable `@sha256` digests, and rolls traffic only after `/api/v1/health` and `/health/readiness` pass).
 3. Database schema migrations in `apps/api/src/db/pgRepository.ts` are idempotent (`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`) and execute automatically on Control Plane startup.
-4. Run `make verify ENV=<env>` to confirm all 8 live gates pass.
+4. Run `make verify ENV=<env>` on pilot/staging (all 8 gates) or `make verify-prod ENV=<env>` (`scripts/verify.sh --prod-safe`) on hardened production deployments where Phase 1 static keys are closed.
 
 ### Cloud SQL backups & point-in-time recovery (PITR)
 
@@ -617,7 +655,7 @@ Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes 
 | Symptom | Likely cause | Fix |
 | :--- | :--- | :--- |
 | Gateway returns `HTTP 401` (`DEVICE_REVOKED` or `TOKEN_REUSE_DETECTED`) | Enrolled device was revoked by admin/user, evicted by `maxDevicesPerUser`, or an older rotated refresh token was replayed | Inspect device status via `GET /api/v1/broker/devices`; re-enroll workstation with `agy-connect login --gateway-url <URL>` (if `TOKEN_REUSE_DETECTED`, investigate potential credential theft first) |
-| Gateway returns `HTTP 401` (`DPOP_IAT_OUT_OF_RANGE` or `DPOP_REPLAY`) | Workstation clock drifted more than `±120s` from UTC, or a DPoP proof `jti` was replayed within 180s | Sync workstation NTP time (`sntp` / `w32tm /resync` / `timedatectl`); retry request |
+| Gateway returns `HTTP 401` (`DPOP_IAT_OUT_OF_RANGE` or `DPOP_REPLAY`) | Workstation clock drifted more than `±120s` from UTC, or a DPoP proof `jti` was replayed within 180s | Run `agy-connect doctor` to measure clock skew, sync workstation NTP time (`sntp` / `w32tm /resync` / `timedatectl`), and retry |
 | Gateway returns `HTTP 401` (virtual key) | Missing `Authorization: Bearer sk-...` header, expired key, Phase 1 keys closed, or revoked user key | Check user status in **Access → Identity & SSO** and Phase 1 toggle in **Gateway → Guardrails & Settings → Workstation Auth & MDM**; switch to `agy-connect` broker or mTLS |
 | `/setup/install.sh` or `install.ps1` returns `HTTP 403` (`PIPE_TO_SHELL_DISABLED`) | Pipe-to-shell scripts are disabled by default (`allowPipeToShellInstallers: false`) | Use the Antigravity IDE extension (`extension.vsix` / Open VSX) or signed OS installer (`GET /setup/manifest`), or opt in explicitly under **Gateway → Operations → Client Distribution Channels** for internal technical pilots |
 | `agy-connect enroll-uri` fails with `rejected by pinned broker host policy` | Deep link targeted a host outside compile-time `PinnedBrokerHosts` (or a phishing link) | Verify the portal domain matches your agency's official host; if migrating domains, rebuild client installers with the updated `pinned_broker_hosts` input in `.github/workflows/release-client.yml` |
@@ -634,7 +672,7 @@ Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes 
 | Gateway returns `HTTP 429` | One of the 5 budget scopes hit 100%, or Vertex AI upstream quota is exhausted | Read `triggered_scope` in the response; approve a top-up (`POST /api/v1/topups/:id/decide`) or issue an emergency override; check Vertex AI quotas if budgets have headroom |
 | Gateway or `/api/v1/health` returns `HTTP 503` | Fail-closed breaker tripped: Memorystore unreachable (`BUDGET_FAIL_OPEN=false`), policies unsynced, Cloud SQL unreachable, or Model Armor timeout (`MODEL_ARMOR_FAIL_ON_ERROR=true`) | Check `GET /api/v1/health` (`dbConnected`, `redisConnected`, `policiesSynced`); verify Memorystore health, PSA peering, `agy-redis-auth-<env>`, and Model Armor SA DLP roles |
 | Dashboard shows `NOT_CONFIGURED` or empty charts | `BQ_BILLING_EXPORT_TABLE` unset, BigQuery streaming buffer lag (5 to 30s), or missing `roles/bigquery.dataViewer` on cross-project billing dataset | Check `GET /api/v1/ops/capabilities`; set the billing table in Step 2 or **Gateway → Guardrails & Settings → Telemetry & Alerts** and grant `roles/bigquery.dataViewer` to `agy-control-plane-sa-<env>` |
-| `admin_settings.json` ignored or `agy` opens Google login | File mode `0600` (from `sudo cp`) instead of `0644`, missing Windows `Users:(R)` ACL, nonexistent `caCertPath` on `*.run.app`, `agy-connect` service stopped, or missing JetBrains/Zed IDE env vars | Check `agy-connect status`; reinstall with `sudo install -m 0644` (Unix) or `icacls` (Windows); drop `caCertPath` for public Cloud Run URLs; set `AGY_LLM_GATEWAY_*` inside JetBrains/Zed Agent Server settings |
+| `admin_settings.json` ignored or `agy` opens Google login | File mode `0600` (from `sudo cp`) instead of `0644`, missing Windows `Users:(R)` ACL, nonexistent `caCertPath` on `*.run.app`, `agy-connect` service stopped, or missing JetBrains/Zed IDE env vars | Run `agy-connect doctor` (or `agy-connect status`); reinstall with `sudo install -m 0644` (Unix) or `icacls` (Windows); drop `caCertPath` for public Cloud Run URLs; set `AGY_LLM_GATEWAY_*` inside JetBrains/Zed Agent Server settings |
 | SSE streams disconnect mid-turn | Corporate egress proxy buffering or timeout shorter than `3600s` | Confirm `timeout = 3600s` on `agy-litellm-gateway-<env>` and disable response buffering on corporate egress proxies; stale inflight ZSET reservations expire after 3600s |
 
 ## Related Guides

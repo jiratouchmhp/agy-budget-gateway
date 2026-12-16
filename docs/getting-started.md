@@ -56,14 +56,16 @@ For a first deployment, run the interactive wizard:
 
 1. Environment name (`pilot`, `staging`, or `prod`).
 2. Target GCP project ID and primary region.
-3. Control Plane auth mode (`gcp_identity`, `oidc_sso`, or `local_pilot`) and provider settings.
+3. Control Plane auth mode (`gcp_identity`, `oidc_sso`, or `local_pilot`) and provider settings (in `oidc_sso` mode, you can optionally enter `OIDC_CLIENT_SECRET_INITIAL` at a silent prompt to seed Secret Manager without writing the secret to `deploy.env`).
 4. Sizing profile (`pilot` or `ha_prod`) and ingress mode (`multi_device` or `internal_vpc`).
 5. Organization display name and monthly USD budget cap.
 
 The wizard writes two gitignored files under `environments/<env>/`:
 
-- `environments/<env>/deploy.env`: Shell variables consumed by `make deploy`, `make verify`, and `make destroy` (including `MODEL_ARMOR_LOCATION`, auto-mapped to the nearest supported regional endpoint for APAC regions such as `australia-southeast1` -> `australia-southeast2` or `asia-southeast2`/`asia-east1`/`asia-east2` -> `asia-southeast1`; override with `--model-armor-location`).
-- `environments/<env>/bootstrap.json`: Declarative Day-0 organization, team, budget, IdP, and group-mapping config built from the matching template in `config/templates/`.
+- `environments/<env>/deploy.env`: Shell variables consumed by `make deploy`, `make verify`, `make verify-prod`, and `make destroy` (including `MODEL_ARMOR_LOCATION`, auto-mapped to the nearest supported regional endpoint for APAC regions such as `australia-southeast1` -> `australia-southeast2` or `asia-southeast2`/`asia-east1`/`asia-east2` -> `asia-southeast1`; override with `--model-armor-location`, plus `LITELLM_BASE_IMAGE` digest pinning notes).
+- `environments/<env>/bootstrap.json`: Declarative Day-0 organization, team, budget, and IdP config built from the matching template in `config/templates/` (`roleMappings` starts empty `[]` so placeholder group names never go live unintentionally).
+
+To pass persistent custom Terraform variables (such as `enable_gateway_mtls`, `vpc_cidr`, `enable_monitoring_alerts`, or `oidc_service_account_roles`) without risking overwrites on redeploy, place them in `environments/<env>/overrides.tfvars`. Both `deploy.sh` and `destroy.sh` load `generated.auto.tfvars` followed by `overrides.tfvars` automatically.
 
 `.gitignore` excludes `environments/*` (keeping only `environments/example.env`) so real project IDs, customer IDs, and domain names stay out of Git.
 
@@ -107,12 +109,19 @@ Edit `environments/pilot/deploy.env` to set `PROJECT_ID`, `REGION`, `ENV_NAME`, 
 
 Teams using Terraform Cloud, Atlantis, or custom CI can skip `deploy.sh` and drive Terraform directly:
 
-1. Configure a versioned GCS backend under `infra/terraform/` (copy [infra/terraform/backend.tf.example](../infra/terraform/backend.tf.example) to `infra/terraform/backend.tf`) so state stays off local disk.
-2. Run `GCP_PROJECT_ID=my-gcp-project GCP_REGION=us-central1 ENV_NAME=prod bash infra/scripts/bootstrap_gcp.sh` once to enable APIs, create the Artifact Registry repo, configure Cloud DLP and Model Armor templates (auto-mapping `MODEL_ARMOR_LOCATION` when needed), and seed the 7 Secret Manager versions.
-3. Build and push both images with Cloud Build (`./gateway` for the Gateway; repo root `.` with `-f apps/api/Dockerfile` for the Control Plane) and pin their `@sha256:` digests. `bootstrap_gcp.sh` prints the exact `gcloud builds submit` commands.
-4. Copy `infra/terraform/terraform.tfvars.example` to `infra/terraform/terraform.tfvars`, fill in your values, run `terraform init`, import the 7 pre-seeded secret shells (`module.security.google_secret_manager_secret.secrets["<name>"]`), and run `terraform plan` and `terraform apply`.
+1. Configure a versioned GCS backend under `infra/terraform/` (copy [infra/terraform/backend.tf.example](../infra/terraform/backend.tf.example) to `infra/terraform/backend.tf`) and isolate each environment with `-backend-config="prefix=agy/<PROJECT_ID>/<ENV>"` (or `terraform workspace select -or-create <ENV>` for local state).
+2. Run `GCP_PROJECT_ID=my-gcp-project GCP_REGION=us-central1 ENV_NAME=prod bash infra/scripts/bootstrap_gcp.sh` once to enable APIs, create the Artifact Registry repo, configure Cloud DLP and Model Armor templates (auto-mapping `MODEL_ARMOR_LOCATION` when needed), and seed all **10** Secret Manager secret versions (`agy-litellm-master-key`, `agy-litellm-salt-key`, `agy-pg-password`, `agy-oidc-client-secret`, `agy-session-secret`, `agy-bootstrap-admin-password`, `agy-self-serve-invite-code`, `agy-broker-signing-key`, `agy-citizen-id-pepper`, and `agy-client-ip-hash-salt`).
+3. For production builds, resolve and pin an immutable `linux/amd64` LiteLLM base digest (`crane digest --platform=linux/amd64 ghcr.io/berriai/litellm:main-stable`), build and push both images with Cloud Build (`./gateway` for the Gateway; repo root `.` with `-f apps/api/Dockerfile` for the Control Plane), and pin their `@sha256:` digests. `bootstrap_gcp.sh` prints the exact `gcloud builds submit` commands.
+4. Create `environments/<env>/overrides.tfvars` (copied from `infra/terraform/terraform.tfvars.example`), initialize the environment prefix/workspace, import all **10** pre-seeded secret shells (`module.security.google_secret_manager_secret.secrets["<name>"]`), and run `terraform plan` and `terraform apply` with `-var-file`.
+5. After replacing the placeholder `agy-oidc-client-secret-<env>` version in Secret Manager for `oidc_sso`, roll a fresh Control Plane revision so Cloud Run mounts `latest`:
+   ```bash
+   gcloud run services update "agy-control-plane-<ENV>" \
+     --region="<REGION>" \
+     --project="my-gcp-project" \
+     --update-labels="secret-rev=$(date +%s)"
+   ```
 
-Never commit `infra/terraform/terraform.tfvars`, `*.tfstate*`, or `.terraform/`.
+Never commit `environments/<env>/*`, `infra/terraform/terraform.tfvars`, `*.tfstate*`, or `.terraform/`.
 
 ## Starting Configuration Reference
 
@@ -124,7 +133,7 @@ Production deployments default to `SEED_MODE=bootstrap`. On first startup (when 
 - `businessUnits`: Business units (`buId`, `name`, `costCenter`, `monthlyUsdLimit`), each containing one or more `teams` (`teamId`, `name`, `managerEmail`, `monthlyUsdLimit`). Any `admin@example.com` placeholder manager email is replaced with `ADMIN_USER_EMAIL`.
 - `defaultUserPolicy`: Default per-user caps (`monthlyUsdLimit`, `dailyUsdLimit`) and progressive thresholds (`alertPct1`, `alertPct2`, `downgradePct`, `hardStopPct` in non-decreasing order). Applied to new users provisioned by IdP sync or OIDC login.
 - `idp`: Day-1 identity defaults merged with environment variables (`activeProvider`, provider-specific fields such as `gcpDomain`/`gcpCustomerId`/`gcpClientId`, `entraTenantId`/`entraClientId`/`entraIssuerUrl`, or `oidcIssuerUrl`/`oidcClientId`/`oidcGroupsClaim`, plus `unmappedUserPolicy`, `defaultTeamId`, `allowLocalSelfRegistration`, and `autoOffboardEnabled`).
-- `roleMappings`: Starter IdP group rules (`idpProvider`, `idpGroupId`, `idpGroupName`, `teamId`, `assignedRole`, `priority` from `1` to `1000`). When a user belongs to multiple groups, the lowest integer `priority` wins.
+- `roleMappings`: Optional starter IdP group rules (`idpProvider`, `idpGroupId`, `idpGroupName`, `teamId`, `assignedRole`, `priority` from `1` to `1000`). Tracked templates under `config/templates/*.json` default to `[]` so placeholder group names never go live unintentionally; add real group IDs here or in Setup Wizard Step 3. When a user belongs to multiple groups, the lowest integer `priority` wins.
 - `initialAdmins`: Optional pre-provisioned admins (`email`, optional `displayName`, `teamId`, `role`, `monthlyUsdLimit`, `dailyUsdLimit`). `ADMIN_USER_EMAIL` is also bootstrapped as an active `org_admin`.
 
 Example `environments/pilot/bootstrap.json` for Google Cloud Identity:
@@ -204,9 +213,9 @@ make deploy ENV=pilot
 
 1. Verifies the target project and billing link (or creates a project when `--create-project` is passed).
 2. Merges `DATA_READ` and `DATA_WRITE` audit logs for `aiplatform.googleapis.com` without overwriting existing IAM bindings.
-3. Runs `infra/scripts/bootstrap_gcp.sh` to enable 22 GCP APIs, create Artifact Registry `agy-governance`, configure regional Cloud DLP and Model Armor templates, and seed the 7 Secret Manager versions.
-4. Builds both container images remotely in Cloud Build using a dedicated builder service account (`agy-cloudbuild-sa-<env>`) and pins their `@sha256:` digests.
-5. Writes `infra/terraform/terraform.tfvars`, imports the 7 pre-seeded secrets and any existing Cloud KMS keyring and key, and runs `terraform plan` and `terraform apply`.
+3. Runs `infra/scripts/bootstrap_gcp.sh` to enable 22 GCP APIs, create Artifact Registry `agy-governance`, configure regional Cloud DLP and Model Armor templates, and seed all **10** Secret Manager secret versions.
+4. Builds both container images remotely in Cloud Build using a dedicated builder service account (`agy-cloudbuild-sa-<env>`) and pins their `@sha256:` digests. (Set `LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<digest>"` and optionally `REQUIRE_PINNED_LITELLM_DIGEST="true"` for reproducible `ha_prod` builds.)
+5. Writes generated variables to `environments/<env>/generated.auto.tfvars` (and loads `environments/<env>/overrides.tfvars` if present — never overwriting `infra/terraform/terraform.tfvars`), isolates Terraform state via `terraform workspace select -or-create <env>` (or GCS prefix `agy/<PROJECT_ID>/<ENV>` when `backend "gcs"` is configured), aborts if existing state targets a different `project_id`, imports all **10** pre-seeded secrets, any existing Cloud KMS keyring/key, and `ag_finops.tool_usage_events` (if pre-existing), and runs `terraform plan` and `terraform apply`.
 
 For configuration-only updates (such as changing `IAP_MEMBERS`, `BQ_BILLING_EXPORT_TABLE`, or `BOOTSTRAP_CONFIG`), pass `--skip-build` to reuse existing image digests:
 
@@ -214,28 +223,38 @@ For configuration-only updates (such as changing `IAP_MEMBERS`, `BQ_BILLING_EXPO
 bash infra/scripts/deploy.sh --config environments/pilot/deploy.env --skip-build --yes
 ```
 
-On completion, `deploy.sh` prints your `Admin Console URL`, `Gateway Endpoint URL`, `Control Plane SA`, and next steps for your selected auth mode.
+On completion, `deploy.sh` prints your `Admin Console URL`, `Gateway Endpoint URL`, `Control Plane SA`, and next steps for your selected auth mode (including the Control Plane revision roll command after uploading an `oidc_sso` client secret).
 
 ### Verify
 
-Run the live 8-gate end-to-end check against the deployed Cloud Run endpoints:
+Run the live 8-gate end-to-end check against a pilot deployment:
 
 ```bash
 make verify ENV=pilot
 ```
 
-`make verify` invokes `bash scripts/verify.sh --config environments/pilot/deploy.env` and checks:
+For hardened production deployments where Phase 1 static keys are closed (or whenever you want a strictly read-only check with zero canary users, key minting, or budget mutations), use `--prod-safe`:
 
-1. Unauthenticated requests are blocked on the Control Plane (IAP redirect/401/403, or HTTP 401 on protected APIs) and Gateway (HTTP 401).
-2. Control Plane reports healthy PostgreSQL, Redis, and remote LiteLLM, with `seedMode=bootstrap`, `telemetrySource=bigquery`, zero mock rows, and the 11-model catalog.
+```bash
+make verify-prod ENV=prod
+# equivalent:
+bash scripts/verify.sh --config environments/prod/deploy.env --prod-safe
+```
+
+`--prod-safe` runs **Gates 1, 2, 3, 7, and 8** read-only (verifying edge auth, Gateway `/ui` HTTP 404 lockdown, Control Plane security headers, live Vertex AI probe, BigQuery telemetry freshness, and `POST /api/v1/identity/sync?dryRun=true`) and skips Gates 4–6.
+
+Full 8-gate `make verify` checks:
+
+1. Unauthenticated requests are blocked on the Control Plane (IAP redirect/401/403, or HTTP 401 on protected APIs) and Gateway (HTTP 401), and LiteLLM's built-in `/ui` returns HTTP `404` (`DISABLE_ADMIN_UI=true`).
+2. Control Plane reports healthy PostgreSQL, Redis, and remote LiteLLM, emits strict browser security headers (`CSP`, `HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`), and reports `seedMode=bootstrap`, `telemetrySource=bigquery`, zero mock rows, and the 11-model catalog.
 3. Live Vertex AI probe via `POST /api/v1/models/gemini-4-hydrogen/test` returns HTTP 200 in `live_gateway` mode.
-4. Ephemeral virtual key minting, direct HTTPS Gateway inference, and `agy` CLI (when installed) return `GATEWAY_VERIFY_OK`.
-5. Setting a 90% cap triggers `X-AGY-Budget-Action: downgraded` (`gemini-4-neon` to `gemini-4-hydrogen`); setting a 100% cap returns HTTP 429 with a `/?mode=portal&action=topup` link; approving a top-up clears the block.
-6. Model Armor inline SDP masks a synthetic SSN (`123-45-6780`) in a streaming SSE turn with zero raw leak.
-7. Live BigQuery FinOps/SOC telemetry and `GET /api/v1/logs/traces/:traceId` return `source=bigquery` and a Cloud Trace Explorer URL.
-8. Cloud Run Job `agy-idp-directory-sync-job-<env>` exits `0` (or `POST /api/v1/onboarding/sync-idp-users` succeeds when no sync job exists), and temporary verification users and keys are cleaned up.
+4. *(Skipped in `--prod-safe`)* Ephemeral virtual key minting, direct HTTPS Gateway inference, and `agy` CLI (when installed) return `GATEWAY_VERIFY_OK`.
+5. *(Skipped in `--prod-safe`)* Setting a 90% cap triggers `X-AGY-Budget-Action: downgraded` (`gemini-4-neon` to `gemini-4-hydrogen`); setting a 100% cap returns HTTP 429 with a `/?mode=portal&action=topup` link; approving a top-up clears the block.
+6. *(Skipped in `--prod-safe`)* Model Armor inline SDP masks a synthetic SSN (`123-45-6780`) in a streaming SSE turn with zero raw leak.
+7. Live BigQuery FinOps/SOC telemetry freshness, `/api/v1/analytics/tools`, `/api/v1/logs/tools`, and `GET /api/v1/logs/traces/:traceId` return live rows and valid Cloud Trace / Cloud Logging Explorer URLs.
+8. In full mode: Cloud Run Job `agy-idp-directory-sync-job-<env>` exits `0` (or `POST /api/v1/onboarding/sync-idp-users` succeeds when no sync job exists), and temporary verification users and keys are cleaned up. In `--prod-safe` mode: `POST /api/v1/identity/sync?dryRun=true` returns HTTP 200 with zero mutations.
 
-Pass `--skip-scheduler` to `scripts/verify.sh` to skip the IdP Sync Job during quick smoke runs.
+Pass `--skip-scheduler` to `scripts/verify.sh` to skip the IdP Sync Job during quick pilot smoke runs.
 
 ### Tear down safely
 
@@ -243,11 +262,11 @@ Pass `--skip-scheduler` to `scripts/verify.sh` to skip the IdP Sync Job during q
 make destroy ENV=pilot
 ```
 
-`make destroy` invokes `bash infra/scripts/destroy.sh --config environments/pilot/deploy.env`. It verifies that `PROJECT_ID` and `ENV_NAME` match `infra/terraform/terraform.tfvars`, destroys only Terraform-managed `agy-*` resources, removes lingering `agy-*` firewall rules, and preserves the GCP project.
+`make destroy` invokes `bash infra/scripts/destroy.sh --config environments/pilot/deploy.env`. It loads `environments/<env>/generated.auto.tfvars` (plus `overrides.tfvars` if present), selects the isolated workspace or GCS state prefix (`agy/<PROJECT_ID>/<ENV>`), verifies that `PROJECT_ID` and `ENV_NAME` match both the var-files and active Terraform state before destroying anything, destroys only Terraform-managed `agy-*` resources, removes lingering `agy-*` firewall rules, and preserves the GCP project.
 
 Keep three caveats in mind before tearing down or redeploying into the same project:
 
-- **Production deletion protection:** `SIZING=ha_prod` sets `pg_deletion_protection = true`. Change it to `false` in `infra/terraform/terraform.tfvars` and apply before running `make destroy`.
+- **Production deletion protection:** `SIZING=ha_prod` sets `pg_deletion_protection = true`. Set `pg_deletion_protection = false` in `environments/<env>/overrides.tfvars` and apply before running `make destroy`.
 - **Cloud SQL 7-day name hold:** GCP reserves deleted Cloud SQL instance names (`agy-budget-pg-<env>`) for up to 7 days. Pick a new `ENV_NAME` (for example, `pilot2`) if you redeploy immediately in the same project.
 - **Cloud KMS keyrings persist:** GCP never deletes KMS keyrings (`agy-governance-kr-<env>`). `deploy.sh` detects and imports existing keyrings and keys automatically on redeploy.
 

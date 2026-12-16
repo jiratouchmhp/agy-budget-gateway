@@ -599,6 +599,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       });
     }
 
+    const scopedActiveIds = new Set(scopedActiveUsers.map((u) => u.userId));
     const userSpendMap = new Map<string, { usd: number; modelUsd: Map<string, number> }>();
     const curScopeDriverMap = new Map<string, { label: string; subtitle?: string | null; usd: number }>();
     const prevScopeDriverMap = new Map<string, number>();
@@ -682,7 +683,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         d.outputCostUsd += calc.outputCostUsd;
         d.thinkingCostUsd += calc.thinkingCostUsd;
         d.requests += b.requestCount;
-        if (b.userId) d.users.add(b.userId);
+        if (b.userId && scopedActiveIds.has(b.userId)) d.users.add(b.userId);
       }
 
       if (b.userId) {
@@ -902,7 +903,6 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     });
 
     // Pareto Concentration & Top Outlier Users
-    const scopedActiveIds = new Set(scopedActiveUsers.map((u) => u.userId));
     const activeUserSpends: number[] = [];
     for (const [uid, uAgg] of userSpendMap.entries()) {
       if (scopedActiveIds.has(uid) && uAgg.usd > 0) {
@@ -1204,23 +1204,35 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       ),
     );
 
-    let scopeType: 'org' | 'bu' = query.scopeType ?? 'org';
+    let scopeType: 'org' | 'bu' | 'team' = query.scopeType ?? 'org';
     let scopeId = query.scopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
-    if (authUser?.role === 'bu_admin') {
-      scopeType = 'bu';
-      scopeId = authUser.buId;
-    } else if (authUser?.role === 'team_manager') {
-      scopeType = 'bu';
-      scopeId = authUser.buId;
+    if (authUser?.role === 'team_manager') {
+      scopeType = 'team';
+      scopeId = authUser.teamId;
+    } else if (authUser?.role === 'bu_admin') {
+      if (scopeType === 'team' && teamById.get(scopeId)?.buId === authUser.buId) {
+        scopeType = 'team';
+      } else {
+        scopeType = 'bu';
+        scopeId = authUser.buId;
+      }
     }
 
     const visibleBus =
       scopeType === 'bu'
         ? (primaryOrg?.businessUnits.filter((b) => b.buId === scopeId) ?? [])
-        : (primaryOrg?.businessUnits ?? []);
+        : scopeType === 'team'
+          ? (primaryOrg?.businessUnits.filter((b) =>
+              b.teams.some((t) => t.teamId === scopeId),
+            ) ?? [])
+          : (primaryOrg?.businessUnits ?? []);
 
     const scopedUsers = allActiveOrgUsers.filter((u) =>
-      scopeType === 'bu' ? u.buId === scopeId : true,
+      scopeType === 'team'
+        ? u.teamId === scopeId
+        : scopeType === 'bu'
+          ? u.buId === scopeId
+          : true,
     );
 
     const unified = await fetchUnifiedTelemetry({
@@ -1236,11 +1248,19 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       filter: {
         orgId: scopeType === 'org' ? scopeId : undefined,
         buId: scopeType === 'bu' ? scopeId : undefined,
+        teamId: scopeType === 'team' ? scopeId : undefined,
       },
       providerFilter: query.provider,
       allowOrgWideLitellm: false,
       now,
     });
+
+    const scopedActiveBuckets =
+      scopeType === 'team'
+        ? unified.activeBuckets.filter((b) => b.teamId === scopeId)
+        : scopeType === 'bu'
+          ? unified.activeBuckets.filter((b) => b.buId === scopeId)
+          : unified.activeBuckets;
 
     const buSpend = new Map<
       string,
@@ -1251,11 +1271,34 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         activeUsers: Set<string>;
       }
     >();
+    const teamSpend = new Map<
+      string,
+      {
+        usd: number;
+        cacheSaved: number;
+        dgSaved: number;
+        activeUsers: Set<string>;
+      }
+    >();
     let unallocatedDirectVertexUsd = 0;
 
-    for (const b of unified.activeBuckets) {
+    for (const b of scopedActiveBuckets) {
       if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
       const calc = computeBucketUsdBreakdown(b, catalogById);
+      if (scopeType === 'team') {
+        const prevT = teamSpend.get(b.teamId) ?? {
+          usd: 0,
+          cacheSaved: 0,
+          dgSaved: 0,
+          activeUsers: new Set(),
+        };
+        prevT.usd += calc.totalUsd;
+        prevT.cacheSaved += calc.cacheSavingsUsd;
+        prevT.dgSaved += calc.downgradeSavingsUsd;
+        if (b.userId) prevT.activeUsers.add(b.userId);
+        teamSpend.set(b.teamId, prevT);
+        continue;
+      }
       if (!buById.has(b.buId)) {
         unallocatedDirectVertexUsd += calc.totalUsd;
         continue;
@@ -1274,6 +1317,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     }
 
     const provByBu = new Map<string, Set<string>>();
+    const provByTeam = new Map<string, Set<string>>();
     for (const u of scopedUsers) {
       let s = provByBu.get(u.buId);
       if (!s) {
@@ -1281,6 +1325,12 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         provByBu.set(u.buId, s);
       }
       s.add(u.userId);
+      let ts = provByTeam.get(u.teamId);
+      if (!ts) {
+        ts = new Set();
+        provByTeam.set(u.teamId, ts);
+      }
+      ts.add(u.userId);
     }
 
     const daysInWindow = Math.max(1, dayKeys.length);
@@ -1290,7 +1340,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         : Math.min(1, daysInWindow / 30);
     const seatBenchmark = opsSettings.seatBenchmarkUsdPerUser ?? 30;
 
-    // Group BUs by Cost Center
+    // Group BUs (or single Team when team-clamped) by Cost Center
     const ccGroups = new Map<
       string,
       {
@@ -1308,41 +1358,70 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       }
     >();
 
-    for (const bu of visibleBus) {
-      const cc = (bu.costCenter ?? '').trim() || 'UNASSIGNED';
-      const provSet = provByBu.get(bu.buId) ?? new Set();
-      const sp = buSpend.get(bu.buId);
-      let actCount = 0;
-      if (sp) {
-        for (const uid of sp.activeUsers) {
-          if (provSet.has(uid)) actCount += 1;
+    if (scopeType === 'team') {
+      const targetTeam = teamById.get(scopeId);
+      const parentBu = targetTeam ? buById.get(targetTeam.buId) : undefined;
+      if (targetTeam) {
+        const cc = (parentBu?.costCenter ?? '').trim() || 'UNASSIGNED';
+        const provSet = provByTeam.get(targetTeam.teamId) ?? new Set();
+        const sp = teamSpend.get(targetTeam.teamId);
+        let actCount = 0;
+        if (sp) {
+          for (const uid of sp.activeUsers) {
+            if (provSet.has(uid)) actCount += 1;
+          }
         }
+        ccGroups.set(cc, {
+          buIds: [targetTeam.buId],
+          buNames: [targetTeam.name],
+          provisionedUsers: provSet.size,
+          activeUsers: actCount,
+          allocatedBudgetUsd: targetTeam.baseLimitUsd,
+          topUpsGrantedUsd: targetTeam.activeTopupUsd,
+          effectiveBudgetUsd: targetTeam.effectiveLimitUsd,
+          actualSpendUsd: sp?.usd ?? 0,
+          cacheSavingsUsd: sp?.cacheSaved ?? 0,
+          downgradeSavingsUsd: sp?.dgSaved ?? 0,
+          hasUncapped: Boolean(targetTeam.policy.monthlyUncapped),
+        });
       }
-      const prev = ccGroups.get(cc) ?? {
-        buIds: [],
-        buNames: [],
-        provisionedUsers: 0,
-        activeUsers: 0,
-        allocatedBudgetUsd: 0,
-        topUpsGrantedUsd: 0,
-        effectiveBudgetUsd: 0,
-        actualSpendUsd: 0,
-        cacheSavingsUsd: 0,
-        downgradeSavingsUsd: 0,
-        hasUncapped: false,
-      };
-      prev.buIds.push(bu.buId);
-      prev.buNames.push(bu.name);
-      prev.provisionedUsers += provSet.size;
-      prev.activeUsers += actCount;
-      prev.allocatedBudgetUsd += bu.baseLimitUsd;
-      prev.topUpsGrantedUsd += bu.activeTopupUsd;
-      prev.effectiveBudgetUsd += bu.effectiveLimitUsd;
-      prev.actualSpendUsd += sp?.usd ?? 0;
-      prev.cacheSavingsUsd += sp?.cacheSaved ?? 0;
-      prev.downgradeSavingsUsd += sp?.dgSaved ?? 0;
-      if (bu.policy.monthlyUncapped) prev.hasUncapped = true;
-      ccGroups.set(cc, prev);
+    } else {
+      for (const bu of visibleBus) {
+        const cc = (bu.costCenter ?? '').trim() || 'UNASSIGNED';
+        const provSet = provByBu.get(bu.buId) ?? new Set();
+        const sp = buSpend.get(bu.buId);
+        let actCount = 0;
+        if (sp) {
+          for (const uid of sp.activeUsers) {
+            if (provSet.has(uid)) actCount += 1;
+          }
+        }
+        const prev = ccGroups.get(cc) ?? {
+          buIds: [],
+          buNames: [],
+          provisionedUsers: 0,
+          activeUsers: 0,
+          allocatedBudgetUsd: 0,
+          topUpsGrantedUsd: 0,
+          effectiveBudgetUsd: 0,
+          actualSpendUsd: 0,
+          cacheSavingsUsd: 0,
+          downgradeSavingsUsd: 0,
+          hasUncapped: false,
+        };
+        prev.buIds.push(bu.buId);
+        prev.buNames.push(bu.name);
+        prev.provisionedUsers += provSet.size;
+        prev.activeUsers += actCount;
+        prev.allocatedBudgetUsd += bu.baseLimitUsd;
+        prev.topUpsGrantedUsd += bu.activeTopupUsd;
+        prev.effectiveBudgetUsd += bu.effectiveLimitUsd;
+        prev.actualSpendUsd += sp?.usd ?? 0;
+        prev.cacheSavingsUsd += sp?.cacheSaved ?? 0;
+        prev.downgradeSavingsUsd += sp?.dgSaved ?? 0;
+        if (bu.policy.monthlyUncapped) prev.hasUncapped = true;
+        ccGroups.set(cc, prev);
+      }
     }
 
     let totalAllocated = 0;
@@ -1413,7 +1492,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       Array.from(teamById.entries()).map(([id, t]) => [id, { name: t.name }]),
     );
     const allFocusRows = buildFocus12RecordsFromBuckets({
-      buckets: unified.activeBuckets,
+      buckets: scopedActiveBuckets,
       rangeStartDate,
       rangeEndDate,
       billingPeriodStart,
@@ -1436,9 +1515,11 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         scopeType,
         scopeId,
         scopeName:
-          scopeType === 'bu'
-            ? (buById.get(scopeId)?.name ?? scopeId)
-            : (primaryOrg?.name ?? 'Enterprise Organization'),
+          scopeType === 'team'
+            ? (teamById.get(scopeId)?.name ?? scopeId)
+            : scopeType === 'bu'
+              ? (buById.get(scopeId)?.name ?? scopeId)
+              : (primaryOrg?.name ?? 'Enterprise Organization'),
       },
       summary: {
         totalAllocatedBudgetUsd: Number(totalAllocated.toFixed(2)),
@@ -1497,17 +1578,36 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       ),
     );
 
-    let scopeType: 'org' | 'bu' = query.scopeType ?? 'org';
+    const teamBuById = new Map(
+      tree.organizations.flatMap((o) =>
+        o.businessUnits.flatMap((b) => b.teams.map((t) => [t.teamId, t.buId] as const)),
+      ),
+    );
+
+    let scopeType: 'org' | 'bu' | 'team' = query.scopeType ?? 'org';
     let scopeId = query.scopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
-    if (authUser?.role === 'bu_admin' || authUser?.role === 'team_manager') {
-      scopeType = 'bu';
-      scopeId = authUser.buId;
+    if (authUser?.role === 'team_manager') {
+      scopeType = 'team';
+      scopeId = authUser.teamId;
+    } else if (authUser?.role === 'bu_admin') {
+      if (scopeType === 'team' && teamBuById.get(scopeId) === authUser.buId) {
+        scopeType = 'team';
+      } else {
+        scopeType = 'bu';
+        scopeId = authUser.buId;
+      }
     }
 
     const unified = await fetchUnifiedTelemetry({
       services,
       opsSettings,
-      users: allUsers.filter((u) => (scopeType === 'bu' ? u.buId === scopeId : true)),
+      users: allUsers.filter((u) =>
+        scopeType === 'team'
+          ? u.teamId === scopeId
+          : scopeType === 'bu'
+            ? u.buId === scopeId
+            : true,
+      ),
       catalog,
       primaryOrgId: primaryOrg?.orgId ?? 'org-enterprise',
       source: query.source,
@@ -1517,14 +1617,22 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       filter: {
         orgId: scopeType === 'org' ? scopeId : undefined,
         buId: scopeType === 'bu' ? scopeId : undefined,
+        teamId: scopeType === 'team' ? scopeId : undefined,
       },
       providerFilter: query.provider,
       allowOrgWideLitellm: false,
       now,
     });
 
+    const scopedFocusBuckets =
+      scopeType === 'team'
+        ? unified.activeBuckets.filter((b) => b.teamId === scopeId)
+        : scopeType === 'bu'
+          ? unified.activeBuckets.filter((b) => b.buId === scopeId)
+          : unified.activeBuckets;
+
     const records = buildFocus12RecordsFromBuckets({
-      buckets: unified.activeBuckets,
+      buckets: scopedFocusBuckets,
       rangeStartDate,
       rangeEndDate,
       billingPeriodStart,
@@ -1538,6 +1646,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
 
     const csv = buildFocus12Csv(records);
     const periodSlug = query.month || query.range;
+    await recordAdminAudit(services, req, {
+      action: 'logs.export',
+      targetType: 'focus_csv',
+      targetId: `${scopeType}:${scopeId}`,
+      summary: `Exported FOCUS 1.2 CSV (${scopeType}:${scopeId}, ${records.length} rows)`,
+      after: { scopeType, scopeId, rows: records.length, periodSlug },
+    });
     return reply
       .header('Content-Type', 'text/csv; charset=utf-8')
       .header(
@@ -1552,7 +1667,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
   // -------------------------------------------------------------------------
   async function buildDigestPayload(params: {
     authUser: ReturnType<typeof getAuthenticatedUser>;
-    scopeType?: 'org' | 'bu';
+    scopeType?: 'org' | 'bu' | 'team';
     scopeId?: string;
     range: UsageTimeRange;
     month?: string;
@@ -1593,27 +1708,57 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
         o.businessUnits.flatMap((b) => b.teams.map((t) => [t.teamId, t] as const)),
       ),
     );
+    const userById = new Map(allActiveUsers.map((u) => [u.userId, u] as const));
 
-    let scopeType: 'org' | 'bu' = params.scopeType ?? 'org';
+    let scopeType: 'org' | 'bu' | 'team' = params.scopeType ?? 'org';
     let scopeId = params.scopeId ?? primaryOrg?.orgId ?? 'org-enterprise';
-    if (params.authUser?.role === 'bu_admin' || params.authUser?.role === 'team_manager') {
-      scopeType = 'bu';
-      scopeId = params.authUser.buId;
+    if (params.authUser?.role === 'team_manager') {
+      scopeType = 'team';
+      scopeId = params.authUser.teamId;
+    } else if (params.authUser?.role === 'bu_admin') {
+      if (scopeType === 'team' && teamById.get(scopeId)?.buId === params.authUser.buId) {
+        scopeType = 'team';
+      } else {
+        scopeType = 'bu';
+        scopeId = params.authUser.buId;
+      }
     }
 
-    const scopeNode = scopeType === 'bu' ? buById.get(scopeId) : primaryOrg;
+    const scopeNode =
+      scopeType === 'team'
+        ? teamById.get(scopeId)
+        : scopeType === 'bu'
+          ? buById.get(scopeId)
+          : primaryOrg;
     const scopeName = scopeNode?.name ?? scopeId;
     const effectiveBudgetUsd =
       scopeNode && !scopeNode.policy.monthlyUncapped ? scopeNode.effectiveLimitUsd : null;
 
     const scopedUsers = allActiveUsers.filter((u) =>
-      scopeType === 'bu' ? u.buId === scopeId : true,
+      scopeType === 'team'
+        ? u.teamId === scopeId
+        : scopeType === 'bu'
+          ? u.buId === scopeId
+          : true,
     );
     const scopedUserIds = new Set(scopedUsers.map((u) => u.userId));
+
+    const scopedPendingTopupsCount = pendingTopups.filter((t) => {
+      if (scopeType === 'org') return true;
+      if (scopeType === 'bu') {
+        if (t.scopeType === 'bu') return t.scopeId === scopeId;
+        if (t.scopeType === 'team') return teamById.get(t.scopeId)?.buId === scopeId;
+        return scopedUserIds.has(t.scopeId);
+      }
+      if (t.scopeType === 'team') return t.scopeId === scopeId;
+      if (t.scopeType === 'user') return scopedUserIds.has(t.scopeId);
+      return false;
+    }).length;
 
     const filter = {
       orgId: scopeType === 'org' ? scopeId : undefined,
       buId: scopeType === 'bu' ? scopeId : undefined,
+      teamId: scopeType === 'team' ? scopeId : undefined,
     };
 
     const [unified, bursts] = await Promise.all([
@@ -1653,6 +1798,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
           ),
     ]);
 
+    const scopedDigestBuckets =
+      scopeType === 'team'
+        ? unified.activeBuckets.filter((b) => b.teamId === scopeId)
+        : scopeType === 'bu'
+          ? unified.activeBuckets.filter((b) => b.buId === scopeId)
+          : unified.activeBuckets;
+
     const prevKeySet = new Set(previousKeys);
     let mtdSpendUsd = 0;
     let windowSpendUsd = 0;
@@ -1665,14 +1817,17 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     const curMoverMap = new Map<string, { label: string; usd: number }>();
     const prevMoverMap = new Map<string, number>();
 
-    for (const b of unified.activeBuckets) {
+    for (const b of scopedDigestBuckets) {
       const calc = computeBucketUsdBreakdown(b, catalogById);
       if (b.usageDate >= monthStartDate) mtdSpendUsd += calc.totalUsd;
       recentDays.set(b.usageDate, (recentDays.get(b.usageDate) ?? 0) + calc.totalUsd);
 
-      const moverKey = scopeType === 'org' ? b.buId : b.teamId;
+      const moverKey =
+        scopeType === 'org' ? b.buId : scopeType === 'bu' ? b.teamId : b.userId;
       if (prevKeySet.has(b.usageDate) && moverKey) {
-        prevMoverMap.set(moverKey, (prevMoverMap.get(moverKey) ?? 0) + calc.totalUsd);
+        if (scopeType !== 'team' || scopedUserIds.has(moverKey)) {
+          prevMoverMap.set(moverKey, (prevMoverMap.get(moverKey) ?? 0) + calc.totalUsd);
+        }
       }
       if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
 
@@ -1682,11 +1837,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       totalInput += calc.totalInputTokens;
       totalCached += calc.cachedInputTokens;
       if (b.userId && scopedUserIds.has(b.userId)) activeUserIds.add(b.userId);
-      if (moverKey) {
+      if (moverKey && (scopeType !== 'team' || scopedUserIds.has(moverKey))) {
         const label =
           scopeType === 'org'
             ? (buById.get(moverKey)?.name ?? moverKey)
-            : (teamById.get(moverKey)?.name ?? moverKey);
+            : scopeType === 'bu'
+              ? (teamById.get(moverKey)?.name ?? moverKey)
+              : (userById.get(moverKey)?.displayName ?? b.userEmail ?? moverKey);
         const cur = curMoverMap.get(moverKey);
         if (cur) cur.usd += calc.totalUsd;
         else curMoverMap.set(moverKey, { label, usd: calc.totalUsd });
@@ -1771,7 +1928,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       paygVsSeatsSavingsUsd,
       activeUsersCount: activeUserIds.size,
       provisionedUsersCount: scopedUsers.length,
-      pendingTopupsCount: pendingTopups.length,
+      pendingTopupsCount: scopedPendingTopupsCount,
       anomalyDetected,
       anomalyRatio,
       runawayBurstsCount: bursts.length,

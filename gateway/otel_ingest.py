@@ -43,8 +43,9 @@ except ImportError:  # pragma: no cover - lightweight unit-test stub fallback
     Response = None  # type: ignore[assignment,misc]
 
 try:
-    from fastapi.responses import StreamingResponse
+    from fastapi.responses import JSONResponse, StreamingResponse
 except ImportError:  # pragma: no cover - lightweight unit-test stub fallback
+    JSONResponse = None  # type: ignore[assignment,misc]
     StreamingResponse = None  # type: ignore[assignment,misc]
 
 try:
@@ -1457,8 +1458,157 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
     return router
 
 
+_BLOCKED_PUBLIC_ADMIN_EXACT_PATHS = frozenset({
+    "/ui",
+    "/login",
+    "/v2/login",
+    "/v3/login",
+    "/sso",
+    "/routes",
+    "/openapi.json",
+    "/docs",
+    "/redoc",
+    "/.well-known/litellm-ui-config",
+})
+_BLOCKED_PUBLIC_ADMIN_PREFIXES: Tuple[str, ...] = (
+    "/ui/",
+    "/sso/",
+    "/docs/",
+    "/redoc/",
+)
+
+
+def is_blocked_public_admin_path(raw_path: str) -> bool:
+    """Return True if a request path targets LiteLLM's public Admin UI, SSO, or route schema."""
+    cleaned = str(raw_path or "").split("?", 1)[0].strip()
+    if not cleaned:
+        return False
+    if not cleaned.startswith("/"):
+        cleaned = "/" + cleaned
+    cleaned = re.sub(r"/+", "/", cleaned).lower()
+    if len(cleaned) > 1:
+        cleaned = cleaned.rstrip("/")
+    if cleaned in _BLOCKED_PUBLIC_ADMIN_EXACT_PATHS:
+        return True
+    return any(cleaned.startswith(prefix) for prefix in _BLOCKED_PUBLIC_ADMIN_PREFIXES)
+
+
+def _extract_middleware_request_path(request: Any) -> str:
+    url_obj = getattr(request, "url", None)
+    if url_obj is not None:
+        url_path = getattr(url_obj, "path", None)
+        if isinstance(url_path, str):
+            return url_path
+        url_str = str(url_obj)
+        if url_str:
+            return urlparse(url_str).path
+    raw_path = getattr(request, "path", None)
+    if isinstance(raw_path, str):
+        return raw_path
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, Mapping):
+        scope_path = scope.get("path")
+        if isinstance(scope_path, str):
+            return scope_path
+    return ""
+
+
+async def admin_ui_lockdown_middleware(request: Request, call_next: Any) -> Any:
+    """Block public LiteLLM Admin UI, login, SSO, and OpenAPI/route schema endpoints with 404."""
+    req_path = _extract_middleware_request_path(request)
+    if is_blocked_public_admin_path(req_path):
+        if JSONResponse is not None:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
+        if Response is not None:
+            return Response(
+                content=json.dumps({"detail": "Not Found"}),
+                status_code=404,
+                media_type="application/json",
+            )
+        raise HTTPException(status_code=404, detail="Not Found")
+    return await call_next(request)
+
+
+class _AdminUiLockdownASGI:
+    """Pure ASGI middleware that blocks LiteLLM Admin UI & schema endpoints with HTTP 404.
+
+    Wraps Starlette/FastAPI `middleware_stack` directly so it works safely even when
+    registered after ASGI startup (avoiding Starlette's `Cannot add middleware after
+    an application has started` RuntimeError and avoiding BaseHTTPMiddleware stream buffering).
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if isinstance(scope, Mapping) and scope.get("type") == "http":
+            if is_blocked_public_admin_path(str(scope.get("path", ""))):
+                body = b'{"detail":"Not Found"}'
+                await send({
+                    "type": "http.response.start",
+                    "status": 404,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                        (b"cache-control", b"no-store"),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
+def register_admin_lockdown_middleware(app: Any) -> bool:
+    """Idempotently attach the LiteLLM Admin UI & schema lockdown middleware to a FastAPI app."""
+    if getattr(app, "_agy_admin_lockdown_registered", False):
+        return True
+
+    attached = False
+    # Preferred path for real Starlette/FastAPI apps (works both before AND after startup):
+    build_stack = getattr(app, "build_middleware_stack", None)
+    has_stack_attr = hasattr(app, "middleware_stack")
+    if callable(build_stack) or has_stack_attr:
+        current_stack = getattr(app, "middleware_stack", None)
+        if current_stack is not None and not isinstance(current_stack, _AdminUiLockdownASGI):
+            try:
+                app.middleware_stack = _AdminUiLockdownASGI(current_stack)
+                attached = True
+            except Exception as exc:
+                logger.warning("Failed to wrap live middleware_stack directly: %s", exc)
+        if callable(build_stack):
+            def _wrapped_build_middleware_stack(*args: Any, **kwargs: Any) -> Any:
+                stack = build_stack(*args, **kwargs)
+                if isinstance(stack, _AdminUiLockdownASGI):
+                    return stack
+                return _AdminUiLockdownASGI(stack)
+            try:
+                app.build_middleware_stack = _wrapped_build_middleware_stack
+                attached = True
+            except Exception as exc:
+                logger.warning("Failed to wrap build_middleware_stack: %s", exc)
+
+    # Fallback for lightweight mock FastAPI objects in unit tests that only expose `.middleware("http")`:
+    if not attached:
+        middleware_fn = getattr(app, "middleware", None)
+        if not callable(middleware_fn):
+            return False
+        try:
+            middleware_fn("http")(admin_ui_lockdown_middleware)
+            attached = True
+        except RuntimeError as exc:
+            logger.warning("FastAPI .middleware('http') rejected after startup: %s", exc)
+            return False
+
+    try:
+        setattr(app, "_agy_admin_lockdown_registered", True)
+    except Exception:
+        pass
+    logger.info("Registered LiteLLM Admin UI & route schema lockdown middleware (404)")
+    return True
+
+
 def try_register_routes() -> bool:
-    """Idempotently mount `/agy-otel/*` and `/agy-broker/*` onto LiteLLM Proxy's FastAPI app."""
+    """Idempotently mount `/agy-otel/*`, `/agy-broker/*`, and Admin UI lockdown middleware."""
     global _routes_registered
     if _routes_registered:
         return True
@@ -1466,6 +1616,10 @@ def try_register_routes() -> bool:
     app = getattr(proxy_server, "app", None) if proxy_server is not None else None
     if app is None or not callable(getattr(app, "include_router", None)):
         return False
+    try:
+        register_admin_lockdown_middleware(app)
+    except Exception as exc:
+        logger.warning("Admin UI lockdown middleware registration failed (continuing route mount): %s", exc)
     existing_paths = {getattr(r, "path", "") for r in getattr(app, "routes", [])}
     if "/agy-otel/v1/logs" not in existing_paths:
         app.include_router(build_otel_router())

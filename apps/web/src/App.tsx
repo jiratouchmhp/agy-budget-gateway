@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AuthSessionResponse,
   BudgetStatus,
@@ -15,8 +15,9 @@ import {
   getHealth,
   getOnboardingStatus,
   getPortalWhoAmI,
-  getTopUps,
+  getTopUpsPage,
   logoutUser,
+  onIapSessionExpired,
   onUnauthorizedSession,
   resetOnboarding,
   type HealthResponse,
@@ -31,10 +32,15 @@ import { AccessWorkspace, type AccessTab } from './pages/AccessWorkspace';
 import { AuthGatePage } from './pages/AuthGatePage';
 import { BudgetsWorkspace, type BudgetsTab } from './pages/BudgetsWorkspace';
 import { DashboardPage, type DashboardScopeSelection } from './pages/DashboardPage';
-import { DeveloperPortalPage } from './pages/DeveloperPortalPage';
 import { GatewayWorkspace, type GatewayTab } from './pages/GatewayWorkspace';
-import { OnboardingWizardPage } from './pages/OnboardingWizardPage';
-import { formatIdpProviderLabel } from './utils/format';
+import { formatIdpProviderLabel, setActiveDisplayCurrency } from './utils/format';
+
+const DeveloperPortalPage = React.lazy(() =>
+  import('./pages/DeveloperPortalPage').then((m) => ({ default: m.DeveloperPortalPage })),
+);
+const OnboardingWizardPage = React.lazy(() =>
+  import('./pages/OnboardingWizardPage').then((m) => ({ default: m.OnboardingWizardPage })),
+);
 
 const SECTION_TITLES: Record<PrimarySection, string> = {
   dashboard: 'Dashboard',
@@ -276,9 +282,13 @@ export function App() {
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [wizardForcedOpen, setWizardForcedOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [iapSessionExpired, setIapSessionExpired] = useState(false);
   const [deviceApprovalIntent, setDeviceApprovalIntent] = useState<DeviceApprovalIntent | null>(
     initial.deviceApproval,
   );
+  const hasSyncedInitialUrlRef = useRef(false);
+  const isPopStateSyncRef = useRef(false);
+  const prevNavKeyRef = useRef<string>('');
 
   const loadBootContext = useCallback(async (showSpinner = false) => {
     if (showSpinner) setBooting(true);
@@ -289,6 +299,7 @@ export function App() {
         getPortalWhoAmI(),
         getHealth().catch(() => null),
       ]);
+      setActiveDisplayCurrency(caps.displayCurrency, caps.exchangeRateToUsd);
       setCapabilities(caps);
       setWhoAmI(who);
       if (h) setHealth(h);
@@ -328,6 +339,43 @@ export function App() {
       void loadBootContext(false);
     });
   }, [loadBootContext]);
+
+  // Surface dedicated modal when Cloud Run IAP session expires (HTTP 401 + x-goog-iap-generated-response)
+  useEffect(() => {
+    return onIapSessionExpired(() => {
+      setIapSessionExpired(true);
+    });
+  }, []);
+
+  // Keep global display currency formatter in sync with capabilities
+  useEffect(() => {
+    setActiveDisplayCurrency(capabilities?.displayCurrency, capabilities?.exchangeRateToUsd);
+  }, [capabilities?.displayCurrency, capabilities?.exchangeRateToUsd]);
+
+  // Restore exact section, workspace sub-tabs, and dashboard filters on browser Back/Forward
+  useEffect(() => {
+    const handlePopState = () => {
+      isPopStateSyncRef.current = true;
+      const parsed = readInitialRoute();
+      setMode(parsed.mode);
+      setActiveSection(parsed.section);
+      setBudgetsTab(parsed.budgetsTab);
+      setBudgetsStatusFilter(parsed.budgetsStatus);
+      setGatewayTab(parsed.gatewayTab);
+      setAccessTab(parsed.accessTab);
+      setSharedRange(parsed.range);
+      setSharedMonth(parsed.month);
+      setSharedSource(parsed.source);
+      setDashboardScope(
+        parsed.scopeType && parsed.scopeId
+          ? { scopeType: parsed.scopeType, scopeId: parsed.scopeId }
+          : null,
+      );
+      setDeviceApprovalIntent(parsed.deviceApproval);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   // Global ⌘K / Ctrl+K quick search shortcut
   useEffect(() => {
@@ -395,9 +443,9 @@ export function App() {
       return;
     }
     let active = true;
-    getTopUps({ status: 'pending' })
-      .then((pending) => {
-        if (active) setPendingTopupsCount(pending.length);
+    getTopUpsPage({ status: 'pending', page: 1, pageSize: 1 })
+      .then((res) => {
+        if (active) setPendingTopupsCount(res.total);
       })
       .catch(() => {});
     return () => {
@@ -483,7 +531,33 @@ export function App() {
         url.searchParams.delete('status');
       }
     }
-    window.history.replaceState({}, '', url.toString());
+    const nextNavKey = [
+      effectiveMode,
+      activeSection,
+      activeSection === 'budgets' ? budgetsTab : '',
+      activeSection === 'gateway' ? gatewayTab : '',
+      activeSection === 'access' ? accessTab : '',
+      activeSection === 'dashboard' ? `${dashboardScope?.scopeType ?? ''}:${dashboardScope?.scopeId ?? ''}` : '',
+      activeSection === 'budgets' ? budgetsStatusFilter : '',
+    ].join('|');
+
+    const nextUrl = url.toString();
+    if (isPopStateSyncRef.current) {
+      isPopStateSyncRef.current = false;
+      prevNavKeyRef.current = nextNavKey;
+      return;
+    }
+
+    if (!hasSyncedInitialUrlRef.current) {
+      hasSyncedInitialUrlRef.current = true;
+      prevNavKeyRef.current = nextNavKey;
+      window.history.replaceState({}, '', nextUrl);
+    } else if (nextNavKey !== prevNavKeyRef.current && nextUrl !== window.location.href) {
+      prevNavKeyRef.current = nextNavKey;
+      window.history.pushState({}, '', nextUrl);
+    } else if (nextUrl !== window.location.href) {
+      window.history.replaceState({}, '', nextUrl);
+    }
   }, [
     booting,
     requiresAuthGate,
@@ -715,11 +789,19 @@ export function App() {
           onDone={handleCompleteDeviceApproval}
         />
       ) : showOnboardingWizard ? (
-        <OnboardingWizardPage
-          adminEmail={whoAmI?.user?.email ?? whoAmI?.email}
-          onSkip={handleOnboardingSkip}
-          onCompleted={handleOnboardingCompleted}
-        />
+        <Suspense
+          fallback={
+            <div className="mx-auto flex min-h-screen max-w-[1360px] flex-col justify-center bg-card px-6 py-10">
+              <LoadingLedger rows={4} />
+            </div>
+          }
+        >
+          <OnboardingWizardPage
+            adminEmail={whoAmI?.user?.email ?? whoAmI?.email}
+            onSkip={handleOnboardingSkip}
+            onCompleted={handleOnboardingCompleted}
+          />
+        </Suspense>
       ) : (
         <div className="flex min-h-screen flex-col bg-paper/45 text-ink md:flex-row">
           <Sidebar
@@ -746,11 +828,13 @@ export function App() {
             <main className="mx-auto w-full max-w-[1400px] flex-1 px-4 py-6 sm:px-8">
               <WorkspaceErrorBoundary>
                 {effectiveMode === 'portal' ? (
-                  <DeveloperPortalPage
-                    capabilities={capabilities}
-                    initialWhoAmI={whoAmI}
-                    onEnrolled={() => loadBootContext(false)}
-                  />
+                  <Suspense fallback={<LoadingLedger rows={5} />}>
+                    <DeveloperPortalPage
+                      capabilities={capabilities}
+                      initialWhoAmI={whoAmI}
+                      onEnrolled={() => loadBootContext(false)}
+                    />
+                  </Suspense>
                 ) : activeSection === 'dashboard' ? (
                   <DashboardPage
                     capabilities={capabilities}
@@ -774,6 +858,7 @@ export function App() {
                 ) : activeSection === 'budgets' ? (
                   <BudgetsWorkspace
                     initialTab={budgetsTab}
+                    onTabChange={setBudgetsTab}
                     initialStatusFilter={budgetsStatusFilter}
                     userRole={userRole}
                     userTeamId={userTeamId}
@@ -785,6 +870,7 @@ export function App() {
                 ) : activeSection === 'gateway' ? (
                   <GatewayWorkspace
                     initialTab={gatewayTab}
+                    onTabChange={setGatewayTab}
                     capabilities={capabilities}
                     userRole={userRole}
                     isOrgAdmin={isOrgAdmin}
@@ -811,18 +897,30 @@ export function App() {
                     onRefreshCapabilities={() => void loadBootContext(false)}
                   />
                 ) : (
-                  <AccessWorkspace
-                    initialTab={accessTab}
-                    initialAuditPlane={auditInitialPlane}
-                    initialAuditStatusClass={auditInitialStatusClass}
-                    capabilities={capabilities}
-                    userRole={userRole}
-                    canViewIdentity={canViewIdentity}
-                    onOpenPeople={() => {
-                      setBudgetsTab('people');
-                      setActiveSection('budgets');
+                  <div
+                    onClickCapture={(e) => {
+                      const btn = (e.target as HTMLElement | null)?.closest?.(
+                        '#access-tab-identity, #access-tab-keys, #access-tab-audit',
+                      );
+                      if (!btn) return;
+                      if (btn.id === 'access-tab-identity') setAccessTab('identity');
+                      else if (btn.id === 'access-tab-keys') setAccessTab('keys');
+                      else if (btn.id === 'access-tab-audit') setAccessTab('audit');
                     }}
-                  />
+                  >
+                    <AccessWorkspace
+                      initialTab={accessTab}
+                      initialAuditPlane={auditInitialPlane}
+                      initialAuditStatusClass={auditInitialStatusClass}
+                      capabilities={capabilities}
+                      userRole={userRole}
+                      canViewIdentity={canViewIdentity}
+                      onOpenPeople={() => {
+                        setBudgetsTab('people');
+                        setActiveSection('budgets');
+                      }}
+                    />
+                  </div>
                 )}
               </WorkspaceErrorBoundary>
             </main>
@@ -836,6 +934,47 @@ export function App() {
           />
         </div>
       )}
+      {iapSessionExpired ? (
+        <div
+          data-testid="iap-session-expired-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="iap-expired-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/30 px-4 backdrop-blur-[1px]"
+        >
+          <div className="ledger-surface w-full max-w-md space-y-4 p-6">
+            <div className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-accent-border bg-accent-subtle text-plot">
+                <Lock className="h-4 w-4" strokeWidth={1.75} />
+              </span>
+              <div className="min-w-0">
+                <h2
+                  id="iap-expired-title"
+                  className="text-[15px] font-semibold text-ink"
+                >
+                  Your Google Cloud session expired
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-mid">
+                  Your Identity-Aware Proxy (IAP) sign-in timed out. Sign in again to refresh your
+                  session and continue where you left off.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+              <button
+                type="button"
+                id="btn-iap-signin-again"
+                data-testid="btn-iap-signin-again"
+                onClick={() => window.location.reload()}
+                className="ledger-btn-primary"
+              >
+                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                Sign in again
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </ToastProvider>
   );
 }
