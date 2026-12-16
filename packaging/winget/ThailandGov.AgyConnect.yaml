@@ -1,0 +1,42 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+# Winget package manifest template for ThailandGov.AgyConnect
+# Release CI replaces __VERSION__, __DOWNLOAD_BASE_URL__, and __SHA256_*__ placeholders.
+PackageIdentifier: ThailandGov.AgyConnect
+PackageVersion: __VERSION__
+PackageLocale: en-US
+Publisher: Antigravity Enterprise Platform
+PublisherUrl: __DOWNLOAD_BASE_URL__
+PackageName: Antigravity Connect
+PackageUrl: __DOWNLOAD_BASE_URL__
+License: Apache-2.0
+ShortDescription: Zero-key-exposure local DPoP broker and agy-connect:// URL handler for Antigravity workstations.
+Description: >-
+  Antigravity Connect enrolls citizen and enterprise developer workstations using
+  hardware-backed ES256 RFC 9449 DPoP tokens stored in Windows DPAPI, with zero
+  static API keys on disk, automatic pre-install config backup, and clean revert on uninstall.
+Moniker: agy-connect
+Tags:
+  - antigravity
+  - dpop
+  - developer-tools
+  - security
+  - thailand-gov
+Installers:
+  - Architecture: x64
+    InstallerType: wix
+    Scope: user
+    InstallerUrl: __DOWNLOAD_BASE_URL__/agy-connect-windows-amd64.msi
+    InstallerSha256: __SHA256_WINDOWS_AMD64_MSI__
+    UpgradeBehavior: install
+    Protocols:
+      - agy-connect
+  - Architecture: arm64
+    InstallerType: wix
+    Scope: user
+    InstallerUrl: __DOWNLOAD_BASE_URL__/agy-connect-windows-arm64.msi
+    InstallerSha256: __SHA256_WINDOWS_ARM64_MSI__
+    UpgradeBehavior: install
+    Protocols:
+      - agy-connect
+ManifestType: singleton
+ManifestVersion: 1.6.0

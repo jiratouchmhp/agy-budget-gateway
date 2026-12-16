@@ -1,0 +1,80 @@
+{
+  "name": "agy-connect",
+  "publisher": "gov-agy",
+  "version": "1.0.0",
+  "displayName": "Antigravity Zero-Key Connect",
+  "description": "Zero-key-exposure ES256 + RFC 9449 DPoP connector for Antigravity Enterprise & Government Citizen AI Grants with 1-click config backup and revert.",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "antigravity",
+    "dpop",
+    "es256",
+    "zero-key",
+    "ai-grant"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onUri"
+  ],
+  "main": "./src/extension.js",
+  "scripts": {
+    "test": "node --test test/extension.test.mjs",
+    "package": "node scripts/build_vsix.mjs"
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "agyConnect.connect",
+        "title": "Antigravity Connect: Sign In & Connect"
+      },
+      {
+        "command": "agyConnect.connectWithCode",
+        "title": "Antigravity Connect: Connect with Enrollment Code"
+      },
+      {
+        "command": "agyConnect.status",
+        "title": "Antigravity Connect: Connection & Grant Status"
+      },
+      {
+        "command": "agyConnect.revert",
+        "title": "Antigravity Connect: Disconnect & Restore Original Config"
+      }
+    ],
+    "configuration": {
+      "title": "Antigravity Zero-Key Connect",
+      "properties": {
+        "agyConnect.trustedBrokerHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Allowed Token Broker hostnames for antigravity:// deep-link enrollment (supports exact hostnames or '*.go.th' wildcard suffixes)."
+        },
+        "agyConnect.defaultBrokerUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Default Token Broker base URL (for example, https://ai-portal.example.go.th/api/v1/broker)."
+        },
+        "agyConnect.defaultGatewayUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional default Antigravity Enterprise Gateway base URL override."
+        },
+        "agyConnect.localPort": {
+          "type": "number",
+          "default": 8787,
+          "minimum": 1024,
+          "maximum": 65535,
+          "description": "Local loopback (127.0.0.1) port for the in-process ES256 DPoP proxy server (matches agy-connect daemon default 8787)."
+        }
+      }
+    }
+  }
+}

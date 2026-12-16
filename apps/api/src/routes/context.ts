@@ -5,6 +5,7 @@ import type { ZodType, ZodTypeDef } from 'zod';
 import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
+  EXTENSION_PUBLISHER_ID_REGEX,
   computeActiveTopupUsd,
   computeBudgetStatus,
   computeEffectiveLimitUsd,
@@ -13,6 +14,7 @@ import {
   type BudgetPolicy,
   type BusinessUnitNode,
   type EnforcementScope,
+  type EnrollmentDeepLinks,
   type HierarchyTreeResponse,
   type HierarchyTreeTotals,
   type IdpProvider,
@@ -92,13 +94,19 @@ export function isCohortExpired(
   return Number.isFinite(parsed) && parsed <= nowMs;
 }
 
+export const DEFAULT_EXTENSION_PUBLISHER_ID = 'gov-agy.agy-connect';
+
 /**
  * Resolves public Control Plane, Gateway, Broker, Setup, and OTLP URLs.
  * When Cloud Run IAP sits in front of the Control Plane (`trustIapHeaders` or `authMode=gcp_identity`),
  * unauthenticated CLI/installer traffic routes through the Gateway's allowlisted `/agy-broker` relay.
+ * When `opsSettings.officialDownloadDomain` is set, setup downloads prefer that branded https:// base.
  */
 export function resolvePublicEndpoints(
-  opsSettings: Pick<OpsSettings, 'controlPlaneHost' | 'gatewayPublicHost'>,
+  opsSettings: Pick<
+    OpsSettings,
+    'controlPlaneHost' | 'gatewayPublicHost' | 'officialDownloadDomain'
+  >,
   config: Pick<AppConfig, 'controlPlaneHost' | 'gatewayPublicHost' | 'trustIapHeaders' | 'authMode'>,
   forceRelay = false,
 ): ResolvedPublicEndpoints {
@@ -113,9 +121,25 @@ export function resolvePublicEndpoints(
   const brokerPublicUrl = useGatewayRelay
     ? `${gatewayPublicHost}/agy-broker`
     : `${controlPlaneHost}/api/v1/broker`;
-  const setupBaseUrl = useGatewayRelay
+  let setupBaseUrl = useGatewayRelay
     ? `${gatewayPublicHost}/agy-broker/setup`
     : `${controlPlaneHost}/api/v1/setup`;
+  const rawOfficialDownload = (opsSettings.officialDownloadDomain ?? '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (rawOfficialDownload) {
+    try {
+      const parsed = new URL(rawOfficialDownload);
+      const hasExplicitPath = Boolean(parsed.pathname && parsed.pathname !== '/');
+      setupBaseUrl = hasExplicitPath
+        ? rawOfficialDownload
+        : useGatewayRelay
+          ? `${rawOfficialDownload}/agy-broker/setup`
+          : `${rawOfficialDownload}/api/v1/setup`;
+    } catch {
+      // Ignore malformed officialDownloadDomain and keep computed default setupBaseUrl
+    }
+  }
   const otlpEndpoint = `${gatewayPublicHost}/agy-otel`;
   return {
     controlPlaneHost,
@@ -123,6 +147,34 @@ export function resolvePublicEndpoints(
     brokerPublicUrl,
     setupBaseUrl,
     otlpEndpoint,
+  };
+}
+
+/**
+ * Builds properly URL-encoded custom URI deep links for one-click Antigravity IDE extension
+ * and native desktop app (`agy-connect`) enrollment.
+ */
+export function buildEnrollmentDeepLinks(params: {
+  bootstrapCode: string;
+  brokerUrl: string;
+  gatewayUrl: string;
+  controlPlaneUrl: string;
+  extensionPublisherId?: string | null;
+}): EnrollmentDeepLinks {
+  const rawPublisher = (params.extensionPublisherId ?? '').trim();
+  const publisherId =
+    rawPublisher && EXTENSION_PUBLISHER_ID_REGEX.test(rawPublisher)
+      ? rawPublisher
+      : DEFAULT_EXTENSION_PUBLISHER_ID;
+  const query = new URLSearchParams({
+    code: params.bootstrapCode,
+    broker: params.brokerUrl,
+    gateway: params.gatewayUrl,
+    controlPlane: params.controlPlaneUrl,
+  }).toString();
+  return {
+    antigravityIde: `antigravity://${publisherId}/enroll?${query}`,
+    desktopApp: `agy-connect://enroll?${query}`,
   };
 }
 

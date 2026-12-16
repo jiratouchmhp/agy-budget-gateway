@@ -1,0 +1,52 @@
+# nFPM v2 package definition for agy-connect (.deb and .rpm)
+# Usage in Release CI:
+#   ARCH=amd64 VERSION=1.0.0 BINARY_PATH=./dist/agy-connect-linux-amd64 \
+#     nfpm package --config packaging/linux/nfpm.yaml --packager deb --target ./dist/
+#   ARCH=amd64 VERSION=1.0.0 BINARY_PATH=./dist/agy-connect-linux-amd64 \
+#     nfpm package --config packaging/linux/nfpm.yaml --packager rpm --target ./dist/
+name: "agy-connect"
+arch: "${ARCH:-amd64}"
+platform: "linux"
+version: "${VERSION:-1.0.0}"
+release: "${RELEASE:-1}"
+section: "utils"
+priority: "optional"
+maintainer: "Antigravity Enterprise Platform <antigravity-platform@example.org>"
+description: |
+  Antigravity Connect zero-key-exposure DPoP broker.
+  Provides a hardened 127.0.0.1 loopback proxy and agy-connect:// URL protocol
+  handler with OS Keychain credential storage and automatic config backup/revert.
+vendor: "Antigravity Enterprise Platform"
+homepage: "https://github.com/agy-budget-gateway/agy-budget-gateway"
+license: "Apache-2.0"
+
+contents:
+  - src: "${BINARY_PATH:-./dist/agy-connect-linux-amd64}"
+    dst: "/usr/bin/agy-connect"
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: "./packaging/linux/agy-connect-url-handler.desktop"
+    dst: "/usr/share/applications/agy-connect-url-handler.desktop"
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+
+scripts:
+  postinstall: "./packaging/linux/postinstall.sh"
+  preremove: "./packaging/linux/preremove.sh"
+
+deb:
+  signature:
+    key_file: "${GPG_KEY_FILE:-}"
+    key_passphrase: "${GPG_KEY_PASSPHRASE:-}"
+    type: origin
+
+rpm:
+  group: "Applications/System"
+  compression: "gzip"
+  signature:
+    key_file: "${GPG_KEY_FILE:-}"
+    key_passphrase: "${GPG_KEY_PASSPHRASE:-}"

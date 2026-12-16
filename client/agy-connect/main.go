@@ -26,6 +26,15 @@ import (
 // Version is set at compile time via -ldflags "-X main.Version=...".
 var Version = "1.0.0"
 
+// PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
+// and *.suffix wildcards (e.g. "ai.agency.go.th,*.go.th") baked at compile time via:
+//
+//	-ldflags "-X main.PinnedBrokerHosts=ai.agency.go.th"
+//
+// When non-empty, `agy-connect enroll-uri` refuses any broker, gateway, or controlPlane
+// URL whose hostname does not match this allowlist.
+var PinnedBrokerHosts = ""
+
 // Wire DTOs matching Control Plane / Gateway broker endpoints (camelCase).
 
 type deviceStartRequest struct {
@@ -99,6 +108,8 @@ func runCLI(args []string) error {
 	switch args[0] {
 	case "login":
 		return cmdLogin(args[1:])
+	case "enroll-uri":
+		return cmdEnrollURI(args[1:])
 	case "serve":
 		return cmdServe(args[1:])
 	case "status":
@@ -128,15 +139,17 @@ Usage:
   agy-connect <command> [options]
 
 Commands:
-  login      Enroll this workstation via browser SSO or partner bootstrap code,
-             back up existing ~/.gemini/config/config.json, configure local proxy,
-             and start background auto-start service.
-  serve      Run the hardened 127.0.0.1 loopback DPoP proxy daemon.
-  status     Show local proxy health, device enrollment, backup status, and agy CLI path.
-  revert     Revoke device, stop service, clear Keychain, and restore original config cleanly.
-  uninstall  Alias for 'revert' (cleanly restores original config and removes background service).
-  logout     Revoke device server-side and clear OS Keychain without uninstalling the binary.
-  version    Print version information.
+  login       Enroll this workstation via browser SSO or partner bootstrap code,
+              back up existing ~/.gemini/config/config.json, configure local proxy,
+              and start background auto-start service.
+  enroll-uri  Handle an agy-connect://enroll?... deep link with strict HTTPS &
+              compile-time pinned host validation, user confirmation, and backup.
+  serve       Run the hardened 127.0.0.1 loopback DPoP proxy daemon.
+  status      Show local proxy health, device enrollment, backup status, and agy CLI path.
+  revert      Revoke device, stop service, clear Keychain, and restore original config cleanly.
+  uninstall   Alias for 'revert' (cleanly restores original config and removes background service).
+  logout      Revoke device server-side and clear OS Keychain without uninstalling the binary.
+  version     Print version information.
 
 Run 'agy-connect <command> --help' for command-specific flags.
 `, Version)
@@ -172,14 +185,77 @@ func cmdLogin(args []string) error {
 		return errors.New("at least one of --control-plane, --broker-url, or --gateway-url is required")
 	}
 
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("resolve home directory: %w", err)
+	return runBootstrapEnrollment(enrollmentOptions{
+		ControlPlaneURL: cpURL,
+		BrokerURL:       brokerURL,
+		GatewayURL:      gwURLFlag,
+		GatewayExplicit: gwURLFlag != "",
+		BootstrapCode:   strings.TrimSpace(*bootstrapCode),
+		Port:            *port,
+		NoBrowser:       *noBrowser,
+		NoService:       *noService,
+		NoOtel:          *noOtel,
+		DeviceName:      strings.TrimSpace(*deviceNameFlag),
+	})
+}
+
+type enrollmentOptions struct {
+	ControlPlaneURL        string
+	BrokerURL              string
+	GatewayURL             string
+	GatewayExplicit        bool
+	BootstrapCode          string
+	Port                   int
+	NoBrowser              bool
+	NoService              bool
+	NoOtel                 bool
+	DeviceName             string
+	PinnedHostsCSV         string
+	AllowInsecureLocalhost bool
+
+	// Optional dependency overrides for deterministic unit testing.
+	HomeDir    string
+	Store      SecretStore
+	HTTPClient *http.Client
+	InstallSvc func(binaryPath string, port int, homeDir string) (*ServiceInstallResult, error)
+	Stdout     io.Writer
+	Stderr     io.Writer
+}
+
+func runBootstrapEnrollment(opts enrollmentOptions) error {
+	if opts.Port < 1 || opts.Port > 65535 {
+		return fmt.Errorf("--port must be between 1 and 65535 (got %d)", opts.Port)
+	}
+	if strings.TrimSpace(opts.BrokerURL) == "" {
+		return errors.New("broker URL is required")
+	}
+
+	stdout := opts.Stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	stderr := opts.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+
+	homeDir := opts.HomeDir
+	if homeDir == "" {
+		var err error
+		homeDir, err = os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("resolve home directory: %w", err)
+		}
 	}
 	cfgMgr := NewConfigManager(homeDir)
-	store, err := DefaultSecretStore()
-	if err != nil {
-		return err
+
+	store := opts.Store
+	if store == nil {
+		var err error
+		store, err = DefaultSecretStore()
+		if err != nil {
+			return err
+		}
 	}
 
 	// 1. Take automatic pre-install backup BEFORE any modification.
@@ -188,9 +264,9 @@ func cmdLogin(args []string) error {
 		return fmt.Errorf("pre-install backup failed: %w", err)
 	}
 	if createdBackup {
-		fmt.Printf("[OK] Backed up pre-install Antigravity configuration to %s\n", cfgMgr.BackupDir())
+		fmt.Fprintf(stdout, "[OK] Backed up pre-install Antigravity configuration to %s\n", cfgMgr.BackupDir())
 	} else {
-		fmt.Printf("[OK] Existing pre-install backup preserved in %s\n", cfgMgr.BackupDir())
+		fmt.Fprintf(stdout, "[OK] Existing pre-install backup preserved in %s\n", cfgMgr.BackupDir())
 	}
 
 	// 2. Load existing P-256 keypair + localSecret from OS Keychain, or generate fresh ones.
@@ -226,7 +302,7 @@ func cmdLogin(args []string) error {
 		return err
 	}
 
-	deviceName := strings.TrimSpace(*deviceNameFlag)
+	deviceName := strings.TrimSpace(opts.DeviceName)
 	if deviceName == "" {
 		if h, hErr := os.Hostname(); hErr == nil && strings.TrimSpace(h) != "" {
 			deviceName = strings.TrimSpace(h)
@@ -235,15 +311,18 @@ func cmdLogin(args []string) error {
 		}
 	}
 
-	httpClient := newUpstreamHTTPClient()
-	httpClient.Timeout = 30 * time.Second
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = newUpstreamHTTPClient()
+		httpClient.Timeout = 30 * time.Second
+	}
 	ctx := context.Background()
 
 	var enrolled *deviceCompleteResponse
-	code := strings.TrimSpace(*bootstrapCode)
+	code := strings.TrimSpace(opts.BootstrapCode)
 	if code != "" {
-		fmt.Println("==> Completing seamless Partner Portal bootstrap enrollment...")
-		enrolled, err = completeBootstrapEnrollment(ctx, httpClient, brokerURL, privKey, deviceCompleteBootstrapRequest{
+		fmt.Fprintln(stdout, "==> Completing seamless Partner Portal bootstrap enrollment...")
+		enrolled, err = completeBootstrapEnrollment(ctx, httpClient, opts.BrokerURL, privKey, deviceCompleteBootstrapRequest{
 			BootstrapCode: code,
 			DeviceName:    deviceName,
 			OS:            runtime.GOOS,
@@ -255,22 +334,41 @@ func cmdLogin(args []string) error {
 			return err
 		}
 	} else {
-		enrolled, err = runInteractiveDeviceEnrollment(ctx, httpClient, brokerURL, privKey, pubJWK, deviceName, *noBrowser)
+		enrolled, err = runInteractiveDeviceEnrollment(ctx, httpClient, opts.BrokerURL, privKey, pubJWK, deviceName, opts.NoBrowser)
 		if err != nil {
 			return err
 		}
 	}
 
-	finalBrokerURL := brokerURL
-	if strings.TrimSpace(enrolled.BrokerURL) != "" {
-		finalBrokerURL = strings.TrimRight(strings.TrimSpace(enrolled.BrokerURL), "/")
+	pinnedPatterns, err := parsePinnedHostPatterns(opts.PinnedHostsCSV)
+	if err != nil {
+		return err
 	}
+
+	finalBrokerURL := strings.TrimRight(strings.TrimSpace(opts.BrokerURL), "/")
+	if strings.TrimSpace(enrolled.BrokerURL) != "" {
+		candidateBroker := strings.TrimRight(strings.TrimSpace(enrolled.BrokerURL), "/")
+		if len(pinnedPatterns) > 0 {
+			if _, _, pinErr := validateEnrollEndpointURL("broker", candidateBroker, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+				return fmt.Errorf("server-returned brokerUrl failed security policy: %w", pinErr)
+			}
+		}
+		finalBrokerURL = candidateBroker
+	}
+
 	finalGatewayURL := strings.TrimRight(strings.TrimSpace(enrolled.GatewayURL), "/")
-	if gwURLFlag != "" {
-		finalGatewayURL = gwURLFlag
+	if opts.GatewayExplicit && strings.TrimSpace(opts.GatewayURL) != "" {
+		finalGatewayURL = strings.TrimRight(strings.TrimSpace(opts.GatewayURL), "/")
+	} else if finalGatewayURL == "" && strings.TrimSpace(opts.GatewayURL) != "" {
+		finalGatewayURL = strings.TrimRight(strings.TrimSpace(opts.GatewayURL), "/")
 	}
 	if finalGatewayURL == "" {
 		return errors.New("broker enrollment succeeded but gatewayUrl was empty; re-run with --gateway-url")
+	}
+	if len(pinnedPatterns) > 0 {
+		if _, _, pinErr := validateEnrollEndpointURL("gateway", finalGatewayURL, pinnedPatterns, opts.AllowInsecureLocalhost); pinErr != nil {
+			return fmt.Errorf("server-returned gatewayUrl failed security policy: %w", pinErr)
+		}
 	}
 
 	// 3. Save rotating refresh token + P-256 keypair in OS Keychain (ZERO static key, ZERO access token persisted).
@@ -278,7 +376,7 @@ func cmdLogin(args []string) error {
 		DevicePrivateKeyPKCS8: privPKCS8,
 		DeviceID:              enrolled.DeviceID,
 		RefreshToken:          enrolled.RefreshToken,
-		ControlPlaneURL:       cpURL,
+		ControlPlaneURL:       opts.ControlPlaneURL,
 		BrokerURL:             finalBrokerURL,
 		GatewayURL:            finalGatewayURL,
 		OTLPEndpoint:          enrolled.OTLPEndpoint,
@@ -287,56 +385,60 @@ func cmdLogin(args []string) error {
 		TeamName:              enrolled.TeamName,
 		CohortExpiresAt:       enrolled.CohortExpiresAt,
 		LocalSecret:           localSecret,
-		Port:                  *port,
+		Port:                  opts.Port,
 		UpdatedAt:             time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := store.Save(creds); err != nil {
 		return fmt.Errorf("save credentials to %s: %w", store.BackendName(), err)
 	}
-	fmt.Printf("[OK] Stored device credentials in %s (zero static API keys on disk)\n", store.BackendName())
+	fmt.Fprintf(stdout, "[OK] Stored device credentials in %s (zero static API keys on disk)\n", store.BackendName())
 
 	// 4. Merge ~/.gemini/config/config.json (0600) + write ~/.config/antigravity/gateway.env (0600).
 	if err := cfgMgr.ApplyConfig(ApplyConfigOptions{
-		Port:        *port,
+		Port:        opts.Port,
 		LocalSecret: localSecret,
-		NoOtel:      *noOtel,
+		NoOtel:      opts.NoOtel,
 	}); err != nil {
 		return fmt.Errorf("configure Antigravity local settings: %w", err)
 	}
-	fmt.Printf("[OK] Updated %s and %s (0600)\n", cfgMgr.GeminiConfigPath(), cfgMgr.GatewayEnvPath())
+	fmt.Fprintf(stdout, "[OK] Updated %s and %s (0600)\n", cfgMgr.GeminiConfigPath(), cfgMgr.GatewayEnvPath())
 
 	// 5. Install & start user background service unless --no-service.
-	if !*noService {
-		svcRes, svcErr := InstallUserService("", *port, homeDir)
+	if !opts.NoService {
+		installSvc := opts.InstallSvc
+		if installSvc == nil {
+			installSvc = InstallUserService
+		}
+		svcRes, svcErr := installSvc("", opts.Port, homeDir)
 		if svcErr != nil {
-			fmt.Fprintf(os.Stderr, "[WARN] Background service setup failed: %v\n", svcErr)
-			fmt.Fprintf(os.Stderr, "       Start the local proxy manually with: agy-connect serve --port %d\n", *port)
+			fmt.Fprintf(stderr, "[WARN] Background service setup failed: %v\n", svcErr)
+			fmt.Fprintf(stderr, "       Start the local proxy manually with: agy-connect serve --port %d\n", opts.Port)
 		} else {
-			fmt.Printf("[OK] Configured %s service (%s)\n", svcRes.Manager, svcRes.Target)
+			fmt.Fprintf(stdout, "[OK] Configured %s service (%s)\n", svcRes.Manager, svcRes.Target)
 			for _, w := range svcRes.Warnings {
-				fmt.Fprintf(os.Stderr, "[WARN] %s\n", w)
+				fmt.Fprintf(stderr, "[WARN] %s\n", w)
 			}
 			if svcRes.Started {
-				if waitForLocalHealth(*port, 3*time.Second) {
-					fmt.Printf("[OK] Local DPoP proxy is healthy at http://127.0.0.1:%d\n", *port)
+				if waitForLocalHealth(opts.Port, 3*time.Second) {
+					fmt.Fprintf(stdout, "[OK] Local DPoP proxy is healthy at http://127.0.0.1:%d\n", opts.Port)
 				} else {
-					fmt.Printf("[INFO] Service started; verify readiness shortly with: agy-connect status\n")
+					fmt.Fprintf(stdout, "[INFO] Service started; verify readiness shortly with: agy-connect status\n")
 				}
 			}
 		}
 	}
 
-	fmt.Println("")
-	fmt.Println("Antigravity Connect enrollment complete!")
-	fmt.Printf("  User:         %s", creds.UserEmail)
+	fmt.Fprintln(stdout, "")
+	fmt.Fprintln(stdout, "Antigravity Connect enrollment complete!")
+	fmt.Fprintf(stdout, "  User:         %s", creds.UserEmail)
 	if creds.TeamName != "" {
-		fmt.Printf(" (Team: %s)", creds.TeamName)
+		fmt.Fprintf(stdout, " (Team: %s)", creds.TeamName)
 	}
-	fmt.Println()
-	fmt.Printf("  Device ID:    %s\n", creds.DeviceID)
-	fmt.Printf("  Gateway URL:  %s\n", creds.GatewayURL)
-	fmt.Printf("  Local Proxy:  http://127.0.0.1:%d\n", *port)
-	fmt.Printf("  Revert any time: agy-connect revert --yes\n")
+	fmt.Fprintln(stdout)
+	fmt.Fprintf(stdout, "  Device ID:    %s\n", creds.DeviceID)
+	fmt.Fprintf(stdout, "  Gateway URL:  %s\n", creds.GatewayURL)
+	fmt.Fprintf(stdout, "  Local Proxy:  http://127.0.0.1:%d\n", opts.Port)
+	fmt.Fprintf(stdout, "  Revert any time: agy-connect revert --yes\n")
 	return nil
 }
 

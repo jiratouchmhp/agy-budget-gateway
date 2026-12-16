@@ -7,11 +7,17 @@
 FROM golang:1.24-alpine AS agy-connect-builder
 WORKDIR /src/client/agy-connect
 
+ARG AGY_CONNECT_VERSION=1.0.0
+ARG PINNED_BROKER_HOSTS=""
+
 COPY client/agy-connect/ ./
 
 RUN set -eux; \
     mkdir -p /out; \
-    LDFLAGS="-s -w -X main.Version=1.0.0"; \
+    LDFLAGS="-s -w -X main.Version=${AGY_CONNECT_VERSION}"; \
+    if [ -n "${PINNED_BROKER_HOSTS}" ]; then \
+      LDFLAGS="${LDFLAGS} -X main.PinnedBrokerHosts=${PINNED_BROKER_HOSTS}"; \
+    fi; \
     CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-darwin-arm64 .; \
     CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-darwin-amd64 .; \
     CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o /out/agy-connect-linux-amd64 .; \
@@ -28,10 +34,12 @@ RUN set -eux; \
       > /out/SHA256SUMS
 
 # -----------------------------------------------------------------------------
-# Stage 2: Build Node/TypeScript Control Plane API & Web Admin UI
+# Stage 2: Build Node/TypeScript Control Plane API, Web UI & Citizen Artifacts
 # -----------------------------------------------------------------------------
 FROM node:24-slim AS builder
 WORKDIR /workspace
+
+ARG AGY_CONNECT_VERSION=1.0.0
 
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable && corepack prepare pnpm@10.6.5 --activate
@@ -60,6 +68,39 @@ RUN pnpm --filter @agy/shared build \
 # Prune devDependencies for minimal runtime layer
 RUN pnpm prune --prod
 
+# Package zero-dependency IDE extension (.vsix) and Linux native installers (.deb / .rpm)
+# alongside the 6 cross-compiled Go binaries from Stage 1, and recompute unified SHA256SUMS.
+COPY client/agy-connect-vscode ./client/agy-connect-vscode
+COPY packaging/linux ./packaging/linux
+COPY --from=agy-connect-builder /out/ /client-downloads/
+
+RUN set -eux; \
+    node client/agy-connect-vscode/scripts/build_vsix.mjs \
+      --out /client-downloads/agy-connect.vsix; \
+    node packaging/linux/build_linux_pkgs.mjs \
+      --binary /client-downloads/agy-connect-linux-amd64 \
+      --arch amd64 \
+      --version "${AGY_CONNECT_VERSION}" \
+      --out-dir /client-downloads; \
+    node packaging/linux/build_linux_pkgs.mjs \
+      --binary /client-downloads/agy-connect-linux-arm64 \
+      --arch arm64 \
+      --version "${AGY_CONNECT_VERSION}" \
+      --out-dir /client-downloads; \
+    cd /client-downloads && sha256sum \
+      agy-connect-darwin-arm64 \
+      agy-connect-darwin-amd64 \
+      agy-connect-linux-amd64 \
+      agy-connect-linux-arm64 \
+      agy-connect-windows-amd64.exe \
+      agy-connect-windows-arm64.exe \
+      agy-connect.vsix \
+      agy-connect-linux-amd64.deb \
+      agy-connect-linux-arm64.deb \
+      agy-connect-linux-amd64.rpm \
+      agy-connect-linux-arm64.rpm \
+      > /client-downloads/SHA256SUMS
+
 # -----------------------------------------------------------------------------
 # Production Runtime Stage (Nonroot UID 1000 `node` user)
 # -----------------------------------------------------------------------------
@@ -75,7 +116,7 @@ ENV NODE_ENV=production \
     SQLITE_PATH=/tmp/agy-control-plane.db \
     CLIENT_DOWNLOADS_DIR=/app/client-downloads
 
-COPY --from=agy-connect-builder --chown=node:node /out ./client-downloads
+COPY --from=builder --chown=node:node /client-downloads ./client-downloads
 
 COPY --from=builder --chown=node:node /workspace/package.json /workspace/pnpm-workspace.yaml ./
 COPY --from=builder --chown=node:node /workspace/node_modules ./node_modules

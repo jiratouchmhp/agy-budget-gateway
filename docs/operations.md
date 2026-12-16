@@ -265,7 +265,70 @@ You can add custom InfoTypes to `agy-sdp-inspect-<env>` in Cloud DLP without red
 
 ---
 
-## 4. Zero-Key-Exposure Broker, Citizen Cohorts, and IAP Relay Operations
+## 4. Zero-Key-Exposure Broker, Client Distribution, Cohorts, and IAP Relay Operations
+
+### `allowPipeToShellInstallers` guardrail (`HTTP 403 PIPE_TO_SHELL_DISABLED`)
+
+By default (`allowPipeToShellInstallers: false`), the Control Plane blocks all four hosted pipe-to-shell script routes with `HTTP 403` and JSON error code `PIPE_TO_SHELL_DISABLED` (both directly on `/api/v1/setup/*` and via the Gateway `/agy-broker/setup/*` relay):
+
+- `GET /api/v1/setup/install.sh`
+- `GET /api/v1/setup/install.ps1`
+- `GET /api/v1/setup/uninstall.sh`
+- `GET /api/v1/setup/uninstall.ps1`
+
+Every `403` response includes `"manifestUrl": "<SETUP_BASE>/manifest"` so automated clients and support engineers can discover enabled zero-terminal channels (`.vsix`, `.pkg`, `.msi`, `.deb`, `.rpm`). While disabled, `POST /api/v1/auth/partner/handoff` also sets `"pipeToShellAllowed": false` and `"installCommands": null`, returning only `deepLinks` and `downloads`.
+
+**Verify the guardrail is enforced:**
+
+```bash
+# Expected HTTP 403 with {"code":"PIPE_TO_SHELL_DISABLED",...}
+curl -i "${GATEWAY_URL}/agy-broker/setup/install.sh"
+
+# Inspect active channels and verified artifact SHA-256 digests:
+curl -fsS "${GATEWAY_URL}/agy-broker/setup/manifest"
+```
+
+### Safely toggling distribution channels by rollout stage
+
+`org_admin` controls every distribution surface live in **Gateway → Operations → Client Distribution Channels** or via `PUT /api/v1/ops/settings` (persists in PostgreSQL and syncs `allow_pipe_to_shell_installers` and `primary_distribution_channel` to Redis `agy:ops:settings` immediately; zero Cloud Run restart required):
+
+| Rollout stage | Recommended settings | Why |
+| :--- | :--- | :--- |
+| **1. Internal engineering pilot** | `primaryDistributionChannel: "ide_extension"`, `distIdeExtensionEnabled: true`, `distDesktopInstallerEnabled: true`, `distMdmKitsEnabled: true`, `allowPipeToShellInstallers: true` *(optional, temporary)* | Lets platform engineers test IDE, native installers, and CLI scripts before publishing signed packages. Turn `allowPipeToShellInstallers` back to `false` before external onboarding. |
+| **2. Citizen soft launch (invited cohort)** | `primaryDistributionChannel: "ide_extension"`, `distIdeExtensionEnabled: true`, `distDesktopInstallerEnabled: true`, `distMdmKitsEnabled: false`, `allowPipeToShellInstallers: false`, `officialDownloadDomain: "https://downloads.agency.go.th"` | Zero terminal commands; citizens install the IDE extension or signed `.pkg`/`.msi`/`.deb`/`.rpm` from an agency-owned domain. |
+| **3. Public G2C general availability** | Same as soft launch, plus publish `gov-agy.agy-connect` to Open VSX (`extensionMarketplaceUrl`), publish `ThailandGov.AgyConnect` to Winget and `agy-connect.rb` to Homebrew, and pin `PinnedBrokerHosts` on released binaries | Minimizes SmartScreen/Gatekeeper friction, removes copy-paste shell habits, and hardens deep links against lookalike domains. |
+| **4. High-security / zero-local-install cohort** | `primaryDistributionChannel: "browser_workspace"`, `distBrowserWorkspaceEnabled: true`, `hostedCloudIdeUrl: "https://workstations.agency.go.th"`, disable local installer channels as required, `allowPipeToShellInstallers: false` | Keeps source code and broker tokens completely off unmanaged personal laptops. |
+
+Example API update (switching to public G2C posture and disabling pipe-to-shell):
+
+```bash
+curl -X PUT "${CONTROL_PLANE_URL}/api/v1/ops/settings" \
+  -H "Authorization: Bearer <ORG_ADMIN_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "primaryDistributionChannel": "ide_extension",
+    "distIdeExtensionEnabled": true,
+    "distDesktopInstallerEnabled": true,
+    "distMdmKitsEnabled": false,
+    "distBrowserWorkspaceEnabled": false,
+    "allowPipeToShellInstallers": false,
+    "extensionPublisherId": "gov-agy.agy-connect",
+    "extensionMarketplaceUrl": "https://open-vsx.org/extension/gov-agy/agy-connect",
+    "officialDownloadDomain": "https://downloads.agency.go.th"
+  }'
+```
+
+### Preventing deep-link phishing with `PinnedBrokerHosts`
+
+Custom protocol handlers (`agy-connect://enroll?...` and `antigravity://gov-agy.agy-connect/enroll?...`) remove terminal copy-paste risk, but without host pinning a phishing site could still craft a link pointing `broker=` or `gateway=` at an attacker-controlled server. Two complementary controls close that gap:
+
+1. **Compile-time pinning in `agy-connect` (`-X main.PinnedBrokerHosts=...`):**
+   Pass `pinned_broker_hosts` (for example `ai.agency.go.th,*.go.th`) to `.github/workflows/release-client.yml` (or Docker build arg `PINNED_BROKER_HOSTS`). When non-empty, `agy-connect enroll-uri` (`client/agy-connect/uri_handler.go`) enforces:
+   - Strict `https://` scheme (no `http://`, no embedded `user:pass@`, no shell metacharacters, no path traversal).
+   - Every endpoint (`broker`, `gateway`, and `controlPlane` — **both** in the clicked URI and in the server's `complete-bootstrap` JSON response) must match an exact hostname or `*.suffix` rule in `PinnedBrokerHosts`. Lookalike hosts such as `evil-go.th` or `go.th.attacker.example` are rejected before any network call or file edit occurs.
+   - An explicit confirmation prompt displays the exact validated broker hostname before enrolling.
+2. **Workspace/policy pinning in the IDE extension (`agyConnect.trustedBrokerHosts`):**
+   Configure `agyConnect.trustedBrokerHosts` (exact hostnames or `*.go.th` wildcard suffixes) via IDE settings or managed enterprise defaults. The extension validates deep-link URLs against that allowlist and shows a modal confirmation dialog naming the exact broker host before writing `~/.gemini/config/config.json`.
 
 ### Instant device revocation (`<1s` Redis kill-switch)
 
@@ -374,7 +437,7 @@ curl -X PATCH "${CONTROL_PLANE_URL}/api/v1/hierarchy/teams/team-cohort-2026-q4" 
 
 ### Operating and verifying the IAP `/agy-broker/*` relay
 
-When Cloud Run IAP protects `agy-control-plane-<env>` (`auth_mode = "gcp_identity"` / `enable_control_plane_iap = true`), unauthenticated CLI installers and headless `agy-connect` DPoP refreshes traverse `https://<GATEWAY_URL>/agy-broker/*` (see [Infrastructure and Security](infrastructure.md#iap-agy-broker-relay-architecture) for the full 13-route allowlist).
+When Cloud Run IAP protects `agy-control-plane-<env>` (`auth_mode = "gcp_identity"` / `enable_control_plane_iap = true`), unauthenticated downloads and headless `agy-connect` DPoP refreshes traverse `https://<GATEWAY_URL>/agy-broker/*` (see [Infrastructure and Security](infrastructure.md#iap-agy-broker-relay-architecture) for the full 16-route allowlist).
 
 **Smoke-test the relay after deploy or IAM changes:**
 
@@ -382,17 +445,23 @@ When Cloud Run IAP protects `agy-control-plane-<env>` (`auth_mode = "gcp_identit
 # 1. Verify Gateway -> Control Plane IAM ID token relay across IAP:
 curl -fsS "${GATEWAY_URL}/agy-broker/jwks.json"
 
-# 2. Verify cross-OS agy-connect binaries & SHA-256 checksums are served via relay:
+# 2. Verify distribution manifest and artifact availability via relay:
+curl -fsS "${GATEWAY_URL}/agy-broker/setup/manifest"
+
+# 3. Verify unified SHA-256 checksums (6 Go binaries + agy-connect.vsix + Linux .deb/.rpm):
 curl -fsS "${GATEWAY_URL}/agy-broker/setup/checksums.txt"
 
-# 3. Verify hosted installer renders with the expected relay URLs (do not pipe to bash when inspecting):
-curl -fsS "${GATEWAY_URL}/agy-broker/setup/install.sh" | head -n 20
+# 4. Verify IDE extension streaming download via relay:
+curl -fsSI "${GATEWAY_URL}/agy-broker/setup/extension.vsix"
+
+# 5. Confirm pipe-to-shell kill-switch returns HTTP 403 PIPE_TO_SHELL_DISABLED when disabled:
+curl -s -o /dev/null -w "%{http_code}\n" "${GATEWAY_URL}/agy-broker/setup/install.sh"
 ```
 
 **Checklist if `/agy-broker/*` returns `HTTP 502` or `HTTP 503`:**
 1. Confirm `CONTROL_PLANE_INTERNAL_URL` and `CONTROL_PLANE_IAM_AUDIENCE` are set on `agy-litellm-gateway-<env>` (automatically wired by Terraform `modules/cloud_run`).
 2. Confirm `agy-gateway-sa-<env>` holds both `roles/run.invoker` and (when IAP is enabled) `roles/iap.httpsResourceAccessor` on `agy-control-plane-<env>`.
-3. Confirm `agy-control-plane-<env>` has `/app/client-downloads` populated (built by Stage 1 of `apps/api/Dockerfile`) if `/agy-broker/setup/checksums.txt` or `/binary/*` returns `HTTP 404`.
+3. Confirm `agy-control-plane-<env>` has `/app/client-downloads` populated (built by `apps/api/Dockerfile` Stages 1 & 2) if `/agy-broker/setup/checksums.txt`, `/extension.vsix`, `/package/*`, or `/binary/*` returns `HTTP 404`.
 4. Confirm you are **not** calling `/agy-broker/device/approve` or admin endpoints — those are intentionally excluded from the relay allowlist and must be reached directly on `${CONTROL_PLANE_URL}` with an authenticated IAP/OIDC browser session.
 
 ---
@@ -550,6 +619,8 @@ Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes 
 | Gateway returns `HTTP 401` (`DEVICE_REVOKED` or `TOKEN_REUSE_DETECTED`) | Enrolled device was revoked by admin/user, evicted by `maxDevicesPerUser`, or an older rotated refresh token was replayed | Inspect device status via `GET /api/v1/broker/devices`; re-enroll workstation with `agy-connect login --gateway-url <URL>` (if `TOKEN_REUSE_DETECTED`, investigate potential credential theft first) |
 | Gateway returns `HTTP 401` (`DPOP_IAT_OUT_OF_RANGE` or `DPOP_REPLAY`) | Workstation clock drifted more than `±120s` from UTC, or a DPoP proof `jti` was replayed within 180s | Sync workstation NTP time (`sntp` / `w32tm /resync` / `timedatectl`); retry request |
 | Gateway returns `HTTP 401` (virtual key) | Missing `Authorization: Bearer sk-...` header, expired key, Phase 1 keys closed, or revoked user key | Check user status in **Access → Identity & SSO** and Phase 1 toggle in **Gateway → Guardrails & Settings → Workstation Auth & MDM**; switch to `agy-connect` broker or mTLS |
+| `/setup/install.sh` or `install.ps1` returns `HTTP 403` (`PIPE_TO_SHELL_DISABLED`) | Pipe-to-shell scripts are disabled by default (`allowPipeToShellInstallers: false`) | Use the Antigravity IDE extension (`extension.vsix` / Open VSX) or signed OS installer (`GET /setup/manifest`), or opt in explicitly under **Gateway → Operations → Client Distribution Channels** for internal technical pilots |
+| `agy-connect enroll-uri` fails with `rejected by pinned broker host policy` | Deep link targeted a host outside compile-time `PinnedBrokerHosts` (or a phishing link) | Verify the portal domain matches your agency's official host; if migrating domains, rebuild client installers with the updated `pinned_broker_hosts` input in `.github/workflows/release-client.yml` |
 | Gateway or Control Plane returns `HTTP 403` (`COHORT_EXPIRED`) | Assigned team's `expiresAt` timestamp has elapsed | Check `GET /api/v1/hierarchy` for the cohort's `expiresAt`; extend via `PATCH /api/v1/hierarchy/teams/:teamId` and roll Control Plane if immediate Redis `agy:user_id:*` refresh is needed |
 | Gateway returns `HTTP 403` (`NON_ANTIGRAVITY_CLIENT_BLOCKED`) | `enforceAntigravityClientOnly` is enabled and caller hit a non-Antigravity path or omitted Antigravity client headers | Route traffic through Antigravity App / `agy` CLI / VS Code via `agy-connect`, or disable `enforceAntigravityClientOnly` in `PUT /api/v1/ops/settings` if third-party clients are intended |
 | Partner handoff returns `HTTP 401` (`ASSERTION_REPLAYED` / `ASSERTION_TTL_EXCEEDED`) | Reused `jti`, or assertion JWT `exp - iat > 300s` | Generate a fresh UUID `jti` per handoff/SSO call and keep assertion TTL `<= 300` seconds |

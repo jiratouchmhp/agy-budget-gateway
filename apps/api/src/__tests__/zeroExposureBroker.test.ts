@@ -7,8 +7,11 @@ import { SignJWT, exportJWK, type JWK } from 'jose';
 import type { Redis } from 'ioredis';
 import {
   OpsCapabilitiesSchema,
+  OpsSettingsSchema,
   PaginatedDevicesResponseSchema,
   PartnerFederationConfigSchema,
+  SelfBootstrapResponseSchema,
+  SetupManifestResponseSchema,
   type EcP256PublicJwk,
   type MdmBundleResponse,
   type PartnerHandoffResponse,
@@ -520,6 +523,13 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(parsedCaps.brokerPublicUrl).toBe('https://portal.example.test/api/v1/broker');
     expect(parsedCaps.setupBaseUrl).toBe('https://portal.example.test/api/v1/setup');
     expect(parsedCaps.maxDevicesPerUser).toBe(2);
+    expect(parsedCaps.allowPipeToShellInstallers).toBe(false);
+    expect(parsedCaps.primaryDistributionChannel).toBe('ide_extension');
+    expect(parsedCaps.distIdeExtensionEnabled).toBe(true);
+    expect(parsedCaps.distDesktopInstallerEnabled).toBe(true);
+    expect(parsedCaps.distMdmKitsEnabled).toBe(true);
+    expect(parsedCaps.distBrowserWorkspaceEnabled).toBe(false);
+    expect(parsedCaps.extensionPublisherId).toBe('gov-agy.agy-connect');
 
     const portalMeRes = await built.app.inject({
       method: 'GET',
@@ -533,6 +543,9 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(portalMe.deploymentProfile).toBe('government_citizen');
     expect(portalMe.zeroExposureBrokerEnabled).toBe(true);
     expect(portalMe.maxDevicesPerUser).toBe(2);
+    expect(portalMe.allowPipeToShellInstallers).toBe(false);
+    expect(portalMe.primaryDistributionChannel).toBe('ide_extension');
+    expect(portalMe.extensionPublisherId).toBe('gov-agy.agy-connect');
     expect(Array.isArray(portalMe.enrolledDevices)).toBe(true);
     expect(portalMe.enrolledDevices.length).toBeGreaterThanOrEqual(3);
 
@@ -742,10 +755,30 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(handoff1.isNewCitizen).toBe(true);
     expect(handoff1.teamId).toBe(cohortTeam.teamId);
     expect(handoff1.bootstrapCode).toMatch(/^boot_/);
-    expect(handoff1.installCommands.unix).toContain('/api/v1/setup/install.sh?code=');
-    expect(handoff1.installCommands.windows).toContain('/api/v1/setup/install.ps1?code=');
-    expect(handoff1.installCommands.revertUnix).toContain('/api/v1/setup/uninstall.sh');
-    expect(handoff1.installCommands.revertWindows).toContain('/api/v1/setup/uninstall.ps1');
+    // By default (allowPipeToShellInstallers=false), pipe-to-shell commands are withheld and deep links + verified downloads are returned
+    expect(handoff1.primaryDistributionChannel).toBe('ide_extension');
+    expect(handoff1.pipeToShellAllowed).toBe(false);
+    expect(handoff1.installCommands).toBeNull();
+    expect(handoff1.deepLinks.antigravityIde).toMatch(
+      /^antigravity:\/\/gov-agy\.agy-connect\/enroll\?/,
+    );
+    expect(handoff1.deepLinks.desktopApp).toMatch(/^agy-connect:\/\/enroll\?/);
+    const ideLink1 = new URL(handoff1.deepLinks.antigravityIde);
+    expect(ideLink1.searchParams.get('code')).toBe(handoff1.bootstrapCode);
+    expect(ideLink1.searchParams.get('broker')).toBe(
+      'https://portal.gov-program.example/api/v1/broker',
+    );
+    expect(ideLink1.searchParams.get('gateway')).toBe('https://gw.gov-program.example');
+    expect(ideLink1.searchParams.get('controlPlane')).toBe('https://portal.gov-program.example');
+    expect(handoff1.downloads).toEqual({
+      vsixUrl: 'https://portal.gov-program.example/api/v1/setup/extension.vsix',
+      macosPkgUrl: 'https://portal.gov-program.example/api/v1/setup/package/macos-pkg',
+      windowsMsiUrl: 'https://portal.gov-program.example/api/v1/setup/package/windows-msi',
+      linuxDebUrl: 'https://portal.gov-program.example/api/v1/setup/package/linux-deb',
+      linuxRpmUrl: 'https://portal.gov-program.example/api/v1/setup/package/linux-rpm',
+      checksumsUrl: 'https://portal.gov-program.example/api/v1/setup/checksums.txt',
+      manifestUrl: 'https://portal.gov-program.example/api/v1/setup/manifest',
+    });
 
     // Verify ZERO raw 13-digit Thai Citizen ID anywhere in DB user record or Redis!
     const storedCitizen = await built.services.repo.getUser(handoff1.userId);
@@ -773,6 +806,16 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     expect(replayRes.json().code).toBe('ASSERTION_REPLAYED');
 
     // 4. Same raw Thai ID with a DIFFERENT email resolves to the SAME single grant (1-Citizen = 1-Grant)
+    // Also verify explicit admin opt-in via PATCH /api/v1/ops/settings exposes installCommands
+    const optInRes = await built.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/ops/settings',
+      headers: { cookie: adminCookie },
+      payload: { allowPipeToShellInstallers: true },
+    });
+    expect(optInRes.statusCode).toBe(200);
+    expect(optInRes.json().allowPipeToShellInstallers).toBe(true);
+
     const assertion2 = await signAssertion({
       jti: 'thaid-jti-002',
       email: 'somchai.new-email@example.com',
@@ -787,6 +830,12 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
     const handoff2 = handoff2Res.json() as PartnerHandoffResponse;
     expect(handoff2.isNewCitizen).toBe(false);
     expect(handoff2.userId).toBe(handoff1.userId);
+    expect(handoff2.pipeToShellAllowed).toBe(true);
+    expect(handoff2.installCommands).not.toBeNull();
+    expect(handoff2.installCommands!.unix).toContain('/api/v1/setup/install.sh?code=');
+    expect(handoff2.installCommands!.windows).toContain('/api/v1/setup/install.ps1?code=');
+    expect(handoff2.installCommands!.revertUnix).toContain('/api/v1/setup/uninstall.sh');
+    expect(handoff2.installCommands!.revertWindows).toContain('/api/v1/setup/uninstall.ps1');
 
     // 5. Complete seamless 1-line bootstrap enrollment via /device/complete-bootstrap
     const citizenDeviceKey = generateDeviceKeyPair();
@@ -1036,10 +1085,37 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
       corpCaCertPath: '',
     });
 
-    // Capabilities reports agyConnectBinariesAvailable=true
+    // Capabilities reports agyConnectBinariesAvailable=true and pipe-to-shell disabled by default
     const capsRes = await built.app.inject({ method: 'GET', url: '/api/v1/ops/capabilities' });
     expect(capsRes.statusCode).toBe(200);
     expect(capsRes.json().agyConnectBinariesAvailable).toBe(true);
+    expect(capsRes.json().allowPipeToShellInstallers).toBe(false);
+
+    // 0. By default (allowPipeToShellInstallers=false), all 4 pipe-to-shell endpoints return 403 PIPE_TO_SHELL_DISABLED
+    for (const url of [
+      '/api/v1/setup/install.sh',
+      '/api/v1/setup/install.ps1',
+      '/api/v1/setup/uninstall.sh',
+      '/api/v1/setup/uninstall.ps1',
+    ]) {
+      const blockedRes = await built.app.inject({ method: 'GET', url });
+      expect(blockedRes.statusCode).toBe(403);
+      expect(blockedRes.json()).toEqual({
+        error:
+          'Pipe-to-shell scripts are disabled by distribution policy. Use the official Antigravity IDE extension or signed OS installer.',
+        code: 'PIPE_TO_SHELL_DISABLED',
+        manifestUrl: 'https://cp.corp.example/api/v1/setup/manifest',
+      });
+    }
+
+    // Explicitly opt in to pipe-to-shell installers via PATCH /api/v1/ops/settings
+    const enablePipeRes = await built.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/ops/settings',
+      payload: { allowPipeToShellInstallers: true },
+    });
+    expect(enablePipeRes.statusCode).toBe(200);
+    expect(enablePipeRes.json().allowPipeToShellInstallers).toBe(true);
 
     // 1. Hosted install.sh & install.ps1 with valid bootstrap code
     const validCode = 'boot_AbCdEf0123456789_-xyz';
@@ -1164,5 +1240,292 @@ describe('Zero-Key-Exposure ES256+DPoP Token Broker, Partner Federation & Cross-
         licenseType: 'paygo',
       },
     });
+  });
+
+  it('enforces citizen-safe distribution policy, self-bootstrap deep links, manifest, VSIX, and OS package streaming', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dist-artifacts-'));
+    tempDirs.push(tmpDir);
+
+    const vsixPayload = Buffer.from('PK\x03\x04fake-vsix-archive-payload', 'binary');
+    const debPayload = Buffer.from('!<arch>\nfake-debian-package-payload\n', 'utf8');
+    const pkgPayload = Buffer.from('xar!fake-macos-pkg-payload', 'utf8');
+    const binPayload = Buffer.from('#!/bin/sh\necho agy-connect-linux-amd64\n', 'utf8');
+
+    fs.writeFileSync(path.join(tmpDir, 'agy-connect.vsix'), vsixPayload);
+    fs.writeFileSync(path.join(tmpDir, 'agy-connect-linux-amd64.deb'), debPayload);
+    fs.writeFileSync(path.join(tmpDir, 'agy-connect-macos-universal.pkg'), pkgPayload);
+    fs.writeFileSync(path.join(tmpDir, 'agy-connect-linux-amd64'), binPayload);
+
+    const expectedVsixSha = crypto.createHash('sha256').update(vsixPayload).digest('hex');
+    const expectedDebSha = crypto.createHash('sha256').update(debPayload).digest('hex');
+    const expectedPkgSha = crypto.createHash('sha256').update(pkgPayload).digest('hex');
+    const expectedBinSha = crypto.createHash('sha256').update(binPayload).digest('hex');
+
+    built = await buildApp({
+      sqlitePath: ':memory:',
+      authMode: 'self_serve',
+      seedMode: 'demo',
+      sessionSecret: 'test-session-secret-citizen-dist-123456',
+      gatewayPublicHost: 'https://gw.agency.example',
+      controlPlaneHost: 'https://portal.agency.example',
+      clientDownloadsDir: tmpDir,
+    });
+
+    const users = await built.services.repo.listUsers({ status: 'active' });
+    const adminUser = users.find((u) => u.role === 'org_admin') ?? users[0];
+    const devUser = users.find((u) => u.role === 'developer') ?? users[1] ?? users[0];
+    const adminCookie = await buildSessionCookie(built, adminUser);
+    const devCookie = await buildSessionCookie(built, devUser);
+
+    // 1. Default ops_settings has safe distribution defaults
+    const defaultOpsRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/ops/settings',
+      headers: { cookie: adminCookie },
+    });
+    expect(defaultOpsRes.statusCode).toBe(200);
+    const defaultOps = OpsSettingsSchema.parse(defaultOpsRes.json());
+    expect(defaultOps.allowPipeToShellInstallers).toBe(false);
+    expect(defaultOps.distIdeExtensionEnabled).toBe(true);
+    expect(defaultOps.distDesktopInstallerEnabled).toBe(true);
+    expect(defaultOps.distMdmKitsEnabled).toBe(true);
+    expect(defaultOps.distBrowserWorkspaceEnabled).toBe(false);
+    expect(defaultOps.primaryDistributionChannel).toBe('ide_extension');
+    expect(defaultOps.extensionPublisherId).toBe('gov-agy.agy-connect');
+    expect(defaultOps.extensionMarketplaceUrl).toBeNull();
+    expect(defaultOps.officialDownloadDomain).toBeNull();
+    expect(defaultOps.hostedCloudIdeUrl).toBeNull();
+
+    // 2. Switching deploymentProfile to 'government_citizen' forces allowPipeToShellInstallers=false unless explicitly passed true
+    const enableRes = await built.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/ops/settings',
+      headers: { cookie: adminCookie },
+      payload: { allowPipeToShellInstallers: true },
+    });
+    expect(enableRes.statusCode).toBe(200);
+    expect(enableRes.json().allowPipeToShellInstallers).toBe(true);
+
+    const switchGovRes = await built.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/ops/settings',
+      headers: { cookie: adminCookie },
+      payload: {
+        deploymentProfile: 'government_citizen',
+        extensionPublisherId: 'dga-thailand.agy-connect',
+        officialDownloadDomain: 'https://downloads.ai.gov.example',
+        extensionMarketplaceUrl: 'https://open-vsx.org/extension/dga-thailand/agy-connect',
+      },
+    });
+    expect(switchGovRes.statusCode).toBe(200);
+    expect(switchGovRes.json().deploymentProfile).toBe('government_citizen');
+    expect(switchGovRes.json().allowPipeToShellInstallers).toBe(false);
+    expect(switchGovRes.json().extensionPublisherId).toBe('dga-thailand.agy-connect');
+    expect(switchGovRes.json().officialDownloadDomain).toBe('https://downloads.ai.gov.example');
+
+    // Validation rejects malformed extensionPublisherId or unsafe SSRF URL
+    const badPublisherRes = await built.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/ops/settings',
+      headers: { cookie: adminCookie },
+      payload: { extensionPublisherId: 'invalid publisher!' },
+    });
+    expect(badPublisherRes.statusCode).toBe(400);
+
+    const badDomainRes = await built.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/ops/settings',
+      headers: { cookie: adminCookie },
+      payload: { officialDownloadDomain: 'http://169.254.169.254/latest' },
+    });
+    expect(badDomainRes.statusCode).toBe(400);
+
+    // 3. GET /api/v1/setup/manifest reflects policy, officialDownloadDomain, and present/missing artifacts
+    const manifestRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/setup/manifest',
+    });
+    expect(manifestRes.statusCode).toBe(200);
+    const manifest = SetupManifestResponseSchema.parse(manifestRes.json());
+    expect(manifest.deploymentProfile).toBe('government_citizen');
+    expect(manifest.primaryDistributionChannel).toBe('ide_extension');
+    expect(manifest.channels).toEqual({
+      ideExtension: true,
+      desktopInstaller: true,
+      mdmKits: true,
+      browserWorkspace: false,
+      pipeToShell: false,
+    });
+    expect(manifest.extensionPublisherId).toBe('dga-thailand.agy-connect');
+    expect(manifest.officialDownloadDomain).toBe('https://downloads.ai.gov.example');
+    expect(manifest.checksumsUrl).toBe('https://downloads.ai.gov.example/api/v1/setup/checksums.txt');
+
+    const vsixArt = manifest.artifacts.find((a) => a.id === 'extension-vsix');
+    expect(vsixArt).toMatchObject({
+      kind: 'vsix',
+      os: 'all',
+      arch: 'universal',
+      filename: 'agy-connect.vsix',
+      available: true,
+      sizeBytes: vsixPayload.length,
+      sha256: expectedVsixSha,
+      downloadUrl: 'https://downloads.ai.gov.example/api/v1/setup/extension.vsix',
+    });
+
+    const debArt = manifest.artifacts.find((a) => a.id === 'linux-deb');
+    expect(debArt).toMatchObject({
+      kind: 'installer',
+      os: 'linux',
+      arch: 'amd64',
+      filename: 'agy-connect-linux-amd64.deb',
+      available: true,
+      sizeBytes: debPayload.length,
+      sha256: expectedDebSha,
+      downloadUrl: 'https://downloads.ai.gov.example/api/v1/setup/package/linux-deb',
+    });
+
+    const msiArt = manifest.artifacts.find((a) => a.id === 'windows-msi');
+    expect(msiArt).toMatchObject({
+      kind: 'installer',
+      os: 'windows',
+      arch: 'amd64',
+      available: false,
+      sizeBytes: null,
+      sha256: null,
+    });
+
+    // 4. GET /api/v1/setup/extension.vsix, /package/:format, and dynamic checksums.txt fallback
+    const vsixRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/setup/extension.vsix',
+    });
+    expect(vsixRes.statusCode).toBe(200);
+    expect(vsixRes.headers['content-type']).toContain('application/vsix');
+    expect(vsixRes.headers['content-disposition']).toBe('attachment; filename="agy-connect.vsix"');
+    expect(vsixRes.headers['cache-control']).toBe('public, max-age=300');
+    expect(vsixRes.rawPayload.equals(vsixPayload)).toBe(true);
+
+    const debRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/setup/package/linux-deb',
+    });
+    expect(debRes.statusCode).toBe(200);
+    expect(debRes.headers['content-type']).toContain('application/vnd.debian.binary-package');
+    expect(debRes.headers['content-disposition']).toBe(
+      'attachment; filename="agy-connect-linux-amd64.deb"',
+    );
+    expect(debRes.rawPayload.equals(debPayload)).toBe(true);
+
+    const missingPkgRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/setup/package/windows-msi',
+    });
+    expect(missingPkgRes.statusCode).toBe(404);
+    expect(missingPkgRes.json().code).toBe('PACKAGE_NOT_FOUND');
+
+    const unsupportedPkgRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/setup/package/freebsd-txz',
+    });
+    expect(unsupportedPkgRes.statusCode).toBe(400);
+    expect(unsupportedPkgRes.json().code).toBe('UNSUPPORTED_PACKAGE_FORMAT');
+
+    const checksumsRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/setup/checksums.txt',
+    });
+    expect(checksumsRes.statusCode).toBe(200);
+    expect(checksumsRes.body).toContain(`${expectedBinSha}  agy-connect-linux-amd64`);
+    expect(checksumsRes.body).toContain(`${expectedVsixSha}  agy-connect.vsix`);
+    expect(checksumsRes.body).toContain(`${expectedDebSha}  agy-connect-linux-amd64.deb`);
+    expect(checksumsRes.body).toContain(`${expectedPkgSha}  agy-connect-macos-universal.pkg`);
+
+    // Removing agy-connect.vsix yields 404 VSIX_NOT_FOUND
+    fs.unlinkSync(path.join(tmpDir, 'agy-connect.vsix'));
+    const missingVsixRes = await built.app.inject({
+      method: 'GET',
+      url: '/api/v1/setup/extension.vsix',
+    });
+    expect(missingVsixRes.statusCode).toBe(404);
+    expect(missingVsixRes.json().code).toBe('VSIX_NOT_FOUND');
+
+    // 5. POST /api/v1/broker/self-bootstrap: 401 unauthenticated, 200 authenticated + exchanges at /bootstrap/complete
+    const unauthSelfBoot = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/self-bootstrap',
+    });
+    expect(unauthSelfBoot.statusCode).toBe(401);
+
+    const selfBootRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/self-bootstrap',
+      headers: { cookie: devCookie },
+    });
+    expect(selfBootRes.statusCode).toBe(200);
+    const selfBoot = SelfBootstrapResponseSchema.parse(selfBootRes.json());
+    expect(selfBoot.bootstrapCode).toMatch(/^boot_/);
+    expect(selfBoot.brokerUrl).toBe('https://portal.agency.example/api/v1/broker');
+    expect(selfBoot.gatewayUrl).toBe('https://gw.agency.example');
+    expect(selfBoot.controlPlaneUrl).toBe('https://portal.agency.example');
+    expect(selfBoot.deepLinks.antigravityIde).toMatch(
+      /^antigravity:\/\/dga-thailand\.agy-connect\/enroll\?/,
+    );
+    expect(selfBoot.deepLinks.desktopApp).toMatch(/^agy-connect:\/\/enroll\?/);
+
+    const parsedDesktopLink = new URL(selfBoot.deepLinks.desktopApp);
+    expect(parsedDesktopLink.searchParams.get('code')).toBe(selfBoot.bootstrapCode);
+    expect(parsedDesktopLink.searchParams.get('broker')).toBe(selfBoot.brokerUrl);
+    expect(parsedDesktopLink.searchParams.get('gateway')).toBe(selfBoot.gatewayUrl);
+    expect(parsedDesktopLink.searchParams.get('controlPlane')).toBe(selfBoot.controlPlaneUrl);
+
+    // Exchange self-bootstrap code at POST /api/v1/broker/bootstrap/complete with fresh ES256 DPoP proof
+    const selfBootKey = generateDeviceKeyPair();
+    const exchangeRes = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/bootstrap/complete',
+      headers: {
+        dpop: await createDpopProof({
+          keyPair: selfBootKey,
+          method: 'POST',
+          url: 'https://portal.agency.example/api/v1/broker/bootstrap/complete',
+        }),
+      },
+      payload: {
+        bootstrapCode: selfBoot.bootstrapCode,
+        deviceName: 'Citizen IDE Extension',
+        os: 'darwin',
+        arch: 'arm64',
+        clientVersion: '1.1.0',
+        publicJwk: selfBootKey.publicJwk,
+      },
+    });
+    expect(exchangeRes.statusCode).toBe(200);
+    const exchanged = exchangeRes.json();
+    expect(exchanged.accessToken).toMatch(/^agy_bt_/);
+    expect(exchanged.refreshToken).toMatch(/^rt_/);
+    expect(exchanged.userEmail).toBe(devUser.email);
+
+    // Single-use self-bootstrap code cannot be replayed
+    const replaySelfBoot = await built.app.inject({
+      method: 'POST',
+      url: '/api/v1/broker/bootstrap/complete',
+      headers: {
+        dpop: await createDpopProof({
+          keyPair: selfBootKey,
+          method: 'POST',
+          url: 'https://portal.agency.example/api/v1/broker/bootstrap/complete',
+        }),
+      },
+      payload: {
+        bootstrapCode: selfBoot.bootstrapCode,
+        deviceName: 'Replay Attempt',
+        os: 'darwin',
+        arch: 'arm64',
+        clientVersion: '1.1.0',
+        publicJwk: selfBootKey.publicJwk,
+      },
+    });
+    expect(replaySelfBoot.statusCode).toBe(409);
+    expect(replaySelfBoot.json().code).toBe('BOOTSTRAP_CODE_CONSUMED');
   });
 });

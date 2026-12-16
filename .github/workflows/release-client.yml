@@ -1,0 +1,577 @@
+name: Release Citizen Client Artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release semver without leading v (e.g. 1.2.0). Defaults to tag or extension package.json."
+        required: false
+        type: string
+        default: ""
+      pinned_broker_hosts:
+        description: "Optional comma-separated compile-time PinnedBrokerHosts allowlist (e.g. ai.agency.go.th,*.go.th)"
+        required: false
+        type: string
+        default: ""
+      download_base_url:
+        description: "Base HTTPS URL for Winget and Homebrew manifests (defaults to GitHub Release download URL)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      pinned_broker_hosts: ${{ steps.meta.outputs.pinned_broker_hosts }}
+      download_base_url: ${{ steps.meta.outputs.download_base_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate release inputs
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PINNED_HOSTS: ${{ inputs.pinned_broker_hosts }}
+          INPUT_DOWNLOAD_BASE: ${{ inputs.download_base_url }}
+          VAR_PINNED_HOSTS: ${{ vars.AGY_PINNED_BROKER_HOSTS }}
+          VAR_DOWNLOAD_BASE: ${{ vars.AGY_OFFICIAL_DOWNLOAD_BASE_URL }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          RAW_VERSION="${INPUT_VERSION}"
+          if [ -z "${RAW_VERSION}" ] && [ "${REF_TYPE}" = "tag" ]; then
+            RAW_VERSION="${REF_NAME}"
+          fi
+          if [ -z "${RAW_VERSION}" ]; then
+            RAW_VERSION="$(python3 -c 'import json; print(json.load(open("client/agy-connect-vscode/package.json")).get("version", "1.0.0"))')"
+          fi
+          VERSION="${RAW_VERSION#v}"
+
+          if ! printf '%s' "${VERSION}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: Invalid semver version '${VERSION}'." >&2
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+          PINNED_HOSTS="${INPUT_PINNED_HOSTS:-${VAR_PINNED_HOSTS}}"
+          if [ -n "${PINNED_HOSTS}" ]; then
+            if ! printf '%s' "${PINNED_HOSTS}" | grep -Eq '^[A-Za-z0-9.*,_-]+$'; then
+              echo "ERROR: pinned_broker_hosts contains unsupported characters." >&2
+              exit 1
+            fi
+          fi
+
+          DOWNLOAD_BASE="${INPUT_DOWNLOAD_BASE:-${VAR_DOWNLOAD_BASE}}"
+          if [ -z "${DOWNLOAD_BASE}" ]; then
+            DOWNLOAD_BASE="https://github.com/${REPO}/releases/download/${TAG}"
+          fi
+          DOWNLOAD_BASE="${DOWNLOAD_BASE%/}"
+          if ! printf '%s' "${DOWNLOAD_BASE}" | grep -Eq '^https://[^[:space:]"'"'"'<>]+$'; then
+            echo "ERROR: download_base_url must be a valid https:// URL (got '${DOWNLOAD_BASE}')." >&2
+            exit 1
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "pinned_broker_hosts=${PINNED_HOSTS}"
+            echo "download_base_url=${DOWNLOAD_BASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved release version=${VERSION} tag=${TAG}"
+          echo "Download base URL=${DOWNLOAD_BASE}"
+          echo "PinnedBrokerHosts=${PINNED_HOSTS:-<unpinned>}"
+
+  build_macos:
+    name: macOS Universal .pkg (Optional Developer ID & Notarization)
+    needs: prepare
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Cross-compile darwin/arm64 and darwin/amd64 binaries
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          PINNED_BROKER_HOSTS: ${{ needs.prepare.outputs.pinned_broker_hosts }}
+        working-directory: client/agy-connect
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/macos-out"
+          mkdir -p "${OUT_DIR}"
+          LDFLAGS="-s -w -X main.Version=${RELEASE_VERSION}"
+          if [ -n "${PINNED_BROKER_HOSTS}" ]; then
+            LDFLAGS="${LDFLAGS} -X main.PinnedBrokerHosts=${PINNED_BROKER_HOSTS}"
+          fi
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o "${OUT_DIR}/agy-connect-darwin-arm64" .
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o "${OUT_DIR}/agy-connect-darwin-amd64" .
+
+      - name: Import optional Apple Developer ID certificates & notary key
+        id: apple_creds
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_P12_PASSWORD: ${{ secrets.APPLE_CERT_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/agy-signing.keychain-db"
+          NOTARY_KEY_PATH=""
+
+          if [ -n "${APPLE_CERT_P12_BASE64}" ]; then
+            echo "==> Importing Apple Developer ID certificate into ephemeral keychain..."
+            P12_PATH="${RUNNER_TEMP}/developer-id.p12"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            printf '%s' "${APPLE_CERT_P12_BASE64}" | base64 --decode > "${P12_PATH}"
+            chmod 600 "${P12_PATH}"
+
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${P12_PATH}" \
+              -P "${APPLE_CERT_P12_PASSWORD}" \
+              -A -t cert -f pkcs12 \
+              -k "${KEYCHAIN_PATH}"
+            security set-key-partition-list \
+              -S apple-tool:,apple:,codesign: \
+              -s -k "${KEYCHAIN_PASS}" \
+              "${KEYCHAIN_PATH}"
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+            rm -f "${P12_PATH}"
+          else
+            echo "[INFO] APPLE_CERT_P12_BASE64 not set; building unsigned macOS .pkg."
+          fi
+
+          if [ -n "${APPLE_NOTARY_KEY_BASE64}" ] && [ -n "${APPLE_NOTARY_KEY_ID}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID}" ]; then
+            NOTARY_KEY_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
+            printf '%s' "${APPLE_NOTARY_KEY_BASE64}" | base64 --decode > "${NOTARY_KEY_PATH}"
+            chmod 600 "${NOTARY_KEY_PATH}"
+            echo "==> Prepared App Store Connect notary API key."
+          fi
+
+          echo "notary_key_path=${NOTARY_KEY_PATH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build universal AgyConnect.app installer (.pkg)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          APPLE_DEV_ID_APP: ${{ secrets.APPLE_DEV_ID_APP }}
+          APPLE_DEV_ID_INSTALLER: ${{ secrets.APPLE_DEV_ID_INSTALLER }}
+          APPLE_NOTARY_KEY_PATH: ${{ steps.apple_creds.outputs.notary_key_path }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/macos-out"
+          bash packaging/macos/build_pkg.sh \
+            --arm64 "${OUT_DIR}/agy-connect-darwin-arm64" \
+            --amd64 "${OUT_DIR}/agy-connect-darwin-amd64" \
+            --version "${RELEASE_VERSION}" \
+            --out "${OUT_DIR}/agy-connect-macos-universal.pkg"
+
+      - name: Clean up ephemeral Apple signing material
+        if: always()
+        run: |
+          security delete-keychain "${RUNNER_TEMP}/agy-signing.keychain-db" >/dev/null 2>&1 || true
+          rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 "${RUNNER_TEMP}/developer-id.p12"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/macos-out/agy-connect-darwin-arm64
+            ${{ runner.temp }}/macos-out/agy-connect-darwin-amd64
+            ${{ runner.temp }}/macos-out/agy-connect-macos-universal.pkg
+
+  build_windows:
+    name: Windows Per-User WiX v4 .msi (Optional Authenticode)
+    needs: prepare
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Install WiX v4 CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 4.0.5
+          $toolsDir = Join-Path $env:USERPROFILE '.dotnet\tools'
+          Add-Content -Path $env:GITHUB_PATH -Value $toolsDir
+          & (Join-Path $toolsDir 'wix.exe') --version
+
+      - name: Cross-compile windows/amd64 and windows/arm64 binaries
+        shell: pwsh
+        working-directory: client/agy-connect
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          PINNED_BROKER_HOSTS: ${{ needs.prepare.outputs.pinned_broker_hosts }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'windows-out'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          $ldflags = "-s -w -X main.Version=$env:RELEASE_VERSION"
+          if (-not [string]::IsNullOrWhiteSpace($env:PINNED_BROKER_HOSTS)) {
+            $ldflags = "$ldflags -X main.PinnedBrokerHosts=$env:PINNED_BROKER_HOSTS"
+          }
+
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          go build -trimpath -ldflags $ldflags -o (Join-Path $outDir 'agy-connect-windows-amd64.exe') .
+          if ($LASTEXITCODE -ne 0) { throw "go build windows/amd64 failed" }
+
+          $env:GOARCH = 'arm64'
+          go build -trimpath -ldflags $ldflags -o (Join-Path $outDir 'agy-connect-windows-arm64.exe') .
+          if ($LASTEXITCODE -ne 0) { throw "go build windows/arm64 failed" }
+
+      - name: Build and optionally Authenticode-sign WiX v4 MSIs
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          WINDOWS_SIGN_CERT_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_CERT_PFX_BASE64 }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          WINDOWS_SIGN_CERT_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_CERT_THUMBPRINT }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'windows-out'
+
+          # Locate Windows SDK signtool.exe when signing credentials are provided.
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_PFX_BASE64) -or -not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_THUMBPRINT)) {
+            $sdkBin = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\bin' -Filter 'signtool.exe' -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if ($sdkBin) {
+              $env:PATH = "$($sdkBin.DirectoryName);$env:PATH"
+            }
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_PFX_BASE64)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP 'agy-codesign.pfx'
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_PFX_BASE64))
+            $env:WINDOWS_SIGN_CERT_PFX = $pfxPath
+          }
+
+          # Agencies using Azure Trusted Signing (OIDC) instead of a PFX can add an
+          # azure/trusted-signing-action step after MSI generation; see docs/infrastructure.md.
+          .\packaging\windows\build_msi.ps1 `
+            -BinaryPath (Join-Path $outDir 'agy-connect-windows-amd64.exe') `
+            -Version $env:RELEASE_VERSION `
+            -Arch x64 `
+            -OutFile (Join-Path $outDir 'agy-connect-windows-amd64.msi')
+
+          .\packaging\windows\build_msi.ps1 `
+            -BinaryPath (Join-Path $outDir 'agy-connect-windows-arm64.exe') `
+            -Version $env:RELEASE_VERSION `
+            -Arch arm64 `
+            -OutFile (Join-Path $outDir 'agy-connect-windows-arm64.msi')
+
+      - name: Clean up ephemeral Windows signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'agy-codesign.pfx'
+          if (Test-Path -LiteralPath $pfxPath) {
+            Remove-Item -LiteralPath $pfxPath -Force
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/windows-out/agy-connect-windows-amd64.exe
+            ${{ runner.temp }}/windows-out/agy-connect-windows-arm64.exe
+            ${{ runner.temp }}/windows-out/agy-connect-windows-amd64.msi
+            ${{ runner.temp }}/windows-out/agy-connect-windows-arm64.msi
+
+  build_linux_and_release:
+    name: Linux .deb/.rpm (nfpm), VSIX, Cosign OIDC & Manifests
+    needs: [prepare, build_macos, build_windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-artifacts
+          path: ${{ runner.temp }}/release-dist
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-artifacts
+          path: ${{ runner.temp }}/release-dist
+
+      - name: Cross-compile linux/amd64 and linux/arm64 binaries
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          PINNED_BROKER_HOSTS: ${{ needs.prepare.outputs.pinned_broker_hosts }}
+        working-directory: client/agy-connect
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/release-dist"
+          mkdir -p "${DIST_DIR}"
+          LDFLAGS="-s -w -X main.Version=${RELEASE_VERSION}"
+          if [ -n "${PINNED_BROKER_HOSTS}" ]; then
+            LDFLAGS="${LDFLAGS} -X main.PinnedBrokerHosts=${PINNED_BROKER_HOSTS}"
+          fi
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o "${DIST_DIR}/agy-connect-linux-amd64" .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o "${DIST_DIR}/agy-connect-linux-arm64" .
+
+      - name: Install nfpm and build Linux .deb & .rpm packages (with optional GPG signing)
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          LINUX_GPG_PRIVATE_KEY_BASE64: ${{ secrets.LINUX_GPG_PRIVATE_KEY_BASE64 }}
+          LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/release-dist"
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.1
+          NFPM_BIN="$(go env GOPATH)/bin/nfpm"
+          "${NFPM_BIN}" --version
+
+          GPG_KEY_FILE=""
+          if [ -n "${LINUX_GPG_PRIVATE_KEY_BASE64}" ]; then
+            GPG_KEY_FILE="${RUNNER_TEMP}/linux-signing-key.asc"
+            printf '%s' "${LINUX_GPG_PRIVATE_KEY_BASE64}" | base64 --decode > "${GPG_KEY_FILE}"
+            chmod 600 "${GPG_KEY_FILE}"
+            echo "==> GPG signing enabled for Linux .deb and .rpm packages."
+          else
+            echo "[INFO] LINUX_GPG_PRIVATE_KEY_BASE64 not set; building unsigned .deb/.rpm packages."
+          fi
+
+          for ARCH in amd64 arm64; do
+            BIN_PATH="${DIST_DIR}/agy-connect-linux-${ARCH}"
+            ARCH="${ARCH}" \
+            VERSION="${RELEASE_VERSION}" \
+            BINARY_PATH="${BIN_PATH}" \
+            GPG_KEY_FILE="${GPG_KEY_FILE}" \
+            GPG_KEY_PASSPHRASE="${LINUX_GPG_PASSPHRASE}" \
+              "${NFPM_BIN}" package \
+                --config packaging/linux/nfpm.yaml \
+                --packager deb \
+                --target "${DIST_DIR}/agy-connect-linux-${ARCH}.deb"
+
+            ARCH="${ARCH}" \
+            VERSION="${RELEASE_VERSION}" \
+            BINARY_PATH="${BIN_PATH}" \
+            GPG_KEY_FILE="${GPG_KEY_FILE}" \
+            GPG_KEY_PASSPHRASE="${LINUX_GPG_PASSPHRASE}" \
+              "${NFPM_BIN}" package \
+                --config packaging/linux/nfpm.yaml \
+                --packager rpm \
+                --target "${DIST_DIR}/agy-connect-linux-${ARCH}.rpm"
+
+            dpkg-deb -I "${DIST_DIR}/agy-connect-linux-${ARCH}.deb"
+          done
+
+      - name: Clean up ephemeral Linux GPG key
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/linux-signing-key.asc"
+
+      - name: Build and verify Antigravity IDE extension (.vsix)
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/release-dist"
+          node --test client/agy-connect-vscode/test/extension.test.mjs
+          node client/agy-connect-vscode/scripts/build_vsix.mjs --out "${DIST_DIR}/agy-connect.vsix"
+          python3 - "${DIST_DIR}/agy-connect.vsix" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "r") as zf:
+              assert zf.testzip() is None
+              names = set(zf.namelist())
+              assert "extension.vsixmanifest" in names and "extension/src/extension.js" in names
+              print(f"[OK] Verified release VSIX ({len(names)} entries)")
+          PY
+
+      - name: Generate unified SHA256SUMS & render Winget / Homebrew manifests
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          DOWNLOAD_BASE_URL: ${{ needs.prepare.outputs.download_base_url }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/release-dist"
+          (
+            cd "${DIST_DIR}"
+            sha256sum \
+              agy-connect-darwin-arm64 \
+              agy-connect-darwin-amd64 \
+              agy-connect-linux-amd64 \
+              agy-connect-linux-arm64 \
+              agy-connect-windows-amd64.exe \
+              agy-connect-windows-arm64.exe \
+              agy-connect-macos-universal.pkg \
+              agy-connect-windows-amd64.msi \
+              agy-connect-windows-arm64.msi \
+              agy-connect-linux-amd64.deb \
+              agy-connect-linux-arm64.deb \
+              agy-connect-linux-amd64.rpm \
+              agy-connect-linux-arm64.rpm \
+              agy-connect.vsix \
+              > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+          python3 - "${DIST_DIR}" <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          dist_dir = pathlib.Path(sys.argv[1])
+          version = os.environ["RELEASE_VERSION"]
+          base_url = os.environ["DOWNLOAD_BASE_URL"].rstrip("/")
+
+          sums = {}
+          for line in (dist_dir / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+              parts = line.strip().split()
+              if len(parts) >= 2:
+                  sums[parts[1].lstrip("*")] = parts[0].lower()
+
+          winget_tpl = pathlib.Path("packaging/winget/ThailandGov.AgyConnect.yaml").read_text(encoding="utf-8")
+          winget_out = (
+              winget_tpl
+              .replace("__VERSION__", version)
+              .replace("__DOWNLOAD_BASE_URL__", base_url)
+              .replace("__SHA256_WINDOWS_AMD64_MSI__", sums["agy-connect-windows-amd64.msi"].upper())
+              .replace("__SHA256_WINDOWS_ARM64_MSI__", sums["agy-connect-windows-arm64.msi"].upper())
+          )
+          assert not re.search(r"__[A-Z0-9_]+__", winget_out), "Unreplaced Winget template placeholder!"
+          (dist_dir / "ThailandGov.AgyConnect.yaml").write_text(winget_out, encoding="utf-8")
+
+          brew_tpl = pathlib.Path("packaging/homebrew/agy-connect.rb").read_text(encoding="utf-8")
+          brew_out = (
+              brew_tpl
+              .replace("__VERSION__", version)
+              .replace("__DOWNLOAD_BASE_URL__", base_url)
+              .replace("__SHA256_DARWIN_ARM64__", sums["agy-connect-darwin-arm64"])
+              .replace("__SHA256_DARWIN_AMD64__", sums["agy-connect-darwin-amd64"])
+              .replace("__SHA256_LINUX_ARM64__", sums["agy-connect-linux-arm64"])
+              .replace("__SHA256_LINUX_AMD64__", sums["agy-connect-linux-amd64"])
+          )
+          assert not re.search(r"__[A-Z0-9_]+__", brew_out), "Unreplaced Homebrew template placeholder!"
+          (dist_dir / "agy-connect.rb").write_text(brew_out, encoding="utf-8")
+          print("[OK] Rendered ThailandGov.AgyConnect.yaml and agy-connect.rb")
+          PY
+
+      - name: Sign SHA256SUMS with Sigstore cosign keyless OIDC
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/release-dist"
+          cosign sign-blob --yes \
+            --output-signature "${DIST_DIR}/SHA256SUMS.sig" \
+            --output-certificate "${DIST_DIR}/SHA256SUMS.pem" \
+            --bundle "${DIST_DIR}/SHA256SUMS.sigstore.json" \
+            "${DIST_DIR}/SHA256SUMS"
+
+          cosign verify-blob \
+            --bundle "${DIST_DIR}/SHA256SUMS.sigstore.json" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            --certificate-identity-regexp "^https://github\.com/${REPO}/\.github/workflows/release-client\.yml@" \
+            "${DIST_DIR}/SHA256SUMS"
+
+      - name: Publish VSIX to Open VSX Registry (optional on tag push)
+        if: github.ref_type == 'tag'
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${OVSX_PAT}" ]; then
+            echo "[INFO] OVSX_PAT secret not set; skipping Open VSX Registry publish."
+            exit 0
+          fi
+          npx --yes ovsx publish "${RUNNER_TEMP}/release-dist/agy-connect.vsix" -p "${OVSX_PAT}"
+
+      - name: Upload signed release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: citizen-client-release-${{ needs.prepare.outputs.tag }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/release-dist/*
+
+      - name: Publish GitHub Release on version tag push
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          PINNED_BROKER_HOSTS: ${{ needs.prepare.outputs.pinned_broker_hosts }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/release-dist"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          ## Antigravity Connect ${RELEASE_TAG}
+
+          Multi-OS zero-key-exposure client artifacts (ES256 + RFC 9449 DPoP):
+
+          - **Antigravity IDE Extension:** \`agy-connect.vsix\`
+          - **macOS Universal Installer:** \`agy-connect-macos-universal.pkg\`
+          - **Windows Per-User Installers:** \`agy-connect-windows-amd64.msi\`, \`agy-connect-windows-arm64.msi\`
+          - **Linux Native Packages:** \`agy-connect-linux-amd64.{deb,rpm}\`, \`agy-connect-linux-arm64.{deb,rpm}\`
+          - **Standalone CLI Binaries:** \`agy-connect-{darwin,linux,windows}-*\`
+          - **Package Manager Manifests:** \`ThailandGov.AgyConnect.yaml\` (Winget), \`agy-connect.rb\` (Homebrew)
+          - **Verification:** \`SHA256SUMS\` + Sigstore keyless OIDC bundle (\`SHA256SUMS.sigstore.json\`, \`SHA256SUMS.sig\`, \`SHA256SUMS.pem\`)
+          - **Compile-time PinnedBrokerHosts:** \`${PINNED_BROKER_HOSTS:-unpinned}\`
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${DIST_DIR}"/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" "${DIST_DIR}"/* \
+              --title "Antigravity Connect ${RELEASE_TAG}" \
+              --notes-file "${NOTES_FILE}"
+          fi

@@ -12,6 +12,7 @@ import {
   resolveModelAlias,
   type DeveloperCoachingSummary,
   type IssueKeyResponse,
+  type PortalMeResponse,
   type PortalWhoAmIResponse,
   type ResolvedUserHierarchy,
   type SelfEnrollResponse,
@@ -657,7 +658,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
       });
       coaching.topTools = topTools;
 
-      return {
+      const response: PortalMeResponse = {
         user: userNode,
         team: {
           teamId: teamNode.teamId,
@@ -693,6 +694,16 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         zeroExposureBrokerEnabled: opsSettings.zeroExposureBrokerEnabled ?? true,
         maxDevicesPerUser: opsSettings.maxDevicesPerUser ?? 2,
         enrolledDevices: enrolledDevicesPage.items,
+        distIdeExtensionEnabled: opsSettings.distIdeExtensionEnabled ?? true,
+        distDesktopInstallerEnabled: opsSettings.distDesktopInstallerEnabled ?? true,
+        distMdmKitsEnabled: opsSettings.distMdmKitsEnabled ?? true,
+        distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
+        allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
+        primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
+        extensionPublisherId: opsSettings.extensionPublisherId ?? 'gov-agy.agy-connect',
+        extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,
+        officialDownloadDomain: opsSettings.officialDownloadDomain ?? null,
+        hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,
         allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
         mtlsEnabled: services.config.mtlsEnabled,
         effectiveAllowedModels,
@@ -774,6 +785,7 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
           curlTest: `curl -N -X POST "${gwHost}/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse" \\\n  -H "Authorization: Bearer <PASTE_YOUR_PERSONAL_KEY>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"Summarize our gateway budget status"}]}]}'`,
         },
       };
+      return response;
     },
   );
 

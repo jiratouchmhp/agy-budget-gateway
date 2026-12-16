@@ -14,6 +14,7 @@ import {
   UpdatePartnerFederationInputSchema,
   isSafeHttpsIssuerUrl,
   type PartnerFederationConfig,
+  type PartnerHandoffDownloads,
   type PartnerHandoffResponse,
   type Team,
   type User,
@@ -22,6 +23,7 @@ import type { AppConfig } from '../config.js';
 import { BrokerCryptoError, generateOpaqueToken } from '../services/brokerCrypto.js';
 import { buildSessionCookieHeader, createSessionToken } from '../services/sessionAuth.js';
 import {
+  buildEnrollmentDeepLinks,
   isCohortExpired,
   parseOrReply,
   recordAdminAudit,
@@ -773,6 +775,23 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
 
       const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
       const encodedCode = encodeURIComponent(bootstrapCode);
+      const pipeToShellAllowed = Boolean(opsSettings.allowPipeToShellInstallers);
+      const deepLinks = buildEnrollmentDeepLinks({
+        bootstrapCode,
+        brokerUrl: endpoints.brokerPublicUrl,
+        gatewayUrl: endpoints.gatewayPublicHost,
+        controlPlaneUrl: endpoints.controlPlaneHost,
+        extensionPublisherId: opsSettings.extensionPublisherId,
+      });
+      const downloads: PartnerHandoffDownloads = {
+        vsixUrl: `${endpoints.setupBaseUrl}/extension.vsix`,
+        macosPkgUrl: `${endpoints.setupBaseUrl}/package/macos-pkg`,
+        windowsMsiUrl: `${endpoints.setupBaseUrl}/package/windows-msi`,
+        linuxDebUrl: `${endpoints.setupBaseUrl}/package/linux-deb`,
+        linuxRpmUrl: `${endpoints.setupBaseUrl}/package/linux-rpm`,
+        checksumsUrl: `${endpoints.setupBaseUrl}/checksums.txt`,
+        manifestUrl: `${endpoints.setupBaseUrl}/manifest`,
+      };
 
       const response: PartnerHandoffResponse = {
         bootstrapCode,
@@ -783,12 +802,18 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
         teamName: team.name,
         isNewCitizen,
         ssoLaunchUrl: `${endpoints.controlPlaneHost}/?mode=portal`,
-        installCommands: {
-          unix: `curl -fsSL "${endpoints.setupBaseUrl}/install.sh?code=${encodedCode}" | bash`,
-          windows: `irm "${endpoints.setupBaseUrl}/install.ps1?code=${encodedCode}" | iex`,
-          revertUnix: `curl -fsSL "${endpoints.setupBaseUrl}/uninstall.sh" | bash`,
-          revertWindows: `irm "${endpoints.setupBaseUrl}/uninstall.ps1" | iex`,
-        },
+        primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
+        pipeToShellAllowed,
+        deepLinks,
+        downloads,
+        installCommands: pipeToShellAllowed
+          ? {
+              unix: `curl -fsSL "${endpoints.setupBaseUrl}/install.sh?code=${encodedCode}" | bash`,
+              windows: `irm "${endpoints.setupBaseUrl}/install.ps1?code=${encodedCode}" | iex`,
+              revertUnix: `curl -fsSL "${endpoints.setupBaseUrl}/uninstall.sh" | bash`,
+              revertWindows: `irm "${endpoints.setupBaseUrl}/uninstall.ps1" | iex`,
+            }
+          : null,
       };
       return response;
     } catch (err) {

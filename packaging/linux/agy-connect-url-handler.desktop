@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Antigravity Connect URL Handler
+Comment=Enroll workstation via agy-connect:// deep link
+Exec=/usr/bin/agy-connect enroll-uri %u
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+Categories=Network;Utility;
+MimeType=x-scheme-handler/agy-connect;

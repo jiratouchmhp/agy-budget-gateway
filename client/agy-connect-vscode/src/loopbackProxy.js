@@ -1,0 +1,922 @@
+'use strict';
+
+const http = require('node:http');
+const https = require('node:https');
+const {
+  BROKER_TOKEN_PREFIX,
+  createDpopProof,
+  parseBrokerTokenExpiryMs,
+  timingSafeEqualStrings,
+} = require('./dpopCrypto');
+
+const DEFAULT_PORT = 8787;
+const DEFAULT_REFRESH_LEAD_MS = 2 * 60 * 1000; // 2 minutes
+const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024; // 64 MiB
+const DEFAULT_BROKER_TIMEOUT_MS = 30 * 1000;
+const LOCAL_SECRET_HEADER = 'x-agy-local-secret';
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'trailers',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+const STRIPPED_INBOUND_HEADERS = new Set([
+  'host',
+  'authorization',
+  'x-api-key',
+  'x-goog-api-key',
+  'dpop',
+  'x-agy-local-secret',
+  'x-serverless-authorization',
+]);
+
+const BROKER_DOMAIN_404_CODES = new Set([
+  'DEVICE_NOT_FOUND',
+  'USER_NOT_FOUND',
+  'ENROLLMENT_NOT_FOUND',
+  'TEAM_NOT_FOUND',
+]);
+
+/**
+ * Validates that the HTTP Host header targets a loopback address (DNS-rebinding guard).
+ * @param {string | undefined} hostHeader
+ * @returns {{ host: string, port: number } | null}
+ */
+function parseLoopbackHost(hostHeader) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return null;
+
+  let host = '';
+  let rest = '';
+  if (raw.startsWith('[::1]')) {
+    host = '[::1]';
+    rest = raw.slice(5);
+  } else if (raw === '127.0.0.1' || raw.startsWith('127.0.0.1:')) {
+    host = '127.0.0.1';
+    rest = raw.slice('127.0.0.1'.length);
+  } else if (raw === 'localhost' || raw.startsWith('localhost:')) {
+    host = 'localhost';
+    rest = raw.slice('localhost'.length);
+  } else {
+    return null;
+  }
+
+  if (!rest) {
+    return { host, port: 80 };
+  }
+  if (!rest.startsWith(':')) {
+    return null;
+  }
+  const port = Number.parseInt(rest.slice(1), 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || String(port) !== rest.slice(1)) {
+    return null;
+  }
+  return { host, port };
+}
+
+/**
+ * Validates Origin header for loopback CSRF protection.
+ * @param {string} originHeader
+ * @param {number} reqPort
+ * @returns {boolean}
+ */
+function isAllowedLoopbackOrigin(originHeader, reqPort) {
+  const raw = String(originHeader || '').trim();
+  if (!raw || raw.toLowerCase() === 'null') return false;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:') return false;
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    return false;
+  }
+  if (parsed.username || parsed.password) return false;
+  const hostInfo = parseLoopbackHost(parsed.host);
+  return Boolean(hostInfo && hostInfo.port === reqPort);
+}
+
+/**
+ * Detects path traversal segments (including up to 3 layers of percent-encoding).
+ * @param {string} rawPath
+ * @returns {boolean}
+ */
+function hasPathTraversal(rawPath) {
+  let candidate = String(rawPath || '');
+  for (let i = 0; i < 3; i += 1) {
+    if (candidate.includes('\\') || candidate.includes('\0')) {
+      return true;
+    }
+    const segments = candidate.split('/');
+    for (const seg of segments) {
+      if (seg === '..' || seg === '.') {
+        return true;
+      }
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(candidate);
+    } catch {
+      return true;
+    }
+    if (decoded === candidate) break;
+    candidate = decoded;
+  }
+  return false;
+}
+
+/**
+ * Enforces allowed Antigravity inference and OTLP telemetry path prefixes.
+ * @param {string} cleanPath
+ * @returns {boolean}
+ */
+function isAllowedProxyPath(cleanPath) {
+  if (cleanPath === 'models' || cleanPath.startsWith('models/')) {
+    return true;
+  }
+  for (const prefix of ['v1beta/', 'v1beta1/', 'v1/', 'agy-otel/', 'chat/', 'key/']) {
+    if (cleanPath.startsWith(prefix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts header names listed in `Connection:` hop-by-hop directives.
+ * @param {http.IncomingHttpHeaders} headers
+ * @returns {Set<string>}
+ */
+function parseConnectionTokens(headers) {
+  const tokens = new Set();
+  const raw = headers.connection;
+  const values = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  for (const val of values) {
+    for (const part of String(val).split(',')) {
+      const cleaned = part.trim().toLowerCase();
+      if (cleaned) tokens.add(cleaned);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Copies inbound request headers while stripping hop-by-hop and sensitive auth headers
+ * (including `X-AGY-Local-Secret` and any caller `Authorization` / `DPoP`).
+ * @param {http.IncomingHttpHeaders} src
+ * @returns {Record<string, string | string[]>}
+ */
+function sanitizeRequestHeaders(src) {
+  const connTokens = parseConnectionTokens(src);
+  const out = {};
+  for (const [key, val] of Object.entries(src)) {
+    if (val === undefined) continue;
+    const lk = key.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(lk) || connTokens.has(lk) || STRIPPED_INBOUND_HEADERS.has(lk)) {
+      continue;
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+/**
+ * Copies upstream response headers while stripping hop-by-hop directives.
+ * @param {http.IncomingHttpHeaders} src
+ * @returns {Record<string, string | string[]>}
+ */
+function sanitizeResponseHeaders(src) {
+  const connTokens = parseConnectionTokens(src);
+  const out = {};
+  for (const [key, val] of Object.entries(src)) {
+    if (val === undefined) continue;
+    const lk = key.toLowerCase();
+    if (HOP_BY_HOP_HEADERS.has(lk) || connTokens.has(lk)) {
+      continue;
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+/**
+ * Sends a small JSON HTTP(S) POST request using Node built-ins (zero external deps).
+ * @param {string} targetUrl
+ * @param {object} payload
+ * @param {Record<string, string>} extraHeaders
+ * @param {number} [timeoutMs=30000]
+ * @returns {Promise<{ statusCode: number, bodyText: string, json: any }>}
+ */
+function postJsonBuiltin(targetUrl, payload, extraHeaders = {}, timeoutMs = DEFAULT_BROKER_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const bodyBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'Content-Length': String(bodyBuf.length),
+          ...extraHeaders,
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        const maxRespBytes = 1024 * 1024;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total <= maxRespBytes) {
+            chunks.push(chunk);
+          }
+        });
+        res.on('end', () => {
+          const bodyText = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = bodyText.trim() ? JSON.parse(bodyText) : null;
+          } catch {
+            json = null;
+          }
+          resolve({
+            statusCode: res.statusCode || 0,
+            bodyText,
+            json,
+          });
+        });
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Broker request timed out after ${timeoutMs}ms`));
+    });
+    req.on('error', (err) => {
+      reject(err);
+    });
+    req.end(bodyBuf);
+  });
+}
+
+function writeJson(res, statusCode, payload, extraHeaders = {}) {
+  if (res.headersSent) return;
+  const body = `${JSON.stringify(payload)}\n`;
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': String(Buffer.byteLength(body)),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+/**
+ * Hardened 127.0.0.1 loopback DPoP-signing proxy server.
+ *
+ * - Strictly binds to `127.0.0.1`
+ * - Exposes secret-free `GET /healthz` (and `GET /_agy_connect/health`)
+ * - Enforces constant-time `X-AGY-Local-Secret` on all other routes (403 otherwise)
+ * - Keeps short-lived `agy_bt_<jwt>` access tokens strictly in RAM
+ * - Performs single-flight DPoP-authenticated token refreshes with refresh-token rotation
+ * - Streams LLM inference (including SSE) and `/agy-otel/*` OTLP telemetry unbuffered
+ */
+class LoopbackProxy {
+  /**
+   * @param {{
+   *   port?: number,
+   *   localSecret: string,
+   *   deviceId: string,
+   *   privateJwk: object,
+   *   publicJwk: object,
+   *   brokerUrl: string,
+   *   gatewayUrl: string,
+   *   refreshToken: string,
+   *   accessToken?: string | null,
+   *   accessTokenExpiresAt?: number | string | null,
+   *   userEmail?: string,
+   *   teamName?: string,
+   *   cohortExpiresAt?: string | null,
+   *   secretStore?: { saveCredentials?: (creds: object) => Promise<void> | void, save?: (creds: object) => Promise<void> | void } | ((creds: object) => Promise<void> | void),
+   *   refreshLeadMs?: number,
+   *   maxBodyBytes?: number,
+   *   brokerTimeoutMs?: number,
+   *   nowFn?: () => number,
+   *   logger?: { info?: (...args: any[]) => void, warn?: (...args: any[]) => void, error?: (...args: any[]) => void }
+   * }} options
+   */
+  constructor(options) {
+    if (!options || typeof options !== 'object') {
+      throw new Error('LoopbackProxy options object is required');
+    }
+    if (typeof options.localSecret !== 'string' || !options.localSecret.trim()) {
+      throw new Error('LoopbackProxy requires a non-empty localSecret');
+    }
+    if (!options.privateJwk || !options.publicJwk) {
+      throw new Error('LoopbackProxy requires privateJwk and publicJwk');
+    }
+    if (!options.brokerUrl || !options.gatewayUrl) {
+      throw new Error('LoopbackProxy requires brokerUrl and gatewayUrl');
+    }
+
+    this._configuredPort = options.port !== undefined ? options.port : DEFAULT_PORT;
+    this._boundPort = null;
+    this._localSecret = options.localSecret.trim();
+    this._deviceId = String(options.deviceId || '');
+    this._privateJwk = options.privateJwk;
+    this._publicJwk = options.publicJwk;
+    this._brokerUrl = String(options.brokerUrl).trim().replace(/\/+$/, '');
+    this._gatewayUrl = String(options.gatewayUrl).trim().replace(/\/+$/, '');
+    this._refreshToken = String(options.refreshToken || '');
+    this._userEmail = String(options.userEmail || '');
+    this._teamName = String(options.teamName || '');
+    this._cohortExpiresAt = options.cohortExpiresAt || null;
+    this._secretStore = options.secretStore || null;
+    this._refreshLeadMs =
+      options.refreshLeadMs !== undefined ? options.refreshLeadMs : DEFAULT_REFRESH_LEAD_MS;
+    this._maxBodyBytes = options.maxBodyBytes || DEFAULT_MAX_BODY_BYTES;
+    this._brokerTimeoutMs = options.brokerTimeoutMs || DEFAULT_BROKER_TIMEOUT_MS;
+    this._nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
+    this._logger = options.logger || null;
+
+    // Strictly RAM-only access token state (never written to disk or SecretStorage)
+    this._accessToken =
+      typeof options.accessToken === 'string' && options.accessToken.startsWith(BROKER_TOKEN_PREFIX)
+        ? options.accessToken
+        : null;
+    this._tokenExpiresAtMs = this._resolveInitialExpiry(
+      this._accessToken,
+      options.accessTokenExpiresAt,
+    );
+    this._refreshInFlight = null;
+    this._server = null;
+  }
+
+  _resolveInitialExpiry(accessToken, explicitExpiry) {
+    if (!accessToken) return 0;
+    let expMs = 0;
+    if (typeof explicitExpiry === 'number' && Number.isFinite(explicitExpiry) && explicitExpiry > 0) {
+      expMs = explicitExpiry > 1e12 ? explicitExpiry : explicitExpiry * 1000;
+    } else if (typeof explicitExpiry === 'string' && explicitExpiry.trim()) {
+      const parsed = Date.parse(explicitExpiry);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        expMs = parsed;
+      }
+    }
+    const jwtExpMs = parseBrokerTokenExpiryMs(accessToken);
+    if (jwtExpMs && (!expMs || jwtExpMs < expMs)) {
+      expMs = jwtExpMs;
+    }
+    return expMs;
+  }
+
+  get port() {
+    return this._boundPort;
+  }
+
+  get isRunning() {
+    return Boolean(this._server && this._server.listening);
+  }
+
+  /**
+   * Returns strictly non-secret health metadata for `/healthz` and status UI.
+   */
+  getHealthSnapshot() {
+    const nowMs = this._nowFn();
+    const hasToken = Boolean(this._accessToken && this._tokenExpiresAtMs > 0);
+    const remainingSec =
+      hasToken && this._tokenExpiresAtMs > nowMs
+        ? Math.floor((this._tokenExpiresAtMs - nowMs) / 1000)
+        : 0;
+    return {
+      ok: true,
+      mode: 'vscode_extension_dpop',
+      deviceId: this._deviceId,
+      userEmail: this._userEmail,
+      teamName: this._teamName,
+      port: this._boundPort || this._configuredPort,
+      tokenExpiresAt: hasToken ? new Date(this._tokenExpiresAtMs).toISOString() : null,
+      tokenExpiresInSec: remainingSec,
+    };
+  }
+
+  /**
+   * Immediately clears the RAM access token if it matches `failedToken` (e.g. after upstream 401).
+   * @param {string} failedToken
+   */
+  invalidateAccessToken(failedToken) {
+    if (!failedToken || this._accessToken === failedToken) {
+      this._accessToken = null;
+      this._tokenExpiresAtMs = 0;
+    }
+  }
+
+  /**
+   * Returns a valid in-RAM `agy_bt_<jwt>` access token, using a single-flight lock to refresh
+   * against the token broker before expiry without ever racing refresh-token rotation.
+   * @returns {Promise<string>}
+   */
+  async getValidAccessToken() {
+    const nowMs = this._nowFn();
+    if (
+      this._accessToken &&
+      this._tokenExpiresAtMs > 0 &&
+      nowMs + this._refreshLeadMs < this._tokenExpiresAtMs
+    ) {
+      return this._accessToken;
+    }
+
+    if (this._refreshInFlight) {
+      return this._refreshInFlight;
+    }
+
+    this._refreshInFlight = this._executeTokenRefresh().finally(() => {
+      this._refreshInFlight = null;
+    });
+    return this._refreshInFlight;
+  }
+
+  async _persistRotatedCredentials() {
+    if (!this._secretStore) return;
+    // Strictly persist ONLY durable device credentials — NEVER accessToken!
+    const snapshot = {
+      deviceId: this._deviceId,
+      privateJwk: this._privateJwk,
+      publicJwk: this._publicJwk,
+      refreshToken: this._refreshToken,
+      brokerUrl: this._brokerUrl,
+      gatewayUrl: this._gatewayUrl,
+      userEmail: this._userEmail,
+      teamName: this._teamName,
+      cohortExpiresAt: this._cohortExpiresAt,
+    };
+    if (typeof this._secretStore === 'function') {
+      await this._secretStore(snapshot);
+    } else if (typeof this._secretStore.saveCredentials === 'function') {
+      await this._secretStore.saveCredentials(snapshot);
+    } else if (typeof this._secretStore.save === 'function') {
+      await this._secretStore.save(snapshot);
+    }
+  }
+
+  async _executeTokenRefresh() {
+    if (!this._deviceId || !this._refreshToken) {
+      throw new Error('Cannot refresh broker token: missing deviceId or refreshToken');
+    }
+
+    // Prefer wire-contract POST <brokerUrl>/token (Control Plane & Gateway Relay), with
+    // clean HTTP 404 route fallback to POST <brokerUrl>/token/refresh.
+    const candidatePaths = ['/token', '/token/refresh'];
+    let lastError = null;
+
+    for (let i = 0; i < candidatePaths.length; i += 1) {
+      const endpoint = `${this._brokerUrl}${candidatePaths[i]}`;
+      // Per RFC 9449 & Control Plane wire contract: `ath` MUST be omitted on token refresh.
+      const dpopProof = createDpopProof({
+        privateJwk: this._privateJwk,
+        publicJwk: this._publicJwk,
+        method: 'POST',
+        url: endpoint,
+        nowSec: Math.floor(this._nowFn() / 1000),
+      });
+
+      const resp = await postJsonBuiltin(
+        endpoint,
+        {
+          deviceId: this._deviceId,
+          refreshToken: this._refreshToken,
+        },
+        { DPoP: dpopProof },
+        this._brokerTimeoutMs,
+      );
+
+      if (resp.statusCode === 404 && i < candidatePaths.length - 1) {
+        const domainCode =
+          resp.json && typeof resp.json.code === 'string' ? resp.json.code : '';
+        if (!BROKER_DOMAIN_404_CODES.has(domainCode)) {
+          continue;
+        }
+      }
+
+      if (resp.statusCode !== 200 || !resp.json || typeof resp.json !== 'object') {
+        lastError = new Error(
+          `Broker refresh ${endpoint} returned HTTP ${resp.statusCode}: ${resp.bodyText.trim().slice(0, 300)}`,
+        );
+        break;
+      }
+
+      const data = resp.json;
+      if (
+        typeof data.accessToken !== 'string' ||
+        !data.accessToken.startsWith(BROKER_TOKEN_PREFIX)
+      ) {
+        lastError = new Error('Broker refresh response missing agy_bt_ accessToken');
+        break;
+      }
+
+      const nowMs = this._nowFn();
+      const ttlSec =
+        typeof data.expiresIn === 'number' && Number.isFinite(data.expiresIn) && data.expiresIn > 0
+          ? data.expiresIn
+          : 900;
+      let expMs = nowMs + ttlSec * 1000;
+      const jwtExpMs = parseBrokerTokenExpiryMs(data.accessToken);
+      if (jwtExpMs && jwtExpMs < expMs) {
+        expMs = jwtExpMs;
+      }
+
+      this._accessToken = data.accessToken;
+      this._tokenExpiresAtMs = expMs;
+
+      let rotated = false;
+      if (
+        typeof data.refreshToken === 'string' &&
+        data.refreshToken.trim() &&
+        data.refreshToken !== this._refreshToken
+      ) {
+        this._refreshToken = data.refreshToken;
+        rotated = true;
+      }
+      if (typeof data.gatewayUrl === 'string' && data.gatewayUrl.trim()) {
+        const cleanedGw = data.gatewayUrl.trim().replace(/\/+$/, '');
+        if (cleanedGw !== this._gatewayUrl) {
+          this._gatewayUrl = cleanedGw;
+          rotated = true;
+        }
+      }
+
+      if (rotated) {
+        try {
+          await this._persistRotatedCredentials();
+        } catch (persistErr) {
+          if (this._logger && typeof this._logger.warn === 'function') {
+            this._logger.warn(
+              `Failed to persist rotated refresh token: ${persistErr instanceof Error ? persistErr.message : String(persistErr)}`,
+            );
+          }
+        }
+      }
+
+      return this._accessToken;
+    }
+
+    throw lastError || new Error('Broker token refresh failed');
+  }
+
+  /**
+   * Starts the HTTP loopback server bound strictly to `127.0.0.1`.
+   * @returns {Promise<{ host: '127.0.0.1', port: number, url: string }>}
+   */
+  start() {
+    if (this._server && this._server.listening) {
+      return Promise.resolve({
+        host: '127.0.0.1',
+        port: this._boundPort,
+        url: `http://127.0.0.1:${this._boundPort}`,
+      });
+    }
+
+    return new Promise((resolve, reject) => {
+      const server = http.createServer((req, res) => {
+        this._handleRequest(req, res).catch((err) => {
+          if (!res.headersSent) {
+            writeJson(res, 502, {
+              error: `Loopback proxy error: ${err instanceof Error ? err.message : String(err)}`,
+            });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        });
+      });
+
+      server.requestTimeout = 0; // Never cut off long-running SSE inference streams
+      server.headersTimeout = 30 * 1000;
+      server.keepAliveTimeout = 60 * 1000;
+
+      const onError = (err) => {
+        server.removeListener('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.removeListener('error', onError);
+        const addr = server.address();
+        this._server = server;
+        this._boundPort = typeof addr === 'object' && addr ? addr.port : this._configuredPort;
+        resolve({
+          host: '127.0.0.1',
+          port: this._boundPort,
+          url: `http://127.0.0.1:${this._boundPort}`,
+        });
+      };
+
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(this._configuredPort, '127.0.0.1');
+    });
+  }
+
+  /**
+   * Stops the HTTP loopback server gracefully and clears the RAM-only access token.
+   * @returns {Promise<void>}
+   */
+  stop() {
+    this._accessToken = null;
+    this._tokenExpiresAtMs = 0;
+
+    const server = this._server;
+    this._server = null;
+    this._boundPort = null;
+
+    if (!server) {
+      return Promise.resolve();
+    }
+
+    return new Promise((resolve) => {
+      server.close(() => resolve());
+      if (typeof server.closeAllConnections === 'function') {
+        server.closeAllConnections();
+      }
+    });
+  }
+
+  /**
+   * @param {http.IncomingMessage} req
+   * @param {http.ServerResponse} res
+   */
+  async _handleRequest(req, res) {
+    // 1. DNS-rebinding guard: strictly enforce loopback Host header
+    const hostInfo = parseLoopbackHost(req.headers.host);
+    if (!hostInfo) {
+      writeJson(res, 403, { error: 'Forbidden Host header' });
+      return;
+    }
+
+    // 2. CSRF protection: block cross-site Sec-Fetch-Site and non-loopback Origin
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+    if (secFetchSite === 'cross-site') {
+      writeJson(res, 403, { error: 'Cross-site request blocked' });
+      return;
+    }
+    const origin = String(req.headers.origin || '').trim();
+    if (origin && !isAllowedLoopbackOrigin(origin, hostInfo.port)) {
+      writeJson(res, 403, { error: 'Cross-origin request blocked' });
+      return;
+    }
+
+    // 3. Path traversal guard on raw URL path
+    const rawReqUrl = String(req.url || '/');
+    const qIdx = rawReqUrl.indexOf('?');
+    const rawPathPart = qIdx >= 0 ? rawReqUrl.slice(0, qIdx) : rawReqUrl;
+    const rawQueryPart = qIdx >= 0 ? rawReqUrl.slice(qIdx + 1) : '';
+    if (hasPathTraversal(rawPathPart)) {
+      writeJson(res, 400, { error: 'Invalid path traversal segment' });
+      return;
+    }
+
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(rawPathPart);
+    } catch {
+      writeJson(res, 400, { error: 'Malformed URL path encoding' });
+      return;
+    }
+    if (hasPathTraversal(decodedPath)) {
+      writeJson(res, 400, { error: 'Invalid path traversal segment' });
+      return;
+    }
+
+    // 4. Secret-free health endpoints
+    if (decodedPath === '/healthz' || decodedPath === '/_agy_connect/health') {
+      if ((req.method || 'GET').toUpperCase() !== 'GET') {
+        writeJson(res, 405, { error: 'Method not allowed' });
+        return;
+      }
+      const snap = this.getHealthSnapshot();
+      const body =
+        decodedPath === '/healthz'
+          ? {
+              ok: snap.ok,
+              mode: snap.mode,
+              deviceId: snap.deviceId,
+              userEmail: snap.userEmail,
+              teamName: snap.teamName,
+              port: snap.port,
+              tokenExpiresAt: snap.tokenExpiresAt,
+            }
+          : {
+              ok: snap.ok,
+              status: 'ok',
+              mode: snap.mode,
+              deviceId: snap.deviceId,
+              userEmail: snap.userEmail,
+              teamName: snap.teamName,
+              gatewayUrl: this._gatewayUrl,
+              port: snap.port,
+              tokenExpiresAt: snap.tokenExpiresAt,
+              tokenExpiresInSec: snap.tokenExpiresInSec,
+            };
+      writeJson(res, 200, body, { 'Cache-Control': 'no-store' });
+      return;
+    }
+
+    // 5. Mandatory constant-time X-AGY-Local-Secret authentication (403 otherwise)
+    const rawSecret = req.headers[LOCAL_SECRET_HEADER];
+    const providedSecret = (Array.isArray(rawSecret) ? rawSecret[0] : rawSecret || '').trim();
+    if (!timingSafeEqualStrings(providedSecret, this._localSecret)) {
+      writeJson(res, 403, { error: 'Forbidden: invalid or missing X-AGY-Local-Secret' });
+      return;
+    }
+
+    const cleanPath = decodedPath.replace(/^\/+/, '');
+
+    // 6. Immediately acknowledge Antigravity /v1internal:* and /v1beta:* RPC probes
+    if (cleanPath.startsWith('v1internal:') || cleanPath.startsWith('v1beta:')) {
+      writeJson(res, 200, {});
+      return;
+    }
+
+    // 7. Enforce allowed upstream inference & OTLP telemetry path prefixes
+    if (!isAllowedProxyPath(cleanPath)) {
+      writeJson(res, 404, { error: 'Unsupported proxy path' });
+      return;
+    }
+
+    // 8. Validate Content-Length before streaming
+    const contentLengthHeader = req.headers['content-length'];
+    if (contentLengthHeader !== undefined) {
+      const contentLength = Number.parseInt(String(contentLengthHeader), 10);
+      if (Number.isFinite(contentLength) && contentLength > this._maxBodyBytes) {
+        writeJson(res, 413, { error: 'Request body too large' });
+        return;
+      }
+    }
+
+    // 9. Acquire short-lived RAM access token (single-flight refresh if absent or near expiry)
+    let accessToken;
+    try {
+      accessToken = await this.getValidAccessToken();
+    } catch (err) {
+      writeJson(res, 502, {
+        error: `Unable to obtain broker access token: ${err instanceof Error ? err.message : String(err)}`,
+      });
+      return;
+    }
+
+    // 10. Build upstream target URL and fresh per-request ES256 DPoP proof (with `ath`)
+    const targetWithoutQuery = `${this._gatewayUrl}/${cleanPath}`;
+    const targetUrl = rawQueryPart ? `${targetWithoutQuery}?${rawQueryPart}` : targetWithoutQuery;
+
+    let parsedTarget;
+    try {
+      parsedTarget = new URL(targetUrl);
+    } catch {
+      writeJson(res, 502, { error: 'Invalid configured upstream gatewayUrl' });
+      return;
+    }
+
+    const method = (req.method || 'POST').toUpperCase();
+    const dpopProof = createDpopProof({
+      privateJwk: this._privateJwk,
+      publicJwk: this._publicJwk,
+      method,
+      url: targetWithoutQuery,
+      accessToken,
+      nowSec: Math.floor(this._nowFn() / 1000),
+    });
+
+    const upstreamHeaders = sanitizeRequestHeaders(req.headers);
+    upstreamHeaders.Authorization = `Bearer ${accessToken}`;
+    upstreamHeaders.DPoP = dpopProof;
+    upstreamHeaders.Host = parsedTarget.host;
+
+    const transport = parsedTarget.protocol === 'https:' ? https : http;
+
+    // 11. Forward upstream and stream response unbuffered via Node pipe (SSE-safe)
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+
+      const upReq = transport.request(
+        {
+          protocol: parsedTarget.protocol,
+          hostname: parsedTarget.hostname,
+          port: parsedTarget.port || (parsedTarget.protocol === 'https:' ? 443 : 80),
+          path: `${parsedTarget.pathname}${parsedTarget.search}`,
+          method,
+          headers: upstreamHeaders,
+        },
+        (upRes) => {
+          const statusCode = upRes.statusCode || 502;
+          if (statusCode === 401) {
+            this.invalidateAccessToken(accessToken);
+          }
+
+          const outHeaders = sanitizeResponseHeaders(upRes.headers);
+          if (res.socket && typeof res.socket.setNoDelay === 'function') {
+            res.socket.setNoDelay(true);
+          }
+          res.writeHead(statusCode, outHeaders);
+          res.flushHeaders();
+
+          upRes.on('error', () => {
+            if (!res.writableEnded) {
+              res.end();
+            }
+            done();
+          });
+          res.on('finish', done);
+          upRes.pipe(res);
+        },
+      );
+
+      upReq.on('error', (err) => {
+        if (!res.headersSent) {
+          writeJson(res, 502, {
+            error: `Upstream gateway request failed: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+        done();
+      });
+
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          upReq.destroy();
+          done();
+        }
+      });
+
+      // Stream inbound body while enforcing maxBodyBytes ceiling
+      let receivedBytes = 0;
+      let abortedForSize = false;
+      req.on('data', (chunk) => {
+        if (abortedForSize) return;
+        receivedBytes += chunk.length;
+        if (receivedBytes > this._maxBodyBytes) {
+          abortedForSize = true;
+          upReq.destroy();
+          if (!res.headersSent) {
+            writeJson(res, 413, { error: 'Request body too large' });
+          }
+          done();
+          return;
+        }
+        if (!upReq.write(chunk)) {
+          req.pause();
+          upReq.once('drain', () => req.resume());
+        }
+      });
+      req.on('end', () => {
+        if (!abortedForSize) {
+          upReq.end();
+        }
+      });
+      req.on('error', () => {
+        upReq.destroy();
+        done();
+      });
+    });
+  }
+}
+
+/**
+ * Factory helper creating a LoopbackProxy instance.
+ * @param {ConstructorParameters<typeof LoopbackProxy>[0]} options
+ * @returns {LoopbackProxy}
+ */
+function createLoopbackProxy(options) {
+  return new LoopbackProxy(options);
+}
+
+module.exports = {
+  DEFAULT_PORT,
+  DEFAULT_REFRESH_LEAD_MS,
+  LoopbackProxy,
+  createLoopbackProxy,
+  parseLoopbackHost,
+  isAllowedLoopbackOrigin,
+  hasPathTraversal,
+  isAllowedProxyPath,
+  postJsonBuiltin,
+};

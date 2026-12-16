@@ -3,7 +3,7 @@
 Antigravity Enterprise Budget Gateway sits between Google Antigravity clients and Vertex AI Model Garden on a **100% Pay-As-You-Go (PAYG)** billing model (no Gemini Enterprise seat licenses required). It enforces hierarchical USD spend caps and native LiteLLM rate limits across users, teams/cohorts, business units, and organizations without patching IDE binaries, eliminates exposed static API keys through either a zero-key-exposure DPoP device broker (`agy-connect`) or corporate mTLS certificates, and scrubs sensitive data from prompts and responses inline with Google Cloud Model Armor.
 
 - **Zero-key-exposure workstation auth (`agy-connect` + RFC 9449 DPoP & corporate mTLS):** Supports three clear rollout profiles — **`agy-connect` DPoP Broker** (pure Go CLI, OS Keychain/DPAPI/libsecret P-256 device key, 15-minute RAM-only `agy_bt_<jwt>`, zero static keys on disk — ideal for both managed enterprises and unmanaged citizen/BYOD programs), **Corporate mTLS Workstation Certificates** (GCP ALB `ServerTlsPolicy` + Jamf/Intune/Linux PKI including a Windows SCEP PEM bridge), and **Phase 1 Static Keys (Testing / POC Only)** with a 1-click admin kill-switch (`allowPhase1StaticKeys`) before GA.
-- **Turnkey cross-OS setup, automatic backups & MDM kits:** Self-serve 1-command installers (`install.sh` / `install.ps1`) and repo scripts automatically back up `~/.gemini/config/config.json` before modifying anything and restore it cleanly in one command (`agy-connect revert --yes`, `uninstall.sh`, `uninstall.ps1`, or `--reset`). Enterprise endpoint teams get turnkey Jamf Pro (`.pkg`), Microsoft Intune (Win32 + SCEP PEM bridge), and Linux (`systemd` + Ansible) deployment kits.
+- **Citizen-safe zero-terminal distribution, automatic backups & MDM kits:** Onboards citizens and developers without terminal commands via the Antigravity IDE extension (`gov-agy.agy-connect` on Open VSX / `.vsix`), signed OS installers (macOS universal `.pkg`, Windows per-user WiX v4 `.msi`, Linux `.deb`/`.rpm`) with `agy-connect://` deep links and `winget` / `Homebrew` manifests, turnkey Jamf / Intune / Linux MDM kits, or an optional hosted Browser Workspace. Pipe-to-shell scripts (`curl | bash` / `irm | iex`) are disabled by default (`HTTP 403 PIPE_TO_SHELL_DISABLED`). Every channel backs up `~/.gemini/config/config.json` automatically before modifying anything and restores it cleanly in one click or command.
 - **Government-to-Citizen (G2C) & ThaID / Partner Portal federation:** Supports direct National Digital ID / ThaID OIDC (`pid` claim hashed via peppered HMAC-SHA256 into `citizen_id_hash` — raw 13-digit National IDs are never stored) and zero-double-login trusted partner handoffs (`POST /api/v1/auth/partner/handoff` and `GET /api/v1/auth/partner/sso`) with strict 1-citizen = 1-grant deduplication, per-user device limits, and cohort expiration timestamps (`team.expiresAt`).
 - **2-axis budget & velocity governance:** Enforces hierarchical micro-USD caps in Memorystore Redis (`org`, `bu`, `team`, `user`, plus `user_daily` loop guardrails) with 70% and 85% alerts, 90% auto-downgrade to `gemini-4-hydrogen`, per-scope model allowlist intersection (`Org ∩ BU ∩ Team ∩ User`), and 100% fail-closed HTTP 429 hard stops, while syncing optional TPM, RPM, and concurrency limits into LiteLLM OSS.
 - **FinOps for AI Coding Tools & FOCUS 1.2:** Breaks down every scope (`Org -> BU -> Team -> Engineer`) across **Overview** (Burn-Up Runway & 4-way Token Cost Anatomy), **Efficiency & Waste** (blended `$/1M` tokens, hidden thinking tax, missed prompt cache opportunity, long-context cliffs, Pareto concentration, runaway burst watch), **What-If Simulator**, **Tools & Agent** (dual-layer Gateway Wire + `/agy-otel` OTLP tool telemetry), and **Chargeback & FOCUS** (Cost-Center BvA ledger, FOCUS 1.2 CSV exports, Slack/Teams digests).
@@ -47,7 +47,7 @@ For the Docker Compose stack, sign in at `http://localhost:8080` with `admin@loc
 
 ### Deploy to Google Cloud
 
-Container images build remotely in Cloud Build (including all 6 cross-compiled `agy-connect` Go binaries baked into the Control Plane container with SHA-256 checksums), so Docker and Go are not required locally. Install `gcloud`, `terraform >= 1.7`, `python3 >= 3.10`, and `openssl`, then check your workstation:
+Container images build remotely in Cloud Build (including all 6 cross-compiled `agy-connect` Go binaries, the zero-dependency `agy-connect.vsix` IDE extension, and Linux `.deb`/`.rpm` packages baked into the Control Plane container with unified `SHA256SUMS`), so Docker and Go are not required locally. Install `gcloud`, `terraform >= 1.7`, `python3 >= 3.10`, and `openssl`, then check your workstation:
 
 ```bash
 make doctor
@@ -85,21 +85,24 @@ make verify ENV=pilot
 
 See [Infrastructure and Security](docs/infrastructure.md#sizing-profiles-ingress-modes-and-org-policies) for custom domains, Cloud Armor, and GCP organization policy compatibility.
 
-## Day-1 Onboarding (Choose Your Workstation Auth Profile)
+## Day-1 Onboarding (Citizen-Safe Zero-Terminal Distribution)
 
-After `make deploy` finishes, open the **Admin Console URL**, complete the 4-step Setup Wizard, and roll out workstations using the profile that matches your fleet:
+After `make deploy` finishes, open the **Admin Console URL**, complete the 4-step Setup Wizard, and pick your active distribution channels in **Gateway → Operations → Client Distribution Channels**:
 
-1. **Zero-Key-Exposure DPoP Broker (`agy-connect`, Recommended for Managed & Unmanaged / Citizen Fleets):**
-   Run one command with no `sudo`/Admin required (or push via Jamf / Intune / Linux MDM kits):
-   - **macOS / Linux:** `curl -fsSL "<SETUP_BASE>/install.sh" | bash`
-   - **Windows (PowerShell):** `irm "<SETUP_BASE>/install.ps1" | iex`
-   - **Clean 1-Command Revert:** `agy-connect revert --yes` (or `uninstall.sh` / `uninstall.ps1`) — restores the automatic pre-install backup of `~/.gemini/config/config.json`, stops the local proxy, clears OS Keychain, and revokes the device.
-2. **Corporate mTLS Workstation Certificates (Zero-Login Enterprise PKI):**
-   Set `enable_gateway_mtls = true` in Terraform with your corporate Root CA PEM, push device certs + `admin_settings.json` via Jamf, Intune (with `export_windows_scep_cert.ps1`), or Linux Ansible, then click **Close Phase 1 & Revoke Keys** in **Gateway → Guardrails & Settings → Workstation Auth & MDM**.
-3. **Phase 1 Static Keys (15-Minute Testing / POC Only):**
-   Mint an expiring personal key from **Dev Portal** and run `client/setup/setup_laptop_unix.sh` or `setup_laptop_windows.ps1` (`--reset` / `-Reset` restores your original config cleanly). Close Phase 1 before production GA.
+1. **Antigravity IDE Extension (Default Primary Channel — Zero Terminal):**
+   Install `gov-agy.agy-connect` from Open VSX (or download `agy-connect.vsix` from your portal) and click the portal's 1-click `antigravity://gov-agy.agy-connect/enroll?...` deep link. The extension confirms the exact broker hostname before enrolling, runs an in-process `127.0.0.1:8787` ES256 DPoP proxy backed by VS Code `SecretStorage`, snapshots `~/.gemini/config/config.json` automatically, and reverts in one click via **Antigravity Connect: Disconnect & Restore Original Config**.
+2. **Signed OS Desktop Installers & Package Managers (`agy-connect://` Deep Link — Zero Terminal):**
+   For `agy` CLI, Antigravity Desktop App, and multi-IDE users, distribute signed native packages — macOS universal `.pkg` (`AgyConnect.app`), Windows per-user WiX v4 `.msi` (no Admin UAC prompt), and Linux `.deb` / `.rpm` — or publish to `winget` (`winget install ThailandGov.AgyConnect`) and Homebrew (`brew install agy-connect`). Each installer registers the `agy-connect://` URI handler, enforces HTTPS and compile-time `PinnedBrokerHosts` against deep-link phishing, and runs a clean config revert on uninstall (or `agy-connect revert --yes`).
+3. **Enterprise MDM Kits (Managed Corporate Fleets):**
+   Push system-level `admin_settings.json` + `/usr/local/bin/agy-connect` (Broker mode) or corporate X.509 certificates (mTLS mode with `enable_gateway_mtls = true` in Terraform) via Jamf Pro, Microsoft Intune (including `export_windows_scep_cert.ps1`), or Linux `systemd` + Ansible.
+4. **Hosted Browser Workspace (Optional Tier-0 Zero-Local-Footprint):**
+   Enable the Browser Workspace channel (`hostedCloudIdeUrl`) to route citizens directly to a managed Cloud Workstations or browser IDE environment when policy disallows local installs on personal laptops.
+5. **Why `curl | bash` and `irm | iex` are disabled by default:**
+   Hosted pipe-to-shell endpoints (`/setup/install.sh`, `install.ps1`, `uninstall.sh`, `uninstall.ps1`) return `HTTP 403 PIPE_TO_SHELL_DISABLED` unless an `org_admin` explicitly turns on `allowPipeToShellInstallers`. Telling public citizens to paste web URLs into a shell normalizes copy-paste malware and makes lookalike-domain phishing easy. Engineering teams that want one-line shell installs for internal technical pilots can still opt in explicitly under **Gateway → Operations → Client Distribution Channels** (or use `client/setup/setup_laptop_unix.sh` / `setup_laptop_windows.ps1` from a local clone).
+6. **Phase 1 Static Keys (15-Minute Testing / POC Only):**
+   For quick Day-0 smoke tests before rolling out `agy-connect` or mTLS, mint an expiring personal key from **Dev Portal** and run `client/setup/setup_laptop_unix.sh` or `setup_laptop_windows.ps1` (`--reset` / `-Reset` restores original config cleanly). Close Phase 1 in **Gateway → Operations** before production GA.
 
-All profiles skip Antigravity's Google Cloud / WIF / Billing Model prompts completely and route Antigravity App, `agy` CLI, VS Code, and Visual Studio directly through Governed Vertex AI PAYG. OTLP client tool telemetry routes either through `http://127.0.0.1:8787/agy-otel` (in `agy-connect` broker mode, using DPoP with zero static keys) or directly to `<GATEWAY_URL>/agy-otel` (in mTLS/Phase 1 modes, opt-out via `--no-otel`). Full cross-OS setup, responsibility matrix, ThaID / Partner integration, and MDM kit guides live in [Admin and Developer Onboarding](docs/onboarding.md).
+All profiles skip Antigravity's Google Cloud / WIF / Billing Model prompts completely and route Antigravity App, `agy` CLI, VS Code, and Visual Studio directly through Governed Vertex AI PAYG. OTLP client tool telemetry routes through the local loopback DPoP proxy (`http://127.0.0.1:8787/agy-otel` with zero static keys) or directly to `<GATEWAY_URL>/agy-otel` in mTLS/Phase 1 modes. Full cross-OS setup, channel controls, ThaID / Partner deep-link handoff, and MDM kit guides live in [Admin and Developer Onboarding](docs/onboarding.md).
 
 ## Authentication Options
 
@@ -109,7 +112,7 @@ All profiles skip Antigravity's Google Cloud / WIF / Billing Model prompts compl
 | `oidc_sso` | Microsoft Entra ID | Browser OIDC Auth Code with PKCE handles sign-in; Microsoft Graph syncs nested security groups every 15 minutes. |
 | `oidc_sso` | Okta / Ping / Generic OIDC | Browser OIDC Auth Code with PKCE maps roles from token `groups` claims on login; the scheduled job revokes suspended keys. |
 | `oidc_sso` (Path A) | ThaID / National Digital ID | Direct OIDC federation extracting `pid` (configurable via `oidcCitizenIdClaim`) into a PDPA-safe peppered HMAC-SHA256 `citizen_id_hash` for strict 1-citizen = 1-grant deduplication; raw National IDs are never stored. |
-| Partner Handoff (Path B) | Third-Party Citizen Portals | Signed short-lived (`<= 300s`, single-use `jti`) partner assertions hit `POST /api/v1/auth/partner/handoff` (returns 1-line `install.sh?code=...` / `install.ps1?code=...`) or `GET /api/v1/auth/partner/sso` (browser session launch with zero second login). |
+| Partner Handoff (Path B) | Third-Party Citizen Portals | Signed short-lived (`<= 300s`, single-use `jti`) partner assertions hit `POST /api/v1/auth/partner/handoff` (returns 1-click `deepLinks.antigravityIde` / `deepLinks.desktopApp`, signed artifact `downloads`, and optional `installCommands` when opted in) or `GET /api/v1/auth/partner/sso` (browser session launch with zero second login). |
 | `local_pilot` | Standalone Local | Uses scrypt-hashed local accounts, signed session cookies, and optional domain- or invite-code-gated self-registration. |
 
 Provider and ThaID / Partner setup steps live in [Admin and Developer Onboarding](docs/onboarding.md#1-identity-provider-prerequisites).
@@ -121,7 +124,8 @@ setup.sh        Day-0 preflight check (--doctor) and environment setup wizard
 apps/           Fastify Control Plane API (api/) and React Admin UI (web/)
 packages/       Shared TypeScript types, Zod schemas, and pricing math
 gateway/        LiteLLM proxy config, DPoP/mTLS custom_auth, /agy-otel + /agy-broker relay, Redis Lua engine
-client/         Zero-dep Go CLI (agy-connect/), cross-OS setup scripts (setup/), turnkey MDM kits (mdm/{jamf,intune,linux}/), and legacy Python loopback helper
+client/         Zero-dep Go CLI (agy-connect/), VS Code/Antigravity extension (agy-connect-vscode/), cross-OS scripts (setup/), MDM kits (mdm/{jamf,intune,linux}/), and legacy Python helper
+packaging/      Native OS installer packaging (macos/ .pkg, windows/ WiX v4 .msi, linux/ .deb+.rpm+nfpm, winget/, homebrew/)
 config/         Starter bootstrap JSON and IdP templates under config/templates/
 environments/   example.env and gitignored per-environment deploy configs
 db/             PostgreSQL DDL and optional BigQuery SQL views
@@ -134,8 +138,8 @@ docs/           Setup, infrastructure, onboarding, operations, and local dev gui
 
 - [Getting Started](docs/getting-started.md): Prerequisites, interactive and GitOps setup, bootstrap config schema, deploy, verify, and safe teardown.
 - [Customer Handoff & APAC Replication](docs/customer-handoff.md): APAC region/Model Armor residency matrix, monthly GCP cost estimate, IT/InfoSec pre-flight checklist, and 15-minute POV runbook.
-- [Infrastructure and Security](docs/infrastructure.md): GCP topology, Terraform modules, IAM, Zero-Key-Exposure G2C architecture, honest 5-layer threat model, IAP `/agy-broker/*` relay, and runtime enforcement internals.
-- [Admin and Developer Onboarding](docs/onboarding.md): Day-1 IdP setup, ThaID & Partner Portal federation, Setup Wizard, Cross-OS Manual vs. MDM matrix, `agy-connect` backup/revert, and Jamf/Intune/Linux MDM kits.
-- [Day-2 Operations](docs/operations.md): Budget policies, device revocation (`<1s` Redis kill-switch), broker key & citizen pepper rotation, cohort expiration management, IAP `/agy-broker/*` ops, BigQuery SQL, and troubleshooting.
+- [Infrastructure and Security](docs/infrastructure.md): GCP topology, Terraform modules, IAM, Zero-Key-Exposure G2C architecture, signed multi-OS release pipeline (`.github/workflows/release-client.yml`), honest 5-layer threat model, IAP `/agy-broker/*` relay, and runtime enforcement internals.
+- [Admin and Developer Onboarding](docs/onboarding.md): Day-1 IdP setup, ThaID & Partner Portal deep-link federation, Admin Client Distribution Channels, zero-terminal IDE/installer onboarding & 1-click revert, and Jamf/Intune/Linux MDM kits.
+- [Day-2 Operations](docs/operations.md): Budget policies, `allowPipeToShellInstallers` guardrail, channel rollout toggles, `PinnedBrokerHosts` anti-phishing, device revocation (`<1s` Redis kill-switch), broker key & pepper rotation, cohort expiration, BigQuery SQL, and troubleshooting.
 - [Local Development](docs/local-development.md): Local SQLite dev server, Docker Compose stack, test suites, and code layout.
 - [Security Policy](SECURITY.md) and [License (Apache 2.0)](LICENSE).

@@ -75,6 +75,25 @@ export const TopUpStatusSchema = z.enum(['pending', 'approved', 'rejected', 'exp
 
 export const DeploymentProfileSchema = z.enum(['enterprise', 'government_citizen']);
 
+export const PrimaryDistributionChannelSchema = z.enum([
+  'ide_extension',
+  'desktop_installer',
+  'browser_workspace',
+  'pipe_to_shell',
+]);
+
+export const EXTENSION_PUBLISHER_ID_REGEX = /^[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*$/i;
+
+export const ExtensionPublisherIdSchema = z
+  .string()
+  .trim()
+  .min(3)
+  .max(128)
+  .regex(
+    EXTENSION_PUBLISHER_ID_REGEX,
+    'Extension publisher ID must match "<publisher>.<extension>" (letters, digits, hyphens)',
+  );
+
 export const AuthPhaseSchema = z.enum([
   'phase1_portal',
   'phase2_broker',
@@ -242,6 +261,21 @@ export function isSafeHttpsIssuerUrl(raw: string): boolean {
 
   return true;
 }
+
+const OptionalNullableSafeHttpsUrlSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .url('Must be a valid https:// URL')
+      .refine(
+        isSafeHttpsIssuerUrl,
+        'URL must be an https:// URL targeting a non-private, non-metadata host',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
 
 // ---------------------------------------------------------------------------
 // (a) Organizational Hierarchy CRUD Schemas
@@ -641,6 +675,16 @@ export const OpsSettingsSchema = z.object({
   maxDevicesPerUser: z.number().int().min(1).max(10).optional().default(2),
   enforceAntigravityClientOnly: z.boolean().optional().default(false),
   requireCitizenIdDedup: z.boolean().optional().default(false),
+  distIdeExtensionEnabled: z.boolean().optional().default(true),
+  distDesktopInstallerEnabled: z.boolean().optional().default(true),
+  distMdmKitsEnabled: z.boolean().optional().default(true),
+  distBrowserWorkspaceEnabled: z.boolean().optional().default(false),
+  allowPipeToShellInstallers: z.boolean().optional().default(false),
+  primaryDistributionChannel: PrimaryDistributionChannelSchema.optional().default('ide_extension'),
+  extensionPublisherId: ExtensionPublisherIdSchema.optional().default('gov-agy.agy-connect'),
+  extensionMarketplaceUrl: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
+  officialDownloadDomain: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
+  hostedCloudIdeUrl: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
   updatedBy: z.string().nullable().optional(),
   updatedAt: z.string(),
 });
@@ -674,6 +718,16 @@ export const UpdateOpsSettingsInputSchema = z.object({
   maxDevicesPerUser: z.number().int().min(1).max(10).optional(),
   enforceAntigravityClientOnly: z.boolean().optional(),
   requireCitizenIdDedup: z.boolean().optional(),
+  distIdeExtensionEnabled: z.boolean().optional(),
+  distDesktopInstallerEnabled: z.boolean().optional(),
+  distMdmKitsEnabled: z.boolean().optional(),
+  distBrowserWorkspaceEnabled: z.boolean().optional(),
+  allowPipeToShellInstallers: z.boolean().optional(),
+  primaryDistributionChannel: PrimaryDistributionChannelSchema.optional(),
+  extensionPublisherId: ExtensionPublisherIdSchema.optional(),
+  extensionMarketplaceUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
+  officialDownloadDomain: OptionalNullableSafeHttpsUrlSchema.optional(),
+  hostedCloudIdeUrl: OptionalNullableSafeHttpsUrlSchema.optional(),
   updatedBy: z.string().trim().max(120).optional(),
 });
 
@@ -1340,6 +1394,16 @@ export const OpsCapabilitiesSchema = z.object({
   maxDevicesPerUser: z.number().int().min(1).max(10).optional(),
   brokerAccessTokenTtlSeconds: z.number().int().min(300).max(3600).optional(),
   agyConnectBinariesAvailable: z.boolean().optional(),
+  distIdeExtensionEnabled: z.boolean().optional(),
+  distDesktopInstallerEnabled: z.boolean().optional(),
+  distMdmKitsEnabled: z.boolean().optional(),
+  distBrowserWorkspaceEnabled: z.boolean().optional(),
+  allowPipeToShellInstallers: z.boolean().optional(),
+  primaryDistributionChannel: PrimaryDistributionChannelSchema.optional(),
+  extensionPublisherId: z.string().optional(),
+  extensionMarketplaceUrl: z.string().nullable().optional(),
+  officialDownloadDomain: z.string().nullable().optional(),
+  hostedCloudIdeUrl: z.string().nullable().optional(),
 });
 
 export const MdmConfigProfileSchema = z.enum(['mtls', 'phase1', 'phase2', 'direct_paygo']);
@@ -1746,21 +1810,6 @@ export const PartnerVerificationMethodSchema = z.enum([
   'hmac_secret',
 ]);
 
-const OptionalNullableSafeHttpsUrlSchema = z
-  .union([
-    z.literal(''),
-    z.null(),
-    z
-      .string()
-      .trim()
-      .url()
-      .refine(
-        isSafeHttpsIssuerUrl,
-        'JWKS URL must be an https:// URL targeting a non-private, non-metadata host',
-      ),
-  ])
-  .transform((val) => (val === '' ? null : val));
-
 const OptionalNullablePemSchema = z
   .union([z.literal(''), z.null(), z.string().trim().min(32).max(8192)])
   .transform((val) => (val === '' ? null : val));
@@ -1875,4 +1924,52 @@ export const DevicesQuerySchema = z.object({
   search: z.string().trim().max(120).optional(),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+export const EnrollmentDeepLinksSchema = z.object({
+  antigravityIde: z.string().min(1),
+  desktopApp: z.string().min(1),
+});
+
+export const SelfBootstrapResponseSchema = z.object({
+  bootstrapCode: z.string().min(1),
+  expiresAt: z.string().min(1),
+  brokerUrl: z.string().min(1),
+  gatewayUrl: z.string().min(1),
+  controlPlaneUrl: z.string().min(1),
+  deepLinks: EnrollmentDeepLinksSchema,
+});
+
+export const SetupManifestArtifactSchema = z.object({
+  id: z.string().min(1),
+  kind: z.enum(['vsix', 'installer', 'binary']),
+  os: z.enum(['all', 'macos', 'windows', 'linux']),
+  arch: z.enum(['universal', 'amd64', 'arm64']),
+  filename: z.string().min(1),
+  available: z.boolean(),
+  sizeBytes: z.number().int().min(0).nullable(),
+  sha256: z.string().nullable(),
+  downloadUrl: z.string().min(1),
+});
+
+export const SetupManifestResponseSchema = z.object({
+  generatedAt: z.string().min(1),
+  deploymentProfile: DeploymentProfileSchema,
+  primaryDistributionChannel: PrimaryDistributionChannelSchema,
+  channels: z.object({
+    ideExtension: z.boolean(),
+    desktopInstaller: z.boolean(),
+    mdmKits: z.boolean(),
+    browserWorkspace: z.boolean(),
+    pipeToShell: z.boolean(),
+  }),
+  extensionPublisherId: z.string().min(1),
+  extensionMarketplaceUrl: z.string().nullable(),
+  officialDownloadDomain: z.string().nullable(),
+  hostedCloudIdeUrl: z.string().nullable(),
+  brokerUrl: z.string().min(1),
+  gatewayUrl: z.string().min(1),
+  controlPlaneUrl: z.string().min(1),
+  checksumsUrl: z.string().min(1),
+  artifacts: z.array(SetupManifestArtifactSchema),
 });

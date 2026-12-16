@@ -43,6 +43,11 @@ except ImportError:  # pragma: no cover - lightweight unit-test stub fallback
     Response = None  # type: ignore[assignment,misc]
 
 try:
+    from fastapi.responses import StreamingResponse
+except ImportError:  # pragma: no cover - lightweight unit-test stub fallback
+    StreamingResponse = None  # type: ignore[assignment,misc]
+
+try:
     from fastapi import APIRouter
 except ImportError:  # pragma: no cover - lightweight unit-test stub fallback
 
@@ -923,6 +928,8 @@ def build_otel_router(
 
 
 MAX_BROKER_RELAY_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB cap for relayed broker requests
+MAX_BROKER_RELAY_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 100 MiB cap for relayed binary/package downloads
+BROKER_RELAY_DOWNLOAD_TIMEOUT_SEC = 120.0
 BROKER_ID_TOKEN_TTL_SEC = 45 * 60  # 45 minutes cache for GCE metadata Cloud Run ID tokens
 GCE_METADATA_IDENTITY_URL = (
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
@@ -936,9 +943,11 @@ GCE_METADATA_TOKEN_URL = (
 BROKER_SIGNED_JWT_TTL_SEC = 12 * 60  # 12 minutes cache for 15-min signed SA JWTs (Cloud Run IAP)
 _BROKER_BINARY_OS_RE = re.compile(r"\A(?:darwin|linux|windows)\Z")
 _BROKER_BINARY_ARCH_RE = re.compile(r"\A(?:amd64|arm64)\Z")
+_BROKER_PACKAGE_FORMAT_RE = re.compile(r"\A[a-z0-9-]{1,64}\Z")
 _SAFE_RELAY_RESPONSE_HEADERS = (
     "cache-control",
     "content-disposition",
+    "content-length",
     "etag",
     "x-content-type-options",
 )
@@ -1110,6 +1119,8 @@ class BrokerRelayProxy:
         *,
         method: str,
         upstream_path: str,
+        stream_binary: bool = False,
+        max_download_bytes: int = MAX_BROKER_RELAY_DOWNLOAD_BYTES,
     ) -> Any:
         base_url = (
             self._base_url
@@ -1144,7 +1155,9 @@ class BrokerRelayProxy:
 
         req_headers_raw = getattr(request, "headers", None) or {}
         req_headers = {str(k).strip().lower(): str(v).strip() for k, v in req_headers_raw.items()}
-        upstream_headers: Dict[str, str] = {}
+        upstream_headers: Dict[str, str] = {
+            "X-AGY-Broker-Relay": "true",
+        }
         if req_headers.get("dpop"):
             upstream_headers["DPoP"] = req_headers["dpop"]
         if req_headers.get("content-type"):
@@ -1165,6 +1178,120 @@ class BrokerRelayProxy:
         target_url = f"{base_url}{upstream_path}" + (f"?{qs}" if qs else "")
 
         client = self._get_http_client()
+
+        # Stream large binary artifacts (.vsix, .deb, .rpm, .pkg, .msi, native binaries)
+        # without buffering whole payloads in Gateway RAM when the HTTP client supports streaming.
+        if (
+            stream_binary
+            and StreamingResponse is not None
+            and callable(getattr(client, "build_request", None))
+            and callable(getattr(client, "send", None))
+        ):
+            try:
+                build_kwargs: Dict[str, Any] = {
+                    "headers": upstream_headers,
+                    "content": raw_body,
+                }
+                try:
+                    sig = inspect.signature(client.build_request)
+                    if "timeout" in sig.parameters:
+                        build_kwargs["timeout"] = BROKER_RELAY_DOWNLOAD_TIMEOUT_SEC
+                except (TypeError, ValueError):
+                    pass
+                built_req = client.build_request(method.upper(), target_url, **build_kwargs)
+                resp = await client.send(built_req, stream=True)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.warning("Broker relay streaming upstream %s %s failed: %s", method, upstream_path, exc)
+                raise HTTPException(
+                    status_code=502,
+                    detail="Control Plane broker upstream is temporarily unreachable.",
+                ) from exc
+
+            resp_headers_raw = getattr(resp, "headers", None) or {}
+            resp_headers_lower = {
+                str(k).strip().lower(): str(v).strip() for k, v in resp_headers_raw.items()
+            }
+            raw_ct = resp_headers_lower.get("content-type", "")
+            media_type = raw_ct.split(";", 1)[0].strip() if raw_ct else None
+            out_headers: Dict[str, str] = {}
+            for hdr_key in _SAFE_RELAY_RESPONSE_HEADERS:
+                if resp_headers_lower.get(hdr_key):
+                    out_headers[hdr_key] = resp_headers_lower[hdr_key]
+
+            status_code = int(getattr(resp, "status_code", 200) or 200)
+
+            async def _close_resp() -> None:
+                aclose = getattr(resp, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+
+            if status_code >= 400:
+                try:
+                    aread = getattr(resp, "aread", None)
+                    if callable(aread):
+                        err_bytes = bytes(await aread())
+                    else:
+                        raw_err = getattr(resp, "content", b"")
+                        err_bytes = bytes(raw_err) if isinstance(raw_err, (bytes, bytearray)) else str(raw_err).encode("utf-8")
+                finally:
+                    await _close_resp()
+                if len(err_bytes) > MAX_BROKER_RELAY_BODY_BYTES:
+                    err_bytes = err_bytes[:MAX_BROKER_RELAY_BODY_BYTES]
+                    out_headers.pop("content-length", None)
+                if Response is not None:
+                    return Response(
+                        content=err_bytes,
+                        status_code=status_code,
+                        media_type=media_type,
+                        headers=out_headers,
+                    )
+                from types import SimpleNamespace
+
+                return SimpleNamespace(
+                    content=err_bytes,
+                    status_code=status_code,
+                    media_type=media_type,
+                    headers=out_headers,
+                )
+
+            cl_raw = resp_headers_lower.get("content-length")
+            if cl_raw:
+                try:
+                    if int(cl_raw) > max_download_bytes:
+                        await _close_resp()
+                        raise HTTPException(
+                            status_code=502,
+                            detail=f"Upstream artifact exceeds {max_download_bytes} bytes limit.",
+                        )
+                except ValueError:
+                    pass
+
+            async def _iter_bounded_chunks() -> Any:
+                total = 0
+                try:
+                    aiter = resp.aiter_bytes(chunk_size=65536)
+                    async for chunk in aiter:
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > max_download_bytes:
+                            raise HTTPException(
+                                status_code=502,
+                                detail=f"Upstream artifact stream exceeded {max_download_bytes} bytes limit.",
+                            )
+                        yield bytes(chunk)
+                finally:
+                    await _close_resp()
+
+            return StreamingResponse(
+                _iter_bounded_chunks(),
+                status_code=status_code,
+                media_type=media_type,
+                headers=out_headers,
+            )
+
         try:
             resp = await client.request(
                 method.upper(),
@@ -1187,7 +1314,7 @@ class BrokerRelayProxy:
         }
         raw_ct = resp_headers_lower.get("content-type", "")
         media_type = raw_ct.split(";", 1)[0].strip() if raw_ct else None
-        out_headers: Dict[str, str] = {}
+        out_headers = {}
         for hdr_key in _SAFE_RELAY_RESPONSE_HEADERS:
             if resp_headers_lower.get(hdr_key):
                 out_headers[hdr_key] = resp_headers_lower[hdr_key]
@@ -1197,6 +1324,12 @@ class BrokerRelayProxy:
             content_bytes = bytes(raw_resp_content)
         else:
             content_bytes = str(getattr(resp, "text", "") or "").encode("utf-8")
+
+        if stream_binary and len(content_bytes) > max_download_bytes:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Upstream artifact exceeds {max_download_bytes} bytes limit.",
+            )
 
         status_code = int(getattr(resp, "status_code", 200) or 200)
         if Response is not None:
@@ -1244,6 +1377,33 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
     async def relay_setup_checksums_txt(request: Request) -> Any:
         return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/checksums.txt")
 
+    @router.get("/setup/manifest")
+    async def relay_setup_manifest(request: Request) -> Any:
+        return await active_proxy.forward(request, method="GET", upstream_path="/api/v1/setup/manifest")
+
+    @router.get("/setup/extension.vsix")
+    async def relay_setup_extension_vsix(request: Request) -> Any:
+        return await active_proxy.forward(
+            request,
+            method="GET",
+            upstream_path="/api/v1/setup/extension.vsix",
+            stream_binary=True,
+        )
+
+    @router.get("/setup/package/{pkg_format}")
+    async def relay_setup_package(pkg_format: str, request: Request) -> Any:
+        if not _BROKER_PACKAGE_FORMAT_RE.match(pkg_format or ""):
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported package format.",
+            )
+        return await active_proxy.forward(
+            request,
+            method="GET",
+            upstream_path=f"/api/v1/setup/package/{pkg_format}",
+            stream_binary=True,
+        )
+
     @router.get("/setup/binary/{os_name}/{arch}")
     async def relay_setup_binary(os_name: str, arch: str, request: Request) -> Any:
         if not _BROKER_BINARY_OS_RE.match(os_name or "") or not _BROKER_BINARY_ARCH_RE.match(
@@ -1257,6 +1417,7 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
             request,
             method="GET",
             upstream_path=f"/api/v1/setup/binary/{os_name}/{arch}",
+            stream_binary=True,
         )
 
     @router.get("/jwks.json")

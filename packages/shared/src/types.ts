@@ -64,6 +64,12 @@ export type TopUpStatus = 'pending' | 'approved' | 'rejected' | 'expired';
 
 export type DeploymentProfile = 'enterprise' | 'government_citizen';
 
+export type PrimaryDistributionChannel =
+  | 'ide_extension'
+  | 'desktop_installer'
+  | 'browser_workspace'
+  | 'pipe_to_shell';
+
 export type AuthPhase = 'phase1_portal' | 'phase2_broker' | 'mtls_cert' | 'citizen_dpop';
 
 export type PortalAuthSource = 'iap' | 'oidc' | 'session' | 'none';
@@ -499,6 +505,26 @@ export interface OpsSettings {
   enforceAntigravityClientOnly?: boolean;
   /** Enforces HMAC-hashed citizen national ID deduplication on provisioning/handoff. */
   requireCitizenIdDedup?: boolean;
+  /** Enables the official Antigravity IDE extension distribution channel. */
+  distIdeExtensionEnabled?: boolean;
+  /** Enables signed OS desktop installer downloads (.pkg, .msi, .deb, .rpm). */
+  distDesktopInstallerEnabled?: boolean;
+  /** Enables enterprise MDM deployment kits (Jamf, Intune, Linux systemd). */
+  distMdmKitsEnabled?: boolean;
+  /** Enables hosted browser cloud IDE workspace distribution channel. */
+  distBrowserWorkspaceEnabled?: boolean;
+  /** Explicit admin opt-in for pipe-to-shell setup/uninstall scripts (default false globally). */
+  allowPipeToShellInstallers?: boolean;
+  /** Primary user-facing onboarding distribution channel. */
+  primaryDistributionChannel?: PrimaryDistributionChannel;
+  /** Publisher.extension identifier used for `antigravity://<publisherId>/enroll` deep links. */
+  extensionPublisherId?: string;
+  /** Optional safe https:// URL to the Antigravity IDE extension marketplace listing. */
+  extensionMarketplaceUrl?: string | null;
+  /** Optional safe https:// official download domain used as preferred base for setup artifacts. */
+  officialDownloadDomain?: string | null;
+  /** Optional safe https:// URL for a hosted browser cloud IDE workspace. */
+  hostedCloudIdeUrl?: string | null;
   updatedBy?: string | null;
   updatedAt: string;
 }
@@ -532,6 +558,16 @@ export interface UpdateOpsSettingsInput {
   maxDevicesPerUser?: number;
   enforceAntigravityClientOnly?: boolean;
   requireCitizenIdDedup?: boolean;
+  distIdeExtensionEnabled?: boolean;
+  distDesktopInstallerEnabled?: boolean;
+  distMdmKitsEnabled?: boolean;
+  distBrowserWorkspaceEnabled?: boolean;
+  allowPipeToShellInstallers?: boolean;
+  primaryDistributionChannel?: PrimaryDistributionChannel;
+  extensionPublisherId?: string;
+  extensionMarketplaceUrl?: string | null;
+  officialDownloadDomain?: string | null;
+  hostedCloudIdeUrl?: string | null;
   updatedBy?: string;
 }
 
@@ -1375,6 +1411,16 @@ export interface OpsCapabilities {
   brokerAccessTokenTtlSeconds?: number;
   /** True when prebuilt `agy-connect` client binaries are present in clientDownloadsDir. */
   agyConnectBinariesAvailable?: boolean;
+  distIdeExtensionEnabled?: boolean;
+  distDesktopInstallerEnabled?: boolean;
+  distMdmKitsEnabled?: boolean;
+  distBrowserWorkspaceEnabled?: boolean;
+  allowPipeToShellInstallers?: boolean;
+  primaryDistributionChannel?: PrimaryDistributionChannel;
+  extensionPublisherId?: string;
+  extensionMarketplaceUrl?: string | null;
+  officialDownloadDomain?: string | null;
+  hostedCloudIdeUrl?: string | null;
 }
 
 export interface RevokePhase1KeysResponse {
@@ -2606,6 +2652,28 @@ export interface UpdatePartnerFederationInput {
   maxParallelRequests?: number;
 }
 
+export interface EnrollmentDeepLinks {
+  antigravityIde: string;
+  desktopApp: string;
+}
+
+export interface PartnerHandoffDownloads {
+  vsixUrl: string;
+  macosPkgUrl: string;
+  windowsMsiUrl: string;
+  linuxDebUrl: string;
+  linuxRpmUrl: string;
+  checksumsUrl: string;
+  manifestUrl: string;
+}
+
+export interface PartnerHandoffInstallCommands {
+  unix: string;
+  windows: string;
+  revertUnix: string;
+  revertWindows: string;
+}
+
 export interface PartnerHandoffResponse {
   bootstrapCode: string;
   expiresAt: string;
@@ -2615,11 +2683,114 @@ export interface PartnerHandoffResponse {
   teamName: string;
   isNewCitizen: boolean;
   ssoLaunchUrl: string;
-  installCommands: {
-    unix: string;
-    windows: string;
-    revertUnix: string;
-    revertWindows: string;
+  primaryDistributionChannel: PrimaryDistributionChannel;
+  pipeToShellAllowed: boolean;
+  deepLinks: EnrollmentDeepLinks;
+  downloads: PartnerHandoffDownloads;
+  installCommands: PartnerHandoffInstallCommands | null;
+}
+
+export interface SelfBootstrapResponse {
+  bootstrapCode: string;
+  expiresAt: string;
+  brokerUrl: string;
+  gatewayUrl: string;
+  controlPlaneUrl: string;
+  deepLinks: EnrollmentDeepLinks;
+}
+
+export type SetupManifestArtifactKind = 'vsix' | 'installer' | 'binary';
+export type SetupManifestArtifactOs = 'all' | 'macos' | 'windows' | 'linux';
+export type SetupManifestArtifactArch = 'universal' | 'amd64' | 'arm64';
+
+export interface SetupManifestArtifact {
+  id: string;
+  kind: SetupManifestArtifactKind;
+  os: SetupManifestArtifactOs;
+  arch: SetupManifestArtifactArch;
+  filename: string;
+  available: boolean;
+  sizeBytes: number | null;
+  sha256: string | null;
+  downloadUrl: string;
+}
+
+export interface SetupManifestResponse {
+  generatedAt: string;
+  deploymentProfile: DeploymentProfile;
+  primaryDistributionChannel: PrimaryDistributionChannel;
+  channels: {
+    ideExtension: boolean;
+    desktopInstaller: boolean;
+    mdmKits: boolean;
+    browserWorkspace: boolean;
+    pipeToShell: boolean;
+  };
+  extensionPublisherId: string;
+  extensionMarketplaceUrl: string | null;
+  officialDownloadDomain: string | null;
+  hostedCloudIdeUrl: string | null;
+  brokerUrl: string;
+  gatewayUrl: string;
+  controlPlaneUrl: string;
+  checksumsUrl: string;
+  artifacts: SetupManifestArtifact[];
+}
+
+export interface PortalScopeSummary {
+  name: string;
+  monthlySpendUsd: number;
+  effectiveLimitUsd: number;
+  utilizationPct: number;
+  status: UserNode['status'];
+}
+
+export interface PortalMeResponse {
+  user: UserNode;
+  team: PortalScopeSummary & {
+    teamId: string;
+    managerEmail: string;
+    expiresAt?: string | null;
+  };
+  bu: PortalScopeSummary & { buId: string };
+  org: PortalScopeSummary & { orgId: string };
+  gatewayPublicHost?: string;
+  controlPlaneHost?: string;
+  brokerPublicUrl?: string;
+  setupBaseUrl?: string;
+  deploymentProfile?: DeploymentProfile;
+  zeroExposureBrokerEnabled?: boolean;
+  maxDevicesPerUser?: number;
+  enrolledDevices?: EnrolledDevice[];
+  distIdeExtensionEnabled?: boolean;
+  distDesktopInstallerEnabled?: boolean;
+  distMdmKitsEnabled?: boolean;
+  distBrowserWorkspaceEnabled?: boolean;
+  allowPipeToShellInstallers?: boolean;
+  primaryDistributionChannel?: PrimaryDistributionChannel;
+  extensionPublisherId?: string;
+  extensionMarketplaceUrl?: string | null;
+  officialDownloadDomain?: string | null;
+  hostedCloudIdeUrl?: string | null;
+  allowPhase1StaticKeys?: boolean;
+  mtlsEnabled?: boolean;
+  effectiveAllowedModels?: Array<{
+    modelId: string;
+    displayName: string;
+    provider: ModelCatalogEntry['provider'];
+    tier: ModelCatalogEntry['tier'];
+  }>;
+  coaching?: DeveloperCoachingSummary;
+  keys: IssuedKey[];
+  recentTopups: TopUpRequest[];
+  setupSnippets?: {
+    mtlsMacosLinux?: string;
+    mtlsWindowsPowerShell?: string;
+    macosLinux?: string;
+    windowsPowerShell?: string;
+    userConfigJson?: string;
+    phase2Helper?: string;
+    curlTest?: string;
   };
 }
 

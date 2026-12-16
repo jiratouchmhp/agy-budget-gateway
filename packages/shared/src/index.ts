@@ -1,5 +1,9 @@
 import { DEFAULT_OPS_SETTINGS as BASE_DEFAULT_OPS_SETTINGS } from './pricing.js';
-import type { DeploymentProfile, OpsSettings } from './types.js';
+import type {
+  DeploymentProfile,
+  OpsSettings,
+  PrimaryDistributionChannel,
+} from './types.js';
 
 export * from './types.js';
 export {
@@ -42,6 +46,16 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   maxDevicesPerUser: number;
   enforceAntigravityClientOnly: boolean;
   requireCitizenIdDedup: boolean;
+  distIdeExtensionEnabled: boolean;
+  distDesktopInstallerEnabled: boolean;
+  distMdmKitsEnabled: boolean;
+  distBrowserWorkspaceEnabled: boolean;
+  allowPipeToShellInstallers: boolean;
+  primaryDistributionChannel: PrimaryDistributionChannel;
+  extensionPublisherId: string;
+  extensionMarketplaceUrl: string | null;
+  officialDownloadDomain: string | null;
+  hostedCloudIdeUrl: string | null;
 } = {
   ...BASE_DEFAULT_OPS_SETTINGS,
   deploymentProfile: 'enterprise',
@@ -51,4 +65,14 @@ export const DEFAULT_OPS_SETTINGS: Omit<OpsSettings, 'updatedAt'> & {
   maxDevicesPerUser: 2,
   enforceAntigravityClientOnly: false,
   requireCitizenIdDedup: false,
+  distIdeExtensionEnabled: true,
+  distDesktopInstallerEnabled: true,
+  distMdmKitsEnabled: true,
+  distBrowserWorkspaceEnabled: false,
+  allowPipeToShellInstallers: false,
+  primaryDistributionChannel: 'ide_extension',
+  extensionPublisherId: 'gov-agy.agy-connect',
+  extensionMarketplaceUrl: null,
+  officialDownloadDomain: null,
+  hostedCloudIdeUrl: null,
 };

@@ -39,6 +39,7 @@ import {
   type Organization,
   type PartnerFederationConfig,
   type PartnerVerificationMethod,
+  type PrimaryDistributionChannel,
   type ScopeType,
   type SocAuditEvent,
   type Team,
@@ -804,6 +805,19 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
   };
 }
 
+function toPrimaryDistributionChannel(raw: unknown): PrimaryDistributionChannel {
+  const s = toStr(raw);
+  if (
+    s === 'ide_extension' ||
+    s === 'desktop_installer' ||
+    s === 'browser_workspace' ||
+    s === 'pipe_to_shell'
+  ) {
+    return s;
+  }
+  return 'ide_extension';
+}
+
 function mapOpsRow(r: SqlRow): OpsSettings {
   return {
     modelArmorMode: toStr(r.model_armor_mode) as OpsSettings['modelArmorMode'],
@@ -878,6 +892,32 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.require_citizen_id_dedup === undefined || r.require_citizen_id_dedup === null
         ? false
         : toBool(r.require_citizen_id_dedup),
+    distIdeExtensionEnabled:
+      r.dist_ide_extension_enabled === undefined || r.dist_ide_extension_enabled === null
+        ? true
+        : toBool(r.dist_ide_extension_enabled),
+    distDesktopInstallerEnabled:
+      r.dist_desktop_installer_enabled === undefined || r.dist_desktop_installer_enabled === null
+        ? true
+        : toBool(r.dist_desktop_installer_enabled),
+    distMdmKitsEnabled:
+      r.dist_mdm_kits_enabled === undefined || r.dist_mdm_kits_enabled === null
+        ? true
+        : toBool(r.dist_mdm_kits_enabled),
+    distBrowserWorkspaceEnabled:
+      r.dist_browser_workspace_enabled === undefined || r.dist_browser_workspace_enabled === null
+        ? false
+        : toBool(r.dist_browser_workspace_enabled),
+    allowPipeToShellInstallers:
+      r.allow_pipe_to_shell_installers === undefined || r.allow_pipe_to_shell_installers === null
+        ? false
+        : toBool(r.allow_pipe_to_shell_installers),
+    primaryDistributionChannel: toPrimaryDistributionChannel(r.primary_distribution_channel),
+    extensionPublisherId:
+      toNullStr(r.extension_publisher_id) ?? 'gov-agy.agy-connect',
+    extensionMarketplaceUrl: toNullStr(r.extension_marketplace_url),
+    officialDownloadDomain: toNullStr(r.official_download_domain),
+    hostedCloudIdeUrl: toNullStr(r.hosted_cloud_ide_url),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toStr(r.updated_at),
   };
@@ -1377,6 +1417,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         max_devices_per_user            INTEGER NOT NULL DEFAULT 2,
         enforce_antigravity_client_only INTEGER NOT NULL DEFAULT 0,
         require_citizen_id_dedup        INTEGER NOT NULL DEFAULT 0,
+        dist_ide_extension_enabled      INTEGER NOT NULL DEFAULT 1,
+        dist_desktop_installer_enabled  INTEGER NOT NULL DEFAULT 1,
+        dist_mdm_kits_enabled           INTEGER NOT NULL DEFAULT 1,
+        dist_browser_workspace_enabled  INTEGER NOT NULL DEFAULT 0,
+        allow_pipe_to_shell_installers  INTEGER NOT NULL DEFAULT 0,
+        primary_distribution_channel    TEXT NOT NULL DEFAULT 'ide_extension',
+        extension_publisher_id          TEXT NOT NULL DEFAULT 'gov-agy.agy-connect',
+        extension_marketplace_url       TEXT,
+        official_download_domain        TEXT,
+        hosted_cloud_ide_url            TEXT,
         updated_by                      TEXT,
         updated_at                      TEXT NOT NULL
       );
@@ -1731,6 +1781,50 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       this.db.exec(
         'ALTER TABLE ops_settings ADD COLUMN require_citizen_id_dedup INTEGER NOT NULL DEFAULT 0;',
       );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'dist_ide_extension_enabled')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN dist_ide_extension_enabled INTEGER NOT NULL DEFAULT 1;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'dist_desktop_installer_enabled')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN dist_desktop_installer_enabled INTEGER NOT NULL DEFAULT 1;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'dist_mdm_kits_enabled')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN dist_mdm_kits_enabled INTEGER NOT NULL DEFAULT 1;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'dist_browser_workspace_enabled')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN dist_browser_workspace_enabled INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'allow_pipe_to_shell_installers')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN allow_pipe_to_shell_installers INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'primary_distribution_channel')) {
+      this.db.exec(
+        "ALTER TABLE ops_settings ADD COLUMN primary_distribution_channel TEXT NOT NULL DEFAULT 'ide_extension';",
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'extension_publisher_id')) {
+      this.db.exec(
+        "ALTER TABLE ops_settings ADD COLUMN extension_publisher_id TEXT NOT NULL DEFAULT 'gov-agy.agy-connect';",
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'extension_marketplace_url')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN extension_marketplace_url TEXT;');
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'official_download_domain')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN official_download_domain TEXT;');
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'hosted_cloud_ide_url')) {
+      this.db.exec('ALTER TABLE ops_settings ADD COLUMN hosted_cloud_ide_url TEXT;');
     }
     const idpCols = this.db.prepare('PRAGMA table_info(idp_config)').all() as SqlRow[];
     const idpColNames = new Set(idpCols.map((c) => toStr(c.name)));
@@ -2559,6 +2653,35 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.enforceAntigravityClientOnly ?? current.enforceAntigravityClientOnly ?? false,
       requireCitizenIdDedup:
         input.requireCitizenIdDedup ?? current.requireCitizenIdDedup ?? false,
+      distIdeExtensionEnabled:
+        input.distIdeExtensionEnabled ?? current.distIdeExtensionEnabled ?? true,
+      distDesktopInstallerEnabled:
+        input.distDesktopInstallerEnabled ?? current.distDesktopInstallerEnabled ?? true,
+      distMdmKitsEnabled:
+        input.distMdmKitsEnabled ?? current.distMdmKitsEnabled ?? true,
+      distBrowserWorkspaceEnabled:
+        input.distBrowserWorkspaceEnabled ?? current.distBrowserWorkspaceEnabled ?? false,
+      allowPipeToShellInstallers:
+        input.deploymentProfile === 'government_citizen' &&
+        input.allowPipeToShellInstallers !== true
+          ? false
+          : (input.allowPipeToShellInstallers ?? current.allowPipeToShellInstallers ?? false),
+      primaryDistributionChannel:
+        input.primaryDistributionChannel ?? current.primaryDistributionChannel ?? 'ide_extension',
+      extensionPublisherId:
+        input.extensionPublisherId ?? current.extensionPublisherId ?? 'gov-agy.agy-connect',
+      extensionMarketplaceUrl:
+        input.extensionMarketplaceUrl !== undefined
+          ? input.extensionMarketplaceUrl
+          : (current.extensionMarketplaceUrl ?? null),
+      officialDownloadDomain:
+        input.officialDownloadDomain !== undefined
+          ? input.officialDownloadDomain
+          : (current.officialDownloadDomain ?? null),
+      hostedCloudIdeUrl:
+        input.hostedCloudIdeUrl !== undefined
+          ? input.hostedCloudIdeUrl
+          : (current.hostedCloudIdeUrl ?? null),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -2575,8 +2698,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
            deployment_profile, zero_exposure_broker_enabled, broker_access_token_ttl_seconds,
            broker_refresh_token_ttl_days, max_devices_per_user, enforce_antigravity_client_only,
-           require_citizen_id_dedup, updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           require_citizen_id_dedup, dist_ide_extension_enabled, dist_desktop_installer_enabled,
+           dist_mdm_kits_enabled, dist_browser_workspace_enabled, allow_pipe_to_shell_installers,
+           primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
+           official_download_domain, hosted_cloud_ide_url, updated_by, updated_at
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -2606,6 +2732,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            max_devices_per_user = excluded.max_devices_per_user,
            enforce_antigravity_client_only = excluded.enforce_antigravity_client_only,
            require_citizen_id_dedup = excluded.require_citizen_id_dedup,
+           dist_ide_extension_enabled = excluded.dist_ide_extension_enabled,
+           dist_desktop_installer_enabled = excluded.dist_desktop_installer_enabled,
+           dist_mdm_kits_enabled = excluded.dist_mdm_kits_enabled,
+           dist_browser_workspace_enabled = excluded.dist_browser_workspace_enabled,
+           allow_pipe_to_shell_installers = excluded.allow_pipe_to_shell_installers,
+           primary_distribution_channel = excluded.primary_distribution_channel,
+           extension_publisher_id = excluded.extension_publisher_id,
+           extension_marketplace_url = excluded.extension_marketplace_url,
+           official_download_domain = excluded.official_download_domain,
+           hosted_cloud_ide_url = excluded.hosted_cloud_ide_url,
            updated_by = excluded.updated_by,
            updated_at = excluded.updated_at`,
       )
@@ -2638,6 +2774,16 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.maxDevicesPerUser ?? 2,
         (next.enforceAntigravityClientOnly ?? false) ? 1 : 0,
         (next.requireCitizenIdDedup ?? false) ? 1 : 0,
+        (next.distIdeExtensionEnabled ?? true) ? 1 : 0,
+        (next.distDesktopInstallerEnabled ?? true) ? 1 : 0,
+        (next.distMdmKitsEnabled ?? true) ? 1 : 0,
+        (next.distBrowserWorkspaceEnabled ?? false) ? 1 : 0,
+        (next.allowPipeToShellInstallers ?? false) ? 1 : 0,
+        next.primaryDistributionChannel ?? 'ide_extension',
+        next.extensionPublisherId ?? 'gov-agy.agy-connect',
+        next.extensionMarketplaceUrl ?? null,
+        next.officialDownloadDomain ?? null,
+        next.hostedCloudIdeUrl ?? null,
         next.updatedBy ?? null,
         next.updatedAt,
       );

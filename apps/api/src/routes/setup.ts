@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   DirectPaygoMdmQuerySchema,
   MtlsMdmQuerySchema,
@@ -9,6 +9,8 @@ import {
   resolveModelAlias,
   type MdmBundleResponse,
   type ModelCatalogEntry,
+  type SetupManifestArtifact,
+  type SetupManifestResponse,
   type WorkstationOs,
 } from '@agy/shared';
 import {
@@ -20,6 +22,60 @@ import {
 
 const BOOTSTRAP_CODE_REGEX = /^[A-Za-z0-9_-]{12,128}$/;
 
+const VSIX_FILENAME = 'agy-connect.vsix';
+
+interface PackageArtifactSpec {
+  filename: string;
+  os: 'macos' | 'windows' | 'linux';
+  arch: 'universal' | 'amd64' | 'arm64';
+  contentType: string;
+}
+
+const PACKAGE_ALLOWLIST: Record<string, PackageArtifactSpec> = {
+  'macos-pkg': {
+    filename: 'agy-connect-macos-universal.pkg',
+    os: 'macos',
+    arch: 'universal',
+    contentType: 'application/octet-stream',
+  },
+  'windows-msi': {
+    filename: 'agy-connect-windows-amd64.msi',
+    os: 'windows',
+    arch: 'amd64',
+    contentType: 'application/x-msi',
+  },
+  'windows-arm64-msi': {
+    filename: 'agy-connect-windows-arm64.msi',
+    os: 'windows',
+    arch: 'arm64',
+    contentType: 'application/x-msi',
+  },
+  'linux-deb': {
+    filename: 'agy-connect-linux-amd64.deb',
+    os: 'linux',
+    arch: 'amd64',
+    contentType: 'application/vnd.debian.binary-package',
+  },
+  'linux-arm64-deb': {
+    filename: 'agy-connect-linux-arm64.deb',
+    os: 'linux',
+    arch: 'arm64',
+    contentType: 'application/vnd.debian.binary-package',
+  },
+  'linux-rpm': {
+    filename: 'agy-connect-linux-amd64.rpm',
+    os: 'linux',
+    arch: 'amd64',
+    contentType: 'application/x-rpm',
+  },
+  'linux-arm64-rpm': {
+    filename: 'agy-connect-linux-arm64.rpm',
+    os: 'linux',
+    arch: 'arm64',
+    contentType: 'application/x-rpm',
+  },
+};
+
 const BINARY_ALLOWLIST: Record<string, string> = {
   'darwin:arm64': 'agy-connect-darwin-arm64',
   'darwin:amd64': 'agy-connect-darwin-amd64',
@@ -28,6 +84,119 @@ const BINARY_ALLOWLIST: Record<string, string> = {
   'windows:amd64': 'agy-connect-windows-amd64.exe',
   'windows:arm64': 'agy-connect-windows-arm64.exe',
 };
+
+const BINARY_MANIFEST_SPECS: Array<{
+  id: string;
+  routeOs: 'darwin' | 'linux' | 'windows';
+  os: 'macos' | 'linux' | 'windows';
+  arch: 'arm64' | 'amd64';
+  filename: string;
+}> = [
+  {
+    id: 'binary-darwin-arm64',
+    routeOs: 'darwin',
+    os: 'macos',
+    arch: 'arm64',
+    filename: 'agy-connect-darwin-arm64',
+  },
+  {
+    id: 'binary-darwin-amd64',
+    routeOs: 'darwin',
+    os: 'macos',
+    arch: 'amd64',
+    filename: 'agy-connect-darwin-amd64',
+  },
+  {
+    id: 'binary-linux-amd64',
+    routeOs: 'linux',
+    os: 'linux',
+    arch: 'amd64',
+    filename: 'agy-connect-linux-amd64',
+  },
+  {
+    id: 'binary-linux-arm64',
+    routeOs: 'linux',
+    os: 'linux',
+    arch: 'arm64',
+    filename: 'agy-connect-linux-arm64',
+  },
+  {
+    id: 'binary-windows-amd64',
+    routeOs: 'windows',
+    os: 'windows',
+    arch: 'amd64',
+    filename: 'agy-connect-windows-amd64.exe',
+  },
+  {
+    id: 'binary-windows-arm64',
+    routeOs: 'windows',
+    os: 'windows',
+    arch: 'arm64',
+    filename: 'agy-connect-windows-arm64.exe',
+  },
+];
+
+function loadChecksumsIndex(downloadsDir: string): Map<string, string> {
+  const index = new Map<string, string>();
+  for (const candidate of ['checksums.txt', 'SHA256SUMS']) {
+    const candidatePath = path.resolve(downloadsDir, candidate);
+    if (
+      candidatePath.startsWith(downloadsDir + path.sep) &&
+      fs.existsSync(candidatePath) &&
+      fs.statSync(candidatePath).isFile()
+    ) {
+      const content = fs.readFileSync(candidatePath, 'utf8');
+      for (const rawLine of content.split(/\r?\n/)) {
+        const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(rawLine.trim());
+        if (match) {
+          index.set(match[2].trim(), match[1].toLowerCase());
+        }
+      }
+      break;
+    }
+  }
+  return index;
+}
+
+function inspectDownloadArtifact(
+  downloadsDir: string,
+  filename: string,
+  checksumsIndex: Map<string, string>,
+): { available: boolean; sizeBytes: number | null; sha256: string | null } {
+  const filePath = path.resolve(downloadsDir, filename);
+  if (!filePath.startsWith(downloadsDir + path.sep)) {
+    return { available: false, sizeBytes: null, sha256: null };
+  }
+  try {
+    if (!fs.existsSync(filePath)) {
+      return { available: false, sizeBytes: null, sha256: null };
+    }
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      return { available: false, sizeBytes: null, sha256: null };
+    }
+    const sha256 =
+      checksumsIndex.get(filename) ??
+      crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+    return {
+      available: true,
+      sizeBytes: stat.size,
+      sha256,
+    };
+  } catch {
+    return { available: false, sizeBytes: null, sha256: null };
+  }
+}
+
+function replyPipeToShellDisabled(reply: FastifyReply, setupBaseUrl: string) {
+  reply.header('Cache-Control', 'no-store');
+  return reply.code(403).send({
+    error:
+      'Pipe-to-shell scripts are disabled by distribution policy. Use the official Antigravity IDE extension or signed OS installer.',
+    code: 'PIPE_TO_SHELL_DISABLED',
+    manifestUrl: `${setupBaseUrl}/manifest`,
+  });
+}
 
 const MTLS_DEFAULT_PATHS: Record<
   WorkstationOs,
@@ -763,8 +932,14 @@ echo "OK: ${targetPath} present (${params.mode})"
 }
 
 export function registerSetupRoutes(app: FastifyInstance, services: AppServices): void {
-  // 1. Hosted macOS / Linux 1-line installer (Bash 3.2 portable, strict ?code= injection guard)
+  // 1. Hosted macOS / Linux 1-line installer (hard server-side kill switch + Bash 3.2 portable + strict ?code= guard)
   app.get<{ Querystring: { code?: string } }>('/api/v1/setup/install.sh', async (req, reply) => {
+    const opsSettings = await services.repo.getOpsSettings();
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    if (opsSettings.allowPipeToShellInstallers !== true) {
+      return replyPipeToShellDisabled(reply, endpoints.setupBaseUrl);
+    }
+
     const rawCode = req.query.code?.trim() ?? '';
     if (rawCode && !BOOTSTRAP_CODE_REGEX.test(rawCode)) {
       return reply.code(400).send({
@@ -773,8 +948,6 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    const opsSettings = await services.repo.getOpsSettings();
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
     let script: string;
     try {
       script = renderInstallSh({
@@ -796,8 +969,14 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     return script;
   });
 
-  // 2. Hosted Windows PowerShell 1-line installer (strict ?code= injection guard)
+  // 2. Hosted Windows PowerShell 1-line installer (hard server-side kill switch + strict ?code= guard)
   app.get<{ Querystring: { code?: string } }>('/api/v1/setup/install.ps1', async (req, reply) => {
+    const opsSettings = await services.repo.getOpsSettings();
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    if (opsSettings.allowPipeToShellInstallers !== true) {
+      return replyPipeToShellDisabled(reply, endpoints.setupBaseUrl);
+    }
+
     const rawCode = req.query.code?.trim() ?? '';
     if (rawCode && !BOOTSTRAP_CODE_REGEX.test(rawCode)) {
       return reply.code(400).send({
@@ -806,8 +985,6 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       });
     }
 
-    const opsSettings = await services.repo.getOpsSettings();
-    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
     let script: string;
     try {
       script = renderInstallPs1({
@@ -830,20 +1007,188 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
   });
 
   // 3. Hosted 1-command clean revert script (macOS / Linux)
-  app.get('/api/v1/setup/uninstall.sh', async (_req, reply) => {
+  app.get('/api/v1/setup/uninstall.sh', async (req, reply) => {
+    const opsSettings = await services.repo.getOpsSettings();
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    if (opsSettings.allowPipeToShellInstallers !== true) {
+      return replyPipeToShellDisabled(reply, endpoints.setupBaseUrl);
+    }
     reply.header('Cache-Control', 'no-store');
     reply.type('text/x-shellscript; charset=utf-8');
     return renderUninstallSh();
   });
 
   // 4. Hosted 1-command clean revert script (Windows PowerShell)
-  app.get('/api/v1/setup/uninstall.ps1', async (_req, reply) => {
+  app.get('/api/v1/setup/uninstall.ps1', async (req, reply) => {
+    const opsSettings = await services.repo.getOpsSettings();
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    if (opsSettings.allowPipeToShellInstallers !== true) {
+      return replyPipeToShellDisabled(reply, endpoints.setupBaseUrl);
+    }
     reply.header('Cache-Control', 'no-store');
     reply.type('text/plain; charset=utf-8');
     return renderUninstallPs1();
   });
 
-  // 5. SHA-256 Checksums for agy-connect binaries
+  // 5. Public Distribution Manifest (channels, endpoints, and verified artifact metadata)
+  app.get('/api/v1/setup/manifest', async (req, reply) => {
+    const opsSettings = await services.repo.getOpsSettings();
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const downloadsDir = path.resolve(services.config.clientDownloadsDir);
+    const checksumsIndex = loadChecksumsIndex(downloadsDir);
+
+    const artifacts: SetupManifestArtifact[] = [];
+
+    // Antigravity IDE Extension (.vsix)
+    const vsixMeta = inspectDownloadArtifact(downloadsDir, VSIX_FILENAME, checksumsIndex);
+    artifacts.push({
+      id: 'extension-vsix',
+      kind: 'vsix',
+      os: 'all',
+      arch: 'universal',
+      filename: VSIX_FILENAME,
+      available: vsixMeta.available,
+      sizeBytes: vsixMeta.sizeBytes,
+      sha256: vsixMeta.sha256,
+      downloadUrl: `${endpoints.setupBaseUrl}/extension.vsix`,
+    });
+
+    // Signed OS Desktop Installers (.pkg, .msi, .deb, .rpm)
+    for (const [formatKey, spec] of Object.entries(PACKAGE_ALLOWLIST)) {
+      const meta = inspectDownloadArtifact(downloadsDir, spec.filename, checksumsIndex);
+      artifacts.push({
+        id: formatKey,
+        kind: 'installer',
+        os: spec.os,
+        arch: spec.arch,
+        filename: spec.filename,
+        available: meta.available,
+        sizeBytes: meta.sizeBytes,
+        sha256: meta.sha256,
+        downloadUrl: `${endpoints.setupBaseUrl}/package/${formatKey}`,
+      });
+    }
+
+    // Standalone Cross-OS agy-connect Binaries
+    for (const binSpec of BINARY_MANIFEST_SPECS) {
+      const meta = inspectDownloadArtifact(downloadsDir, binSpec.filename, checksumsIndex);
+      artifacts.push({
+        id: binSpec.id,
+        kind: 'binary',
+        os: binSpec.os,
+        arch: binSpec.arch,
+        filename: binSpec.filename,
+        available: meta.available,
+        sizeBytes: meta.sizeBytes,
+        sha256: meta.sha256,
+        downloadUrl: `${endpoints.setupBaseUrl}/binary/${binSpec.routeOs}/${binSpec.arch}`,
+      });
+    }
+
+    const response: SetupManifestResponse = {
+      generatedAt: new Date().toISOString(),
+      deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
+      primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
+      channels: {
+        ideExtension: opsSettings.distIdeExtensionEnabled ?? true,
+        desktopInstaller: opsSettings.distDesktopInstallerEnabled ?? true,
+        mdmKits: opsSettings.distMdmKitsEnabled ?? true,
+        browserWorkspace: opsSettings.distBrowserWorkspaceEnabled ?? false,
+        pipeToShell: opsSettings.allowPipeToShellInstallers ?? false,
+      },
+      extensionPublisherId: opsSettings.extensionPublisherId ?? 'gov-agy.agy-connect',
+      extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,
+      officialDownloadDomain: opsSettings.officialDownloadDomain ?? null,
+      hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,
+      brokerUrl: endpoints.brokerPublicUrl,
+      gatewayUrl: endpoints.gatewayPublicHost,
+      controlPlaneUrl: endpoints.controlPlaneHost,
+      checksumsUrl: `${endpoints.setupBaseUrl}/checksums.txt`,
+      artifacts,
+    };
+
+    reply.header('Cache-Control', 'no-store');
+    return response;
+  });
+
+  // 6. Antigravity IDE Extension VSIX Download (strict path containment)
+  app.get('/api/v1/setup/extension.vsix', async (_req, reply) => {
+    const downloadsDir = path.resolve(services.config.clientDownloadsDir);
+    const filePath = path.resolve(downloadsDir, VSIX_FILENAME);
+    if (!filePath.startsWith(downloadsDir + path.sep)) {
+      return reply.code(400).send({
+        error: 'Invalid download path',
+        code: 'INVALID_PATH',
+      });
+    }
+
+    if (!fs.existsSync(filePath)) {
+      return reply.code(404).send({
+        error: `IDE extension package '${VSIX_FILENAME}' is not available on this server`,
+        code: 'VSIX_NOT_FOUND',
+      });
+    }
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) {
+      return reply.code(404).send({
+        error: `IDE extension package '${VSIX_FILENAME}' is not available on this server`,
+        code: 'VSIX_NOT_FOUND',
+      });
+    }
+
+    reply.header('Content-Disposition', `attachment; filename="${VSIX_FILENAME}"`);
+    reply.header('Content-Length', String(stat.size));
+    reply.header('Cache-Control', 'public, max-age=300');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.type('application/vsix');
+    return reply.send(fs.createReadStream(filePath));
+  });
+
+  // 7. Signed OS Desktop Installer Package Download (strict allowlist + path containment)
+  app.get<{ Params: { format: string } }>(
+    '/api/v1/setup/package/:format',
+    async (req, reply) => {
+      const formatKey = req.params.format.trim().toLowerCase();
+      if (!Object.prototype.hasOwnProperty.call(PACKAGE_ALLOWLIST, formatKey)) {
+        return reply.code(400).send({
+          error: `Unsupported package format '${formatKey}'. Allowed: ${Object.keys(PACKAGE_ALLOWLIST).join(', ')}.`,
+          code: 'UNSUPPORTED_PACKAGE_FORMAT',
+        });
+      }
+      const spec = PACKAGE_ALLOWLIST[formatKey];
+      const downloadsDir = path.resolve(services.config.clientDownloadsDir);
+      const filePath = path.resolve(downloadsDir, spec.filename);
+      if (!filePath.startsWith(downloadsDir + path.sep)) {
+        return reply.code(400).send({
+          error: 'Invalid download path',
+          code: 'INVALID_PATH',
+        });
+      }
+
+      if (!fs.existsSync(filePath)) {
+        return reply.code(404).send({
+          error: `Installer package '${spec.filename}' is not installed on this server`,
+          code: 'PACKAGE_NOT_FOUND',
+        });
+      }
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) {
+        return reply.code(404).send({
+          error: `Installer package '${spec.filename}' is not installed on this server`,
+          code: 'PACKAGE_NOT_FOUND',
+        });
+      }
+
+      reply.header('Content-Disposition', `attachment; filename="${spec.filename}"`);
+      reply.header('Content-Length', String(stat.size));
+      reply.header('Cache-Control', 'public, max-age=300');
+      reply.header('X-Content-Type-Options', 'nosniff');
+      reply.type(spec.contentType);
+      return reply.send(fs.createReadStream(filePath));
+    },
+  );
+
+  // 8. SHA-256 Checksums for agy-connect binaries, VSIX extension, and signed OS installers
   app.get('/api/v1/setup/checksums.txt', async (_req, reply) => {
     const downloadsDir = path.resolve(services.config.clientDownloadsDir);
     for (const candidate of ['checksums.txt', 'SHA256SUMS']) {
@@ -859,9 +1204,14 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
       }
     }
 
-    // Fallback: compute SHA-256 dynamically for any allowlisted binaries present on disk
+    // Fallback: compute SHA-256 dynamically for all present binaries, agy-connect.vsix, and PACKAGE_ALLOWLIST installers
+    const hashTargets = [
+      ...Object.values(BINARY_ALLOWLIST),
+      VSIX_FILENAME,
+      ...Object.values(PACKAGE_ALLOWLIST).map((spec) => spec.filename),
+    ];
     const lines: string[] = [];
-    for (const filename of Object.values(BINARY_ALLOWLIST)) {
+    for (const filename of hashTargets) {
       const binPath = path.resolve(downloadsDir, filename);
       if (
         binPath.startsWith(downloadsDir + path.sep) &&
@@ -877,7 +1227,7 @@ export function registerSetupRoutes(app: FastifyInstance, services: AppServices)
     }
     if (lines.length === 0) {
       return reply.code(404).send({
-        error: 'Client binary checksums are not available on this server',
+        error: 'Client artifact checksums are not available on this server',
         code: 'CHECKSUMS_NOT_FOUND',
       });
     }

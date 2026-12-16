@@ -9,6 +9,7 @@ import {
   DevicesQuerySchema,
   type OpsSettings,
   type PaginatedDevicesResponse,
+  type SelfBootstrapResponse,
   type Team,
   type User,
 } from '@agy/shared';
@@ -19,6 +20,7 @@ import {
   generateUserCode,
 } from '../services/brokerCrypto.js';
 import {
+  buildEnrollmentDeepLinks,
   getAuthenticatedUser,
   getIapIdentity,
   isCohortExpired,
@@ -30,6 +32,7 @@ import {
 } from './context.js';
 
 const DEVICE_ENROLLMENT_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const SELF_BOOTSTRAP_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 function extractDpopHeader(req: FastifyRequest): string {
   const raw = req.headers.dpop;
@@ -560,8 +563,71 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
     });
   });
 
-  // 6. Complete Seamless 1-Command Partner Bootstrap Enrollment (public, DPoP + 5m single-use bootstrapCode)
-  app.post('/api/v1/broker/device/complete-bootstrap', async (req, reply) => {
+  // 5b. One-Click Self-Bootstrap for Authenticated Portal Users (IDE extension & desktop app deep links)
+  app.post('/api/v1/broker/self-bootstrap', async (req, reply) => {
+    const authUser = await resolveRequestAuthenticatedUser(req, services);
+    if (!authUser) {
+      return reply.code(401).send({
+        error:
+          'Authenticated session, OIDC Bearer token, or IAP identity is required to generate a self-bootstrap code',
+        code: 'UNAUTHENTICATED',
+      });
+    }
+
+    const opsSettings = await services.repo.getOpsSettings();
+    if (opsSettings.zeroExposureBrokerEnabled === false) {
+      return reply.code(403).send({
+        error: 'Zero-key-exposure token broker is disabled by organization policy',
+        code: 'BROKER_DISABLED',
+      });
+    }
+
+    const freshUser = authUser.userId.startsWith('sa:')
+      ? authUser
+      : await services.repo.getUser(authUser.userId);
+    const validated = await validateActiveUserAndCohort(freshUser, services, reply);
+    if (!validated) return;
+
+    const bootstrapCode = `boot_${generateOpaqueToken(32)}`;
+    const bootstrapCodeHash = services.brokerCrypto.hashOpaqueToken(bootstrapCode);
+    const expiresAt = new Date(Date.now() + SELF_BOOTSTRAP_TTL_MS).toISOString();
+
+    await services.repo.createBrokerEnrollment({
+      userCode: null,
+      status: 'approved',
+      approvedUserId: validated.user.userId,
+      bootstrapCodeHash,
+      bootstrapTeamId: validated.team.teamId,
+      expiresAt,
+    });
+
+    const endpoints = resolvePublicEndpoints(opsSettings, services.config, isRelayRequest(req));
+    const deepLinks = buildEnrollmentDeepLinks({
+      bootstrapCode,
+      brokerUrl: endpoints.brokerPublicUrl,
+      gatewayUrl: endpoints.gatewayPublicHost,
+      controlPlaneUrl: endpoints.controlPlaneHost,
+      extensionPublisherId: opsSettings.extensionPublisherId,
+    });
+
+    const response: SelfBootstrapResponse = {
+      bootstrapCode,
+      expiresAt,
+      brokerUrl: endpoints.brokerPublicUrl,
+      gatewayUrl: endpoints.gatewayPublicHost,
+      controlPlaneUrl: endpoints.controlPlaneHost,
+      deepLinks,
+    };
+    reply.header('Cache-Control', 'no-store');
+    return response;
+  });
+
+  // 6. Complete Seamless Bootstrap Enrollment (public, DPoP + 5m single-use bootstrapCode)
+  const handleCompleteBootstrap = async (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    expectedUrl: string,
+  ) => {
     const input = parseOrReply(BrokerBootstrapCompleteInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
@@ -587,7 +653,7 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       await services.brokerCrypto.verifyDpopProof({
         dpopHeader,
         expectedMethod: 'POST',
-        expectedUrl: '/api/v1/broker/device/complete-bootstrap',
+        expectedUrl,
         expectedJwkThumbprint: jwkThumbprint,
         replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
       });
@@ -647,7 +713,14 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       publicJwkJson: JSON.stringify(input.publicJwk),
       jwkThumbprint,
     });
-  });
+  };
+
+  app.post('/api/v1/broker/device/complete-bootstrap', async (req, reply) =>
+    handleCompleteBootstrap(req, reply, '/api/v1/broker/device/complete-bootstrap'),
+  );
+  app.post('/api/v1/broker/bootstrap/complete', async (req, reply) =>
+    handleCompleteBootstrap(req, reply, '/api/v1/broker/bootstrap/complete'),
+  );
 
   // 7. Refresh Short-Lived ES256 Broker Token with Rotating Refresh Token & Reuse Family Detection
   app.post('/api/v1/broker/token', async (req, reply) => {

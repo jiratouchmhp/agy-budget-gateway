@@ -5,7 +5,11 @@ import type {
   OpsCapabilities,
   PaginatedUsersResponse,
   PortalWhoAmIResponse,
+  PrimaryDistributionChannel,
   PublicTeamOption,
+  SelfBootstrapResponse,
+  SetupManifestArtifact,
+  SetupManifestResponse,
   TokenExchangeResponse,
   TokenUsageAnalyticsResponse,
   UserNode,
@@ -15,20 +19,25 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Copy,
   Download,
+  ExternalLink,
   KeyRound,
   Laptop,
   PlusCircle,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
   Terminal,
   TrendingUp,
   UserPlus,
+  Zap,
 } from 'lucide-react';
 import {
   ApiError,
+  createSelfBootstrap,
   exchangeOidcToken,
   getAuthTeams,
   getIssuedKeys,
@@ -36,6 +45,7 @@ import {
   getPaginatedUsers,
   getPortalMe,
   getPortalWhoAmI,
+  getSetupManifest,
   getUsageAnalytics,
   issuePersonalKey,
   revokePersonalKey,
@@ -59,6 +69,73 @@ import {
 } from '../utils/format';
 
 type SetupOsTab = 'unix' | 'windows' | 'jetbrains';
+type DesktopOsTab = 'macos' | 'windows' | 'linux' | 'jetbrains';
+type ShellScriptOsTab = 'unix' | 'windows';
+
+function detectClientOs(): 'macos' | 'windows' | 'linux' {
+  if (typeof navigator === 'undefined') return 'macos';
+  const navWithUaData = navigator as Navigator & {
+    userAgentData?: { platform?: string };
+  };
+  const rawPlatform = (
+    navWithUaData.userAgentData?.platform ||
+    navigator.userAgent ||
+    ''
+  ).toLowerCase();
+  if (rawPlatform.includes('win')) return 'windows';
+  if (rawPlatform.includes('mac') || rawPlatform.includes('darwin')) return 'macos';
+  return 'linux';
+}
+
+function formatArtifactBytes(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${bytes} B`;
+}
+
+function formatDesktopArtifactLabel(artifact: SetupManifestArtifact): string {
+  switch (artifact.id) {
+    case 'macos-pkg':
+      return 'macOS Universal Installer (.pkg)';
+    case 'windows-msi':
+      return 'Windows x64 Installer (.msi)';
+    case 'windows-arm64-msi':
+      return 'Windows ARM64 Installer (.msi)';
+    case 'linux-deb':
+      return 'Debian / Ubuntu x64 (.deb)';
+    case 'linux-arm64-deb':
+      return 'Debian / Ubuntu ARM64 (.deb)';
+    case 'linux-rpm':
+      return 'RHEL / Fedora x64 (.rpm)';
+    case 'linux-arm64-rpm':
+      return 'RHEL / Fedora ARM64 (.rpm)';
+    case 'binary-darwin-arm64':
+      return 'macOS Apple Silicon (arm64)';
+    case 'binary-darwin-amd64':
+      return 'macOS Intel (amd64)';
+    case 'binary-windows-amd64':
+      return 'Windows x64 (.exe)';
+    case 'binary-windows-arm64':
+      return 'Windows ARM64 (.exe)';
+    case 'binary-linux-amd64':
+      return 'Linux x64 (amd64)';
+    case 'binary-linux-arm64':
+      return 'Linux ARM64 (arm64)';
+    default:
+      return artifact.filename;
+  }
+}
+
+function launchCustomProtocolUrl(url: string) {
+  if (typeof document === 'undefined') return;
+  const link = document.createElement('a');
+  link.href = url;
+  link.style.display = 'none';
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+}
 
 interface FlattenedUser {
   user: UserNode;
@@ -81,6 +158,7 @@ export function DeveloperPortalPage({
   const { pushToast } = useToast();
   const [demoUsers, setDemoUsers] = useState<PaginatedUsersResponse['items']>([]);
   const [portalMe, setPortalMe] = useState<PortalMeResponse | null>(null);
+  const [setupManifest, setSetupManifest] = useState<SetupManifestResponse | null>(null);
   const [whoami, setWhoami] = useState<PortalWhoAmIResponse | null>(initialWhoAmI ?? null);
   const [publicTeams, setPublicTeams] = useState<PublicTeamOption[]>([]);
   const [enrollTeamId, setEnrollTeamId] = useState(initialWhoAmI?.defaultTeamId ?? '');
@@ -102,9 +180,26 @@ export function DeveloperPortalPage({
   const [copiedKey, setCopiedKey] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  // Zero-Key-Exposure 1-Command Connect My Laptop
-  const [connectOs, setConnectOs] = useState<SetupOsTab>('unix');
-  const [copiedConnectCmd, setCopiedConnectCmd] = useState(false);
+  // Zero-Terminal Citizen & Developer Connect state
+  const [activeConnectChannel, setActiveConnectChannel] = useState<PrimaryDistributionChannel>(
+    capabilities?.primaryDistributionChannel ?? 'ide_extension',
+  );
+  const [userSelectedChannel, setUserSelectedChannel] = useState(false);
+  const [desktopOs, setDesktopOs] = useState<DesktopOsTab>(() => detectClientOs());
+  const [shellOs, setShellOs] = useState<ShellScriptOsTab>(() =>
+    detectClientOs() === 'windows' ? 'windows' : 'unix',
+  );
+  const [bootstrappingTarget, setBootstrappingTarget] = useState<'ide' | 'desktop' | null>(null);
+  const [selfBootstrap, setSelfBootstrap] = useState<{
+    target: 'ide' | 'desktop';
+    data: SelfBootstrapResponse;
+  } | null>(null);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [copiedBootstrapCode, setCopiedBootstrapCode] = useState(false);
+  const [copiedDeepLink, setCopiedDeepLink] = useState(false);
+  const [copiedShaId, setCopiedShaId] = useState<string | null>(null);
+  const [copiedJetBrainsCmd, setCopiedJetBrainsCmd] = useState(false);
+  const [copiedShellCmd, setCopiedShellCmd] = useState<'install' | 'uninstall' | null>(null);
   const [revertOpen, setRevertOpen] = useState(false);
   const [copiedRevertKey, setCopiedRevertKey] = useState<string | null>(null);
 
@@ -124,10 +219,14 @@ export function DeveloperPortalPage({
     if (!silent) setLoading(true);
     setError(null);
     try {
-      const [who, teamsList] = await Promise.all([
+      const [who, teamsList, manifest] = await Promise.all([
         getPortalWhoAmI().catch(() => null),
         getAuthTeams().catch(() => []),
+        getSetupManifest().catch(() => null),
       ]);
+      if (manifest) {
+        setSetupManifest(manifest);
+      }
       if (who) {
         setWhoami(who);
         if (who.defaultTeamId) {
@@ -222,6 +321,69 @@ export function DeveloperPortalPage({
       org: portalMe.org,
     };
   }, [portalMe]);
+
+  const resolvedHostedCloudIdeUrl = (
+    setupManifest?.hostedCloudIdeUrl ??
+    portalMe?.hostedCloudIdeUrl ??
+    capabilities?.hostedCloudIdeUrl ??
+    ''
+  ).trim();
+
+  const resolvedChannelFlags = useMemo(
+    () => ({
+      ideExtension:
+        setupManifest?.channels.ideExtension ??
+        portalMe?.distIdeExtensionEnabled ??
+        capabilities?.distIdeExtensionEnabled ??
+        true,
+      desktopInstaller:
+        setupManifest?.channels.desktopInstaller ??
+        portalMe?.distDesktopInstallerEnabled ??
+        capabilities?.distDesktopInstallerEnabled ??
+        true,
+      browserWorkspace:
+        (setupManifest?.channels.browserWorkspace ??
+          portalMe?.distBrowserWorkspaceEnabled ??
+          capabilities?.distBrowserWorkspaceEnabled ??
+          false) && Boolean(resolvedHostedCloudIdeUrl),
+      pipeToShell:
+        setupManifest?.channels.pipeToShell ??
+        portalMe?.allowPipeToShellInstallers ??
+        capabilities?.allowPipeToShellInstallers ??
+        false,
+    }),
+    [setupManifest, portalMe, capabilities, resolvedHostedCloudIdeUrl],
+  );
+
+  const resolvedPrimaryChannel: PrimaryDistributionChannel =
+    setupManifest?.primaryDistributionChannel ??
+    portalMe?.primaryDistributionChannel ??
+    capabilities?.primaryDistributionChannel ??
+    'ide_extension';
+
+  const enabledConnectChannels = useMemo<PrimaryDistributionChannel[]>(() => {
+    const out: PrimaryDistributionChannel[] = [];
+    if (resolvedChannelFlags.ideExtension) out.push('ide_extension');
+    if (resolvedChannelFlags.desktopInstaller) out.push('desktop_installer');
+    if (resolvedChannelFlags.browserWorkspace) out.push('browser_workspace');
+    if (resolvedChannelFlags.pipeToShell) out.push('pipe_to_shell');
+    return out;
+  }, [resolvedChannelFlags]);
+
+  useEffect(() => {
+    if (enabledConnectChannels.length === 0) return;
+    const preferred = enabledConnectChannels.includes(resolvedPrimaryChannel)
+      ? resolvedPrimaryChannel
+      : enabledConnectChannels[0];
+    if (!userSelectedChannel || !enabledConnectChannels.includes(activeConnectChannel)) {
+      setActiveConnectChannel(preferred);
+    }
+  }, [
+    enabledConnectChannels,
+    resolvedPrimaryChannel,
+    activeConnectChannel,
+    userSelectedChannel,
+  ]);
 
   const currentUserId = currentCtx?.user.userId ?? '';
   // Deep-link support from HTTP 429 error messages: /?mode=portal&action=topup
@@ -378,6 +540,38 @@ export function DeveloperPortalPage({
     }
   }
 
+  async function handleOneClickConnect(target: 'ide' | 'desktop') {
+    setBootstrappingTarget(target);
+    setBootstrapError(null);
+    try {
+      const res = await createSelfBootstrap();
+      setSelfBootstrap({ target, data: res });
+      const deepLinkUrl =
+        target === 'ide' ? res.deepLinks.antigravityIde : res.deepLinks.desktopApp;
+      launchCustomProtocolUrl(deepLinkUrl);
+      pushToast({
+        variant: 'success',
+        title:
+          target === 'ide'
+            ? 'Opening Antigravity IDE enrollment…'
+            : 'Opening Desktop App enrollment…',
+        description:
+          'Minted a 5-minute single-use bootstrap code. If your browser blocked the prompt, copy the fallback code below.',
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Unable to generate one-click enrollment code';
+      setBootstrapError(msg);
+      pushToast({
+        variant: 'error',
+        title: 'One-click connect failed',
+        description: msg,
+      });
+    } finally {
+      setBootstrappingTarget(null);
+    }
+  }
+
   async function handleRevokeSingleKey(keyId: string) {
     if (!currentCtx) return;
     try {
@@ -478,8 +672,12 @@ export function DeveloperPortalPage({
   }
 
   const showDemoPersonaSelector = isDemoSeed && whoami?.user?.role !== 'developer';
-  const gatewayUrl = portalMe?.gatewayPublicHost ?? 'https://agy-gateway.corp.internal';
+  const gatewayUrl =
+    setupManifest?.gatewayUrl ??
+    portalMe?.gatewayPublicHost ??
+    'https://agy-gateway.corp.internal';
   const controlPlaneUrl =
+    setupManifest?.controlPlaneUrl ??
     portalMe?.controlPlaneHost ??
     (typeof window !== 'undefined' ? window.location.origin : 'https://ai-portal.corp.internal');
   const normalizedControlPlaneUrl = controlPlaneUrl.replace(/\/+$/, '');
@@ -488,8 +686,12 @@ export function DeveloperPortalPage({
     capabilities?.setupBaseUrl ??
     `${normalizedControlPlaneUrl}/api/v1/setup`
   ).replace(/\/+$/, '');
+  const checksumsUrl = setupManifest?.checksumsUrl ?? `${setupBaseUrl}/checksums.txt`;
   const deploymentProfile =
-    portalMe?.deploymentProfile ?? capabilities?.deploymentProfile ?? 'enterprise';
+    setupManifest?.deploymentProfile ??
+    portalMe?.deploymentProfile ??
+    capabilities?.deploymentProfile ??
+    'enterprise';
   const isGovCitizenProfile = deploymentProfile === 'government_citizen';
   const zeroExposureEnabled =
     portalMe?.zeroExposureBrokerEnabled ?? capabilities?.zeroExposureBrokerEnabled ?? true;
@@ -499,26 +701,47 @@ export function DeveloperPortalPage({
     (portalMe?.allowPhase1StaticKeys ?? capabilities?.allowPhase1StaticKeys ?? true) &&
     !isGovCitizenProfile;
 
-  const zeroExposureCommands: Record<SetupOsTab, { label: string; note: string; code: string }> = {
-    unix: {
-      label: 'macOS / Linux',
-      note: 'Downloads SHA-256 verified agy-connect, signs in once in your browser to bind a Keychain P-256 DPoP key, backs up ~/.gemini/config/config.json, and connects Antigravity App, VS Code & CLI. Zero git clone, zero static API key.',
-      code: `curl -fsSL "${setupBaseUrl}/install.sh" | bash`,
-    },
-    windows: {
-      label: 'Windows',
-      note: 'Installs verified agy-connect.exe to %LOCALAPPDATA%\\Antigravity\\bin (no admin rights required), signs in once via browser SSO, binds a Windows Credential Manager key, and backs up your existing config automatically.',
-      code: `irm "${setupBaseUrl}/install.ps1" | iex`,
-    },
-    jetbrains: {
-      label: 'JetBrains / Zed',
-      note: 'First run the 1-line macOS/Linux or Windows installer so agy-connect runs locally at 127.0.0.1:8787, then add these Agent Server environment variables in JetBrains (Settings → Tools → AI / ACP Agents) or Zed:',
-      code: `AGY_LLM_GATEWAY_URL=http://127.0.0.1:8787
+  const extensionPublisherId =
+    setupManifest?.extensionPublisherId ??
+    portalMe?.extensionPublisherId ??
+    capabilities?.extensionPublisherId ??
+    'gov-agy.agy-connect';
+  const extensionMarketplaceUrl = (
+    setupManifest?.extensionMarketplaceUrl ??
+    portalMe?.extensionMarketplaceUrl ??
+    capabilities?.extensionMarketplaceUrl ??
+    ''
+  ).trim();
+  const vsixArtifact =
+    setupManifest?.artifacts.find((a) => a.kind === 'vsix' || a.id === 'extension-vsix') ?? null;
+  const vsixDownloadUrl = vsixArtifact?.downloadUrl ?? `${setupBaseUrl}/extension.vsix`;
+  const manifestArtifacts = setupManifest?.artifacts ?? [];
+  const desktopInstallersForOs =
+    desktopOs === 'jetbrains'
+      ? []
+      : manifestArtifacts.filter(
+          (a) => a.kind === 'installer' && a.os === desktopOs && a.available,
+        );
+  const desktopBinariesForOs =
+    desktopOs === 'jetbrains'
+      ? []
+      : manifestArtifacts.filter(
+          (a) => a.kind === 'binary' && a.os === desktopOs && a.available,
+        );
+
+  const jetBrainsEnvSnippet = `AGY_LLM_GATEWAY_URL=http://127.0.0.1:8787
 AGY_LLM_GATEWAY_API_KEY=agy-connect-local-broker
-AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai`,
-    },
-  };
-  const revertCliCmd = 'agy-connect revert';
+AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai`;
+
+  const shellInstallCmd =
+    shellOs === 'windows'
+      ? `irm "${setupBaseUrl}/install.ps1" | iex`
+      : `curl -fsSL "${setupBaseUrl}/install.sh" | bash`;
+  const shellUninstallCmd =
+    shellOs === 'windows'
+      ? `irm "${setupBaseUrl}/uninstall.ps1" | iex`
+      : `curl -fsSL "${setupBaseUrl}/uninstall.sh" | bash`;
+  const revertCliCmd = 'agy-connect revert --yes';
   const revertUnixCmd = `curl -fsSL "${setupBaseUrl}/uninstall.sh" | bash`;
   const revertWindowsCmd = `irm "${setupBaseUrl}/uninstall.ps1" | iex`;
   const activeKeyToken = issuedResult?.apiKey ?? 'sk-agy-xxxxxxxxxxxxxxxxxxxxxxxx';
@@ -739,7 +962,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
         </div>
       </section>
 
-      {/* 1-Command Connect My Laptop (Zero-Key-Exposure) */}
+      {/* Connect Antigravity (Zero-Key-Exposure, Citizen-Safe Distribution Channels) */}
       {zeroExposureEnabled ? (
         <section
           data-testid="portal-zero-exposure-connect"
@@ -750,12 +973,12 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
               <div className="flex flex-wrap items-center gap-2">
                 <Laptop className="h-4 w-4 text-plot" strokeWidth={1.75} />
                 <h2 className="text-[15px] font-semibold text-ink">
-                  Connect My Laptop (Zero-Key-Exposure)
+                  Connect Antigravity (Zero-Key-Exposure)
                 </h2>
               </div>
               <p className="mt-0.5 text-xs text-mid">
-                Paste one command to connect Antigravity App, VS Code, or CLI with hardware-bound
-                DPoP authentication — no repository clone and no static API keys stored on disk.
+                Zero-terminal hardware-bound DPoP enrollment — your personal config is backed up
+                automatically and zero static API keys ever touch disk.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -766,67 +989,837 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
             </div>
           </div>
 
-          <div className="overflow-hidden rounded-lg border border-line">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-well/60 px-3.5 py-2">
+          {enabledConnectChannels.length === 0 ? (
+            <div
+              data-testid="portal-no-distribution-channels"
+              className="rounded-lg border border-line bg-paper px-4 py-5 text-center text-xs text-mid"
+            >
+              No self-serve client distribution channels are currently enabled by your administrator.
+              Contact IT if your workstation is provisioned via MDM.
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {/* Admin-Enabled Distribution Channel Tabs */}
               <div
                 role="tablist"
-                aria-label="Workstation OS installer"
-                className="inline-flex rounded-md border border-line bg-paper p-0.5"
+                aria-label="Antigravity connection channels"
+                data-testid="portal-connect-channel-tabs"
+                className="flex flex-wrap gap-1.5 rounded-lg border border-line bg-paper p-1"
               >
-                {(['unix', 'windows', 'jetbrains'] as SetupOsTab[]).map((tab) => (
-                  <button
-                    key={tab}
-                    type="button"
-                    id={`portal-connect-${tab}`}
-                    data-testid={`portal-connect-${tab}`}
-                    role="tab"
-                    aria-selected={connectOs === tab}
-                    onClick={() => setConnectOs(tab)}
-                    className={`rounded px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-                      connectOs === tab
-                        ? 'bg-card text-ink shadow-xs'
-                        : 'text-mid hover:text-ink'
-                    }`}
-                  >
-                    {zeroExposureCommands[tab].label}
-                  </button>
-                ))}
+                {enabledConnectChannels.map((channel) => {
+                  const isActive = activeConnectChannel === channel;
+                  const isPrimary = resolvedPrimaryChannel === channel;
+                  const meta =
+                    channel === 'ide_extension'
+                      ? {
+                          label: 'Antigravity IDE Extension',
+                          badge: isPrimary ? 'Recommended' : null,
+                          icon: Puzzle,
+                        }
+                      : channel === 'desktop_installer'
+                        ? {
+                            label: 'Desktop Installer (IDE + CLI)',
+                            badge: isPrimary ? 'Primary' : null,
+                            icon: Download,
+                          }
+                        : channel === 'browser_workspace'
+                          ? {
+                              label: 'Browser Cloud Workspace',
+                              badge: isPrimary ? 'Primary' : 'Zero Install',
+                              icon: Cloud,
+                            }
+                          : {
+                              label: 'Shell Script (Dev Lab Only)',
+                              badge: 'Internal Only',
+                              icon: Terminal,
+                            };
+                  const Icon = meta.icon;
+                  return (
+                    <button
+                      key={channel}
+                      type="button"
+                      id={`portal-channel-tab-${channel}`}
+                      data-testid={`portal-channel-tab-${channel}`}
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => {
+                        setActiveConnectChannel(channel);
+                        setUserSelectedChannel(true);
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                        isActive
+                          ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                          : 'text-mid hover:text-ink'
+                      }`}
+                    >
+                      <Icon
+                        className={`h-3.5 w-3.5 ${
+                          channel === 'pipe_to_shell'
+                            ? 'text-status-alert'
+                            : isActive
+                              ? 'text-plot'
+                              : 'text-muted'
+                        }`}
+                        strokeWidth={1.75}
+                      />
+                      <span>{meta.label}</span>
+                      {meta.badge ? (
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            channel === 'pipe_to_shell'
+                              ? 'bg-status-alert-bg text-status-alert'
+                              : 'bg-accent-subtle text-blue-5'
+                          }`}
+                        >
+                          {meta.badge}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
               </div>
 
-              <button
-                type="button"
-                id="btn-copy-connect-cmd"
-                data-testid="btn-copy-connect-cmd"
-                onClick={() => {
-                  void navigator.clipboard.writeText(zeroExposureCommands[connectOs].code);
-                  setCopiedConnectCmd(true);
-                  window.setTimeout(() => setCopiedConnectCmd(false), 1800);
-                }}
-                className="ledger-btn-primary px-2.5 py-1 text-[11.5px]"
-              >
-                {copiedConnectCmd ? (
-                  <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
-                )}
-                {copiedConnectCmd ? 'Copied' : 'Copy 1-Line Command'}
-              </button>
-            </div>
+              {bootstrapError ? (
+                <div className="rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked">
+                  {bootstrapError}
+                </div>
+              ) : null}
 
-            <div className="bg-paper p-4">
-              <p className="mb-2.5 text-[11.5px] leading-relaxed text-mid">
-                {zeroExposureCommands[connectOs].note}
-              </p>
-              <pre
-                data-testid="portal-connect-command"
-                className="overflow-x-auto rounded-lg border border-line bg-card px-3.5 py-3 font-mono-tabular text-[12px] leading-relaxed text-ink"
-              >
-                {zeroExposureCommands[connectOs].code}
-              </pre>
-            </div>
-          </div>
+              {/* TAB 1: Antigravity IDE Extension (Zero-Terminal, Recommended) */}
+              {activeConnectChannel === 'ide_extension' ? (
+                <div
+                  data-testid="portal-channel-panel-ide_extension"
+                  className="space-y-4 rounded-xl border border-line bg-paper p-4"
+                >
+                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    {/* Step 1: Install Extension */}
+                    <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                            Step 1 · Install Extension
+                          </span>
+                          {vsixArtifact?.available ? (
+                            <StatusTag
+                              label={`VSIX READY · ${formatArtifactBytes(vsixArtifact.sizeBytes)}`}
+                              tone="healthy"
+                              mono
+                            />
+                          ) : null}
+                        </div>
+                        <p className="text-xs leading-relaxed text-mid">
+                          {extensionMarketplaceUrl
+                            ? 'Install the official Antigravity Connect extension from Open VSX Marketplace, or download the verified offline .vsix package.'
+                            : 'Download the verified agy-connect.vsix extension package and install it directly inside Antigravity IDE.'}
+                        </p>
 
-          {/* Inline 1-Command Clean Revert Disclosure */}
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          {extensionMarketplaceUrl ? (
+                            <>
+                              <a
+                                href={extensionMarketplaceUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                data-testid="btn-open-vsx-marketplace"
+                                className="ledger-btn-primary text-xs"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                Install from Open VSX
+                              </a>
+                              <a
+                                href={vsixDownloadUrl}
+                                download="agy-connect.vsix"
+                                data-testid="btn-download-vsix"
+                                className="ledger-btn-secondary text-xs"
+                              >
+                                <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                Download .vsix
+                              </a>
+                            </>
+                          ) : (
+                            <a
+                              href={vsixDownloadUrl}
+                              download="agy-connect.vsix"
+                              data-testid="btn-download-vsix"
+                              className="ledger-btn-primary text-xs"
+                            >
+                              <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              Download agy-connect.vsix
+                            </a>
+                          )}
+                        </div>
+
+                        {!extensionMarketplaceUrl ? (
+                          <ol className="list-decimal space-y-1 pl-4 text-[11.5px] leading-relaxed text-mid">
+                            <li>
+                              Open Antigravity IDE → <strong className="text-ink">Extensions</strong>{' '}
+                              (<code className="font-mono-tabular text-ink">⇧⌘X</code> /{' '}
+                              <code className="font-mono-tabular text-ink">Ctrl+Shift+X</code>).
+                            </li>
+                            <li>
+                              Click <code className="font-mono-tabular text-ink">...</code> →{' '}
+                              <strong className="text-ink">Install from VSIX…</strong> and select{' '}
+                              <code className="font-mono-tabular text-ink">agy-connect.vsix</code>.
+                            </li>
+                          </ol>
+                        ) : null}
+                      </div>
+
+                      {/* Verified SHA-256 Checksum */}
+                      {vsixArtifact?.sha256 ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line bg-paper px-2.5 py-2 text-[11px]">
+                          <span className="truncate font-mono-tabular text-muted" title={vsixArtifact.sha256}>
+                            SHA-256: <strong className="text-ink">{vsixArtifact.sha256.slice(0, 16)}…</strong>
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const sha = vsixArtifact?.sha256;
+                                if (!sha) return;
+                                void navigator.clipboard.writeText(sha);
+                                setCopiedShaId('vsix');
+                                window.setTimeout(() => setCopiedShaId(null), 1600);
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-line bg-card px-1.5 py-0.5 font-medium text-mid hover:text-ink"
+                            >
+                              {copiedShaId === 'vsix' ? (
+                                <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                              ) : (
+                                <Copy className="h-3 w-3" strokeWidth={1.75} />
+                              )}
+                              {copiedShaId === 'vsix' ? 'Copied' : 'Copy SHA-256'}
+                            </button>
+                            <a
+                              href={checksumsUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-mono-tabular text-[10.5px] text-plot hover:underline"
+                            >
+                              checksums.txt
+                            </a>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+
+                    {/* Step 2: 1-Click Connect Antigravity IDE */}
+                    <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                            Step 2 · 1-Click Connect
+                          </span>
+                          <StatusTag label="5-MIN SINGLE-USE CODE" tone="cobalt" mono />
+                        </div>
+                        <p className="text-xs leading-relaxed text-mid">
+                          Mints a single-use enrollment code and launches{' '}
+                          <code className="font-mono-tabular text-ink">
+                            antigravity://{extensionPublisherId}/enroll
+                          </code>{' '}
+                          to bind a Keychain P-256 key inside Antigravity IDE automatically.
+                        </p>
+
+                        <button
+                          type="button"
+                          id="btn-connect-ide-1click"
+                          data-testid="btn-connect-ide-1click"
+                          disabled={
+                            bootstrappingTarget !== null || currentCtx.user.userStatus !== 'active'
+                          }
+                          onClick={() => void handleOneClickConnect('ide')}
+                          className="ledger-btn-primary w-full py-2.5 text-xs"
+                        >
+                          <Zap className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          {bootstrappingTarget === 'ide'
+                            ? 'Minting Single-Use Enrollment Link…'
+                            : 'Connect Antigravity IDE (1-Click)'}
+                        </button>
+
+                        {/* Calm Fallback Panel when Browser Popup is Blocked */}
+                        {selfBootstrap && selfBootstrap.target === 'ide' ? (
+                          <div
+                            data-testid="portal-bootstrap-fallback-ide"
+                            className="space-y-2 rounded-lg border border-accent-border bg-accent-subtle/45 p-3 text-[11.5px]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-semibold text-ink">
+                                Didn&apos;t open automatically?
+                              </span>
+                              <span className="font-mono-tabular text-[10.5px] text-mid">
+                                Expires {formatDateTime(selfBootstrap.data.expiresAt)}
+                              </span>
+                            </div>
+                            <p className="text-mid">
+                              Copy this temporary code into Antigravity IDE&apos;s{' '}
+                              <strong className="text-ink">AI Grant → Paste Enrollment Code</strong>{' '}
+                              prompt, or click launch again:
+                            </p>
+                            <div className="flex items-center gap-1.5">
+                              <code className="flex-1 truncate rounded border border-line bg-card px-2 py-1 font-mono-tabular text-[11px] font-semibold text-ink">
+                                {selfBootstrap.data.bootstrapCode}
+                              </code>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const code = selfBootstrap?.data.bootstrapCode;
+                                  if (!code) return;
+                                  void navigator.clipboard.writeText(code);
+                                  setCopiedBootstrapCode(true);
+                                  window.setTimeout(() => setCopiedBootstrapCode(false), 1800);
+                                }}
+                                className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                              >
+                                {copiedBootstrapCode ? (
+                                  <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                                ) : (
+                                  <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                )}
+                                {copiedBootstrapCode ? 'Copied' : 'Copy Code'}
+                              </button>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                              <a
+                                href={selfBootstrap.data.deepLinks.antigravityIde}
+                                className="inline-flex items-center gap-1 font-medium text-plot hover:underline"
+                              >
+                                <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+                                Launch antigravity:// again
+                              </a>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const link = selfBootstrap?.data.deepLinks.antigravityIde;
+                                  if (!link) return;
+                                  void navigator.clipboard.writeText(link);
+                                  setCopiedDeepLink(true);
+                                  window.setTimeout(() => setCopiedDeepLink(false), 1800);
+                                }}
+                                className="text-mid hover:text-ink"
+                              >
+                                {copiedDeepLink ? 'Deep link copied' : 'Copy deep link URL'}
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <p className="border-t border-line pt-2.5 text-[11.5px] text-mid">
+                        <strong className="font-semibold text-ink">Clean Revert:</strong> Click{' '}
+                        <strong className="text-ink">AI Grant</strong> in Antigravity IDE&apos;s
+                        bottom status bar →{' '}
+                        <strong className="text-ink">Disconnect &amp; Restore Original Config</strong>.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {/* TAB 2: Signed Desktop Installer (OS-Aware, IDE + CLI) */}
+              {activeConnectChannel === 'desktop_installer' ? (
+                <div
+                  data-testid="portal-channel-panel-desktop_installer"
+                  className="space-y-4 rounded-xl border border-line bg-paper p-4"
+                >
+                  {/* OS Switcher */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div
+                      role="tablist"
+                      aria-label="Desktop installer operating system"
+                      className="inline-flex flex-wrap rounded-md border border-line bg-card p-0.5"
+                    >
+                      {(
+                        [
+                          { id: 'macos' as DesktopOsTab, label: 'macOS' },
+                          { id: 'windows' as DesktopOsTab, label: 'Windows' },
+                          { id: 'linux' as DesktopOsTab, label: 'Linux' },
+                          { id: 'jetbrains' as DesktopOsTab, label: 'JetBrains / Zed' },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          id={`portal-desktop-os-${tab.id}`}
+                          data-testid={`portal-desktop-os-${tab.id}`}
+                          role="tab"
+                          aria-selected={desktopOs === tab.id}
+                          onClick={() => setDesktopOs(tab.id)}
+                          className={`rounded px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                            desktopOs === tab.id
+                              ? 'bg-well text-ink'
+                              : 'text-mid hover:text-ink'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <a
+                      href={checksumsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-mono-tabular text-[11px] text-plot hover:underline"
+                    >
+                      View SHA-256 checksums.txt
+                    </a>
+                  </div>
+
+                  {desktopOs === 'jetbrains' ? (
+                    <div className="space-y-3 rounded-lg border border-line bg-card p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-xs font-semibold text-ink">
+                            JetBrains IDEs &amp; Zed (ACP Local Broker)
+                          </h3>
+                          <p className="mt-0.5 text-[11.5px] text-mid">
+                            First install and connect via macOS, Windows, or Linux above so{' '}
+                            <code className="font-mono-tabular text-ink">agy-connect</code> runs on{' '}
+                            <code className="font-mono-tabular text-ink">127.0.0.1:8787</code>,
+                            then add these Agent Server environment variables:
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          id="btn-copy-jetbrains-env"
+                          data-testid="btn-copy-jetbrains-env"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(jetBrainsEnvSnippet);
+                            setCopiedJetBrainsCmd(true);
+                            window.setTimeout(() => setCopiedJetBrainsCmd(false), 1800);
+                          }}
+                          className="ledger-btn-secondary px-2.5 py-1 text-xs"
+                        >
+                          {copiedJetBrainsCmd ? (
+                            <Check className="h-3.5 w-3.5 text-positive" strokeWidth={1.75} />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          )}
+                          {copiedJetBrainsCmd ? 'Copied' : 'Copy Env Vars'}
+                        </button>
+                      </div>
+
+                      <pre
+                        data-testid="portal-jetbrains-snippet"
+                        className="overflow-x-auto rounded-lg border border-line bg-paper px-3.5 py-3 font-mono-tabular text-[12px] leading-relaxed text-ink"
+                      >
+                        {jetBrainsEnvSnippet}
+                      </pre>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                      {/* Step 1: Download Signed Package or Verified Binary */}
+                      <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                        <div className="space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                              Step 1 · Install Desktop Helper
+                            </span>
+                            <StatusTag
+                              label={
+                                desktopInstallersForOs.length > 0
+                                  ? 'SIGNED PACKAGE READY'
+                                  : 'VERIFIED BINARY'
+                              }
+                              tone={desktopInstallersForOs.length > 0 ? 'healthy' : 'cobalt'}
+                              mono
+                            />
+                          </div>
+
+                          {desktopInstallersForOs.length > 0 ? (
+                            <div className="space-y-2.5">
+                              <p className="text-xs leading-relaxed text-mid">
+                                Download and double-click the signed native installer. It registers{' '}
+                                <code className="font-mono-tabular text-ink">agy-connect://</code>{' '}
+                                and configures Antigravity App, VS Code, and CLI without touching a
+                                terminal.
+                              </p>
+                              <div className="space-y-2">
+                                {desktopInstallersForOs.map((art) => (
+                                  <div
+                                    key={art.id}
+                                    className="space-y-1.5 rounded-lg border border-line bg-paper p-2.5"
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <a
+                                        href={art.downloadUrl}
+                                        download={art.filename}
+                                        data-testid={`btn-download-pkg-${art.id}`}
+                                        className="ledger-btn-primary py-1.5 text-xs"
+                                      >
+                                        <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                        {formatDesktopArtifactLabel(art)}
+                                        {art.sizeBytes ? (
+                                          <span className="font-mono-tabular text-[10.5px] opacity-85">
+                                            ({formatArtifactBytes(art.sizeBytes)})
+                                          </span>
+                                        ) : null}
+                                      </a>
+                                      {art.sha256 ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (!art.sha256) return;
+                                            void navigator.clipboard.writeText(art.sha256);
+                                            setCopiedShaId(art.id);
+                                            window.setTimeout(() => setCopiedShaId(null), 1600);
+                                          }}
+                                          className="inline-flex items-center gap-1 rounded border border-line bg-card px-2 py-1 text-[10.5px] font-medium text-mid hover:text-ink"
+                                        >
+                                          {copiedShaId === art.id ? (
+                                            <Check
+                                              className="h-3 w-3 text-positive"
+                                              strokeWidth={1.75}
+                                            />
+                                          ) : (
+                                            <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                          )}
+                                          {copiedShaId === art.id ? 'Copied' : 'Copy SHA-256'}
+                                        </button>
+                                      ) : null}
+                                    </div>
+                                    {art.sha256 ? (
+                                      <p className="truncate font-mono-tabular text-[10.5px] text-muted">
+                                        SHA-256: {art.sha256}
+                                      </p>
+                                    ) : null}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="space-y-2.5">
+                              <p className="text-xs leading-relaxed text-mid">
+                                {desktopOs === 'macos'
+                                  ? 'Signed macOS .pkg installers and Homebrew casks are published by multi-OS Release CI. Download the SHA-256 verified standalone agy-connect binary below (zero shell scripts):'
+                                  : desktopOs === 'windows'
+                                    ? 'Signed Windows .msi installers and winget packages are published by multi-OS Release CI. Download the SHA-256 verified standalone agy-connect.exe binary below (zero PowerShell scripts):'
+                                    : 'Signed .deb and .rpm packages are published by Release CI. Download the SHA-256 verified standalone agy-connect binary below (zero shell scripts):'}
+                              </p>
+
+                              {desktopBinariesForOs.length > 0 ? (
+                                <div className="space-y-2">
+                                  {desktopBinariesForOs.map((bin) => (
+                                    <div
+                                      key={bin.id}
+                                      className="space-y-1.5 rounded-lg border border-line bg-paper p-2.5"
+                                    >
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <a
+                                          href={bin.downloadUrl}
+                                          download={bin.filename}
+                                          data-testid={`btn-download-bin-${bin.id}`}
+                                          className="ledger-btn-secondary py-1.5 text-xs"
+                                        >
+                                          <Download
+                                            className="h-3.5 w-3.5 text-plot"
+                                            strokeWidth={1.75}
+                                          />
+                                          {formatDesktopArtifactLabel(bin)}
+                                          {bin.sizeBytes ? (
+                                            <span className="font-mono-tabular text-[10.5px] text-muted">
+                                              · {formatArtifactBytes(bin.sizeBytes)}
+                                            </span>
+                                          ) : null}
+                                        </a>
+                                        {bin.sha256 ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              if (!bin.sha256) return;
+                                              void navigator.clipboard.writeText(bin.sha256);
+                                              setCopiedShaId(bin.id);
+                                              window.setTimeout(() => setCopiedShaId(null), 1600);
+                                            }}
+                                            className="inline-flex items-center gap-1 rounded border border-line bg-card px-2 py-1 text-[10.5px] font-medium text-mid hover:text-ink"
+                                          >
+                                            {copiedShaId === bin.id ? (
+                                              <Check
+                                                className="h-3 w-3 text-positive"
+                                                strokeWidth={1.75}
+                                              />
+                                            ) : (
+                                              <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                            )}
+                                            {copiedShaId === bin.id ? 'Copied' : 'Copy SHA-256'}
+                                          </button>
+                                        ) : null}
+                                      </div>
+                                      {bin.sha256 ? (
+                                        <p className="truncate font-mono-tabular text-[10.5px] text-muted">
+                                          SHA-256: {bin.sha256}
+                                        </p>
+                                      ) : null}
+                                    </div>
+                                  ))}
+                                </div>
+                              ) : (
+                                <p className="rounded-lg border border-line bg-paper px-3 py-2.5 text-[11.5px] text-mid">
+                                  No prebuilt desktop packages or binaries for {desktopOs} are
+                                  mounted on this server yet. Ask your administrator to mount the
+                                  signed Release artifacts or use the Antigravity IDE Extension tab.
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Step 2: 1-Click Connect Desktop App */}
+                      <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                        <div className="space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                              Step 2 · 1-Click Connect
+                            </span>
+                            <StatusTag label="agy-connect://" tone="cobalt" mono />
+                          </div>
+                          <p className="text-xs leading-relaxed text-mid">
+                            After installing, click below to mint a 5-minute single-use code and
+                            open <code className="font-mono-tabular text-ink">agy-connect://enroll</code>{' '}
+                            to bind your OS Keychain / Credential Manager key automatically.
+                          </p>
+
+                          <button
+                            type="button"
+                            id="btn-connect-desktop-1click"
+                            data-testid="btn-connect-desktop-1click"
+                            disabled={
+                              bootstrappingTarget !== null ||
+                              currentCtx.user.userStatus !== 'active'
+                            }
+                            onClick={() => void handleOneClickConnect('desktop')}
+                            className="ledger-btn-primary w-full py-2.5 text-xs"
+                          >
+                            <Zap className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            {bootstrappingTarget === 'desktop'
+                              ? 'Minting Single-Use Enrollment Link…'
+                              : 'Connect Desktop App (1-Click)'}
+                          </button>
+
+                          {selfBootstrap && selfBootstrap.target === 'desktop' ? (
+                            <div
+                              data-testid="portal-bootstrap-fallback-desktop"
+                              className="space-y-2 rounded-lg border border-accent-border bg-accent-subtle/45 p-3 text-[11.5px]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span className="font-semibold text-ink">
+                                  Didn&apos;t open automatically?
+                                </span>
+                                <span className="font-mono-tabular text-[10.5px] text-mid">
+                                  Expires {formatDateTime(selfBootstrap.data.expiresAt)}
+                                </span>
+                              </div>
+                              <p className="text-mid">
+                                Launch the link again or pass this single-use code to{' '}
+                                <code className="font-mono-tabular text-ink">agy-connect login --code</code>:
+                              </p>
+                              <div className="flex items-center gap-1.5">
+                                <code className="flex-1 truncate rounded border border-line bg-card px-2 py-1 font-mono-tabular text-[11px] font-semibold text-ink">
+                                  {selfBootstrap.data.bootstrapCode}
+                                </code>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const code = selfBootstrap?.data.bootstrapCode;
+                                    if (!code) return;
+                                    void navigator.clipboard.writeText(code);
+                                    setCopiedBootstrapCode(true);
+                                    window.setTimeout(() => setCopiedBootstrapCode(false), 1800);
+                                  }}
+                                  className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                                >
+                                  {copiedBootstrapCode ? (
+                                    <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                                  ) : (
+                                    <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                  )}
+                                  {copiedBootstrapCode ? 'Copied' : 'Copy Code'}
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                                <a
+                                  href={selfBootstrap.data.deepLinks.desktopApp}
+                                  className="inline-flex items-center gap-1 font-medium text-plot hover:underline"
+                                >
+                                  <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+                                  Launch agy-connect:// again
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const link = selfBootstrap?.data.deepLinks.desktopApp;
+                                    if (!link) return;
+                                    void navigator.clipboard.writeText(link);
+                                    setCopiedDeepLink(true);
+                                    window.setTimeout(() => setCopiedDeepLink(false), 1800);
+                                  }}
+                                  className="text-mid hover:text-ink"
+                                >
+                                  {copiedDeepLink ? 'Deep link copied' : 'Copy deep link URL'}
+                                </button>
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+
+                        <p className="border-t border-line pt-2.5 text-[11.5px] text-mid">
+                          <strong className="font-semibold text-ink">Clean Revert:</strong> Uninstall
+                          via OS Apps / Programs or run{' '}
+                          <code className="font-mono-tabular text-ink">agy-connect revert --yes</code>.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : null}
+
+              {/* TAB 3: Browser Cloud Workspace (Zero Local Install) */}
+              {activeConnectChannel === 'browser_workspace' && resolvedHostedCloudIdeUrl ? (
+                <div
+                  data-testid="portal-channel-panel-browser_workspace"
+                  className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-line bg-paper p-5"
+                >
+                  <div className="max-w-2xl space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Cloud className="h-4 w-4 text-plot" strokeWidth={1.75} />
+                      <h3 className="text-sm font-semibold text-ink">
+                        Browser Cloud Workspace
+                      </h3>
+                      <StatusTag label="ZERO LOCAL INSTALL" tone="healthy" mono />
+                    </div>
+                    <p className="text-xs leading-relaxed text-mid">
+                      Code directly in your browser using your organization&apos;s hosted Cloud IDE
+                      with zero local downloads, zero admin permissions, and zero changes to your
+                      device configuration.
+                    </p>
+                    <p className="font-mono-tabular text-[11px] text-muted">
+                      Workspace endpoint: {resolvedHostedCloudIdeUrl}
+                    </p>
+                  </div>
+
+                  <a
+                    href={resolvedHostedCloudIdeUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    id="btn-launch-browser-workspace"
+                    data-testid="btn-launch-browser-workspace"
+                    className="ledger-btn-primary py-2.5 text-xs"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    Launch Browser Workspace
+                  </a>
+                </div>
+              ) : null}
+
+              {/* TAB 4: Shell Script (Internal Developer Lab Only — shown ONLY when allowPipeToShellInstallers === true) */}
+              {activeConnectChannel === 'pipe_to_shell' && resolvedChannelFlags.pipeToShell ? (
+                <div
+                  data-testid="portal-channel-panel-pipe_to_shell"
+                  className="space-y-3 rounded-xl border border-status-alert-border bg-status-alert-bg/25 p-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusTag label="INTERNAL DEVELOPER ONLY" tone="alert" mono />
+                      <span className="text-xs text-mid">
+                        Dev lab opt-in enabled by administrator. Prefer the IDE Extension or signed
+                        Desktop Installer for general users.
+                      </span>
+                    </div>
+
+                    <div
+                      role="tablist"
+                      aria-label="Shell script platform"
+                      className="inline-flex rounded-md border border-line bg-card p-0.5"
+                    >
+                      {(
+                        [
+                          { id: 'unix' as ShellScriptOsTab, label: 'macOS / Linux' },
+                          { id: 'windows' as ShellScriptOsTab, label: 'Windows PowerShell' },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={shellOs === tab.id}
+                          onClick={() => setShellOs(tab.id)}
+                          className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            shellOs === tab.id ? 'bg-well text-ink' : 'text-mid hover:text-ink'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                    <div className="space-y-1.5 rounded-lg border border-line bg-card p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-ink">
+                          Install &amp; Enroll ({shellOs === 'windows' ? 'PowerShell' : 'Bash'})
+                        </span>
+                        <button
+                          type="button"
+                          id="btn-copy-connect-cmd"
+                          data-testid="btn-copy-connect-cmd"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(shellInstallCmd);
+                            setCopiedShellCmd('install');
+                            window.setTimeout(() => setCopiedShellCmd(null), 1800);
+                          }}
+                          className="ledger-btn-secondary px-2 py-0.5 text-[11px]"
+                        >
+                          {copiedShellCmd === 'install' ? (
+                            <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                          ) : (
+                            <Copy className="h-3 w-3" strokeWidth={1.75} />
+                          )}
+                          {copiedShellCmd === 'install' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                      <pre
+                        data-testid="portal-connect-command"
+                        className="overflow-x-auto rounded border border-line bg-paper px-3 py-2.5 font-mono-tabular text-[11.5px] text-ink"
+                      >
+                        {shellInstallCmd}
+                      </pre>
+                    </div>
+
+                    <div className="space-y-1.5 rounded-lg border border-line bg-card p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-ink">
+                          Clean Revert ({shellOs === 'windows' ? 'PowerShell' : 'Bash'})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(shellUninstallCmd);
+                            setCopiedShellCmd('uninstall');
+                            window.setTimeout(() => setCopiedShellCmd(null), 1800);
+                          }}
+                          className="ledger-btn-secondary px-2 py-0.5 text-[11px]"
+                        >
+                          {copiedShellCmd === 'uninstall' ? (
+                            <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                          ) : (
+                            <Copy className="h-3 w-3" strokeWidth={1.75} />
+                          )}
+                          {copiedShellCmd === 'uninstall' ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                      <pre className="overflow-x-auto rounded border border-line bg-paper px-3 py-2.5 font-mono-tabular text-[11.5px] text-ink">
+                        {shellUninstallCmd}
+                      </pre>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          )}
+
+          {/* Inline Clean Revert Disclosure */}
           <div className="rounded-lg border border-line bg-paper/75">
             <button
               type="button"
@@ -838,7 +1831,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
             >
               <span className="inline-flex items-center gap-2">
                 <RotateCcw className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
-                <span>Need to switch back? View 1-command Revert</span>
+                <span>Need to switch back? Clean Revert &amp; Restore Original Config</span>
               </span>
               {revertOpen ? (
                 <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} />
@@ -859,46 +1852,94 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}
                   <code className="font-mono-tabular text-ink">
                     %USERPROFILE%\.gemini\config\config.json
                   </code>{' '}
-                  on Windows) is backed up automatically before enrollment. Reverting stops the
-                  local broker service, clears gateway environment variables, and restores your
-                  previous personal configuration cleanly.
+                  on Windows) is backed up automatically before enrollment. Reverting stops local
+                  token rotation, removes gateway overrides, and restores your previous personal
+                  configuration cleanly.
                 </p>
 
-                <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-3">
-                  {[
-                    { key: 'cli', label: 'Via Installed CLI', cmd: revertCliCmd },
-                    { key: 'unix', label: 'macOS / Linux (1-line)', cmd: revertUnixCmd },
-                    { key: 'win', label: 'Windows PowerShell (1-line)', cmd: revertWindowsCmd },
-                  ].map((item) => (
-                    <div
-                      key={item.key}
-                      className="rounded-lg border border-line bg-paper p-2.5"
-                    >
-                      <div className="mb-1.5 flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold text-mid">{item.label}</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            void navigator.clipboard.writeText(item.cmd);
-                            setCopiedRevertKey(item.key);
-                            window.setTimeout(() => setCopiedRevertKey(null), 1800);
-                          }}
-                          className="inline-flex items-center gap-1 rounded border border-line bg-card px-1.5 py-0.5 text-[10.5px] font-medium text-mid hover:text-ink"
-                        >
-                          {copiedRevertKey === item.key ? (
-                            <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
-                          ) : (
-                            <Copy className="h-3 w-3" strokeWidth={1.75} />
-                          )}
-                          {copiedRevertKey === item.key ? 'Copied' : 'Copy'}
-                        </button>
-                      </div>
-                      <code className="block overflow-x-auto font-mono-tabular text-[11px] text-ink">
-                        {item.cmd}
-                      </code>
+                <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+                  <div className="rounded-lg border border-line bg-paper p-3">
+                    <span className="block text-[11px] font-semibold text-ink">
+                      In Antigravity IDE Extension (Zero Terminal)
+                    </span>
+                    <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
+                      Click <strong className="text-ink">AI Grant</strong> in Antigravity
+                      IDE&apos;s bottom status bar →{' '}
+                      <strong className="text-ink">Disconnect &amp; Restore Original Config</strong>.
+                    </p>
+                  </div>
+
+                  <div className="rounded-lg border border-line bg-paper p-3">
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-ink">
+                        Desktop App / CLI Clean Revert
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard.writeText(revertCliCmd);
+                          setCopiedRevertKey('cli');
+                          window.setTimeout(() => setCopiedRevertKey(null), 1800);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-line bg-card px-1.5 py-0.5 text-[10.5px] font-medium text-mid hover:text-ink"
+                      >
+                        {copiedRevertKey === 'cli' ? (
+                          <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                        ) : (
+                          <Copy className="h-3 w-3" strokeWidth={1.75} />
+                        )}
+                        {copiedRevertKey === 'cli' ? 'Copied' : 'Copy'}
+                      </button>
                     </div>
-                  ))}
+                    <p className="mb-1.5 text-[11.5px] text-mid">
+                      Uninstall via OS Apps / Programs, or run:
+                    </p>
+                    <code className="block overflow-x-auto font-mono-tabular text-[11px] text-ink">
+                      {revertCliCmd}
+                    </code>
+                  </div>
                 </div>
+
+                {resolvedChannelFlags.pipeToShell ? (
+                  <div className="grid grid-cols-1 gap-2.5 border-t border-line pt-3 lg:grid-cols-2">
+                    {[
+                      { key: 'unix', label: 'Dev Lab: macOS / Linux Revert', cmd: revertUnixCmd },
+                      {
+                        key: 'win',
+                        label: 'Dev Lab: Windows PowerShell Revert',
+                        cmd: revertWindowsCmd,
+                      },
+                    ].map((item) => (
+                      <div
+                        key={item.key}
+                        className="rounded-lg border border-line bg-paper p-2.5"
+                      >
+                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-mid">{item.label}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void navigator.clipboard.writeText(item.cmd);
+                              setCopiedRevertKey(item.key);
+                              window.setTimeout(() => setCopiedRevertKey(null), 1800);
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-line bg-card px-1.5 py-0.5 text-[10.5px] font-medium text-mid hover:text-ink"
+                          >
+                            {copiedRevertKey === item.key ? (
+                              <Check className="h-3 w-3 text-positive" strokeWidth={1.75} />
+                            ) : (
+                              <Copy className="h-3 w-3" strokeWidth={1.75} />
+                            )}
+                            {copiedRevertKey === item.key ? 'Copied' : 'Copy'}
+                          </button>
+                        </div>
+                        <code className="block overflow-x-auto font-mono-tabular text-[11px] text-ink">
+                          {item.cmd}
+                        </code>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </div>

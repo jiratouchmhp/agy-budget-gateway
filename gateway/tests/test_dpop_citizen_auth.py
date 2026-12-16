@@ -852,6 +852,202 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx_big.exception.status_code, 413)
         self.assertEqual(len(fake_http.calls), 0)
 
+    async def test_relay_setup_manifest_vsix_native_packages_streaming_and_error_passthrough(self) -> None:
+        class _FakeStreamingResponse:
+            def __init__(
+                self,
+                *,
+                status_code: int,
+                chunks: List[bytes],
+                headers: Dict[str, str],
+            ) -> None:
+                self.status_code = status_code
+                self._chunks = list(chunks)
+                self.headers = dict(headers)
+                self.closed = False
+
+            async def aiter_bytes(self, chunk_size: int = 65536):
+                for c in self._chunks:
+                    yield c
+
+            async def aread(self) -> bytes:
+                return b"".join(self._chunks)
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        class _FakeStreamingHttpClient:
+            def __init__(self) -> None:
+                self.calls: List[Dict[str, Any]] = []
+                self.responses: List[_FakeStreamingResponse] = []
+                self.is_closed = False
+
+            def build_request(
+                self,
+                method: str,
+                url: str,
+                *,
+                headers: Optional[Dict[str, str]] = None,
+                content: Optional[bytes] = None,
+                timeout: Optional[float] = None,
+            ) -> Dict[str, Any]:
+                return {
+                    "method": method,
+                    "url": url,
+                    "headers": dict(headers or {}),
+                    "content": content,
+                    "timeout": timeout,
+                }
+
+            async def send(self, req: Dict[str, Any], *, stream: bool = False) -> _FakeStreamingResponse:
+                self.calls.append({**req, "stream": stream})
+                url = req["url"]
+                if url.endswith("/api/v1/setup/extension.vsix"):
+                    resp = _FakeStreamingResponse(
+                        status_code=200,
+                        chunks=[b"PK\x03\x04vsix-", b"chunk-2"],
+                        headers={
+                            "Content-Type": "application/vsix",
+                            "Content-Disposition": 'attachment; filename="agy-connect-1.0.0.vsix"',
+                            "Content-Length": "16",
+                        },
+                    )
+                elif url.endswith("/api/v1/setup/package/linux-deb-amd64"):
+                    resp = _FakeStreamingResponse(
+                        status_code=200,
+                        chunks=[b"!<arch>\n", b"debian-binary"],
+                        headers={
+                            "Content-Type": "application/vnd.debian.binary-package",
+                            "Content-Disposition": 'attachment; filename="agy-connect-linux-amd64.deb"',
+                        },
+                    )
+                elif url.endswith("/api/v1/setup/package/missing-pkg"):
+                    resp = _FakeStreamingResponse(
+                        status_code=404,
+                        chunks=[json.dumps({"error": "Package not found", "code": "PACKAGE_NOT_FOUND"}).encode("utf-8")],
+                        headers={"Content-Type": "application/json"},
+                    )
+                elif url.endswith("/api/v1/setup/package/oversized-pkg"):
+                    resp = _FakeStreamingResponse(
+                        status_code=200,
+                        chunks=[b"x" * 16],
+                        headers={
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": str(otel_ingest.MAX_BROKER_RELAY_DOWNLOAD_BYTES + 1),
+                        },
+                    )
+                else:
+                    resp = _FakeStreamingResponse(status_code=404, chunks=[b'{"error":"not found"}'], headers={"Content-Type": "application/json"})
+                self.responses.append(resp)
+                return resp
+
+            async def request(
+                self,
+                method: str,
+                url: str,
+                *,
+                headers: Optional[Dict[str, str]] = None,
+                content: Optional[bytes] = None,
+            ) -> Any:
+                self.calls.append({"method": method, "url": url, "headers": dict(headers or {}), "content": content, "stream": False})
+                if url.endswith("/api/v1/setup/manifest"):
+                    return SimpleNamespace(
+                        status_code=200,
+                        content=json.dumps({"version": "1.0.0", "packages": {"deb": "/agy-broker/setup/package/linux-deb-amd64"}}).encode("utf-8"),
+                        headers={"Content-Type": "application/json; charset=utf-8", "Cache-Control": "public, max-age=60"},
+                    )
+                if url.endswith("/api/v1/setup/install.sh"):
+                    return SimpleNamespace(
+                        status_code=403,
+                        content=json.dumps({
+                            "error": "Pipe-to-shell scripts are disabled by citizen-safe policy; use signed native installers.",
+                            "code": "PIPE_TO_SHELL_DISABLED",
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json; charset=utf-8"},
+                    )
+                return SimpleNamespace(
+                    status_code=404,
+                    content=json.dumps({"error": "Not found", "code": "NOT_FOUND"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+
+        fake_client = _FakeStreamingHttpClient()
+        proxy = otel_ingest.BrokerRelayProxy(
+            http_client=fake_client,
+            base_url="https://control-plane.internal",
+            iam_audience="",
+        )
+        router = otel_ingest.build_broker_relay_router(proxy=proxy)
+        route_map = {(r.path, next(iter(r.methods))): r.endpoint for r in router.routes}
+
+        # 1. GET /agy-broker/setup/manifest -> /api/v1/setup/manifest
+        manifest_handler = route_map[("/agy-broker/setup/manifest", "GET")]
+        manifest_resp = await manifest_handler(_FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/manifest"))
+        self.assertEqual(manifest_resp.status_code, 200)
+        self.assertEqual(manifest_resp.media_type, "application/json")
+        self.assertEqual(json.loads(manifest_resp.content.decode("utf-8"))["version"], "1.0.0")
+        self.assertEqual(fake_client.calls[-1]["url"], "https://control-plane.internal/api/v1/setup/manifest")
+        self.assertEqual(fake_client.calls[-1]["headers"].get("X-AGY-Broker-Relay"), "true")
+
+        # 2. GET /agy-broker/setup/extension.vsix streams with original Content-Type & Content-Disposition
+        vsix_handler = route_map[("/agy-broker/setup/extension.vsix", "GET")]
+        vsix_resp = await vsix_handler(_FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/extension.vsix"))
+        self.assertEqual(vsix_resp.status_code, 200)
+        self.assertEqual(vsix_resp.media_type, "application/vsix")
+        self.assertEqual(vsix_resp.headers.get("content-disposition"), 'attachment; filename="agy-connect-1.0.0.vsix"')
+        self.assertTrue(fake_client.calls[-1]["stream"])
+        self.assertEqual(fake_client.calls[-1]["timeout"], otel_ingest.BROKER_RELAY_DOWNLOAD_TIMEOUT_SEC)
+        collected_vsix = b"".join([chunk async for chunk in vsix_resp.body_iterator])
+        self.assertEqual(collected_vsix, b"PK\x03\x04vsix-chunk-2")
+        self.assertTrue(fake_client.responses[-1].closed)
+
+        # 3. GET /agy-broker/setup/package/{pkg_format} streams native packages (.deb/.rpm/.pkg/.msi)
+        pkg_handler = route_map[("/agy-broker/setup/package/{pkg_format}", "GET")]
+        deb_resp = await pkg_handler(
+            "linux-deb-amd64",
+            _FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/package/linux-deb-amd64"),
+        )
+        self.assertEqual(deb_resp.status_code, 200)
+        self.assertEqual(deb_resp.media_type, "application/vnd.debian.binary-package")
+        self.assertEqual(deb_resp.headers.get("content-disposition"), 'attachment; filename="agy-connect-linux-amd64.deb"')
+        collected_deb = b"".join([chunk async for chunk in deb_resp.body_iterator])
+        self.assertEqual(collected_deb, b"!<arch>\ndebian-binary")
+        self.assertTrue(fake_client.responses[-1].closed)
+
+        # 4. Reject invalid / path-traversal package format segments without contacting upstream
+        calls_before = len(fake_client.calls)
+        for bad_fmt in ("../etc", "..", "linux/deb", "LINUX-DEB", "linux_deb", "deb\n", "", "a" * 65, "deb;id"):
+            with self.assertRaises(otel_ingest.HTTPException) as ctx_bad:
+                await pkg_handler(bad_fmt, _FakeRequest(method="GET"))
+            self.assertEqual(ctx_bad.exception.status_code, 400)
+        self.assertEqual(len(fake_client.calls), calls_before)
+
+        # 5. Propagate upstream 403 PIPE_TO_SHELL_DISABLED JSON body & status code intact
+        install_sh_handler = route_map[("/agy-broker/setup/install.sh", "GET")]
+        resp_403 = await install_sh_handler(_FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/install.sh"))
+        self.assertEqual(resp_403.status_code, 403)
+        self.assertEqual(resp_403.media_type, "application/json")
+        body_403 = json.loads(resp_403.content.decode("utf-8"))
+        self.assertEqual(body_403["code"], "PIPE_TO_SHELL_DISABLED")
+
+        # 6. Propagate upstream 404 JSON body & status code intact on streaming package route
+        resp_404 = await pkg_handler(
+            "missing-pkg",
+            _FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/package/missing-pkg"),
+        )
+        self.assertEqual(resp_404.status_code, 404)
+        self.assertEqual(json.loads(resp_404.content.decode("utf-8"))["code"], "PACKAGE_NOT_FOUND")
+        self.assertTrue(fake_client.responses[-1].closed)
+
+        # 7. Reject oversized binary download cleanly (502) and close upstream stream
+        with self.assertRaises(otel_ingest.HTTPException) as ctx_over:
+            await pkg_handler(
+                "oversized-pkg",
+                _FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/package/oversized-pkg"),
+            )
+        self.assertEqual(ctx_over.exception.status_code, 502)
+        self.assertTrue(fake_client.responses[-1].closed)
+
     async def test_try_register_routes_mounts_both_otel_and_broker_routers(self) -> None:
         included: List[Any] = []
 

@@ -164,6 +164,7 @@ const PUBLIC_API_PATHS = new Set([
   '/api/v1/broker/device/poll',
   '/api/v1/broker/device/complete',
   '/api/v1/broker/device/complete-bootstrap',
+  '/api/v1/broker/bootstrap/complete',
   '/api/v1/broker/token',
   '/api/v1/broker/revoke',
   '/api/v1/portal/whoami',
@@ -179,6 +180,7 @@ const PUBLIC_OIDC_ENFORCE_PATHS = new Set([
   '/api/v1/broker/device/poll',
   '/api/v1/broker/device/complete',
   '/api/v1/broker/device/complete-bootstrap',
+  '/api/v1/broker/bootstrap/complete',
   '/api/v1/broker/token',
   '/api/v1/broker/revoke',
 ]);

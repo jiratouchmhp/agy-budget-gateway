@@ -1235,14 +1235,27 @@ export function IdentityPage({
 //   "${snippetClaim}": "<citizen-pid>", "name": "<citizen-name>", "email": "<optional-email>"
 // }
 
-// 2. Call Control Plane backchannel handoff to receive a 5-min single-use 1-command installer:
-curl -sS -X POST "${cpBase}/api/v1/auth/partner/handoff" \\
-  -H "Content-Type: application/json" \\
-  -d '{
-    "partnerId": "${snippetPartnerId}",
-    "assertion": "<SIGNED_PARTNER_ASSERTION_JWT>"
-  }'
-// Returns: { bootstrapCode, expiresAt, ssoLaunchUrl, installCommands: { unix, windows, revertUnix, revertWindows } }`;
+// 2. Agency backend calls Control Plane backchannel handoff (server-to-server):
+const res = await fetch("${cpBase}/api/v1/auth/partner/handoff", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    partnerId: "${snippetPartnerId}",
+    assertion: signedPartnerAssertionJwt,
+  }),
+});
+const handoff = await res.json();
+// Returns: {
+//   bootstrapCode, expiresAt, primaryDistributionChannel, pipeToShellAllowed,
+//   deepLinks: { antigravityIde, desktopApp },
+//   downloads: { vsixUrl, macosPkgUrl, windowsMsiUrl, linuxDebUrl, linuxRpmUrl, checksumsUrl, manifestUrl },
+//   ssoLaunchUrl
+// }
+
+// 3. Render 1-click zero-terminal buttons in your citizen portal (NEVER show curl | bash to citizens):
+//    Primary: <a href={handoff.deepLinks.antigravityIde}>Open in Antigravity</a>
+//    Desktop: <a href={handoff.deepLinks.desktopApp}>Connect Desktop App</a>
+//    First-time install (.vsix): <a href={handoff.downloads.vsixUrl}>Download Antigravity Extension (.vsix)</a>`;
 
         const ssoRedirectSnippet = `// Seamless Browser SSO Redirect (zero second ThaID login):
 // Mint a single-use signed JWT (exp - iat <= 300s, unique jti) on your agency backend,
@@ -1269,7 +1282,8 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
                 </div>
                 <p className="mt-0.5 text-xs text-mid">
                   Trust signed short-lived assertions from an agency&apos;s existing ThaID portal so
-                  citizens connect laptops or open My Workspace with zero second ThaID login.
+                  citizens connect Antigravity with 1-click deep links or open My Workspace with
+                  zero second ThaID login.
                 </p>
               </div>
               {canManagePartners ? (
@@ -1291,7 +1305,7 @@ ${cpBase}/api/v1/auth/partner/sso?partnerId=${encodeURIComponent(snippetPartnerI
             {partners.length === 0 ? (
               <EmptyState
                 title="No trusted external citizen portals configured"
-                description="Register an existing ThaID or government portal issuer to enable 1-command laptop handoff and seamless browser SSO."
+                description="Register an existing ThaID or government portal issuer to enable 1-click zero-terminal Antigravity handoff and seamless browser SSO."
               />
             ) : (
               <div className="overflow-x-auto">

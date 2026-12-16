@@ -6,7 +6,7 @@ Architecture, Terraform modules, IAM boundaries, Zero-Key-Exposure (G2C) DPoP au
 
 A deployment separates administration, inference proxying, private state, and observability inside one GCP project:
 
-- **Control Plane (`agy-control-plane-<env>`):** Cloud Run service (`2 vCPU`, `2 GiB` RAM, min `1`, max `5`, `300s` timeout, VPC egress `ALL_TRAFFIC`). Serves the Fastify API (`/api/*`), compiled React Admin UI and Developer Portal (`/`), OIDC Auth Code with PKCE SSO (Entra ID, Google Workspace, Okta, ThaID), Partner Federation handoff (`/api/v1/auth/partner/*`), ES256 Device Token Broker (`/api/v1/broker/*`), hosted cross-OS setup scripts & binaries (`/api/v1/setup/*`), live IdP directory sync, and live BigQuery REST queries (`apps/api/src/services/bigqueryTelemetry.ts`). Its multi-stage Dockerfile cross-compiles all 6 zero-dependency Go 1.24 `agy-connect` binaries plus `SHA256SUMS` into `/app/client-downloads`.
+- **Control Plane (`agy-control-plane-<env>`):** Cloud Run service (`2 vCPU`, `2 GiB` RAM, min `1`, max `5`, `300s` timeout, VPC egress `ALL_TRAFFIC`). Serves the Fastify API (`/api/*`), compiled React Admin UI and Developer Portal (`/`), OIDC Auth Code with PKCE SSO (Entra ID, Google Workspace, Okta, ThaID), Partner Federation handoff (`/api/v1/auth/partner/*`), ES256 Device Token Broker (`/api/v1/broker/*`), distribution manifest and client downloads (`/api/v1/setup/*`), live IdP directory sync, and live BigQuery REST queries (`apps/api/src/services/bigqueryTelemetry.ts`). Its multi-stage Dockerfile (`apps/api/Dockerfile`) cross-compiles all 6 zero-dependency Go 1.24 `agy-connect` binaries in Stage 1, packages `agy-connect.vsix` and Linux `.deb`/`.rpm` installers (`amd64` + `arm64`) with unified `SHA256SUMS` in Stage 2, and copies `/client-downloads` into the nonroot runtime stage at `/app/client-downloads`.
 - **Control Plane Jobs:** Cloud Run v2 Job `agy-bootstrap-reset-job-<env>` handles on-demand clean resets. In `multi_device` mode (or whenever Cloud Run IAP is enabled), `agy-idp-directory-sync-job-<env>` runs the scheduled 15-minute IdP directory sync.
 - **LiteLLM Data Plane (`agy-litellm-gateway-<env>`):** Cloud Run service (`4 vCPU`, `8 GiB` RAM, min `1`, max `20`, `cpu_idle = false`, nonroot UID `65532`, `3600s` timeout, VPC egress `PRIVATE_RANGES_ONLY`). The 60-minute timeout prevents Cloud Run from cutting off long agentic SSE turns. Mounts `gateway/custom_auth.py` (mTLS + ES256/DPoP broker auth), `gateway/otel_ingest.py` (`/agy-otel/v1/{logs,traces}` OTLP telemetry receiver + allowlisted `/agy-broker/*` IAP relay), and an `otelcol-google:0.166.0` sidecar (`1 vCPU`, `512 MiB`, `127.0.0.1:4318`) exporting trace-only spans to Cloud Trace.
 - **Private VPC state:** Cloud SQL PostgreSQL 16 (`agy-budget-pg-<env>`) and Memorystore Redis 7.2 (`agy-budget-redis-<env>`) sit on a Private Service Access `/16` range with no public IPs. PostgreSQL hosts `litellm` (virtual keys) and `agy_control_plane` (hierarchy, cohorts, enrolled devices, partner configs, policies, IdP config, top-ups) with `ENCRYPTED_ONLY` SSL and PITR backups. Memorystore requires AUTH and `SERVER_AUTHENTICATION` CA-verified TLS.
@@ -72,21 +72,80 @@ No client-side control on an unmanaged personal laptop is invincible against a u
 In `multi_device` deployments with Google Cloud Identity (`auth_mode = "gcp_identity"` / `enable_control_plane_iap = true`), Cloud Run built-in IAP protects the Control Plane (`agy-control-plane-<env>`). Because `curl .../install.sh`, `irm .../install.ps1`, binary downloads, and headless `agy-connect` background DPoP refreshes cannot attach Google browser IAP cookies, the LiteLLM Gateway exposes an **allowlisted relay** under `/agy-broker/*` (`gateway/otel_ingest.py` `BrokerRelayProxy`):
 
 - **Automatic endpoint resolution:** Whenever `trustIapHeaders` is true or `authMode == "gcp_identity"`, the Control Plane's `resolvePublicEndpoints()` automatically emits `brokerPublicUrl = <GATEWAY_URL>/agy-broker` and `setupBaseUrl = <GATEWAY_URL>/agy-broker/setup` inside installer scripts, partner handoff responses, and MDM bundles. When IAP is off (for example `oidc_sso` or `internal_vpc` without IAP), clients can talk directly to `<CONTROL_PLANE_URL>/api/v1/broker` and `/api/v1/setup` (though `/agy-broker/*` works there too).
-- **Upstream authentication:** `BrokerRelayProxy` fetches and caches (45-minute TTL) a GCE Metadata Server Cloud Run IAM ID token for `CONTROL_PLANE_IAM_AUDIENCE` as `agy-gateway-sa-<env>`, strips any inbound `Authorization`/`Cookie` headers, preserves `DPoP`, `Content-Type`, `Accept`, and `User-Agent`, enforces a 2 MiB body cap, and forwards to `CONTROL_PLANE_INTERNAL_URL`. Terraform grants `agy-gateway-sa-<env>` both `roles/run.invoker` and `roles/iap.httpsResourceAccessor` on `agy-control-plane-<env>`.
-- **Strict 13-route allowlist (zero admin/approval exposure):**
+- **Upstream authentication:** `BrokerRelayProxy` fetches and caches (45-minute TTL) a GCE Metadata Server Cloud Run IAM ID token for `CONTROL_PLANE_IAM_AUDIENCE` as `agy-gateway-sa-<env>`, strips any inbound `Authorization`/`Cookie` headers, preserves `DPoP`, `Content-Type`, `Accept`, and `User-Agent`, enforces a 2 MiB body cap for JSON/script requests and a 100 MiB streaming cap for package/VSIX/binary downloads, and forwards to `CONTROL_PLANE_INTERNAL_URL`. Terraform grants `agy-gateway-sa-<env>` both `roles/run.invoker` and `roles/iap.httpsResourceAccessor` on `agy-control-plane-<env>`.
+- **Strict 16-route allowlist (zero admin/approval exposure):**
 
 | Gateway Relay Route (`/agy-broker/*`) | Upstream Control Plane Route | Purpose |
 | :--- | :--- | :--- |
-| `GET /agy-broker/setup/install.sh`, `install.ps1` | `/api/v1/setup/install.{sh,ps1}` | 1-command self-serve & partner `?code=` installers |
-| `GET /agy-broker/setup/uninstall.sh`, `uninstall.ps1` | `/api/v1/setup/uninstall.{sh,ps1}` | 1-command clean revert scripts |
-| `GET /agy-broker/setup/checksums.txt` | `/api/v1/setup/checksums.txt` | SHA-256 digests for `agy-connect` binaries |
-| `GET /agy-broker/setup/binary/{os}/{arch}` | `/api/v1/setup/binary/{os}/{arch}` | Strict allowlist (`darwin\|linux\|windows` × `amd64\|arm64`) |
+| `GET /agy-broker/setup/manifest` | `/api/v1/setup/manifest` | Public distribution channel flags, endpoints, and artifact SHA-256 metadata |
+| `GET /agy-broker/setup/extension.vsix` | `/api/v1/setup/extension.vsix` | Streaming Antigravity IDE extension download (`.vsix`) |
+| `GET /agy-broker/setup/package/{pkg_format}` | `/api/v1/setup/package/{pkg_format}` | Streaming signed OS installers (`macos-pkg`, `windows[-arm64]-msi`, `linux[-arm64]-{deb,rpm}`) |
+| `GET /agy-broker/setup/checksums.txt` | `/api/v1/setup/checksums.txt` | Unified `SHA256SUMS` for binaries, `.vsix`, and OS installers |
+| `GET /agy-broker/setup/binary/{os}/{arch}` | `/api/v1/setup/binary/{os}/{arch}` | Strict allowlist (`darwin\|linux\|windows` × `amd64\|arm64`, streamed) |
+| `GET /agy-broker/setup/install.sh`, `install.ps1` | `/api/v1/setup/install.{sh,ps1}` | Opt-in pipe-to-shell installers (`HTTP 403 PIPE_TO_SHELL_DISABLED` by default) |
+| `GET /agy-broker/setup/uninstall.sh`, `uninstall.ps1` | `/api/v1/setup/uninstall.{sh,ps1}` | Opt-in revert scripts (`HTTP 403 PIPE_TO_SHELL_DISABLED` by default) |
 | `GET /agy-broker/jwks.json` | `/api/v1/broker/.well-known/jwks.json` | Public ES256 broker JWKS |
 | `POST /agy-broker/device/start`, `GET /device/poll` | `/api/v1/broker/device/{start,poll}` | Start PKCE enrollment & poll approval status |
 | `POST /agy-broker/device/complete`, `complete-bootstrap` | `/api/v1/broker/device/{complete,complete-bootstrap}` | Complete PKCE or Partner bootstrap with DPoP proof |
 | `POST /agy-broker/token`, `POST /agy-broker/revoke` | `/api/v1/broker/{token,revoke}` | Rotating RT refresh & DPoP self-revocation |
 
 `/api/v1/broker/device/approve`, `/api/v1/broker/devices`, `/api/v1/identity/*`, and all Admin/Portal endpoints are **never** exposed through `/agy-broker/*` — approving a device always requires a real human browser session directly on the Control Plane behind IAP or OIDC SSO.
+
+### Signed Citizen Client Release Pipeline (`.github/workflows/release-client.yml`)
+
+The Cloud Run container image builds all 6 Go binaries, `agy-connect.vsix`, and Linux `.deb`/`.rpm` packages on Linux, while macOS `.pkg` (requiring `pkgbuild`/`productbuild`/`notarytool`) and Windows WiX v4 `.msi` (requiring `wix` + Authenticode) must be built and signed on native runners. `.github/workflows/release-client.yml` runs across `macos-latest`, `windows-latest`, and `ubuntu-latest` on every `v*` tag push or manual `workflow_dispatch`, renders `ThailandGov.AgyConnect.yaml` (Winget) and `agy-connect.rb` (Homebrew), generates unified `SHA256SUMS`, and signs `SHA256SUMS` with Sigstore `cosign` keyless OIDC (`SHA256SUMS.sigstore.json`, `SHA256SUMS.sig`, `SHA256SUMS.pem`).
+
+All signing secrets are optional so forks and staging repos can dry-run unsigned builds; before public citizen distribution, agencies configure the following GitHub Actions secrets and variables in their release repository:
+
+#### 1. Apple Developer ID Signing & Notarization (`macos-latest`)
+
+Requires an **Apple Developer Program** (Organization / Government) membership with both a **Developer ID Application** certificate (to sign `AgyConnect.app` with Hardened Runtime) and a **Developer ID Installer** certificate (to sign `agy-connect-macos-universal.pkg`), plus an **App Store Connect API Key** for `xcrun notarytool`:
+
+| GitHub Secret | Format / Source |
+| :--- | :--- |
+| `APPLE_CERT_P12_BASE64` | Base64-encoded `.p12` export containing both Developer ID Application and Developer ID Installer certificates + private keys |
+| `APPLE_CERT_P12_PASSWORD` | Export passphrase for the `.p12` archive |
+| `APPLE_DEV_ID_APP` | Exact signing identity string, e.g. `Developer ID Application: Digital Government Development Agency (TEAMID1234)` |
+| `APPLE_DEV_ID_INSTALLER` | Exact signing identity string, e.g. `Developer ID Installer: Digital Government Development Agency (TEAMID1234)` |
+| `APPLE_NOTARY_KEY_BASE64` | Base64-encoded App Store Connect API `.p8` key (`AuthKey_<KEYID>.p8`) |
+| `APPLE_NOTARY_KEY_ID` | 10-character App Store Connect Key ID |
+| `APPLE_NOTARY_ISSUER_ID` | App Store Connect Issuer UUID |
+
+`packaging/macos/build_pkg.sh` creates an ephemeral macOS keychain, signs the universal Mach-O binary and `AgyConnect.app`, builds and signs `agy-connect-macos-universal.pkg`, submits to `xcrun notarytool submit --wait`, staples the ticket via `xcrun stapler staple`, and deletes the temporary keychain and `.p8` key on exit.
+
+#### 2. Windows Authenticode EV & Azure Trusted Signing (`windows-latest`)
+
+To eliminate Windows Defender SmartScreen "Windows protected your PC" warnings on citizen machines, sign both the embedded `.exe` binaries and the per-user WiX v4 `.msi` installers (`packaging/windows/build_msi.ps1`):
+
+- **Option A — Azure Trusted Signing (recommended for public agencies, zero exportable PFX):** Register an organization identity in Azure Trusted Signing, configure GitHub OIDC federated credentials for the release repository, and add an `azure/trusted-signing-action` step in `build_windows` after `.exe` and `.msi` generation. Certificates rotate automatically in HSM-backed Azure storage and carry immediate SmartScreen reputation.
+- **Option B — Authenticode EV / Organization PFX via `signtool.exe` (wired out of the box):** Set `WINDOWS_SIGN_CERT_PFX_BASE64` (base64 `.pfx`) and `WINDOWS_SIGN_CERT_PASSWORD` (plus optional `WINDOWS_SIGN_TIMESTAMP_URL`, default `http://timestamp.digicert.com`). Self-hosted Windows runners attached to an HSM/smartcard token can instead set `WINDOWS_SIGN_CERT_THUMBPRINT`. The workflow deletes the temporary `.pfx` in an `if: always()` step.
+
+#### 3. Linux GPG Package Signing & Sigstore `cosign` Verification (`ubuntu-latest`)
+
+- **Optional `.deb` / `.rpm` GPG signatures:** Set `LINUX_GPG_PRIVATE_KEY_BASE64` (base64 ASCII-armored private key) and `LINUX_GPG_PASSPHRASE`. `nfpm` signs both `.deb` (`type: origin`) and `.rpm` packages automatically; publish the corresponding public key on your agency download page so `apt` / `dnf` can verify packages offline.
+- **Automatic Sigstore `cosign` keyless OIDC provenance:** Every release run signs `SHA256SUMS` using GitHub's OIDC identity (`id-token: write`). Agencies and auditors can verify any download against the Rekor transparency log without managing static PGP keys:
+  ```bash
+  cosign verify-blob \
+    --bundle SHA256SUMS.sigstore.json \
+    --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+    --certificate-identity-regexp "^https://github\\.com/<ORG>/<REPO>/\\.github/workflows/release-client\\.yml@" \
+    SHA256SUMS
+  sha256sum -c SHA256SUMS --ignore-missing
+  ```
+
+#### 4. Open VSX Publisher Credentials (`agy-connect.vsix`)
+
+1. Register your agency namespace (for example `gov-agy` or `dga-th`) on `https://open-vsx.org` and claim verified publisher ownership.
+2. Update `publisher` in `client/agy-connect-vscode/package.json` and set matching `extensionPublisherId` + `extensionMarketplaceUrl` in **Gateway → Operations → Client Distribution Channels**.
+3. Create an Open VSX Personal Access Token and store it as GitHub Secret `OVSX_PAT`. On every `v*` tag push, `release-client.yml` runs `npx --yes ovsx publish agy-connect.vsix -p "$OVSX_PAT"` automatically.
+
+#### 5. `.go.th` Custom Domain Pinning (End-to-End Anti-Phishing)
+
+Pin your official agency domain across all three layers so citizens cannot be redirected by a forged deep link:
+
+1. **Compile-time Go binary pinning:** Set repository variable `AGY_PINNED_BROKER_HOSTS` (or pass the `pinned_broker_hosts` input on `workflow_dispatch`) to your agency hostname pattern — for example `ai.agency.go.th,*.go.th`. `release-client.yml` injects `-ldflags "-s -w -X main.Version=<VER> -X main.PinnedBrokerHosts=<HOSTS>"` into every macOS, Windows, and Linux binary so `agy-connect enroll-uri` refuses any non-`.go.th` broker, gateway, or control-plane URL. (When building custom Cloud Run images via Docker, pass `--build-arg PINNED_BROKER_HOSTS=ai.agency.go.th,*.go.th`.)
+2. **Branded download origin:** Set repository variable `AGY_OFFICIAL_DOWNLOAD_BASE_URL` (or `download_base_url` dispatch input, e.g. `https://downloads.agency.go.th/releases/v1.0.0`) so Winget (`ThailandGov.AgyConnect.yaml`) and Homebrew (`agy-connect.rb`) manifests point to your `.go.th` CDN/bucket, and set `officialDownloadDomain` in **Gateway → Operations → Client Distribution Channels** to the same agency domain.
+3. **IDE extension host allowlist:** Configure `agyConnect.trustedBrokerHosts` (e.g. `["ai.agency.go.th", "*.go.th"]`) in agency IDE policies or workspace recommendations.
 
 ---
 
@@ -211,7 +270,7 @@ When an admin updates budgets, model pricing, devices, users, or guardrail setti
 
 - `agy:policy:<scope>:<entity_id>` (and `agy:policy:user_daily:<user_id>`): Limits, active temporary top-ups, `allowed_models_json`, and threshold percentages.
 - `agy:model:<model_id>`: Per-1M token rates, long-context thresholds and multipliers, enablement flag, and `downgrade_target_model_id`.
-- `agy:ops:settings`: `model_armor_mode`, `model_armor_template_id`, `auto_downgrade_enabled`, `fail_closed_on_redis_error`, `allow_phase1_static_keys`, `deployment_profile`, `zero_exposure_broker_enabled`, `enforce_antigravity_client_only`, `default_reset_timezone`, `slack_webhook_url`, and `teams_webhook_url`.
+- `agy:ops:settings`: `model_armor_mode`, `model_armor_template_id`, `auto_downgrade_enabled`, `fail_closed_on_redis_error`, `allow_phase1_static_keys`, `deployment_profile`, `zero_exposure_broker_enabled`, `enforce_antigravity_client_only`, `allow_pipe_to_shell_installers`, `primary_distribution_channel`, `default_reset_timezone`, `slack_webhook_url`, and `teams_webhook_url`.
 - `agy:broker:jwks`: Active ES256 public JWKS published by the Control Plane on startup so Gateway workers verify `agy_bt_<jwt>` tokens locally with zero Control Plane round-trips (60s worker cache + instant 1x cache-miss reload on unknown `kid`).
 - `agy:revoked:device:<device_id>`: Instant device kill-switch (`"1"`, TTL `3600s`), checked live (uncached) on every DPoP request for `<1s` revocation.
 - `agy:dpop:jti:<sha256>`: Atomic `SET NX EX 180` replay cache shared across DPoP proof `jti`s and partner assertion `jti`s (`partner:<partnerId>:<jti>`).

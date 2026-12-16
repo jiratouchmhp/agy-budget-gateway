@@ -112,7 +112,7 @@ jobs:
       - name: Shell syntax & macOS Bash 3.2 portability check
         run: |
           set -euo pipefail
-          for f in $(git ls-files '*.sh'); do
+          for f in $(git ls-files '*.sh' 'packaging/macos/postinstall'); do
             echo "Checking ${f}..."
             bash -n "${f}"
             if grep -En '\$\{[A-Za-z_][A-Za-z0-9_]*(,,|\^\^)\}' "${f}"; then
@@ -137,3 +137,103 @@ jobs:
             exit 1
           fi
           echo "Hygiene scan passed."
+
+  extension_and_packaging:
+    name: IDE Extension (.vsix) & Native Packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run IDE extension unit tests
+        run: node --test client/agy-connect-vscode/test/extension.test.mjs
+
+      - name: Build and verify .vsix archive
+        run: |
+          set -euo pipefail
+          VSIX_OUT="${RUNNER_TEMP}/agy-connect.vsix"
+          node client/agy-connect-vscode/scripts/build_vsix.mjs --out "${VSIX_OUT}"
+          python3 - "${VSIX_OUT}" <<'PY'
+          import sys
+          import zipfile
+
+          vsix_path = sys.argv[1]
+          with zipfile.ZipFile(vsix_path, "r") as zf:
+              corrupt = zf.testzip()
+              assert corrupt is None, f"Corrupt ZIP entry detected: {corrupt}"
+              names = set(zf.namelist())
+              required = {
+                  "[Content_Types].xml",
+                  "extension.vsixmanifest",
+                  "extension/package.json",
+                  "extension/README.md",
+                  "extension/src/extension.js",
+                  "extension/src/dpopCrypto.js",
+                  "extension/src/loopbackProxy.js",
+                  "extension/src/uriValidator.js",
+                  "extension/src/configBackup.js",
+              }
+              missing = required - names
+              assert not missing, f"Missing required VSIX entries: {sorted(missing)}"
+              print(f"[OK] Verified VSIX structure ({len(names)} entries): {sorted(names)}")
+          PY
+
+      - name: Build Linux binary and verify .deb & .rpm packages
+        run: |
+          set -euo pipefail
+          PKG_OUT="${RUNNER_TEMP}/linux-pkgs"
+          mkdir -p "${PKG_OUT}"
+          (
+            cd client/agy-connect
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+              -trimpath \
+              -ldflags "-s -w -X main.Version=1.0.0" \
+              -o "${PKG_OUT}/agy-connect-linux-amd64" .
+          )
+          node packaging/linux/build_linux_pkgs.mjs \
+            --binary "${PKG_OUT}/agy-connect-linux-amd64" \
+            --arch amd64 \
+            --version 1.0.0 \
+            --out-dir "${PKG_OUT}"
+
+          DEB_FILE="${PKG_OUT}/agy-connect-linux-amd64.deb"
+          RPM_FILE="${PKG_OUT}/agy-connect-linux-amd64.rpm"
+          dpkg-deb -I "${DEB_FILE}"
+          dpkg-deb -c "${DEB_FILE}"
+          dpkg-deb -c "${DEB_FILE}" | grep -Fq './usr/bin/agy-connect'
+          dpkg-deb -c "${DEB_FILE}" | grep -Fq './usr/share/applications/agy-connect-url-handler.desktop'
+
+          python3 - "${RPM_FILE}" <<'PY'
+          import sys
+
+          rpm_path = sys.argv[1]
+          with open(rpm_path, "rb") as f:
+              magic = f.read(4)
+          expected = bytes.fromhex("edabeedb")
+          assert magic == expected, f"Unexpected RPM header magic: {magic.hex()} (expected {expected.hex()})"
+          print(f"[OK] Verified RPM header magic ({magic.hex()}): {rpm_path}")
+          PY
+
+      - name: Validate WiX v4 XML & macOS Info.plist
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          for xml_path in ("packaging/windows/agy-connect.wxs", "packaging/macos/Info.plist"):
+              tree = ET.parse(xml_path)
+              root = tree.getroot()
+              print(f"[OK] Well-formed XML: {xml_path} (root={root.tag})")
+          PY

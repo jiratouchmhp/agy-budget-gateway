@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   CreateModelCatalogInputSchema,
   DirectPaygoMdmQuerySchema,
@@ -130,6 +130,16 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     maxDevicesPerUser: opsSettings.maxDevicesPerUser ?? 2,
     brokerAccessTokenTtlSeconds: opsSettings.brokerAccessTokenTtlSeconds ?? 900,
     agyConnectBinariesAvailable,
+    distIdeExtensionEnabled: opsSettings.distIdeExtensionEnabled ?? true,
+    distDesktopInstallerEnabled: opsSettings.distDesktopInstallerEnabled ?? true,
+    distMdmKitsEnabled: opsSettings.distMdmKitsEnabled ?? true,
+    distBrowserWorkspaceEnabled: opsSettings.distBrowserWorkspaceEnabled ?? false,
+    allowPipeToShellInstallers: opsSettings.allowPipeToShellInstallers ?? false,
+    primaryDistributionChannel: opsSettings.primaryDistributionChannel ?? 'ide_extension',
+    extensionPublisherId: opsSettings.extensionPublisherId ?? 'gov-agy.agy-connect',
+    extensionMarketplaceUrl: opsSettings.extensionMarketplaceUrl ?? null,
+    officialDownloadDomain: opsSettings.officialDownloadDomain ?? null,
+    hostedCloudIdeUrl: opsSettings.hostedCloudIdeUrl ?? null,
   };
 }
 
@@ -845,7 +855,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     return services.repo.getOpsSettings();
   });
 
-  app.put('/api/v1/ops/settings', async (req, reply) => {
+  const handleUpdateOpsSettings = async (req: FastifyRequest, reply: FastifyReply) => {
     const input = parseOrReply(UpdateOpsSettingsInputSchema, req.body, reply);
     if (!input) return;
     const before = await services.repo.getOpsSettings();
@@ -859,7 +869,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       action: 'ops.settings_update',
       targetType: 'ops_settings',
       targetId: 'global',
-      summary: `Updated Ops guardrails (profile=${updated.deploymentProfile ?? 'enterprise'}, broker=${updated.zeroExposureBrokerEnabled ?? true}, modelArmor=${updated.modelArmorMode}, phase1=${updated.allowPhase1StaticKeys}, tz=${updated.defaultResetTimezone})`,
+      summary: `Updated Ops guardrails (profile=${updated.deploymentProfile ?? 'enterprise'}, broker=${updated.zeroExposureBrokerEnabled ?? true}, primaryDist=${updated.primaryDistributionChannel ?? 'ide_extension'}, pipeToShell=${updated.allowPipeToShellInstallers ?? false}, modelArmor=${updated.modelArmorMode}, phase1=${updated.allowPhase1StaticKeys}, tz=${updated.defaultResetTimezone})`,
       before: {
         modelArmorMode: before.modelArmorMode,
         modelArmorTemplateId: before.modelArmorTemplateId,
@@ -879,6 +889,16 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         maxDevicesPerUser: before.maxDevicesPerUser,
         enforceAntigravityClientOnly: before.enforceAntigravityClientOnly,
         requireCitizenIdDedup: before.requireCitizenIdDedup,
+        distIdeExtensionEnabled: before.distIdeExtensionEnabled,
+        distDesktopInstallerEnabled: before.distDesktopInstallerEnabled,
+        distMdmKitsEnabled: before.distMdmKitsEnabled,
+        distBrowserWorkspaceEnabled: before.distBrowserWorkspaceEnabled,
+        allowPipeToShellInstallers: before.allowPipeToShellInstallers,
+        primaryDistributionChannel: before.primaryDistributionChannel,
+        extensionPublisherId: before.extensionPublisherId,
+        extensionMarketplaceUrl: before.extensionMarketplaceUrl,
+        officialDownloadDomain: before.officialDownloadDomain,
+        hostedCloudIdeUrl: before.hostedCloudIdeUrl,
       },
       after: {
         modelArmorMode: updated.modelArmorMode,
@@ -899,10 +919,23 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         maxDevicesPerUser: updated.maxDevicesPerUser,
         enforceAntigravityClientOnly: updated.enforceAntigravityClientOnly,
         requireCitizenIdDedup: updated.requireCitizenIdDedup,
+        distIdeExtensionEnabled: updated.distIdeExtensionEnabled,
+        distDesktopInstallerEnabled: updated.distDesktopInstallerEnabled,
+        distMdmKitsEnabled: updated.distMdmKitsEnabled,
+        distBrowserWorkspaceEnabled: updated.distBrowserWorkspaceEnabled,
+        allowPipeToShellInstallers: updated.allowPipeToShellInstallers,
+        primaryDistributionChannel: updated.primaryDistributionChannel,
+        extensionPublisherId: updated.extensionPublisherId,
+        extensionMarketplaceUrl: updated.extensionMarketplaceUrl,
+        officialDownloadDomain: updated.officialDownloadDomain,
+        hostedCloudIdeUrl: updated.hostedCloudIdeUrl,
       },
     });
     return updated;
-  });
+  };
+
+  app.put('/api/v1/ops/settings', handleUpdateOpsSettings);
+  app.patch('/api/v1/ops/settings', handleUpdateOpsSettings);
 
   // Live Slack / Microsoft Teams Alert Webhook Test (SSRF-guarded public HTTPS only)
   app.post('/api/v1/ops/test-webhook', async (req, reply) => {

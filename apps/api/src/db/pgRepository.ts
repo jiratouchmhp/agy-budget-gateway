@@ -37,6 +37,7 @@ import {
   type Organization,
   type PartnerFederationConfig,
   type PartnerVerificationMethod,
+  type PrimaryDistributionChannel,
   type ScopeType,
   type SocAuditEvent,
   type Team,
@@ -251,6 +252,19 @@ function mapModelRow(r: PgRow): ModelCatalogEntry {
   };
 }
 
+function toPrimaryDistributionChannel(raw: unknown): PrimaryDistributionChannel {
+  const s = typeof raw === 'string' ? raw : '';
+  if (
+    s === 'ide_extension' ||
+    s === 'desktop_installer' ||
+    s === 'browser_workspace' ||
+    s === 'pipe_to_shell'
+  ) {
+    return s;
+  }
+  return 'ide_extension';
+}
+
 function mapOpsRow(r: PgRow): OpsSettings {
   return {
     modelArmorMode: String(r.model_armor_mode) as OpsSettings['modelArmorMode'],
@@ -325,6 +339,32 @@ function mapOpsRow(r: PgRow): OpsSettings {
       r.require_citizen_id_dedup === undefined || r.require_citizen_id_dedup === null
         ? false
         : toBool(r.require_citizen_id_dedup),
+    distIdeExtensionEnabled:
+      r.dist_ide_extension_enabled === undefined || r.dist_ide_extension_enabled === null
+        ? true
+        : toBool(r.dist_ide_extension_enabled),
+    distDesktopInstallerEnabled:
+      r.dist_desktop_installer_enabled === undefined || r.dist_desktop_installer_enabled === null
+        ? true
+        : toBool(r.dist_desktop_installer_enabled),
+    distMdmKitsEnabled:
+      r.dist_mdm_kits_enabled === undefined || r.dist_mdm_kits_enabled === null
+        ? true
+        : toBool(r.dist_mdm_kits_enabled),
+    distBrowserWorkspaceEnabled:
+      r.dist_browser_workspace_enabled === undefined || r.dist_browser_workspace_enabled === null
+        ? false
+        : toBool(r.dist_browser_workspace_enabled),
+    allowPipeToShellInstallers:
+      r.allow_pipe_to_shell_installers === undefined || r.allow_pipe_to_shell_installers === null
+        ? false
+        : toBool(r.allow_pipe_to_shell_installers),
+    primaryDistributionChannel: toPrimaryDistributionChannel(r.primary_distribution_channel),
+    extensionPublisherId:
+      toNullStr(r.extension_publisher_id) ?? 'gov-agy.agy-connect',
+    extensionMarketplaceUrl: toNullStr(r.extension_marketplace_url),
+    officialDownloadDomain: toNullStr(r.official_download_domain),
+    hostedCloudIdeUrl: toNullStr(r.hosted_cloud_ide_url),
     updatedBy: toNullStr(r.updated_by),
     updatedAt: toIso(r.updated_at),
   };
@@ -1033,6 +1073,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS max_devices_per_user INT NOT NULL DEFAULT 2;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS enforce_antigravity_client_only BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS require_citizen_id_dedup BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_ide_extension_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_desktop_installer_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_mdm_kits_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS dist_browser_workspace_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_pipe_to_shell_installers BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS primary_distribution_channel TEXT NOT NULL DEFAULT 'ide_extension';
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS extension_publisher_id TEXT NOT NULL DEFAULT 'gov-agy.agy-connect';
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS extension_marketplace_url TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS official_download_domain TEXT;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS hosted_cloud_ide_url TEXT;
 
       CREATE TABLE IF NOT EXISTS onboarding_state (
         id                    TEXT PRIMARY KEY DEFAULT 'default',
@@ -1967,6 +2017,35 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.enforceAntigravityClientOnly ?? current.enforceAntigravityClientOnly ?? false,
       requireCitizenIdDedup:
         input.requireCitizenIdDedup ?? current.requireCitizenIdDedup ?? false,
+      distIdeExtensionEnabled:
+        input.distIdeExtensionEnabled ?? current.distIdeExtensionEnabled ?? true,
+      distDesktopInstallerEnabled:
+        input.distDesktopInstallerEnabled ?? current.distDesktopInstallerEnabled ?? true,
+      distMdmKitsEnabled:
+        input.distMdmKitsEnabled ?? current.distMdmKitsEnabled ?? true,
+      distBrowserWorkspaceEnabled:
+        input.distBrowserWorkspaceEnabled ?? current.distBrowserWorkspaceEnabled ?? false,
+      allowPipeToShellInstallers:
+        input.deploymentProfile === 'government_citizen' &&
+        input.allowPipeToShellInstallers !== true
+          ? false
+          : (input.allowPipeToShellInstallers ?? current.allowPipeToShellInstallers ?? false),
+      primaryDistributionChannel:
+        input.primaryDistributionChannel ?? current.primaryDistributionChannel ?? 'ide_extension',
+      extensionPublisherId:
+        input.extensionPublisherId ?? current.extensionPublisherId ?? 'gov-agy.agy-connect',
+      extensionMarketplaceUrl:
+        input.extensionMarketplaceUrl !== undefined
+          ? input.extensionMarketplaceUrl
+          : (current.extensionMarketplaceUrl ?? null),
+      officialDownloadDomain:
+        input.officialDownloadDomain !== undefined
+          ? input.officialDownloadDomain
+          : (current.officialDownloadDomain ?? null),
+      hostedCloudIdeUrl:
+        input.hostedCloudIdeUrl !== undefined
+          ? input.hostedCloudIdeUrl
+          : (current.hostedCloudIdeUrl ?? null),
       updatedBy: input.updatedBy ?? current.updatedBy ?? 'ops-admin',
       updatedAt: now,
     };
@@ -1982,8 +2061,11 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
          deployment_profile, zero_exposure_broker_enabled, broker_access_token_ttl_seconds,
          broker_refresh_token_ttl_days, max_devices_per_user, enforce_antigravity_client_only,
-         require_citizen_id_dedup, updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, NOW())
+         require_citizen_id_dedup, dist_ide_extension_enabled, dist_desktop_installer_enabled,
+         dist_mdm_kits_enabled, dist_browser_workspace_enabled, allow_pipe_to_shell_installers,
+         primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
+         official_download_domain, hosted_cloud_ide_url, updated_by, updated_at
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -2013,6 +2095,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          max_devices_per_user = EXCLUDED.max_devices_per_user,
          enforce_antigravity_client_only = EXCLUDED.enforce_antigravity_client_only,
          require_citizen_id_dedup = EXCLUDED.require_citizen_id_dedup,
+         dist_ide_extension_enabled = EXCLUDED.dist_ide_extension_enabled,
+         dist_desktop_installer_enabled = EXCLUDED.dist_desktop_installer_enabled,
+         dist_mdm_kits_enabled = EXCLUDED.dist_mdm_kits_enabled,
+         dist_browser_workspace_enabled = EXCLUDED.dist_browser_workspace_enabled,
+         allow_pipe_to_shell_installers = EXCLUDED.allow_pipe_to_shell_installers,
+         primary_distribution_channel = EXCLUDED.primary_distribution_channel,
+         extension_publisher_id = EXCLUDED.extension_publisher_id,
+         extension_marketplace_url = EXCLUDED.extension_marketplace_url,
+         official_download_domain = EXCLUDED.official_download_domain,
+         hosted_cloud_ide_url = EXCLUDED.hosted_cloud_ide_url,
          updated_by = EXCLUDED.updated_by,
          updated_at = NOW()
        RETURNING *`,
@@ -2045,6 +2137,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.maxDevicesPerUser ?? 2,
         next.enforceAntigravityClientOnly ?? false,
         next.requireCitizenIdDedup ?? false,
+        next.distIdeExtensionEnabled ?? true,
+        next.distDesktopInstallerEnabled ?? true,
+        next.distMdmKitsEnabled ?? true,
+        next.distBrowserWorkspaceEnabled ?? false,
+        next.allowPipeToShellInstallers ?? false,
+        next.primaryDistributionChannel ?? 'ide_extension',
+        next.extensionPublisherId ?? 'gov-agy.agy-connect',
+        next.extensionMarketplaceUrl ?? null,
+        next.officialDownloadDomain ?? null,
+        next.hostedCloudIdeUrl ?? null,
         next.updatedBy ?? null,
       ],
     );

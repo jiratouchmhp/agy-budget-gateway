@@ -729,6 +729,10 @@ export class BudgetEngine {
         (settings.zeroExposureBrokerEnabled ?? true) ? 'true' : 'false',
       enforce_antigravity_client_only:
         (settings.enforceAntigravityClientOnly ?? false) ? 'true' : 'false',
+      allow_pipe_to_shell_installers:
+        (settings.allowPipeToShellInstallers ?? false) ? 'true' : 'false',
+      primary_distribution_channel:
+        settings.primaryDistributionChannel ?? 'ide_extension',
     });
   }
 

@@ -147,14 +147,14 @@ Use Path B when citizens have already authenticated inside an existing governmen
    ```
    Enforcement rules: `exp - iat` must be `<= 300` seconds; `jti` is mandatory and atomically consumed in both PostgreSQL (`partner_consumed_jtis`) and Redis (`agy:dpop:jti:partner:<partnerId>:<jti>`) so replay is rejected with HTTP 401 `ASSERTION_REPLAYED`. Optional `email` and `team_id` claims override the partner defaults; `pid` is hashed immediately into `citizen_id_hash` and discarded.
 
-3. **Flow B1 — Backchannel 1-Command CLI Handoff (`POST /api/v1/auth/partner/handoff`):**
+3. **Flow B1 — Backchannel Zero-Terminal Deep-Link Handoff (`POST /api/v1/auth/partner/handoff`):**
    Your partner server posts the signed assertion server-to-server (in JSON body `assertion` or `Authorization: Bearer <JWT>`):
    ```bash
    curl -X POST "${CONTROL_PLANE_URL}/api/v1/auth/partner/handoff" \
      -H "Content-Type: application/json" \
      -d '{"partnerId":"thaid-citizen-portal","assertion":"<SIGNED_PARTNER_JWT>"}'
    ```
-   The Control Plane deduplicates or auto-provisions the citizen with the partner's monthly/daily/concurrency caps, creates a **5-minute single-use `boot_...` bootstrap code** (stored SHA-256 hashed), and returns ready-to-paste workstation commands:
+   The Control Plane deduplicates or auto-provisions the citizen with the partner's monthly/daily/concurrency caps, creates a **5-minute single-use `boot_...` bootstrap code** (stored SHA-256 hashed), and returns 1-click deep links plus verified package download URLs:
    ```json
    {
      "bootstrapCode": "boot_...",
@@ -165,15 +165,30 @@ Use Path B when citizens have already authenticated inside an existing governmen
      "teamName": "2026 Q4 Citizen Cohort",
      "isNewCitizen": true,
      "ssoLaunchUrl": "https://ai-portal.agency.go.th/?mode=portal",
-     "installCommands": {
-       "unix": "curl -fsSL \"https://agy-gateway.agency.go.th/agy-broker/setup/install.sh?code=boot_...\" | bash",
-       "windows": "irm \"https://agy-gateway.agency.go.th/agy-broker/setup/install.ps1?code=boot_...\" | iex",
-       "revertUnix": "curl -fsSL \"https://agy-gateway.agency.go.th/agy-broker/setup/uninstall.sh\" | bash",
-       "revertWindows": "irm \"https://agy-gateway.agency.go.th/agy-broker/setup/uninstall.ps1\" | iex"
-     }
+     "primaryDistributionChannel": "ide_extension",
+     "pipeToShellAllowed": false,
+     "deepLinks": {
+       "antigravityIde": "antigravity://gov-agy.agy-connect/enroll?code=boot_...&broker=https%3A%2F%2Fagy-gateway.agency.go.th%2Fagy-broker&gateway=https%3A%2F%2Fagy-gateway.agency.go.th&controlPlane=https%3A%2F%2Fai-portal.agency.go.th",
+       "desktopApp": "agy-connect://enroll?code=boot_...&broker=https%3A%2F%2Fagy-gateway.agency.go.th%2Fagy-broker&gateway=https%3A%2F%2Fagy-gateway.agency.go.th&controlPlane=https%3A%2F%2Fai-portal.agency.go.th"
+     },
+     "downloads": {
+       "vsixUrl": "https://downloads.agency.go.th/agy-broker/setup/extension.vsix",
+       "macosPkgUrl": "https://downloads.agency.go.th/agy-broker/setup/package/macos-pkg",
+       "windowsMsiUrl": "https://downloads.agency.go.th/agy-broker/setup/package/windows-msi",
+       "linuxDebUrl": "https://downloads.agency.go.th/agy-broker/setup/package/linux-deb",
+       "linuxRpmUrl": "https://downloads.agency.go.th/agy-broker/setup/package/linux-rpm",
+       "checksumsUrl": "https://downloads.agency.go.th/agy-broker/setup/checksums.txt",
+       "manifestUrl": "https://downloads.agency.go.th/agy-broker/setup/manifest"
+     },
+     "installCommands": null
    }
    ```
-   Display `installCommands.unix` (macOS/Linux) or `installCommands.windows` (Windows) in the partner portal UI. When the citizen pastes and runs that single line, the installer downloads and SHA-256-verifies `agy-connect`, generates a local P-256 keypair in OS Keychain, and calls `POST <brokerUrl>/device/complete-bootstrap` with a fresh ES256 DPoP proof — **zero browser pop-up and zero second login**.
+   **Recommended Partner Portal UI flow (zero terminal, zero second login):**
+   - Render a primary **Open in Antigravity IDE** button bound to `handoff.deepLinks.antigravityIde` (with a link to Open VSX or `handoff.downloads.vsixUrl` for first-time installs).
+   - Render a secondary **Connect Desktop App** button bound to `handoff.deepLinks.desktopApp` alongside the OS-appropriate signed installer link from `handoff.downloads` (`macosPkgUrl`, `windowsMsiUrl`, `linuxDebUrl`, `linuxRpmUrl`).
+   - Offer a **Copy Enrollment Code** fallback displaying `handoff.bootstrapCode` (valid 5 minutes) for citizens whose browser blocks custom protocol handlers.
+   - `installCommands` is `null` by default (`pipeToShellAllowed: false`). It only returns `curl | bash` / `irm | iex` commands if an `org_admin` explicitly enables `allowPipeToShellInstallers` in **Gateway → Operations → Client Distribution Channels**.
+   - When the citizen clicks either deep link and confirms the broker hostname in the modal prompt, the IDE extension or `agy-connect` generates a local P-256 keypair in OS Keychain/SecretStorage and calls `POST <brokerUrl>/device/complete-bootstrap` with a fresh ES256 DPoP proof — **zero terminal and zero second login**.
 
 4. **Flow B2 — Zero-Double-Login Web Portal Launch (`GET /api/v1/auth/partner/sso`):**
    To open the Antigravity Developer Portal (quota dashboard, device list, top-up requests) or approve an interactive CLI enrollment directly from the partner portal without a login screen, redirect the citizen's browser to:
@@ -260,6 +275,25 @@ Endpoints: `POST /api/v1/onboarding/sync-idp-users`, `POST /api/v1/onboarding/us
 3. Pick `macOS`, `Linux`, or `Windows` to download a pre-filled `admin_settings.json` / MDM bundle or copy the 1-command workstation install script, complete the Bootstrap Admin handoff, and click **Complete Setup & Activate Platform**.
 4. Open **Gateway → Models**, click **Test Live** on `gemini-4-hydrogen`, and confirm a real Vertex AI response (`executionMode: "live_gateway"`) before rolling out to users.
 
+### 4. Configuring Client Distribution Channels (`Gateway → Operations`)
+
+Before opening the Developer Portal or connecting a Partner Portal, `org_admin` should review **Gateway → Operations → Client Distribution Channels** (persisted via `PUT /api/v1/ops/settings` and exposed to clients via `GET /api/v1/setup/manifest`):
+
+| Setting (`PUT /api/v1/ops/settings`) | Default | Purpose |
+| :--- | :--- | :--- |
+| `primaryDistributionChannel` | `ide_extension` | Sets the default highlighted card in **My Workspace / Dev Portal** and `POST /api/v1/auth/partner/handoff` (`ide_extension`, `desktop_installer`, `browser_workspace`, or `pipe_to_shell`). |
+| `distIdeExtensionEnabled` | `true` | Shows the zero-terminal Antigravity / VS Code extension card (`antigravity://<publisher>/enroll?...`, Open VSX link, and `<SETUP_BASE>/extension.vsix` download). |
+| `distDesktopInstallerEnabled` | `true` | Shows signed native OS installers (`.pkg`, `.msi`, `.deb`, `.rpm`), `winget` / Homebrew commands, and the `agy-connect://enroll?...` deep link. |
+| `distMdmKitsEnabled` | `true` | Exposes Jamf Pro, Microsoft Intune, and Linux Ansible/systemd MDM bundle downloads for managed enterprise fleets. |
+| `distBrowserWorkspaceEnabled` | `false` | Enables a zero-local-footprint **Launch Browser Workspace** button pointing to `hostedCloudIdeUrl` (for example, Cloud Workstations). |
+| `allowPipeToShellInstallers` | `false` | Hard server-side kill-switch for `install.sh`, `install.ps1`, `uninstall.sh`, and `uninstall.ps1`. Leave `false` for citizen programs; requests fail closed with `HTTP 403 PIPE_TO_SHELL_DISABLED`. |
+| `extensionPublisherId` | `gov-agy.agy-connect` | Publisher and extension ID (`<publisher>.<name>`) used to construct `antigravity://<publisherId>/enroll?...` deep links. |
+| `extensionMarketplaceUrl` | `null` | Optional Open VSX listing URL (for example, `https://open-vsx.org/extension/gov-agy/agy-connect`) shown alongside the direct `.vsix` download. |
+| `officialDownloadDomain` | `null` | Optional agency-branded `https://` download origin (for example, `https://downloads.agency.go.th`) that replaces the default Cloud Run / Gateway host in `manifest`, `partner/handoff`, and portal links. |
+| `hostedCloudIdeUrl` | `null` | Required `https://` URL when `distBrowserWorkspaceEnabled` is `true`. |
+
+Use the **Artifact Availability** readout in **Gateway → Operations** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confirm which artifacts are baked into `/app/client-downloads` (`agy-connect.vsix`, 6 Go binaries, and Linux `.deb`/`.rpm` ship in every Control Plane container build; signed macOS `.pkg` and Windows `.msi` are produced by `.github/workflows/release-client.yml`).
+
 ---
 
 ## Part 2: Cross-OS Developer & Citizen Rollout
@@ -305,62 +339,100 @@ Choose **Manual Self-Serve** for unmanaged/BYOD laptops, citizen cohorts, and ra
 | Dimension | Manual Self-Serve (`agy-connect` Broker) | Enterprise MDM — Broker Mode (Jamf / Intune / Ansible) | Enterprise MDM — Corporate mTLS (Jamf / Intune SCEP / Linux PKI) | Manual Pilot — Phase 1 Static Key (POC Only) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Target fleet** | Unmanaged BYOD, G2C citizen laptops, fast self-serve onboarding | Managed corporate laptops using Entra ID / Okta / Google Workspace SSO without PKI | Managed corporate fleets with existing ADCS / SCEP / Smallstep / Vault X.509 certs | 2–5 laptop Day-0 evaluation before closing Phase 1 |
-| **Admin / `sudo` required?** | **No** (user home dir + OS Keychain only) | **Yes — IT pushes via MDM** (`root` / `SYSTEM`); user login is non-admin | **Yes — IT pushes via MDM** (`root` / `SYSTEM`); zero user steps | **No** (optional `sudo` only for `--mode mdm`) |
-| **What IT / Platform Admin owns** | Deploy Control Plane + Gateway, configure IdP or Partner Federation, enforce budgets/cohorts, revoke lost devices (`<1s` Redis) | Build/upload Jamf `.pkg`, Intune `.intunewin`, or run Ansible playbook (`admin_settings.json` + `/usr/local/bin/agy-connect` + auto-start service) | Enable `enable_gateway_mtls = true` with Root CA PEM, push SCEP cert profile (+ Windows PEM bridge) + `admin_settings.json`, close Phase 1 | Enable `allowPhase1StaticKeys`, share Portal URL, close Phase 1 before GA |
-| **What Developer / Citizen runs** | 1-line `install.sh` / `install.ps1` (or `setup_laptop_* --mode broker`), approve once in browser (or 0 logins with partner `--code`) | One-time non-admin `agy-connect login --gateway-url <URL>` (or Jamf Self Service button) | **Nothing** — open Antigravity App / `agy` / VS Code and start coding | Mint `sk-...` key in Portal, run `setup_laptop_* --api-key` |
-| **Static API keys on disk?** | **Zero** (P-256 key + rotating refresh token in OS Keychain; 15m `agy_bt_` in RAM only) | **Zero** | **Zero** (mTLS cert + non-secret sentinel `"mtls-workstation-managed"`) | Yes (expiring `sk-...` in `0600` user config) |
-| **OTLP telemetry auth** | Automatic via `http://127.0.0.1:8787/agy-otel` (`agy-connect` injects DPoP + `agy_bt_`) | Automatic via `http://127.0.0.1:8787/agy-otel` | Direct `<GATEWAY_URL>/agy-otel` with mTLS client cert | Direct `<GATEWAY_URL>/agy-otel` with `sk-...` |
-| **Pre-install backup & clean revert** | Automatic pre-install snapshot; 1-command `agy-connect revert --yes` or `uninstall.sh`/`.ps1` | IT removes MDM pkg/app; user runs `agy-connect revert --yes` for personal config | IT removes MDM pkg/app & SCEP profile | Automatic pre-install snapshot; `setup_laptop_* --reset` / `-Reset` |
+| **Admin / `sudo` required?** | **No** (IDE extension or per-user `.msi` / user Keychain; macOS `.pkg` and Linux `.deb`/`.rpm` use standard OS installer prompt) | **Yes — IT pushes via MDM** (`root` / `SYSTEM`); user login is non-admin | **Yes — IT pushes via MDM** (`root` / `SYSTEM`); zero user steps | **No** (optional `sudo` only for `--mode mdm`) |
+| **What IT / Platform Admin owns** | Deploy Control Plane + Gateway, configure IdP or Partner Federation, select channels in **Gateway → Operations**, enforce budgets/cohorts, revoke lost devices (`<1s` Redis) | Build/upload Jamf `.pkg`, Intune `.intunewin`, or run Ansible playbook (`admin_settings.json` + `/usr/local/bin/agy-connect` + auto-start service) | Enable `enable_gateway_mtls = true` with Root CA PEM, push SCEP cert profile (+ Windows PEM bridge) + `admin_settings.json`, close Phase 1 | Enable `allowPhase1StaticKeys`, share Portal URL, close Phase 1 before GA |
+| **What Developer / Citizen runs** | **Zero terminal:** install IDE extension (`gov-agy.agy-connect`) or signed OS installer (`.pkg`/`.msi`/`.deb`/`.rpm`), click 1-click deep link, confirm broker host | One-time non-admin `agy-connect login --gateway-url <URL>` (or Jamf Self Service button) | **Nothing** — open Antigravity App / `agy` / VS Code and start coding | Mint `sk-...` key in Portal, run `setup_laptop_* --api-key` |
+| **Static API keys on disk?** | **Zero** (P-256 key + rotating refresh token in VS Code `SecretStorage` / OS Keychain; 15m `agy_bt_` in RAM only) | **Zero** | **Zero** (mTLS cert + non-secret sentinel `"mtls-workstation-managed"`) | Yes (expiring `sk-...` in `0600` user config) |
+| **OTLP telemetry auth** | Automatic via `http://127.0.0.1:8787/agy-otel` (IDE extension & `agy-connect` share default port `8787`) | Automatic via `http://127.0.0.1:8787/agy-otel` | Direct `<GATEWAY_URL>/agy-otel` with mTLS client cert | Direct `<GATEWAY_URL>/agy-otel` with `sk-...` |
+| **Pre-install backup & clean revert** | Automatic pre-install snapshot; 1-click IDE extension revert, standard OS uninstall, or `agy-connect revert --yes` | IT removes MDM pkg/app; user runs `agy-connect revert --yes` for personal config | IT removes MDM pkg/app & SCEP profile | Automatic pre-install snapshot; `setup_laptop_* --reset` / `-Reset` |
 
 #### Exact Cross-OS File Paths
 
 | Component | macOS | Windows | Linux |
 | :--- | :--- | :--- | :--- |
 | **User Antigravity config** (`0600` / owner ACL) | `~/.gemini/config/config.json` | `%USERPROFILE%\.gemini\config\config.json` | `~/.gemini/config/config.json` |
-| **Pre-install config backup** (`0600` / owner ACL) | `~/.config/antigravity/backups/original-config.json` (+ `metadata.json`) | `%USERPROFILE%\.config\antigravity\backups\original-config.json` (`agy-connect`) & `%LOCALAPPDATA%\Antigravity\backups\original-config.json` (`setup_laptop_windows.ps1`) | `~/.config/antigravity/backups/original-config.json` (+ `metadata.json`) |
+| **Pre-install config backup** (`0600` / owner ACL) | `~/.config/antigravity/backups/original-config.json` (+ `metadata.json`) | `%USERPROFILE%\.config\antigravity\backups\original-config.json` (IDE ext & `agy-connect`) & `%LOCALAPPDATA%\Antigravity\backups\original-config.json` (`setup_laptop_windows.ps1`) | `~/.config/antigravity/backups/original-config.json` (+ `metadata.json`) |
 | **Shell / user env config** | `~/.config/antigravity/gateway.env` (`0600`, sourced from `~/.zshrc`) | User-scoped env vars (`AGY_LLM_GATEWAY_*`, `ANTIGRAVITY_OTEL_*`) | `~/.config/antigravity/gateway.env` (`0600`, sourced from `~/.bashrc`) |
-| **`agy-connect` binary (Self-Serve)** | `~/.local/bin/agy-connect` (`0755`) | `%LOCALAPPDATA%\Antigravity\bin\agy-connect.exe` | `~/.local/bin/agy-connect` (`0755`) |
-| **`agy-connect` binary (Enterprise MDM)** | `/usr/local/bin/agy-connect` (`0755`) | `%ProgramFiles%\Antigravity\agy-connect.exe` (Intune kit) or `C:\ProgramData\Antigravity\bin\agy-connect.exe` (API bundle) | `/usr/local/bin/agy-connect` (`0755`) |
-| **OS Credential Store (zero static keys)** | macOS Keychain (`service: com.antigravity.connect`, `account: credentials`) | Windows CurrentUser DPAPI (`%LOCALAPPDATA%\Antigravity\agy-connect\credentials.dpapi`) | `libsecret` (`secret-tool`); automatic AES-256-GCM fallback at `~/.config/antigravity/credentials.enc` (`0600`) on headless SSH/VDI |
+| **Signed Desktop Installer (`agy-connect`)** | `/Applications/AgyConnect.app` + `/usr/local/bin/agy-connect` symlink (`.pkg`) | `%LOCALAPPDATA%\Antigravity\bin\agy-connect.exe` (per-user WiX v4 `.msi`, zero UAC) + `HKCU\Software\Classes\agy-connect` | `/usr/bin/agy-connect` + `/usr/share/applications/agy-connect-url-handler.desktop` (`.deb`/`.rpm`) |
+| **Enterprise MDM `agy-connect` binary** | `/usr/local/bin/agy-connect` (`0755`) | `%ProgramFiles%\Antigravity\agy-connect.exe` (Intune kit) or `C:\ProgramData\Antigravity\bin\agy-connect.exe` (API bundle) | `/usr/local/bin/agy-connect` (`0755`) |
+| **OS Credential Store (zero static keys)** | macOS Keychain (`service: com.antigravity.connect`) or VS Code `SecretStorage` (`127.0.0.1:8787`) | Windows CurrentUser DPAPI (`%LOCALAPPDATA%\Antigravity\agy-connect\credentials.dpapi`) or VS Code `SecretStorage` | `libsecret` (`secret-tool`), VS Code `SecretStorage`, or AES-256-GCM fallback (`~/.config/antigravity/credentials.enc` `0600`) |
 | **Background auto-start service** | `~/Library/LaunchAgents/com.antigravity.connect.plist` (self-serve) or `/Library/LaunchAgents/com.antigravity.connect.plist` (Jamf) | Windows Scheduled Task `AntigravityConnect` (on logon, `PT0S` no timeout) | `~/.config/systemd/user/agy-connect.service` (self-serve) or `/etc/systemd/user/agy-connect.service` (fleet MDM) |
 | **System MDM `admin_settings.json`** | `/Library/Application Support/Antigravity/admin_settings.json` (`root:wheel`, `0644`) | `C:\ProgramData\Antigravity\admin_settings.json` (`SYSTEM:F`, `Administrators:F`, `Users:R`) | `/etc/antigravity/admin_settings.json` (`root:root`, `0644`) |
 | **mTLS workstation cert & key** | `/Library/Application Support/Antigravity/certs/client.{pem,key}` | `C:\ProgramData\Antigravity\certs\client.{pem,key}` | `/etc/antigravity/certs/client.{pem,key}` |
 
 ---
 
-### 2. Zero-Key-Exposure Self-Serve Setup (`agy-connect`)
+### 2. Zero-Terminal Citizen & Developer Onboarding (Zero Static Keys)
 
-Every Control Plane deployment automatically cross-compiles and hosts all 6 zero-dependency Go `agy-connect` binaries (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`) plus `checksums.txt`.
+Every Control Plane deployment automatically packages and serves the IDE extension (`agy-connect.vsix`), Linux `.deb`/`.rpm` installers, and all 6 cross-compiled `agy-connect` binaries with unified `SHA256SUMS`. Signed macOS `.pkg` and Windows `.msi` installers are built by `.github/workflows/release-client.yml`.
 
 Determine your `<SETUP_BASE>` URL:
-- **When Cloud Run IAP is enabled (`gcp_identity` mode):** `https://<GATEWAY_HOST>/agy-broker/setup` (routed through the Gateway's allowlisted IAP relay so `curl`/`irm` need no browser cookies).
-- **When IAP is disabled (`oidc_sso` / `local_pilot` mode):** `https://<CONTROL_PLANE_HOST>/api/v1/setup` (or `<GATEWAY_HOST>/agy-broker/setup`, which also works).
+- **When `officialDownloadDomain` is set:** `https://<OFFICIAL_DOWNLOAD_DOMAIN>/agy-broker/setup` (with IAP) or `https://<OFFICIAL_DOWNLOAD_DOMAIN>/api/v1/setup` (without IAP).
+- **When Cloud Run IAP is enabled (`gcp_identity` mode):** `https://<GATEWAY_HOST>/agy-broker/setup` (routed through the Gateway's allowlisted IAP relay).
+- **When IAP is disabled (`oidc_sso` / `local_pilot` mode):** `https://<CONTROL_PLANE_HOST>/api/v1/setup` (or `<GATEWAY_HOST>/agy-broker/setup`).
 
-#### Hosted 1-command install (no `git clone`, no `sudo` / Admin)
+#### 2A. Antigravity IDE Extension (`gov-agy.agy-connect` — Default Primary Channel)
 
-**macOS & Linux:**
+Best for citizens and developers working inside Antigravity IDE or VS Code: zero terminal commands, zero admin privileges, and zero native binary installation.
+
+1. **Install the extension:** Search for **Antigravity Zero-Key Connect** (`gov-agy.agy-connect`) on Open VSX inside your IDE's Extensions panel, or download `<SETUP_BASE>/extension.vsix` and select **Extensions → `...` → Install from VSIX...**.
+2. **Connect in 1 click (Portal Deep Link):**
+   - Sign in to **My Workspace / Dev Portal** (which calls `POST /api/v1/broker/self-bootstrap`) or your ThaID Partner Portal (`POST /api/v1/auth/partner/handoff`), and click **Open in Antigravity IDE**.
+   - The browser opens:
+     ```text
+     antigravity://gov-agy.agy-connect/enroll?code=<boot_...>&broker=<https://...>&gateway=<https://...>&controlPlane=<https://...>
+     ```
+   - The extension validates `https://` URLs (rejecting embedded credentials or unpinned hosts when `agyConnect.trustedBrokerHosts` is configured) and pops up a **modal confirmation dialog showing the exact broker hostname** before touching any config file.
+   - *Manual fallback (if browser deep links are blocked):* Open the Command Palette (`Cmd/Ctrl+Shift+P`), run **Antigravity Connect: Connect with Enrollment Code** (`agyConnect.connectWithCode`), and paste the 5-minute code and broker URL.
+3. **What runs locally:** The extension snapshots `~/.gemini/config/config.json` once to `~/.config/antigravity/backups/original-config.json`, generates an EC P-256 keypair inside VS Code `SecretStorage`, starts a hardened in-process loopback proxy on `127.0.0.1:8787` (configurable via `agyConnect.localPort`, automatically detecting any running `agy-connect` daemon on the same port), keeps 15-minute `agy_bt_<jwt>` tokens strictly in RAM, and routes both inference and `/agy-otel/*` telemetry with RFC 9449 DPoP proofs.
+4. **1-click revert:** Click **Antigravity Connect** in the IDE status bar or run **Antigravity Connect: Disconnect & Restore Original Config** (`agyConnect.revert`). The extension revokes the device server-side, stops the local proxy, clears `SecretStorage`, and restores the original `config.json` cleanly.
+
+#### 2B. Signed OS Desktop Installers & Package Managers (`agy-connect://` Deep Link)
+
+Best for users who need `agy` CLI, Antigravity Desktop App, or multiple IDEs without running shell scripts.
+
+1. **Install the signed package (choose OS or package manager):**
+   - **macOS (Apple Silicon & Intel):** Download `<SETUP_BASE>/package/macos-pkg` (`agy-connect-macos-universal.pkg`) and double-click. Installs `/Applications/AgyConnect.app`, symlinks `/usr/local/bin/agy-connect`, and registers the `agy-connect://` protocol via LaunchServices. Alternatively, with Homebrew:
+     ```bash
+     brew install agy-connect
+     ```
+   - **Windows (x64 & ARM64 — zero Admin UAC):** Download `<SETUP_BASE>/package/windows-msi` (`agy-connect-windows-amd64.msi`) or `windows-arm64-msi` and double-click. The per-user WiX v4 MSI installs `%LOCALAPPDATA%\Antigravity\bin\agy-connect.exe`, adds it to user `PATH`, and registers `HKCU\Software\Classes\agy-connect` without Administrator elevation. Alternatively, with Winget:
+     ```powershell
+     winget install ThailandGov.AgyConnect
+     ```
+   - **Linux (Debian/Ubuntu & Fedora/RHEL):** Download `<SETUP_BASE>/package/linux-deb` (`linux-arm64-deb`) or `linux-rpm` (`linux-arm64-rpm`) and open with Software Center (or install via `sudo apt install ./agy-connect-linux-amd64.deb` / `sudo dnf install ./agy-connect-linux-amd64.rpm`). Installs `/usr/bin/agy-connect` and registers `agy-connect://` via `/usr/share/applications/agy-connect-url-handler.desktop`.
+2. **Connect in 1 click (`agy-connect://` deep link):**
+   - Click **Connect Desktop App** in Dev Portal or the ThaID Partner Portal. The browser invokes:
+     ```text
+     agy-connect://enroll?code=<boot_...>&broker=<https://...>&gateway=<https://...>&controlPlane=<https://...>
+     ```
+   - `agy-connect enroll-uri` verifies strict `https://` URLs, rejects shell metacharacters or userinfo, enforces compile-time `PinnedBrokerHosts`, displays a confirmation prompt naming the exact broker hostname, backs up `~/.gemini/config/config.json`, stores the P-256 keypair and rotating refresh token in OS Keychain / DPAPI / `libsecret`, configures Antigravity to use `http://127.0.0.1:8787`, and starts the background auto-start service.
+3. **1-click revert & clean OS uninstall:**
+   - **Windows:** Open **Settings → Apps → Installed apps** and uninstall **Antigravity Connect**. The MSI automatically runs `agy-connect.exe revert --yes` (`RunAgyConnectRevertOnUninstall`) before removing the binary, restoring your pre-install `config.json` and clearing Windows DPAPI.
+   - **macOS:** Run `bash packaging/macos/uninstall.sh` (from a release bundle or repo) or run `agy-connect revert --yes` and drag `/Applications/AgyConnect.app` to Trash.
+   - **Linux:** Run `agy-connect revert --yes` to revoke the device and restore `config.json`, then remove the package via Software Center, `sudo apt remove agy-connect`, or `sudo dnf remove agy-connect` (`preremove.sh` stops `agy-connect.service` automatically).
+
+#### 2C. Opt-In CLI & Pipe-to-Shell Installers (Technical Pilots Only)
+
+Hosted pipe-to-shell routes (`install.sh`, `install.ps1`, `uninstall.sh`, `uninstall.ps1`) are **disabled by default** (`HTTP 403 PIPE_TO_SHELL_DISABLED`). Only enable `allowPipeToShellInstallers` in **Gateway → Operations → Client Distribution Channels** for internal technical pilots where engineers expect terminal scripts:
 
 ```bash
-# Standard SSO browser device-approval enrollment:
+# macOS / Linux (requires allowPipeToShellInstallers = true):
 curl -fsSL "<SETUP_BASE>/install.sh" | bash
 
-# Seamless Partner Portal / ThaID 1-step enrollment (5-minute single-use code, zero second login):
+# Seamless Partner Portal / ThaID 1-step enrollment (requires allowPipeToShellInstallers = true):
 curl -fsSL "<SETUP_BASE>/install.sh?code=<BOOTSTRAP_CODE>" | bash
 ```
 
-**Windows (PowerShell):**
-
 ```powershell
-# Standard SSO browser device-approval enrollment:
+# Windows PowerShell (requires allowPipeToShellInstallers = true):
 irm "<SETUP_BASE>/install.ps1" | iex
 
 # Seamless Partner Portal / ThaID 1-step enrollment:
 irm "<SETUP_BASE>/install.ps1?code=<BOOTSTRAP_CODE>" | iex
 ```
 
-#### Local repo script equivalent (`--mode broker`)
-
-If you already have this repository cloned locally:
+From a local clone of this repository (works regardless of `allowPipeToShellInstallers`):
 
 ```bash
 # macOS / Linux (zero sudo):
@@ -379,20 +451,20 @@ bash client/setup/setup_laptop_unix.sh \
   [-Code "<BOOTSTRAP_CODE>"]
 ```
 
-#### What `agy-connect login` does under the hood
+#### What `agy-connect` enrollment does under the hood
 
-1. Verifies the downloaded binary's SHA-256 digest against `<SETUP_BASE>/checksums.txt` before execution.
-2. Takes an **idempotent pre-install backup** of `~/.gemini/config/config.json` (and `gateway.env`) before modifying anything.
-3. Generates an EC P-256 keypair locally on the device (the private key never leaves the workstation) and enrolls via PKCE S256 + browser approval (`/?mode=approve-device`) or the 5-minute Partner bootstrap code (`--code`).
-4. Saves the P-256 private key, rotating refresh token, and a random 32-byte `localSecret` inside OS Keychain / Windows CurrentUser DPAPI / Linux `libsecret` (or AES-256-GCM encrypted file on headless Linux). Short-lived 15-minute `agy_bt_<jwt>` access tokens live **strictly in RAM**.
-5. Merges `gateway` (pointing to `http://127.0.0.1:8787` with `apiKey: "local-broker-managed"` and `X-AGY-Local-Secret`) + `models` into `~/.gemini/config/config.json` (`0600`), writes `~/.config/antigravity/gateway.env` (`0600`) with `ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8787/agy-otel` (opt-out via `--no-otel`), and appends a guarded `# >>> agy-connect initialize >>>` block to `~/.zshrc` or `~/.bashrc` (or sets User env vars on Windows).
-6. Installs and starts the OS-native background auto-start service (`launchd` LaunchAgent, Windows Scheduled Task `AntigravityConnect`, or `systemd --user` unit).
+1. Takes an **idempotent pre-install backup** of `~/.gemini/config/config.json` (and `gateway.env`) before modifying anything.
+2. Generates an EC P-256 keypair locally on the device (the private key never leaves the workstation) and enrolls via a 5-minute single-use bootstrap code (`enroll-uri` / `login --code`) or interactive PKCE S256 + browser approval (`/?mode=approve-device`).
+3. Saves the P-256 private key, rotating refresh token, and a random 32-byte `localSecret` inside OS Keychain / Windows CurrentUser DPAPI / Linux `libsecret` (or AES-256-GCM encrypted file on headless Linux). Short-lived 15-minute `agy_bt_<jwt>` access tokens live **strictly in RAM**.
+4. Merges `gateway` (pointing to `http://127.0.0.1:8787` with `apiKey: "local-broker-managed"` and `X-AGY-Local-Secret`) + `models` into `~/.gemini/config/config.json` (`0600`), writes `~/.config/antigravity/gateway.env` (`0600`) with `ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:8787/agy-otel` (opt-out via `--no-otel`), and appends a guarded `# >>> agy-connect initialize >>>` block to `~/.zshrc` or `~/.bashrc` (or sets User env vars on Windows).
+5. Installs and starts the OS-native background auto-start service (`launchd` LaunchAgent, Windows Scheduled Task `AntigravityConnect`, or `systemd --user` unit).
 
 #### `agy-connect` CLI command reference
 
 | Command | Purpose |
 | :--- | :--- |
-| `agy-connect login --gateway-url <URL> [--code <BOOT>] [--port 8787] [--no-browser] [--no-service] [--no-otel]` | Back up existing config, enroll device, save to OS Keychain, configure Antigravity, start local proxy |
+| `agy-connect enroll-uri "<agy-connect://enroll?...>" [--yes] [--port 8787]` | Validate HTTPS & compile-time `PinnedBrokerHosts`, confirm broker hostname, back up config, enroll via bootstrap code, and start local proxy |
+| `agy-connect login --gateway-url <URL> [--code <BOOT>] [--port 8787] [--no-browser] [--no-service] [--no-otel]` | Back up existing config, enroll device interactively or via code, save to OS Keychain, configure Antigravity, start local proxy |
 | `agy-connect serve [--port 8787]` | Run the hardened `127.0.0.1` loopback DPoP proxy daemon in the foreground |
 | `agy-connect status [--json]` | Show local proxy health (`/_agy_connect/health`), RAM token remaining TTL, device ID, Keychain backend, backup status, and `agy` CLI path |
 | `agy-connect logout` | Revoke device on Control Plane (DPoP-signed) and wipe OS Keychain without touching `config.json` or uninstalling the binary |
@@ -402,29 +474,34 @@ bash client/setup/setup_laptop_unix.sh \
 
 ---
 
-### 3. Automatic Pre-Install Backup & 1-Command Clean Revert
+### 3. Automatic Pre-Install Backup & 1-Click / 1-Command Clean Revert
 
-Developers and citizens often already have personal Antigravity preferences, MCP servers, or custom hooks in `~/.gemini/config/config.json`. Both `agy-connect login` and the `setup_laptop_*` scripts guarantee safe, non-destructive rollback:
+Developers and citizens often already have personal Antigravity preferences, MCP servers, or custom hooks in `~/.gemini/config/config.json`. The IDE extension, signed OS installers, `agy-connect`, and `setup_laptop_*` scripts all share the same non-destructive backup format:
 
-- **Idempotent baseline snapshot:** Before the first edit, the installer copies `~/.gemini/config/config.json` to `~/.config/antigravity/backups/original-config.json` (`0600`) and writes `metadata.json` recording `existedBefore`, `originalConfigSha256`, and `writtenConfigSha256` (on Windows `setup_laptop_windows.ps1` uses `%LOCALAPPDATA%\Antigravity\backups\`). Repeated logins or upgrades **never overwrite** this baseline snapshot.
+- **Idempotent baseline snapshot:** Before the first edit, the connector copies `~/.gemini/config/config.json` to `~/.config/antigravity/backups/original-config.json` (`0600`) and writes `metadata.json` recording `existedBefore`, `originalConfigSha256`, and `writtenConfigSha256` (on Windows `setup_laptop_windows.ps1` uses `%LOCALAPPDATA%\Antigravity\backups\`). Repeated logins or upgrades **never overwrite** this baseline snapshot.
 - **Smart revert preserves post-install edits:** When reverting:
-  1. If you edited **other** settings (themes, MCP servers, hooks) in `config.json` after enrolling (`sha256(current) != writtenConfigSha256`), `agy-connect revert` detects those edits and **strips only `gateway` and `models`** so your later work is preserved.
+  1. If you edited **other** settings (themes, MCP servers, plugins, hooks) in `config.json` after enrolling (`sha256(current) != writtenConfigSha256`), revert detects those edits and **strips only `gateway` and `models`** so your later work is preserved.
   2. Otherwise, if `existedBefore: true`, it restores the exact byte-for-byte pre-install backup (`0600`).
   3. If `existedBefore: false`, it deletes `config.json` cleanly so your workstation returns to its exact pre-install state.
-  4. It revokes the device server-side, stops and unregisters the LaunchAgent / Scheduled Task / systemd user service, deletes OS Keychain / DPAPI / libsecret credentials, removes `gateway.env`, and strips only the `# >>> agy-connect initialize >>>` block from `~/.zshrc` / `~/.bashrc` (or removes managed User env vars on Windows).
+  4. It revokes the device server-side, stops and unregisters the in-process proxy or OS background service, clears `SecretStorage` / Keychain / DPAPI / `libsecret`, removes `gateway.env`, and strips only the `# >>> agy-connect initialize >>>` block from `~/.zshrc` / `~/.bashrc` (or removes managed User env vars on Windows).
 
-#### 1-Command Clean Revert
+#### Clean Revert Options
 
-Run any of the following — even if you already deleted the `agy-connect` binary, the hosted `uninstall.sh` / `uninstall.ps1` script still cleans services, env vars, and `config.json`:
+- **Antigravity IDE Extension (Zero Terminal):** Click the **Antigravity Connect** status bar item → **Disconnect & Restore Original Config**, or run `Antigravity Connect: Disconnect & Restore Original Config` (`agyConnect.revert`) from the Command Palette.
+- **Windows Signed MSI (Zero Terminal):** Uninstall **Antigravity Connect** from **Settings → Apps → Installed apps** (automatically executes `agy-connect.exe revert --yes`).
+- **Desktop CLI / macOS / Linux:**
 
 ```bash
 # Option 1 (if agy-connect is installed):
 agy-connect revert --yes
 
-# Option 2 (hosted 1-command revert — macOS / Linux, works even if binary was deleted):
+# Option 2 (macOS .pkg full removal + revert):
+bash packaging/macos/uninstall.sh
+
+# Option 3 (hosted pipe-to-shell revert — only if allowPipeToShellInstallers = true):
 curl -fsSL "<SETUP_BASE>/uninstall.sh" | bash
 
-# Option 3 (from a local git clone — macOS / Linux):
+# Option 4 (from a local git clone — macOS / Linux):
 bash client/setup/setup_laptop_unix.sh --reset
 ```
 
@@ -432,7 +509,7 @@ bash client/setup/setup_laptop_unix.sh --reset
 # Option 1 (if agy-connect.exe is installed):
 agy-connect.exe revert --yes
 
-# Option 2 (hosted 1-command revert — Windows PowerShell):
+# Option 2 (hosted pipe-to-shell revert — only if allowPipeToShellInstallers = true):
 irm "<SETUP_BASE>/uninstall.ps1" | iex
 
 # Option 3 (from a local git clone — Windows PowerShell):

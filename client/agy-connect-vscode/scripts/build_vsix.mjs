@@ -1,0 +1,303 @@
+#!/usr/bin/env node
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DEFAULT_ROOT_DIR = path.resolve(__dirname, '..');
+
+// Precompute standard IEEE 802.3 CRC-32 lookup table (polynomial 0xedb88320).
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    let c = i;
+    for (let bit = 0; bit < 8; bit += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+/**
+ * Computes unsigned IEEE 802.3 CRC-32 checksum for PKZIP headers.
+ * @param {Buffer} buf
+ * @returns {number}
+ */
+export function crc32(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Converts a Date to MS-DOS packed date and time fields used in PKZIP headers.
+ * @param {Date} date
+ * @returns {{ dosTime: number, dosDate: number }}
+ */
+function toDosDateTime(date) {
+  const year = Math.max(1980, Math.min(2107, date.getUTCFullYear()));
+  const month = date.getUTCMonth() + 1;
+  const day = date.getUTCDate();
+  const hours = date.getUTCHours();
+  const minutes = date.getUTCMinutes();
+  const seconds = Math.floor(date.getUTCSeconds() / 2);
+
+  const dosTime = (hours << 11) | (minutes << 5) | seconds;
+  const dosDate = ((year - 1980) << 9) | (month << 5) | day;
+  return { dosTime, dosDate };
+}
+
+/**
+ * Builds a valid PKZIP / OPC archive Buffer using only Node.js built-ins (store or raw deflate).
+ * @param {Array<{ name: string, data: Buffer, mtime?: Date }>} entries
+ * @returns {Buffer}
+ */
+export function createZipBuffer(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const archiveName = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
+    const nameBuf = Buffer.from(archiveName, 'utf8');
+    const uncompressed = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
+    const checksum = crc32(uncompressed);
+    const deflated = zlib.deflateRawSync(uncompressed, { level: 9 });
+
+    // Use deflate (method 8) when strictly smaller; otherwise store (method 0).
+    const useDeflate = deflated.length < uncompressed.length;
+    const method = useDeflate ? 8 : 0;
+    const compressed = useDeflate ? deflated : uncompressed;
+
+    const { dosTime, dosDate } = toDosDateTime(entry.mtime || new Date('2026-01-01T00:00:00Z'));
+    const flags = 0x0800; // UTF-8 filename encoding
+
+    // Local file header (30 bytes + filename)
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0); // Local file header signature
+    localHeader.writeUInt16LE(20, 4); // Version needed to extract (2.0)
+    localHeader.writeUInt16LE(flags, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(dosTime, 10);
+    localHeader.writeUInt16LE(dosDate, 12);
+    localHeader.writeUInt32LE(checksum, 14);
+    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(uncompressed.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28); // Extra field length
+
+    localParts.push(localHeader, nameBuf, compressed);
+
+    // Central directory header (46 bytes + filename)
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0); // Central directory signature
+    centralHeader.writeUInt16LE((3 << 8) | 20, 4); // Version made by: Unix + 2.0
+    centralHeader.writeUInt16LE(20, 6); // Version needed to extract
+    centralHeader.writeUInt16LE(flags, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(dosTime, 12);
+    centralHeader.writeUInt16LE(dosDate, 14);
+    centralHeader.writeUInt32LE(checksum, 16);
+    centralHeader.writeUInt32LE(compressed.length, 20);
+    centralHeader.writeUInt32LE(uncompressed.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30); // Extra field length
+    centralHeader.writeUInt16LE(0, 32); // File comment length
+    centralHeader.writeUInt16LE(0, 34); // Disk number start
+    centralHeader.writeUInt16LE(0, 36); // Internal file attributes
+    centralHeader.writeUInt32LE((0o100644 << 16) >>> 0, 38); // External attributes (-rw-r--r--)
+    centralHeader.writeUInt32LE(offset, 42); // Relative offset of local header
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + compressed.length;
+  }
+
+  const centralDirBuf = Buffer.concat(centralParts);
+
+  // End of central directory record (22 bytes)
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); // EOCD signature
+  eocd.writeUInt16LE(0, 4); // Disk number
+  eocd.writeUInt16LE(0, 6); // Disk with central directory
+  eocd.writeUInt16LE(entries.length, 8); // Entries on this disk
+  eocd.writeUInt16LE(entries.length, 10); // Total entries
+  eocd.writeUInt32LE(centralDirBuf.length, 12); // Central directory size
+  eocd.writeUInt32LE(offset, 16); // Central directory offset
+  eocd.writeUInt16LE(0, 20); // Archive comment length
+
+  return Buffer.concat([...localParts, centralDirBuf, eocd]);
+}
+
+function escapeXml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function renderContentTypesXml() {
+  return `<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension=".vsixmanifest" ContentType="text/xml" />
+  <Default Extension=".json" ContentType="application/json" />
+  <Default Extension=".js" ContentType="application/javascript" />
+  <Default Extension=".md" ContentType="text/markdown" />
+  <Default Extension=".txt" ContentType="text/plain" />
+</Types>
+`;
+}
+
+export function renderVsixManifestXml(pkg) {
+  const publisher = escapeXml(pkg.publisher);
+  const id = escapeXml(pkg.name);
+  const version = escapeXml(pkg.version);
+  const displayName = escapeXml(pkg.displayName || pkg.name);
+  const description = escapeXml(pkg.description || '');
+  const categories = escapeXml(Array.isArray(pkg.categories) ? pkg.categories.join(',') : 'Other');
+  const tags = escapeXml(Array.isArray(pkg.keywords) ? pkg.keywords.join(',') : '');
+  const vscodeEngine = escapeXml((pkg.engines && pkg.engines.vscode) || '^1.85.0');
+
+  return `<?xml version="1.0" encoding="utf-8"?>
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
+  <Metadata>
+    <Identity Language="en-US" Id="${id}" Version="${version}" Publisher="${publisher}" />
+    <DisplayName>${displayName}</DisplayName>
+    <Description xml:space="preserve">${description}</Description>
+    <Tags>${tags}</Tags>
+    <Categories>${categories}</Categories>
+    <GalleryFlags>Public</GalleryFlags>
+    <Properties>
+      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="${vscodeEngine}" />
+      <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="" />
+      <Property Id="Microsoft.VisualStudio.Code.ExtensionPack" Value="" />
+      <Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="workspace,ui" />
+    </Properties>
+  </Metadata>
+  <Installation>
+    <InstallationTarget Id="Microsoft.VisualStudio.Code" />
+  </Installation>
+  <Dependencies />
+  <Assets>
+    <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
+  </Assets>
+</PackageManifest>
+`;
+}
+
+/**
+ * Builds the `.vsix` archive from `package.json`, `README.md`, and `src/*.js`.
+ * @param {{ rootDir?: string, outPath?: string }} [options={}]
+ */
+export function buildVsix({ rootDir = DEFAULT_ROOT_DIR, outPath } = {}) {
+  const resolvedRoot = path.resolve(rootDir);
+  const pkgPath = path.join(resolvedRoot, 'package.json');
+  const readmePath = path.join(resolvedRoot, 'README.md');
+  const srcDir = path.join(resolvedRoot, 'src');
+
+  const pkgRaw = fs.readFileSync(pkgPath);
+  const pkg = JSON.parse(pkgRaw.toString('utf8'));
+  const readmeRaw = fs.readFileSync(readmePath);
+
+  const targetOut = outPath
+    ? path.resolve(outPath)
+    : path.join(resolvedRoot, 'dist', `${pkg.name || 'agy-connect'}.vsix`);
+
+  const srcFiles = fs
+    .readdirSync(srcDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.js'))
+    .map((entry) => entry.name)
+    .sort();
+
+  if (srcFiles.length === 0) {
+    throw new Error(`No .js source files found under ${srcDir}`);
+  }
+
+  const fixedMtime = new Date('2026-01-01T00:00:00Z');
+  const entries = [
+    {
+      name: '[Content_Types].xml',
+      data: Buffer.from(renderContentTypesXml(), 'utf8'),
+      mtime: fixedMtime,
+    },
+    {
+      name: 'extension.vsixmanifest',
+      data: Buffer.from(renderVsixManifestXml(pkg), 'utf8'),
+      mtime: fixedMtime,
+    },
+    {
+      name: 'extension/package.json',
+      data: pkgRaw,
+      mtime: fixedMtime,
+    },
+    {
+      name: 'extension/README.md',
+      data: readmeRaw,
+      mtime: fixedMtime,
+    },
+  ];
+
+  for (const filename of srcFiles) {
+    entries.push({
+      name: `extension/src/${filename}`,
+      data: fs.readFileSync(path.join(srcDir, filename)),
+      mtime: fixedMtime,
+    });
+  }
+
+  const archiveBuf = createZipBuffer(entries);
+  fs.mkdirSync(path.dirname(targetOut), { recursive: true });
+  fs.writeFileSync(targetOut, archiveBuf);
+
+  const sha256 = crypto.createHash('sha256').update(archiveBuf).digest('hex');
+  return {
+    outPath: targetOut,
+    bytes: archiveBuf.length,
+    entryNames: entries.map((e) => e.name),
+    sha256,
+    publisher: pkg.publisher,
+    id: pkg.name,
+    version: pkg.version,
+  };
+}
+
+function parseCliArgs(argv) {
+  let outPath = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--out') {
+      if (i + 1 >= argv.length) {
+        throw new Error('--out requires a file path argument');
+      }
+      outPath = argv[i + 1];
+      i += 1;
+    } else if (arg.startsWith('--out=')) {
+      outPath = arg.slice('--out='.length);
+    } else if (arg === '--help' || arg === '-h') {
+      console.log('Usage: node scripts/build_vsix.mjs [--out <path>]');
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return { outPath };
+}
+
+const isDirectExecution =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isDirectExecution) {
+  const { outPath } = parseCliArgs(process.argv.slice(2));
+  const result = buildVsix({ rootDir: DEFAULT_ROOT_DIR, outPath: outPath || undefined });
+  console.log(
+    `[OK] Built ${result.publisher}.${result.id}@${result.version} -> ${result.outPath} (${result.bytes} bytes, ${result.entryNames.length} entries, sha256=${result.sha256})`,
+  );
+}

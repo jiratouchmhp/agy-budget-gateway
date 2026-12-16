@@ -1,0 +1,22 @@
+#!/bin/sh
+# macOS installer postinstall script for AgyConnect.app
+# POSIX / Bash 3.2 safe.
+set -eu
+
+APP_PATH="/Applications/AgyConnect.app"
+BIN_TARGET="${APP_PATH}/Contents/MacOS/agy-connect"
+CLI_LINK="/usr/local/bin/agy-connect"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+if [ -f "${BIN_TARGET}" ]; then
+  chmod 0755 "${BIN_TARGET}"
+fi
+
+mkdir -p /usr/local/bin
+ln -sf "${BIN_TARGET}" "${CLI_LINK}"
+
+if [ -x "${LSREGISTER}" ] && [ -d "${APP_PATH}" ]; then
+  "${LSREGISTER}" -f "${APP_PATH}" >/dev/null 2>&1 || true
+fi
+
+exit 0

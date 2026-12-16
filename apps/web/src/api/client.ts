@@ -27,12 +27,10 @@ import type {
   CreateTopUpInput,
   CreateUserInput,
   DecideTopUpInput,
-  DeploymentProfile,
-  DeveloperCoachingSummary,
   DiscoveredIdpGroup,
   EmergencyTopUpInput,
   EnforcementScope,
-  EnrolledDevice,
+  EnrollmentDeepLinks,
   ExecutionMode,
   FinOpsDigestPayload,
   FinOpsEfficiencyResponse,
@@ -71,7 +69,13 @@ import type {
   PaginatedToolLogsResponse,
   PaginatedUsersResponse,
   PartnerFederationConfig,
+  PartnerHandoffDownloads,
+  PartnerHandoffInstallCommands,
+  PartnerHandoffResponse,
+  PortalMeResponse,
+  PortalScopeSummary,
   PortalWhoAmIResponse,
+  PrimaryDistributionChannel,
   PublicTeamOption,
   RevokePhase1KeysResponse,
   RevokeUserInput,
@@ -79,9 +83,12 @@ import type {
   ScopeCheckSnapshot,
   ScopeType,
   SeedMode,
+  SelfBootstrapResponse,
   SelfEnrollInput,
   SelfEnrollResponse,
   SendDigestResponse,
+  SetupManifestArtifact,
+  SetupManifestResponse,
   SocAuditEvent,
   Team,
   TelemetrySourceId,
@@ -115,10 +122,22 @@ import type {
   UpsertBudgetPolicyInput,
   UsageTimeRange,
   User,
-  UserNode,
   UserRole,
   WorkstationOs,
 } from '@agy/shared';
+
+export type {
+  EnrollmentDeepLinks,
+  PartnerHandoffDownloads,
+  PartnerHandoffInstallCommands,
+  PartnerHandoffResponse,
+  PortalMeResponse,
+  PortalScopeSummary,
+  PrimaryDistributionChannel,
+  SelfBootstrapResponse,
+  SetupManifestArtifact,
+  SetupManifestResponse,
+};
 
 export class ApiError extends Error {
   status: number;
@@ -906,57 +925,21 @@ export async function deleteIdpMapping(mappingId: string): Promise<{ deleted: bo
   );
 }
 
-export interface PortalScopeSummary {
-  name: string;
-  monthlySpendUsd: number;
-  effectiveLimitUsd: number;
-  utilizationPct: number;
-  status: UserNode['status'];
-}
-
-export interface PortalMeResponse {
-  user: UserNode;
-  team: PortalScopeSummary & {
-    teamId: string;
-    managerEmail: string;
-    expiresAt?: string | null;
-  };
-  bu: PortalScopeSummary & { buId: string };
-  org: PortalScopeSummary & { orgId: string };
-  gatewayPublicHost?: string;
-  controlPlaneHost?: string;
-  brokerPublicUrl?: string;
-  setupBaseUrl?: string;
-  deploymentProfile?: DeploymentProfile;
-  zeroExposureBrokerEnabled?: boolean;
-  maxDevicesPerUser?: number;
-  enrolledDevices?: EnrolledDevice[];
-  allowPhase1StaticKeys?: boolean;
-  mtlsEnabled?: boolean;
-  effectiveAllowedModels?: Array<{
-    modelId: string;
-    displayName: string;
-    provider: ModelCatalogEntry['provider'];
-    tier: ModelCatalogEntry['tier'];
-  }>;
-  coaching?: DeveloperCoachingSummary;
-  keys: IssuedKey[];
-  recentTopups: TopUpRequest[];
-  setupSnippets?: {
-    mtlsMacosLinux?: string;
-    mtlsWindowsPowerShell?: string;
-    macosLinux?: string;
-    windowsPowerShell?: string;
-    userConfigJson?: string;
-    phase2Helper?: string;
-    curlTest?: string;
-  };
-}
-
 export async function getPortalMe(userId?: string): Promise<PortalMeResponse> {
   return requestJson<PortalMeResponse>(
     `/api/v1/portal/me${toQueryString({ userId })}`,
   );
+}
+
+export async function getSetupManifest(): Promise<SetupManifestResponse> {
+  return requestJson<SetupManifestResponse>('/api/v1/setup/manifest');
+}
+
+export async function createSelfBootstrap(): Promise<SelfBootstrapResponse> {
+  return requestJson<SelfBootstrapResponse>('/api/v1/broker/self-bootstrap', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
 }
 
 export async function getIssuedKeys(userId?: string): Promise<IssuedKey[]> {

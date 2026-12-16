@@ -183,6 +183,16 @@ CREATE TABLE IF NOT EXISTS ops_settings (
     max_devices_per_user            INT NOT NULL DEFAULT 2,
     enforce_antigravity_client_only BOOLEAN NOT NULL DEFAULT FALSE,
     require_citizen_id_dedup        BOOLEAN NOT NULL DEFAULT FALSE,
+    dist_ide_extension_enabled      BOOLEAN NOT NULL DEFAULT TRUE,
+    dist_desktop_installer_enabled  BOOLEAN NOT NULL DEFAULT TRUE,
+    dist_mdm_kits_enabled           BOOLEAN NOT NULL DEFAULT TRUE,
+    dist_browser_workspace_enabled  BOOLEAN NOT NULL DEFAULT FALSE,
+    allow_pipe_to_shell_installers  BOOLEAN NOT NULL DEFAULT FALSE,
+    primary_distribution_channel    TEXT NOT NULL DEFAULT 'ide_extension',
+    extension_publisher_id          TEXT NOT NULL DEFAULT 'gov-agy.agy-connect',
+    extension_marketplace_url       TEXT,
+    official_download_domain        TEXT,
+    hosted_cloud_ide_url            TEXT,
     updated_by                      TEXT,
     updated_at                      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
