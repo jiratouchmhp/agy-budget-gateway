@@ -211,9 +211,10 @@ jobs:
           DEB_FILE="${PKG_OUT}/agy-connect-linux-amd64.deb"
           RPM_FILE="${PKG_OUT}/agy-connect-linux-amd64.rpm"
           dpkg-deb -I "${DEB_FILE}"
-          dpkg-deb -c "${DEB_FILE}"
-          dpkg-deb -c "${DEB_FILE}" | grep -Fq './usr/bin/agy-connect'
-          dpkg-deb -c "${DEB_FILE}" | grep -Fq './usr/share/applications/agy-connect-url-handler.desktop'
+          DEB_CONTENTS="$(dpkg-deb -c "${DEB_FILE}")"
+          printf '%s\n' "${DEB_CONTENTS}"
+          grep -Fq './usr/bin/agy-connect' <<<"${DEB_CONTENTS}"
+          grep -Fq './usr/share/applications/agy-connect-url-handler.desktop' <<<"${DEB_CONTENTS}"
 
           python3 - "${RPM_FILE}" <<'PY'
           import sys
