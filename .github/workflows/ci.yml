@@ -47,6 +47,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install system liblua5.2 for Redis Lua parity tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends liblua5.2-0
+
       - name: Install Python test dependencies
         run: python3 -m pip install --upgrade pip pyyaml -r client/loopback_helper/requirements.txt
 

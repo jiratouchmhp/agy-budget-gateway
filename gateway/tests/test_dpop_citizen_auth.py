@@ -73,6 +73,16 @@ def _compute_ath(token: str) -> str:
     return _b64url(hashlib.sha256(token.encode("utf-8")).digest())
 
 
+def _resp_bytes(resp: Any) -> bytes:
+    """Read raw response bytes across both Starlette/FastAPI Response (.body) and test stubs (.content)."""
+    raw = getattr(resp, "body", None)
+    if raw is None:
+        raw = getattr(resp, "content", b"")
+    if isinstance(raw, (bytes, bytearray)):
+        return bytes(raw)
+    return str(raw).encode("utf-8")
+
+
 class FakeAsyncRedis:
     """In-memory async Redis double supporting GET, SET NX EX, HGET, HGETALL, Lua stubs."""
 
@@ -816,7 +826,7 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(bin_resp.status_code, 200)
         self.assertEqual(bin_resp.media_type, "application/octet-stream")
-        self.assertEqual(bin_resp.content, b"\x7fELFbinary")
+        self.assertEqual(_resp_bytes(bin_resp), b"\x7fELFbinary")
         self.assertEqual(
             fake_http.calls[-1]["url"],
             "https://control-plane.internal/api/v1/setup/binary/darwin/arm64",
@@ -985,7 +995,7 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
         manifest_resp = await manifest_handler(_FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/manifest"))
         self.assertEqual(manifest_resp.status_code, 200)
         self.assertEqual(manifest_resp.media_type, "application/json")
-        self.assertEqual(json.loads(manifest_resp.content.decode("utf-8"))["version"], "1.0.0")
+        self.assertEqual(json.loads(_resp_bytes(manifest_resp).decode("utf-8"))["version"], "1.0.0")
         self.assertEqual(fake_client.calls[-1]["url"], "https://control-plane.internal/api/v1/setup/manifest")
         self.assertEqual(fake_client.calls[-1]["headers"].get("X-AGY-Broker-Relay"), "true")
 
@@ -1027,7 +1037,7 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
         resp_403 = await install_sh_handler(_FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/install.sh"))
         self.assertEqual(resp_403.status_code, 403)
         self.assertEqual(resp_403.media_type, "application/json")
-        body_403 = json.loads(resp_403.content.decode("utf-8"))
+        body_403 = json.loads(_resp_bytes(resp_403).decode("utf-8"))
         self.assertEqual(body_403["code"], "PIPE_TO_SHELL_DISABLED")
 
         # 6. Propagate upstream 404 JSON body & status code intact on streaming package route
@@ -1036,7 +1046,7 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
             _FakeRequest(method="GET", url="https://gw.example.com/agy-broker/setup/package/missing-pkg"),
         )
         self.assertEqual(resp_404.status_code, 404)
-        self.assertEqual(json.loads(resp_404.content.decode("utf-8"))["code"], "PACKAGE_NOT_FOUND")
+        self.assertEqual(json.loads(_resp_bytes(resp_404).decode("utf-8"))["code"], "PACKAGE_NOT_FOUND")
         self.assertTrue(fake_client.responses[-1].closed)
 
         # 7. Reject oversized binary download cleanly (502) and close upstream stream
