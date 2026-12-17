@@ -35,6 +35,45 @@ export const IdpSyncModeSchema = z.enum([
   'standalone_local',
 ]);
 
+export const AccountLinkingPolicySchema = z.enum(['verified_email', 'strict_per_source']);
+
+export const MultiIdpConflictPolicySchema = z.enum([
+  'source_priority',
+  'highest_privilege',
+  'manual_review',
+]);
+
+export const CrossSourceOffboardPolicySchema = z.enum([
+  'primary_authoritative',
+  'all_sources_absent',
+]);
+
+export const IdpLiveTestStatusSchema = z.enum(['passed', 'warning', 'failed']);
+
+export const IdpLiveTestSeveritySchema = z.enum(['critical', 'warning', 'info']);
+
+export const IdpLiveTestCheckStatusSchema = z.enum(['pass', 'warn', 'fail', 'skipped']);
+
+export const IdpOverallStatusSchema = z.enum([
+  'connected',
+  'action_required',
+  'not_configured',
+  'local_mode',
+]);
+
+export const UserIdentityLinkStatusSchema = z.enum(['active', 'unlinked', 'disabled_in_idp']);
+
+export const IdpSyncPlannedActionTypeSchema = z.enum([
+  'create',
+  'update',
+  'offboard',
+  'reactivate',
+  'skip_admin_suspended',
+  'link_identity',
+  'unlink_secondary_identity',
+  'conflict_flagged',
+]);
+
 export const SeedModeSchema = z.enum(['bootstrap', 'demo', 'none']);
 
 export const UserRoleSchema = z.enum([
@@ -295,6 +334,41 @@ const OptionalNullableSafeHttpsUrlSchema = z
   ])
   .transform((val) => (val === '' ? null : val));
 
+const OptionalNullableSourceIdSchema = z
+  .union([z.literal(''), z.null(), z.string().trim().min(1).max(64)])
+  .transform((val) => (val === '' ? null : val));
+
+const NormalizedDomainSchema = z
+  .string()
+  .trim()
+  .transform((v) => v.toLowerCase().replace(/^@+/, ''))
+  .refine(
+    (v) =>
+      v.length >= 3 &&
+      v.length <= 128 &&
+      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(v),
+    'Must be a valid domain name (e.g. corp.example.com)',
+  );
+
+const OptionalQueryBooleanSchema = z
+  .union([
+    z.boolean(),
+    z
+      .string()
+      .trim()
+      .refine(
+        (v) => v === '' || ['true', 'false', '1', '0'].includes(v.toLowerCase()),
+        'Must be a boolean ("true" or "false")',
+      ),
+  ])
+  .transform((val): boolean | undefined => {
+    if (typeof val === 'boolean') return val;
+    const lower = val.toLowerCase();
+    if (lower === '') return undefined;
+    return lower === 'true' || lower === '1';
+  })
+  .optional();
+
 // ---------------------------------------------------------------------------
 // (a) Organizational Hierarchy CRUD Schemas
 // ---------------------------------------------------------------------------
@@ -345,6 +419,9 @@ export const UserSchema = z.object({
   status: UserStatusSchema,
   statusSource: UserStatusSourceSchema.optional().default('idp'),
   citizenIdHash: z.string().nullable().optional(),
+  authoritativeSourceId: z.string().nullable().optional(),
+  identityConflict: z.boolean().optional(),
+  identityConflictDetail: z.string().nullable().optional(),
   lastIdpSyncAt: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -411,6 +488,9 @@ export const CreateUserInputSchema = z.object({
   idpProvider: IdpProviderSchema.default('entra_id'),
   idpSubject: z.string().trim().min(1).max(200).optional(),
   citizenIdHash: z.string().trim().max(128).nullable().optional(),
+  authoritativeSourceId: OptionalNullableSourceIdSchema.optional(),
+  identityConflict: z.boolean().optional(),
+  identityConflictDetail: z.string().trim().max(500).nullable().optional(),
   monthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   dailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
 });
@@ -423,6 +503,9 @@ export const UpdateUserInputSchema = z.object({
   status: UserStatusSchema.optional(),
   statusSource: UserStatusSourceSchema.optional(),
   citizenIdHash: z.string().trim().max(128).nullable().optional(),
+  authoritativeSourceId: OptionalNullableSourceIdSchema.optional(),
+  identityConflict: z.boolean().optional(),
+  identityConflictDetail: z.string().trim().max(500).nullable().optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -536,12 +619,25 @@ export const PaginatedUsersQuerySchema = z.object({
   role: UserRoleSchema.optional(),
   userStatus: UserStatusSchema.optional(),
   budgetStatus: BudgetStatusSchema.optional(),
+  idpProvider: z
+    .union([z.literal(''), IdpProviderSchema])
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+  sourceId: z
+    .string()
+    .trim()
+    .max(64)
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+  hasConflict: OptionalQueryBooleanSchema,
   sortBy: z
     .enum(['spend_desc', 'utilization_desc', 'requests_desc', 'name_asc'])
     .default('spend_desc'),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(25),
 });
+
+export const UsersQuerySchema = PaginatedUsersQuerySchema;
 
 export const UsageAnalyticsQuerySchema = z.object({
   scopeType: ScopeTypeSchema.optional(),
@@ -583,6 +679,9 @@ export const UserNodeSchema = UserSchema.omit({ status: true })
   .extend({
     userStatus: UserStatusSchema,
     activeKeyCount: z.number().int().min(0),
+    linkedIdentitiesCount: z.number().int().min(0).optional(),
+    linkedProviders: z.array(IdpProviderSchema).optional(),
+    authoritativeSourceName: z.string().nullable().optional(),
   });
 
 export const TeamNodeSchema = TeamSchema.merge(ScopeBudgetMetricsSchema).extend({
@@ -886,6 +985,12 @@ export const IdpConfigSchema = z.object({
   lastSyncMode: z.string().nullable().optional().default(null),
   lastSyncGroupsDiscovered: z.number().int().min(0).nullable().optional().default(null),
   lastOffboardSkippedReason: z.string().nullable().optional().default(null),
+  lastLiveTestAt: z.string().nullable().optional().default(null),
+  lastLiveTestStatus: IdpLiveTestStatusSchema.nullable().optional().default(null),
+  lastLiveTestSummary: z.string().nullable().optional().default(null),
+  accountLinkingPolicy: AccountLinkingPolicySchema.optional().default('verified_email'),
+  multiIdpConflictPolicy: MultiIdpConflictPolicySchema.optional().default('source_priority'),
+  crossSourceOffboardPolicy: CrossSourceOffboardPolicySchema.optional().default('primary_authoritative'),
   autoOffboardEnabled: z.boolean(),
   updatedAt: z.string(),
 });
@@ -909,7 +1014,173 @@ export const UpdateIdpConfigInputSchema = z.object({
   allowLocalSelfRegistration: z.boolean().optional(),
   bootstrapAdminRetired: z.boolean().optional(),
   syncIntervalMinutes: z.number().int().min(5).max(1440).optional(),
+  lastLiveTestAt: OptionalNullableIsoDatetimeSchema.optional(),
+  lastLiveTestStatus: IdpLiveTestStatusSchema.nullable().optional(),
+  lastLiveTestSummary: z.string().trim().max(500).nullable().optional(),
+  accountLinkingPolicy: AccountLinkingPolicySchema.optional(),
+  multiIdpConflictPolicy: MultiIdpConflictPolicySchema.optional(),
+  crossSourceOffboardPolicy: CrossSourceOffboardPolicySchema.optional(),
   autoOffboardEnabled: z.boolean().optional(),
+});
+
+export const UpdateMultiIdpPoliciesInputSchema = z.object({
+  accountLinkingPolicy: AccountLinkingPolicySchema.optional(),
+  multiIdpConflictPolicy: MultiIdpConflictPolicySchema.optional(),
+  crossSourceOffboardPolicy: CrossSourceOffboardPolicySchema.optional(),
+});
+
+export const IdpSourceConfigSchema = z.object({
+  sourceId: z.string().min(1),
+  name: z.string().min(1),
+  provider: IdpProviderSchema,
+  enabled: z.boolean(),
+  isPrimary: z.boolean(),
+  priority: z.number().int().min(1).max(1000),
+  allowedDomains: z.array(z.string()).default([]),
+  entraTenantId: z.string().default(''),
+  entraClientId: z.string().default(''),
+  entraIssuerUrl: z.string().default(''),
+  gcpClientId: z.string().default(''),
+  gcpDomain: z.string().default(''),
+  gcpCustomerId: z.string().default(''),
+  oidcIssuerUrl: z.string().default(''),
+  oidcClientId: z.string().default(''),
+  oidcGroupsClaim: z.string().default('groups'),
+  oidcScopes: z.string().default(''),
+  oidcAcrValues: z.string().default(''),
+  oidcCitizenIdClaim: z.string().default(''),
+  allowLocalSelfRegistration: z.boolean().default(false),
+  unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
+  defaultTeamId: z.string().nullable().default(null),
+  syncIntervalMinutes: z.number().int().min(1).max(1440).default(15),
+  autoOffboardEnabled: z.boolean().default(false),
+  lastLiveTestAt: z.string().nullable().default(null),
+  lastLiveTestStatus: IdpLiveTestStatusSchema.nullable().default(null),
+  lastLiveTestSummary: z.string().nullable().default(null),
+  lastSyncAt: z.string().nullable().default(null),
+  lastSyncMode: z.string().nullable().default(null),
+  lastSyncGroupsDiscovered: z.number().int().min(0).nullable().default(null),
+  lastOffboardSkippedReason: z.string().nullable().default(null),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const CreateIdpSourceInputSchema = z.object({
+  sourceId: SlugIdSchema.optional(),
+  name: z.string().trim().min(2).max(120),
+  provider: IdpProviderSchema,
+  enabled: z.boolean().default(true),
+  isPrimary: z.boolean().default(false),
+  priority: z.number().int().min(1).max(1000).default(100),
+  allowedDomains: z
+    .array(NormalizedDomainSchema)
+    .max(50)
+    .transform((arr) => Array.from(new Set(arr)))
+    .default([]),
+  entraTenantId: z.string().trim().max(128).default(''),
+  entraClientId: z.string().trim().max(128).default(''),
+  entraIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.default(''),
+  gcpClientId: z.string().trim().max(256).default(''),
+  gcpDomain: z.string().trim().max(128).default(''),
+  gcpCustomerId: z.string().trim().max(64).default(''),
+  oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.default(''),
+  oidcClientId: z.string().trim().max(256).default(''),
+  oidcGroupsClaim: z.string().trim().min(1).max(64).default('groups'),
+  oidcScopes: z.string().trim().max(512).default(''),
+  oidcAcrValues: z.string().trim().max(256).default(''),
+  oidcCitizenIdClaim: z.string().trim().max(64).default(''),
+  allowLocalSelfRegistration: z.boolean().default(false),
+  unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
+  defaultTeamId: OptionalNullableTeamIdSchema.optional().default(null),
+  syncIntervalMinutes: z.number().int().min(5).max(1440).default(15),
+  autoOffboardEnabled: z.boolean().default(false),
+});
+
+export const UpdateIdpSourceInputSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  provider: IdpProviderSchema.optional(),
+  enabled: z.boolean().optional(),
+  isPrimary: z.boolean().optional(),
+  priority: z.number().int().min(1).max(1000).optional(),
+  allowedDomains: z
+    .array(NormalizedDomainSchema)
+    .max(50)
+    .transform((arr) => Array.from(new Set(arr)))
+    .optional(),
+  entraTenantId: z.string().trim().max(128).optional(),
+  entraClientId: z.string().trim().max(128).optional(),
+  entraIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  gcpClientId: z.string().trim().max(256).optional(),
+  gcpDomain: z.string().trim().max(128).optional(),
+  gcpCustomerId: z.string().trim().max(64).optional(),
+  oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  oidcClientId: z.string().trim().max(256).optional(),
+  oidcGroupsClaim: z.string().trim().min(1).max(64).optional(),
+  oidcScopes: z.string().trim().max(512).optional(),
+  oidcAcrValues: z.string().trim().max(256).optional(),
+  oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  allowLocalSelfRegistration: z.boolean().optional(),
+  unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  defaultTeamId: OptionalNullableTeamIdSchema.optional(),
+  syncIntervalMinutes: z.number().int().min(5).max(1440).optional(),
+  autoOffboardEnabled: z.boolean().optional(),
+  lastLiveTestAt: OptionalNullableIsoDatetimeSchema.optional(),
+  lastLiveTestStatus: IdpLiveTestStatusSchema.nullable().optional(),
+  lastLiveTestSummary: z.string().trim().max(500).nullable().optional(),
+});
+
+export const UserIdentityLinkSchema = z.object({
+  identityId: z.string().min(1),
+  userId: z.string().min(1),
+  sourceId: z.string().nullable(),
+  sourceName: z.string().nullable().optional(),
+  idpProvider: IdpProviderSchema,
+  idpSubject: z.string().min(1),
+  externalEmail: z.string().email(),
+  emailVerified: z.boolean(),
+  isAuthoritative: z.boolean(),
+  status: UserIdentityLinkStatusSchema,
+  lastGroups: z.array(z.string()),
+  lastSeenAt: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const ResolveIdentityConflictInputSchema = z.object({
+  authoritativeSourceId: z.string().trim().min(1).max(64),
+  roleOverride: UserRoleSchema.optional(),
+  teamIdOverride: z
+    .union([z.literal(''), z.string().trim().min(1).max(64)])
+    .transform((v) => (v === '' ? undefined : v))
+    .optional(),
+  note: z.string().trim().max(500).optional(),
+});
+
+export const IdpSyncPlannedActionSchema = z.object({
+  email: z.string(),
+  action: IdpSyncPlannedActionTypeSchema,
+  fromTeam: z.string().nullable(),
+  toTeam: z.string().nullable(),
+  fromRole: UserRoleSchema.nullable(),
+  toRole: UserRoleSchema.nullable(),
+  reason: z.string(),
+  sourceId: z.string().nullable().optional(),
+  sourceName: z.string().nullable().optional(),
+});
+
+export const IdpSyncPerSourceResultSchema = z.object({
+  sourceId: z.string().min(1),
+  sourceName: z.string().min(1),
+  provider: IdpProviderSchema,
+  syncMode: IdpSyncModeSchema,
+  groupsDiscovered: z.number().int().min(0),
+  usersCreated: z.number().int().min(0),
+  usersUpdated: z.number().int().min(0),
+  usersOffboarded: z.number().int().min(0),
+  identitiesLinked: z.number().int().min(0),
+  secondaryIdentitiesUnlinked: z.number().int().min(0),
+  conflictsFlagged: z.number().int().min(0),
+  warning: z.string().nullable(),
 });
 
 export const IdpSyncResultSchema = z.object({
@@ -924,10 +1195,24 @@ export const IdpSyncResultSchema = z.object({
   keysRevoked: z.number().int().min(0),
   warning: z.string().nullable(),
   actionRequired: z.string().nullable(),
+  dryRun: z.boolean().optional(),
+  truncated: z.boolean().optional(),
+  offboardSkippedReason: z.string().nullable().optional(),
+  plannedCreates: z.number().int().min(0).optional(),
+  plannedUpdates: z.number().int().min(0).optional(),
+  plannedOffboards: z.number().int().min(0).optional(),
+  sourceId: z.string().nullable().optional(),
+  sourceName: z.string().nullable().optional(),
+  identitiesLinked: z.number().int().min(0).optional(),
+  secondaryIdentitiesUnlinked: z.number().int().min(0).optional(),
+  conflictsFlagged: z.number().int().min(0).optional(),
+  perSourceResults: z.array(IdpSyncPerSourceResultSchema).optional(),
+  plannedActions: z.array(IdpSyncPlannedActionSchema).optional(),
 });
 
 export const IdpGroupMappingSchema = z.object({
   mappingId: z.string().min(1),
+  sourceId: z.string().nullable().optional(),
   idpProvider: IdpProviderSchema,
   idpGroupId: z.string().min(1),
   idpGroupName: z.string().min(1),
@@ -942,6 +1227,7 @@ export const IdpGroupMappingSchema = z.object({
 });
 
 export const CreateIdpGroupMappingInputSchema = z.object({
+  sourceId: OptionalNullableSourceIdSchema.optional(),
   idpProvider: IdpProviderSchema,
   idpGroupId: z.string().trim().min(2).max(200),
   idpGroupName: z.string().trim().min(2).max(150),
@@ -953,11 +1239,218 @@ export const CreateIdpGroupMappingInputSchema = z.object({
 });
 
 export const UpdateIdpGroupMappingInputSchema = z.object({
+  sourceId: OptionalNullableSourceIdSchema.optional(),
   idpGroupName: z.string().trim().min(2).max(150).optional(),
   buId: z.string().trim().min(1).optional(),
   teamId: z.string().trim().min(1).optional(),
   assignedRole: UserRoleSchema.optional(),
   priority: z.number().int().min(1).max(1000).optional(),
+});
+
+export const StagedIdpGroupMappingInputSchema = z.object({
+  mappingId: z.string().trim().min(1).max(128).optional(),
+  sourceId: OptionalNullableSourceIdSchema.optional(),
+  idpProvider: IdpProviderSchema.optional(),
+  idpGroupId: z.string().trim().min(1).max(200),
+  idpGroupName: z.string().trim().max(150).optional(),
+  orgId: z.string().trim().min(1).optional(),
+  buId: z.string().trim().min(1).optional(),
+  teamId: z.string().trim().min(1),
+  assignedRole: UserRoleSchema.default('developer'),
+  priority: z.number().int().min(1).max(1000).default(100),
+});
+
+export const IdpLiveTestCheckSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  severity: IdpLiveTestSeveritySchema,
+  status: IdpLiveTestCheckStatusSchema,
+  latencyMs: z.number().min(0).optional(),
+  detail: z.string(),
+  remediation: z.string().nullable().optional(),
+  metadata: z
+    .record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.null()]))
+    .optional(),
+});
+
+export const IdpTestUserResolutionPreviewSchema = z.object({
+  email: z.string(),
+  matchedGroups: z.array(z.string()),
+  resolvedMappingId: z.string().nullable(),
+  resolvedBuName: z.string().nullable(),
+  resolvedTeamName: z.string().nullable(),
+  resolvedRole: UserRoleSchema.nullable(),
+  outcome: z.enum(['mapped', 'jit_default_team', 'denied']),
+  reason: z.string(),
+});
+
+export const OnboardingTestIdpResponseSchema = z.object({
+  ok: z.boolean(),
+  provider: IdpProviderSchema,
+  sourceId: z.string().nullable().optional(),
+  issuer: z.string().optional(),
+  jwksUri: z.string().optional(),
+  message: z.string(),
+  discoveredGroups: z.array(DiscoveredIdpGroupSchema).optional(),
+  directorySyncMode: IdpSyncModeSchema.optional(),
+  directorySyncMessage: z.string().optional(),
+  controlPlaneServiceAccountEmail: z.string().nullable().optional(),
+  overallStatus: IdpLiveTestStatusSchema.optional(),
+  canApply: z.boolean().optional(),
+  testedAt: z.string().optional(),
+  totalLatencyMs: z.number().min(0).optional(),
+  checks: z.array(IdpLiveTestCheckSchema).optional(),
+  userPreview: IdpTestUserResolutionPreviewSchema.nullable().optional(),
+});
+
+export const IdpLiveTestResponseSchema = OnboardingTestIdpResponseSchema.extend({
+  overallStatus: IdpLiveTestStatusSchema,
+  canApply: z.boolean(),
+  testedAt: z.string(),
+  totalLatencyMs: z.number().min(0),
+  checks: z.array(IdpLiveTestCheckSchema),
+  userPreview: IdpTestUserResolutionPreviewSchema.nullable(),
+});
+
+export const IdpSourceStatusItemSchema = z.object({
+  sourceId: z.string().min(1),
+  name: z.string().min(1),
+  provider: IdpProviderSchema,
+  enabled: z.boolean(),
+  isPrimary: z.boolean(),
+  priority: z.number().int().min(1).max(1000),
+  allowedDomains: z.array(z.string()),
+  tenantOrDomain: z.string(),
+  overallStatus: IdpOverallStatusSchema,
+  statusHeadline: z.string(),
+  remediation: z.string().nullable(),
+  mappedGroupsCount: z.number().int().min(0),
+  linkedUsersCount: z.number().int().min(0),
+  lastLiveTestAt: z.string().nullable(),
+  lastLiveTestStatus: IdpLiveTestStatusSchema.nullable(),
+  lastLiveTestSummary: z.string().nullable(),
+  lastSyncAt: z.string().nullable(),
+  lastSyncMode: z.string().nullable(),
+  lastSyncGroupsDiscovered: z.number().int().min(0).nullable(),
+  lastOffboardSkippedReason: z.string().nullable(),
+  autoOffboardEnabled: z.boolean(),
+  syncIntervalMinutes: z.number().int().min(1).max(1440),
+  unmappedUserPolicy: UnmappedUserPolicySchema,
+});
+
+export const IdpStatusSummarySchema = z.object({
+  overallStatus: IdpOverallStatusSchema,
+  statusHeadline: z.string(),
+  statusDetail: z.string(),
+  remediation: z.string().nullable(),
+  authMode: AuthModeSchema,
+  deploymentProfile: DeploymentProfileSchema,
+  activeProvider: IdpProviderSchema,
+  primarySourceId: z.string().nullable(),
+  tenantOrDomain: z.string(),
+  ssoReady: z.boolean(),
+  adminSsoVerified: z.boolean(),
+  lastVerifiedAdminSsoAt: z.string().nullable(),
+  lastVerifiedAdminSsoEmail: z.string().nullable(),
+  bootstrapAdminRetired: z.boolean(),
+  oidcRedirectUri: z.string(),
+  controlPlaneServiceAccountEmail: z.string().nullable(),
+  sources: z.array(IdpSourceStatusItemSchema),
+  enabledSourceCount: z.number().int().min(0),
+  multiIdpPolicies: z.object({
+    accountLinkingPolicy: AccountLinkingPolicySchema,
+    multiIdpConflictPolicy: MultiIdpConflictPolicySchema,
+    crossSourceOffboardPolicy: CrossSourceOffboardPolicySchema,
+  }),
+  directorySync: z.object({
+    mode: z.string().nullable(),
+    lastSyncAt: z.string().nullable(),
+    groupsDiscovered: z.number().int().min(0),
+    mappedGroupsCount: z.number().int().min(0),
+    activeUsersCount: z.number().int().min(0),
+    offboardedUsersCount: z.number().int().min(0),
+    multiSourceUsersCount: z.number().int().min(0),
+    identityConflictCount: z.number().int().min(0),
+    autoOffboardEnabled: z.boolean(),
+    syncIntervalMinutes: z.number().int().min(1).max(1440),
+    lastOffboardSkippedReason: z.string().nullable(),
+  }),
+  lastLiveTest: z.object({
+    testedAt: z.string().nullable(),
+    status: IdpLiveTestStatusSchema.nullable(),
+    summary: z.string().nullable(),
+  }),
+  partnerFederation: z.object({
+    totalCount: z.number().int().min(0),
+    enabledCount: z.number().int().min(0),
+  }),
+});
+
+export const IdpTestConnectionInputSchema = z.object({
+  sourceId: OptionalNullableSourceIdSchema.optional(),
+  provider: IdpProviderSchema.optional(),
+  entraTenantId: z.string().trim().max(128).optional(),
+  entraClientId: z.string().trim().max(128).optional(),
+  entraIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  gcpClientId: z.string().trim().max(256).optional(),
+  gcpDomain: z.string().trim().max(128).optional(),
+  gcpCustomerId: z.string().trim().max(64).optional(),
+  oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
+  oidcClientId: z.string().trim().max(256).optional(),
+  oidcGroupsClaim: z.string().trim().min(1).max(64).optional(),
+  oidcScopes: z.string().trim().max(512).optional(),
+  oidcAcrValues: z.string().trim().max(256).optional(),
+  oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  allowLocalSelfRegistration: z.boolean().optional(),
+  autoOffboardEnabled: z.boolean().optional(),
+  syncIntervalMinutes: z.number().int().min(5).max(1440).optional(),
+  allowedDomains: z
+    .array(NormalizedDomainSchema)
+    .max(50)
+    .transform((arr) => Array.from(new Set(arr)))
+    .optional(),
+  unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  defaultTeamId: OptionalNullableTeamIdSchema.optional(),
+  stagedMappings: z.array(StagedIdpGroupMappingInputSchema).max(200).optional(),
+  testUserEmail: z
+    .union([
+      z.literal(''),
+      z.null(),
+      z
+        .string()
+        .trim()
+        .email()
+        .transform((v) => v.toLowerCase()),
+    ])
+    .transform((v) => (v === '' || v === null ? undefined : v))
+    .optional(),
+  sampleGroups: z
+    .array(z.string().trim().max(200))
+    .max(200)
+    .transform((arr) => arr.filter((g) => g.length > 0))
+    .optional(),
+  persistStatus: z.boolean().optional(),
+});
+
+export const IdpSyncCandidateConfigSchema = UpdateIdpConfigInputSchema.extend({
+  provider: IdpProviderSchema.optional(),
+  name: z.string().trim().min(1).max(120).optional(),
+  enabled: z.boolean().optional(),
+  isPrimary: z.boolean().optional(),
+  priority: z.number().int().min(1).max(1000).optional(),
+  allowedDomains: z
+    .array(NormalizedDomainSchema)
+    .max(50)
+    .transform((arr) => Array.from(new Set(arr)))
+    .optional(),
+});
+
+export const IdpSyncCandidateBodySchema = z.object({
+  dryRun: z.boolean().optional(),
+  forceOffboard: z.boolean().optional(),
+  sourceId: OptionalNullableSourceIdSchema.optional(),
+  candidateConfig: IdpSyncCandidateConfigSchema.optional(),
+  candidateMappings: z.array(StagedIdpGroupMappingInputSchema).max(200).optional(),
 });
 
 export const IssuedKeySchema = z.object({
@@ -1406,6 +1899,14 @@ export const BootstrapConfigSchema = z.object({
   initialAdmins: z.array(BootstrapInitialAdminSchema).default([]),
 });
 
+export const EnabledOidcSourceSummarySchema = z.object({
+  sourceId: z.string().min(1),
+  name: z.string().min(1),
+  provider: IdpProviderSchema,
+  isPrimary: z.boolean(),
+  allowedDomains: z.array(z.string()),
+});
+
 export const OpsCapabilitiesSchema = z.object({
   authMode: AuthModeSchema,
   seedMode: SeedModeSchema,
@@ -1450,6 +1951,7 @@ export const OpsCapabilitiesSchema = z.object({
   displayCurrency: DisplayCurrencySchema.optional().default('USD'),
   exchangeRateToUsd: z.number().positive().max(100_000).optional().default(1),
   deployedPromptAuditRetentionDays: z.number().int().min(1).max(3650).optional(),
+  enabledOidcSources: z.array(EnabledOidcSourceSummarySchema).optional(),
 });
 
 export const MdmConfigProfileSchema = z.enum(['mtls', 'phase1', 'phase2', 'direct_paygo']);
@@ -1511,6 +2013,7 @@ export const AuthLoginInputSchema = z.object({
 });
 
 export const OnboardingTestIdpInputSchema = z.object({
+  sourceId: OptionalNullableSourceIdSchema.optional(),
   provider: IdpProviderSchema,
   entraTenantId: z.string().trim().max(128).optional(),
   entraClientId: z.string().trim().max(128).optional(),
@@ -1520,6 +2023,36 @@ export const OnboardingTestIdpInputSchema = z.object({
   gcpClientId: z.string().trim().max(256).optional(),
   oidcIssuerUrl: OptionalSafeHttpsIssuerUrlSchema.optional(),
   oidcClientId: z.string().trim().max(256).optional(),
+  oidcGroupsClaim: z.string().trim().min(1).max(64).optional(),
+  oidcScopes: z.string().trim().max(512).optional(),
+  oidcAcrValues: z.string().trim().max(256).optional(),
+  oidcCitizenIdClaim: z.string().trim().max(64).optional(),
+  allowedDomains: z
+    .array(NormalizedDomainSchema)
+    .max(50)
+    .transform((arr) => Array.from(new Set(arr)))
+    .optional(),
+  unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  defaultTeamId: OptionalNullableTeamIdSchema.optional(),
+  stagedMappings: z.array(StagedIdpGroupMappingInputSchema).max(200).optional(),
+  testUserEmail: z
+    .union([
+      z.literal(''),
+      z.null(),
+      z
+        .string()
+        .trim()
+        .email()
+        .transform((v) => v.toLowerCase()),
+    ])
+    .transform((v) => (v === '' || v === null ? undefined : v))
+    .optional(),
+  sampleGroups: z
+    .array(z.string().trim().max(200))
+    .max(200)
+    .transform((arr) => arr.filter((g) => g.length > 0))
+    .optional(),
+  persistStatus: z.boolean().optional(),
 });
 
 export const OnboardingSaveIdpInputSchema = z.object({
@@ -1958,6 +2491,51 @@ export const UpdatePartnerFederationInputSchema = z.object({
   defaultMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   defaultDailyUsdLimit: z.number().min(0).max(100_000).optional(),
   maxParallelRequests: z.number().int().min(1).max(1000).optional(),
+});
+
+export const PartnerTestConnectionInputSchema = z
+  .object({
+    partnerId: SlugIdSchema.optional(),
+    issuer: z.string().trim().min(2).max(512),
+    audience: z.string().trim().min(1).max(256),
+    verificationMethod: PartnerVerificationMethodSchema,
+    jwksUrl: OptionalNullableSafeHttpsUrlSchema.optional().default(null),
+    publicKeyPem: OptionalNullablePemSchema.optional().default(null),
+    secretEnvVar: OptionalNullableSecretEnvVarSchema.optional().default(null),
+  })
+  .superRefine((val, ctx) => {
+    if (val.verificationMethod === 'jwks_url' && !val.jwksUrl) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['jwksUrl'],
+        message: 'jwksUrl is required when verificationMethod is jwks_url',
+      });
+    }
+    if (val.verificationMethod === 'public_key_pem' && !val.publicKeyPem) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['publicKeyPem'],
+        message: 'publicKeyPem is required when verificationMethod is public_key_pem',
+      });
+    }
+    if (val.verificationMethod === 'hmac_secret' && !val.secretEnvVar) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['secretEnvVar'],
+        message: 'secretEnvVar is required when verificationMethod is hmac_secret',
+      });
+    }
+  });
+
+export const PartnerLiveTestResponseSchema = z.object({
+  ok: z.boolean(),
+  verificationMethod: PartnerVerificationMethodSchema,
+  latencyMs: z.number().min(0),
+  message: z.string(),
+  keyCount: z.number().int().min(0).optional(),
+  keyIds: z.array(z.string()).optional(),
+  algorithmHint: z.string().optional(),
+  remediation: z.string().nullable().optional(),
 });
 
 export const PartnerHandoffInputSchema = z.object({

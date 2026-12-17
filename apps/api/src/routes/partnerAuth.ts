@@ -11,6 +11,7 @@ import {
   CreatePartnerFederationInputSchema,
   DEFAULT_DOWNGRADE_MAP,
   PartnerHandoffInputSchema,
+  PartnerTestConnectionInputSchema,
   UpdatePartnerFederationInputSchema,
   isSafeHttpsIssuerUrl,
   type PartnerFederationConfig,
@@ -21,6 +22,7 @@ import {
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
 import { BrokerCryptoError, generateOpaqueToken } from '../services/brokerCrypto.js';
+import { runPartnerLiveConnectionTest } from '../services/idpLiveTest.js';
 import { buildSessionCookieHeader, createSessionToken } from '../services/sessionAuth.js';
 import {
   buildEnrollmentDeepLinks,
@@ -624,6 +626,12 @@ export function registerPartnerAuthRoutes(app: FastifyInstance, services: AppSer
   app.get('/api/v1/identity/partners', async () => {
     const partners = await services.repo.listPartnerConfigs();
     return { partners };
+  });
+
+  app.post('/api/v1/identity/partners/test', async (req, reply) => {
+    const input = parseOrReply(PartnerTestConnectionInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+    return runPartnerLiveConnectionTest(input, services);
   });
 
   app.post('/api/v1/identity/partners', async (req, reply) => {

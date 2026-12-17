@@ -11,9 +11,7 @@ import {
   OnboardingTestBillingInputSchema,
   OnboardingTestIdpInputSchema,
   TenantConfigImportInputSchema,
-  isSafeHttpsIssuerUrl,
   type BudgetPolicy,
-  type IdpConfig,
   type OnboardingHierarchySummary,
   type OnboardingStatusResponse,
   type OnboardingTestBillingResponse,
@@ -25,7 +23,8 @@ import {
   type TenantConfigImportResult,
   type User,
 } from '@agy/shared';
-import { isExternalIdpProvider, isStandaloneIdpProvider } from '../config.js';
+import { isExternalIdpProvider } from '../config.js';
+import { runIdpLiveConnectionTest } from '../services/idpLiveTest.js';
 import { hashPassword } from '../services/sessionAuth.js';
 import {
   getAuthenticatedUser,
@@ -194,8 +193,6 @@ async function buildHierarchySummary(services: AppServices): Promise<OnboardingH
 }
 
 export function registerOnboardingRoutes(app: FastifyInstance, services: AppServices): void {
-  const getFetch = () => services.oidcFetchImpl ?? fetch;
-
   // Status: non-admins receive minimal { completed }; org_admin receives full wizard state
   app.get('/api/v1/onboarding/status', async (req) => {
     const onboardingState = await services.repo.getOnboardingState();
@@ -228,127 +225,51 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
     return response;
   });
 
-  // Step 1 Test: Live OIDC Discovery (with SSRF guard) + Real IdP Group Discovery
+  // Step 1 Test: Delegates to runIdpLiveConnectionTest for full live check breakdown (100% backward-compatible with OnboardingTestIdpResponse)
   app.post('/api/v1/onboarding/test-idp', async (req, reply) => {
     if (!assertOrgAdmin(req, reply)) return;
-    const input = parseOrReply(OnboardingTestIdpInputSchema, req.body, reply);
+    const input = parseOrReply(OnboardingTestIdpInputSchema, req.body ?? {}, reply);
     if (!input) return;
 
-    if (isStandaloneIdpProvider(input.provider)) {
-      const ok = services.sessionSecret.length >= 16;
-      const response: OnboardingTestIdpResponse = {
-        ok,
-        provider: input.provider,
-        message: ok
-          ? 'Standalone local signed session authentication is configured and healthy.'
-          : 'SESSION_SECRET is missing or shorter than 16 characters.',
-        discoveredGroups: [],
-        directorySyncMode: 'standalone_local',
-        directorySyncMessage:
-          'Standalone local mode manages users directly in PostgreSQL without an external IdP directory.',
-        controlPlaneServiceAccountEmail: null,
-      };
-      return response;
-    }
+    const liveResult = await runIdpLiveConnectionTest(input, services, req);
 
-    let issuer = '';
-    if (input.provider === 'gcp_cloud_identity') {
-      issuer = 'https://accounts.google.com';
-    } else if (input.provider === 'generic_oidc') {
-      issuer = input.oidcIssuerUrl?.trim() || '';
-    } else {
-      issuer = input.entraIssuerUrl?.trim() || '';
-      if (!issuer && input.entraTenantId?.trim()) {
-        issuer = `https://login.microsoftonline.com/${encodeURIComponent(input.entraTenantId.trim())}/v2.0`;
+    // Under AUTH_MODE='gcp_identity' (without OIDC_ENFORCE), Cloud Run IAP handles Google browser
+    // authentication at the edge. If OIDC discovery returned a valid public HTTPS jwks_uri,
+    // treat direct JWKS fetch errors as a non-blocking warning so onboarding remains backward-compatible.
+    if (
+      services.config.authMode === 'gcp_identity' &&
+      !services.config.oidcEnforce &&
+      liveResult.provider === 'gcp_cloud_identity' &&
+      Boolean(liveResult.jwksUri) &&
+      liveResult.overallStatus === 'failed'
+    ) {
+      const otherCriticalFails = liveResult.checks.filter(
+        (c) => c.id !== 'jwks_keys' && c.severity === 'critical' && c.status === 'fail',
+      );
+      if (otherCriticalFails.length === 0) {
+        const adjustedChecks = liveResult.checks.map((c) =>
+          c.id === 'jwks_keys' && c.status === 'fail'
+            ? {
+                ...c,
+                severity: 'warning' as const,
+                status: 'warn' as const,
+                detail: `${c.detail} (Non-blocking under AUTH_MODE='gcp_identity': Cloud Run IAP handles Google browser authentication at the edge.)`,
+              }
+            : c,
+        );
+        const response: OnboardingTestIdpResponse = {
+          ...liveResult,
+          ok: true,
+          overallStatus: 'warning',
+          canApply: true,
+          message: `Verified live OIDC discovery (${liveResult.issuer ?? 'https://accounts.google.com'}) and Cloud Run IAP compatibility.`,
+          checks: adjustedChecks,
+        };
+        return response;
       }
     }
 
-    if (!issuer || !isSafeHttpsIssuerUrl(issuer)) {
-      return reply.code(400).send({
-        error:
-          'Provide a valid public HTTPS OIDC issuer URL (or Entra tenant ID). Private/metadata URLs are blocked.',
-        code: 'INVALID_ISSUER_URL',
-      });
-    }
-
-    const currentConfig = await services.repo.getIdpConfig();
-    const probeConfig: IdpConfig = {
-      ...currentConfig,
-      activeProvider: input.provider,
-      entraTenantId: input.entraTenantId ?? currentConfig.entraTenantId,
-      entraClientId: input.entraClientId ?? currentConfig.entraClientId,
-      entraIssuerUrl: input.entraIssuerUrl ?? currentConfig.entraIssuerUrl,
-      gcpDomain: input.gcpDomain ?? currentConfig.gcpDomain,
-      gcpCustomerId: input.gcpCustomerId ?? currentConfig.gcpCustomerId,
-      gcpClientId: input.gcpClientId ?? currentConfig.gcpClientId,
-      oidcIssuerUrl: input.oidcIssuerUrl ?? currentConfig.oidcIssuerUrl,
-      oidcClientId: input.oidcClientId ?? currentConfig.oidcClientId,
-    };
-
-    const discoveryUrl = `${issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`;
-    const fetchImpl = getFetch();
-
-    // Run OIDC discovery + live IdP group discovery in parallel
-    const [discoveryResult, groupDiscovery] = await Promise.all([
-      (async (): Promise<{
-        ok: boolean;
-        issuer: string;
-        jwksUri?: string;
-        message: string;
-      }> => {
-        try {
-          const res = await fetchImpl(discoveryUrl, {
-            method: 'GET',
-            signal: AbortSignal.timeout(5_000),
-          });
-          if (!res.ok) {
-            return {
-              ok: false,
-              issuer,
-              message: `OIDC discovery endpoint returned HTTP ${res.status} (${discoveryUrl}).`,
-            };
-          }
-          const doc = (await res.json()) as { issuer?: string; jwks_uri?: string };
-          if (!doc.jwks_uri || !isSafeHttpsIssuerUrl(doc.jwks_uri)) {
-            return {
-              ok: false,
-              issuer: doc.issuer || issuer,
-              message: 'OIDC discovery document is missing a valid HTTPS jwks_uri.',
-            };
-          }
-          return {
-            ok: true,
-            issuer: doc.issuer || issuer,
-            jwksUri: doc.jwks_uri,
-            message: `Verified live OIDC discovery and JWKS endpoint (${doc.jwks_uri}).`,
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            issuer,
-            message: `OIDC discovery request failed: ${err instanceof Error ? err.message : 'network error'}`,
-          };
-        }
-      })(),
-      services.idpDirectorySync.discoverGroups(probeConfig),
-    ]);
-
-    const directorySyncMessage =
-      groupDiscovery.syncMode === 'directory_api_live'
-        ? `Live directory connected: discovered ${groupDiscovery.groups.length} group(s).`
-        : [groupDiscovery.warning, groupDiscovery.actionRequired].filter(Boolean).join(' ');
-
-    const response: OnboardingTestIdpResponse = {
-      ok: discoveryResult.ok,
-      provider: input.provider,
-      issuer: discoveryResult.issuer,
-      ...(discoveryResult.jwksUri ? { jwksUri: discoveryResult.jwksUri } : {}),
-      message: discoveryResult.message,
-      discoveredGroups: groupDiscovery.groups,
-      directorySyncMode: groupDiscovery.syncMode,
-      directorySyncMessage,
-      controlPlaneServiceAccountEmail: groupDiscovery.serviceAccountEmail,
-    };
+    const response: OnboardingTestIdpResponse = liveResult;
     return response;
   });
 

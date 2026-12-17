@@ -5,6 +5,7 @@
  */
 
 import type {
+  AccountLinkingPolicy,
   AdminAuditEvent,
   AuthLoginInput,
   AuthMode,
@@ -21,12 +22,14 @@ import type {
   ChargebackReportResponse,
   CreateBUInput,
   CreateIdpGroupMappingInput,
+  CreateIdpSourceInput,
   CreateModelCatalogInput,
   CreateOrgInput,
   CreatePartnerFederationInput,
   CreateTeamInput,
   CreateTopUpInput,
   CreateUserInput,
+  CrossSourceOffboardPolicy,
   DecideTopUpInput,
   DiscoveredIdpGroup,
   DisplayCurrency,
@@ -43,9 +46,14 @@ import type {
   HierarchyTreeResponse,
   IdpConfig,
   IdpGroupMapping,
+  IdpLiveTestResponse,
   IdpProvider,
+  IdpSourceConfig,
+  IdpStatusSummary,
+  IdpSyncCandidateConfig,
   IdpSyncMode,
   IdpSyncResult,
+  IdpTestConnectionInput,
   IssueKeyInput,
   IssueKeyResponse,
   IssuedKey,
@@ -55,6 +63,7 @@ import type {
   ModelCatalogEntry,
   ModelLiveTestInput,
   ModelLiveTestResponse,
+  MultiIdpConflictPolicy,
   OnboardingCompleteInput,
   OnboardingHierarchySummary,
   OnboardingState,
@@ -74,6 +83,8 @@ import type {
   PartnerHandoffDownloads,
   PartnerHandoffInstallCommands,
   PartnerHandoffResponse,
+  PartnerLiveTestResponse,
+  PartnerTestConnectionInput,
   PortalMeResponse,
   PortalScopeSummary,
   PortalWhoAmIResponse,
@@ -92,6 +103,7 @@ import type {
   SetupManifestArtifact,
   SetupManifestResponse,
   SocAuditEvent,
+  StagedIdpGroupMappingInput,
   Team,
   TelemetrySourceId,
   TenantConfigExport,
@@ -121,6 +133,7 @@ import type {
   UpdateBUInput,
   UpdateIdpConfigInput,
   UpdateIdpGroupMappingInput,
+  UpdateIdpSourceInput,
   UpdateModelCatalogInput,
   UpdateOpsSettingsInput,
   UpdatePartnerFederationInput,
@@ -129,6 +142,7 @@ import type {
   UpsertBudgetPolicyInput,
   UsageTimeRange,
   User,
+  UserIdentityLink,
   UserRole,
   WorkstationOs,
 } from '@agy/shared';
@@ -683,6 +697,9 @@ export interface PaginatedUsersParams {
   role?: UserRole;
   userStatus?: UserStatus;
   budgetStatus?: BudgetStatus;
+  idpProvider?: IdpProvider;
+  sourceId?: string;
+  hasConflict?: boolean;
   sortBy?: 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
   page?: number;
   pageSize?: number;
@@ -699,6 +716,10 @@ export async function getPaginatedUsers(
     role: params?.role,
     userStatus: params?.userStatus,
     budgetStatus: params?.budgetStatus,
+    idpProvider: params?.idpProvider,
+    sourceId: params?.sourceId,
+    hasConflict:
+      params?.hasConflict === undefined ? undefined : params.hasConflict ? 'true' : 'false',
     sortBy: params?.sortBy,
     page: params?.page,
     pageSize: params?.pageSize,
@@ -716,6 +737,10 @@ export function buildUsersExportCsvUrl(params?: PaginatedUsersParams): string {
     role: params?.role,
     userStatus: params?.userStatus,
     budgetStatus: params?.budgetStatus,
+    idpProvider: params?.idpProvider,
+    sourceId: params?.sourceId,
+    hasConflict:
+      params?.hasConflict === undefined ? undefined : params.hasConflict ? 'true' : 'false',
     sortBy: params?.sortBy,
   });
   return `/api/v1/users/export.csv${qs}`;
@@ -980,6 +1005,66 @@ export async function updateIdpConfig(input: UpdateIdpConfigInput): Promise<IdpC
   });
 }
 
+export async function getIdpStatus(): Promise<IdpStatusSummary> {
+  return requestJson<IdpStatusSummary>('/api/v1/identity/status');
+}
+
+export async function testIdpConnection(
+  payload: IdpTestConnectionInput | Record<string, unknown>,
+): Promise<IdpLiveTestResponse> {
+  return requestJson<IdpLiveTestResponse>('/api/v1/identity/test-connection', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateMultiIdpPolicies(payload: {
+  accountLinkingPolicy: AccountLinkingPolicy;
+  multiIdpConflictPolicy: MultiIdpConflictPolicy;
+  crossSourceOffboardPolicy: CrossSourceOffboardPolicy;
+}): Promise<IdpConfig> {
+  return requestJson<IdpConfig>('/api/v1/identity/policies', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getIdpSources(): Promise<IdpSourceConfig[]> {
+  const data = await requestJson<{ sources?: IdpSourceConfig[] } | IdpSourceConfig[]>(
+    '/api/v1/identity/sources',
+  );
+  return unwrapArray<IdpSourceConfig>(data, ['sources', 'items', 'data']);
+}
+
+export async function createIdpSource(payload: CreateIdpSourceInput): Promise<IdpSourceConfig> {
+  return requestJson<IdpSourceConfig>('/api/v1/identity/sources', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateIdpSource(
+  sourceId: string,
+  payload: UpdateIdpSourceInput,
+): Promise<IdpSourceConfig> {
+  return requestJson<IdpSourceConfig>(
+    `/api/v1/identity/sources/${encodeURIComponent(sourceId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function deleteIdpSource(
+  sourceId: string,
+): Promise<{ deleted: boolean; sourceId: string }> {
+  return requestJson<{ deleted: boolean; sourceId: string }>(
+    `/api/v1/identity/sources/${encodeURIComponent(sourceId)}`,
+    { method: 'DELETE' },
+  );
+}
+
 export interface DiscoverIdentityGroupsResponse {
   provider: IdpProvider;
   syncMode: IdpSyncMode;
@@ -987,10 +1072,20 @@ export interface DiscoverIdentityGroupsResponse {
   warning: string | null;
   actionRequired: string | null;
   controlPlaneServiceAccountEmail: string | null;
+  sourceId?: string | null;
+  sourceName?: string | null;
 }
 
 export async function discoverIdentityGroups(): Promise<DiscoverIdentityGroupsResponse> {
   return requestJson<DiscoverIdentityGroupsResponse>('/api/v1/identity/discover-groups');
+}
+
+export async function discoverSourceGroups(
+  sourceId: string,
+): Promise<DiscoverIdentityGroupsResponse> {
+  return requestJson<DiscoverIdentityGroupsResponse>(
+    `/api/v1/identity/sources/${encodeURIComponent(sourceId)}/discover-groups`,
+  );
 }
 
 export async function runIdpSync(options?: {
@@ -1004,6 +1099,40 @@ export async function runIdpSync(options?: {
   return requestJson<IdpSyncResult>(`/api/v1/identity/sync${qs}`, {
     method: 'POST',
     body: JSON.stringify({}),
+  });
+}
+
+export async function syncIdpSource(
+  sourceId: string,
+  opts?: { dryRun?: boolean; forceOffboard?: boolean },
+): Promise<IdpSyncResult> {
+  const qs = toQueryString({
+    dryRun: opts?.dryRun ? 'true' : undefined,
+    forceOffboard: opts?.forceOffboard ? 'true' : undefined,
+  });
+  return requestJson<IdpSyncResult>(
+    `/api/v1/identity/sources/${encodeURIComponent(sourceId)}/sync${qs}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(opts?.dryRun !== undefined ? { dryRun: opts.dryRun } : {}),
+        ...(opts?.forceOffboard !== undefined ? { forceOffboard: opts.forceOffboard } : {}),
+      }),
+    },
+  );
+}
+
+export async function previewCandidateIdpSync(payload: {
+  sourceId?: string | null;
+  candidateConfig?: IdpSyncCandidateConfig | Record<string, unknown>;
+  candidateMappings?: Array<StagedIdpGroupMappingInput | Record<string, unknown>>;
+}): Promise<IdpSyncResult> {
+  return requestJson<IdpSyncResult>('/api/v1/identity/sync?dryRun=true', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...payload,
+      dryRun: true,
+    }),
   });
 }
 
@@ -1080,6 +1209,60 @@ export async function revokeUser(
       body: JSON.stringify(input ?? { reason: 'admin_manual_revocation', offboard: true }),
     },
   );
+}
+
+export interface UserIdentitiesResponse {
+  userId: string;
+  authoritativeSourceId: string | null;
+  identityConflict: boolean;
+  identityConflictDetail: string | null;
+  identities: UserIdentityLink[];
+}
+
+export async function getUserIdentities(userId: string): Promise<UserIdentitiesResponse> {
+  return requestJson<UserIdentitiesResponse>(
+    `/api/v1/identity/users/${encodeURIComponent(userId)}/identities`,
+  );
+}
+
+export async function unlinkUserIdentity(
+  userId: string,
+  identityId: string,
+): Promise<{ unlinked: boolean; identityId: string }> {
+  const res = await requestJson<{
+    unlinked?: boolean;
+    identityId?: string;
+    unlinkedIdentityId?: string;
+  }>(
+    `/api/v1/identity/users/${encodeURIComponent(userId)}/unlink-identity/${encodeURIComponent(identityId)}`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+  );
+  return {
+    unlinked: res.unlinked ?? true,
+    identityId: res.identityId ?? res.unlinkedIdentityId ?? identityId,
+  };
+}
+
+export async function resolveUserIdentityConflict(
+  userId: string,
+  payload: {
+    authoritativeSourceId: string;
+    roleOverride?: UserRole;
+    teamIdOverride?: string;
+    note?: string;
+  },
+): Promise<User> {
+  const res = await requestJson<{ user?: User } & User>(
+    `/api/v1/identity/users/${encodeURIComponent(userId)}/resolve-conflict`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+  return res.user ?? res;
 }
 
 // ---------------------------------------------------------------------------
@@ -2231,4 +2414,13 @@ export async function deletePartnerConfig(
       method: 'DELETE',
     },
   );
+}
+
+export async function testPartnerConnection(
+  payload: PartnerTestConnectionInput | Record<string, unknown>,
+): Promise<PartnerLiveTestResponse> {
+  return requestJson<PartnerLiveTestResponse>('/api/v1/identity/partners/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }

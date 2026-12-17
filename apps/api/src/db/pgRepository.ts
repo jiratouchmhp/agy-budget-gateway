@@ -5,6 +5,7 @@ import {
   DEFAULT_BUDGET_THRESHOLDS,
   DEFAULT_DOWNGRADE_MAP,
   computeActiveTopupUsd,
+  type AccountLinkingPolicy,
   type AdminAuditEvent,
   type AuthPhase,
   type BudgetAlertEvent,
@@ -13,11 +14,13 @@ import {
   type BusinessUnit,
   type CreateBUInput,
   type CreateIdpGroupMappingInput,
+  type CreateIdpSourceInput,
   type CreateModelCatalogInput,
   type CreateOrgInput,
   type CreatePartnerFederationInput,
   type CreateTeamInput,
   type CreateUserInput,
+  type CrossSourceOffboardPolicy,
   type DeploymentProfile,
   type DisplayCurrency,
   type EnforcementScope,
@@ -28,11 +31,14 @@ import {
   type HourlyDemandPoint,
   type IdpConfig,
   type IdpGroupMapping,
+  type IdpLiveTestStatus,
   type IdpProvider,
+  type IdpSourceConfig,
   type IssuedKey,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
   type ModelProvider,
+  type MultiIdpConflictPolicy,
   type OnboardingState,
   type OpsSettings,
   type Organization,
@@ -64,11 +70,14 @@ import {
   type UnmappedUserPolicy,
   type UpsertBudgetPolicyInput,
   type User,
+  type UserIdentityLink,
+  type UserIdentityLinkStatus,
   type UserRole,
   type UserStatus,
   type UserStatusSource,
 } from '@agy/shared';
 import {
+  defaultSourceNameForProvider,
   makeDefaultIdpConfig,
   makeDefaultOpsSettings,
   slugify,
@@ -90,12 +99,16 @@ import {
   type ModelSpendAggregateRow,
   type PartnerSsoCodeRecord,
   type RawRunawayBurstRow,
+  type RecordIdpLiveTestResultInput,
   type RotateDeviceRefreshTokenInput,
   type RunawayBurstThresholdOptions,
   type ScopeAggregate,
   type ScopeSpendRollup,
   type ToolUsageQueryFilter,
+  type UpdateIdpSourcePatch,
   type UpdateIdpSyncDiagnosticsInput,
+  type UpdateUserIdentityStatusPatch,
+  type UpsertUserIdentityInput,
   type UsageAnalyticsBucketRow,
   type UsageAnalyticsFilter,
 } from './repository.js';
@@ -192,6 +205,9 @@ function mapUserRow(r: PgRow): User {
     status: String(r.status) as UserStatus,
     statusSource: (String(r.status_source ?? 'idp') === 'admin' ? 'admin' : 'idp') as UserStatusSource,
     citizenIdHash: toNullStr(r.citizen_id_hash),
+    authoritativeSourceId: toNullStr(r.authoritative_source_id),
+    identityConflict: toBool(r.identity_conflict),
+    identityConflictDetail: toNullStr(r.identity_conflict_detail),
     lastIdpSyncAt: toIso(r.last_idp_sync_at),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
@@ -400,6 +416,55 @@ function mapOnboardingRow(r: PgRow): OnboardingState {
   };
 }
 
+function toIdpLiveTestStatus(raw: unknown): IdpLiveTestStatus | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw);
+  if (s === 'passed' || s === 'warning' || s === 'failed') {
+    return s;
+  }
+  return null;
+}
+
+function toAccountLinkingPolicy(raw: unknown): AccountLinkingPolicy {
+  return String(raw ?? '') === 'strict_per_source' ? 'strict_per_source' : 'verified_email';
+}
+
+function toMultiIdpConflictPolicy(raw: unknown): MultiIdpConflictPolicy {
+  const s = String(raw ?? '');
+  if (s === 'highest_privilege' || s === 'manual_review') {
+    return s;
+  }
+  return 'source_priority';
+}
+
+function toCrossSourceOffboardPolicy(raw: unknown): CrossSourceOffboardPolicy {
+  return String(raw ?? '') === 'all_sources_absent'
+    ? 'all_sources_absent'
+    : 'primary_authoritative';
+}
+
+function toUserIdentityLinkStatus(raw: unknown): UserIdentityLinkStatus {
+  const s = String(raw ?? '');
+  if (s === 'unlinked' || s === 'disabled_in_idp') {
+    return s;
+  }
+  return 'active';
+}
+
+function normalizeAllowedDomains(domains?: string[] | null): string[] {
+  if (!Array.isArray(domains)) return [];
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of domains) {
+    if (raw === null || raw === undefined) continue;
+    const clean = String(raw).trim().toLowerCase().replace(/^@+/, '');
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    normalized.push(clean);
+  }
+  return normalized;
+}
+
 function mapIdpConfigRow(r: PgRow): IdpConfig {
   const rawPolicy = String(r.unmapped_user_policy ?? 'deny');
   const unmappedUserPolicy: UnmappedUserPolicy =
@@ -435,7 +500,57 @@ function mapIdpConfigRow(r: PgRow): IdpConfig {
         ? null
         : Math.round(toNum(r.last_sync_groups_discovered)),
     lastOffboardSkippedReason: toNullStr(r.last_offboard_skipped_reason),
+    lastLiveTestAt: toNullIso(r.last_live_test_at),
+    lastLiveTestStatus: toIdpLiveTestStatus(r.last_live_test_status),
+    lastLiveTestSummary: toNullStr(r.last_live_test_summary),
+    accountLinkingPolicy: toAccountLinkingPolicy(r.account_linking_policy),
+    multiIdpConflictPolicy: toMultiIdpConflictPolicy(r.multi_idp_conflict_policy),
+    crossSourceOffboardPolicy: toCrossSourceOffboardPolicy(r.cross_source_offboard_policy),
     autoOffboardEnabled: toBool(r.auto_offboard_enabled),
+    updatedAt: toIso(r.updated_at),
+  };
+}
+
+function mapIdpSourceRow(r: PgRow): IdpSourceConfig {
+  const rawPolicy = String(r.unmapped_user_policy ?? 'deny');
+  const unmappedUserPolicy: UnmappedUserPolicy =
+    rawPolicy === 'jit_default_team' ? 'jit_default_team' : 'deny';
+  return {
+    sourceId: String(r.source_id),
+    name: String(r.name),
+    provider: String(r.provider) as IdpProvider,
+    enabled: toBool(r.enabled),
+    isPrimary: toBool(r.is_primary),
+    priority: Math.round(toNum(r.priority, 100)),
+    allowedDomains: normalizeAllowedDomains(parseJson<string[]>(r.allowed_domains_json, [])),
+    entraTenantId: String(r.entra_tenant_id ?? ''),
+    entraClientId: String(r.entra_client_id ?? ''),
+    entraIssuerUrl: String(r.entra_issuer_url ?? ''),
+    gcpClientId: String(r.gcp_client_id ?? ''),
+    gcpDomain: String(r.gcp_domain ?? ''),
+    gcpCustomerId: String(r.gcp_customer_id ?? ''),
+    oidcIssuerUrl: String(r.oidc_issuer_url ?? ''),
+    oidcClientId: String(r.oidc_client_id ?? ''),
+    oidcGroupsClaim: String(r.oidc_groups_claim ?? 'groups') || 'groups',
+    oidcScopes: String(r.oidc_scopes ?? ''),
+    oidcAcrValues: String(r.oidc_acr_values ?? ''),
+    oidcCitizenIdClaim: String(r.oidc_citizen_id_claim ?? ''),
+    allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
+    unmappedUserPolicy,
+    defaultTeamId: toNullStr(r.default_team_id),
+    syncIntervalMinutes: Math.round(toNum(r.sync_interval_minutes, 15)),
+    autoOffboardEnabled: toBool(r.auto_offboard_enabled),
+    lastLiveTestAt: toNullIso(r.last_live_test_at),
+    lastLiveTestStatus: toIdpLiveTestStatus(r.last_live_test_status),
+    lastLiveTestSummary: toNullStr(r.last_live_test_summary),
+    lastSyncAt: toNullIso(r.last_sync_at),
+    lastSyncMode: toNullStr(r.last_sync_mode),
+    lastSyncGroupsDiscovered:
+      r.last_sync_groups_discovered === null || r.last_sync_groups_discovered === undefined
+        ? null
+        : Math.round(toNum(r.last_sync_groups_discovered)),
+    lastOffboardSkippedReason: toNullStr(r.last_offboard_skipped_reason),
+    createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
   };
 }
@@ -443,6 +558,7 @@ function mapIdpConfigRow(r: PgRow): IdpConfig {
 function mapMappingRow(r: PgRow): IdpGroupMapping {
   return {
     mappingId: String(r.mapping_id),
+    sourceId: toNullStr(r.source_id),
     idpProvider: String(r.idp_provider) as IdpProvider,
     idpGroupId: String(r.idp_group_id),
     idpGroupName: String(r.idp_group_name ?? ''),
@@ -454,6 +570,36 @@ function mapMappingRow(r: PgRow): IdpGroupMapping {
     assignedRole: String(r.assigned_role) as UserRole,
     priority: toNum(r.priority, 100),
     createdAt: r.created_at ? toIso(r.created_at) : undefined,
+  };
+}
+
+function mapUserIdentityRow(r: PgRow): UserIdentityLink {
+  const rawGroups = parseJson<unknown[]>(r.last_groups_json, []);
+  const lastGroups = Array.isArray(rawGroups)
+    ? Array.from(
+        new Set(
+          rawGroups
+            .filter((g) => g !== null && g !== undefined)
+            .map((g) => String(g).trim())
+            .filter(Boolean),
+        ),
+      )
+    : [];
+  return {
+    identityId: String(r.identity_id),
+    userId: String(r.user_id),
+    sourceId: toNullStr(r.source_id),
+    sourceName: r.source_name !== undefined ? toNullStr(r.source_name) : null,
+    idpProvider: String(r.idp_provider) as IdpProvider,
+    idpSubject: String(r.idp_subject),
+    externalEmail: String(r.external_email),
+    emailVerified: toBool(r.email_verified),
+    isAuthoritative: toBool(r.is_authoritative),
+    status: toUserIdentityLinkStatus(r.status),
+    lastGroups,
+    lastSeenAt: toIso(r.last_seen_at),
+    createdAt: toIso(r.created_at),
+    updatedAt: toIso(r.updated_at),
   };
 }
 
@@ -912,27 +1058,33 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE teams ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 
       CREATE TABLE IF NOT EXISTS users (
-        user_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-        idp_provider      TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
-        idp_subject       TEXT NOT NULL,
-        email             TEXT NOT NULL UNIQUE,
-        display_name      TEXT,
-        password_hash     TEXT,
-        citizen_id_hash   TEXT,
-        org_id            TEXT NOT NULL REFERENCES organizations(org_id),
-        bu_id             TEXT NOT NULL REFERENCES business_units(bu_id),
-        team_id           TEXT NOT NULL REFERENCES teams(team_id),
-        role              TEXT NOT NULL DEFAULT 'developer',
-        status            TEXT NOT NULL DEFAULT 'active',
-        status_source     TEXT NOT NULL DEFAULT 'idp',
-        last_idp_sync_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        user_id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        idp_provider             TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        idp_subject              TEXT NOT NULL,
+        email                    TEXT NOT NULL UNIQUE,
+        display_name             TEXT,
+        password_hash            TEXT,
+        citizen_id_hash          TEXT,
+        authoritative_source_id  TEXT,
+        identity_conflict        BOOLEAN NOT NULL DEFAULT FALSE,
+        identity_conflict_detail TEXT,
+        org_id                   TEXT NOT NULL REFERENCES organizations(org_id),
+        bu_id                    TEXT NOT NULL REFERENCES business_units(bu_id),
+        team_id                  TEXT NOT NULL REFERENCES teams(team_id),
+        role                     TEXT NOT NULL DEFAULT 'developer',
+        status                   TEXT NOT NULL DEFAULT 'active',
+        status_source            TEXT NOT NULL DEFAULT 'idp',
+        last_idp_sync_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        created_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at               TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (idp_provider, idp_subject)
       );
       ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS citizen_id_hash TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS status_source TEXT NOT NULL DEFAULT 'idp';
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS authoritative_source_id TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS identity_conflict BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS identity_conflict_detail TEXT;
       CREATE UNIQUE INDEX IF NOT EXISTS idx_pg_users_citizen_id_hash
         ON users (citizen_id_hash)
         WHERE citizen_id_hash IS NOT NULL AND citizen_id_hash <> '';
@@ -977,6 +1129,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         last_sync_mode                 TEXT,
         last_sync_groups_discovered    INT,
         last_offboard_skipped_reason   TEXT,
+        last_live_test_at              TIMESTAMPTZ,
+        last_live_test_status          TEXT CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed')),
+        last_live_test_summary         TEXT,
+        account_linking_policy         TEXT NOT NULL DEFAULT 'verified_email' CHECK (account_linking_policy IN ('verified_email', 'strict_per_source')),
+        multi_idp_conflict_policy      TEXT NOT NULL DEFAULT 'source_priority' CHECK (multi_idp_conflict_policy IN ('source_priority', 'highest_privilege', 'manual_review')),
+        cross_source_offboard_policy   TEXT NOT NULL DEFAULT 'primary_authoritative' CHECK (cross_source_offboard_policy IN ('primary_authoritative', 'all_sources_absent')),
         auto_offboard_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
         updated_at                     TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
@@ -996,6 +1154,12 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_mode TEXT;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_sync_groups_discovered INT;
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_offboard_skipped_reason TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_live_test_at TIMESTAMPTZ;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_live_test_status TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS last_live_test_summary TEXT;
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS account_linking_policy TEXT NOT NULL DEFAULT 'verified_email';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS multi_idp_conflict_policy TEXT NOT NULL DEFAULT 'source_priority';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS cross_source_offboard_policy TEXT NOT NULL DEFAULT 'primary_authoritative';
       DO $$
       DECLARE c_name TEXT;
       BEGIN
@@ -1006,6 +1170,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
             AND (
               pg_get_constraintdef(oid) LIKE '%active_provider%'
               OR pg_get_constraintdef(oid) LIKE '%unmapped_user_policy%'
+              OR pg_get_constraintdef(oid) LIKE '%last_live_test_status%'
+              OR pg_get_constraintdef(oid) LIKE '%account_linking_policy%'
+              OR pg_get_constraintdef(oid) LIKE '%multi_idp_conflict_policy%'
+              OR pg_get_constraintdef(oid) LIKE '%cross_source_offboard_policy%'
             )
         LOOP
           EXECUTE format('ALTER TABLE idp_config DROP CONSTRAINT IF EXISTS %I', c_name);
@@ -1015,9 +1183,54 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         CHECK (active_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve'));
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_unmapped_user_policy_check
         CHECK (unmapped_user_policy IN ('deny', 'jit_default_team'));
+      ALTER TABLE idp_config ADD CONSTRAINT idp_config_last_live_test_status_check
+        CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed'));
+      ALTER TABLE idp_config ADD CONSTRAINT idp_config_account_linking_policy_check
+        CHECK (account_linking_policy IN ('verified_email', 'strict_per_source'));
+      ALTER TABLE idp_config ADD CONSTRAINT idp_config_multi_idp_conflict_policy_check
+        CHECK (multi_idp_conflict_policy IN ('source_priority', 'highest_privilege', 'manual_review'));
+      ALTER TABLE idp_config ADD CONSTRAINT idp_config_cross_source_offboard_policy_check
+        CHECK (cross_source_offboard_policy IN ('primary_authoritative', 'all_sources_absent'));
+
+      CREATE TABLE IF NOT EXISTS idp_sources (
+        source_id                     TEXT PRIMARY KEY,
+        name                          TEXT NOT NULL,
+        provider                      TEXT NOT NULL CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        enabled                       BOOLEAN NOT NULL DEFAULT TRUE,
+        is_primary                    BOOLEAN NOT NULL DEFAULT FALSE,
+        priority                      INT NOT NULL DEFAULT 100,
+        allowed_domains_json          JSONB NOT NULL DEFAULT '[]'::jsonb,
+        entra_tenant_id               TEXT NOT NULL DEFAULT '',
+        entra_client_id               TEXT NOT NULL DEFAULT '',
+        entra_issuer_url              TEXT NOT NULL DEFAULT '',
+        gcp_client_id                 TEXT NOT NULL DEFAULT '',
+        gcp_domain                    TEXT NOT NULL DEFAULT '',
+        gcp_customer_id               TEXT NOT NULL DEFAULT '',
+        oidc_issuer_url               TEXT NOT NULL DEFAULT '',
+        oidc_client_id                TEXT NOT NULL DEFAULT '',
+        oidc_groups_claim             TEXT NOT NULL DEFAULT 'groups',
+        oidc_scopes                   TEXT NOT NULL DEFAULT '',
+        oidc_acr_values               TEXT NOT NULL DEFAULT '',
+        oidc_citizen_id_claim         TEXT NOT NULL DEFAULT '',
+        allow_local_self_registration BOOLEAN NOT NULL DEFAULT FALSE,
+        unmapped_user_policy          TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
+        default_team_id               TEXT,
+        sync_interval_minutes         INT NOT NULL DEFAULT 15,
+        auto_offboard_enabled         BOOLEAN NOT NULL DEFAULT FALSE,
+        last_live_test_at             TIMESTAMPTZ,
+        last_live_test_status         TEXT CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed')),
+        last_live_test_summary        TEXT,
+        last_sync_at                  TIMESTAMPTZ,
+        last_sync_mode                TEXT,
+        last_sync_groups_discovered   INT,
+        last_offboard_skipped_reason  TEXT,
+        created_at                    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at                    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
 
       CREATE TABLE IF NOT EXISTS idp_group_mappings (
         mapping_id      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        source_id       TEXT,
         idp_provider    TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
         idp_group_id    TEXT NOT NULL,
         idp_group_name  TEXT,
@@ -1029,6 +1242,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE (idp_provider, idp_group_id)
       );
+      ALTER TABLE idp_group_mappings ADD COLUMN IF NOT EXISTS source_id TEXT;
       ALTER TABLE idp_group_mappings ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
       DO $$
       DECLARE c_name TEXT;
@@ -1044,6 +1258,23 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       END $$;
       ALTER TABLE idp_group_mappings ADD CONSTRAINT idp_group_mappings_idp_provider_check
         CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve'));
+
+      CREATE TABLE IF NOT EXISTS user_identities (
+        identity_id      TEXT PRIMARY KEY,
+        user_id          UUID NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+        source_id        TEXT,
+        idp_provider     TEXT NOT NULL CHECK (idp_provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+        idp_subject      TEXT NOT NULL,
+        external_email   TEXT NOT NULL,
+        email_verified   BOOLEAN NOT NULL DEFAULT TRUE,
+        is_authoritative BOOLEAN NOT NULL DEFAULT FALSE,
+        status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'unlinked', 'disabled_in_idp')),
+        last_groups_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        last_seen_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (idp_provider, idp_subject)
+      );
 
       CREATE TABLE IF NOT EXISTS budget_policies (
         policy_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1434,12 +1665,80 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_expires ON broker_enrollments (expires_at);
       CREATE INDEX IF NOT EXISTS idx_pg_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
       CREATE INDEX IF NOT EXISTS idx_pg_partner_sso_codes_expires ON partner_sso_codes (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pg_idp_sources_order ON idp_sources (is_primary DESC, priority ASC, created_at ASC);
+      CREATE INDEX IF NOT EXISTS idx_pg_idp_group_mappings_source ON idp_group_mappings (source_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_user_identities_user ON user_identities (user_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_user_identities_source ON user_identities (source_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_user_identities_email ON user_identities (LOWER(external_email));
     `;
       const lockClient = this.bootstrapLockClient.getStore();
       if (lockClient) {
         await lockClient.query(ddl);
       } else {
         await this.pool.query(ddl);
+      }
+
+      // Backfill primary `idp_sources` row from existing `idp_config` if `idp_sources` is empty
+      const sourceCountRes = await this.query('SELECT COUNT(*)::int AS cnt FROM idp_sources');
+      if (toNum(sourceCountRes.rows[0]?.cnt, 0) === 0) {
+        const cfgRes = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
+        if (cfgRes.rows[0]) {
+          await this.syncPrimaryIdpSourceFromConfig(mapIdpConfigRow(cfgRes.rows[0]));
+        }
+      }
+
+      // Backfill default primary `user_identities` rows for existing `users` (idempotent)
+      const usersMissingIdentityRes = await this.query(
+        `SELECT u.user_id, u.idp_provider, u.idp_subject, u.email,
+                u.authoritative_source_id, u.last_idp_sync_at, u.created_at, u.updated_at
+         FROM users u
+         LEFT JOIN user_identities ui
+           ON ui.idp_provider = u.idp_provider AND ui.idp_subject = u.idp_subject
+         WHERE ui.identity_id IS NULL`,
+      );
+      if (usersMissingIdentityRes.rows.length > 0) {
+        const nowIso = new Date().toISOString();
+        const defaultSourceCache = new Map<IdpProvider, string | null>();
+        for (const u of usersMissingIdentityRes.rows) {
+          const provider = String(u.idp_provider) as IdpProvider;
+          let resolvedSourceId = toNullStr(u.authoritative_source_id);
+          if (!resolvedSourceId) {
+            if (!defaultSourceCache.has(provider)) {
+              defaultSourceCache.set(provider, await this.findDefaultSourceIdForProvider(provider));
+            }
+            resolvedSourceId = defaultSourceCache.get(provider) ?? null;
+          }
+          const createdAt = toNullIso(u.created_at) ?? nowIso;
+          const updatedAt = toNullIso(u.updated_at) ?? createdAt;
+          const lastSeenAt = toNullIso(u.last_idp_sync_at) ?? updatedAt;
+          await this.query(
+            `INSERT INTO user_identities (
+               identity_id, user_id, source_id, idp_provider, idp_subject,
+               external_email, email_verified, is_authoritative, status,
+               last_groups_json, last_seen_at, created_at, updated_at
+             ) VALUES (
+               $1, $2::uuid, $3, $4, $5,
+               $6, $7, $8, $9,
+               $10::jsonb, $11::timestamptz, $12::timestamptz, $13::timestamptz
+             )
+             ON CONFLICT (idp_provider, idp_subject) DO NOTHING`,
+            [
+              crypto.randomUUID(),
+              String(u.user_id),
+              resolvedSourceId,
+              provider,
+              String(u.idp_subject),
+              String(u.email).toLowerCase(),
+              true,
+              true,
+              'active',
+              '[]',
+              lastSeenAt,
+              createdAt,
+              updatedAt,
+            ],
+          );
+        }
       }
     });
   }
@@ -1471,6 +1770,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           enrolled_devices,
           issued_keys,
           budget_policies,
+          user_identities,
           idp_group_mappings,
           users,
           teams,
@@ -1478,6 +1778,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           organizations,
           onboarding_state,
           ops_settings,
+          idp_sources,
           idp_config,
           model_catalog
         CASCADE
@@ -1687,7 +1988,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       'SELECT * FROM users WHERE idp_provider = $1 AND idp_subject = $2',
       [provider, subject],
     );
-    return res.rows[0] ? mapUserRow(res.rows[0]) : null;
+    if (res.rows[0]) return mapUserRow(res.rows[0]);
+    const linkedRes = await this.query(
+      `SELECT u.*
+       FROM user_identities ui
+       JOIN users u ON u.user_id = ui.user_id
+       WHERE ui.idp_provider = $1 AND ui.idp_subject = $2 AND ui.status = 'active'
+       LIMIT 1`,
+      [provider, subject],
+    );
+    return linkedRes.rows[0] ? mapUserRow(linkedRes.rows[0]) : null;
   }
 
   public async getUserByCitizenIdHash(citizenIdHash: string): Promise<User | null> {
@@ -1700,34 +2010,80 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   public async createUser(
     input: CreateUserInput & { userId?: string; lastIdpSyncAt?: string },
   ): Promise<User> {
-    const userId = input.userId ?? crypto.randomUUID();
-    const provider: IdpProvider = input.idpProvider ?? 'entra_id';
-    const subject = input.idpSubject?.trim() || `${provider}:${crypto.randomUUID()}`;
-    const citizenIdHash = input.citizenIdHash?.trim() || null;
-    const statusSource: UserStatusSource = input.statusSource ?? 'idp';
-    const res = await this.query(
-      `INSERT INTO users (
-         user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
-         org_id, bu_id, team_id, role, status, status_source, last_idp_sync_at
-       ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, COALESCE($13::timestamptz, NOW()))
-       RETURNING *`,
-      [
-        userId,
-        provider,
-        subject,
-        input.email.toLowerCase(),
-        input.displayName,
-        citizenIdHash,
-        input.orgId,
-        input.buId,
-        input.teamId,
-        input.role ?? 'developer',
-        input.status ?? 'active',
-        statusSource,
-        input.lastIdpSyncAt ?? null,
-      ],
-    );
-    return mapUserRow(res.rows[0]);
+    return this.withTransaction(async () => {
+      const now = new Date().toISOString();
+      const userId = input.userId ?? crypto.randomUUID();
+      const provider: IdpProvider = input.idpProvider ?? 'entra_id';
+      const subject = input.idpSubject?.trim() || `${provider}:${crypto.randomUUID()}`;
+      const normalizedEmail = input.email.toLowerCase();
+      const citizenIdHash = input.citizenIdHash?.trim() || null;
+      const authoritativeSourceId = input.authoritativeSourceId?.trim() || null;
+      const identityConflict = Boolean(input.identityConflict);
+      const identityConflictDetail = input.identityConflictDetail?.trim() || null;
+      const statusSource: UserStatusSource = input.statusSource ?? 'idp';
+      const lastIdpSyncAt = input.lastIdpSyncAt ?? now;
+      const res = await this.query(
+        `INSERT INTO users (
+           user_id, idp_provider, idp_subject, email, display_name, citizen_id_hash,
+           authoritative_source_id, identity_conflict, identity_conflict_detail,
+           org_id, bu_id, team_id, role, status, status_source, last_idp_sync_at
+         ) VALUES (
+           $1::uuid, $2, $3, $4, $5, $6,
+           $7, $8, $9,
+           $10, $11, $12, $13, $14, $15, $16::timestamptz
+         )
+         RETURNING *`,
+        [
+          userId,
+          provider,
+          subject,
+          normalizedEmail,
+          input.displayName,
+          citizenIdHash,
+          authoritativeSourceId,
+          identityConflict,
+          identityConflictDetail,
+          input.orgId,
+          input.buId,
+          input.teamId,
+          input.role ?? 'developer',
+          input.status ?? 'active',
+          statusSource,
+          lastIdpSyncAt,
+        ],
+      );
+      const created = mapUserRow(res.rows[0]);
+      const identitySourceId =
+        authoritativeSourceId ?? (await this.findDefaultSourceIdForProvider(provider));
+      await this.query(
+        `INSERT INTO user_identities (
+           identity_id, user_id, source_id, idp_provider, idp_subject,
+           external_email, email_verified, is_authoritative, status,
+           last_groups_json, last_seen_at, created_at, updated_at
+         ) VALUES (
+           $1, $2::uuid, $3, $4, $5,
+           $6, $7, $8, $9,
+           $10::jsonb, $11::timestamptz, $12::timestamptz, $13::timestamptz
+         )
+         ON CONFLICT (idp_provider, idp_subject) DO NOTHING`,
+        [
+          crypto.randomUUID(),
+          created.userId,
+          identitySourceId,
+          provider,
+          subject,
+          normalizedEmail,
+          true,
+          true,
+          'active',
+          '[]',
+          created.lastIdpSyncAt || lastIdpSyncAt,
+          created.createdAt || now,
+          created.updatedAt || now,
+        ],
+      );
+      return created;
+    });
   }
 
   public async updateUser(
@@ -1740,13 +2096,27 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       input.citizenIdHash !== undefined
         ? (input.citizenIdHash?.trim() || null)
         : (existing.citizenIdHash ?? null);
+    const nextAuthoritativeSourceId =
+      input.authoritativeSourceId !== undefined
+        ? (input.authoritativeSourceId?.trim() || null)
+        : (existing.authoritativeSourceId ?? null);
+    const nextIdentityConflict =
+      input.identityConflict !== undefined
+        ? Boolean(input.identityConflict)
+        : Boolean(existing.identityConflict);
+    const nextIdentityConflictDetail =
+      input.identityConflictDetail !== undefined
+        ? (input.identityConflictDetail?.trim() || null)
+        : (existing.identityConflictDetail ?? null);
     const nextStatusSource: UserStatusSource =
       input.statusSource ?? existing.statusSource ?? 'idp';
     const res = await this.query(
       `UPDATE users
        SET display_name = $1, bu_id = $2, team_id = $3, role = $4, status = $5,
-           status_source = $6, citizen_id_hash = $7, last_idp_sync_at = $8::timestamptz, updated_at = NOW()
-       WHERE user_id::text = $9 RETURNING *`,
+           status_source = $6, citizen_id_hash = $7, authoritative_source_id = $8,
+           identity_conflict = $9, identity_conflict_detail = $10,
+           last_idp_sync_at = $11::timestamptz, updated_at = NOW()
+       WHERE user_id::text = $12 RETURNING *`,
       [
         input.displayName ?? existing.displayName,
         input.buId ?? existing.buId,
@@ -1755,6 +2125,9 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.status ?? existing.status,
         nextStatusSource,
         nextCitizenIdHash,
+        nextAuthoritativeSourceId,
+        nextIdentityConflict,
+        nextIdentityConflictDetail,
         input.lastIdpSyncAt ?? existing.lastIdpSyncAt,
         userId,
       ],
@@ -2477,74 +2850,20 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return this.getTopUpRequest(requestId);
   }
 
-  // Identity Config & Mappings
-  public async hasIdpConfig(): Promise<boolean> {
-    const res = await this.query("SELECT 1 AS ok FROM idp_config WHERE id = 'default'");
-    return res.rows.length > 0;
+  // Identity Config, Multi-IdP Sources, Group Mappings & User Identities
+  private async findDefaultSourceIdForProvider(provider: IdpProvider): Promise<string | null> {
+    const res = await this.query(
+      `SELECT source_id
+       FROM idp_sources
+       WHERE provider = $1
+       ORDER BY is_primary DESC, priority ASC, created_at ASC
+       LIMIT 1`,
+      [provider],
+    );
+    return res.rows[0] ? toNullStr(res.rows[0].source_id) : null;
   }
 
-  public async getIdpConfig(): Promise<IdpConfig> {
-    const res = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
-    if (res.rows[0]) return mapIdpConfigRow(res.rows[0]);
-    return this.upsertIdpConfig(makeDefaultIdpConfig(new Date().toISOString()));
-  }
-
-  public async upsertIdpConfig(
-    input: UpdateIdpConfigInput & {
-      lastSyncAt?: string | null;
-      lastVerifiedAdminSsoAt?: string | null;
-      lastVerifiedAdminSsoEmail?: string | null;
-      lastSyncMode?: string | null;
-      lastSyncGroupsDiscovered?: number | null;
-      lastOffboardSkippedReason?: string | null;
-    },
-  ): Promise<IdpConfig> {
-    const resCur = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
-    const now = new Date().toISOString();
-    const current = resCur.rows[0] ? mapIdpConfigRow(resCur.rows[0]) : makeDefaultIdpConfig(now);
-    const next: IdpConfig = {
-      activeProvider: input.activeProvider ?? current.activeProvider,
-      entraTenantId: input.entraTenantId ?? current.entraTenantId,
-      entraClientId: input.entraClientId ?? current.entraClientId,
-      entraIssuerUrl: input.entraIssuerUrl ?? current.entraIssuerUrl,
-      gcpClientId: input.gcpClientId ?? current.gcpClientId,
-      gcpDomain: input.gcpDomain ?? current.gcpDomain,
-      gcpCustomerId: input.gcpCustomerId ?? current.gcpCustomerId,
-      oidcIssuerUrl: input.oidcIssuerUrl ?? current.oidcIssuerUrl,
-      oidcClientId: input.oidcClientId ?? current.oidcClientId,
-      oidcGroupsClaim: input.oidcGroupsClaim ?? current.oidcGroupsClaim,
-      oidcScopes: input.oidcScopes ?? current.oidcScopes ?? '',
-      oidcAcrValues: input.oidcAcrValues ?? current.oidcAcrValues ?? '',
-      oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? current.oidcCitizenIdClaim ?? '',
-      unmappedUserPolicy: input.unmappedUserPolicy ?? current.unmappedUserPolicy,
-      defaultTeamId:
-        input.defaultTeamId !== undefined ? input.defaultTeamId : current.defaultTeamId,
-      allowLocalSelfRegistration:
-        input.allowLocalSelfRegistration ?? current.allowLocalSelfRegistration,
-      bootstrapAdminRetired: input.bootstrapAdminRetired ?? current.bootstrapAdminRetired,
-      syncIntervalMinutes: input.syncIntervalMinutes ?? current.syncIntervalMinutes,
-      lastSyncAt: input.lastSyncAt !== undefined ? input.lastSyncAt : current.lastSyncAt,
-      lastVerifiedAdminSsoAt:
-        input.lastVerifiedAdminSsoAt !== undefined
-          ? input.lastVerifiedAdminSsoAt
-          : (current.lastVerifiedAdminSsoAt ?? null),
-      lastVerifiedAdminSsoEmail:
-        input.lastVerifiedAdminSsoEmail !== undefined
-          ? input.lastVerifiedAdminSsoEmail
-          : (current.lastVerifiedAdminSsoEmail ?? null),
-      lastSyncMode:
-        input.lastSyncMode !== undefined ? input.lastSyncMode : (current.lastSyncMode ?? null),
-      lastSyncGroupsDiscovered:
-        input.lastSyncGroupsDiscovered !== undefined
-          ? input.lastSyncGroupsDiscovered
-          : (current.lastSyncGroupsDiscovered ?? null),
-      lastOffboardSkippedReason:
-        input.lastOffboardSkippedReason !== undefined
-          ? input.lastOffboardSkippedReason
-          : (current.lastOffboardSkippedReason ?? null),
-      autoOffboardEnabled: input.autoOffboardEnabled ?? current.autoOffboardEnabled,
-      updatedAt: now,
-    };
+  private async writeIdpConfigRow(next: IdpConfig): Promise<IdpConfig> {
     const res = await this.query(
       `INSERT INTO idp_config (
          id, active_provider, entra_tenant_id, entra_client_id, entra_issuer_url,
@@ -2555,8 +2874,22 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          sync_interval_minutes, last_sync_at,
          last_verified_admin_sso_at, last_verified_admin_sso_email,
          last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
+         last_live_test_at, last_live_test_status, last_live_test_summary,
+         account_linking_policy, multi_idp_conflict_policy, cross_source_offboard_policy,
          auto_offboard_enabled, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::timestamptz, $20::timestamptz, $21, $22, $23, $24, $25, NOW())
+       ) VALUES (
+         'default', $1, $2, $3, $4,
+         $5, $6, $7, $8, $9,
+         $10, $11, $12, $13,
+         $14, $15,
+         $16, $17,
+         $18, $19::timestamptz,
+         $20::timestamptz, $21,
+         $22, $23, $24,
+         $25::timestamptz, $26, $27,
+         $28, $29, $30,
+         $31, $32::timestamptz
+       )
        ON CONFLICT (id) DO UPDATE SET
          active_provider = EXCLUDED.active_provider,
          entra_tenant_id = EXCLUDED.entra_tenant_id,
@@ -2582,8 +2915,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          last_sync_mode = EXCLUDED.last_sync_mode,
          last_sync_groups_discovered = EXCLUDED.last_sync_groups_discovered,
          last_offboard_skipped_reason = EXCLUDED.last_offboard_skipped_reason,
+         last_live_test_at = EXCLUDED.last_live_test_at,
+         last_live_test_status = EXCLUDED.last_live_test_status,
+         last_live_test_summary = EXCLUDED.last_live_test_summary,
+         account_linking_policy = EXCLUDED.account_linking_policy,
+         multi_idp_conflict_policy = EXCLUDED.multi_idp_conflict_policy,
+         cross_source_offboard_policy = EXCLUDED.cross_source_offboard_policy,
          auto_offboard_enabled = EXCLUDED.auto_offboard_enabled,
-         updated_at = NOW()
+         updated_at = EXCLUDED.updated_at
        RETURNING *`,
       [
         next.activeProvider,
@@ -2610,10 +2949,288 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.lastSyncMode ?? null,
         next.lastSyncGroupsDiscovered ?? null,
         next.lastOffboardSkippedReason ?? null,
+        next.lastLiveTestAt ?? null,
+        next.lastLiveTestStatus ?? null,
+        next.lastLiveTestSummary ?? null,
+        next.accountLinkingPolicy ?? 'verified_email',
+        next.multiIdpConflictPolicy ?? 'source_priority',
+        next.crossSourceOffboardPolicy ?? 'primary_authoritative',
         next.autoOffboardEnabled,
+        next.updatedAt,
       ],
     );
     return mapIdpConfigRow(res.rows[0]);
+  }
+
+  private async syncPrimaryIdpSourceFromConfig(cfg: IdpConfig): Promise<void> {
+    const now = cfg.updatedAt || new Date().toISOString();
+    const primaryRes = await this.query(
+      `SELECT * FROM idp_sources
+       WHERE is_primary = TRUE
+       ORDER BY priority ASC, created_at ASC
+       LIMIT 1`,
+    );
+    let primaryRow = primaryRes.rows[0];
+    if (!primaryRow) {
+      const fallbackRes = await this.query(
+        `SELECT * FROM idp_sources
+         ORDER BY priority ASC, created_at ASC
+         LIMIT 1`,
+      );
+      primaryRow = fallbackRes.rows[0];
+    }
+
+    if (!primaryRow) {
+      await this.query(
+        `INSERT INTO idp_sources (
+           source_id, name, provider, enabled, is_primary, priority,
+           allowed_domains_json, entra_tenant_id, entra_client_id, entra_issuer_url,
+           gcp_client_id, gcp_domain, gcp_customer_id,
+           oidc_issuer_url, oidc_client_id, oidc_groups_claim,
+           oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
+           allow_local_self_registration, unmapped_user_policy, default_team_id,
+           sync_interval_minutes, auto_offboard_enabled,
+           last_live_test_at, last_live_test_status, last_live_test_summary,
+           last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
+           created_at, updated_at
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6,
+           $7::jsonb, $8, $9, $10,
+           $11, $12, $13,
+           $14, $15, $16,
+           $17, $18, $19,
+           $20, $21, $22,
+           $23, $24,
+           $25::timestamptz, $26, $27,
+           $28::timestamptz, $29, $30, $31,
+           $32::timestamptz, $33::timestamptz
+         )
+         ON CONFLICT (source_id) DO NOTHING`,
+        [
+          'idp-primary',
+          defaultSourceNameForProvider(cfg.activeProvider),
+          cfg.activeProvider,
+          true,
+          true,
+          10,
+          '[]',
+          cfg.entraTenantId,
+          cfg.entraClientId,
+          cfg.entraIssuerUrl,
+          cfg.gcpClientId,
+          cfg.gcpDomain,
+          cfg.gcpCustomerId,
+          cfg.oidcIssuerUrl,
+          cfg.oidcClientId,
+          cfg.oidcGroupsClaim,
+          cfg.oidcScopes ?? '',
+          cfg.oidcAcrValues ?? '',
+          cfg.oidcCitizenIdClaim ?? '',
+          cfg.allowLocalSelfRegistration,
+          cfg.unmappedUserPolicy,
+          cfg.defaultTeamId,
+          cfg.syncIntervalMinutes,
+          cfg.autoOffboardEnabled,
+          cfg.lastLiveTestAt ?? null,
+          cfg.lastLiveTestStatus ?? null,
+          cfg.lastLiveTestSummary ?? null,
+          cfg.lastSyncAt ?? null,
+          cfg.lastSyncMode ?? null,
+          cfg.lastSyncGroupsDiscovered ?? null,
+          cfg.lastOffboardSkippedReason ?? null,
+          now,
+          now,
+        ],
+      );
+      return;
+    }
+
+    const existing = mapIdpSourceRow(primaryRow);
+    const nextName =
+      existing.provider !== cfg.activeProvider &&
+      existing.name === defaultSourceNameForProvider(existing.provider)
+        ? defaultSourceNameForProvider(cfg.activeProvider)
+        : existing.name;
+
+    await this.query(
+      `UPDATE idp_sources
+       SET name = $1, provider = $2, is_primary = TRUE,
+           entra_tenant_id = $3, entra_client_id = $4, entra_issuer_url = $5,
+           gcp_client_id = $6, gcp_domain = $7, gcp_customer_id = $8,
+           oidc_issuer_url = $9, oidc_client_id = $10, oidc_groups_claim = $11,
+           oidc_scopes = $12, oidc_acr_values = $13, oidc_citizen_id_claim = $14,
+           allow_local_self_registration = $15, unmapped_user_policy = $16, default_team_id = $17,
+           sync_interval_minutes = $18, auto_offboard_enabled = $19,
+           last_live_test_at = $20::timestamptz, last_live_test_status = $21, last_live_test_summary = $22,
+           last_sync_at = $23::timestamptz, last_sync_mode = $24, last_sync_groups_discovered = $25,
+           last_offboard_skipped_reason = $26, updated_at = $27::timestamptz
+       WHERE source_id = $28`,
+      [
+        nextName,
+        cfg.activeProvider,
+        cfg.entraTenantId,
+        cfg.entraClientId,
+        cfg.entraIssuerUrl,
+        cfg.gcpClientId,
+        cfg.gcpDomain,
+        cfg.gcpCustomerId,
+        cfg.oidcIssuerUrl,
+        cfg.oidcClientId,
+        cfg.oidcGroupsClaim,
+        cfg.oidcScopes ?? '',
+        cfg.oidcAcrValues ?? '',
+        cfg.oidcCitizenIdClaim ?? '',
+        cfg.allowLocalSelfRegistration,
+        cfg.unmappedUserPolicy,
+        cfg.defaultTeamId,
+        cfg.syncIntervalMinutes,
+        cfg.autoOffboardEnabled,
+        cfg.lastLiveTestAt ?? null,
+        cfg.lastLiveTestStatus ?? null,
+        cfg.lastLiveTestSummary ?? null,
+        cfg.lastSyncAt ?? null,
+        cfg.lastSyncMode ?? null,
+        cfg.lastSyncGroupsDiscovered ?? null,
+        cfg.lastOffboardSkippedReason ?? null,
+        now,
+        existing.sourceId,
+      ],
+    );
+  }
+
+  private async syncIdpConfigFromPrimarySource(source: IdpSourceConfig): Promise<void> {
+    const res = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
+    const now = source.updatedAt || new Date().toISOString();
+    const current = res.rows[0] ? mapIdpConfigRow(res.rows[0]) : makeDefaultIdpConfig(now);
+    const next: IdpConfig = {
+      activeProvider: source.provider,
+      entraTenantId: source.entraTenantId,
+      entraClientId: source.entraClientId,
+      entraIssuerUrl: source.entraIssuerUrl,
+      gcpClientId: source.gcpClientId,
+      gcpDomain: source.gcpDomain,
+      gcpCustomerId: source.gcpCustomerId,
+      oidcIssuerUrl: source.oidcIssuerUrl,
+      oidcClientId: source.oidcClientId,
+      oidcGroupsClaim: source.oidcGroupsClaim,
+      oidcScopes: source.oidcScopes,
+      oidcAcrValues: source.oidcAcrValues,
+      oidcCitizenIdClaim: source.oidcCitizenIdClaim,
+      unmappedUserPolicy: source.unmappedUserPolicy,
+      defaultTeamId: source.defaultTeamId,
+      allowLocalSelfRegistration: source.allowLocalSelfRegistration,
+      bootstrapAdminRetired: current.bootstrapAdminRetired,
+      syncIntervalMinutes: source.syncIntervalMinutes,
+      lastSyncAt: source.lastSyncAt,
+      lastVerifiedAdminSsoAt: current.lastVerifiedAdminSsoAt ?? null,
+      lastVerifiedAdminSsoEmail: current.lastVerifiedAdminSsoEmail ?? null,
+      lastSyncMode: source.lastSyncMode,
+      lastSyncGroupsDiscovered: source.lastSyncGroupsDiscovered,
+      lastOffboardSkippedReason: source.lastOffboardSkippedReason,
+      lastLiveTestAt: source.lastLiveTestAt,
+      lastLiveTestStatus: source.lastLiveTestStatus,
+      lastLiveTestSummary: source.lastLiveTestSummary,
+      accountLinkingPolicy: current.accountLinkingPolicy ?? 'verified_email',
+      multiIdpConflictPolicy: current.multiIdpConflictPolicy ?? 'source_priority',
+      crossSourceOffboardPolicy: current.crossSourceOffboardPolicy ?? 'primary_authoritative',
+      autoOffboardEnabled: source.autoOffboardEnabled,
+      updatedAt: now,
+    };
+    await this.writeIdpConfigRow(next);
+  }
+
+  public async hasIdpConfig(): Promise<boolean> {
+    const res = await this.query("SELECT 1 AS ok FROM idp_config WHERE id = 'default'");
+    return res.rows.length > 0;
+  }
+
+  public async getIdpConfig(): Promise<IdpConfig> {
+    const res = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
+    if (res.rows[0]) return mapIdpConfigRow(res.rows[0]);
+    return this.upsertIdpConfig(makeDefaultIdpConfig(new Date().toISOString()));
+  }
+
+  public async upsertIdpConfig(
+    input: UpdateIdpConfigInput & {
+      lastSyncAt?: string | null;
+      lastVerifiedAdminSsoAt?: string | null;
+      lastVerifiedAdminSsoEmail?: string | null;
+      lastSyncMode?: string | null;
+      lastSyncGroupsDiscovered?: number | null;
+      lastOffboardSkippedReason?: string | null;
+    },
+  ): Promise<IdpConfig> {
+    return this.withTransaction(async () => {
+      const resCur = await this.query("SELECT * FROM idp_config WHERE id = 'default'");
+      const now = new Date().toISOString();
+      const current = resCur.rows[0] ? mapIdpConfigRow(resCur.rows[0]) : makeDefaultIdpConfig(now);
+      const next: IdpConfig = {
+        activeProvider: input.activeProvider ?? current.activeProvider,
+        entraTenantId: input.entraTenantId ?? current.entraTenantId,
+        entraClientId: input.entraClientId ?? current.entraClientId,
+        entraIssuerUrl: input.entraIssuerUrl ?? current.entraIssuerUrl,
+        gcpClientId: input.gcpClientId ?? current.gcpClientId,
+        gcpDomain: input.gcpDomain ?? current.gcpDomain,
+        gcpCustomerId: input.gcpCustomerId ?? current.gcpCustomerId,
+        oidcIssuerUrl: input.oidcIssuerUrl ?? current.oidcIssuerUrl,
+        oidcClientId: input.oidcClientId ?? current.oidcClientId,
+        oidcGroupsClaim: input.oidcGroupsClaim ?? current.oidcGroupsClaim,
+        oidcScopes: input.oidcScopes ?? current.oidcScopes ?? '',
+        oidcAcrValues: input.oidcAcrValues ?? current.oidcAcrValues ?? '',
+        oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? current.oidcCitizenIdClaim ?? '',
+        unmappedUserPolicy: input.unmappedUserPolicy ?? current.unmappedUserPolicy,
+        defaultTeamId:
+          input.defaultTeamId !== undefined ? input.defaultTeamId : current.defaultTeamId,
+        allowLocalSelfRegistration:
+          input.allowLocalSelfRegistration ?? current.allowLocalSelfRegistration,
+        bootstrapAdminRetired: input.bootstrapAdminRetired ?? current.bootstrapAdminRetired,
+        syncIntervalMinutes: input.syncIntervalMinutes ?? current.syncIntervalMinutes,
+        lastSyncAt: input.lastSyncAt !== undefined ? input.lastSyncAt : current.lastSyncAt,
+        lastVerifiedAdminSsoAt:
+          input.lastVerifiedAdminSsoAt !== undefined
+            ? input.lastVerifiedAdminSsoAt
+            : (current.lastVerifiedAdminSsoAt ?? null),
+        lastVerifiedAdminSsoEmail:
+          input.lastVerifiedAdminSsoEmail !== undefined
+            ? input.lastVerifiedAdminSsoEmail
+            : (current.lastVerifiedAdminSsoEmail ?? null),
+        lastSyncMode:
+          input.lastSyncMode !== undefined ? input.lastSyncMode : (current.lastSyncMode ?? null),
+        lastSyncGroupsDiscovered:
+          input.lastSyncGroupsDiscovered !== undefined
+            ? input.lastSyncGroupsDiscovered
+            : (current.lastSyncGroupsDiscovered ?? null),
+        lastOffboardSkippedReason:
+          input.lastOffboardSkippedReason !== undefined
+            ? input.lastOffboardSkippedReason
+            : (current.lastOffboardSkippedReason ?? null),
+        lastLiveTestAt:
+          input.lastLiveTestAt !== undefined
+            ? input.lastLiveTestAt
+            : (current.lastLiveTestAt ?? null),
+        lastLiveTestStatus:
+          input.lastLiveTestStatus !== undefined
+            ? input.lastLiveTestStatus
+            : (current.lastLiveTestStatus ?? null),
+        lastLiveTestSummary:
+          input.lastLiveTestSummary !== undefined
+            ? input.lastLiveTestSummary
+            : (current.lastLiveTestSummary ?? null),
+        accountLinkingPolicy:
+          input.accountLinkingPolicy ?? current.accountLinkingPolicy ?? 'verified_email',
+        multiIdpConflictPolicy:
+          input.multiIdpConflictPolicy ?? current.multiIdpConflictPolicy ?? 'source_priority',
+        crossSourceOffboardPolicy:
+          input.crossSourceOffboardPolicy ??
+          current.crossSourceOffboardPolicy ??
+          'primary_authoritative',
+        autoOffboardEnabled: input.autoOffboardEnabled ?? current.autoOffboardEnabled,
+        updatedAt: now,
+      };
+      const written = await this.writeIdpConfigRow(next);
+      await this.syncPrimaryIdpSourceFromConfig(written);
+      return written;
+    });
   }
 
   public async updateIdpConfigSyncDiagnostics(
@@ -2639,6 +3256,477 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       lastVerifiedAdminSsoEmail: email.trim().toLowerCase(),
       lastVerifiedAdminSsoAt: atIso,
     });
+  }
+
+  public async recordIdpLiveTestResult(
+    input: RecordIdpLiveTestResultInput,
+  ): Promise<IdpConfig> {
+    return this.withTransaction(async () => {
+      const trimmedSourceId = input.sourceId?.trim() || null;
+      if (trimmedSourceId) {
+        await this.getIdpConfig();
+        const existingSource = await this.getIdpSource(trimmedSourceId);
+        if (existingSource) {
+          await this.updateIdpSource(existingSource.sourceId, {
+            lastLiveTestAt: input.testedAt,
+            lastLiveTestStatus: input.status,
+            lastLiveTestSummary: input.summary,
+          });
+        }
+        return this.getIdpConfig();
+      }
+      return this.upsertIdpConfig({
+        lastLiveTestAt: input.testedAt,
+        lastLiveTestStatus: input.status,
+        lastLiveTestSummary: input.summary,
+      });
+    });
+  }
+
+  public async listIdpSources(): Promise<IdpSourceConfig[]> {
+    const res = await this.query(
+      `SELECT * FROM idp_sources
+       ORDER BY is_primary DESC, priority ASC, created_at ASC`,
+    );
+    return res.rows.map(mapIdpSourceRow);
+  }
+
+  public async getIdpSource(sourceId: string): Promise<IdpSourceConfig | null> {
+    const res = await this.query('SELECT * FROM idp_sources WHERE source_id = $1', [sourceId]);
+    return res.rows[0] ? mapIdpSourceRow(res.rows[0]) : null;
+  }
+
+  public async createIdpSource(input: CreateIdpSourceInput): Promise<IdpSourceConfig> {
+    return this.withTransaction(async () => {
+      const now = new Date().toISOString();
+      const sourceId = input.sourceId?.trim() || slugify('idp', input.name);
+      const countRes = await this.query('SELECT COUNT(*)::int AS cnt FROM idp_sources');
+      const existingCount = toNum(countRes.rows[0]?.cnt, 0);
+      const isPrimary = input.isPrimary ?? existingCount === 0;
+      const allowedDomains = normalizeAllowedDomains(input.allowedDomains);
+
+      if (isPrimary) {
+        await this.query(
+          'UPDATE idp_sources SET is_primary = FALSE, updated_at = $1::timestamptz WHERE is_primary = TRUE',
+          [now],
+        );
+      }
+
+      const res = await this.query(
+        `INSERT INTO idp_sources (
+           source_id, name, provider, enabled, is_primary, priority,
+           allowed_domains_json, entra_tenant_id, entra_client_id, entra_issuer_url,
+           gcp_client_id, gcp_domain, gcp_customer_id,
+           oidc_issuer_url, oidc_client_id, oidc_groups_claim,
+           oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
+           allow_local_self_registration, unmapped_user_policy, default_team_id,
+           sync_interval_minutes, auto_offboard_enabled,
+           last_live_test_at, last_live_test_status, last_live_test_summary,
+           last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
+           created_at, updated_at
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6,
+           $7::jsonb, $8, $9, $10,
+           $11, $12, $13,
+           $14, $15, $16,
+           $17, $18, $19,
+           $20, $21, $22,
+           $23, $24,
+           $25::timestamptz, $26, $27,
+           $28::timestamptz, $29, $30, $31,
+           $32::timestamptz, $33::timestamptz
+         ) RETURNING *`,
+        [
+          sourceId,
+          input.name,
+          input.provider,
+          input.enabled ?? true,
+          isPrimary,
+          input.priority ?? 100,
+          JSON.stringify(allowedDomains),
+          input.entraTenantId ?? '',
+          input.entraClientId ?? '',
+          input.entraIssuerUrl ?? '',
+          input.gcpClientId ?? '',
+          input.gcpDomain ?? '',
+          input.gcpCustomerId ?? '',
+          input.oidcIssuerUrl ?? '',
+          input.oidcClientId ?? '',
+          input.oidcGroupsClaim?.trim() || 'groups',
+          input.oidcScopes ?? '',
+          input.oidcAcrValues ?? '',
+          input.oidcCitizenIdClaim ?? '',
+          input.allowLocalSelfRegistration ?? false,
+          input.unmappedUserPolicy ?? 'deny',
+          input.defaultTeamId ?? null,
+          input.syncIntervalMinutes ?? 15,
+          input.autoOffboardEnabled ?? false,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          now,
+          now,
+        ],
+      );
+
+      const created = mapIdpSourceRow(res.rows[0]);
+      if (created.isPrimary) {
+        await this.syncIdpConfigFromPrimarySource(created);
+      }
+      return created;
+    });
+  }
+
+  public async updateIdpSource(
+    sourceId: string,
+    patch: UpdateIdpSourcePatch,
+  ): Promise<IdpSourceConfig | null> {
+    return this.withTransaction(async () => {
+      const existing = await this.getIdpSource(sourceId);
+      if (!existing) return null;
+      const now = new Date().toISOString();
+
+      let nextIsPrimary = existing.isPrimary;
+      let promotedOtherId: string | null = null;
+
+      if (patch.isPrimary === true) {
+        await this.query(
+          'UPDATE idp_sources SET is_primary = FALSE, updated_at = $1::timestamptz WHERE source_id <> $2 AND is_primary = TRUE',
+          [now, sourceId],
+        );
+        nextIsPrimary = true;
+      } else if (patch.isPrimary === false && existing.isPrimary) {
+        const enabledReplacement = await this.query(
+          `SELECT source_id FROM idp_sources
+           WHERE source_id <> $1 AND enabled = TRUE
+           ORDER BY priority ASC, created_at ASC
+           LIMIT 1`,
+          [sourceId],
+        );
+        let replacement = enabledReplacement.rows[0];
+        if (!replacement) {
+          const anyReplacement = await this.query(
+            `SELECT source_id FROM idp_sources
+             WHERE source_id <> $1
+             ORDER BY priority ASC, created_at ASC
+             LIMIT 1`,
+            [sourceId],
+          );
+          replacement = anyReplacement.rows[0];
+        }
+        if (replacement) {
+          promotedOtherId = String(replacement.source_id);
+          await this.query(
+            'UPDATE idp_sources SET is_primary = TRUE, updated_at = $1::timestamptz WHERE source_id = $2',
+            [now, promotedOtherId],
+          );
+          nextIsPrimary = false;
+        } else {
+          // Cannot demote the only configured source
+          nextIsPrimary = true;
+        }
+      }
+
+      const nextAllowedDomains =
+        patch.allowedDomains !== undefined
+          ? normalizeAllowedDomains(patch.allowedDomains)
+          : existing.allowedDomains;
+
+      const res = await this.query(
+        `UPDATE idp_sources
+         SET name = $1, provider = $2, enabled = $3, is_primary = $4, priority = $5,
+             allowed_domains_json = $6::jsonb, entra_tenant_id = $7, entra_client_id = $8, entra_issuer_url = $9,
+             gcp_client_id = $10, gcp_domain = $11, gcp_customer_id = $12,
+             oidc_issuer_url = $13, oidc_client_id = $14, oidc_groups_claim = $15,
+             oidc_scopes = $16, oidc_acr_values = $17, oidc_citizen_id_claim = $18,
+             allow_local_self_registration = $19, unmapped_user_policy = $20, default_team_id = $21,
+             sync_interval_minutes = $22, auto_offboard_enabled = $23,
+             last_live_test_at = $24::timestamptz, last_live_test_status = $25, last_live_test_summary = $26,
+             last_sync_at = $27::timestamptz, last_sync_mode = $28, last_sync_groups_discovered = $29,
+             last_offboard_skipped_reason = $30, updated_at = $31::timestamptz
+         WHERE source_id = $32 RETURNING *`,
+        [
+          patch.name ?? existing.name,
+          patch.provider ?? existing.provider,
+          patch.enabled ?? existing.enabled,
+          nextIsPrimary,
+          patch.priority ?? existing.priority,
+          JSON.stringify(nextAllowedDomains),
+          patch.entraTenantId ?? existing.entraTenantId,
+          patch.entraClientId ?? existing.entraClientId,
+          patch.entraIssuerUrl ?? existing.entraIssuerUrl,
+          patch.gcpClientId ?? existing.gcpClientId,
+          patch.gcpDomain ?? existing.gcpDomain,
+          patch.gcpCustomerId ?? existing.gcpCustomerId,
+          patch.oidcIssuerUrl ?? existing.oidcIssuerUrl,
+          patch.oidcClientId ?? existing.oidcClientId,
+          patch.oidcGroupsClaim !== undefined
+            ? patch.oidcGroupsClaim.trim() || 'groups'
+            : existing.oidcGroupsClaim,
+          patch.oidcScopes ?? existing.oidcScopes,
+          patch.oidcAcrValues ?? existing.oidcAcrValues,
+          patch.oidcCitizenIdClaim ?? existing.oidcCitizenIdClaim,
+          patch.allowLocalSelfRegistration ?? existing.allowLocalSelfRegistration,
+          patch.unmappedUserPolicy ?? existing.unmappedUserPolicy,
+          patch.defaultTeamId !== undefined ? patch.defaultTeamId : existing.defaultTeamId,
+          patch.syncIntervalMinutes ?? existing.syncIntervalMinutes,
+          patch.autoOffboardEnabled ?? existing.autoOffboardEnabled,
+          patch.lastLiveTestAt !== undefined ? patch.lastLiveTestAt : existing.lastLiveTestAt,
+          patch.lastLiveTestStatus !== undefined
+            ? patch.lastLiveTestStatus
+            : existing.lastLiveTestStatus,
+          patch.lastLiveTestSummary !== undefined
+            ? patch.lastLiveTestSummary
+            : existing.lastLiveTestSummary,
+          patch.lastSyncAt !== undefined ? patch.lastSyncAt : existing.lastSyncAt,
+          patch.lastSyncMode !== undefined ? patch.lastSyncMode : existing.lastSyncMode,
+          patch.lastSyncGroupsDiscovered !== undefined
+            ? patch.lastSyncGroupsDiscovered
+            : existing.lastSyncGroupsDiscovered,
+          patch.lastOffboardSkippedReason !== undefined
+            ? patch.lastOffboardSkippedReason
+            : existing.lastOffboardSkippedReason,
+          now,
+          sourceId,
+        ],
+      );
+
+      const updated = mapIdpSourceRow(res.rows[0]);
+      if (updated.isPrimary) {
+        await this.syncIdpConfigFromPrimarySource(updated);
+      } else if (promotedOtherId) {
+        const promoted = await this.getIdpSource(promotedOtherId);
+        if (promoted) {
+          await this.syncIdpConfigFromPrimarySource(promoted);
+        }
+      }
+      return updated;
+    });
+  }
+
+  public async deleteIdpSource(sourceId: string): Promise<boolean> {
+    return this.withTransaction(async () => {
+      const existing = await this.getIdpSource(sourceId);
+      if (!existing) return false;
+
+      const allSources = await this.listIdpSources();
+      if (allSources.length <= 1) {
+        const err = new Error(
+          'Cannot delete the only configured identity provider source.',
+        ) as Error & { code?: string };
+        err.code = 'CANNOT_DELETE_LAST_IDP_SOURCE';
+        throw err;
+      }
+
+      const now = new Date().toISOString();
+      const remaining = allSources.filter((s) => s.sourceId !== sourceId);
+      const nextPrimaryCandidate = existing.isPrimary
+        ? (remaining.find((s) => s.enabled) ?? remaining[0] ?? null)
+        : null;
+
+      await this.query('UPDATE idp_group_mappings SET source_id = NULL WHERE source_id = $1', [
+        sourceId,
+      ]);
+      await this.query(
+        'UPDATE user_identities SET source_id = NULL, updated_at = $1::timestamptz WHERE source_id = $2',
+        [now, sourceId],
+      );
+      await this.query(
+        'UPDATE users SET authoritative_source_id = NULL, updated_at = $1::timestamptz WHERE authoritative_source_id = $2',
+        [now, sourceId],
+      );
+
+      const result = await this.query('DELETE FROM idp_sources WHERE source_id = $1', [sourceId]);
+
+      if (nextPrimaryCandidate) {
+        await this.query(
+          'UPDATE idp_sources SET is_primary = TRUE, updated_at = $1::timestamptz WHERE source_id = $2',
+          [now, nextPrimaryCandidate.sourceId],
+        );
+        const promoted = await this.getIdpSource(nextPrimaryCandidate.sourceId);
+        if (promoted) {
+          await this.syncIdpConfigFromPrimarySource(promoted);
+        }
+      }
+
+      return (result.rowCount ?? 0) > 0;
+    });
+  }
+
+  public async listUserIdentities(userId?: string): Promise<UserIdentityLink[]> {
+    const res = userId
+      ? await this.query(
+          `SELECT ui.*, s.name AS source_name
+           FROM user_identities ui
+           LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+           WHERE ui.user_id::text = $1
+           ORDER BY ui.is_authoritative DESC, ui.created_at ASC`,
+          [userId],
+        )
+      : await this.query(
+          `SELECT ui.*, s.name AS source_name
+           FROM user_identities ui
+           LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+           ORDER BY ui.user_id::text ASC, ui.is_authoritative DESC, ui.created_at ASC`,
+        );
+    return res.rows.map(mapUserIdentityRow);
+  }
+
+  public async getUserIdentityByProviderSubject(
+    provider: IdpProvider,
+    subject: string,
+  ): Promise<UserIdentityLink | null> {
+    const res = await this.query(
+      `SELECT ui.*, s.name AS source_name
+       FROM user_identities ui
+       LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+       WHERE ui.idp_provider = $1 AND ui.idp_subject = $2`,
+      [provider, subject],
+    );
+    return res.rows[0] ? mapUserIdentityRow(res.rows[0]) : null;
+  }
+
+  public async upsertUserIdentity(input: UpsertUserIdentityInput): Promise<UserIdentityLink> {
+    return this.withTransaction(async () => {
+      const now = new Date().toISOString();
+      const subject = input.idpSubject.trim();
+      const normalizedEmail = input.externalEmail.trim().toLowerCase();
+      const existing = await this.getUserIdentityByProviderSubject(input.idpProvider, subject);
+      const identityId = existing?.identityId ?? crypto.randomUUID();
+      const sourceId =
+        input.sourceId !== undefined
+          ? (input.sourceId?.trim() || null)
+          : (existing?.sourceId ?? null);
+      const emailVerified = input.emailVerified ?? existing?.emailVerified ?? true;
+      const isAuthoritative = input.isAuthoritative ?? existing?.isAuthoritative ?? false;
+      const status: UserIdentityLinkStatus = input.status ?? existing?.status ?? 'active';
+      const lastGroups =
+        input.lastGroups !== undefined
+          ? Array.from(new Set(input.lastGroups.map((g) => g.trim()).filter(Boolean)))
+          : (existing?.lastGroups ?? []);
+      const lastSeenAt = input.lastSeenAt ?? now;
+      const createdAt = existing?.createdAt ?? now;
+
+      const upsertRes = await this.query(
+        `INSERT INTO user_identities (
+           identity_id, user_id, source_id, idp_provider, idp_subject,
+           external_email, email_verified, is_authoritative, status,
+           last_groups_json, last_seen_at, created_at, updated_at
+         ) VALUES (
+           $1, $2::uuid, $3, $4, $5,
+           $6, $7, $8, $9,
+           $10::jsonb, $11::timestamptz, $12::timestamptz, $13::timestamptz
+         )
+         ON CONFLICT (idp_provider, idp_subject) DO UPDATE SET
+           user_id = EXCLUDED.user_id,
+           source_id = EXCLUDED.source_id,
+           external_email = EXCLUDED.external_email,
+           email_verified = EXCLUDED.email_verified,
+           is_authoritative = EXCLUDED.is_authoritative,
+           status = EXCLUDED.status,
+           last_groups_json = EXCLUDED.last_groups_json,
+           last_seen_at = EXCLUDED.last_seen_at,
+           updated_at = EXCLUDED.updated_at
+         RETURNING identity_id`,
+        [
+          identityId,
+          input.userId,
+          sourceId,
+          input.idpProvider,
+          subject,
+          normalizedEmail,
+          emailVerified,
+          isAuthoritative,
+          status,
+          JSON.stringify(lastGroups),
+          lastSeenAt,
+          createdAt,
+          now,
+        ],
+      );
+
+      if (isAuthoritative) {
+        const savedIdentityId = String(upsertRes.rows[0]?.identity_id ?? identityId);
+        await this.query(
+          `UPDATE user_identities
+           SET is_authoritative = FALSE, updated_at = $1::timestamptz
+           WHERE user_id::text = $2 AND identity_id <> $3 AND is_authoritative = TRUE`,
+          [now, input.userId, savedIdentityId],
+        );
+      }
+
+      return (await this.getUserIdentityByProviderSubject(input.idpProvider, subject))!;
+    });
+  }
+
+  public async updateUserIdentityStatus(
+    identityId: string,
+    patch: UpdateUserIdentityStatusPatch,
+  ): Promise<UserIdentityLink | null> {
+    return this.withTransaction(async () => {
+      const existingRes = await this.query(
+        `SELECT ui.*, s.name AS source_name
+         FROM user_identities ui
+         LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+         WHERE ui.identity_id = $1`,
+        [identityId],
+      );
+      if (!existingRes.rows[0]) return null;
+
+      const existing = mapUserIdentityRow(existingRes.rows[0]);
+      const now = new Date().toISOString();
+      const nextStatus: UserIdentityLinkStatus = patch.status ?? existing.status;
+      const nextIsAuthoritative = patch.isAuthoritative ?? existing.isAuthoritative;
+      const nextLastGroups =
+        patch.lastGroups !== undefined
+          ? Array.from(new Set(patch.lastGroups.map((g) => g.trim()).filter(Boolean)))
+          : existing.lastGroups;
+      const nextLastSeenAt = patch.lastSeenAt ?? existing.lastSeenAt;
+
+      if (patch.isAuthoritative === true) {
+        await this.query(
+          `UPDATE user_identities
+           SET is_authoritative = FALSE, updated_at = $1::timestamptz
+           WHERE user_id::text = $2 AND identity_id <> $3 AND is_authoritative = TRUE`,
+          [now, existing.userId, identityId],
+        );
+      }
+
+      await this.query(
+        `UPDATE user_identities
+         SET status = $1, is_authoritative = $2, last_groups_json = $3::jsonb,
+             last_seen_at = $4::timestamptz, updated_at = $5::timestamptz
+         WHERE identity_id = $6`,
+        [
+          nextStatus,
+          nextIsAuthoritative,
+          JSON.stringify(nextLastGroups),
+          nextLastSeenAt,
+          now,
+          identityId,
+        ],
+      );
+
+      const updatedRes = await this.query(
+        `SELECT ui.*, s.name AS source_name
+         FROM user_identities ui
+         LEFT JOIN idp_sources s ON s.source_id = ui.source_id
+         WHERE ui.identity_id = $1`,
+        [identityId],
+      );
+      return updatedRes.rows[0] ? mapUserIdentityRow(updatedRes.rows[0]) : null;
+    });
+  }
+
+  public async deleteUserIdentity(identityId: string): Promise<boolean> {
+    const res = await this.query('DELETE FROM user_identities WHERE identity_id = $1', [
+      identityId,
+    ]);
+    return (res.rowCount ?? 0) > 0;
   }
 
   public async listIdpGroupMappings(): Promise<IdpGroupMapping[]> {
@@ -2668,13 +3756,15 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     input: CreateIdpGroupMappingInput & { mappingId?: string },
   ): Promise<IdpGroupMapping> {
     const mappingId = input.mappingId ?? crypto.randomUUID();
+    const sourceId = input.sourceId?.trim() || null;
     await this.query(
       `INSERT INTO idp_group_mappings (
-         mapping_id, idp_provider, idp_group_id, idp_group_name,
+         mapping_id, source_id, idp_provider, idp_group_id, idp_group_name,
          org_id, bu_id, team_id, assigned_role, priority
-       ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9)`,
+       ) VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
       [
         mappingId,
+        sourceId,
         input.idpProvider,
         input.idpGroupId,
         input.idpGroupName,
@@ -2694,11 +3784,16 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<IdpGroupMapping | null> {
     const existing = await this.getIdpGroupMapping(mappingId);
     if (!existing) return null;
+    const nextSourceId =
+      input.sourceId !== undefined
+        ? (input.sourceId?.trim() || null)
+        : (existing.sourceId ?? null);
     await this.query(
       `UPDATE idp_group_mappings
-       SET idp_group_name = $1, bu_id = $2, team_id = $3, assigned_role = $4, priority = $5
-       WHERE mapping_id::text = $6`,
+       SET source_id = $1, idp_group_name = $2, bu_id = $3, team_id = $4, assigned_role = $5, priority = $6
+       WHERE mapping_id::text = $7`,
       [
+        nextSourceId,
         input.idpGroupName ?? existing.idpGroupName,
         input.buId ?? existing.buId,
         input.teamId ?? existing.teamId,

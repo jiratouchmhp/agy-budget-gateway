@@ -331,6 +331,14 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
 
   const passwordMeetsLength = registerPassword.length >= 10;
   const oidcLoginUrl = getOidcLoginUrl();
+  const enabledOidcSources = useMemo(() => {
+    const list = capabilities.enabledOidcSources ?? [];
+    return [...list].sort((a, b) => {
+      if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+  }, [capabilities.enabledOidcSources]);
+  const hasMultiOidcSources = enabledOidcSources.length > 1;
 
   const headerBadgeLabel = isDay0Setup
     ? t.badgeInitialSetup
@@ -559,7 +567,11 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                   {t.ssoTag}
                 </span>
                 <StatusTag
-                  label={formatIdpProviderLabel(capabilities.activeIdpProvider)}
+                  label={
+                    hasMultiOidcSources
+                      ? `${enabledOidcSources.length} SSO Providers`
+                      : formatIdpProviderLabel(capabilities.activeIdpProvider)
+                  }
                   tone="healthy"
                 />
               </div>
@@ -580,16 +592,67 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                 </div>
               ) : null}
 
-              <a
-                href={oidcLoginUrl}
-                id="btn-oidc-sso-login"
-                data-testid="btn-oidc-sso-login"
-                className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5"
-              >
-                <Lock className="h-4 w-4" />
-                {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
-                <ArrowRight className="h-4 w-4" />
-              </a>
+              {hasMultiOidcSources ? (
+                <div className="space-y-2.5" data-testid="multi-oidc-signin-list">
+                  {enabledOidcSources.map((src, index) => {
+                    const sourceLoginUrl = `${oidcLoginUrl}?sourceId=${encodeURIComponent(src.sourceId)}`;
+                    const isPrimaryBtn = src.isPrimary || index === 0;
+                    return (
+                      <a
+                        key={src.sourceId}
+                        href={sourceLoginUrl}
+                        id={isPrimaryBtn ? 'btn-oidc-sso-login' : `btn-oidc-sso-login-${src.sourceId}`}
+                        data-testid={`btn-oidc-sso-source-${src.sourceId}`}
+                        className={
+                          isPrimaryBtn
+                            ? 'flex w-full items-center justify-between gap-3 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5'
+                            : 'flex w-full items-center justify-between gap-3 rounded-lg border border-line bg-card px-4 py-2.5 text-[13px] font-semibold text-ink transition-colors hover:border-plot hover:bg-paper'
+                        }
+                      >
+                        <span className="flex min-w-0 items-center gap-2.5">
+                          <Lock
+                            className={`h-4 w-4 shrink-0 ${isPrimaryBtn ? 'text-white' : 'text-plot'}`}
+                          />
+                          <span className="min-w-0 text-left">
+                            <span className="block truncate">
+                              {t.ssoButtonPrefix} {src.name}
+                            </span>
+                            {src.allowedDomains.length > 0 ? (
+                              <span
+                                className={`block truncate font-mono-tabular text-[10.5px] font-normal ${
+                                  isPrimaryBtn ? 'text-white/80' : 'text-muted'
+                                }`}
+                              >
+                                {src.allowedDomains.map((d) => `@${d}`).join(', ')}
+                              </span>
+                            ) : (
+                              <span
+                                className={`block truncate text-[10.5px] font-normal ${
+                                  isPrimaryBtn ? 'text-white/80' : 'text-muted'
+                                }`}
+                              >
+                                {formatIdpProviderLabel(src.provider)}
+                              </span>
+                            )}
+                          </span>
+                        </span>
+                        <ArrowRight className="h-4 w-4 shrink-0" />
+                      </a>
+                    );
+                  })}
+                </div>
+              ) : (
+                <a
+                  href={oidcLoginUrl}
+                  id="btn-oidc-sso-login"
+                  data-testid="btn-oidc-sso-login"
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5"
+                >
+                  <Lock className="h-4 w-4" />
+                  {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
+                  <ArrowRight className="h-4 w-4" />
+                </a>
+              )}
 
               <div className="rounded-lg border border-border bg-surface-subtle/40 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-ink-secondary">
                 <div className="flex items-center justify-between gap-2">
@@ -835,15 +898,29 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                   </button>
 
                   {isExternalIdp(capabilities.activeIdpProvider) && capabilities.oidcSsoReady ? (
-                    <div className="space-y-3 border-t border-border pt-4">
-                      <a
-                        href={oidcLoginUrl}
-                        data-testid="btn-oidc-sso-login"
-                        className="ledger-btn-secondary w-full justify-center py-2 text-xs"
-                      >
-                        <Lock className="h-3.5 w-3.5 text-blue-5" />
-                        {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
-                      </a>
+                    <div className="space-y-2 border-t border-border pt-4">
+                      {hasMultiOidcSources ? (
+                        enabledOidcSources.map((src) => (
+                          <a
+                            key={src.sourceId}
+                            href={`${oidcLoginUrl}?sourceId=${encodeURIComponent(src.sourceId)}`}
+                            data-testid={`btn-oidc-sso-source-${src.sourceId}`}
+                            className="ledger-btn-secondary w-full justify-center py-2 text-xs"
+                          >
+                            <Lock className="h-3.5 w-3.5 text-blue-5" />
+                            {t.ssoButtonPrefix} {src.name}
+                          </a>
+                        ))
+                      ) : (
+                        <a
+                          href={oidcLoginUrl}
+                          data-testid="btn-oidc-sso-login"
+                          className="ledger-btn-secondary w-full justify-center py-2 text-xs"
+                        >
+                          <Lock className="h-3.5 w-3.5 text-blue-5" />
+                          {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
+                        </a>
+                      )}
                     </div>
                   ) : null}
 

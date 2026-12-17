@@ -502,13 +502,21 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' || m === 'HEAD') {
     return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
   }
-  // Platform-wide Identity provider config/mappings/sync, Partner Federation writes, Model Catalog writes,
+  // Platform-wide Identity provider config/sources/policies/live-tests/mappings/sync,
+  // multi-IdP identity unlink/conflict resolution, Partner Federation writes/tests, Model Catalog writes,
   // Ops guardrail settings, Tenant Config Import, and Phase 1 kill-switch are strictly org_admin (SEC-06).
   if (
     pathname === '/api/v1/identity/config' ||
     pathname === '/api/v1/identity/sync' ||
+    pathname === '/api/v1/identity/test-connection' ||
+    pathname === '/api/v1/identity/policies' ||
+    pathname === '/api/v1/identity/sources' ||
+    pathname.startsWith('/api/v1/identity/sources/') ||
     pathname.startsWith('/api/v1/identity/mappings') ||
+    pathname === '/api/v1/identity/partners/test' ||
     pathname.startsWith('/api/v1/identity/partners') ||
+    /^\/api\/v1\/identity\/users\/[^/]+\/unlink-identity\/[^/]+$/.test(pathname) ||
+    /^\/api\/v1\/identity\/users\/[^/]+\/resolve-conflict$/.test(pathname) ||
     pathname === '/api/v1/models' ||
     pathname.startsWith('/api/v1/models/') ||
     pathname === '/api/v1/ops/settings' ||
@@ -569,7 +577,16 @@ async function resolveOidcUser(
     displayName: claims.displayName,
   });
   if (!authUser) {
-    authUser = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
+    const identityLink = await services.repo.getUserIdentityByProviderSubject(
+      claims.provider,
+      claims.subject,
+    );
+    if (identityLink && identityLink.status === 'active') {
+      authUser = await services.repo.getUser(identityLink.userId);
+    }
+    if (!authUser) {
+      authUser = await services.repo.getUserByIdpSubject(claims.provider, claims.subject);
+    }
     if (!authUser && claims.email) {
       authUser = await services.repo.getUserByEmail(claims.email);
     }

@@ -2,13 +2,25 @@ import type { FastifyInstance } from 'fastify';
 import {
   AdminKeysQuerySchema,
   CreateIdpGroupMappingInputSchema,
+  CreateIdpSourceInputSchema,
+  IdpSyncCandidateBodySchema,
+  IdpTestConnectionInputSchema,
+  ResolveIdentityConflictInputSchema,
   RevokeUserInputSchema,
   UpdateIdpConfigInputSchema,
   UpdateIdpGroupMappingInputSchema,
+  UpdateIdpSourceInputSchema,
+  UpdateMultiIdpPoliciesInputSchema,
   type AdminKeyRecord,
+  type IdpSourceConfig,
   type PaginatedKeysResponse,
   type RevokeUserResponse,
 } from '@agy/shared';
+import {
+  buildIdpStatusSummary,
+  runIdpLiveConnectionTest,
+} from '../services/idpLiveTest.js';
+import { idpSourceToConfig } from '../services/multiIdpUserResolver.js';
 import {
   getAuthenticatedUser,
   parseOrReply,
@@ -18,6 +30,318 @@ import {
 } from './context.js';
 
 export function registerIdentityRoutes(app: FastifyInstance, services: AppServices): void {
+  // Unified Multi-IdP Health, Status & Governance Summary
+  app.get('/api/v1/identity/status', async (req) => {
+    return buildIdpStatusSummary(services, req);
+  });
+
+  // Live Pre-Flight Connection Test (OIDC Discovery, JWKS, Credentials, Directory API, Lockout & User Preview)
+  app.post('/api/v1/identity/test-connection', async (req, reply) => {
+    const input = parseOrReply(IdpTestConnectionInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const result = await runIdpLiveConnectionTest(
+      { ...input, persistStatus: false },
+      services,
+      req,
+    );
+    if (input.persistStatus === true) {
+      await services.repo.recordIdpLiveTestResult({
+        testedAt: result.testedAt,
+        status: result.overallStatus,
+        summary: result.message.slice(0, 500),
+        sourceId: input.sourceId ?? null,
+      });
+    }
+    return result;
+  });
+
+  // Multi-IdP Governance Policies (account linking, conflict precedence, cross-source offboarding)
+  app.put('/api/v1/identity/policies', async (req, reply) => {
+    const input = parseOrReply(UpdateMultiIdpPoliciesInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const before = await services.repo.getIdpConfig();
+    const updated = await services.repo.upsertIdpConfig({
+      ...(input.accountLinkingPolicy !== undefined
+        ? { accountLinkingPolicy: input.accountLinkingPolicy }
+        : {}),
+      ...(input.multiIdpConflictPolicy !== undefined
+        ? { multiIdpConflictPolicy: input.multiIdpConflictPolicy }
+        : {}),
+      ...(input.crossSourceOffboardPolicy !== undefined
+        ? { crossSourceOffboardPolicy: input.crossSourceOffboardPolicy }
+        : {}),
+    });
+
+    await recordAdminAudit(services, req, {
+      action: 'idp.policies_update',
+      targetType: 'idp_config',
+      targetId: 'default',
+      summary: `Updated Multi-IdP governance policies (linking=${updated.accountLinkingPolicy}, conflict=${updated.multiIdpConflictPolicy}, offboard=${updated.crossSourceOffboardPolicy})`,
+      before: {
+        accountLinkingPolicy: before.accountLinkingPolicy ?? 'verified_email',
+        multiIdpConflictPolicy: before.multiIdpConflictPolicy ?? 'source_priority',
+        crossSourceOffboardPolicy: before.crossSourceOffboardPolicy ?? 'primary_authoritative',
+      },
+      after: {
+        accountLinkingPolicy: updated.accountLinkingPolicy ?? 'verified_email',
+        multiIdpConflictPolicy: updated.multiIdpConflictPolicy ?? 'source_priority',
+        crossSourceOffboardPolicy: updated.crossSourceOffboardPolicy ?? 'primary_authoritative',
+      },
+    });
+    return updated;
+  });
+
+  // Multi-IdP Source Registry CRUD
+  app.get('/api/v1/identity/sources', async () => {
+    const sources = await services.repo.listIdpSources();
+    return { sources };
+  });
+
+  app.post('/api/v1/identity/sources', async (req, reply) => {
+    const input = parseOrReply(CreateIdpSourceInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    if (input.sourceId && (await services.repo.getIdpSource(input.sourceId))) {
+      return reply.code(409).send({
+        error: `Identity provider source '${input.sourceId}' already exists`,
+        code: 'IDP_SOURCE_EXISTS',
+      });
+    }
+    if (input.defaultTeamId) {
+      const team = await services.repo.getTeam(input.defaultTeamId);
+      if (!team) {
+        return reply.code(404).send({
+          error: `Default team '${input.defaultTeamId}' not found`,
+          code: 'TEAM_NOT_FOUND',
+        });
+      }
+    }
+
+    const created = await services.repo.createIdpSource(input);
+    await recordAdminAudit(services, req, {
+      action: 'idp.source_create',
+      targetType: 'idp_source',
+      targetId: created.sourceId,
+      summary: `Created identity source '${created.name}' (provider=${created.provider}, priority=${created.priority}, primary=${created.isPrimary})`,
+      after: {
+        sourceId: created.sourceId,
+        name: created.name,
+        provider: created.provider,
+        enabled: created.enabled,
+        isPrimary: created.isPrimary,
+        priority: created.priority,
+        allowedDomains: created.allowedDomains,
+      },
+    });
+    return reply.code(201).send(created);
+  });
+
+  app.patch<{ Params: { sourceId: string } }>(
+    '/api/v1/identity/sources/:sourceId',
+    async (req, reply) => {
+      const input = parseOrReply(UpdateIdpSourceInputSchema, req.body ?? {}, reply);
+      if (!input) return;
+
+      const existing = await services.repo.getIdpSource(req.params.sourceId);
+      if (!existing) {
+        return reply.code(404).send({
+          error: `Identity provider source '${req.params.sourceId}' not found`,
+          code: 'NOT_FOUND',
+        });
+      }
+      if (input.defaultTeamId) {
+        const team = await services.repo.getTeam(input.defaultTeamId);
+        if (!team) {
+          return reply.code(404).send({
+            error: `Default team '${input.defaultTeamId}' not found`,
+            code: 'TEAM_NOT_FOUND',
+          });
+        }
+      }
+
+      const updated = await services.repo.updateIdpSource(req.params.sourceId, input);
+      if (!updated) {
+        return reply.code(404).send({ error: 'Identity provider source not found', code: 'NOT_FOUND' });
+      }
+      await recordAdminAudit(services, req, {
+        action: 'idp.source_update',
+        targetType: 'idp_source',
+        targetId: updated.sourceId,
+        summary: `Updated identity source '${updated.name}' (provider=${updated.provider}, enabled=${updated.enabled}, primary=${updated.isPrimary}, priority=${updated.priority})`,
+        before: {
+          name: existing.name,
+          provider: existing.provider,
+          enabled: existing.enabled,
+          isPrimary: existing.isPrimary,
+          priority: existing.priority,
+          allowedDomains: existing.allowedDomains,
+          autoOffboardEnabled: existing.autoOffboardEnabled,
+          unmappedUserPolicy: existing.unmappedUserPolicy,
+        },
+        after: {
+          name: updated.name,
+          provider: updated.provider,
+          enabled: updated.enabled,
+          isPrimary: updated.isPrimary,
+          priority: updated.priority,
+          allowedDomains: updated.allowedDomains,
+          autoOffboardEnabled: updated.autoOffboardEnabled,
+          unmappedUserPolicy: updated.unmappedUserPolicy,
+        },
+      });
+      return updated;
+    },
+  );
+
+  app.delete<{ Params: { sourceId: string } }>(
+    '/api/v1/identity/sources/:sourceId',
+    async (req, reply) => {
+      const existing = await services.repo.getIdpSource(req.params.sourceId);
+      if (!existing) {
+        return reply.code(404).send({
+          error: `Identity provider source '${req.params.sourceId}' not found`,
+          code: 'NOT_FOUND',
+        });
+      }
+
+      const allSources = await services.repo.listIdpSources();
+      if (allSources.length <= 1) {
+        return reply.code(409).send({
+          error: 'Cannot delete the final remaining identity provider source.',
+          code: 'LAST_IDP_SOURCE_PROTECTED',
+        });
+      }
+
+      let deleted = false;
+      try {
+        deleted = await services.repo.deleteIdpSource(req.params.sourceId);
+      } catch (err) {
+        if ((err as { code?: unknown })?.code === 'CANNOT_DELETE_LAST_IDP_SOURCE') {
+          return reply.code(409).send({
+            error: 'Cannot delete the final remaining identity provider source.',
+            code: 'LAST_IDP_SOURCE_PROTECTED',
+          });
+        }
+        throw err;
+      }
+
+      if (!deleted) {
+        return reply.code(404).send({ error: 'Identity provider source not found', code: 'NOT_FOUND' });
+      }
+      await recordAdminAudit(services, req, {
+        action: 'idp.source_delete',
+        targetType: 'idp_source',
+        targetId: req.params.sourceId,
+        summary: `Deleted identity source '${existing.name}' (${existing.provider})`,
+        before: {
+          sourceId: existing.sourceId,
+          name: existing.name,
+          provider: existing.provider,
+          isPrimary: existing.isPrimary,
+          priority: existing.priority,
+        },
+      });
+      return { deleted: true, sourceId: req.params.sourceId };
+    },
+  );
+
+  app.get<{ Params: { sourceId: string } }>(
+    '/api/v1/identity/sources/:sourceId/discover-groups',
+    async (req, reply) => {
+      const source = await services.repo.getIdpSource(req.params.sourceId);
+      if (!source) {
+        return reply.code(404).send({
+          error: `Identity provider source '${req.params.sourceId}' not found`,
+          code: 'NOT_FOUND',
+        });
+      }
+      const baseConfig = await services.repo.getIdpConfig();
+      const sourceConfig = idpSourceToConfig(source, baseConfig);
+      const result = await services.idpDirectorySync.discoverGroups(sourceConfig);
+      return {
+        sourceId: source.sourceId,
+        sourceName: source.name,
+        provider: source.provider,
+        syncMode: result.syncMode,
+        groups: result.groups,
+        warning: result.warning,
+        actionRequired: result.actionRequired,
+        controlPlaneServiceAccountEmail: result.serviceAccountEmail,
+      };
+    },
+  );
+
+  app.post<{ Params: { sourceId: string } }>(
+    '/api/v1/identity/sources/:sourceId/sync',
+    async (req, reply) => {
+      const source = await services.repo.getIdpSource(req.params.sourceId);
+      if (!source) {
+        return reply.code(404).send({
+          error: `Identity provider source '${req.params.sourceId}' not found`,
+          code: 'NOT_FOUND',
+        });
+      }
+
+      const q = (req.query ?? {}) as Record<string, unknown>;
+      const rawBody =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const parsedBody = parseOrReply(IdpSyncCandidateBodySchema, rawBody, reply);
+      if (!parsedBody) return;
+
+      const dryRun =
+        q.dryRun !== undefined
+          ? String(q.dryRun).toLowerCase() === 'true'
+          : parsedBody.dryRun === true;
+      const forceOffboard =
+        q.forceOffboard !== undefined
+          ? String(q.forceOffboard).toLowerCase() === 'true'
+          : parsedBody.forceOffboard === true;
+
+      const result = await services.idpAdapter.runDirectorySync(
+        services.repo,
+        services.litellmClient,
+        services.budgetEngine,
+        services.config,
+        services.idpDirectorySync,
+        {
+          dryRun,
+          forceOffboard,
+          sourceId: source.sourceId,
+          candidateConfig: dryRun ? parsedBody.candidateConfig : undefined,
+          candidateMappings: dryRun ? parsedBody.candidateMappings : undefined,
+        },
+      );
+
+      if (!dryRun) {
+        await recordAdminAudit(services, req, {
+          action: 'idp.sync',
+          targetType: 'idp_source',
+          targetId: source.sourceId,
+          summary: `Directory sync for '${source.name}' (${result.syncMode}): created=${result.usersCreated}, updated=${result.usersUpdated}, offboarded=${result.usersOffboarded}, linked=${result.identitiesLinked ?? 0}, keysRevoked=${result.keysRevoked}`,
+          after: {
+            sourceId: source.sourceId,
+            provider: result.provider,
+            groupsDiscovered: result.groupsDiscovered,
+            usersCreated: result.usersCreated,
+            usersUpdated: result.usersUpdated,
+            usersOffboarded: result.usersOffboarded,
+            identitiesLinked: result.identitiesLinked ?? 0,
+            secondaryIdentitiesUnlinked: result.secondaryIdentitiesUnlinked ?? 0,
+            conflictsFlagged: result.conflictsFlagged ?? 0,
+            keysRevoked: result.keysRevoked,
+            truncated: result.truncated ?? false,
+            offboardSkippedReason: result.offboardSkippedReason ?? null,
+          },
+        });
+      }
+      return result;
+    },
+  );
+
   // IdP Configuration (Entra ID / GCP Cloud Identity)
   app.get('/api/v1/identity/config', async () => {
     return services.repo.getIdpConfig();
@@ -65,6 +389,15 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     if (!team) {
       return reply.code(404).send({ error: `Team '${input.teamId}' not found`, code: 'TEAM_NOT_FOUND' });
     }
+    if (input.sourceId) {
+      const source = await services.repo.getIdpSource(input.sourceId);
+      if (!source) {
+        return reply.code(404).send({
+          error: `Identity provider source '${input.sourceId}' not found`,
+          code: 'IDP_SOURCE_NOT_FOUND',
+        });
+      }
+    }
     const created = await services.repo.createIdpGroupMapping({
       ...input,
       orgId: team.orgId,
@@ -90,6 +423,15 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     }
 
     const patch = { ...input };
+    if (patch.sourceId) {
+      const source = await services.repo.getIdpSource(patch.sourceId);
+      if (!source) {
+        return reply.code(404).send({
+          error: `Identity provider source '${patch.sourceId}' not found`,
+          code: 'IDP_SOURCE_NOT_FOUND',
+        });
+      }
+    }
     if (patch.teamId) {
       const targetTeam = await services.repo.getTeam(patch.teamId);
       if (!targetTeam) {
@@ -155,35 +497,88 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     };
   });
 
-  // Directory Sync (runs live IdP reconciliation & offboarding revocation; supports ?dryRun=true)
-  app.post('/api/v1/identity/sync', async (req) => {
+  // Directory Sync (multi-source by default when sourceId & candidate overrides are omitted; supports ?dryRun=true)
+  app.post('/api/v1/identity/sync', async (req, reply) => {
     const q = (req.query ?? {}) as Record<string, unknown>;
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const dryRun =
-      String(q.dryRun ?? body.dryRun ?? 'false').toLowerCase() === 'true';
-    const forceOffboard =
-      String(q.forceOffboard ?? body.forceOffboard ?? 'false').toLowerCase() === 'true';
+    const rawBody =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const parsedBody = parseOrReply(IdpSyncCandidateBodySchema, rawBody, reply);
+    if (!parsedBody) return;
 
-    const result = await services.idpAdapter.runDirectorySync(
-      services.repo,
-      services.litellmClient,
-      services.budgetEngine,
-      services.config,
-      services.idpDirectorySync,
-      { dryRun, forceOffboard },
-    );
+    const dryRun =
+      q.dryRun !== undefined
+        ? String(q.dryRun).toLowerCase() === 'true'
+        : parsedBody.dryRun === true;
+    const forceOffboard =
+      q.forceOffboard !== undefined
+        ? String(q.forceOffboard).toLowerCase() === 'true'
+        : parsedBody.forceOffboard === true;
+
+    const querySourceId =
+      typeof q.sourceId === 'string' && q.sourceId.trim().length > 0 ? q.sourceId.trim() : null;
+    const sourceId = querySourceId ?? parsedBody.sourceId ?? null;
+
+    if (sourceId) {
+      const targetSource = await services.repo.getIdpSource(sourceId);
+      if (!targetSource) {
+        return reply.code(404).send({
+          error: `Identity provider source '${sourceId}' not found`,
+          code: 'IDP_SOURCE_NOT_FOUND',
+        });
+      }
+    }
+
+    const hasCandidateOverrides =
+      dryRun &&
+      (parsedBody.candidateConfig !== undefined || parsedBody.candidateMappings !== undefined);
+    const rawAllSources = q.allSources ?? rawBody.allSources;
+    const explicitAllSources =
+      rawAllSources !== undefined ? String(rawAllSources).toLowerCase() === 'true' : undefined;
+    const useAllSources =
+      sourceId !== null || hasCandidateOverrides ? false : (explicitAllSources ?? true);
+
+    const result = useAllSources
+      ? await services.idpAdapter.runMultiSourceDirectorySync(
+          services.repo,
+          services.litellmClient,
+          services.budgetEngine,
+          services.config,
+          services.idpDirectorySync,
+          { dryRun, forceOffboard },
+        )
+      : await services.idpAdapter.runDirectorySync(
+          services.repo,
+          services.litellmClient,
+          services.budgetEngine,
+          services.config,
+          services.idpDirectorySync,
+          {
+            dryRun,
+            forceOffboard,
+            sourceId,
+            candidateConfig: dryRun ? parsedBody.candidateConfig : undefined,
+            candidateMappings: dryRun ? parsedBody.candidateMappings : undefined,
+          },
+        );
 
     if (!dryRun) {
       await recordAdminAudit(services, req, {
         action: 'idp.sync',
-        targetType: 'idp',
-        targetId: result.provider,
-        summary: `Directory sync (${result.syncMode}): created=${result.usersCreated}, updated=${result.usersUpdated}, offboarded=${result.usersOffboarded}, keysRevoked=${result.keysRevoked}`,
+        targetType: sourceId ? 'idp_source' : 'idp',
+        targetId: sourceId ?? result.provider,
+        summary: `Directory sync (${result.syncMode}): created=${result.usersCreated}, updated=${result.usersUpdated}, offboarded=${result.usersOffboarded}, linked=${result.identitiesLinked ?? 0}, keysRevoked=${result.keysRevoked}`,
         after: {
+          sourceId: sourceId ?? null,
+          allSources: useAllSources,
           groupsDiscovered: result.groupsDiscovered,
           usersCreated: result.usersCreated,
           usersUpdated: result.usersUpdated,
           usersOffboarded: result.usersOffboarded,
+          identitiesLinked: result.identitiesLinked ?? 0,
+          secondaryIdentitiesUnlinked: result.secondaryIdentitiesUnlinked ?? 0,
+          conflictsFlagged: result.conflictsFlagged ?? 0,
           keysRevoked: result.keysRevoked,
           truncated: result.truncated ?? false,
           offboardSkippedReason: result.offboardSkippedReason ?? null,
@@ -192,6 +587,242 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     }
     return result;
   });
+
+  // Multi-IdP User Identity Management
+  app.get<{ Params: { userId: string } }>(
+    '/api/v1/identity/users/:userId/identities',
+    async (req, reply) => {
+      const user = await services.repo.getUser(req.params.userId);
+      if (!user) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+
+      const authUser = getAuthenticatedUser(req);
+      if (authUser?.role === 'bu_admin' && user.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only inspect identities for users in their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+
+      const identities = await services.repo.listUserIdentities(user.userId);
+      return {
+        userId: user.userId,
+        authoritativeSourceId: user.authoritativeSourceId ?? null,
+        identityConflict: Boolean(user.identityConflict),
+        identityConflictDetail: user.identityConflictDetail ?? null,
+        identities,
+      };
+    },
+  );
+
+  app.post<{ Params: { userId: string; identityId: string } }>(
+    '/api/v1/identity/users/:userId/unlink-identity/:identityId',
+    async (req, reply) => {
+      const user = await services.repo.getUser(req.params.userId);
+      if (!user) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+
+      const identities = await services.repo.listUserIdentities(user.userId);
+      const target = identities.find((id) => id.identityId === req.params.identityId);
+      if (!target) {
+        return reply.code(404).send({ error: 'User identity link not found', code: 'NOT_FOUND' });
+      }
+
+      const activeIdentities = identities.filter((id) => id.status === 'active');
+      if (target.status === 'active' && activeIdentities.length <= 1) {
+        return reply.code(409).send({
+          error: "Cannot unlink the user's only active external identity.",
+          code: 'LAST_IDENTITY_PROTECTED',
+        });
+      }
+
+      const unlinked = await services.repo.updateUserIdentityStatus(target.identityId, {
+        status: 'unlinked',
+        isAuthoritative: false,
+      });
+
+      const remainingActive = activeIdentities.filter((id) => id.identityId !== target.identityId);
+      const removedAuthoritative =
+        target.isAuthoritative ||
+        (Boolean(target.sourceId) &&
+          user.authoritativeSourceId === target.sourceId &&
+          !remainingActive.some((id) => id.sourceId === target.sourceId));
+
+      if (removedAuthoritative && remainingActive.length > 0) {
+        const allSources = await services.repo.listIdpSources();
+        const sourceById = new Map<string, IdpSourceConfig>(
+          allSources.map((s) => [s.sourceId, s]),
+        );
+        const sortedRemaining = [...remainingActive].sort((a, b) => {
+          const srcA = a.sourceId ? sourceById.get(a.sourceId) : undefined;
+          const srcB = b.sourceId ? sourceById.get(b.sourceId) : undefined;
+          const prioA = srcA?.priority ?? Number.MAX_SAFE_INTEGER;
+          const prioB = srcB?.priority ?? Number.MAX_SAFE_INTEGER;
+          if (prioA !== prioB) return prioA - prioB;
+          if ((srcA?.isPrimary ? 1 : 0) !== (srcB?.isPrimary ? 1 : 0)) {
+            return (srcB?.isPrimary ? 1 : 0) - (srcA?.isPrimary ? 1 : 0);
+          }
+          return a.createdAt.localeCompare(b.createdAt);
+        });
+        const winner = sortedRemaining[0];
+        if (winner) {
+          await services.repo.updateUserIdentityStatus(winner.identityId, {
+            isAuthoritative: true,
+          });
+          const nextAuthoritativeSourceId =
+            winner.sourceId ??
+            allSources.find((s) => s.enabled && s.provider === winner.idpProvider)?.sourceId ??
+            null;
+          await services.repo.updateUser(user.userId, {
+            authoritativeSourceId: nextAuthoritativeSourceId,
+          });
+        }
+      }
+
+      const refreshedUser = (await services.repo.getUser(user.userId)) ?? user;
+      await services.budgetEngine.syncUserIdentityToRedis(refreshedUser);
+      const updatedIdentities = await services.repo.listUserIdentities(user.userId);
+
+      await recordAdminAudit(services, req, {
+        action: 'user.identity_unlink',
+        targetType: 'user',
+        targetId: user.userId,
+        summary: `Unlinked ${target.idpProvider} identity '${target.externalEmail}' from '${user.email}'`,
+        before: {
+          identityId: target.identityId,
+          sourceId: target.sourceId,
+          idpProvider: target.idpProvider,
+          status: target.status,
+          authoritativeSourceId: user.authoritativeSourceId ?? null,
+        },
+        after: {
+          identityId: target.identityId,
+          status: unlinked?.status ?? 'unlinked',
+          authoritativeSourceId: refreshedUser.authoritativeSourceId ?? null,
+        },
+      });
+
+      return {
+        unlinked: true,
+        identityId: target.identityId,
+        userId: refreshedUser.userId,
+        unlinkedIdentityId: target.identityId,
+        authoritativeSourceId: refreshedUser.authoritativeSourceId ?? null,
+        identityConflict: Boolean(refreshedUser.identityConflict),
+        identityConflictDetail: refreshedUser.identityConflictDetail ?? null,
+        identities: updatedIdentities,
+      };
+    },
+  );
+
+  app.post<{ Params: { userId: string } }>(
+    '/api/v1/identity/users/:userId/resolve-conflict',
+    async (req, reply) => {
+      const input = parseOrReply(ResolveIdentityConflictInputSchema, req.body ?? {}, reply);
+      if (!input) return;
+
+      const user = await services.repo.getUser(req.params.userId);
+      if (!user) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+
+      const targetSource = await services.repo.getIdpSource(input.authoritativeSourceId);
+      if (!targetSource) {
+        return reply.code(404).send({
+          error: `Identity provider source '${input.authoritativeSourceId}' not found`,
+          code: 'IDP_SOURCE_NOT_FOUND',
+        });
+      }
+
+      let nextTeamId = user.teamId;
+      let nextBuId = user.buId;
+      if (input.teamIdOverride) {
+        const targetTeam = await services.repo.getTeam(input.teamIdOverride);
+        if (!targetTeam) {
+          return reply.code(404).send({
+            error: `Team '${input.teamIdOverride}' not found`,
+            code: 'TEAM_NOT_FOUND',
+          });
+        }
+        nextTeamId = targetTeam.teamId;
+        nextBuId = targetTeam.buId;
+      }
+
+      const nextRole = input.roleOverride ?? user.role;
+      if (await wouldLeaveZeroActiveOrgAdmins(services, user.userId, nextRole, user.status)) {
+        return reply.code(409).send({
+          error: 'Cannot demote the last active organization administrator.',
+          code: 'LAST_ORG_ADMIN_PROTECTED',
+        });
+      }
+
+      const identities = await services.repo.listUserIdentities(user.userId);
+      const matchingIdentity =
+        identities.find(
+          (id) => id.sourceId === targetSource.sourceId && id.status === 'active',
+        ) ??
+        identities.find((id) => id.sourceId === targetSource.sourceId) ??
+        identities.find(
+          (id) =>
+            id.sourceId === null &&
+            id.idpProvider === targetSource.provider &&
+            id.status === 'active',
+        ) ??
+        null;
+      if (matchingIdentity) {
+        await services.repo.updateUserIdentityStatus(matchingIdentity.identityId, {
+          isAuthoritative: true,
+        });
+      }
+
+      const updatedUser =
+        (await services.repo.updateUser(user.userId, {
+          authoritativeSourceId: targetSource.sourceId,
+          role: nextRole,
+          teamId: nextTeamId,
+          buId: nextBuId,
+          identityConflict: false,
+          identityConflictDetail: null,
+        })) ?? user;
+
+      await services.budgetEngine.syncUserIdentityToRedis(updatedUser);
+      const updatedIdentities = await services.repo.listUserIdentities(user.userId);
+
+      await recordAdminAudit(services, req, {
+        action: 'user.identity_conflict_resolve',
+        targetType: 'user',
+        targetId: user.userId,
+        summary: `Resolved identity conflict for '${user.email}' (authoritativeSource='${targetSource.name}', role=${updatedUser.role}, teamId=${updatedUser.teamId})`,
+        before: {
+          authoritativeSourceId: user.authoritativeSourceId ?? null,
+          role: user.role,
+          teamId: user.teamId,
+          buId: user.buId,
+          identityConflict: Boolean(user.identityConflict),
+          identityConflictDetail: user.identityConflictDetail ?? null,
+        },
+        after: {
+          authoritativeSourceId: updatedUser.authoritativeSourceId ?? null,
+          role: updatedUser.role,
+          teamId: updatedUser.teamId,
+          buId: updatedUser.buId,
+          identityConflict: false,
+          note: input.note ?? null,
+        },
+      });
+
+      return {
+        user: updatedUser,
+        userId: updatedUser.userId,
+        authoritativeSourceId: updatedUser.authoritativeSourceId ?? null,
+        identityConflict: false,
+        identityConflictDetail: null,
+        identities: updatedIdentities,
+      };
+    },
+  );
 
   // Instant User Offboard & Revoke All Virtual Keys
   app.post<{ Params: { userId: string } }>(

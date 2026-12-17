@@ -6,18 +6,41 @@ import {
   CreateTeamInputSchema,
   CreateUserInputSchema,
   DEFAULT_DOWNGRADE_MAP,
-  PaginatedUsersQuerySchema,
   ScopeTypeSchema,
   UpdateBUInputSchema,
   UpdateOrgInputSchema,
   UpdateTeamInputSchema,
   UpdateUserInputSchema,
   UpsertBudgetPolicyInputSchema,
+  UsersQuerySchema,
+  type BudgetPolicy,
+  type BudgetStatus,
   type BulkApplyBudgetResponse,
+  type EnforcementScope,
+  type IdpProvider,
+  type IdpSourceConfig,
+  type PaginatedUsersFacets,
+  type PaginatedUsersResponse,
+  type ScopeBudgetMetrics,
+  type ScopeType,
+  type User,
+  type UserIdentityLink,
+  type UserRole,
+  type UserStatus,
 } from '@agy/shared';
+import type { ScopeAggregate, ScopeSpendRollup } from '../db/repository.js';
+import {
+  getBillingMonthInTz,
+  getDayStartIsoInTz,
+  getMonthStartIsoInTz,
+  normalizeTimeZone,
+} from '../services/budgetEngine.js';
 import {
   buildHierarchyTree,
+  buildMetrics,
+  computeEffectiveUserStatus,
   getAuthenticatedUser,
+  makeFallbackPolicy,
   parseOrReply,
   queryPaginatedUsers,
   recordAdminAudit,
@@ -27,6 +50,453 @@ import {
   wouldLeaveZeroActiveOrgAdmins,
   type AppServices,
 } from './context.js';
+
+interface ParsedUsersQuery {
+  q?: string;
+  buId?: string;
+  teamId?: string;
+  role?: UserRole;
+  userStatus?: UserStatus;
+  budgetStatus?: BudgetStatus;
+  idpProvider?: IdpProvider;
+  sourceId?: string;
+  hasConflict?: boolean;
+  sortBy: 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
+  page: number;
+  pageSize: number;
+}
+
+function emptyRollup(): ScopeSpendRollup {
+  return {
+    monthlyByUser: new Map(),
+    dailyByUser: new Map(),
+    monthlyByTeam: new Map(),
+    monthlyByBu: new Map(),
+    monthlyByOrg: new Map(),
+  };
+}
+
+function mergeScopeAggregate(
+  agg: ScopeAggregate | undefined,
+  bqAgg: ScopeAggregate | undefined,
+  redisSpendMicro: number,
+): ScopeAggregate | undefined {
+  const spendMicroUsd = Math.max(
+    agg?.spendMicroUsd ?? 0,
+    bqAgg?.spendMicroUsd ?? 0,
+    redisSpendMicro,
+  );
+  const requestCount = Math.max(agg?.requestCount ?? 0, bqAgg?.requestCount ?? 0);
+  const downgradedCount = Math.max(agg?.downgradedCount ?? 0, bqAgg?.downgradedCount ?? 0);
+  const blockedCount = Math.max(agg?.blockedCount ?? 0, bqAgg?.blockedCount ?? 0);
+  if (
+    !agg &&
+    !bqAgg &&
+    spendMicroUsd <= 0 &&
+    requestCount <= 0 &&
+    downgradedCount <= 0 &&
+    blockedCount <= 0
+  ) {
+    return undefined;
+  }
+  return { spendMicroUsd, requestCount, downgradedCount, blockedCount };
+}
+
+interface MultiIdpEnrichmentIndex {
+  sourceById: Map<string, IdpSourceConfig>;
+  allSources: IdpSourceConfig[];
+  allIdentitiesByUserId: Map<string, UserIdentityLink[]>;
+  activeIdentitiesByUserId: Map<string, UserIdentityLink[]>;
+}
+
+function buildMultiIdpIndex(
+  identities: UserIdentityLink[],
+  sources: IdpSourceConfig[],
+): MultiIdpEnrichmentIndex {
+  const sourceById = new Map<string, IdpSourceConfig>(sources.map((s) => [s.sourceId, s]));
+  const allIdentitiesByUserId = new Map<string, UserIdentityLink[]>();
+  const activeIdentitiesByUserId = new Map<string, UserIdentityLink[]>();
+  for (const ui of identities) {
+    const allList = allIdentitiesByUserId.get(ui.userId) ?? [];
+    allList.push(ui);
+    allIdentitiesByUserId.set(ui.userId, allList);
+    if (ui.status === 'active') {
+      const activeList = activeIdentitiesByUserId.get(ui.userId) ?? [];
+      activeList.push(ui);
+      activeIdentitiesByUserId.set(ui.userId, activeList);
+    }
+  }
+  return {
+    sourceById,
+    allSources: sources,
+    allIdentitiesByUserId,
+    activeIdentitiesByUserId,
+  };
+}
+
+function buildUserMultiIdpFields(
+  u: Pick<
+    User,
+    'userId' | 'idpProvider' | 'authoritativeSourceId' | 'identityConflict' | 'identityConflictDetail'
+  >,
+  index: MultiIdpEnrichmentIndex,
+): {
+  linkedIdentitiesCount: number;
+  linkedProviders: IdpProvider[];
+  authoritativeSourceId: string | null;
+  authoritativeSourceName: string | null;
+  identityConflict: boolean;
+  identityConflictDetail: string | null;
+} {
+  const allIds = index.allIdentitiesByUserId.get(u.userId) ?? [];
+  const activeIds = index.activeIdentitiesByUserId.get(u.userId) ?? [];
+  const linkedIdentitiesCount = allIds.length === 0 ? 1 : activeIds.length;
+  const linkedProviders: IdpProvider[] =
+    allIds.length === 0
+      ? [u.idpProvider]
+      : Array.from(new Set(activeIds.map((id) => id.idpProvider)));
+  const authoritativeSourceId =
+    u.authoritativeSourceId ??
+    activeIds.find((id) => id.isAuthoritative && Boolean(id.sourceId))?.sourceId ??
+    null;
+  const authoritativeSourceName = authoritativeSourceId
+    ? (index.sourceById.get(authoritativeSourceId)?.name ??
+      activeIds.find((id) => id.sourceId === authoritativeSourceId)?.sourceName ??
+      allIds.find((id) => id.sourceId === authoritativeSourceId)?.sourceName ??
+      null)
+    : null;
+  return {
+    linkedIdentitiesCount,
+    linkedProviders,
+    authoritativeSourceId,
+    authoritativeSourceName,
+    identityConflict: Boolean(u.identityConflict),
+    identityConflictDetail: u.identityConflictDetail ?? null,
+  };
+}
+
+function matchesMultiIdpFilters(
+  u: User,
+  query: Pick<ParsedUsersQuery, 'idpProvider' | 'sourceId' | 'hasConflict'>,
+  index: MultiIdpEnrichmentIndex,
+): boolean {
+  const activeIds = index.activeIdentitiesByUserId.get(u.userId) ?? [];
+  if (query.idpProvider) {
+    const matchesProvider =
+      u.idpProvider === query.idpProvider ||
+      activeIds.some((id) => id.idpProvider === query.idpProvider);
+    if (!matchesProvider) return false;
+  }
+  if (query.sourceId) {
+    const targetSource = index.sourceById.get(query.sourceId);
+    const sameProviderCount = targetSource
+      ? index.allSources.filter((s) => s.provider === targetSource.provider).length
+      : 0;
+    const isPrimaryOrSoleForProvider = Boolean(
+      targetSource && (targetSource.isPrimary || sameProviderCount <= 1),
+    );
+    const matchesSource =
+      u.authoritativeSourceId === query.sourceId ||
+      activeIds.some((id) => {
+        if (id.sourceId === query.sourceId) return true;
+        if (id.sourceId === null && targetSource && id.idpProvider === targetSource.provider) {
+          return isPrimaryOrSoleForProvider;
+        }
+        return false;
+      }) ||
+      (activeIds.length === 0 &&
+        Boolean(targetSource && u.idpProvider === targetSource.provider && isPrimaryOrSoleForProvider));
+    if (!matchesSource) return false;
+  }
+  if (query.hasConflict !== undefined) {
+    if (Boolean(u.identityConflict) !== query.hasConflict) return false;
+  }
+  return true;
+}
+
+async function queryUsersWithMultiIdp(
+  services: AppServices,
+  query: ParsedUsersQuery,
+  authUser?: User,
+): Promise<PaginatedUsersResponse> {
+  const hasMultiIdpFilter =
+    query.idpProvider !== undefined ||
+    query.sourceId !== undefined ||
+    query.hasConflict !== undefined;
+
+  if (!hasMultiIdpFilter) {
+    const [base, allIdentities, allSources] = await Promise.all([
+      queryPaginatedUsers(services, query, authUser),
+      services.repo.listUserIdentities(),
+      services.repo.listIdpSources(),
+    ]);
+    const index = buildMultiIdpIndex(allIdentities, allSources);
+    return {
+      ...base,
+      items: base.items.map((item) => ({
+        ...item,
+        ...buildUserMultiIdpFields(item, index),
+      })),
+    };
+  }
+
+  const now = new Date();
+  const opsSettings = await services.repo.getOpsSettings();
+  const timeZone = normalizeTimeZone(opsSettings.defaultResetTimezone);
+  const billingMonth = getBillingMonthInTz(now, timeZone);
+  const monthStartIso = getMonthStartIsoInTz(now, timeZone);
+  const dayStartIso = getDayStartIsoInTz(now, timeZone);
+
+  const effectiveTeamId =
+    authUser?.role === 'team_manager' ? authUser.teamId : query.teamId || undefined;
+  const effectiveBuId =
+    authUser?.role === 'team_manager'
+      ? undefined
+      : authUser?.role === 'bu_admin'
+        ? authUser.buId
+        : query.buId || undefined;
+
+  const [orgs, bus, teams, users, policies, rollup, bqRollup, allIdentities, allSources] =
+    await Promise.all([
+      services.repo.listOrganizations(),
+      services.repo.listBusinessUnits(),
+      services.repo.listTeams(),
+      services.repo.listUsers({
+        buId: effectiveBuId,
+        teamId: effectiveTeamId,
+      }),
+      services.repo.listBudgetPolicies(),
+      services.repo.getScopeSpendSummary({ monthStartIso, dayStartIso }),
+      services.bqTelemetry.isFinOpsEnabled
+        ? services.bqTelemetry
+            .getScopeSpendSummary({ monthStartIso, dayStartIso })
+            .catch(() => emptyRollup())
+        : Promise.resolve(emptyRollup()),
+      services.repo.listUserIdentities(),
+      services.repo.listIdpSources(),
+    ]);
+
+  const index = buildMultiIdpIndex(allIdentities, allSources);
+  const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
+  const teamNameById = new Map(teams.map((t) => [t.teamId, t.name]));
+  const policyByKey = new Map(policies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
+  const getPolicy = (scopeType: ScopeType, scopeId: string): BudgetPolicy =>
+    policyByKey.get(`${scopeType}:${scopeId}`) ?? makeFallbackPolicy(scopeType, scopeId);
+
+  const orgMetricsById = new Map<string, ScopeBudgetMetrics>();
+  for (const o of orgs) {
+    orgMetricsById.set(
+      o.orgId,
+      buildMetrics({
+        policy: getPolicy('org', o.orgId),
+        agg: mergeScopeAggregate(rollup.monthlyByOrg.get(o.orgId), bqRollup.monthlyByOrg.get(o.orgId), 0),
+        dailyMicroUsd: 0,
+        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('org_monthly', o.orgId, now),
+        now,
+      }),
+    );
+  }
+  const buMetricsById = new Map<string, ScopeBudgetMetrics>();
+  for (const b of bus) {
+    buMetricsById.set(
+      b.buId,
+      buildMetrics({
+        policy: getPolicy('bu', b.buId),
+        agg: mergeScopeAggregate(rollup.monthlyByBu.get(b.buId), bqRollup.monthlyByBu.get(b.buId), 0),
+        dailyMicroUsd: 0,
+        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('bu_monthly', b.buId, now),
+        now,
+      }),
+    );
+  }
+  const teamMetricsById = new Map<string, ScopeBudgetMetrics>();
+  for (const t of teams) {
+    teamMetricsById.set(
+      t.teamId,
+      buildMetrics({
+        policy: getPolicy('team', t.teamId),
+        agg: mergeScopeAggregate(rollup.monthlyByTeam.get(t.teamId), bqRollup.monthlyByTeam.get(t.teamId), 0),
+        dailyMicroUsd: 0,
+        inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('team_monthly', t.teamId, now),
+        now,
+      }),
+    );
+  }
+
+  const facets: PaginatedUsersFacets = {
+    total: users.length,
+    active: 0,
+    suspended: 0,
+    offboarded: 0,
+    healthy: 0,
+    alert: 0,
+    downgraded: 0,
+    blocked: 0,
+  };
+
+  const qLower = query.q?.trim().toLowerCase() ?? '';
+  const candidates: Array<{
+    user: User;
+    buName: string;
+    teamName: string;
+    metrics: ScopeBudgetMetrics;
+    effectiveStatus: BudgetStatus;
+    limitingScope: EnforcementScope | null;
+  }> = [];
+
+  for (const u of users) {
+    if (u.status === 'active') facets.active += 1;
+    else if (u.status === 'suspended') facets.suspended += 1;
+    else facets.offboarded += 1;
+
+    const metrics = buildMetrics({
+      policy: getPolicy('user', u.userId),
+      agg: mergeScopeAggregate(rollup.monthlyByUser.get(u.userId), bqRollup.monthlyByUser.get(u.userId), 0),
+      dailyMicroUsd: Math.max(
+        rollup.dailyByUser.get(u.userId) ?? 0,
+        bqRollup.dailyByUser.get(u.userId) ?? 0,
+      ),
+      inflightMicroUsd: services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+      now,
+    });
+    const { effectiveStatus, limitingScope } = computeEffectiveUserStatus({
+      userMetrics: metrics,
+      teamMetrics: teamMetricsById.get(u.teamId),
+      buMetrics: buMetricsById.get(u.buId),
+      orgMetrics: orgMetricsById.get(u.orgId),
+    });
+
+    if (effectiveStatus === 'healthy') facets.healthy += 1;
+    else if (effectiveStatus === 'alert') facets.alert += 1;
+    else if (effectiveStatus === 'downgraded') facets.downgraded += 1;
+    else facets.blocked += 1;
+
+    if (query.role && u.role !== query.role) continue;
+    if (query.userStatus && u.status !== query.userStatus) continue;
+    if (
+      query.budgetStatus &&
+      effectiveStatus !== query.budgetStatus &&
+      metrics.status !== query.budgetStatus
+    ) {
+      continue;
+    }
+    if (!matchesMultiIdpFilters(u, query, index)) continue;
+
+    const buName = buNameById.get(u.buId) ?? u.buId;
+    const teamName = teamNameById.get(u.teamId) ?? u.teamId;
+    if (qLower) {
+      const hay = `${u.displayName} ${u.email} ${u.userId} ${teamName} ${buName}`.toLowerCase();
+      if (!hay.includes(qLower)) continue;
+    }
+
+    candidates.push({ user: u, buName, teamName, metrics, effectiveStatus, limitingScope });
+  }
+
+  candidates.sort((a, b) => {
+    switch (query.sortBy) {
+      case 'utilization_desc':
+        return (
+          b.metrics.utilizationPct - a.metrics.utilizationPct ||
+          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
+          a.user.displayName.localeCompare(b.user.displayName)
+        );
+      case 'requests_desc':
+        return (
+          b.metrics.requestCount - a.metrics.requestCount ||
+          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd
+        );
+      case 'name_asc':
+        return a.user.displayName.localeCompare(b.user.displayName);
+      case 'spend_desc':
+      default:
+        return (
+          b.metrics.monthlySpendUsd - a.metrics.monthlySpendUsd ||
+          b.metrics.utilizationPct - a.metrics.utilizationPct ||
+          a.user.displayName.localeCompare(b.user.displayName)
+        );
+    }
+  });
+
+  const total = candidates.length;
+  const totalPages = Math.max(1, Math.ceil(total / query.pageSize));
+  const safePage = Math.min(Math.max(1, query.page), totalPages);
+  const startIdx = (safePage - 1) * query.pageSize;
+  const pageSlice = candidates.slice(startIdx, startIdx + query.pageSize);
+
+  const sliceIds = pageSlice.map((c) => c.user.userId);
+  const [redisSnap, sliceKeyArrays] = await Promise.all([
+    sliceIds.length > 0
+      ? services.budgetEngine.getLiveRedisSpendSnapshot(
+          { orgIds: [], buIds: [], teamIds: [], userIds: sliceIds },
+          now,
+        )
+      : Promise.resolve({
+          monthlyByOrg: new Map<string, number>(),
+          monthlyByBu: new Map<string, number>(),
+          monthlyByTeam: new Map<string, number>(),
+          monthlyByUser: new Map<string, number>(),
+          dailyByUser: new Map<string, number>(),
+          inflightMonthlyByOrg: new Map<string, number>(),
+          inflightMonthlyByBu: new Map<string, number>(),
+          inflightMonthlyByTeam: new Map<string, number>(),
+          inflightMonthlyByUser: new Map<string, number>(),
+        }),
+    Promise.all(
+      sliceIds.map((uid) => services.repo.listIssuedKeys({ userId: uid, activeOnly: true })),
+    ),
+  ]);
+
+  const items = pageSlice.map((entry, idx) => {
+    const u = entry.user;
+    const hydratedMetrics = buildMetrics({
+      policy: entry.metrics.policy,
+      agg: mergeScopeAggregate(
+        rollup.monthlyByUser.get(u.userId),
+        bqRollup.monthlyByUser.get(u.userId),
+        redisSnap.monthlyByUser.get(u.userId) ?? 0,
+      ),
+      dailyMicroUsd: Math.max(
+        rollup.dailyByUser.get(u.userId) ?? 0,
+        bqRollup.dailyByUser.get(u.userId) ?? 0,
+        redisSnap.dailyByUser.get(u.userId) ?? 0,
+      ),
+      inflightMicroUsd: Math.max(
+        services.budgetEngine.getLocalInflightMicroUsd('user_monthly', u.userId, now),
+        redisSnap.inflightMonthlyByUser.get(u.userId) ?? 0,
+      ),
+      now,
+    });
+    const hydratedEffective = computeEffectiveUserStatus({
+      userMetrics: hydratedMetrics,
+      teamMetrics: teamMetricsById.get(u.teamId),
+      buMetrics: buMetricsById.get(u.buId),
+      orgMetrics: orgMetricsById.get(u.orgId),
+    });
+    const { status: userStatus, ...userRest } = u;
+    return {
+      ...userRest,
+      ...hydratedMetrics,
+      ...buildUserMultiIdpFields(u, index),
+      userStatus,
+      activeKeyCount: sliceKeyArrays[idx]?.length ?? 0,
+      limitingScope: hydratedEffective.limitingScope,
+      effectiveStatus: hydratedEffective.effectiveStatus,
+      buName: entry.buName,
+      teamName: entry.teamName,
+    };
+  });
+
+  return {
+    billingMonth,
+    generatedAt: now.toISOString(),
+    items,
+    total,
+    page: safePage,
+    pageSize: query.pageSize,
+    totalPages,
+    facets,
+  };
+}
 
 export function registerHierarchyRoutes(app: FastifyInstance, services: AppServices): void {
   // Live Org -> BU -> Team (-> optional User) hierarchy.
@@ -41,6 +511,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
   });
 
   // High-scale server-paginated, searchable user directory (designed for 1,000–50,000+ users)
+  // Supports Multi-IdP filters (idpProvider, sourceId, hasConflict) and batch identity enrichment.
   app.get('/api/v1/users', async (req, reply) => {
     const authUser = getAuthenticatedUser(req);
     if (authUser?.role === 'developer') {
@@ -49,9 +520,9 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         code: 'FORBIDDEN_ROLE',
       });
     }
-    const parsed = parseOrReply(PaginatedUsersQuerySchema, req.query ?? {}, reply);
+    const parsed = parseOrReply(UsersQuerySchema, req.query ?? {}, reply);
     if (!parsed) return;
-    return queryPaginatedUsers(services, parsed, authUser);
+    return queryUsersWithMultiIdp(services, parsed, authUser);
   });
 
   // Full unpaginated People & Budgets CSV export (respects caller RBAC + active filters)
@@ -63,7 +534,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
         code: 'FORBIDDEN_ROLE',
       });
     }
-    const parsed = parseOrReply(PaginatedUsersQuerySchema, req.query ?? {}, reply);
+    const parsed = parseOrReply(UsersQuerySchema, req.query ?? {}, reply);
     if (!parsed) return;
 
     const escapeCsv = (raw: string | number | null | undefined): string => {
@@ -96,7 +567,7 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     let totalPages = 1;
     const maxPages = 250; // up to 25,000 users safely
     while (currentPage <= totalPages && currentPage <= maxPages) {
-      const batch = await queryPaginatedUsers(
+      const batch = await queryUsersWithMultiIdp(
         services,
         { ...parsed, page: currentPage, pageSize: 100 },
         authUser,

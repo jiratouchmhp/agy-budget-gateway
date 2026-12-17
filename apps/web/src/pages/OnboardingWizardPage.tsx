@@ -4,6 +4,7 @@ import type {
   AuthMode,
   DeploymentProfile,
   DiscoveredIdpGroup,
+  IdpLiveTestResponse,
   IdpProvider,
   IdpSyncResult,
   OnboardingCompleteInput,
@@ -65,6 +66,7 @@ import {
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
 import { StatusTag, UserStatusTag } from '../components/StatusTag';
+import { IdpLiveTestChecklist } from '../components/identity/IdpLiveTestChecklist';
 import { useToast } from '../components/ToastProvider';
 import {
   formatAuthModeLabel,
@@ -2151,7 +2153,29 @@ export function OnboardingWizardPage({
                   </div>
 
                   {/* Discovery & Live Group Result Panel */}
-                  {idpTestResult ? (
+                  {testingIdp || (idpTestResult?.checks && idpTestResult.checks.length > 0) ? (
+                    <div data-testid="onboarding-idp-test-result">
+                      <IdpLiveTestChecklist
+                        result={
+                          idpTestResult?.checks && idpTestResult.checks.length > 0
+                            ? ({
+                                ...idpTestResult,
+                                overallStatus:
+                                  idpTestResult.overallStatus ??
+                                  (idpTestResult.ok ? 'passed' : 'failed'),
+                                canApply: idpTestResult.canApply ?? idpTestResult.ok,
+                                testedAt: idpTestResult.testedAt ?? new Date().toISOString(),
+                                totalLatencyMs: idpTestResult.totalLatencyMs ?? 0,
+                                checks: idpTestResult.checks,
+                                userPreview: idpTestResult.userPreview ?? null,
+                              } satisfies IdpLiveTestResponse)
+                            : null
+                        }
+                        loading={testingIdp}
+                        onRerun={() => void handleTestIdp()}
+                      />
+                    </div>
+                  ) : idpTestResult ? (
                     <div
                       data-testid="onboarding-idp-test-result"
                       className={`space-y-2.5 rounded-lg border px-4 py-3.5 text-xs ${

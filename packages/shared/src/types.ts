@@ -26,6 +26,32 @@ export type UnmappedUserPolicy = 'deny' | 'jit_default_team';
 
 export type IdpSyncMode = 'directory_api_live' | 'jit_claims_only' | 'standalone_local';
 
+export type AccountLinkingPolicy = 'verified_email' | 'strict_per_source';
+
+export type MultiIdpConflictPolicy = 'source_priority' | 'highest_privilege' | 'manual_review';
+
+export type CrossSourceOffboardPolicy = 'primary_authoritative' | 'all_sources_absent';
+
+export type IdpLiveTestStatus = 'passed' | 'warning' | 'failed';
+
+export type IdpLiveTestSeverity = 'critical' | 'warning' | 'info';
+
+export type IdpLiveTestCheckStatus = 'pass' | 'warn' | 'fail' | 'skipped';
+
+export type IdpOverallStatus = 'connected' | 'action_required' | 'not_configured' | 'local_mode';
+
+export type UserIdentityLinkStatus = 'active' | 'unlinked' | 'disabled_in_idp';
+
+export type IdpSyncPlannedActionType =
+  | 'create'
+  | 'update'
+  | 'offboard'
+  | 'reactivate'
+  | 'skip_admin_suspended'
+  | 'link_identity'
+  | 'unlink_secondary_identity'
+  | 'conflict_flagged';
+
 export type SeedMode = 'bootstrap' | 'demo' | 'none';
 
 export type UserRole =
@@ -150,6 +176,9 @@ export interface User {
   status: UserStatus;
   statusSource?: UserStatusSource;
   citizenIdHash?: string | null;
+  authoritativeSourceId?: string | null;
+  identityConflict?: boolean;
+  identityConflictDetail?: string | null;
   lastIdpSyncAt: string;
   createdAt: string;
   updatedAt: string;
@@ -216,6 +245,9 @@ export interface CreateUserInput {
   idpProvider?: IdpProvider;
   idpSubject?: string;
   citizenIdHash?: string | null;
+  authoritativeSourceId?: string | null;
+  identityConflict?: boolean;
+  identityConflictDetail?: string | null;
   monthlyUsdLimit?: number;
   dailyUsdLimit?: number | null;
 }
@@ -228,6 +260,9 @@ export interface UpdateUserInput {
   status?: UserStatus;
   statusSource?: UserStatusSource;
   citizenIdHash?: string | null;
+  authoritativeSourceId?: string | null;
+  identityConflict?: boolean;
+  identityConflictDetail?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -344,6 +379,12 @@ export interface UserNode extends Omit<User, 'status'>, ScopeBudgetMetrics {
   limitingScope?: EnforcementScope | null;
   /** Effective status taking all ancestor ceilings (team/BU/org) into account. */
   effectiveStatus?: BudgetStatus;
+  /** Count of linked external IdP identities for this canonical user (multi-IdP summary). */
+  linkedIdentitiesCount?: number;
+  /** Distinct IdP providers linked to this canonical user (multi-IdP summary). */
+  linkedProviders?: IdpProvider[];
+  /** Human-readable name of the user's authoritative IdP source, if assigned. */
+  authoritativeSourceName?: string | null;
 }
 
 export interface TeamNode extends Team, ScopeBudgetMetrics {
@@ -686,6 +727,12 @@ export interface IdpConfig {
   lastSyncMode?: string | null;
   lastSyncGroupsDiscovered?: number | null;
   lastOffboardSkippedReason?: string | null;
+  lastLiveTestAt?: string | null;
+  lastLiveTestStatus?: IdpLiveTestStatus | null;
+  lastLiveTestSummary?: string | null;
+  accountLinkingPolicy?: AccountLinkingPolicy;
+  multiIdpConflictPolicy?: MultiIdpConflictPolicy;
+  crossSourceOffboardPolicy?: CrossSourceOffboardPolicy;
   autoOffboardEnabled: boolean;
   updatedAt: string;
 }
@@ -709,11 +756,141 @@ export interface UpdateIdpConfigInput {
   allowLocalSelfRegistration?: boolean;
   bootstrapAdminRetired?: boolean;
   syncIntervalMinutes?: number;
+  lastLiveTestAt?: string | null;
+  lastLiveTestStatus?: IdpLiveTestStatus | null;
+  lastLiveTestSummary?: string | null;
+  accountLinkingPolicy?: AccountLinkingPolicy;
+  multiIdpConflictPolicy?: MultiIdpConflictPolicy;
+  crossSourceOffboardPolicy?: CrossSourceOffboardPolicy;
   autoOffboardEnabled?: boolean;
+}
+
+export interface UpdateMultiIdpPoliciesInput {
+  accountLinkingPolicy?: AccountLinkingPolicy;
+  multiIdpConflictPolicy?: MultiIdpConflictPolicy;
+  crossSourceOffboardPolicy?: CrossSourceOffboardPolicy;
+}
+
+export interface IdpSourceConfig {
+  sourceId: string;
+  name: string;
+  provider: IdpProvider;
+  enabled: boolean;
+  isPrimary: boolean;
+  /** Precedence order (1..1000, lower = higher precedence). */
+  priority: number;
+  allowedDomains: string[];
+  entraTenantId: string;
+  entraClientId: string;
+  entraIssuerUrl: string;
+  gcpClientId: string;
+  gcpDomain: string;
+  gcpCustomerId: string;
+  oidcIssuerUrl: string;
+  oidcClientId: string;
+  oidcGroupsClaim: string;
+  oidcScopes: string;
+  oidcAcrValues: string;
+  oidcCitizenIdClaim: string;
+  allowLocalSelfRegistration: boolean;
+  unmappedUserPolicy: UnmappedUserPolicy;
+  defaultTeamId: string | null;
+  syncIntervalMinutes: number;
+  autoOffboardEnabled: boolean;
+  lastLiveTestAt: string | null;
+  lastLiveTestStatus: IdpLiveTestStatus | null;
+  lastLiveTestSummary: string | null;
+  lastSyncAt: string | null;
+  lastSyncMode: string | null;
+  lastSyncGroupsDiscovered: number | null;
+  lastOffboardSkippedReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateIdpSourceInput {
+  sourceId?: string;
+  name: string;
+  provider: IdpProvider;
+  enabled?: boolean;
+  isPrimary?: boolean;
+  priority?: number;
+  allowedDomains?: string[];
+  entraTenantId?: string;
+  entraClientId?: string;
+  entraIssuerUrl?: string;
+  gcpClientId?: string;
+  gcpDomain?: string;
+  gcpCustomerId?: string;
+  oidcIssuerUrl?: string;
+  oidcClientId?: string;
+  oidcGroupsClaim?: string;
+  oidcScopes?: string;
+  oidcAcrValues?: string;
+  oidcCitizenIdClaim?: string;
+  allowLocalSelfRegistration?: boolean;
+  unmappedUserPolicy?: UnmappedUserPolicy;
+  defaultTeamId?: string | null;
+  syncIntervalMinutes?: number;
+  autoOffboardEnabled?: boolean;
+}
+
+export interface UpdateIdpSourceInput {
+  name?: string;
+  provider?: IdpProvider;
+  enabled?: boolean;
+  isPrimary?: boolean;
+  priority?: number;
+  allowedDomains?: string[];
+  entraTenantId?: string;
+  entraClientId?: string;
+  entraIssuerUrl?: string;
+  gcpClientId?: string;
+  gcpDomain?: string;
+  gcpCustomerId?: string;
+  oidcIssuerUrl?: string;
+  oidcClientId?: string;
+  oidcGroupsClaim?: string;
+  oidcScopes?: string;
+  oidcAcrValues?: string;
+  oidcCitizenIdClaim?: string;
+  allowLocalSelfRegistration?: boolean;
+  unmappedUserPolicy?: UnmappedUserPolicy;
+  defaultTeamId?: string | null;
+  syncIntervalMinutes?: number;
+  autoOffboardEnabled?: boolean;
+  lastLiveTestAt?: string | null;
+  lastLiveTestStatus?: IdpLiveTestStatus | null;
+  lastLiveTestSummary?: string | null;
+}
+
+export interface UserIdentityLink {
+  identityId: string;
+  userId: string;
+  sourceId: string | null;
+  sourceName?: string | null;
+  idpProvider: IdpProvider;
+  idpSubject: string;
+  externalEmail: string;
+  emailVerified: boolean;
+  isAuthoritative: boolean;
+  status: UserIdentityLinkStatus;
+  lastGroups: string[];
+  lastSeenAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ResolveIdentityConflictInput {
+  authoritativeSourceId: string;
+  roleOverride?: UserRole;
+  teamIdOverride?: string;
+  note?: string;
 }
 
 export interface IdpGroupMapping {
   mappingId: string;
+  sourceId?: string | null;
   idpProvider: IdpProvider;
   idpGroupId: string;
   idpGroupName: string;
@@ -728,6 +905,7 @@ export interface IdpGroupMapping {
 }
 
 export interface CreateIdpGroupMappingInput {
+  sourceId?: string | null;
   idpProvider: IdpProvider;
   idpGroupId: string;
   idpGroupName: string;
@@ -739,6 +917,7 @@ export interface CreateIdpGroupMappingInput {
 }
 
 export interface UpdateIdpGroupMappingInput {
+  sourceId?: string | null;
   idpGroupName?: string;
   buId?: string;
   teamId?: string;
@@ -843,6 +1022,33 @@ export interface RevokeUserResponse {
   reason: string;
 }
 
+export interface IdpSyncPlannedAction {
+  email: string;
+  action: IdpSyncPlannedActionType;
+  fromTeam: string | null;
+  toTeam: string | null;
+  fromRole: UserRole | null;
+  toRole: UserRole | null;
+  reason: string;
+  sourceId?: string | null;
+  sourceName?: string | null;
+}
+
+export interface IdpSyncPerSourceResult {
+  sourceId: string;
+  sourceName: string;
+  provider: IdpProvider;
+  syncMode: IdpSyncMode;
+  groupsDiscovered: number;
+  usersCreated: number;
+  usersUpdated: number;
+  usersOffboarded: number;
+  identitiesLinked: number;
+  secondaryIdentitiesUnlinked: number;
+  conflictsFlagged: number;
+  warning: string | null;
+}
+
 export interface IdpSyncResult {
   provider: IdpProvider;
   syncMode: IdpSyncMode;
@@ -861,6 +1067,174 @@ export interface IdpSyncResult {
   plannedCreates?: number;
   plannedUpdates?: number;
   plannedOffboards?: number;
+  sourceId?: string | null;
+  sourceName?: string | null;
+  identitiesLinked?: number;
+  secondaryIdentitiesUnlinked?: number;
+  conflictsFlagged?: number;
+  perSourceResults?: IdpSyncPerSourceResult[];
+}
+
+export interface IdpLiveTestCheck {
+  id: string;
+  label: string;
+  severity: IdpLiveTestSeverity;
+  status: IdpLiveTestCheckStatus;
+  latencyMs?: number;
+  detail: string;
+  remediation?: string | null;
+  metadata?: Record<string, string | number | boolean | null>;
+}
+
+export interface IdpTestUserResolutionPreview {
+  email: string;
+  matchedGroups: string[];
+  resolvedMappingId: string | null;
+  resolvedBuName: string | null;
+  resolvedTeamName: string | null;
+  resolvedRole: UserRole | null;
+  outcome: 'mapped' | 'jit_default_team' | 'denied';
+  reason: string;
+}
+
+export interface IdpLiveTestResponse extends OnboardingTestIdpResponse {
+  overallStatus: IdpLiveTestStatus;
+  canApply: boolean;
+  testedAt: string;
+  totalLatencyMs: number;
+  checks: IdpLiveTestCheck[];
+  userPreview: IdpTestUserResolutionPreview | null;
+}
+
+export interface IdpSourceStatusItem {
+  sourceId: string;
+  name: string;
+  provider: IdpProvider;
+  enabled: boolean;
+  isPrimary: boolean;
+  priority: number;
+  allowedDomains: string[];
+  tenantOrDomain: string;
+  overallStatus: IdpOverallStatus;
+  statusHeadline: string;
+  remediation: string | null;
+  mappedGroupsCount: number;
+  linkedUsersCount: number;
+  lastLiveTestAt: string | null;
+  lastLiveTestStatus: IdpLiveTestStatus | null;
+  lastLiveTestSummary: string | null;
+  lastSyncAt: string | null;
+  lastSyncMode: string | null;
+  lastSyncGroupsDiscovered: number | null;
+  lastOffboardSkippedReason: string | null;
+  autoOffboardEnabled: boolean;
+  syncIntervalMinutes: number;
+  unmappedUserPolicy: UnmappedUserPolicy;
+}
+
+export interface IdpStatusSummary {
+  overallStatus: IdpOverallStatus;
+  statusHeadline: string;
+  statusDetail: string;
+  remediation: string | null;
+  authMode: AuthMode;
+  deploymentProfile: DeploymentProfile;
+  activeProvider: IdpProvider;
+  primarySourceId: string | null;
+  tenantOrDomain: string;
+  ssoReady: boolean;
+  adminSsoVerified: boolean;
+  lastVerifiedAdminSsoAt: string | null;
+  lastVerifiedAdminSsoEmail: string | null;
+  bootstrapAdminRetired: boolean;
+  oidcRedirectUri: string;
+  controlPlaneServiceAccountEmail: string | null;
+  sources: IdpSourceStatusItem[];
+  enabledSourceCount: number;
+  multiIdpPolicies: {
+    accountLinkingPolicy: AccountLinkingPolicy;
+    multiIdpConflictPolicy: MultiIdpConflictPolicy;
+    crossSourceOffboardPolicy: CrossSourceOffboardPolicy;
+  };
+  directorySync: {
+    mode: string | null;
+    lastSyncAt: string | null;
+    groupsDiscovered: number;
+    mappedGroupsCount: number;
+    activeUsersCount: number;
+    offboardedUsersCount: number;
+    multiSourceUsersCount: number;
+    identityConflictCount: number;
+    autoOffboardEnabled: boolean;
+    syncIntervalMinutes: number;
+    lastOffboardSkippedReason: string | null;
+  };
+  lastLiveTest: {
+    testedAt: string | null;
+    status: IdpLiveTestStatus | null;
+    summary: string | null;
+  };
+  partnerFederation: {
+    totalCount: number;
+    enabledCount: number;
+  };
+}
+
+export interface StagedIdpGroupMappingInput {
+  mappingId?: string;
+  sourceId?: string | null;
+  idpProvider?: IdpProvider;
+  idpGroupId: string;
+  idpGroupName?: string;
+  orgId?: string;
+  buId?: string;
+  teamId: string;
+  assignedRole?: UserRole;
+  priority?: number;
+}
+
+export interface IdpTestConnectionInput {
+  sourceId?: string | null;
+  provider?: IdpProvider;
+  entraTenantId?: string;
+  entraClientId?: string;
+  entraIssuerUrl?: string;
+  gcpClientId?: string;
+  gcpDomain?: string;
+  gcpCustomerId?: string;
+  oidcIssuerUrl?: string;
+  oidcClientId?: string;
+  oidcGroupsClaim?: string;
+  oidcScopes?: string;
+  oidcAcrValues?: string;
+  oidcCitizenIdClaim?: string;
+  allowLocalSelfRegistration?: boolean;
+  autoOffboardEnabled?: boolean;
+  syncIntervalMinutes?: number;
+  allowedDomains?: string[];
+  unmappedUserPolicy?: UnmappedUserPolicy;
+  defaultTeamId?: string | null;
+  stagedMappings?: StagedIdpGroupMappingInput[];
+  testUserEmail?: string;
+  sampleGroups?: string[];
+  persistStatus?: boolean;
+}
+
+export interface IdpSyncCandidateConfig extends UpdateIdpConfigInput {
+  provider?: IdpProvider;
+  name?: string;
+  enabled?: boolean;
+  isPrimary?: boolean;
+  priority?: number;
+  allowedDomains?: string[];
+}
+
+export interface IdpSyncCandidateBody {
+  dryRun?: boolean;
+  forceOffboard?: boolean;
+  sourceId?: string | null;
+  candidateConfig?: IdpSyncCandidateConfig;
+  candidateMappings?: StagedIdpGroupMappingInput[];
 }
 
 /** Append-only audit trail of Control Plane administrative changes. */
@@ -1166,6 +1540,21 @@ export interface RankedScopeSummary {
   requestCount: number;
 }
 
+export interface PaginatedUsersQuery {
+  q?: string;
+  buId?: string;
+  teamId?: string;
+  role?: UserRole;
+  userStatus?: UserStatus;
+  budgetStatus?: BudgetStatus;
+  idpProvider?: IdpProvider;
+  sourceId?: string;
+  hasConflict?: boolean;
+  sortBy?: 'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc';
+  page?: number;
+  pageSize?: number;
+}
+
 export interface PaginatedUsersFacets {
   total: number;
   active: number;
@@ -1399,6 +1788,14 @@ export interface BootstrapConfig {
   initialAdmins: BootstrapInitialAdmin[];
 }
 
+export interface EnabledOidcSourceSummary {
+  sourceId: string;
+  name: string;
+  provider: IdpProvider;
+  isPrimary: boolean;
+  allowedDomains: string[];
+}
+
 export interface OpsCapabilities {
   authMode: AuthMode;
   seedMode: SeedMode;
@@ -1456,6 +1853,7 @@ export interface OpsCapabilities {
   displayCurrency?: DisplayCurrency;
   exchangeRateToUsd?: number;
   deployedPromptAuditRetentionDays?: number;
+  enabledOidcSources?: EnabledOidcSourceSummary[];
 }
 
 export interface RevokePhase1KeysResponse {
@@ -1564,6 +1962,7 @@ export interface OnboardingStatusResponse {
 export interface OnboardingTestIdpResponse {
   ok: boolean;
   provider: IdpProvider;
+  sourceId?: string | null;
   issuer?: string;
   jwksUri?: string;
   message: string;
@@ -1571,6 +1970,12 @@ export interface OnboardingTestIdpResponse {
   directorySyncMode?: IdpSyncMode;
   directorySyncMessage?: string;
   controlPlaneServiceAccountEmail?: string | null;
+  overallStatus?: IdpLiveTestStatus;
+  canApply?: boolean;
+  testedAt?: string;
+  totalLatencyMs?: number;
+  checks?: IdpLiveTestCheck[];
+  userPreview?: IdpTestUserResolutionPreview | null;
 }
 
 export interface OnboardingCompleteInput {
@@ -2691,6 +3096,27 @@ export interface UpdatePartnerFederationInput {
   defaultMonthlyUsdLimit?: number;
   defaultDailyUsdLimit?: number;
   maxParallelRequests?: number;
+}
+
+export interface PartnerTestConnectionInput {
+  partnerId?: string;
+  issuer: string;
+  audience: string;
+  verificationMethod: PartnerVerificationMethod;
+  jwksUrl?: string | null;
+  publicKeyPem?: string | null;
+  secretEnvVar?: string | null;
+}
+
+export interface PartnerLiveTestResponse {
+  ok: boolean;
+  verificationMethod: PartnerVerificationMethod;
+  latencyMs: number;
+  message: string;
+  keyCount?: number;
+  keyIds?: string[];
+  algorithmHint?: string;
+  remediation?: string | null;
 }
 
 export interface EnrollmentDeepLinks {

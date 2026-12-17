@@ -1,7 +1,15 @@
-import { useEffect, useState } from 'react';
-import type { FinOpsStatusClass, OpsCapabilities, UserRole } from '@agy/shared';
+import { useCallback, useEffect, useState } from 'react';
+import type {
+  FinOpsStatusClass,
+  IdpOverallStatus,
+  IdpStatusSummary,
+  OpsCapabilities,
+  UserRole,
+} from '@agy/shared';
+import { getIdpStatus } from '../api/client';
 import { EnrolledDevicesPanel } from '../components/EnrolledDevicesPanel';
 import { cn } from '../utils/cn';
+import { formatIdpProviderLabel } from '../utils/format';
 import { ActiveKeysPage } from './ActiveKeysPage';
 import { AuditLogsPage } from './AuditLogsPage';
 import { IdentityPage } from './IdentityPage';
@@ -17,6 +25,62 @@ interface AccessWorkspaceProps {
   userRole?: UserRole | null;
   canViewIdentity: boolean;
   onOpenPeople?: () => void;
+}
+
+function resolveIdpDotClass(overallStatus: IdpOverallStatus | undefined): string {
+  switch (overallStatus) {
+    case 'connected':
+      return 'bg-positive';
+    case 'action_required':
+      return 'bg-status-alert';
+    case 'not_configured':
+    case 'local_mode':
+    default:
+      return 'bg-muted';
+  }
+}
+
+function buildIdpPillMeta(status: IdpStatusSummary): {
+  label: string;
+  dotClass: string;
+  pillClass: string;
+} {
+  const conflicts = status.directorySync.identityConflictCount;
+  if (status.overallStatus === 'action_required' || conflicts > 0) {
+    return {
+      label:
+        conflicts > 0
+          ? `${conflicts} Conflict${conflicts === 1 ? '' : 's'}`
+          : 'Action Required',
+      dotClass: 'bg-status-alert',
+      pillClass:
+        'border-status-alert-border bg-status-alert-bg/55 text-status-alert hover:bg-status-alert-bg/85',
+    };
+  }
+  if (status.overallStatus === 'connected') {
+    const label =
+      status.enabledSourceCount > 1
+        ? `${status.enabledSourceCount} IdPs Connected`
+        : `${formatIdpProviderLabel(status.activeProvider)} · Connected`;
+    return {
+      label,
+      dotClass: 'bg-positive',
+      pillClass:
+        'border-status-healthy-border bg-positive-soft/60 text-ink hover:bg-positive-soft',
+    };
+  }
+  if (status.overallStatus === 'local_mode') {
+    return {
+      label: 'Local Mode',
+      dotClass: 'bg-muted',
+      pillClass: 'border-line bg-card text-mid hover:bg-well hover:text-ink',
+    };
+  }
+  return {
+    label: 'Set Up IdP',
+    dotClass: 'bg-muted',
+    pillClass: 'border-line bg-card text-ink hover:border-plot hover:text-plot',
+  };
 }
 
 export function AccessWorkspace({
@@ -45,12 +109,41 @@ export function AccessWorkspace({
   const [keysSubView, setKeysSubView] = useState<KeysSubView>(
     capabilities?.deploymentProfile === 'government_citizen' ? 'devices' : 'keys',
   );
+  const [idpStatus, setIdpStatus] = useState<IdpStatusSummary | null>(null);
+  const [openWizardNonce, setOpenWizardNonce] = useState(0);
 
   useEffect(() => {
     setActiveTab(resolveValidTab(initialTab));
   }, [initialTab, canViewIdentity, canViewKeys]);
 
+  const fetchIdpStatus = useCallback(async () => {
+    if (!canViewIdentity) return;
+    try {
+      const summary = await getIdpStatus();
+      setIdpStatus(summary);
+    } catch {
+      // Keep header clean if transient
+    }
+  }, [canViewIdentity]);
+
+  useEffect(() => {
+    void fetchIdpStatus();
+  }, [fetchIdpStatus]);
+
+  const handleIdpStatusChange = useCallback((nextStatus: IdpStatusSummary) => {
+    setIdpStatus(nextStatus);
+  }, []);
+
+  function handleIdpPillClick() {
+    if (!canViewIdentity) return;
+    setActiveTab('identity');
+    if (idpStatus?.overallStatus === 'not_configured') {
+      setOpenWizardNonce((n) => n + 1);
+    }
+  }
+
   const showTabBar = canViewIdentity || canViewKeys;
+  const pillMeta = idpStatus ? buildIdpPillMeta(idpStatus) : null;
 
   return (
     <div className="space-y-5" data-testid="access-workspace">
@@ -74,12 +167,22 @@ export function AccessWorkspace({
                   aria-selected={activeTab === 'identity'}
                   onClick={() => setActiveTab('identity')}
                   className={cn(
-                    'rounded-md px-3 py-1 font-medium transition-colors',
+                    'inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors',
                     activeTab === 'identity'
                       ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                       : 'text-mid hover:text-ink',
                   )}
                 >
+                  {idpStatus ? (
+                    <span
+                      aria-hidden="true"
+                      data-testid="access-tab-identity-dot"
+                      className={cn(
+                        'h-1.5 w-1.5 shrink-0 rounded-full',
+                        resolveIdpDotClass(idpStatus.overallStatus),
+                      )}
+                    />
+                  ) : null}
                   Identity &amp; SSO
                 </button>
               ) : null}
@@ -119,6 +222,27 @@ export function AccessWorkspace({
             </div>
           ) : null}
         </div>
+
+        {/* Calm IdP Status Pill visible across all 3 Access tabs */}
+        {canViewIdentity && pillMeta ? (
+          <button
+            type="button"
+            id="access-idp-status-pill"
+            data-testid="access-idp-status-pill"
+            onClick={handleIdpPillClick}
+            title={idpStatus?.statusHeadline ?? 'Open Identity & SSO'}
+            className={cn(
+              'inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
+              pillMeta.pillClass,
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className={cn('h-2 w-2 shrink-0 rounded-full', pillMeta.dotClass)}
+            />
+            <span className="truncate max-w-[240px]">{pillMeta.label}</span>
+          </button>
+        ) : null}
       </div>
 
       {activeTab === 'identity' && canViewIdentity ? (
@@ -126,6 +250,8 @@ export function AccessWorkspace({
           onOpenPeople={onOpenPeople}
           userRole={userRole}
           capabilities={capabilities}
+          onIdpStatusChange={handleIdpStatusChange}
+          openWizardNonce={openWizardNonce}
         />
       ) : activeTab === 'keys' && canViewKeys ? (
         <div className="space-y-4">

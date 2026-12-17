@@ -1,0 +1,1872 @@
+import crypto from 'node:crypto';
+import type { FastifyRequest } from 'fastify';
+import {
+  isSafeHttpsIssuerUrl,
+  type AuthMode,
+  type IdpConfig,
+  type IdpGroupMapping,
+  type IdpLiveTestCheck,
+  type IdpLiveTestResponse,
+  type IdpLiveTestStatus,
+  type IdpOverallStatus,
+  type IdpProvider,
+  type IdpSourceConfig,
+  type IdpSourceStatusItem,
+  type IdpStatusSummary,
+  type IdpTestConnectionInput,
+  type IdpTestUserResolutionPreview,
+  type PartnerLiveTestResponse,
+  type PartnerTestConnectionInput,
+  type StagedIdpGroupMappingInput,
+  type Team,
+} from '@agy/shared';
+import { isStandaloneIdpProvider } from '../config.js';
+import {
+  getAuthenticatedUser,
+  getIapIdentity,
+  type AppServices,
+} from '../routes/context.js';
+import { resolveOidcClientConfig } from '../routes/oidcSso.js';
+import type { FetchImpl } from './litellmClient.js';
+import {
+  idpSourceToConfig,
+  isEmailDomainAllowedForSource,
+} from './multiIdpUserResolver.js';
+
+const LIVE_TEST_HTTP_TIMEOUT_MS = 5_000;
+
+interface OidcDiscoveryDocument {
+  issuer?: string;
+  authorization_endpoint?: string;
+  token_endpoint?: string;
+  jwks_uri?: string;
+  userinfo_endpoint?: string;
+}
+
+interface JwkEntry {
+  kty?: string;
+  alg?: string;
+  kid?: string;
+  use?: string;
+  crv?: string;
+}
+
+interface JwksDocument {
+  keys?: JwkEntry[];
+}
+
+function deriveControlPlaneOrigin(
+  req: FastifyRequest | undefined,
+  configuredControlPlaneHost: string,
+): string {
+  if (req) {
+    const rawFwdHost = req.headers['x-forwarded-host'];
+    const fwdHost = (Array.isArray(rawFwdHost) ? rawFwdHost[0] : rawFwdHost)
+      ?.split(',')[0]
+      ?.trim();
+    const rawHost = req.headers.host;
+    const headerHost =
+      fwdHost || (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.trim() || '';
+
+    const rawProto = req.headers['x-forwarded-proto'];
+    const proto =
+      (Array.isArray(rawProto) ? rawProto[0] : rawProto)?.split(',')[0]?.trim() ||
+      req.protocol ||
+      'https';
+
+    if (headerHost && headerHost !== 'localhost:80') {
+      try {
+        return new URL(`${proto}://${headerHost}`).origin;
+      } catch {
+        // Fall through to configured host
+      }
+    }
+  }
+
+  try {
+    return new URL(configuredControlPlaneHost).origin;
+  } catch {
+    return 'http://localhost:8080';
+  }
+}
+
+function getExplicitConfigClientId(services: AppServices): string {
+  return services.config.oidcClientId &&
+    services.config.oidcClientId !== 'agy-enterprise-control-plane'
+    ? services.config.oidcClientId.trim()
+    : '';
+}
+
+function resolveCandidateIssuerAndClient(
+  probeConfig: IdpConfig,
+  services: AppServices,
+  isSecondarySource: boolean,
+): { issuer: string; clientId: string } {
+  const provider = probeConfig.activeProvider;
+  const resolved = resolveOidcClientConfig(probeConfig, services.config);
+
+  if (provider === 'gcp_cloud_identity') {
+    return {
+      issuer: 'https://accounts.google.com',
+      clientId: isSecondarySource
+        ? probeConfig.gcpClientId.trim()
+        : (resolved?.clientId ?? probeConfig.gcpClientId.trim()),
+    };
+  }
+
+  if (provider === 'entra_id') {
+    const ownIssuer = (
+      probeConfig.entraIssuerUrl.trim() ||
+      (probeConfig.entraTenantId.trim()
+        ? `https://login.microsoftonline.com/${encodeURIComponent(probeConfig.entraTenantId.trim())}/v2.0`
+        : '')
+    ).trim();
+    const issuer = ownIssuer || (!isSecondarySource ? (resolved?.issuer ?? '') : '');
+    const clientId = isSecondarySource
+      ? probeConfig.entraClientId.trim()
+      : (resolved?.clientId ?? probeConfig.entraClientId.trim());
+    return { issuer, clientId };
+  }
+
+  if (provider === 'generic_oidc') {
+    const issuer =
+      probeConfig.oidcIssuerUrl.trim() || (!isSecondarySource ? (resolved?.issuer ?? '') : '');
+    const clientId = isSecondarySource
+      ? probeConfig.oidcClientId.trim()
+      : (resolved?.clientId ?? probeConfig.oidcClientId.trim());
+    return { issuer, clientId };
+  }
+
+  return { issuer: '', clientId: '' };
+}
+
+function buildAuthModeCompatibilityCheck(
+  provider: IdpProvider,
+  authMode: AuthMode,
+  isSecondarySource: boolean,
+): IdpLiveTestCheck {
+  const label = 'Auth Mode Compatibility';
+  if (authMode === 'dev_open') {
+    return {
+      id: 'auth_mode_compatibility',
+      label,
+      severity: 'critical',
+      status: 'pass',
+      latencyMs: 0,
+      detail: `Deployment AUTH_MODE is 'dev_open' — '${provider}' can be tested and staged freely.`,
+      remediation: null,
+      metadata: { authMode, provider },
+    };
+  }
+
+  if (isStandaloneIdpProvider(provider)) {
+    if (authMode === 'gcp_identity') {
+      return {
+        id: 'auth_mode_compatibility',
+        label,
+        severity: 'critical',
+        status: 'fail',
+        latencyMs: 0,
+        detail: `Provider '${provider}' is incompatible with AUTH_MODE='gcp_identity' (Cloud Run IAP requires Google Cloud Identity headers at the edge).`,
+        remediation:
+          "Keep 'gcp_cloud_identity' under Cloud Run IAP, or redeploy with AUTH_MODE='local_pilot' / 'self_serve' for local password authentication.",
+        metadata: { authMode, provider },
+      };
+    }
+    if (authMode === 'oidc_sso') {
+      return {
+        id: 'auth_mode_compatibility',
+        label,
+        severity: 'critical',
+        status: 'warn',
+        latencyMs: 0,
+        detail: `AUTH_MODE is 'oidc_sso'; standalone local login is active only when AUTH_MODE='local_pilot' or 'self_serve'.`,
+        remediation:
+          "Use an external OIDC provider ('gcp_cloud_identity', 'entra_id', or 'generic_oidc'), or redeploy with AUTH_MODE='local_pilot'.",
+        metadata: { authMode, provider },
+      };
+    }
+    return {
+      id: 'auth_mode_compatibility',
+      label,
+      severity: 'critical',
+      status: 'pass',
+      latencyMs: 0,
+      detail: `AUTH_MODE='${authMode}' supports '${provider}' local signed-session authentication.`,
+      remediation: null,
+      metadata: { authMode, provider },
+    };
+  }
+
+  // External IdP provider
+  if (authMode === 'gcp_identity') {
+    if (provider === 'gcp_cloud_identity') {
+      return {
+        id: 'auth_mode_compatibility',
+        label,
+        severity: 'critical',
+        status: 'pass',
+        latencyMs: 0,
+        detail: `AUTH_MODE='gcp_identity' (Cloud Run IAP) matches Google Cloud Identity.`,
+        remediation: null,
+        metadata: { authMode, provider },
+      };
+    }
+    return {
+      id: 'auth_mode_compatibility',
+      label,
+      severity: 'critical',
+      status: 'warn',
+      latencyMs: 0,
+      detail: isSecondarySource
+        ? `AUTH_MODE='gcp_identity' enforces Cloud Run IAP for primary Google logins; secondary '${provider}' source is compatible for Multi-IdP directory sync and OIDC linking.`
+        : `AUTH_MODE='gcp_identity' enforces Cloud Run IAP Google headers at the portal edge; interactive '${provider}' SSO requires AUTH_MODE='oidc_sso'.`,
+      remediation:
+        "If users should sign in interactively with this provider without Google IAP, redeploy with AUTH_MODE='oidc_sso'.",
+      metadata: { authMode, provider, isSecondarySource },
+    };
+  }
+
+  return {
+    id: 'auth_mode_compatibility',
+    label,
+    severity: 'critical',
+    status: 'pass',
+    latencyMs: 0,
+    detail: `AUTH_MODE='${authMode}' is compatible with external OIDC provider '${provider}'.`,
+    remediation: null,
+    metadata: { authMode, provider },
+  };
+}
+
+function normalizeStagedMappings(
+  staged: StagedIdpGroupMappingInput[],
+  defaultProvider: IdpProvider,
+  defaultSourceId: string | null,
+  teamById: Map<string, Team>,
+): IdpGroupMapping[] {
+  const result: IdpGroupMapping[] = [];
+  for (let i = 0; i < staged.length; i += 1) {
+    const item = staged[i];
+    const team = teamById.get(item.teamId);
+    result.push({
+      mappingId: item.mappingId?.trim() || `staged-${i + 1}`,
+      sourceId: item.sourceId !== undefined ? item.sourceId : defaultSourceId,
+      idpProvider: item.idpProvider ?? defaultProvider,
+      idpGroupId: item.idpGroupId.trim(),
+      idpGroupName: item.idpGroupName?.trim() || item.idpGroupId.trim(),
+      orgId: item.orgId ?? team?.orgId ?? 'org-enterprise',
+      buId: item.buId ?? team?.buId ?? '',
+      teamId: item.teamId,
+      assignedRole: item.assignedRole ?? 'developer',
+      priority: item.priority ?? 100,
+    });
+  }
+  return result;
+}
+
+function filterMappingsForSource(
+  mappings: IdpGroupMapping[],
+  provider: IdpProvider,
+  sourceId: string | null,
+  isPrimaryOrSoleForProvider: boolean,
+): IdpGroupMapping[] {
+  return mappings.filter((m) => {
+    if (sourceId && m.sourceId) {
+      return m.sourceId === sourceId && m.idpProvider === provider;
+    }
+    if (m.sourceId && !sourceId) {
+      return m.idpProvider === provider;
+    }
+    return m.idpProvider === provider && isPrimaryOrSoleForProvider;
+  });
+}
+
+function computeOverallTestStatus(checks: IdpLiveTestCheck[]): IdpLiveTestStatus {
+  if (checks.some((c) => c.status === 'fail' && c.severity === 'critical')) {
+    return 'failed';
+  }
+  if (checks.some((c) => c.status === 'warn' || c.status === 'fail')) {
+    return 'warning';
+  }
+  return 'passed';
+}
+
+function computeUserResolutionPreview(params: {
+  email: string;
+  provider: IdpProvider;
+  userGroups: string[];
+  effectiveMappings: IdpGroupMapping[];
+  probeConfig: IdpConfig;
+  allowedDomains: string[];
+  services: AppServices;
+  teamById: Map<string, Team>;
+  buNameById: Map<string, string>;
+  teams: Team[];
+  sourceId: string | null;
+}): IdpTestUserResolutionPreview {
+  const {
+    email,
+    provider,
+    userGroups,
+    effectiveMappings,
+    probeConfig,
+    allowedDomains,
+    services,
+    teamById,
+    buNameById,
+    teams,
+    sourceId,
+  } = params;
+
+  if (
+    email &&
+    !isEmailDomainAllowedForSource(email, {
+      allowedDomains,
+      gcpDomain: probeConfig.gcpDomain,
+      provider,
+    })
+  ) {
+    return {
+      email,
+      matchedGroups: [],
+      resolvedMappingId: null,
+      resolvedBuName: null,
+      resolvedTeamName: null,
+      resolvedRole: null,
+      outcome: 'denied',
+      reason: `Email domain for '${email}' is not allowed by this identity source's domain policy.`,
+    };
+  }
+
+  const normalizedGroupSet = new Set(userGroups.map((g) => g.toLowerCase()));
+  const matchedMappings = effectiveMappings
+    .filter(
+      (m) =>
+        m.idpProvider === provider &&
+        (!sourceId || !m.sourceId || m.sourceId === sourceId) &&
+        (normalizedGroupSet.has(m.idpGroupId.toLowerCase()) ||
+          normalizedGroupSet.has(m.idpGroupName.toLowerCase())),
+    )
+    .sort((a, b) => a.priority - b.priority);
+
+  const bestMapping = services.idpAdapter.resolveMappingForGroups(
+    provider,
+    userGroups,
+    effectiveMappings,
+    sourceId,
+  );
+
+  if (bestMapping) {
+    const team = teamById.get(bestMapping.teamId);
+    const buId = bestMapping.buId || team?.buId || '';
+    const buName = (buId ? buNameById.get(buId) : undefined) ?? bestMapping.buName ?? (buId || null);
+    return {
+      email,
+      matchedGroups: Array.from(new Set(matchedMappings.map((m) => m.idpGroupId))),
+      resolvedMappingId: bestMapping.mappingId,
+      resolvedBuName: buName,
+      resolvedTeamName: team?.name ?? bestMapping.teamName ?? bestMapping.teamId,
+      resolvedRole: bestMapping.assignedRole,
+      outcome: 'mapped',
+      reason: `Matched group '${bestMapping.idpGroupName}' (${bestMapping.idpGroupId}, priority ${bestMapping.priority}).`,
+    };
+  }
+
+  if (probeConfig.unmappedUserPolicy === 'jit_default_team') {
+    const defaultTeam =
+      (probeConfig.defaultTeamId
+        ? teams.find((t) => t.teamId === probeConfig.defaultTeamId && t.active)
+        : null) ??
+      teams.find((t) => t.active) ??
+      teams[0] ??
+      null;
+    const defaultBuName = defaultTeam
+      ? (buNameById.get(defaultTeam.buId) ?? defaultTeam.buId)
+      : null;
+    return {
+      email,
+      matchedGroups: [],
+      resolvedMappingId: null,
+      resolvedBuName: defaultBuName,
+      resolvedTeamName: defaultTeam?.name ?? null,
+      resolvedRole: 'developer',
+      outcome: 'jit_default_team',
+      reason: defaultTeam
+        ? `No group mapping matched (${userGroups.length} group(s) checked); unmappedUserPolicy='jit_default_team' routes to '${defaultTeam.name}' as developer.`
+        : `No group mapping matched and no active default team is available for JIT provisioning.`,
+    };
+  }
+
+  return {
+    email,
+    matchedGroups: [],
+    resolvedMappingId: null,
+    resolvedBuName: null,
+    resolvedTeamName: null,
+    resolvedRole: null,
+    outcome: 'denied',
+    reason: `No group mapping matched (${userGroups.length} group(s) checked) and unmappedUserPolicy is 'deny'.`,
+  };
+}
+
+/**
+ * Runs real, zero-mock pre-flight verification for a candidate or persisted IdP configuration
+ * (Auth Mode compatibility, SSRF-guarded OIDC discovery, live JWKS key parsing, client credential
+ * posture, live Directory API group discovery, admin lockout safety, and optional user/group
+ * resolution preview).
+ */
+export async function runIdpLiveConnectionTest(
+  input: IdpTestConnectionInput,
+  services: AppServices,
+  req?: FastifyRequest,
+): Promise<IdpLiveTestResponse> {
+  const startedAtMs = Date.now();
+  const testedAt = new Date(startedAtMs).toISOString();
+  const fetchImpl: FetchImpl = services.oidcFetchImpl ?? fetch;
+
+  const [currentConfig, allSources, persistedMappings, teams, bus, users] = await Promise.all([
+    services.repo.getIdpConfig(),
+    services.repo.listIdpSources(),
+    services.repo.listIdpGroupMappings(),
+    services.repo.listTeams(),
+    services.repo.listBusinessUnits(),
+    services.repo.listUsers(),
+  ]);
+
+  const teamById = new Map(teams.map((t) => [t.teamId, t]));
+  const buNameById = new Map(bus.map((b) => [b.buId, b.name]));
+
+  const requestedSourceId = input.sourceId?.trim() || null;
+  const targetSource = requestedSourceId
+    ? (allSources.find((s) => s.sourceId === requestedSourceId) ?? null)
+    : (allSources.find((s) => s.isPrimary) ?? allSources[0] ?? null);
+  const isSecondarySource = Boolean(requestedSourceId && targetSource && !targetSource.isPrimary);
+
+  const baseConfig = targetSource
+    ? idpSourceToConfig(targetSource, currentConfig)
+    : currentConfig;
+  const provider: IdpProvider = input.provider ?? baseConfig.activeProvider;
+
+  const probeConfig: IdpConfig = {
+    ...baseConfig,
+    activeProvider: provider,
+    entraTenantId: input.entraTenantId ?? baseConfig.entraTenantId,
+    entraClientId: input.entraClientId ?? baseConfig.entraClientId,
+    entraIssuerUrl: input.entraIssuerUrl ?? baseConfig.entraIssuerUrl,
+    gcpClientId: input.gcpClientId ?? baseConfig.gcpClientId,
+    gcpDomain: input.gcpDomain ?? baseConfig.gcpDomain,
+    gcpCustomerId: input.gcpCustomerId ?? baseConfig.gcpCustomerId,
+    oidcIssuerUrl: input.oidcIssuerUrl ?? baseConfig.oidcIssuerUrl,
+    oidcClientId: input.oidcClientId ?? baseConfig.oidcClientId,
+    oidcGroupsClaim: input.oidcGroupsClaim ?? baseConfig.oidcGroupsClaim,
+    oidcScopes: input.oidcScopes ?? baseConfig.oidcScopes,
+    oidcAcrValues: input.oidcAcrValues ?? baseConfig.oidcAcrValues,
+    oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? baseConfig.oidcCitizenIdClaim,
+    allowLocalSelfRegistration:
+      input.allowLocalSelfRegistration ?? baseConfig.allowLocalSelfRegistration,
+    unmappedUserPolicy: input.unmappedUserPolicy ?? baseConfig.unmappedUserPolicy,
+    defaultTeamId:
+      input.defaultTeamId !== undefined ? input.defaultTeamId : baseConfig.defaultTeamId,
+    syncIntervalMinutes: input.syncIntervalMinutes ?? baseConfig.syncIntervalMinutes,
+    autoOffboardEnabled: input.autoOffboardEnabled ?? baseConfig.autoOffboardEnabled,
+  };
+
+  const candidateAllowedDomains = (
+    input.allowedDomains ?? targetSource?.allowedDomains ?? []
+  )
+    .map((d) => d.trim().toLowerCase().replace(/^@+/, ''))
+    .filter((d) => d.length > 0);
+
+  const sourcesForProvider = allSources.filter((s) => s.provider === provider);
+  const isPrimaryOrSoleForProvider =
+    !isSecondarySource || sourcesForProvider.length <= 1;
+
+  const effectiveMappings: IdpGroupMapping[] =
+    input.stagedMappings !== undefined
+      ? normalizeStagedMappings(input.stagedMappings, provider, requestedSourceId, teamById).filter(
+          (m) => m.idpProvider === provider,
+        )
+      : filterMappingsForSource(
+          persistedMappings,
+          provider,
+          requestedSourceId,
+          isPrimaryOrSoleForProvider,
+        );
+
+  const checks: IdpLiveTestCheck[] = [];
+  checks.push(
+    buildAuthModeCompatibilityCheck(provider, services.config.authMode, isSecondarySource),
+  );
+
+  // Standalone local / self-serve path
+  if (isStandaloneIdpProvider(provider)) {
+    const secretOk = services.sessionSecret.length >= 16;
+    checks.push({
+      id: 'session_secret',
+      label: 'Signed Session Secret',
+      severity: 'critical',
+      status: secretOk ? 'pass' : 'fail',
+      latencyMs: 0,
+      detail: secretOk
+        ? 'HTTP-only signed session secret is configured (>= 16 characters).'
+        : 'SESSION_SECRET is missing or shorter than 16 characters.',
+      remediation: secretOk
+        ? null
+        : 'Configure SESSION_SECRET (>= 32 random bytes) in Secret Manager / Cloud Run environment variables.',
+      metadata: { configured: secretOk },
+    });
+
+    const activeOrgAdmins = users.filter((u) => u.status === 'active' && u.role === 'org_admin');
+    checks.push({
+      id: 'active_admin',
+      label: 'Active Org Administrator',
+      severity: 'info',
+      status: activeOrgAdmins.length > 0 ? 'pass' : 'warn',
+      latencyMs: 0,
+      detail:
+        activeOrgAdmins.length > 0
+          ? `${activeOrgAdmins.length} active org_admin account(s) ready for local sign-in.`
+          : 'No active org_admin account found yet in the local directory.',
+      remediation:
+        activeOrgAdmins.length > 0
+          ? null
+          : 'Create at least one active org_admin account before retiring the bootstrap administrator.',
+      metadata: { activeOrgAdminCount: activeOrgAdmins.length },
+    });
+
+    let userPreview: IdpTestUserResolutionPreview | null = null;
+    if (input.testUserEmail?.trim() || (input.sampleGroups && input.sampleGroups.length > 0)) {
+      const previewEmail =
+        input.testUserEmail?.trim().toLowerCase() || 'developer@local.example';
+      userPreview = computeUserResolutionPreview({
+        email: previewEmail,
+        provider,
+        userGroups: input.sampleGroups ?? [],
+        effectiveMappings,
+        probeConfig,
+        allowedDomains: candidateAllowedDomains,
+        services,
+        teamById,
+        buNameById,
+        teams,
+        sourceId: requestedSourceId,
+      });
+    }
+
+    const overallStatus = computeOverallTestStatus(checks);
+    const canApply = overallStatus !== 'failed';
+    const firstCriticalFail = checks.find((c) => c.status === 'fail' && c.severity === 'critical');
+    const message = firstCriticalFail
+      ? firstCriticalFail.detail
+      : 'Standalone local signed session authentication is configured and healthy.';
+
+    if (input.persistStatus === true) {
+      await services.repo.recordIdpLiveTestResult({
+        testedAt,
+        status: overallStatus,
+        summary: message.slice(0, 500),
+        sourceId: requestedSourceId,
+      });
+    }
+
+    return {
+      ok: canApply,
+      provider,
+      sourceId: requestedSourceId,
+      message,
+      discoveredGroups: [],
+      directorySyncMode: 'standalone_local',
+      directorySyncMessage:
+        'Standalone local mode manages users directly in PostgreSQL without an external IdP directory.',
+      controlPlaneServiceAccountEmail: null,
+      overallStatus,
+      canApply,
+      testedAt,
+      totalLatencyMs: Math.max(1, Date.now() - startedAtMs),
+      checks,
+      userPreview,
+    };
+  }
+
+  // External IdP path (`gcp_cloud_identity`, `entra_id`, `generic_oidc`)
+  const { issuer, clientId } = resolveCandidateIssuerAndClient(
+    probeConfig,
+    services,
+    isSecondarySource,
+  );
+
+  // Run OIDC Discovery -> JWKS verification chain in parallel with Directory API group discovery
+  const [oidcChainResult, directoryProbe] = await Promise.all([
+    (async (): Promise<{
+      discoveryCheck: IdpLiveTestCheck;
+      jwksCheck: IdpLiveTestCheck;
+      resolvedIssuer: string | undefined;
+      jwksUri: string | undefined;
+      jwksKeyCount: number;
+    }> => {
+      const tDisc = Date.now();
+      if (!issuer) {
+        return {
+          discoveryCheck: {
+            id: 'oidc_discovery',
+            label: 'OIDC Discovery Metadata',
+            severity: 'critical',
+            status: 'fail',
+            latencyMs: 0,
+            detail:
+              provider === 'entra_id'
+                ? 'Entra Tenant ID or HTTPS Issuer URL is missing.'
+                : 'OIDC HTTPS Issuer URL is missing.',
+            remediation:
+              provider === 'entra_id'
+                ? 'Provide your Microsoft Entra Tenant ID (GUID) or full https://login.microsoftonline.com/<tenant>/v2.0 issuer URL.'
+                : 'Provide a valid public https:// OIDC Issuer URL supporting /.well-known/openid-configuration.',
+            metadata: { provider },
+          },
+          jwksCheck: {
+            id: 'jwks_keys',
+            label: 'JWKS Signing Keys',
+            severity: 'critical',
+            status: 'skipped',
+            latencyMs: 0,
+            detail: 'Skipped because no OIDC issuer URL is configured.',
+            remediation: null,
+          },
+          resolvedIssuer: undefined,
+          jwksUri: undefined,
+          jwksKeyCount: 0,
+        };
+      }
+
+      if (!isSafeHttpsIssuerUrl(issuer)) {
+        return {
+          discoveryCheck: {
+            id: 'oidc_discovery',
+            label: 'OIDC Discovery Metadata',
+            severity: 'critical',
+            status: 'fail',
+            latencyMs: Math.max(0, Date.now() - tDisc),
+            detail: `OIDC issuer URL '${issuer}' failed HTTPS/SSRF validation (private, loopback, or cloud metadata hosts are blocked).`,
+            remediation:
+              'Provide a valid public https:// OIDC issuer URL (e.g. https://accounts.google.com or https://login.microsoftonline.com/<tenant>/v2.0).',
+            metadata: { issuer },
+          },
+          jwksCheck: {
+            id: 'jwks_keys',
+            label: 'JWKS Signing Keys',
+            severity: 'critical',
+            status: 'skipped',
+            latencyMs: 0,
+            detail: 'Skipped because OIDC issuer URL failed SSRF validation.',
+            remediation: null,
+          },
+          resolvedIssuer: issuer,
+          jwksUri: undefined,
+          jwksKeyCount: 0,
+        };
+      }
+
+      const discoveryUrl = `${issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`;
+      let doc: OidcDiscoveryDocument;
+      let discoveryLatencyMs = 0;
+      try {
+        const res = await fetchImpl(discoveryUrl, {
+          method: 'GET',
+          signal: AbortSignal.timeout(LIVE_TEST_HTTP_TIMEOUT_MS),
+        });
+        discoveryLatencyMs = Math.max(1, Date.now() - tDisc);
+        if (!res.ok) {
+          return {
+            discoveryCheck: {
+              id: 'oidc_discovery',
+              label: 'OIDC Discovery Metadata',
+              severity: 'critical',
+              status: 'fail',
+              latencyMs: discoveryLatencyMs,
+              detail: `OIDC discovery endpoint returned HTTP ${res.status} (${discoveryUrl}).`,
+              remediation:
+                'Verify the issuer URL is correct and reachable over HTTPS from Cloud Run.',
+              metadata: { discoveryUrl, httpStatus: res.status },
+            },
+            jwksCheck: {
+              id: 'jwks_keys',
+              label: 'JWKS Signing Keys',
+              severity: 'critical',
+              status: 'skipped',
+              latencyMs: 0,
+              detail: 'Skipped because OIDC discovery request failed.',
+              remediation: null,
+            },
+            resolvedIssuer: issuer,
+            jwksUri: undefined,
+            jwksKeyCount: 0,
+          };
+        }
+        doc = (await res.json()) as OidcDiscoveryDocument;
+      } catch (err) {
+        discoveryLatencyMs = Math.max(1, Date.now() - tDisc);
+        return {
+          discoveryCheck: {
+            id: 'oidc_discovery',
+            label: 'OIDC Discovery Metadata',
+            severity: 'critical',
+            status: 'fail',
+            latencyMs: discoveryLatencyMs,
+            detail: `OIDC discovery request failed: ${err instanceof Error ? err.message : 'network error'}`,
+            remediation:
+              'Check network egress / firewall rules and confirm the issuer URL serves /.well-known/openid-configuration.',
+            metadata: { discoveryUrl },
+          },
+          jwksCheck: {
+            id: 'jwks_keys',
+            label: 'JWKS Signing Keys',
+            severity: 'critical',
+            status: 'skipped',
+            latencyMs: 0,
+            detail: 'Skipped because OIDC discovery request failed.',
+            remediation: null,
+          },
+          resolvedIssuer: issuer,
+          jwksUri: undefined,
+          jwksKeyCount: 0,
+        };
+      }
+
+      const resolvedIssuer = doc.issuer?.trim() || issuer;
+      const jwksUri = doc.jwks_uri?.trim() || '';
+      const authEndpoint = doc.authorization_endpoint?.trim() || '';
+      const tokenEndpoint = doc.token_endpoint?.trim() || '';
+      const userinfoEndpoint = doc.userinfo_endpoint?.trim() || '';
+
+      if (!jwksUri || !isSafeHttpsIssuerUrl(jwksUri)) {
+        return {
+          discoveryCheck: {
+            id: 'oidc_discovery',
+            label: 'OIDC Discovery Metadata',
+            severity: 'critical',
+            status: 'fail',
+            latencyMs: discoveryLatencyMs,
+            detail: 'OIDC discovery document is missing a valid public HTTPS jwks_uri.',
+            remediation:
+              'Ensure the OIDC provider publishes a public https:// jwks_uri in its discovery document.',
+            metadata: {
+              resolvedIssuer,
+              hasAuthorizationEndpoint: Boolean(authEndpoint),
+              hasTokenEndpoint: Boolean(tokenEndpoint),
+              hasUserinfoEndpoint: Boolean(userinfoEndpoint),
+            },
+          },
+          jwksCheck: {
+            id: 'jwks_keys',
+            label: 'JWKS Signing Keys',
+            severity: 'critical',
+            status: 'skipped',
+            latencyMs: 0,
+            detail: 'Skipped because OIDC discovery did not provide a valid HTTPS jwks_uri.',
+            remediation: null,
+          },
+          resolvedIssuer,
+          jwksUri: undefined,
+          jwksKeyCount: 0,
+        };
+      }
+
+      const unsafeEndpoints: string[] = [];
+      if (authEndpoint && !isSafeHttpsIssuerUrl(authEndpoint)) {
+        unsafeEndpoints.push('authorization_endpoint');
+      }
+      if (tokenEndpoint && !isSafeHttpsIssuerUrl(tokenEndpoint)) {
+        unsafeEndpoints.push('token_endpoint');
+      }
+      if (userinfoEndpoint && !isSafeHttpsIssuerUrl(userinfoEndpoint)) {
+        unsafeEndpoints.push('userinfo_endpoint');
+      }
+
+      const missingEndpoints: string[] = [];
+      if (!authEndpoint) missingEndpoints.push('authorization_endpoint');
+      if (!tokenEndpoint) missingEndpoints.push('token_endpoint');
+
+      let discoveryStatus: IdpLiveTestCheck['status'] = 'pass';
+      let discoveryDetail = `Verified OIDC discovery (${resolvedIssuer}) with authorization, token, JWKS${userinfoEndpoint ? ', and userinfo' : ''} endpoints.`;
+      let discoveryRemediation: string | null = null;
+
+      if (unsafeEndpoints.length > 0) {
+        discoveryStatus = 'fail';
+        discoveryDetail = `OIDC discovery returned unsafe non-HTTPS/private URL(s) for: ${unsafeEndpoints.join(', ')}.`;
+        discoveryRemediation = 'Ensure all published OIDC endpoints use public https:// URLs.';
+      } else if (missingEndpoints.length > 0) {
+        discoveryStatus = services.config.authMode === 'oidc_sso' ? 'fail' : 'warn';
+        discoveryDetail = `OIDC discovery verified jwks_uri (${jwksUri}), but omitted ${missingEndpoints.join(', ')}.`;
+        discoveryRemediation =
+          'Interactive OIDC SSO requires both authorization_endpoint and token_endpoint in the discovery document.';
+      }
+
+      const discoveryCheck: IdpLiveTestCheck = {
+        id: 'oidc_discovery',
+        label: 'OIDC Discovery Metadata',
+        severity: 'critical',
+        status: discoveryStatus,
+        latencyMs: discoveryLatencyMs,
+        detail: discoveryDetail,
+        remediation: discoveryRemediation,
+        metadata: {
+          resolvedIssuer,
+          jwksUri,
+          hasAuthorizationEndpoint: Boolean(authEndpoint),
+          hasTokenEndpoint: Boolean(tokenEndpoint),
+          hasUserinfoEndpoint: Boolean(userinfoEndpoint),
+        },
+      };
+
+      // Fetch and validate live JWKS signing keys
+      const tJwks = Date.now();
+      try {
+        const jwksRes = await fetchImpl(jwksUri, {
+          method: 'GET',
+          signal: AbortSignal.timeout(LIVE_TEST_HTTP_TIMEOUT_MS),
+        });
+        const jwksLatencyMs = Math.max(1, Date.now() - tJwks);
+        if (!jwksRes.ok) {
+          return {
+            discoveryCheck,
+            jwksCheck: {
+              id: 'jwks_keys',
+              label: 'JWKS Signing Keys',
+              severity: 'critical',
+              status: 'fail',
+              latencyMs: jwksLatencyMs,
+              detail: `JWKS endpoint returned HTTP ${jwksRes.status} (${jwksUri}).`,
+              remediation:
+                'Verify the JWKS URI is publicly reachable from Cloud Run and returns a valid JWK Set.',
+              metadata: { jwksUri, httpStatus: jwksRes.status },
+            },
+            resolvedIssuer,
+            jwksUri,
+            jwksKeyCount: 0,
+          };
+        }
+
+        const jwksDoc = (await jwksRes.json()) as JwksDocument;
+        if (!Array.isArray(jwksDoc.keys) || jwksDoc.keys.length === 0) {
+          return {
+            discoveryCheck,
+            jwksCheck: {
+              id: 'jwks_keys',
+              label: 'JWKS Signing Keys',
+              severity: 'critical',
+              status: 'fail',
+              latencyMs: jwksLatencyMs,
+              detail: `JWKS endpoint returned invalid JSON or an empty 'keys' array (${jwksUri}).`,
+              remediation:
+                'Confirm the identity provider publishes active signing keys at its jwks_uri.',
+              metadata: { jwksUri, keyCount: 0 },
+            },
+            resolvedIssuer,
+            jwksUri,
+            jwksKeyCount: 0,
+          };
+        }
+
+        const algs = Array.from(
+          new Set(
+            jwksDoc.keys
+              .map((k) => (typeof k.alg === 'string' ? k.alg.trim() : ''))
+              .filter(Boolean),
+          ),
+        );
+        const ktys = Array.from(
+          new Set(
+            jwksDoc.keys
+              .map((k) => (typeof k.kty === 'string' ? k.kty.trim() : ''))
+              .filter(Boolean),
+          ),
+        );
+        const summaryParts: string[] = [];
+        if (algs.length > 0) summaryParts.push(`alg: ${algs.join(', ')}`);
+        if (ktys.length > 0) summaryParts.push(`kty: ${ktys.join(', ')}`);
+        const keySummary = summaryParts.length > 0 ? ` (${summaryParts.join('; ')})` : '';
+
+        return {
+          discoveryCheck,
+          jwksCheck: {
+            id: 'jwks_keys',
+            label: 'JWKS Signing Keys',
+            severity: 'critical',
+            status: 'pass',
+            latencyMs: jwksLatencyMs,
+            detail: `Verified ${jwksDoc.keys.length} active JWKS signing key(s)${keySummary}.`,
+            remediation: null,
+            metadata: {
+              jwksUri,
+              keyCount: jwksDoc.keys.length,
+              algorithms: algs.join(', ') || null,
+              keyTypes: ktys.join(', ') || null,
+            },
+          },
+          resolvedIssuer,
+          jwksUri,
+          jwksKeyCount: jwksDoc.keys.length,
+        };
+      } catch (err) {
+        const jwksLatencyMs = Math.max(1, Date.now() - tJwks);
+        return {
+          discoveryCheck,
+          jwksCheck: {
+            id: 'jwks_keys',
+            label: 'JWKS Signing Keys',
+            severity: 'critical',
+            status: 'fail',
+            latencyMs: jwksLatencyMs,
+            detail: `Failed to fetch or parse JWKS keys from ${jwksUri}: ${err instanceof Error ? err.message : 'network error'}`,
+            remediation:
+              'Confirm Cloud Run can reach the JWKS endpoint over HTTPS and that it serves valid JSON.',
+            metadata: { jwksUri },
+          },
+          resolvedIssuer,
+          jwksUri,
+          jwksKeyCount: 0,
+        };
+      }
+    })(),
+
+    (async (): Promise<{
+      result: Awaited<ReturnType<AppServices['idpDirectorySync']['discoverGroups']>>;
+      latencyMs: number;
+    }> => {
+      const tDir = Date.now();
+      const result = await services.idpDirectorySync.discoverGroups(probeConfig);
+      return {
+        result,
+        latencyMs: Math.max(1, Date.now() - tDir),
+      };
+    })(),
+  ]);
+
+  checks.push(oidcChainResult.discoveryCheck);
+  checks.push(oidcChainResult.jwksCheck);
+
+  // Client credentials check
+  const hasClientId = clientId.length > 0;
+  const hasClientSecret = services.config.oidcClientSecret.trim().length > 0;
+  if (services.config.authMode === 'oidc_sso') {
+    if (!hasClientId) {
+      checks.push({
+        id: 'client_credentials',
+        label: 'OIDC Client Credentials',
+        severity: 'critical',
+        status: 'fail',
+        latencyMs: 0,
+        detail: `OIDC Client ID is required when AUTH_MODE='oidc_sso'.`,
+        remediation: `Configure the OAuth2/OIDC Client ID for '${provider}' and register the Control Plane redirect URI.`,
+        metadata: { hasClientId: false, hasClientSecret },
+      });
+    } else if (!hasClientSecret) {
+      checks.push({
+        id: 'client_credentials',
+        label: 'OIDC Client Credentials',
+        severity: 'warning',
+        status: 'warn',
+        latencyMs: 0,
+        detail: `Client ID is configured, but OIDC_CLIENT_SECRET is not set (PKCE public client only; confidential OIDC token exchange & Entra Graph sync require OIDC_CLIENT_SECRET).`,
+        remediation:
+          'Store your IdP client secret in Secret Manager and mount it as OIDC_CLIENT_SECRET on Cloud Run.',
+        metadata: { hasClientId: true, hasClientSecret: false },
+      });
+    } else {
+      checks.push({
+        id: 'client_credentials',
+        label: 'OIDC Client Credentials',
+        severity: 'info',
+        status: 'pass',
+        latencyMs: 0,
+        detail: 'OIDC Client ID and Secret Manager OIDC_CLIENT_SECRET are both configured.',
+        remediation: null,
+        metadata: { hasClientId: true, hasClientSecret: true },
+      });
+    }
+  } else if (services.config.authMode === 'gcp_identity' && provider === 'gcp_cloud_identity') {
+    checks.push({
+      id: 'client_credentials',
+      label: 'OIDC Client Credentials',
+      severity: 'info',
+      status: 'pass',
+      latencyMs: 0,
+      detail: hasClientId
+        ? 'Cloud Run IAP handles browser authentication and an OAuth Client ID is also configured for OIDC bearer tokens.'
+        : 'Cloud Run IAP handles Google Workspace browser sign-in natively (separate OAuth Client ID is optional under AUTH_MODE=gcp_identity).',
+      remediation: null,
+      metadata: { hasClientId, hasClientSecret, iapManaged: true },
+    });
+  } else {
+    checks.push({
+      id: 'client_credentials',
+      label: 'OIDC Client Credentials',
+      severity: 'warning',
+      status: hasClientId ? (hasClientSecret || provider === 'gcp_cloud_identity' ? 'pass' : 'warn') : 'warn',
+      latencyMs: 0,
+      detail: !hasClientId
+        ? `No OIDC Client ID is configured yet for '${provider}'.`
+        : hasClientSecret
+          ? 'OIDC Client ID and OIDC_CLIENT_SECRET are configured.'
+          : 'OIDC Client ID is configured without OIDC_CLIENT_SECRET (PKCE public client mode; Entra Graph API requires OIDC_CLIENT_SECRET).',
+      remediation: !hasClientId
+        ? `Configure the OAuth2/OIDC Client ID for '${provider}' before enabling interactive browser SSO.`
+        : !hasClientSecret && provider === 'entra_id'
+          ? 'Mount OIDC_CLIENT_SECRET from Secret Manager to enable Entra Graph directory sync and confidential OIDC login.'
+          : null,
+      metadata: { hasClientId, hasClientSecret },
+    });
+  }
+
+  // Live Directory API check
+  const groupDiscovery = directoryProbe.result;
+  const directoryLive = groupDiscovery.syncMode === 'directory_api_live';
+  const directorySyncMessage = directoryLive
+    ? `Live directory connected: discovered ${groupDiscovery.groups.length} group(s).`
+    : [groupDiscovery.warning, groupDiscovery.actionRequired].filter(Boolean).join(' ') ||
+      `Directory API unavailable; falling back to JIT OIDC claims ('${probeConfig.oidcGroupsClaim || 'groups'}').`;
+
+  checks.push({
+    id: 'directory_api',
+    label: 'Directory API & Group Discovery',
+    severity: 'warning',
+    status: directoryLive ? 'pass' : 'warn',
+    latencyMs: directoryProbe.latencyMs,
+    detail: directoryLive
+      ? `Live directory connected: discovered ${groupDiscovery.groups.length} group(s).`
+      : groupDiscovery.warning ||
+        `Directory listing unavailable; falling back to live JIT claims ('${probeConfig.oidcGroupsClaim || 'groups'}').`,
+    remediation: directoryLive
+      ? null
+      : groupDiscovery.actionRequired ||
+        (provider === 'generic_oidc'
+          ? `Ensure your OIDC provider emits the '${probeConfig.oidcGroupsClaim || 'groups'}' claim in ID tokens or /userinfo.`
+          : null),
+    metadata: {
+      syncMode: groupDiscovery.syncMode,
+      groupsDiscovered: groupDiscovery.groups.length,
+      serviceAccountEmail: groupDiscovery.serviceAccountEmail,
+    },
+  });
+
+  // Admin lockout safety check
+  const lockoutWarnings: string[] = [];
+  if (probeConfig.unmappedUserPolicy === 'deny' && effectiveMappings.length === 0) {
+    lockoutWarnings.push(
+      `unmappedUserPolicy is 'deny' with 0 configured group mappings for '${provider}' — new SSO logins will be rejected until at least one group mapping is added.`,
+    );
+  }
+
+  const authUser = req ? getAuthenticatedUser(req) : undefined;
+  const iapIdentity = req ? getIapIdentity(req) : undefined;
+  const currentAdminEmail = (authUser?.email || iapIdentity?.email || '').trim().toLowerCase();
+  if (
+    currentAdminEmail &&
+    currentAdminEmail.includes('@') &&
+    !currentAdminEmail.endsWith('.gserviceaccount.com')
+  ) {
+    const adminDomain = currentAdminEmail.slice(currentAdminEmail.lastIndexOf('@') + 1);
+    const configuredGcpDomain = probeConfig.gcpDomain.trim().toLowerCase().replace(/^@+/, '');
+    if (
+      provider === 'gcp_cloud_identity' &&
+      configuredGcpDomain &&
+      adminDomain !== configuredGcpDomain
+    ) {
+      lockoutWarnings.push(
+        `Configured gcpDomain '${configuredGcpDomain}' does not match current admin email domain '${adminDomain}', which could lock out '${currentAdminEmail}' on next Google OIDC sign-in.`,
+      );
+    } else if (
+      !isSecondarySource &&
+      candidateAllowedDomains.length > 0 &&
+      !candidateAllowedDomains.includes(adminDomain)
+    ) {
+      lockoutWarnings.push(
+        `Primary source allowedDomains [${candidateAllowedDomains.join(', ')}] does not include current admin domain '${adminDomain}'.`,
+      );
+    }
+  }
+
+  checks.push({
+    id: 'admin_lockout_safety',
+    label: 'Admin Lockout Safeguards',
+    severity: 'warning',
+    status: lockoutWarnings.length > 0 ? 'warn' : 'pass',
+    latencyMs: 0,
+    detail:
+      lockoutWarnings.length > 0
+        ? lockoutWarnings.join(' ')
+        : `Lockout safeguards passed (${effectiveMappings.length} mapping(s), unmappedUserPolicy='${probeConfig.unmappedUserPolicy}').`,
+    remediation:
+      lockoutWarnings.length > 0
+        ? 'Add an org_admin group mapping or verify your hosted domain matches the signed-in administrator before applying.'
+        : null,
+    metadata: {
+      mappedGroupsCount: effectiveMappings.length,
+      unmappedUserPolicy: probeConfig.unmappedUserPolicy,
+    },
+  });
+
+  // Optional User / Group Resolution Preview
+  let userPreview: IdpTestUserResolutionPreview | null = null;
+  if (input.testUserEmail?.trim() || (input.sampleGroups && input.sampleGroups.length > 0)) {
+    const previewEmail =
+      input.testUserEmail?.trim().toLowerCase() ||
+      `sample.user@${probeConfig.gcpDomain.trim().toLowerCase() || candidateAllowedDomains[0] || 'company.example'}`;
+
+    let userGroups: string[] = [];
+    if (input.sampleGroups && input.sampleGroups.length > 0) {
+      userGroups = input.sampleGroups.map((g) => g.trim()).filter(Boolean);
+    } else if (input.testUserEmail?.trim() && directoryLive) {
+      if (provider === 'gcp_cloud_identity') {
+        const lookup = await services.idpDirectorySync.lookupUserGroups(probeConfig, previewEmail);
+        userGroups = lookup.groups;
+      } else if (provider === 'entra_id' && effectiveMappings.length > 0) {
+        const membership = await services.idpDirectorySync.fetchMappedMemberships(
+          probeConfig,
+          effectiveMappings,
+        );
+        const foundMember = membership.members.find(
+          (m) => m.email.toLowerCase() === previewEmail,
+        );
+        userGroups = foundMember?.groupIds ?? [];
+      }
+    }
+
+    userPreview = computeUserResolutionPreview({
+      email: previewEmail,
+      provider,
+      userGroups,
+      effectiveMappings,
+      probeConfig,
+      allowedDomains: candidateAllowedDomains,
+      services,
+      teamById,
+      buNameById,
+      teams,
+      sourceId: requestedSourceId,
+    });
+  }
+
+  const overallStatus = computeOverallTestStatus(checks);
+  const canApply = overallStatus !== 'failed';
+  const totalLatencyMs = Math.max(1, Date.now() - startedAtMs);
+
+  const firstCriticalFailure = checks.find(
+    (c) => c.status === 'fail' && c.severity === 'critical',
+  );
+  const warningChecks = checks.filter((c) => c.status === 'warn' || c.status === 'fail');
+
+  let message: string;
+  if (firstCriticalFailure) {
+    message = firstCriticalFailure.detail;
+  } else if (warningChecks.length > 0) {
+    message = `Verified OIDC discovery and ${oidcChainResult.jwksKeyCount} JWKS key(s) with ${warningChecks.length} warning(s): ${warningChecks[0].detail}`;
+  } else {
+    message = `Verified live OIDC discovery, ${oidcChainResult.jwksKeyCount} JWKS signing key(s), and ${groupDiscovery.groups.length} directory group(s).`;
+  }
+
+  if (input.persistStatus === true) {
+    await services.repo.recordIdpLiveTestResult({
+      testedAt,
+      status: overallStatus,
+      summary: message.slice(0, 500),
+      sourceId: requestedSourceId,
+    });
+  }
+
+  return {
+    ok: canApply,
+    provider,
+    sourceId: requestedSourceId,
+    ...(oidcChainResult.resolvedIssuer ? { issuer: oidcChainResult.resolvedIssuer } : {}),
+    ...(oidcChainResult.jwksUri ? { jwksUri: oidcChainResult.jwksUri } : {}),
+    message,
+    discoveredGroups: groupDiscovery.groups,
+    directorySyncMode: groupDiscovery.syncMode,
+    directorySyncMessage,
+    controlPlaneServiceAccountEmail: groupDiscovery.serviceAccountEmail,
+    overallStatus,
+    canApply,
+    testedAt,
+    totalLatencyMs,
+    checks,
+    userPreview,
+  };
+}
+
+function hasPartnerHmacSecretConfigured(
+  secretEnvVar: string,
+  partnerHmacSecretsJson: string,
+): { present: boolean; source: 'json_map' | 'env' | 'none' } {
+  const key = secretEnvVar.trim();
+  if (!key) return { present: false, source: 'none' };
+
+  if (partnerHmacSecretsJson.trim()) {
+    try {
+      const parsed = JSON.parse(partnerHmacSecretsJson) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const val = parsed[key];
+        if (typeof val === 'string' && val.trim().length > 0) {
+          return { present: true, source: 'json_map' };
+        }
+      }
+    } catch {
+      // Ignore malformed JSON and check process.env
+    }
+  }
+
+  const envVal = process.env[key];
+  if (typeof envVal === 'string' && envVal.trim().length > 0) {
+    return { present: true, source: 'env' };
+  }
+
+  return { present: false, source: 'none' };
+}
+
+function describeAsymmetricPublicKey(keyObj: crypto.KeyObject): string {
+  const keyType = keyObj.asymmetricKeyType ?? 'unknown';
+  const details = keyObj.asymmetricKeyDetails;
+  if (keyType === 'ec') {
+    const curve = details?.namedCurve ?? 'unknown-curve';
+    const alg =
+      curve === 'prime256v1'
+        ? 'ES256'
+        : curve === 'secp384r1'
+          ? 'ES384'
+          : curve === 'secp521r1'
+            ? 'ES512'
+            : 'ECDSA';
+    return `EC (${curve} / ${alg})`;
+  }
+  if (keyType === 'rsa' || keyType === 'rsa-pss') {
+    const bits = details?.modulusLength ? `${details.modulusLength}-bit` : 'RSA';
+    return `${keyType.toUpperCase()} (${bits})`;
+  }
+  if (keyType === 'ed25519' || keyType === 'ed448') {
+    return `${keyType.toUpperCase()} (EdDSA)`;
+  }
+  return keyType.toUpperCase();
+}
+
+/**
+ * Runs real pre-flight verification for a Partner Federation configuration
+ * (`jwks_url` live HTTPS fetch, `public_key_pem` cryptographic parse, or `hmac_secret`
+ * boolean presence check without ever exposing secret values).
+ */
+export async function runPartnerLiveConnectionTest(
+  input: PartnerTestConnectionInput,
+  services: AppServices,
+): Promise<PartnerLiveTestResponse> {
+  const startedAtMs = Date.now();
+  const fetchImpl: FetchImpl = services.oidcFetchImpl ?? fetch;
+
+  if (input.verificationMethod === 'jwks_url') {
+    const jwksUrl = (input.jwksUrl ?? '').trim();
+    if (!jwksUrl || !isSafeHttpsIssuerUrl(jwksUrl)) {
+      return {
+        ok: false,
+        verificationMethod: 'jwks_url',
+        latencyMs: Math.max(0, Date.now() - startedAtMs),
+        message:
+          'Partner JWKS URL must be a valid public https:// URL (private, loopback, and metadata hosts are blocked).',
+        remediation:
+          'Provide a publicly reachable https:// JWKS endpoint serving the partner signing keys.',
+      };
+    }
+
+    try {
+      const res = await fetchImpl(jwksUrl, {
+        method: 'GET',
+        signal: AbortSignal.timeout(LIVE_TEST_HTTP_TIMEOUT_MS),
+      });
+      const latencyMs = Math.max(1, Date.now() - startedAtMs);
+      if (!res.ok) {
+        return {
+          ok: false,
+          verificationMethod: 'jwks_url',
+          latencyMs,
+          message: `Partner JWKS endpoint returned HTTP ${res.status} (${jwksUrl}).`,
+          remediation:
+            'Confirm the JWKS URL is correct and reachable over HTTPS from Cloud Run.',
+        };
+      }
+
+      const doc = (await res.json()) as JwksDocument;
+      if (!Array.isArray(doc.keys) || doc.keys.length === 0) {
+        return {
+          ok: false,
+          verificationMethod: 'jwks_url',
+          latencyMs,
+          keyCount: 0,
+          keyIds: [],
+          message: 'Partner JWKS response is missing a non-empty keys array.',
+          remediation:
+            'Ensure the partner JWKS endpoint publishes at least one active signing key in JSON {"keys":[...]}.',
+        };
+      }
+
+      const keyIds = doc.keys
+        .map((k) => (typeof k.kid === 'string' ? k.kid.trim() : ''))
+        .filter(Boolean)
+        .slice(0, 6);
+      const algHints = Array.from(
+        new Set(
+          doc.keys
+            .map((k) => {
+              if (typeof k.alg === 'string' && k.alg.trim()) return k.alg.trim();
+              if (k.kty === 'EC' && k.crv) return `EC/${k.crv}`;
+              return typeof k.kty === 'string' ? k.kty.trim() : '';
+            })
+            .filter(Boolean),
+        ),
+      );
+      const algorithmHint = algHints.length > 0 ? algHints.join(', ') : undefined;
+
+      return {
+        ok: true,
+        verificationMethod: 'jwks_url',
+        latencyMs,
+        message: `Verified partner JWKS endpoint with ${doc.keys.length} active signing key(s).`,
+        keyCount: doc.keys.length,
+        keyIds,
+        ...(algorithmHint ? { algorithmHint } : {}),
+        remediation: null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        verificationMethod: 'jwks_url',
+        latencyMs: Math.max(1, Date.now() - startedAtMs),
+        message: `Partner JWKS request failed: ${err instanceof Error ? err.message : 'network error'}`,
+        remediation:
+          'Verify DNS/TLS connectivity from Cloud Run and confirm the JWKS endpoint returns valid JSON.',
+      };
+    }
+  }
+
+  if (input.verificationMethod === 'public_key_pem') {
+    const pem = (input.publicKeyPem ?? '').trim();
+    if (!pem) {
+      return {
+        ok: false,
+        verificationMethod: 'public_key_pem',
+        latencyMs: Math.max(0, Date.now() - startedAtMs),
+        message: 'Public key PEM is required when verificationMethod is public_key_pem.',
+        remediation: 'Provide an SPKI PEM public key (-----BEGIN PUBLIC KEY-----).',
+      };
+    }
+    try {
+      const keyObj = crypto.createPublicKey(pem);
+      const latencyMs = Math.max(1, Date.now() - startedAtMs);
+      if (keyObj.type !== 'public') {
+        return {
+          ok: false,
+          verificationMethod: 'public_key_pem',
+          latencyMs,
+          message: 'Provided PEM is not an asymmetric public key.',
+          remediation: 'Paste the partner public verification key in SPKI PEM format.',
+        };
+      }
+      const algorithmHint = describeAsymmetricPublicKey(keyObj);
+      return {
+        ok: true,
+        verificationMethod: 'public_key_pem',
+        latencyMs,
+        message: `Verified ${algorithmHint} public key PEM.`,
+        keyCount: 1,
+        algorithmHint,
+        remediation: null,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        verificationMethod: 'public_key_pem',
+        latencyMs: Math.max(1, Date.now() - startedAtMs),
+        message: `Invalid public key PEM: ${err instanceof Error ? err.message : 'parse error'}`,
+        remediation:
+          'Verify the PEM block is a valid RSA, EC (P-256/P-384/P-521), or Ed25519 SPKI public key.',
+      };
+    }
+  }
+
+  // hmac_secret — strictly boolean presence check (NEVER returns secret material)
+  const secretRef = (input.secretEnvVar ?? '').trim();
+  const check = hasPartnerHmacSecretConfigured(
+    secretRef,
+    services.config.partnerHmacSecretsJson,
+  );
+  const latencyMs = Math.max(1, Date.now() - startedAtMs);
+
+  if (check.present) {
+    return {
+      ok: true,
+      verificationMethod: 'hmac_secret',
+      latencyMs,
+      message:
+        check.source === 'json_map'
+          ? `HMAC secret reference '${secretRef}' is configured in PARTNER_HMAC_SECRETS_JSON (value redacted).`
+          : `HMAC secret reference '${secretRef}' is configured in server environment variables (value redacted).`,
+      keyCount: 1,
+      algorithmHint: 'HS256 / HS384 / HS512',
+      remediation: null,
+    };
+  }
+
+  return {
+    ok: false,
+    verificationMethod: 'hmac_secret',
+    latencyMs,
+    keyCount: 0,
+    algorithmHint: 'HS256 / HS384 / HS512',
+    message: `HMAC secret reference '${secretRef || '<unset>'}' is not configured in PARTNER_HMAC_SECRETS_JSON or process environment.`,
+    remediation: `Add '${secretRef || '<SECRET_NAME>'}' to Secret Manager PARTNER_HMAC_SECRETS_JSON or inject it as a Cloud Run environment variable.`,
+  };
+}
+
+function synthesizeFallbackPrimarySource(idpConfig: IdpConfig): IdpSourceConfig {
+  const providerNameMap: Record<IdpProvider, string> = {
+    gcp_cloud_identity: 'Google Cloud Identity',
+    entra_id: 'Microsoft Entra ID',
+    generic_oidc: 'Generic OIDC SSO',
+    standalone_local: 'Standalone Local',
+    self_serve: 'Self-Serve Auth',
+  };
+  return {
+    sourceId: 'idp-primary',
+    name: providerNameMap[idpConfig.activeProvider] ?? 'Primary Identity Provider',
+    provider: idpConfig.activeProvider,
+    enabled: true,
+    isPrimary: true,
+    priority: 10,
+    allowedDomains: [],
+    entraTenantId: idpConfig.entraTenantId,
+    entraClientId: idpConfig.entraClientId,
+    entraIssuerUrl: idpConfig.entraIssuerUrl,
+    gcpClientId: idpConfig.gcpClientId,
+    gcpDomain: idpConfig.gcpDomain,
+    gcpCustomerId: idpConfig.gcpCustomerId,
+    oidcIssuerUrl: idpConfig.oidcIssuerUrl,
+    oidcClientId: idpConfig.oidcClientId,
+    oidcGroupsClaim: idpConfig.oidcGroupsClaim || 'groups',
+    oidcScopes: idpConfig.oidcScopes ?? '',
+    oidcAcrValues: idpConfig.oidcAcrValues ?? '',
+    oidcCitizenIdClaim: idpConfig.oidcCitizenIdClaim ?? '',
+    allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
+    unmappedUserPolicy: idpConfig.unmappedUserPolicy,
+    defaultTeamId: idpConfig.defaultTeamId,
+    syncIntervalMinutes: idpConfig.syncIntervalMinutes,
+    autoOffboardEnabled: idpConfig.autoOffboardEnabled,
+    lastLiveTestAt: idpConfig.lastLiveTestAt ?? null,
+    lastLiveTestStatus: idpConfig.lastLiveTestStatus ?? null,
+    lastLiveTestSummary: idpConfig.lastLiveTestSummary ?? null,
+    lastSyncAt: idpConfig.lastSyncAt,
+    lastSyncMode: idpConfig.lastSyncMode ?? null,
+    lastSyncGroupsDiscovered: idpConfig.lastSyncGroupsDiscovered ?? null,
+    lastOffboardSkippedReason: idpConfig.lastOffboardSkippedReason ?? null,
+    createdAt: idpConfig.updatedAt,
+    updatedAt: idpConfig.updatedAt,
+  };
+}
+
+function computeSourceTenantOrDomain(source: IdpSourceConfig, services: AppServices): string {
+  switch (source.provider) {
+    case 'gcp_cloud_identity':
+      return (
+        source.gcpDomain.trim() ||
+        source.gcpCustomerId.trim() ||
+        (source.isPrimary ? services.config.oidcGcpDomain.trim() : '') ||
+        'Google Workspace'
+      );
+    case 'entra_id':
+      return source.entraTenantId.trim() || source.entraIssuerUrl.trim() || 'Not configured';
+    case 'generic_oidc':
+      return source.oidcIssuerUrl.trim() || 'Not configured';
+    case 'standalone_local':
+    case 'self_serve':
+      return 'Local Control Plane DB';
+  }
+}
+
+function evaluateSourceStatus(params: {
+  source: IdpSourceConfig;
+  idpConfig: IdpConfig;
+  services: AppServices;
+  mappedGroupsCount: number;
+}): {
+  overallStatus: IdpOverallStatus;
+  statusHeadline: string;
+  remediation: string | null;
+  ssoReady: boolean;
+} {
+  const { source, idpConfig, services, mappedGroupsCount } = params;
+
+  if (isStandaloneIdpProvider(source.provider)) {
+    const secretOk = services.sessionSecret.length >= 16;
+    return {
+      overallStatus: 'local_mode',
+      statusHeadline:
+        source.provider === 'self_serve'
+          ? 'Self-Serve Local Authentication'
+          : 'Standalone Local Authentication',
+      remediation: secretOk
+        ? null
+        : 'Configure SESSION_SECRET (>= 16 characters) for signed local sessions.',
+      ssoReady: false,
+    };
+  }
+
+  const explicitClientId = getExplicitConfigClientId(services);
+  const sourceCfg = idpSourceToConfig(source, idpConfig);
+  const oidcCfg = resolveOidcClientConfig(sourceCfg, services.config);
+
+  let hasMinimumConfig = false;
+  let ssoReady = false;
+  if (source.provider === 'gcp_cloud_identity') {
+    const hasIap = services.config.authMode === 'gcp_identity' && source.isPrimary;
+    const hasClientId = Boolean(
+      source.gcpClientId.trim() || (source.isPrimary && explicitClientId),
+    );
+    hasMinimumConfig = Boolean(
+      hasIap || source.gcpDomain.trim() || source.gcpCustomerId.trim() || hasClientId,
+    );
+    ssoReady = Boolean(hasIap || hasClientId);
+  } else if (source.provider === 'entra_id') {
+    const issuer =
+      source.entraIssuerUrl.trim() ||
+      (source.entraTenantId.trim()
+        ? `https://login.microsoftonline.com/${encodeURIComponent(source.entraTenantId.trim())}/v2.0`
+        : '') ||
+      (source.isPrimary ? (oidcCfg?.issuer ?? '') : '');
+    const clientId = source.entraClientId.trim() || (source.isPrimary ? explicitClientId : '');
+    hasMinimumConfig = Boolean(issuer && isSafeHttpsIssuerUrl(issuer) && clientId);
+    ssoReady = hasMinimumConfig;
+  } else {
+    const issuer =
+      source.oidcIssuerUrl.trim() || (source.isPrimary ? (oidcCfg?.issuer ?? '') : '');
+    const clientId = source.oidcClientId.trim() || (source.isPrimary ? explicitClientId : '');
+    hasMinimumConfig = Boolean(issuer && isSafeHttpsIssuerUrl(issuer) && clientId);
+    ssoReady = hasMinimumConfig;
+  }
+
+  if (!hasMinimumConfig) {
+    const remediation =
+      source.provider === 'gcp_cloud_identity'
+        ? 'Configure Google Workspace domain and Customer ID (e.g. C0xxxxxxx), then run Live Test.'
+        : source.provider === 'entra_id'
+          ? 'Configure Microsoft Entra Tenant ID and Application Client ID, then run Live Test.'
+          : 'Configure a public HTTPS OIDC Issuer URL and Client ID, then run Live Test.';
+    return {
+      overallStatus: 'not_configured',
+      statusHeadline: 'Not configured — enter provider credentials and run Live Test',
+      remediation,
+      ssoReady: false,
+    };
+  }
+
+  if (source.lastLiveTestStatus === 'failed') {
+    return {
+      overallStatus: 'action_required',
+      statusHeadline: 'Last live connection test failed',
+      remediation:
+        source.lastLiveTestSummary ||
+        'Open Live Connection Test to inspect failing checks and re-verify.',
+      ssoReady,
+    };
+  }
+
+  if (source.lastOffboardSkippedReason) {
+    return {
+      overallStatus: 'action_required',
+      statusHeadline: 'Directory sync offboarding paused by safety gate',
+      remediation: source.lastOffboardSkippedReason,
+      ssoReady,
+    };
+  }
+
+  if (source.unmappedUserPolicy === 'deny' && mappedGroupsCount === 0) {
+    return {
+      overallStatus: 'action_required',
+      statusHeadline: 'Unmapped users denied with 0 group mappings',
+      remediation:
+        'Add at least one group-to-team mapping or switch unmappedUserPolicy to jit_default_team.',
+      ssoReady,
+    };
+  }
+
+  if (source.lastSyncMode === 'directory_api_live') {
+    return {
+      overallStatus: 'connected',
+      statusHeadline: `Connected — live directory sync (${source.lastSyncGroupsDiscovered ?? 0} group(s))`,
+      remediation: null,
+      ssoReady,
+    };
+  }
+
+  if (source.lastLiveTestStatus === 'passed') {
+    return {
+      overallStatus: 'connected',
+      statusHeadline: 'Connected — live pre-flight checks passed',
+      remediation: null,
+      ssoReady,
+    };
+  }
+
+  if (source.lastLiveTestStatus === 'warning') {
+    return {
+      overallStatus: 'action_required',
+      statusHeadline: 'Connected with warnings — review recommended actions',
+      remediation: source.lastLiveTestSummary,
+      ssoReady,
+    };
+  }
+
+  return {
+    overallStatus: 'connected',
+    statusHeadline: 'Configured — run Live Test to verify JWKS & directory sync',
+    remediation: null,
+    ssoReady,
+  };
+}
+
+/**
+ * Builds the unified Identity & Access status summary covering all configured IdP sources,
+ * multi-source linked user counts, unresolved identity conflicts, OIDC redirect URI,
+ * admin SSO verification state, and partner federation totals.
+ */
+export async function buildIdpStatusSummary(
+  services: AppServices,
+  req?: FastifyRequest,
+): Promise<IdpStatusSummary> {
+  const [
+    idpConfig,
+    rawSources,
+    mappings,
+    users,
+    userIdentities,
+    partners,
+    opsSettings,
+    saEmail,
+  ] = await Promise.all([
+    services.repo.getIdpConfig(),
+    services.repo.listIdpSources(),
+    services.repo.listIdpGroupMappings(),
+    services.repo.listUsers(),
+    services.repo.listUserIdentities(),
+    services.repo.listPartnerConfigs(),
+    services.repo.getOpsSettings(),
+    services.idpDirectorySync.getControlPlaneServiceAccountEmail(),
+  ]);
+
+  const sources =
+    rawSources.length > 0 ? rawSources : [synthesizeFallbackPrimarySource(idpConfig)];
+  const primarySource = sources.find((s) => s.isPrimary) ?? sources[0];
+
+  const origin = deriveControlPlaneOrigin(
+    req,
+    opsSettings.controlPlaneHost || services.config.controlPlaneHost,
+  );
+  const oidcRedirectUri = `${origin}/api/v1/auth/oidc/callback`;
+
+  // Count distinct active users linked to each source and users with >= 2 active identities
+  const activeIdentityCountByUser = new Map<string, number>();
+  const linkedUserIdsBySource = new Map<string, Set<string>>();
+  for (const ui of userIdentities) {
+    if (ui.status !== 'active') continue;
+    activeIdentityCountByUser.set(
+      ui.userId,
+      (activeIdentityCountByUser.get(ui.userId) ?? 0) + 1,
+    );
+    const resolvedSourceId =
+      ui.sourceId ??
+      sources.find((s) => s.provider === ui.idpProvider && s.isPrimary)?.sourceId ??
+      sources.find((s) => s.provider === ui.idpProvider)?.sourceId ??
+      null;
+    if (resolvedSourceId) {
+      let bucket = linkedUserIdsBySource.get(resolvedSourceId);
+      if (!bucket) {
+        bucket = new Set<string>();
+        linkedUserIdsBySource.set(resolvedSourceId, bucket);
+      }
+      bucket.add(ui.userId);
+    }
+  }
+
+  let multiSourceUsersCount = 0;
+  for (const count of activeIdentityCountByUser.values()) {
+    if (count >= 2) {
+      multiSourceUsersCount += 1;
+    }
+  }
+
+  const providerCounts = new Map<IdpProvider, number>();
+  for (const s of sources) {
+    providerCounts.set(s.provider, (providerCounts.get(s.provider) ?? 0) + 1);
+  }
+
+  const sourceItems: IdpSourceStatusItem[] = [];
+  let anyExternalSsoReady = false;
+  let primaryEval: ReturnType<typeof evaluateSourceStatus> | null = null;
+
+  for (const source of sources) {
+    const isPrimaryOrSole =
+      source.isPrimary || (providerCounts.get(source.provider) ?? 0) <= 1;
+    const mappedGroupsCount = mappings.filter((m) => {
+      if (m.sourceId) return m.sourceId === source.sourceId;
+      return m.idpProvider === source.provider && isPrimaryOrSole;
+    }).length;
+    const linkedUsersCount = linkedUserIdsBySource.get(source.sourceId)?.size ?? 0;
+    const evaluated = evaluateSourceStatus({
+      source,
+      idpConfig,
+      services,
+      mappedGroupsCount,
+    });
+    if (source.enabled && evaluated.ssoReady) {
+      anyExternalSsoReady = true;
+    }
+    if (source.sourceId === primarySource.sourceId) {
+      primaryEval = evaluated;
+    }
+
+    sourceItems.push({
+      sourceId: source.sourceId,
+      name: source.name,
+      provider: source.provider,
+      enabled: source.enabled,
+      isPrimary: source.isPrimary,
+      priority: source.priority,
+      allowedDomains: source.allowedDomains,
+      tenantOrDomain: computeSourceTenantOrDomain(source, services),
+      overallStatus: evaluated.overallStatus,
+      statusHeadline: evaluated.statusHeadline,
+      remediation: evaluated.remediation,
+      mappedGroupsCount,
+      linkedUsersCount,
+      lastLiveTestAt: source.lastLiveTestAt,
+      lastLiveTestStatus: source.lastLiveTestStatus,
+      lastLiveTestSummary: source.lastLiveTestSummary,
+      lastSyncAt: source.lastSyncAt,
+      lastSyncMode: source.lastSyncMode,
+      lastSyncGroupsDiscovered: source.lastSyncGroupsDiscovered,
+      lastOffboardSkippedReason: source.lastOffboardSkippedReason,
+      autoOffboardEnabled: source.autoOffboardEnabled,
+      syncIntervalMinutes: source.syncIntervalMinutes,
+      unmappedUserPolicy: source.unmappedUserPolicy,
+    });
+  }
+
+  const enabledSources = sourceItems.filter((s) => s.enabled);
+  const activeUsersCount = users.filter((u) => u.status === 'active').length;
+  const offboardedUsersCount = users.filter((u) => u.status === 'offboarded').length;
+  const identityConflictCount = users.filter((u) => Boolean(u.identityConflict)).length;
+
+  const primaryStatus = primaryEval?.overallStatus ?? 'not_configured';
+  const enabledActionRequired = enabledSources.find(
+    (s) => s.overallStatus === 'action_required',
+  );
+
+  let overallStatus: IdpOverallStatus;
+  let statusHeadline: string;
+  let statusDetail: string;
+  let remediation: string | null;
+
+  if (primaryStatus === 'local_mode' && enabledSources.length <= 1) {
+    overallStatus = 'local_mode';
+    statusHeadline = primaryEval?.statusHeadline ?? 'Standalone Local Authentication';
+    statusDetail = `${activeUsersCount} active user(s) managed locally in Control Plane DB.`;
+    remediation = primaryEval?.remediation ?? null;
+  } else if (primaryStatus === 'not_configured') {
+    overallStatus = 'not_configured';
+    statusHeadline = primaryEval?.statusHeadline ?? 'Identity provider not configured';
+    statusDetail = `Complete configuration for primary source '${primarySource.name}' and run Live Test.`;
+    remediation = primaryEval?.remediation ?? null;
+  } else if (
+    primaryStatus === 'action_required' ||
+    Boolean(enabledActionRequired) ||
+    identityConflictCount > 0
+  ) {
+    overallStatus = 'action_required';
+    if (identityConflictCount > 0 && primaryStatus === 'connected' && !enabledActionRequired) {
+      statusHeadline = `${identityConflictCount} multi-IdP identity conflict(s) pending review`;
+      statusDetail = `${enabledSources.length} enabled source(s), ${multiSourceUsersCount} multi-source linked user(s), ${identityConflictCount} conflict(s) awaiting admin resolution.`;
+      remediation =
+        'Review flagged users in the Users directory and resolve their authoritative identity source.';
+    } else {
+      const target =
+        primaryStatus === 'action_required'
+          ? sourceItems.find((s) => s.sourceId === primarySource.sourceId)
+          : enabledActionRequired;
+      statusHeadline = target?.statusHeadline ?? 'Action required on identity provider';
+      statusDetail = `${enabledSources.length} enabled source(s); '${target?.name ?? primarySource.name}' requires attention.`;
+      remediation = target?.remediation ?? null;
+    }
+  } else {
+    overallStatus = 'connected';
+    statusHeadline =
+      enabledSources.length > 1
+        ? `Connected across ${enabledSources.length} identity sources`
+        : (primaryEval?.statusHeadline ?? 'Identity provider connected');
+    statusDetail = `${activeUsersCount} active user(s), ${mappings.length} group mapping(s)${multiSourceUsersCount > 0 ? `, ${multiSourceUsersCount} multi-source linked user(s)` : ''}.`;
+    remediation = null;
+  }
+
+  const discoveredFromSources = enabledSources.reduce(
+    (sum, s) => sum + (s.lastSyncGroupsDiscovered ?? 0),
+    0,
+  );
+  const groupsDiscovered =
+    discoveredFromSources > 0
+      ? discoveredFromSources
+      : (idpConfig.lastSyncGroupsDiscovered ?? 0);
+
+  return {
+    overallStatus,
+    statusHeadline,
+    statusDetail,
+    remediation,
+    authMode: services.config.authMode,
+    deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
+    activeProvider: idpConfig.activeProvider,
+    primarySourceId: primarySource.sourceId,
+    tenantOrDomain: computeSourceTenantOrDomain(primarySource, services),
+    ssoReady: Boolean(primaryEval?.ssoReady || anyExternalSsoReady),
+    adminSsoVerified: Boolean(idpConfig.lastVerifiedAdminSsoAt),
+    lastVerifiedAdminSsoAt: idpConfig.lastVerifiedAdminSsoAt ?? null,
+    lastVerifiedAdminSsoEmail: idpConfig.lastVerifiedAdminSsoEmail ?? null,
+    bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
+    oidcRedirectUri,
+    controlPlaneServiceAccountEmail: saEmail,
+    sources: sourceItems,
+    enabledSourceCount: enabledSources.length,
+    multiIdpPolicies: {
+      accountLinkingPolicy: idpConfig.accountLinkingPolicy ?? 'verified_email',
+      multiIdpConflictPolicy: idpConfig.multiIdpConflictPolicy ?? 'source_priority',
+      crossSourceOffboardPolicy:
+        idpConfig.crossSourceOffboardPolicy ?? 'primary_authoritative',
+    },
+    directorySync: {
+      mode: primarySource.lastSyncMode ?? idpConfig.lastSyncMode ?? null,
+      lastSyncAt: primarySource.lastSyncAt ?? idpConfig.lastSyncAt ?? null,
+      groupsDiscovered,
+      mappedGroupsCount: mappings.length,
+      activeUsersCount,
+      offboardedUsersCount,
+      multiSourceUsersCount,
+      identityConflictCount,
+      autoOffboardEnabled: idpConfig.autoOffboardEnabled,
+      syncIntervalMinutes: idpConfig.syncIntervalMinutes,
+      lastOffboardSkippedReason:
+        primarySource.lastOffboardSkippedReason ?? idpConfig.lastOffboardSkippedReason ?? null,
+    },
+    lastLiveTest: {
+      testedAt: primarySource.lastLiveTestAt ?? idpConfig.lastLiveTestAt ?? null,
+      status: primarySource.lastLiveTestStatus ?? idpConfig.lastLiveTestStatus ?? null,
+      summary: primarySource.lastLiveTestSummary ?? idpConfig.lastLiveTestSummary ?? null,
+    },
+    partnerFederation: {
+      totalCount: partners.length,
+      enabledCount: partners.filter((p) => p.enabled).length,
+    },
+  };
+}

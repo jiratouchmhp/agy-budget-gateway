@@ -16,6 +16,7 @@ import {
   resolveModelAlias,
   type BudgetDecision,
   type ComponentHealthCheck,
+  type EnabledOidcSourceSummary,
   type IdpProvider,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
@@ -28,6 +29,7 @@ import {
   type User,
   type WorkstationOs,
 } from '@agy/shared';
+import { isStandaloneIdpProvider } from '../config.js';
 import type { ExtendedGatewaySloSummary } from '../services/bigqueryTelemetry.js';
 import {
   getAuthenticatedUser,
@@ -38,7 +40,7 @@ import {
   resolvePublicEndpoints,
   type AppServices,
 } from './context.js';
-import { resolveOidcClientConfig } from './oidcSso.js';
+import { resolveOidcClientConfig, resolveOidcClientConfigForSource } from './oidcSso.js';
 
 function getOidcProviderLabel(provider: IdpProvider): string {
   switch (provider) {
@@ -70,14 +72,21 @@ function resolveDeploymentGcpProjectId(services: AppServices): string | null {
 }
 
 export async function buildOpsCapabilities(services: AppServices): Promise<OpsCapabilities> {
-  const [opsSettings, onboardingState, idpConfig, controlPlaneServiceAccountEmail, activePhase1Keys] =
-    await Promise.all([
-      services.repo.getOpsSettings(),
-      services.repo.getOnboardingState(),
-      services.repo.getIdpConfig(),
-      services.idpDirectorySync.getControlPlaneServiceAccountEmail(),
-      services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'phase1_portal' }),
-    ]);
+  const [
+    opsSettings,
+    onboardingState,
+    idpConfig,
+    allIdpSources,
+    controlPlaneServiceAccountEmail,
+    activePhase1Keys,
+  ] = await Promise.all([
+    services.repo.getOpsSettings(),
+    services.repo.getOnboardingState(),
+    services.repo.getIdpConfig(),
+    services.repo.listIdpSources(),
+    services.idpDirectorySync.getControlPlaneServiceAccountEmail(),
+    services.repo.listIssuedKeys({ activeOnly: true, authPhase: 'phase1_portal' }),
+  ]);
   const billingExportConfigured = Boolean(
     (opsSettings.bqBillingExportTable || services.config.bqBillingExportTable || '').trim(),
   );
@@ -90,13 +99,33 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
       ''
     ).trim(),
   );
+  const enabledOidcSources: EnabledOidcSourceSummary[] = [];
+  for (const source of allIdpSources) {
+    if (!source.enabled || isStandaloneIdpProvider(source.provider)) continue;
+    const sourceOidcCfg = resolveOidcClientConfigForSource(source, idpConfig, services.config);
+    if (
+      sourceOidcCfg &&
+      sourceOidcCfg.clientId.length > 0 &&
+      sourceOidcCfg.issuer.length > 0 &&
+      isSafeHttpsIssuerUrl(sourceOidcCfg.issuer)
+    ) {
+      enabledOidcSources.push({
+        sourceId: source.sourceId,
+        name: source.name,
+        provider: source.provider,
+        isPrimary: source.isPrimary,
+        allowedDomains: source.allowedDomains,
+      });
+    }
+  }
   const oidcCfg = resolveOidcClientConfig(idpConfig, services.config);
-  const oidcSsoReady = Boolean(
+  const primaryOidcSsoReady = Boolean(
     oidcCfg &&
       oidcCfg.clientId.length > 0 &&
       oidcCfg.issuer.length > 0 &&
       isSafeHttpsIssuerUrl(oidcCfg.issuer),
   );
+  const oidcSsoReady = primaryOidcSsoReady || enabledOidcSources.length > 0;
   const endpoints = resolvePublicEndpoints(opsSettings, services.config);
   const agyConnectBinariesAvailable = hasAgyConnectBinaries(services.config.clientDownloadsDir);
   return {
@@ -143,6 +172,7 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     displayCurrency: opsSettings.displayCurrency ?? 'USD',
     exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
     deployedPromptAuditRetentionDays: services.config.deployedPromptAuditRetentionDays,
+    enabledOidcSources,
   };
 }
 
