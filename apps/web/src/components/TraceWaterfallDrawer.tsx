@@ -202,38 +202,11 @@ export function TraceWaterfallDrawer({
         </div>
       ) : trace && trace.spans.length > 0 ? (
         <div className="space-y-5">
-          {/* Trace Source & Cloud Trace / Cloud Logging External Links Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/55 px-3.5 py-2.5 text-xs">
-            <div className="flex items-center gap-2">
-              <Database className="h-3.5 w-3.5 text-accent" />
-              <span className="font-medium text-ink-secondary">Telemetry Source:</span>
-              <StatusTag label={sourceBadge.label} tone={sourceBadge.tone} mono />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              {trace.cloudLoggingUrl ? (
-                <a
-                  href={trace.cloudLoggingUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-accent hover:text-accent"
-                >
-                  <FileText className="h-3 w-3" />
-                  Cloud Logging
-                </a>
-              ) : null}
-              {trace.cloudTraceUrl ? (
-                <a
-                  href={trace.cloudTraceUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-[11.5px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle/60"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  Cloud Trace
-                </a>
-              ) : null}
-            </div>
+          {/* Trace Source Summary Strip (External Links Live in Sticky Footer) */}
+          <div className="flex items-center gap-2 rounded-lg border border-border bg-surface-subtle/55 px-3.5 py-2.5 text-xs">
+            <Database className="h-3.5 w-3.5 shrink-0 text-accent" />
+            <span className="font-medium text-ink-secondary">Telemetry Source:</span>
+            <StatusTag label={sourceBadge.label} tone={sourceBadge.tone} mono />
           </div>
 
           {/* Summary Metadata Bar */}

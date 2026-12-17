@@ -437,6 +437,7 @@ export function OnboardingWizardPage({
     ReturnType<typeof getPaginatedUsers>
   > | null>(null);
   const [step4UserSearch, setStep4UserSearch] = useState('');
+  const [step4ShowOffboarded, setStep4ShowOffboarded] = useState(false);
   const [step4UserPage, setStep4UserPage] = useState(1);
 
   useEffect(() => {
@@ -447,6 +448,7 @@ export function OnboardingWizardPage({
     try {
       const pageRes = await getPaginatedUsers({
         q: step4UserSearch.trim() || undefined,
+        userStatus: step4ShowOffboarded ? undefined : 'active',
         page: step4UserPage,
         pageSize: 15,
         sortBy: 'name_asc',
@@ -463,7 +465,7 @@ export function OnboardingWizardPage({
     } catch {
       // Non-fatal fallback
     }
-  }, [step4UserSearch, step4UserPage]);
+  }, [step4UserSearch, step4ShowOffboarded, step4UserPage]);
 
   useEffect(() => {
     if (step !== 4) return;
@@ -1423,7 +1425,31 @@ export function OnboardingWizardPage({
           >
             {STEP_META.map((item) => {
               const isCurrent = step === item.step;
-              const isDone = Boolean(stepsCompleted[String(item.step)]);
+              const isOnboardingCompleted = Boolean(
+                status?.completed || status?.onboardingState?.completed,
+              );
+              const hasConfiguredIdp = Boolean(
+                status?.idpConfig &&
+                  (status.idpConfig.gcpDomain?.trim() ||
+                    status.idpConfig.gcpCustomerId?.trim() ||
+                    status.idpConfig.entraTenantId?.trim() ||
+                    status.idpConfig.oidcIssuerUrl?.trim() ||
+                    status.idpConfig.lastSyncAt),
+              );
+              const hasConfiguredHierarchy = Boolean(
+                status?.hierarchySummary?.organization &&
+                  status.hierarchySummary.businessUnits.length > 0 &&
+                  status.hierarchySummary.teams.length > 0,
+              );
+              const hasConfiguredMappings = Boolean(
+                status?.mappings && status.mappings.length > 0,
+              );
+              const isDone =
+                Boolean(stepsCompleted[String(item.step)]) ||
+                (item.step <= 3 && isOnboardingCompleted) ||
+                (item.step === 1 && hasConfiguredIdp) ||
+                (item.step === 2 && hasConfiguredHierarchy) ||
+                (item.step === 3 && hasConfiguredMappings);
               return (
                 <button
                   key={item.step}
@@ -3162,6 +3188,7 @@ export function OnboardingWizardPage({
                                 <div>
                                   <label className="ledger-label">Identity Provider</label>
                                   <select
+                                    aria-label="Mapping identity provider"
                                     value={row.idpProvider}
                                     onChange={(e) =>
                                       updateMappingRow(row.localId, {
@@ -3180,6 +3207,7 @@ export function OnboardingWizardPage({
                                   <label className="ledger-label">IdP Group ID / Email</label>
                                   <input
                                     type="text"
+                                    aria-label="IdP Group ID or email"
                                     list="onboarding-discovered-groups-datalist"
                                     placeholder="ai-admins@company.example.com"
                                     value={row.idpGroupId}
@@ -3194,6 +3222,7 @@ export function OnboardingWizardPage({
                                   <label className="ledger-label">Group Display Label</label>
                                   <input
                                     type="text"
+                                    aria-label="Group display label"
                                     placeholder="Platform Engineering"
                                     value={row.idpGroupName}
                                     onChange={(e) =>
@@ -3206,6 +3235,7 @@ export function OnboardingWizardPage({
                                 <div>
                                   <label className="ledger-label">Target Team</label>
                                   <select
+                                    aria-label="Target team"
                                     value={row.teamId}
                                     onChange={(e) =>
                                       updateMappingRow(row.localId, { teamId: e.target.value })
@@ -3223,6 +3253,7 @@ export function OnboardingWizardPage({
                                 <div>
                                   <label className="ledger-label">Assigned RBAC Role</label>
                                   <select
+                                    aria-label="Assigned RBAC role"
                                     value={row.assignedRole}
                                     onChange={(e) =>
                                       updateMappingRow(row.localId, {
@@ -3243,6 +3274,7 @@ export function OnboardingWizardPage({
                                   <label className="ledger-label">Match Priority</label>
                                   <input
                                     type="number"
+                                    aria-label="Match priority"
                                     min="1"
                                     max="1000"
                                     value={row.priority}
@@ -3626,126 +3658,182 @@ export function OnboardingWizardPage({
                 )}
 
                 {/* Live Paginated Table of Synced / Active Users (1,000+ User Ready) */}
-                <section className="ledger-surface overflow-hidden">
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
-                    <div className="flex items-center gap-2">
-                      <Users className="h-4 w-4 text-accent" />
-                      <div>
-                        <h3 className="text-[14px] font-semibold text-ink-primary">
-                          {isStandalone
-                            ? `Active Accounts (${(status?.hierarchySummary?.activeUserCount ?? step4UsersRes?.facets.active ?? existingUsers.length).toLocaleString('en-US')})`
-                            : `Synced & Active Users (${(status?.hierarchySummary?.activeUserCount ?? step4UsersRes?.facets.active ?? existingUsers.length).toLocaleString('en-US')})`}
-                        </h3>
-                        <p className="text-xs text-ink-muted">
-                          Mapped Teams, RBAC roles, and live personal budget caps
-                          {(status?.hierarchySummary?.offboardedUserCount ?? 0) > 0
-                            ? ` · ${status?.hierarchySummary?.offboardedUserCount} offboarded`
-                            : ''}.
-                        </p>
+                {(() => {
+                  const nonActiveUsersCount = step4UsersRes
+                    ? step4UsersRes.facets.offboarded + step4UsersRes.facets.suspended
+                    : (status?.hierarchySummary?.offboardedUserCount ??
+                        existingUsers.filter((u) => u.status !== 'active').length);
+                  const activeHeadingCount =
+                    status?.hierarchySummary?.activeUserCount ??
+                    step4UsersRes?.facets.active ??
+                    existingUsers.filter((u) => u.status === 'active').length;
+                  const visibleStep4Users = step4UsersRes
+                    ? step4UsersRes.items.map((item) => ({
+                        userId: item.userId,
+                        displayName: item.displayName,
+                        email: item.email,
+                        teamLabel: `${item.teamName} (${item.buName})`,
+                        role: item.role,
+                        monthlyUsdLimit: item.effectiveLimitUsd,
+                        dailyUsdLimit: item.dailyLimitUsd,
+                        idpProvider: item.idpProvider,
+                        status: item.userStatus,
+                      }))
+                    : (step4ShowOffboarded
+                        ? existingUsers
+                        : existingUsers.filter((u) => u.status === 'active')
+                      ).map((u) => {
+                        const cap = userBudgetsById[u.userId];
+                        return {
+                          userId: u.userId,
+                          displayName: u.displayName,
+                          email: u.email,
+                          teamLabel: teamNameById.get(u.teamId) ?? u.teamId,
+                          role: u.role,
+                          monthlyUsdLimit: cap?.monthlyUsdLimit ?? null,
+                          dailyUsdLimit: cap?.dailyUsdLimit ?? null,
+                          idpProvider: u.idpProvider,
+                          status: u.status,
+                        };
+                      });
+
+                  return (
+                    <section className="ledger-surface overflow-hidden">
+                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+                        <div className="flex items-center gap-2">
+                          <Users className="h-4 w-4 text-accent" />
+                          <div>
+                            <h3 className="text-[14px] font-semibold text-ink-primary">
+                              {isStandalone
+                                ? `Active Accounts (${activeHeadingCount.toLocaleString('en-US')})`
+                                : `Synced & Active Users (${activeHeadingCount.toLocaleString('en-US')})`}
+                            </h3>
+                            <p className="text-xs text-ink-muted">
+                              Mapped Teams, RBAC roles, and live personal budget caps
+                              {(status?.hierarchySummary?.offboardedUserCount ?? 0) > 0
+                                ? ` · ${status?.hierarchySummary?.offboardedUserCount} offboarded`
+                                : ''}
+                              .
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {nonActiveUsersCount > 0 || step4ShowOffboarded ? (
+                            <button
+                              type="button"
+                              data-testid="onboarding-toggle-offboarded"
+                              aria-pressed={step4ShowOffboarded}
+                              onClick={() => {
+                                setStep4ShowOffboarded((prev) => !prev);
+                                setStep4UserPage(1);
+                              }}
+                              className={`inline-flex h-8 items-center rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                                step4ShowOffboarded
+                                  ? 'border-accent-border bg-accent-subtle text-accent'
+                                  : 'border-border bg-surface text-ink-secondary hover:bg-surface-hover hover:text-ink-primary'
+                              }`}
+                            >
+                              {step4ShowOffboarded
+                                ? 'Showing offboarded'
+                                : `Show offboarded (${nonActiveUsersCount})`}
+                            </button>
+                          ) : null}
+                          <input
+                            type="text"
+                            aria-label="Search synced users by name or email"
+                            value={step4UserSearch}
+                            onChange={(e) => {
+                              setStep4UserSearch(e.target.value);
+                              setStep4UserPage(1);
+                            }}
+                            placeholder="Search users by name or email…"
+                            className="ledger-input h-8 w-56 text-xs"
+                          />
+                        </div>
                       </div>
-                    </div>
-                    <input
-                      type="text"
-                      value={step4UserSearch}
-                      onChange={(e) => {
-                        setStep4UserSearch(e.target.value);
-                        setStep4UserPage(1);
-                      }}
-                      placeholder="Search users by name or email…"
-                      className="ledger-input h-8 w-56 text-xs"
-                    />
-                  </div>
-                  <div className="overflow-x-auto">
-                    <table
-                      data-testid="onboarding-synced-users-table"
-                      className="w-full min-w-[740px] border-collapse text-left text-xs"
-                    >
-                      <thead>
-                        <tr>
-                          <th className="ledger-th">User</th>
-                          <th className="ledger-th">Mapped Team</th>
-                          <th className="ledger-th">Role</th>
-                          <th className="ledger-th">Budget Cap</th>
-                          <th className="ledger-th">Provider</th>
-                          <th className="ledger-th">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border">
-                        {(step4UsersRes
-                          ? step4UsersRes.items.map((item) => ({
-                              userId: item.userId,
-                              displayName: item.displayName,
-                              email: item.email,
-                              teamLabel: `${item.teamName} (${item.buName})`,
-                              role: item.role,
-                              monthlyUsdLimit: item.effectiveLimitUsd,
-                              dailyUsdLimit: item.dailyLimitUsd,
-                              idpProvider: item.idpProvider,
-                              status: item.userStatus,
-                            }))
-                          : existingUsers.map((u) => {
-                              const cap = userBudgetsById[u.userId];
-                              return {
-                                userId: u.userId,
-                                displayName: u.displayName,
-                                email: u.email,
-                                teamLabel: teamNameById.get(u.teamId) ?? u.teamId,
-                                role: u.role,
-                                monthlyUsdLimit: cap?.monthlyUsdLimit ?? null,
-                                dailyUsdLimit: cap?.dailyUsdLimit ?? null,
-                                idpProvider: u.idpProvider,
-                                status: u.status,
-                              };
-                            })
-                        ).map((u) => (
-                          <tr key={u.userId} className="hover:bg-surface-hover">
-                            <td className="px-3.5 py-2.5">
-                              <p className="font-semibold text-ink-primary">{u.displayName}</p>
-                              <p className="font-mono-tabular text-[11px] text-ink-muted">
-                                {u.email}
-                              </p>
-                            </td>
-                            <td className="px-3.5 py-2.5 text-ink-secondary">{u.teamLabel}</td>
-                            <td className="px-3.5 py-2.5">
-                              <StatusTag
-                                label={formatRoleLabel(u.role)}
-                                tone={u.role === 'org_admin' ? 'cobalt' : 'neutral'}
-                              />
-                            </td>
-                            <td className="px-3.5 py-2.5 font-mono-tabular text-[11.5px] text-ink-primary">
-                              {u.monthlyUsdLimit !== null ? (
-                                <>
-                                  {formatCurrency(u.monthlyUsdLimit, 0)}/mo
-                                  {u.dailyUsdLimit !== null
-                                    ? ` · ${formatCurrency(u.dailyUsdLimit, 0)}/day`
-                                    : ''}
-                                </>
-                              ) : (
-                                <span className="text-ink-muted">Default</span>
-                              )}
-                            </td>
-                            <td className="px-3.5 py-2.5 text-ink-secondary">
-                              {formatIdpProviderLabel(u.idpProvider)}
-                            </td>
-                            <td className="px-3.5 py-2.5">
-                              <UserStatusTag status={u.status} />
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                  {step4UsersRes && (step4UsersRes.total > step4UsersRes.pageSize || step4UserPage > 1) ? (
-                    <PaginationBar
-                      page={step4UsersRes.page}
-                      pageSize={step4UsersRes.pageSize}
-                      total={step4UsersRes.total}
-                      totalPages={step4UsersRes.totalPages}
-                      itemLabel="users"
-                      onPageChange={setStep4UserPage}
-                    />
-                  ) : null}
-                </section>
+                      <div className="overflow-x-auto">
+                        <table
+                          data-testid="onboarding-synced-users-table"
+                          className="w-full min-w-[740px] border-collapse text-left text-xs"
+                        >
+                          <thead>
+                            <tr>
+                              <th className="ledger-th">User</th>
+                              <th className="ledger-th">Mapped Team</th>
+                              <th className="ledger-th">Role</th>
+                              <th className="ledger-th">Budget Cap</th>
+                              <th className="ledger-th">Provider</th>
+                              <th className="ledger-th">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border">
+                            {visibleStep4Users.length === 0 ? (
+                              <tr>
+                                <td
+                                  colSpan={6}
+                                  className="px-4 py-6 text-center text-xs text-ink-muted"
+                                >
+                                  No matching {step4ShowOffboarded ? '' : 'active '}users found.
+                                </td>
+                              </tr>
+                            ) : (
+                              visibleStep4Users.map((u) => (
+                                <tr key={u.userId} className="hover:bg-surface-hover">
+                                  <td className="px-3.5 py-2.5">
+                                    <p className="font-semibold text-ink-primary">
+                                      {u.displayName}
+                                    </p>
+                                    <p className="font-mono-tabular text-[11px] text-ink-muted">
+                                      {u.email}
+                                    </p>
+                                  </td>
+                                  <td className="px-3.5 py-2.5 text-ink-secondary">
+                                    {u.teamLabel}
+                                  </td>
+                                  <td className="px-3.5 py-2.5">
+                                    <StatusTag
+                                      label={formatRoleLabel(u.role)}
+                                      tone={u.role === 'org_admin' ? 'cobalt' : 'neutral'}
+                                    />
+                                  </td>
+                                  <td className="px-3.5 py-2.5 font-mono-tabular text-[11.5px] text-ink-primary">
+                                    {u.monthlyUsdLimit !== null ? (
+                                      <>
+                                        {formatCurrency(u.monthlyUsdLimit, 0)}/mo
+                                        {u.dailyUsdLimit !== null
+                                          ? ` · ${formatCurrency(u.dailyUsdLimit, 0)}/day`
+                                          : ''}
+                                      </>
+                                    ) : (
+                                      <span className="text-ink-muted">Default</span>
+                                    )}
+                                  </td>
+                                  <td className="px-3.5 py-2.5 text-ink-secondary">
+                                    {formatIdpProviderLabel(u.idpProvider)}
+                                  </td>
+                                  <td className="px-3.5 py-2.5">
+                                    <UserStatusTag status={u.status} />
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                      {step4UsersRes &&
+                      (step4UsersRes.total > step4UsersRes.pageSize || step4UserPage > 1) ? (
+                        <PaginationBar
+                          page={step4UsersRes.page}
+                          pageSize={step4UsersRes.pageSize}
+                          total={step4UsersRes.total}
+                          totalPages={step4UsersRes.totalPages}
+                          itemLabel="users"
+                          onPageChange={setStep4UserPage}
+                        />
+                      ) : null}
+                    </section>
+                  );
+                })()}
 
                 {/* ONB-01: Safe Bootstrap Admin Handoff (defaults unchecked; Verified badge ONLY when lastVerifiedAdminSsoAt is set) */}
                 {!isStandalone && isNonIapMode ? (
@@ -3876,6 +3964,7 @@ export function OnboardingWizardPage({
                                   <label className="ledger-label">Work Email</label>
                                   <input
                                     type="email"
+                                    aria-label="Work email"
                                     placeholder="engineer@company.example.com"
                                     value={row.email}
                                     onChange={(e) =>
@@ -3888,6 +3977,7 @@ export function OnboardingWizardPage({
                                   <label className="ledger-label">Display Name</label>
                                   <input
                                     type="text"
+                                    aria-label="Display name"
                                     placeholder="Jordan Lee"
                                     value={row.displayName}
                                     onChange={(e) =>
@@ -3899,6 +3989,7 @@ export function OnboardingWizardPage({
                                 <div>
                                   <label className="ledger-label">Engineering Team</label>
                                   <select
+                                    aria-label="Engineering team"
                                     value={row.teamId}
                                     onChange={(e) =>
                                       updatePilotUserRow(row.localId, { teamId: e.target.value })
@@ -3915,6 +4006,7 @@ export function OnboardingWizardPage({
                                 <div>
                                   <label className="ledger-label">Assigned Role</label>
                                   <select
+                                    aria-label="Assigned role"
                                     value={row.role}
                                     onChange={(e) =>
                                       updatePilotUserRow(row.localId, {
@@ -3934,6 +4026,7 @@ export function OnboardingWizardPage({
                                   <label className="ledger-label">Monthly Cap (USD)</label>
                                   <input
                                     type="number"
+                                    aria-label="Monthly cap in USD"
                                     min="0"
                                     value={row.monthlyUsdLimit}
                                     onChange={(e) =>
@@ -3948,6 +4041,7 @@ export function OnboardingWizardPage({
                                   <label className="ledger-label">Daily Cap (USD)</label>
                                   <input
                                     type="number"
+                                    aria-label="Daily cap in USD"
                                     min="0"
                                     value={row.dailyUsdLimit}
                                     onChange={(e) =>
@@ -4040,6 +4134,7 @@ export function OnboardingWizardPage({
                                 <label className="ledger-label">Work Email</label>
                                 <input
                                   type="email"
+                                  aria-label="Standalone account work email"
                                   placeholder="engineer@company.example.com"
                                   value={row.email}
                                   onChange={(e) =>
@@ -4052,6 +4147,7 @@ export function OnboardingWizardPage({
                                 <label className="ledger-label">Display Name</label>
                                 <input
                                   type="text"
+                                  aria-label="Standalone account display name"
                                   placeholder="Jordan Lee"
                                   value={row.displayName}
                                   onChange={(e) =>
@@ -4063,6 +4159,7 @@ export function OnboardingWizardPage({
                               <div>
                                 <label className="ledger-label">Engineering Team</label>
                                 <select
+                                  aria-label="Standalone account engineering team"
                                   value={row.teamId}
                                   onChange={(e) =>
                                     updatePilotUserRow(row.localId, { teamId: e.target.value })
@@ -4079,6 +4176,7 @@ export function OnboardingWizardPage({
                               <div>
                                 <label className="ledger-label">Assigned Role</label>
                                 <select
+                                  aria-label="Standalone account role"
                                   value={row.role}
                                   onChange={(e) =>
                                     updatePilotUserRow(row.localId, {
@@ -4098,6 +4196,7 @@ export function OnboardingWizardPage({
                                 <label className="ledger-label">Monthly Cap (USD)</label>
                                 <input
                                   type="number"
+                                  aria-label="Standalone account monthly cap in USD"
                                   min="0"
                                   value={row.monthlyUsdLimit}
                                   onChange={(e) =>
@@ -4112,6 +4211,7 @@ export function OnboardingWizardPage({
                                 <label className="ledger-label">Daily Cap (USD)</label>
                                 <input
                                   type="number"
+                                  aria-label="Standalone account daily cap in USD"
                                   min="0"
                                   value={row.dailyUsdLimit}
                                   onChange={(e) =>
@@ -4126,6 +4226,7 @@ export function OnboardingWizardPage({
                                 <label className="ledger-label">Initial Password</label>
                                 <input
                                   type="password"
+                                  aria-label="Standalone account initial password"
                                   minLength={10}
                                   placeholder="Temporary initial password (min 10 characters)"
                                   value={row.tempPassword}

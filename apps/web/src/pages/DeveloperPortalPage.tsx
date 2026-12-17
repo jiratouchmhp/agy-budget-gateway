@@ -172,6 +172,8 @@ export function DeveloperPortalPage({
   const tp = copy.portal;
 
   const [demoUsers, setDemoUsers] = useState<PaginatedUsersResponse['items']>([]);
+  const [adminPreviewUsers, setAdminPreviewUsers] = useState<PaginatedUsersResponse['items']>([]);
+  const [isAdminPreview, setIsAdminPreview] = useState(false);
   const [portalMe, setPortalMe] = useState<PortalMeResponse | null>(null);
   const [setupManifest, setSetupManifest] = useState<SetupManifestResponse | null>(null);
   const [whoami, setWhoami] = useState<PortalWhoAmIResponse | null>(initialWhoAmI ?? null);
@@ -182,7 +184,11 @@ export function DeveloperPortalPage({
   const [downloadingPhase2Mdm, setDownloadingPhase2Mdm] = useState(false);
   const [userKeys, setUserKeys] = useState<IssuedKey[]>([]);
   const [myUsage, setMyUsage] = useState<TokenUsageAnalyticsResponse | null>(null);
-  const [selectedUserId, setSelectedUserId] = useState(initialWhoAmI?.user?.userId ?? '');
+  const [selectedUserId, setSelectedUserId] = useState(
+    initialWhoAmI?.user?.userId && !initialWhoAmI.user.userId.startsWith('sa:')
+      ? initialWhoAmI.user.userId
+      : '',
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -260,7 +266,54 @@ export function DeveloperPortalPage({
         const isUnenrolledIap = Boolean(who?.authenticated && who.authSource === 'iap' && !who.user);
         if (isUnenrolledIap) {
           setDemoUsers([]);
+          setAdminPreviewUsers([]);
+          setIsAdminPreview(false);
           setPortalMe(null);
+          return;
+        }
+
+        const isAdminPrincipal = Boolean(
+          who?.authenticated &&
+            (who.user?.role === 'org_admin' || who.user?.role === 'bu_admin'),
+        );
+        const isBuAdmin = who?.user?.role === 'bu_admin';
+        const isSyntheticSaPrincipal = Boolean(who?.user?.userId?.startsWith('sa:'));
+        const targetUserId = forceSelectUserId || who?.user?.userId;
+        const isSyntheticSaTarget = Boolean(targetUserId && targetUserId.startsWith('sa:'));
+
+        const loadAdminPreviewFallback = async (preferredUserId?: string) => {
+          const usersPage = await getPaginatedUsers({
+            userStatus: 'active',
+            page: 1,
+            pageSize: 20,
+            sortBy: 'spend_desc',
+          }).catch(() => null);
+          const rawItems = usersPage?.items ?? [];
+          const candidates = isBuAdmin
+            ? rawItems.filter((item) => item.role !== 'org_admin')
+            : rawItems;
+          setDemoUsers([]);
+          setAdminPreviewUsers(candidates);
+          setIsAdminPreview(true);
+          if (candidates.length === 0) {
+            setPortalMe(null);
+            setUserKeys([]);
+            setSelectedUserId('');
+            return;
+          }
+          const chosen =
+            (preferredUserId && !preferredUserId.startsWith('sa:')
+              ? candidates.find((c) => c.userId === preferredUserId)
+              : undefined) ?? candidates[0];
+          const previewMe = await getPortalMe(chosen.userId);
+          setPortalMe(previewMe);
+          setUserKeys(previewMe.keys ?? []);
+          setSelectedUserId(previewMe.user.userId);
+        };
+
+        // Never fire a failing GET /api/v1/portal/me?userId=sa:... for synthetic IAP service accounts
+        if (isAdminPrincipal && (isSyntheticSaPrincipal || isSyntheticSaTarget)) {
+          await loadAdminPreviewFallback(forceSelectUserId);
           return;
         }
 
@@ -268,27 +321,57 @@ export function DeveloperPortalPage({
         if (canLoadDemoList) {
           const [usersPage, me] = await Promise.all([
             getPaginatedUsers({ page: 1, pageSize: 25, sortBy: 'spend_desc' }).catch(() => null),
-            getPortalMe(forceSelectUserId || who?.user?.userId).catch(() => null),
+            getPortalMe(isSyntheticSaTarget ? undefined : targetUserId).catch(() => null),
           ]);
           const items = usersPage?.items ?? [];
+          if (!me && isAdminPrincipal) {
+            await loadAdminPreviewFallback(forceSelectUserId);
+            return;
+          }
+          setAdminPreviewUsers([]);
+          setIsAdminPreview(false);
           setDemoUsers(items);
           setPortalMe(me);
           if (me) setUserKeys(me.keys ?? []);
           setSelectedUserId((prev) => {
             if (forceSelectUserId) return forceSelectUserId;
-            if (who?.authenticated && who.user && !prev) return who.user.userId;
-            if (prev) return prev;
+            if (who?.authenticated && who.user && !who.user.userId.startsWith('sa:') && !prev) {
+              return who.user.userId;
+            }
+            if (prev && !prev.startsWith('sa:')) return prev;
             return me?.user.userId ?? items[0]?.userId ?? '';
           });
         } else {
-          const me = await getPortalMe(forceSelectUserId || who?.user?.userId);
-          setDemoUsers([]);
-          setPortalMe(me);
-          setUserKeys(me.keys ?? []);
-          setSelectedUserId(me.user.userId);
+          try {
+            const me = await getPortalMe(targetUserId);
+            setDemoUsers([]);
+            setAdminPreviewUsers([]);
+            setIsAdminPreview(false);
+            setPortalMe(me);
+            setUserKeys(me.keys ?? []);
+            setSelectedUserId(me.user.userId);
+          } catch (meErr) {
+            const isProfileMissing =
+              meErr instanceof ApiError &&
+              (meErr.status === 404 ||
+                meErr.code === 'NOT_FOUND' ||
+                meErr.code === 'USER_NOT_FOUND' ||
+                meErr.code === 'USER_NOT_ENROLLED');
+            if (isAdminPrincipal && isProfileMissing) {
+              await loadAdminPreviewFallback(forceSelectUserId);
+            } else {
+              throw meErr;
+            }
+          }
         }
       } catch (err) {
-        if (err instanceof ApiError && err.code === 'USER_NOT_ENROLLED') {
+        if (
+          err instanceof ApiError &&
+          (err.code === 'USER_NOT_ENROLLED' ||
+            err.code === 'USER_NOT_FOUND' ||
+            err.code === 'NOT_FOUND' ||
+            err.status === 404)
+        ) {
           setDemoUsers([]);
           setPortalMe(null);
         } else {
@@ -306,7 +389,7 @@ export function DeveloperPortalPage({
   }, [loadHierarchy]);
 
   const loadUserKeys = useCallback(async (uid: string) => {
-    if (!uid) return;
+    if (!uid || uid.startsWith('sa:')) return;
     try {
       const k = await getIssuedKeys(uid);
       setUserKeys(k);
@@ -316,16 +399,27 @@ export function DeveloperPortalPage({
   }, []);
 
   useEffect(() => {
-    if (selectedUserId) {
-      setIssuedResult(null);
-      setBrokerResult(null);
+    if (!selectedUserId || selectedUserId.startsWith('sa:')) return;
+    if (portalMe && portalMe.user.userId === selectedUserId) return;
+    let cancelled = false;
+    setIssuedResult(null);
+    setBrokerResult(null);
+    if (portalMe && portalMe.user.userId !== selectedUserId) {
+      void getPortalMe(selectedUserId)
+        .then((me) => {
+          if (cancelled) return;
+          setPortalMe(me);
+          setUserKeys(me.keys ?? []);
+        })
+        .catch(() => {
+          if (!cancelled) void loadUserKeys(selectedUserId);
+        });
+    } else {
       void loadUserKeys(selectedUserId);
-      if (portalMe && portalMe.user.userId !== selectedUserId) {
-        void getPortalMe(selectedUserId)
-          .then((me) => setPortalMe(me))
-          .catch(() => {});
-      }
     }
+    return () => {
+      cancelled = true;
+    };
   }, [selectedUserId, loadUserKeys, portalMe]);
 
   const availableTeams = useMemo<Array<{ teamId: string; teamName: string; buName: string }>>(
@@ -777,8 +871,15 @@ export function DeveloperPortalPage({
           </h1>
           <PortalLocaleToggle locale={locale} onChange={setLocale} />
         </div>
-        <div className="ledger-surface">
-          <EmptyState title={tp.noProfileTitle} description={tp.noProfileDesc} />
+        <div className="ledger-surface" data-testid="portal-empty-state">
+          <EmptyState
+            title={isAdminPreview ? 'No developer profiles enrolled yet' : tp.noProfileTitle}
+            description={
+              isAdminPreview
+                ? 'Run IdP Directory Sync or create a user in Budgets → People to preview the Developer Portal.'
+                : tp.noProfileDesc
+            }
+          />
         </div>
       </div>
     );
@@ -1077,6 +1178,35 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
   return (
     <div className="space-y-5" data-testid="developer-portal-page">
       {/* ================================================================= */}
+      {/* 0) CALM ADMIN PORTAL PREVIEW BAR (FOR NON-ENROLLED ADMINS)        */}
+      {/* ================================================================= */}
+      {isAdminPreview && adminPreviewUsers.length > 0 ? (
+        <div
+          data-testid="admin-portal-preview-bar"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent-border bg-accent-subtle/50 px-4 py-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusTag label="Admin Preview" tone="cobalt" />
+            <span className="text-ink-secondary">Viewing Developer Portal as</span>
+          </div>
+          <select
+            id="admin-portal-preview-select"
+            data-testid="admin-portal-preview-select"
+            aria-label="Preview portal as developer"
+            value={selectedUserId}
+            onChange={(e) => setSelectedUserId(e.target.value)}
+            className="ledger-input h-8 w-64 py-1 text-xs"
+          >
+            {adminPreviewUsers.map((item) => (
+              <option key={item.userId} value={item.userId}>
+                {item.displayName} ({item.email})
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
+
+      {/* ================================================================= */}
       {/* 1) CALM HEADER BAR WITH IDENTITY + EN | ไทย SWITCHER              */}
       {/* ================================================================= */}
       <section className="ledger-surface flex flex-wrap items-center justify-between gap-4 px-5 py-4">
@@ -1114,7 +1244,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          {showDemoPersonaSelector && demoUsers.length > 0 ? (
+          {!isAdminPreview && showDemoPersonaSelector && demoUsers.length > 0 ? (
             <select
               id="portal-persona-select"
               data-testid="portal-persona-select"
@@ -2437,7 +2567,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                   userRole={currentCtx.user.role}
                   maxDevicesPerUser={maxDevicesPerUser}
                   initialDevices={portalMe?.enrolledDevices}
-                  onDeviceRevoked={() => void loadHierarchy(true)}
+                  onDeviceRevoked={() => void loadHierarchy(true, selectedUserId || undefined)}
                 />
               </div>
             </div>
@@ -3216,7 +3346,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
       <TopUpDrawer
         target={topUpTarget}
         onClose={() => setTopUpTarget(null)}
-        onCompleted={() => void loadHierarchy(true)}
+        onCompleted={() => void loadHierarchy(true, selectedUserId || undefined)}
       />
     </div>
   );

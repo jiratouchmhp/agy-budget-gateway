@@ -47,6 +47,7 @@ import {
   formatProviderLabel,
   formatRelativeTime,
   formatShortDate,
+  pluralize,
 } from '../../utils/format';
 
 export interface ProviderCredentialsTabProps {
@@ -125,7 +126,7 @@ function storageModeBadge(mode: ProviderCredentialStorageMode): {
     case 'gcp_adc_keyless':
       return { label: 'Keyless ADC', tone: 'healthy' };
     case 'gcp_secret_manager':
-      return { label: 'GCP Secret Manager', tone: 'cobalt' };
+      return { label: 'Secret Manager', tone: 'cobalt' };
     case 'litellm_encrypted_vault':
       return { label: 'Encrypted Vault', tone: 'alert' };
   }
@@ -618,7 +619,7 @@ export function ProviderCredentialsTab({
         title: `Rotated "${updated.name}"`,
         description:
           boundCount > 0
-            ? `Verified live and atomically updated ${boundCount} bound LiteLLM model route${boundCount === 1 ? '' : 's'}.`
+            ? `Verified live and atomically updated ${pluralize(boundCount, 'bound LiteLLM model route')}.`
             : 'Verified live and updated credential version in the vault.',
       });
       await loadCredentials(true);
@@ -662,93 +663,8 @@ export function ProviderCredentialsTab({
     return <ErrorBanner message={error} onRetry={() => void loadCredentials(false)} />;
   }
 
-  const verifiedExternalCount = externalOnlyCredentials.filter(
-    (c) => c.status === 'verified',
-  ).length;
-  const secretManagerCount = externalOnlyCredentials.filter(
-    (c) => c.storageMode === 'gcp_secret_manager',
-  ).length;
-
   return (
-    <div className="space-y-5" data-testid="provider-credentials-tab">
-      {/* Executive Vault Summary Strip */}
-      <section
-        aria-label="Provider credential vault summary"
-        className="ledger-surface grid grid-cols-1 divide-y divide-line md:grid-cols-3 md:divide-x md:divide-y-0"
-      >
-        <div className="flex flex-col justify-between p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
-              Primary In-Perimeter Auth
-            </span>
-            <StatusTag label="IN-PERIMETER GCP" tone="healthy" mono />
-          </div>
-          <div className="mt-2 flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 shrink-0 text-positive" strokeWidth={1.75} />
-            <span className="text-sm font-semibold text-ink">GCP Vertex AI ADC (Keyless)</span>
-          </div>
-          <p className="mt-1.5 text-[11.5px] text-muted">
-            Zero static API keys for 1P Gemini 4, Vertex Model Garden MaaS &amp; Dedicated Endpoints
-          </p>
-        </div>
-
-        <div className="flex flex-col justify-between p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
-              External Vault Credentials
-            </span>
-            <StatusTag
-              label={`${verifiedExternalCount}/${externalOnlyCredentials.length} VERIFIED`}
-              tone={
-                externalOnlyCredentials.length === 0
-                  ? 'neutral'
-                  : verifiedExternalCount === externalOnlyCredentials.length
-                    ? 'healthy'
-                    : 'alert'
-              }
-              mono
-            />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
-              {externalOnlyCredentials.length}
-            </span>
-            <span className="font-mono-tabular text-xs text-muted">
-              configured · {secretManagerCount} Secret Manager
-            </span>
-          </div>
-          <p className="mt-1.5 text-[11.5px] text-muted">
-            Raw keys are never stored in Control Plane PostgreSQL or returned by any GET API
-          </p>
-        </div>
-
-        <div className="flex flex-col justify-between p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
-              Vault Policy Mode
-            </span>
-            <StatusTag
-              label={allowManagedVaultApiKeys ? 'SM + VAULT' : 'SECRET MANAGER ONLY'}
-              tone={allowManagedVaultApiKeys ? 'cobalt' : 'healthy'}
-              mono
-            />
-          </div>
-          <div className="mt-2 flex items-center gap-2">
-            <Lock className="h-4 w-4 shrink-0 text-plot" strokeWidth={1.75} />
-            <span className="text-sm font-semibold text-ink">
-              {allowManagedVaultApiKeys
-                ? 'Secret Manager & Encrypted Vault'
-                : 'Strict GCP Secret Manager Only'}
-            </span>
-          </div>
-          <p className="mt-1.5 text-[11.5px] text-muted">
-            {allowManagedVaultApiKeys
-              ? 'Supports agy-ext-* Secret Manager refs and LITELLM_SALT_KEY encrypted keys'
-              : 'Direct API key upload disabled (allowManagedVaultApiKeys=false); use agy-ext-* secrets'}
-          </p>
-        </div>
-      </section>
-
+    <div className="space-y-4" data-testid="provider-credentials-tab">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -764,6 +680,7 @@ export function ProviderCredentialsTab({
           <button
             type="button"
             data-testid="credentials-refresh-btn"
+            aria-label="Refresh provider credentials"
             onClick={() => void loadCredentials(true)}
             className="ledger-btn-secondary"
           >
@@ -775,6 +692,7 @@ export function ProviderCredentialsTab({
               type="button"
               id="btn-add-external-credential"
               data-testid="btn-add-external-credential"
+              aria-label="Add external provider credential"
               onClick={openAddDrawer}
               className="ledger-btn-primary"
             >
@@ -817,11 +735,10 @@ export function ProviderCredentialsTab({
                   </div>
                   <p className="text-mid">
                     <strong className="font-mono-tabular text-ink">
-                      {deleteTarget.boundModelCount}
+                      {pluralize(deleteTarget.boundModelCount ?? 0, 'model')}
                     </strong>{' '}
-                    model{deleteTarget.boundModelCount === 1 ? '' : 's'} currently reference this
-                    credential. Reassign or remove those model routes before deleting this
-                    credential.
+                    currently reference this credential. Reassign or remove those model routes
+                    before deleting this credential.
                   </p>
                 </>
               ) : (
@@ -877,17 +794,16 @@ export function ProviderCredentialsTab({
       {/* Credential Ledger Table */}
       <section className="ledger-surface overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[980px] border-collapse text-left text-xs">
+          <table className="w-full min-w-[820px] border-collapse text-left text-xs">
             <thead>
               <tr>
-                <th className="ledger-th">Credential</th>
-                <th className="ledger-th">Provider</th>
-                <th className="ledger-th">Storage Mode</th>
-                <th className="ledger-th">Fingerprint / Secret Ref</th>
-                <th className="ledger-th text-center">Bound Models</th>
-                <th className="ledger-th">Status</th>
-                <th className="ledger-th">Last Tested / Rotated</th>
-                <th className="ledger-th text-right">Actions</th>
+                <th className="ledger-th px-3">Credential</th>
+                <th className="ledger-th px-3">Storage</th>
+                <th className="ledger-th px-3">Ref / Key</th>
+                <th className="ledger-th px-3 text-center">Models</th>
+                <th className="ledger-th px-3">Status</th>
+                <th className="ledger-th px-3">Tested</th>
+                <th className="ledger-th px-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
@@ -896,68 +812,80 @@ export function ProviderCredentialsTab({
                 data-testid="credential-row-gcp-adc-keyless"
                 className="bg-positive-soft/20 transition-colors hover:bg-positive-soft/35"
               >
-                <td className="px-3.5 py-3">
-                  <div className="flex items-center gap-2.5">
+                <td className="px-3 py-3">
+                  <div className="flex items-center gap-2">
                     <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-status-healthy-border bg-positive-soft text-positive">
                       <Cloud className="h-3.5 w-3.5" strokeWidth={1.75} />
                     </span>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <p className="font-semibold text-ink">GCP Vertex AI ADC (Keyless)</p>
-                        <StatusTag label="IN-PERIMETER GCP" tone="healthy" mono />
+                        <p className="font-semibold text-ink">GCP Vertex AI ADC</p>
+                        <StatusTag label="IN-PERIMETER" tone="healthy" mono />
                       </div>
-                      <p className="truncate font-mono-tabular text-[11px] text-muted">
+                      <p
+                        title={
+                          gatewayServiceAccountEmail
+                            ? `Google Cloud Vertex AI · Gateway SA: ${gatewayServiceAccountEmail}`
+                            : resolvedGcpProjectId
+                              ? `Google Cloud Vertex AI · project ${resolvedGcpProjectId}`
+                              : 'Google Cloud Vertex AI · Active Cloud Run Gateway Service Account'
+                        }
+                        className="max-w-[230px] truncate font-mono-tabular text-[11px] text-muted"
+                      >
                         {gatewayServiceAccountEmail
-                          ? `Gateway SA: ${gatewayServiceAccountEmail}`
+                          ? `Vertex AI · ${gatewayServiceAccountEmail}`
                           : resolvedGcpProjectId
-                            ? `Active Gateway Service Account · project ${resolvedGcpProjectId}`
-                            : 'Active Cloud Run Gateway Service Account (OAuth2 ADC)'}
+                            ? `Vertex AI · ${resolvedGcpProjectId}`
+                            : 'Google Cloud Vertex AI (OAuth2 ADC)'}
                       </p>
                     </div>
                   </div>
                 </td>
-                <td className="px-3.5 py-3 whitespace-nowrap text-mid">
-                  Google Cloud Vertex AI
-                </td>
-                <td className="px-3.5 py-3 whitespace-nowrap">
+                <td className="px-3 py-3 whitespace-nowrap">
                   <StatusTag label="Keyless ADC" tone="healthy" />
                 </td>
-                <td className="px-3.5 py-3 font-mono-tabular text-[11px] text-mid">
-                  Workload Identity / ADC (No API Key)
+                <td className="px-3 py-3">
+                  <span
+                    title="Workload Identity / ADC (No API Key)"
+                    className="block max-w-[180px] truncate font-mono-tabular text-[11px] text-mid"
+                  >
+                    Workload Identity / ADC
+                  </span>
                 </td>
-                <td className="px-3.5 py-3 text-center whitespace-nowrap">
+                <td className="px-3 py-3 text-center whitespace-nowrap">
                   <StatusTag label="All Vertex" tone="neutral" mono />
                 </td>
-                <td className="px-3.5 py-3 whitespace-nowrap">
+                <td className="px-3 py-3 whitespace-nowrap">
                   <StatusTag
                     label={adcProbeResult && !adcProbeResult.ok ? 'Advisory' : 'Verified'}
                     tone={adcProbeResult && !adcProbeResult.ok ? 'alert' : 'healthy'}
                   />
                 </td>
-                <td className="px-3.5 py-3 text-[11px] text-mid whitespace-nowrap">
+                <td className="px-3 py-3 text-[11px] text-mid whitespace-nowrap">
                   {adcProbeResult ? (
                     <span className="font-mono-tabular">
                       Probed ({formatLatency(adcProbeResult.latencyMs)})
                     </span>
                   ) : (
-                    <span>Auto-rotated OAuth2</span>
+                    <span>Auto OAuth2</span>
                   )}
                 </td>
-                <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                <td className="px-3 py-3 text-right whitespace-nowrap">
                   <div className="inline-flex items-center justify-end gap-1.5">
                     <button
                       type="button"
                       data-testid="btn-test-adc-keyless"
+                      aria-label="Test GCP Vertex AI ADC connection"
                       disabled={testingAdc}
                       onClick={() => void handleTestAdcKeyless()}
-                      className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-plot"
+                      className="ledger-btn-secondary h-7 px-2 py-0 text-[11px] text-plot"
                     >
                       <Play className="h-3 w-3" strokeWidth={1.75} />
                       {testingAdc ? 'Testing…' : 'Test ADC'}
                     </button>
                     <span
                       title="Built-in keyless Google Cloud ADC cannot be deleted"
-                      className="inline-flex items-center gap-1 rounded-md border border-line bg-paper px-2 py-1 text-[11px] font-medium text-muted"
+                      className="inline-flex items-center gap-1 rounded-md border border-line bg-paper px-1.5 py-1 text-[10.5px] font-medium text-muted"
                     >
                       <Lock className="h-3 w-3" strokeWidth={1.75} />
                       Built-in
@@ -973,6 +901,9 @@ export function ProviderCredentialsTab({
                 const boundCount = cred.boundModelCount ?? 0;
                 const isSecretManager = cred.storageMode === 'gcp_secret_manager';
                 const fingerprintOrRef = cred.secretManagerRef || cred.maskedKeyPreview || '—';
+                const providerSubtitle = `${formatProviderLabel(cred.provider)} · ${
+                  cred.apiBase ? cred.apiBase : cred.credentialId
+                }${cred.apiVersion ? ` · v=${cred.apiVersion}` : ''}`;
 
                 return (
                   <tr
@@ -980,35 +911,39 @@ export function ProviderCredentialsTab({
                     data-testid={`credential-row-${cred.credentialId}`}
                     className="transition-colors hover:bg-surface-hover"
                   >
-                    <td className="px-3.5 py-3">
-                      <div className="flex items-center gap-2.5">
+                    <td className="px-3 py-3">
+                      <div className="flex items-center gap-2">
                         <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-line bg-paper text-plot">
                           <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
                         </span>
                         <div className="min-w-0">
-                          <p className="font-semibold text-ink">{cred.name}</p>
-                          <p className="truncate font-mono-tabular text-[11px] text-muted">
-                            {cred.apiBase ? cred.apiBase : cred.credentialId}
-                            {cred.apiVersion ? ` · v=${cred.apiVersion}` : ''}
+                          <p
+                            title={cred.name}
+                            className="max-w-[220px] truncate font-semibold text-ink"
+                          >
+                            {cred.name}
+                          </p>
+                          <p
+                            title={providerSubtitle}
+                            className="max-w-[230px] truncate font-mono-tabular text-[11px] text-muted"
+                          >
+                            {providerSubtitle}
                           </p>
                         </div>
                       </div>
                     </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap text-ink">
-                      {formatProviderLabel(cred.provider)}
-                    </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap">
+                    <td className="px-3 py-3 whitespace-nowrap">
                       <StatusTag label={modeBadge.label} tone={modeBadge.tone} />
                     </td>
-                    <td className="px-3.5 py-3">
+                    <td className="px-3 py-3">
                       <span
                         title={fingerprintOrRef}
-                        className="block max-w-[260px] truncate font-mono-tabular text-[11.5px] text-ink"
+                        className="block max-w-[180px] truncate font-mono-tabular text-[11.5px] text-ink"
                       >
                         {fingerprintOrRef}
                       </span>
                     </td>
-                    <td className="px-3.5 py-3 text-center whitespace-nowrap">
+                    <td className="px-3 py-3 text-center whitespace-nowrap">
                       <span
                         className={`inline-flex min-w-[26px] items-center justify-center rounded-md border px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold ${
                           boundCount > 0
@@ -1019,42 +954,43 @@ export function ProviderCredentialsTab({
                         {boundCount}
                       </span>
                     </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap">
+                    <td className="px-3 py-3 whitespace-nowrap">
                       <span title={cred.lastTestMessage ?? undefined}>
                         <StatusTag label={statusBadge.label} tone={statusBadge.tone} />
                       </span>
                     </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap text-[11px]">
+                    <td className="px-3 py-3 whitespace-nowrap text-[11px]">
                       <div className="space-y-0.5">
                         <p className="text-mid" title={formatDateTime(cred.lastTestedAt)}>
-                          Tested:{' '}
                           <span className="font-mono-tabular text-ink">
                             {formatRelativeTime(cred.lastTestedAt)}
                           </span>
                         </p>
                         <p className="text-muted" title={formatDateTime(cred.rotatedAt)}>
-                          Rotated:{' '}
+                          Rot:{' '}
                           <span className="font-mono-tabular">
                             {cred.rotatedAt ? formatRelativeTime(cred.rotatedAt) : 'Initial'}
                           </span>
                           {cred.expiresAt ? (
-                            <span className="ml-1.5 text-status-alert">
+                            <span className="ml-1 text-status-alert">
                               · Exp {formatShortDate(cred.expiresAt)}
                             </span>
                           ) : null}
                         </p>
                       </div>
                     </td>
-                    <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                    <td className="px-3 py-3 text-right whitespace-nowrap">
                       {canManageCredentials ? (
-                        <div className="inline-flex items-center justify-end gap-1.5">
+                        <div className="inline-flex items-center justify-end gap-1">
                           {isSecretManager ? (
                             <button
                               type="button"
                               data-testid={`test-credential-${cred.credentialId}`}
+                              aria-label={`Test ${cred.name}`}
+                              title={`Test ${cred.name}`}
                               disabled={testingRowId === cred.credentialId}
                               onClick={() => void handleTestExistingCredential(cred)}
-                              className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-plot"
+                              className="ledger-btn-secondary h-7 px-2 py-0 text-[11px] text-plot"
                             >
                               <Play className="h-3 w-3" strokeWidth={1.75} />
                               {testingRowId === cred.credentialId ? 'Testing…' : 'Test'}
@@ -1063,11 +999,13 @@ export function ProviderCredentialsTab({
                           <button
                             type="button"
                             data-testid={`rotate-credential-${cred.credentialId}`}
+                            aria-label={`Rotate ${cred.name}`}
+                            title={`Rotate ${cred.name}`}
                             onClick={() => openRotateDrawer(cred)}
-                            className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
+                            className="ledger-btn-secondary h-7 px-2 py-0 text-[11px]"
                           >
                             <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
-                            Rotate Key
+                            Rotate
                           </button>
                           <button
                             type="button"
@@ -1075,7 +1013,7 @@ export function ProviderCredentialsTab({
                             aria-label={`Delete ${cred.name}`}
                             title={
                               boundCount > 0
-                                ? `In use by ${boundCount} model(s)`
+                                ? `In use by ${pluralize(boundCount, 'model')}`
                                 : `Delete ${cred.name}`
                             }
                             onClick={() => {
@@ -1178,9 +1116,15 @@ export function ProviderCredentialsTab({
           {/* Storage Mode Selection */}
           <div className="space-y-2">
             <span className="ledger-label">Credential Storage Mode</span>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2" role="radiogroup">
+            <div
+              className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
+              role="radiogroup"
+              aria-label="Credential storage mode"
+            >
               <button
                 type="button"
+                role="radio"
+                aria-checked={addStorageMode === 'gcp_secret_manager'}
                 data-testid="storage-mode-gcp_secret_manager"
                 onClick={() => {
                   setAddStorageMode('gcp_secret_manager');
@@ -1206,6 +1150,8 @@ export function ProviderCredentialsTab({
 
               <button
                 type="button"
+                role="radio"
+                aria-checked={addStorageMode === 'litellm_encrypted_vault'}
                 data-testid="storage-mode-litellm_encrypted_vault"
                 disabled={!allowManagedVaultApiKeys}
                 aria-disabled={!allowManagedVaultApiKeys}
@@ -1248,6 +1194,7 @@ export function ProviderCredentialsTab({
               </label>
               <select
                 id="cred-provider"
+                aria-label="External Provider"
                 data-testid="cred-provider-select"
                 value={addProvider}
                 onChange={(e) => {
@@ -1569,9 +1516,8 @@ export function ProviderCredentialsTab({
               <p className="text-[11px] text-muted">
                 Atomically re-binds{' '}
                 <strong className="font-mono-tabular text-ink">
-                  {rotateTarget.boundModelCount ?? 0}
+                  {pluralize(rotateTarget.boundModelCount ?? 0, 'active LiteLLM model route')}
                 </strong>{' '}
-                active LiteLLM model route{(rotateTarget.boundModelCount ?? 0) === 1 ? '' : 's'}{' '}
                 only after live verification passes.
               </p>
             </div>

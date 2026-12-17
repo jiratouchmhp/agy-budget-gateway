@@ -35,6 +35,7 @@ import {
   formatDateTime,
   formatIdpProviderLabel,
   formatRelativeTime,
+  pluralize,
 } from '../../utils/format';
 import { IdpLiveTestChecklist } from './IdpLiveTestChecklist';
 
@@ -60,6 +61,17 @@ export interface IdpStatusHeroCardProps {
 
 function isStandaloneProvider(provider: IdpProvider): boolean {
   return provider === 'standalone_local' || provider === 'self_serve';
+}
+
+function formatGrammaticalPlurals(text: string): string {
+  return text.replace(
+    /\b(\d[\d,]*)\s+([A-Za-z][A-Za-z0-9 -]*?)\(s\)/g,
+    (_match, rawCount: string, phrase: string) => {
+      const numeric = Number(rawCount.replace(/,/g, ''));
+      const suffix = numeric === 1 ? '' : 's';
+      return `${rawCount} ${phrase}${suffix}`;
+    },
+  );
 }
 
 function overallStatusBadgeSpec(overallStatus: IdpOverallStatus): {
@@ -238,6 +250,20 @@ export function IdpStatusHeroCard({
   const isNotConfigured = status.overallStatus === 'not_configured';
   const needsAttention =
     status.overallStatus === 'action_required' || status.overallStatus === 'not_configured';
+  const isIapEnforced = status.authMode === 'gcp_identity' && !status.adminSsoVerified;
+  const isPendingOidcVerification = status.authMode === 'oidc_sso' && !status.adminSsoVerified;
+  const authStatusTooltip = status.adminSsoVerified
+    ? status.lastVerifiedAdminSsoEmail
+      ? `Verified by ${status.lastVerifiedAdminSsoEmail}`
+      : undefined
+    : isIapEnforced
+      ? 'Cloud Run Built-in IAP verifies corporate Google sign-in before requests reach the Control Plane'
+      : undefined;
+  const formattedHeadline = formatGrammaticalPlurals(status.statusHeadline);
+  const formattedDetail = formatGrammaticalPlurals(status.statusDetail);
+  const formattedRemediation = status.remediation
+    ? formatGrammaticalPlurals(status.remediation)
+    : null;
 
   const activeInlineSource = useMemo(() => {
     const targetId = testingSourceId ?? inlineTestResult?.sourceId ?? null;
@@ -290,10 +316,10 @@ export function IdpStatusHeroCard({
               <StatusTag label={overallBadge.label} tone={overallBadge.tone} />
             </span>
             <h2 className="text-[15.5px] font-semibold tracking-tight text-ink">
-              {status.statusHeadline}
+              {formattedHeadline}
             </h2>
           </div>
-          <p className="text-xs leading-relaxed text-mid">{status.statusDetail}</p>
+          <p className="text-xs leading-relaxed text-mid">{formattedDetail}</p>
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -344,19 +370,22 @@ export function IdpStatusHeroCard({
           </p>
           <p
             className="mt-0.5 flex items-center gap-1 text-[11.5px] text-mid"
-            title={
-              status.lastVerifiedAdminSsoEmail
-                ? `Verified by ${status.lastVerifiedAdminSsoEmail}`
-                : undefined
-            }
+            title={authStatusTooltip}
           >
             {status.adminSsoVerified ? (
               <>
                 <CheckCircle2 className="h-3 w-3 shrink-0 text-positive" strokeWidth={2} />
                 <span>Admin SSO Verified</span>
               </>
-            ) : (
+            ) : isIapEnforced ? (
+              <>
+                <CheckCircle2 className="h-3 w-3 shrink-0 text-positive" strokeWidth={2} />
+                <span>IAP-Enforced</span>
+              </>
+            ) : isPendingOidcVerification ? (
               <span className="text-muted">Pending Verification</span>
+            ) : (
+              <span className="text-muted">Local Session Auth</span>
             )}
           </p>
         </div>
@@ -383,8 +412,7 @@ export function IdpStatusHeroCard({
             Group Rules
           </p>
           <p className="mt-1 font-mono-tabular text-[13.5px] font-semibold text-ink">
-            {status.directorySync.mappedGroupsCount} mapped rule
-            {status.directorySync.mappedGroupsCount === 1 ? '' : 's'}
+            {pluralize(status.directorySync.mappedGroupsCount, 'mapped rule')}
           </p>
           <p className="mt-0.5 text-[11.5px] text-mid">
             {formatConflictPolicyLabel(status.multiIdpPolicies.multiIdpConflictPolicy)}
@@ -402,7 +430,7 @@ export function IdpStatusHeroCard({
             </span>
             {status.directorySync.identityConflictCount > 0 ? (
               <StatusTag
-                label={`${status.directorySync.identityConflictCount} conflict${status.directorySync.identityConflictCount === 1 ? '' : 's'}`}
+                label={pluralize(status.directorySync.identityConflictCount, 'conflict')}
                 tone="alert"
                 mono
               />
@@ -429,7 +457,7 @@ export function IdpStatusHeroCard({
               strokeWidth={1.75}
             />
             <p className="text-xs leading-relaxed text-ink">
-              {status.remediation || status.statusDetail}
+              {formattedRemediation || formattedDetail}
             </p>
           </div>
           {canManageIdentity ? (
@@ -490,6 +518,9 @@ export function IdpStatusHeroCard({
                   : null;
 
             const testInfo = formatLiveTestStatusShort(source.lastLiveTestStatus);
+            const providerLabel = formatIdpProviderLabel(source.provider);
+            const showProviderSubtitle =
+              source.name.trim().toLowerCase() !== providerLabel.trim().toLowerCase();
 
             return (
               <div
@@ -508,9 +539,9 @@ export function IdpStatusHeroCard({
                       <span className="truncate text-[13.5px] font-semibold text-ink">
                         {source.name}
                       </span>
-                      <span className="text-xs text-muted">
-                        {formatIdpProviderLabel(source.provider)}
-                      </span>
+                      {showProviderSubtitle ? (
+                        <span className="text-xs text-muted">{providerLabel}</span>
+                      ) : null}
                       {source.isPrimary ? (
                         <StatusTag label="PRIMARY" tone="cobalt" mono />
                       ) : (
@@ -585,9 +616,7 @@ export function IdpStatusHeroCard({
                       {item ? (
                         <>
                           <span className="text-line">·</span>
-                          <span>
-                            {item.mappedGroupsCount} rule{item.mappedGroupsCount === 1 ? '' : 's'}
-                          </span>
+                          <span>{pluralize(item.mappedGroupsCount, 'rule')}</span>
                           <span className="text-line">·</span>
                           <span>{item.linkedUsersCount} linked</span>
                         </>

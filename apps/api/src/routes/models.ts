@@ -440,15 +440,19 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       projectId?: string;
       location?: string;
       publisher?: string;
+      includeNonChat?: string;
     };
   }>('/api/v1/models/discover-model-garden', async (req) => {
     const projectId = req.query?.projectId?.trim() || undefined;
     const location = req.query?.location?.trim() || undefined;
     const rawPublisher = req.query?.publisher?.trim().toLowerCase() || '';
+    const rawIncludeNonChat = req.query?.includeNonChat?.trim().toLowerCase() || '';
+    const includeNonChat = rawIncludeNonChat === 'true' || rawIncludeNonChat === '1';
 
     const result = await discoverModelGardenCatalog(services, {
       projectId,
       location,
+      includeNonChat,
     });
 
     if (rawPublisher && rawPublisher !== 'all') {
@@ -721,7 +725,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       summary:
         `Added model '${created.modelId}' (${created.provider}, ${created.lifecycleStatus ?? 'active'}, ${created.deploymentBackend ?? 'vertex_model_garden_maas'}, $${created.inputUsdPer1m}/$${created.outputUsdPer1m} per 1M)` +
         (pilotTeamsSynced.length > 0
-          ? `; added to pilot team allowlist(s): ${pilotTeamsSynced.join(', ')}`
+          ? `; added to pilot team ${pilotTeamsSynced.length === 1 ? 'allowlist' : 'allowlists'}: ${pilotTeamsSynced.join(', ')}`
           : ''),
       after: {
         ...created,
@@ -1098,7 +1102,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         summary:
           `Promoted model '${updated.modelId}' lifecycle from '${prevLifecycle}' to '${nextLifecycle}' (enabled=${updated.enabled})` +
           (pilotTeamsSynced.length > 0
-            ? `; added to pilot team allowlist(s): ${pilotTeamsSynced.join(', ')}`
+            ? `; added to pilot team ${pilotTeamsSynced.length === 1 ? 'allowlist' : 'allowlists'}: ${pilotTeamsSynced.join(', ')}`
             : ''),
         before: {
           lifecycleStatus: prevLifecycle,
@@ -1166,8 +1170,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           error:
             `Cannot disable '${req.params.modelId}' because it is an active 90% auto-downgrade target` +
             (referencingModels.length > 0
-              ? ` for model(s): ${referencingModels.join(', ')}`
-              : ` in ${referencingPoliciesCount} budget policy downgrade map(s)`) +
+              ? ` for ${referencingModels.length === 1 ? 'model' : 'models'}: ${referencingModels.join(', ')}`
+              : ` in ${referencingPoliciesCount} budget policy downgrade ${referencingPoliciesCount === 1 ? 'map' : 'maps'}`) +
             '. Reassign downgrade targets first or pass ?force=true.',
           code: 'DOWNGRADE_TARGET_IN_USE',
           referencingModels,
@@ -1221,8 +1225,8 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           error:
             `Cannot delete '${req.params.modelId}' because it is an active 90% auto-downgrade target` +
             (referencingModels.length > 0
-              ? ` for model(s): ${referencingModels.join(', ')}`
-              : ` in ${referencingPoliciesCount} budget policy downgrade map(s)`) +
+              ? ` for ${referencingModels.length === 1 ? 'model' : 'models'}: ${referencingModels.join(', ')}`
+              : ` in ${referencingPoliciesCount} budget policy downgrade ${referencingPoliciesCount === 1 ? 'map' : 'maps'}`) +
             '. Reassign downgrade targets first or pass ?force=true.',
           code: 'DOWNGRADE_TARGET_IN_USE',
           referencingModels,
@@ -1887,7 +1891,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         action: 'model_credential.rotate',
         targetType: 'provider_credential',
         targetId: updated.credentialId,
-        summary: `Rotated provider credential '${updated.name}' (${updated.provider}); updated ${updatedGatewayModels} live gateway route(s)`,
+        summary: `Rotated provider credential '${updated.name}' (${updated.provider}); updated ${updatedGatewayModels} live gateway ${updatedGatewayModels === 1 ? 'route' : 'routes'}`,
         before: {
           maskedKeyPreview: before.maskedKeyPreview,
           keyFingerprintSha256: before.keyFingerprintSha256,
@@ -1926,7 +1930,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       if (boundModels.length > 0) {
         const boundModelIds = boundModels.map((m) => m.modelId);
         return reply.code(409).send({
-          error: `Cannot delete credential '${before.name}' because it is actively bound to ${boundModelIds.length} model(s): ${boundModelIds.join(', ')}. Reassign or delete those models first.`,
+          error: `Cannot delete credential '${before.name}' because it is actively bound to ${boundModelIds.length} ${boundModelIds.length === 1 ? 'model' : 'models'}: ${boundModelIds.join(', ')}. Reassign or delete those models first.`,
           code: 'CREDENTIAL_IN_USE',
           boundModelIds,
         });
@@ -1958,335 +1962,455 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   });
 
   // -------------------------------------------------------------------------
-  // SRE System Health & 24h Gateway SLO Summary
+  // SRE System Health & 24h Gateway SLO Summary (30s per-instance probe cache)
   // -------------------------------------------------------------------------
 
-  app.get('/api/v1/ops/health-summary', async () => {
-    const since24hIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const gcpProjectId = resolveDeploymentGcpProjectId(services);
+  const HEALTH_SUMMARY_CACHE_TTL_MS = 30_000;
+  const CLOUD_TRACE_PROBE_TIMEOUT_MS = 4_000;
 
-    const timed = async <T>(fn: () => Promise<T>): Promise<{ value: T; latencyMs: number }> => {
-      const t0 = Date.now();
-      const value = await fn();
-      return { value, latencyMs: Math.max(1, Date.now() - t0) };
-    };
+  interface CachedHealthProbes {
+    cachedAtMs: number;
+    generatedAt: string;
+    gcpProjectId: string | null;
+    dbProbe: { value: boolean; latencyMs: number };
+    redisProbe: { value: boolean; latencyMs: number };
+    gatewayProbe: {
+      value: { ok: true; count: number; error: null } | { ok: false; count: number; error: string };
+      latencyMs: number;
+    } | null;
+    bqFinopsProbe: { value: { ok: boolean; message: string }; latencyMs: number } | null;
+    bqSocProbe: { value: { ok: boolean; message: string }; latencyMs: number } | null;
+    cloudTraceProbe: { ok: boolean; latencyMs: number; detail: string } | null;
+    bqSlo24h: ExtendedGatewaySloSummary | null;
+  }
 
-    const [
-      dbProbe,
-      redisProbe,
-      gatewayProbe,
-      bqFinopsProbe,
-      bqSocProbe,
-      cloudTraceProbe,
-      opsSettings,
-      idpConfig,
-      allKeys,
-      slo24h,
-    ] = await Promise.all([
-      timed(() => services.repo.ping(2_500).catch(() => false)),
-      timed(() => services.budgetEngine.ping(2_500).catch(() => false)),
-      services.litellmClient.isRemote
-        ? timed(() =>
-            services.litellmClient
-              .listServedModels()
-              .then((set) =>
-                set
-                  ? { ok: true as const, count: set.size, error: null as string | null }
-                  : {
-                      ok: false as const,
-                      count: 0,
-                      error: 'Gateway /v1/models returned unavailable response',
-                    },
-              )
-              .catch((err) => ({
-                ok: false as const,
-                count: 0,
-                error: err instanceof Error ? err.message : 'LiteLLM unreachable',
-              })),
-          )
-        : Promise.resolve(null),
-      services.bqTelemetry.isFinOpsEnabled
-        ? timed(() => services.bqTelemetry.testTableAccess(services.bqTelemetry.finopsTableFqn))
-        : Promise.resolve(null),
-      services.bqTelemetry.isSocEnabled
-        ? timed(() => services.bqTelemetry.testTableAccess(services.bqTelemetry.socTableFqn))
-        : Promise.resolve(null),
-      gcpProjectId
-        ? services.cloudTraceClient.ping(gcpProjectId)
-        : Promise.resolve(null),
-      services.repo.getOpsSettings(),
-      services.repo.getIdpConfig(),
-      services.repo.listIssuedKeys({ activeOnly: false }),
-      (async (): Promise<ExtendedGatewaySloSummary> => {
-        if (services.bqTelemetry.isFinOpsEnabled) {
-          return services.bqTelemetry.getGatewaySloSummary(since24hIso, 24).catch(() => ({
-            windowHours: 24,
-            totalRequests: 0,
-            successCount: 0,
-            successRatePct: 100,
-            availabilityPct: 100,
-            success2xxSharePct: 100,
-            governanceBlocksCount: 0,
-            error5xxCount: 0,
-            budgetBlock429Count: 0,
-            policyBlock403Count: 0,
-            modelArmorBlock400Count: 0,
-            downgradeCount: 0,
-            p50LatencyMs: null,
-            p95LatencyMs: null,
-            p50TtftMs: null,
-            p95TtftMs: null,
-            avgBudgetCheckMs: null,
-            avgModelArmorMs: null,
-            authMethodCounts: {},
-          }));
-        }
-        const sqlRes = await services.repo.listFinOpsEvents({ limit: 5_000, fromIso: since24hIso });
-        const recent = sqlRes.events.filter((e) => e.eventTs >= since24hIso);
-        const latencies = recent.map((e) => e.latencyMs).filter((ms) => ms > 0);
-        const ttfts = recent
-          .map((e) => e.ttftMs)
-          .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
-        const budgetChecks = recent
-          .map((e) => e.budgetCheckMs)
-          .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
-        const armorChecks = recent
-          .map((e) => e.modelArmorMs)
-          .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
-        const successCount = recent.filter((e) => e.httpStatus >= 200 && e.httpStatus < 300).length;
-        const error5xxCount = recent.filter((e) => e.httpStatus >= 500).length;
-        const budgetBlock429Count = recent.filter(
-          (e) => e.httpStatus === 429 || e.budgetAction === 'BLOCK',
-        ).length;
-        const policyBlock403Count = recent.filter((e) => e.httpStatus === 403).length;
-        const modelArmorBlock400Count = recent.filter((e) => e.httpStatus === 400).length;
-        const availabilityPct =
-          recent.length > 0
-            ? Number((((recent.length - error5xxCount) / recent.length) * 100).toFixed(2))
-            : 100;
-        const success2xxSharePct =
-          recent.length > 0 ? Number(((successCount / recent.length) * 100).toFixed(2)) : 100;
-        const governanceBlocksCount =
-          budgetBlock429Count + policyBlock403Count + modelArmorBlock400Count;
-        const authMethodCounts: Record<string, number> = {};
-        for (const ev of recent) {
-          const k = ev.authMethod || 'virtual_key';
-          authMethodCounts[k] = (authMethodCounts[k] ?? 0) + 1;
-        }
-        return {
-          windowHours: 24,
-          totalRequests: recent.length,
-          successCount,
-          successRatePct: availabilityPct,
-          availabilityPct,
-          success2xxSharePct,
-          governanceBlocksCount,
-          error5xxCount,
-          budgetBlock429Count,
-          policyBlock403Count,
-          modelArmorBlock400Count,
-          downgradeCount: recent.filter((e) => e.budgetAction === 'DOWNGRADE').length,
-          p50LatencyMs: computePercentile(latencies, 50),
-          p95LatencyMs: computePercentile(latencies, 95),
-          p50TtftMs: computePercentile(ttfts, 50),
-          p95TtftMs: computePercentile(ttfts, 95),
-          avgBudgetCheckMs:
-            budgetChecks.length > 0
-              ? Number(
-                  (budgetChecks.reduce((a, b) => a + b, 0) / budgetChecks.length).toFixed(1),
-                )
-              : null,
-          avgModelArmorMs:
-            armorChecks.length > 0
-              ? Number((armorChecks.reduce((a, b) => a + b, 0) / armorChecks.length).toFixed(1))
-              : null,
-          authMethodCounts,
-        };
-      })(),
-    ]);
+  let healthProbesCache: CachedHealthProbes | null = null;
+  let healthProbesInFlight: {
+    gcpProjectId: string | null;
+    promise: Promise<CachedHealthProbes>;
+  } | null = null;
 
-    const components: ComponentHealthCheck[] = [];
-
-    components.push({
-      id: 'postgres',
-      label: services.repo.driver === 'postgres' ? 'Cloud SQL PostgreSQL' : 'SQLite Control Plane DB',
-      status: dbProbe.value ? 'healthy' : 'down',
-      latencyMs: dbProbe.latencyMs,
-      detail: dbProbe.value
-        ? `${services.repo.driver} connected and responding`
-        : `${services.repo.driver} health ping failed`,
-    });
-
-    const redisConfigured = services.budgetEngine.mode === 'redis';
-    components.push({
-      id: 'redis',
-      label: 'Memorystore Redis Budget Engine',
-      status: !redisConfigured
-        ? 'healthy'
-        : redisProbe.value && services.budgetEngine.policiesSynced
-          ? 'healthy'
-          : redisProbe.value
-            ? 'degraded'
-            : 'down',
-      latencyMs: redisConfigured ? redisProbe.latencyMs : null,
-      detail: !redisConfigured
-        ? 'In-memory local budget engine active (non-Redis dev mode)'
-        : redisProbe.value
-          ? services.budgetEngine.policiesSynced
-            ? 'Redis TLS connected; policies & allowlists synced'
-            : 'Redis connected, initial policy sync pending'
-          : 'Redis unreachable (gateway fails closed with HTTP 503)',
-    });
-
-    components.push({
-      id: 'gateway',
-      label: 'LiteLLM Enterprise Gateway',
-      status:
-        gatewayProbe === null
-          ? 'unconfigured'
-          : gatewayProbe.value.ok
-            ? 'healthy'
-            : 'down',
-      latencyMs: gatewayProbe?.latencyMs ?? null,
-      detail:
-        gatewayProbe === null
-          ? 'Local simulator mode (LITELLM_INTERNAL_URL not configured)'
-          : gatewayProbe.value.ok
-            ? `Live gateway reachable (${gatewayProbe.value.count} model(s) served)`
-            : gatewayProbe.value.error ?? 'Gateway health check failed',
-    });
-
-    components.push({
-      id: 'bigquery_finops',
-      label: 'BigQuery FinOps (Plane A)',
-      status:
-        bqFinopsProbe === null
-          ? 'unconfigured'
-          : bqFinopsProbe.value.ok
-            ? 'healthy'
-            : 'degraded',
-      latencyMs: bqFinopsProbe?.latencyMs ?? null,
-      detail:
-        bqFinopsProbe === null
-          ? 'Using local SQL telemetry (BQ_FINOPS_TABLE not configured)'
-          : bqFinopsProbe.value.message,
-    });
-
-    components.push({
-      id: 'bigquery_soc',
-      label: 'BigQuery SOC CMEK Audit (Plane B)',
-      status:
-        bqSocProbe === null
-          ? 'unconfigured'
-          : bqSocProbe.value.ok
-            ? 'healthy'
-            : 'degraded',
-      latencyMs: bqSocProbe?.latencyMs ?? null,
-      detail:
-        bqSocProbe === null
-          ? 'BQ_SOC_AUDIT_TABLE not configured'
-          : bqSocProbe.value.message,
-    });
-
-    components.push({
-      id: 'cloud_trace',
-      label: 'Google Cloud Trace API',
-      status:
-        cloudTraceProbe === null
-          ? 'unconfigured'
-          : cloudTraceProbe.ok
-            ? 'healthy'
-            : 'degraded',
-      latencyMs: cloudTraceProbe?.latencyMs ?? null,
-      detail:
-        cloudTraceProbe === null
-          ? 'GCP_PROJECT_ID not configured'
-          : cloudTraceProbe.detail,
-    });
-
-    const isStandaloneLocal = idpConfig.activeProvider === 'standalone_local';
-    const isLocalIdp = isStandaloneLocal || idpConfig.activeProvider === 'self_serve';
-    const lastSyncMs = idpConfig.lastSyncAt ? Date.parse(idpConfig.lastSyncAt) : Number.NaN;
-    const staleThresholdMs = Math.max(idpConfig.syncIntervalMinutes * 3, 120) * 60_000;
-    const idpSyncFresh = Number.isFinite(lastSyncMs) && Date.now() - lastSyncMs <= staleThresholdMs;
-    const isJitClaimsOnly = idpConfig.lastSyncMode === 'jit_claims_only';
-    const zeroGroupsDiscovered =
-      idpConfig.lastSyncGroupsDiscovered === 0 && !isStandaloneLocal;
-    const offboardSkippedReason = (idpConfig.lastOffboardSkippedReason ?? '').trim();
-
-    const idpDegradedReasons: string[] = [];
-    if (isJitClaimsOnly) {
-      idpDegradedReasons.push('Directory API unavailable (running in jit_claims_only fallback mode)');
-    }
-    if (zeroGroupsDiscovered) {
-      idpDegradedReasons.push('Directory sync discovered 0 groups');
-    }
-    if (offboardSkippedReason) {
-      idpDegradedReasons.push(`Auto-offboarding skipped: ${offboardSkippedReason}`);
-    }
-    if (!isLocalIdp && !idpSyncFresh) {
-      idpDegradedReasons.push(
-        idpConfig.lastSyncAt
-          ? `Last synced ${idpConfig.lastSyncAt} (exceeds ${Math.round(staleThresholdMs / 60_000)}m staleness window)`
-          : 'Enterprise IdP configured but directory sync has not run yet',
-      );
-    }
-
-    const idpStatus: ComponentHealthCheck['status'] =
-      idpDegradedReasons.length > 0
-        ? 'degraded'
-        : isLocalIdp
-          ? 'unconfigured'
-          : 'healthy';
-    components.push({
-      id: 'idp_sync',
-      label: 'IdP Directory Sync',
-      status: idpStatus,
-      latencyMs: null,
-      detail:
-        idpDegradedReasons.length > 0
-          ? idpDegradedReasons.join('; ')
-          : isLocalIdp
-            ? `Local directory mode (${idpConfig.activeProvider})`
-            : `Last synced ${idpConfig.lastSyncAt} (interval ${idpConfig.syncIntervalMinutes}m)`,
-    });
-
-    const nowMs = Date.now();
-    const activeKeys = allKeys.filter((k) => !k.revokedAt && Date.parse(k.expiresAt) > nowMs);
-    const activePhase1Keys = activeKeys.filter((k) => k.authPhase === 'phase1_portal').length;
-    const activeLoopbackKeys = activeKeys.filter((k) => k.authPhase === 'phase2_broker').length;
-    const expiringWithin7dKeys = activeKeys.filter(
-      (k) => Date.parse(k.expiresAt) - nowMs <= 7 * 86_400_000,
-    ).length;
-
-    const criticalDown =
-      components.some((c) => c.id === 'postgres' && c.status === 'down') ||
-      (redisConfigured &&
-        opsSettings.failClosedOnRedisError &&
-        components.some((c) => c.id === 'redis' && c.status === 'down')) ||
-      components.some((c) => c.id === 'gateway' && c.status === 'down');
-    const anyDegraded =
-      components.some((c) => c.status === 'degraded' || c.status === 'down') ||
-      slo24h.error5xxCount > 0;
-
-    const response: Omit<OpsHealthSummaryResponse, 'slo24h'> & {
-      slo24h: ExtendedGatewaySloSummary;
-    } = {
-      generatedAt: new Date().toISOString(),
-      overallStatus: criticalDown ? 'down' : anyDegraded ? 'degraded' : 'healthy',
-      components,
-      slo24h,
-      workstationAuth: {
-        mtlsEnabled: services.config.mtlsEnabled,
-        allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
-        activePhase1Keys,
-        expiringWithin7dKeys,
-        activeLoopbackKeys,
+  const probeCloudTraceWithTimeout = async (
+    projectId: string,
+  ): Promise<{ ok: boolean; latencyMs: number; detail: string }> => {
+    const started = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const pingPromise = services.cloudTraceClient.ping(projectId).catch((err) => ({
+      ok: false,
+      latencyMs: Math.max(1, Date.now() - started),
+      detail: err instanceof Error ? err.message : 'Cloud Trace API probe failed',
+    }));
+    const timeoutPromise = new Promise<{ ok: boolean; latencyMs: number; detail: string }>(
+      (resolve) => {
+        timer = setTimeout(() => {
+          resolve({
+            ok: false,
+            latencyMs: Math.max(1, Date.now() - started),
+            detail: `Cloud Trace API probe timed out after ${CLOUD_TRACE_PROBE_TIMEOUT_MS}ms`,
+          });
+        }, CLOUD_TRACE_PROBE_TIMEOUT_MS);
       },
-      lastIdpSyncAt: idpConfig.lastSyncAt,
+    );
+    try {
+      return await Promise.race([pingPromise, timeoutPromise]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
+  const computeLocalSqlSlo24h = async (since24hIso: string): Promise<ExtendedGatewaySloSummary> => {
+    const sqlRes = await services.repo.listFinOpsEvents({ limit: 5_000, fromIso: since24hIso });
+    const recent = sqlRes.events.filter((e) => e.eventTs >= since24hIso);
+    const latencies = recent.map((e) => e.latencyMs).filter((ms) => ms > 0);
+    const ttfts = recent
+      .map((e) => e.ttftMs)
+      .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
+    const budgetChecks = recent
+      .map((e) => e.budgetCheckMs)
+      .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
+    const armorChecks = recent
+      .map((e) => e.modelArmorMs)
+      .filter((ms): ms is number => typeof ms === 'number' && ms >= 0);
+    const successCount = recent.filter((e) => e.httpStatus >= 200 && e.httpStatus < 300).length;
+    const error5xxCount = recent.filter((e) => e.httpStatus >= 500).length;
+    const budgetBlock429Count = recent.filter(
+      (e) => e.httpStatus === 429 || e.budgetAction === 'BLOCK',
+    ).length;
+    const policyBlock403Count = recent.filter((e) => e.httpStatus === 403).length;
+    const modelArmorBlock400Count = recent.filter((e) => e.httpStatus === 400).length;
+    const availabilityPct =
+      recent.length > 0
+        ? Number((((recent.length - error5xxCount) / recent.length) * 100).toFixed(2))
+        : 100;
+    const success2xxSharePct =
+      recent.length > 0 ? Number(((successCount / recent.length) * 100).toFixed(2)) : 100;
+    const governanceBlocksCount =
+      budgetBlock429Count + policyBlock403Count + modelArmorBlock400Count;
+    const authMethodCounts: Record<string, number> = {};
+    for (const ev of recent) {
+      const k = ev.authMethod || 'virtual_key';
+      authMethodCounts[k] = (authMethodCounts[k] ?? 0) + 1;
+    }
+    return {
+      windowHours: 24,
+      totalRequests: recent.length,
+      successCount,
+      successRatePct: availabilityPct,
+      availabilityPct,
+      success2xxSharePct,
+      governanceBlocksCount,
+      error5xxCount,
+      budgetBlock429Count,
+      policyBlock403Count,
+      modelArmorBlock400Count,
+      downgradeCount: recent.filter((e) => e.budgetAction === 'DOWNGRADE').length,
+      p50LatencyMs: computePercentile(latencies, 50),
+      p95LatencyMs: computePercentile(latencies, 95),
+      p50TtftMs: computePercentile(ttfts, 50),
+      p95TtftMs: computePercentile(ttfts, 95),
+      avgBudgetCheckMs:
+        budgetChecks.length > 0
+          ? Number((budgetChecks.reduce((a, b) => a + b, 0) / budgetChecks.length).toFixed(1))
+          : null,
+      avgModelArmorMs:
+        armorChecks.length > 0
+          ? Number((armorChecks.reduce((a, b) => a + b, 0) / armorChecks.length).toFixed(1))
+          : null,
+      authMethodCounts,
     };
-    return response;
-  });
+  };
+
+  app.get<{ Querystring: { force?: string | boolean } }>(
+    '/api/v1/ops/health-summary',
+    async (req) => {
+      const rawForce = req.query?.force;
+      const force =
+        rawForce === true ||
+        (typeof rawForce === 'string' &&
+          (rawForce.trim() === '1' || rawForce.trim().toLowerCase() === 'true'));
+      const since24hIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+      const gcpProjectId = resolveDeploymentGcpProjectId(services);
+
+      const timed = async <T>(fn: () => Promise<T>): Promise<{ value: T; latencyMs: number }> => {
+        const t0 = Date.now();
+        const value = await fn();
+        return { value, latencyMs: Math.max(1, Date.now() - t0) };
+      };
+
+      const runLiveHealthProbes = async (): Promise<CachedHealthProbes> => {
+        const [
+          dbProbe,
+          redisProbe,
+          gatewayProbe,
+          bqFinopsProbe,
+          bqSocProbe,
+          cloudTraceProbe,
+          bqSlo24h,
+        ] = await Promise.all([
+          timed(() => services.repo.ping(2_500).catch(() => false)),
+          timed(() => services.budgetEngine.ping(2_500).catch(() => false)),
+          services.litellmClient.isRemote
+            ? timed(() =>
+                services.litellmClient
+                  .listServedModels()
+                  .then((set) =>
+                    set
+                      ? { ok: true as const, count: set.size, error: null }
+                      : {
+                          ok: false as const,
+                          count: 0,
+                          error: 'Gateway /v1/models returned unavailable response',
+                        },
+                  )
+                  .catch((err) => ({
+                    ok: false as const,
+                    count: 0,
+                    error: err instanceof Error ? err.message : 'LiteLLM unreachable',
+                  })),
+              )
+            : Promise.resolve(null),
+          services.bqTelemetry.isFinOpsEnabled
+            ? timed(() => services.bqTelemetry.testTableAccess(services.bqTelemetry.finopsTableFqn))
+            : Promise.resolve(null),
+          services.bqTelemetry.isSocEnabled
+            ? timed(() => services.bqTelemetry.testTableAccess(services.bqTelemetry.socTableFqn))
+            : Promise.resolve(null),
+          gcpProjectId ? probeCloudTraceWithTimeout(gcpProjectId) : Promise.resolve(null),
+          services.bqTelemetry.isFinOpsEnabled
+            ? services.bqTelemetry.getGatewaySloSummary(since24hIso, 24).catch(() => ({
+                windowHours: 24,
+                totalRequests: 0,
+                successCount: 0,
+                successRatePct: 100,
+                availabilityPct: 100,
+                success2xxSharePct: 100,
+                governanceBlocksCount: 0,
+                error5xxCount: 0,
+                budgetBlock429Count: 0,
+                policyBlock403Count: 0,
+                modelArmorBlock400Count: 0,
+                downgradeCount: 0,
+                p50LatencyMs: null,
+                p95LatencyMs: null,
+                p50TtftMs: null,
+                p95TtftMs: null,
+                avgBudgetCheckMs: null,
+                avgModelArmorMs: null,
+                authMethodCounts: {},
+              }))
+            : Promise.resolve(null),
+        ]);
+        const doneMs = Date.now();
+        return {
+          cachedAtMs: doneMs,
+          generatedAt: new Date(doneMs).toISOString(),
+          gcpProjectId,
+          dbProbe,
+          redisProbe,
+          gatewayProbe,
+          bqFinopsProbe,
+          bqSocProbe,
+          cloudTraceProbe,
+          bqSlo24h,
+        };
+      };
+
+      const checkNowMs = Date.now();
+      const cacheFresh =
+        !force &&
+        healthProbesCache !== null &&
+        healthProbesCache.gcpProjectId === gcpProjectId &&
+        checkNowMs - healthProbesCache.cachedAtMs < HEALTH_SUMMARY_CACHE_TTL_MS;
+
+      let probes: CachedHealthProbes;
+      if (cacheFresh && healthProbesCache) {
+        probes = healthProbesCache;
+      } else if (
+        !force &&
+        healthProbesInFlight !== null &&
+        healthProbesInFlight.gcpProjectId === gcpProjectId
+      ) {
+        probes = await healthProbesInFlight.promise;
+      } else {
+        if (force) {
+          services.litellmClient.invalidateServedModelsCache();
+        }
+        const promise = runLiveHealthProbes().then((fresh) => {
+          healthProbesCache = fresh;
+          return fresh;
+        });
+        if (!force) {
+          healthProbesInFlight = { gcpProjectId, promise };
+        }
+        try {
+          probes = await promise;
+        } finally {
+          if (healthProbesInFlight?.promise === promise) {
+            healthProbesInFlight = null;
+          }
+        }
+      }
+
+      const [opsSettings, idpConfig, allKeys, localSlo24h] = await Promise.all([
+        services.repo.getOpsSettings(),
+        services.repo.getIdpConfig(),
+        services.repo.listIssuedKeys({ activeOnly: false }),
+        probes.bqSlo24h !== null ? Promise.resolve(null) : computeLocalSqlSlo24h(since24hIso),
+      ]);
+
+      const {
+        dbProbe,
+        redisProbe,
+        gatewayProbe,
+        bqFinopsProbe,
+        bqSocProbe,
+        cloudTraceProbe,
+      } = probes;
+      const slo24h: ExtendedGatewaySloSummary = probes.bqSlo24h ?? localSlo24h!;
+
+      const components: ComponentHealthCheck[] = [];
+
+      components.push({
+        id: 'postgres',
+        label: services.repo.driver === 'postgres' ? 'Cloud SQL PostgreSQL' : 'SQLite Control Plane DB',
+        status: dbProbe.value ? 'healthy' : 'down',
+        latencyMs: dbProbe.latencyMs,
+        detail: dbProbe.value
+          ? `${services.repo.driver} connected and responding`
+          : `${services.repo.driver} health ping failed`,
+      });
+
+      const redisConfigured = services.budgetEngine.mode === 'redis';
+      components.push({
+        id: 'redis',
+        label: 'Memorystore Redis Budget Engine',
+        status: !redisConfigured
+          ? 'healthy'
+          : redisProbe.value && services.budgetEngine.policiesSynced
+            ? 'healthy'
+            : redisProbe.value
+              ? 'degraded'
+              : 'down',
+        latencyMs: redisConfigured ? redisProbe.latencyMs : null,
+        detail: !redisConfigured
+          ? 'In-memory local budget engine active (non-Redis dev mode)'
+          : redisProbe.value
+            ? services.budgetEngine.policiesSynced
+              ? 'Redis TLS connected; policies & allowlists synced'
+              : 'Redis connected, initial policy sync pending'
+            : 'Redis unreachable (gateway fails closed with HTTP 503)',
+      });
+
+      components.push({
+        id: 'gateway',
+        label: 'LiteLLM Enterprise Gateway',
+        status:
+          gatewayProbe === null
+            ? 'unconfigured'
+            : gatewayProbe.value.ok
+              ? 'healthy'
+              : 'down',
+        latencyMs: gatewayProbe?.latencyMs ?? null,
+        detail:
+          gatewayProbe === null
+            ? 'Local simulator mode (LITELLM_INTERNAL_URL not configured)'
+            : gatewayProbe.value.ok
+              ? `Live gateway reachable (${gatewayProbe.value.count} ${gatewayProbe.value.count === 1 ? 'model' : 'models'} served)`
+              : gatewayProbe.value.error ?? 'Gateway health check failed',
+      });
+
+      components.push({
+        id: 'bigquery_finops',
+        label: 'BigQuery FinOps (Plane A)',
+        status:
+          bqFinopsProbe === null
+            ? 'unconfigured'
+            : bqFinopsProbe.value.ok
+              ? 'healthy'
+              : 'degraded',
+        latencyMs: bqFinopsProbe?.latencyMs ?? null,
+        detail:
+          bqFinopsProbe === null
+            ? 'Using local SQL telemetry (BQ_FINOPS_TABLE not configured)'
+            : bqFinopsProbe.value.message,
+      });
+
+      components.push({
+        id: 'bigquery_soc',
+        label: 'BigQuery SOC CMEK Audit (Plane B)',
+        status:
+          bqSocProbe === null
+            ? 'unconfigured'
+            : bqSocProbe.value.ok
+              ? 'healthy'
+              : 'degraded',
+        latencyMs: bqSocProbe?.latencyMs ?? null,
+        detail:
+          bqSocProbe === null
+            ? 'BQ_SOC_AUDIT_TABLE not configured'
+            : bqSocProbe.value.message,
+      });
+
+      components.push({
+        id: 'cloud_trace',
+        label: 'Google Cloud Trace API',
+        status:
+          cloudTraceProbe === null
+            ? 'unconfigured'
+            : cloudTraceProbe.ok
+              ? 'healthy'
+              : 'degraded',
+        latencyMs: cloudTraceProbe?.latencyMs ?? null,
+        detail:
+          cloudTraceProbe === null
+            ? 'GCP_PROJECT_ID not configured'
+            : cloudTraceProbe.detail,
+      });
+
+      const isStandaloneLocal = idpConfig.activeProvider === 'standalone_local';
+      const isLocalIdp = isStandaloneLocal || idpConfig.activeProvider === 'self_serve';
+      const lastSyncMs = idpConfig.lastSyncAt ? Date.parse(idpConfig.lastSyncAt) : Number.NaN;
+      const staleThresholdMs = Math.max(idpConfig.syncIntervalMinutes * 3, 120) * 60_000;
+      const idpSyncFresh = Number.isFinite(lastSyncMs) && Date.now() - lastSyncMs <= staleThresholdMs;
+      const isJitClaimsOnly = idpConfig.lastSyncMode === 'jit_claims_only';
+      const zeroGroupsDiscovered =
+        idpConfig.lastSyncGroupsDiscovered === 0 && !isStandaloneLocal;
+      const offboardSkippedReason = (idpConfig.lastOffboardSkippedReason ?? '').trim();
+
+      const idpDegradedReasons: string[] = [];
+      if (isJitClaimsOnly) {
+        idpDegradedReasons.push('Directory API unavailable (running in jit_claims_only fallback mode)');
+      }
+      if (zeroGroupsDiscovered) {
+        idpDegradedReasons.push('Directory sync discovered 0 groups');
+      }
+      if (offboardSkippedReason) {
+        idpDegradedReasons.push(`Auto-offboarding skipped: ${offboardSkippedReason}`);
+      }
+      if (!isLocalIdp && !idpSyncFresh) {
+        idpDegradedReasons.push(
+          idpConfig.lastSyncAt
+            ? `Last synced ${idpConfig.lastSyncAt} (exceeds ${Math.round(staleThresholdMs / 60_000)}m staleness window)`
+            : 'Enterprise IdP configured but directory sync has not run yet',
+        );
+      }
+
+      const idpStatus: ComponentHealthCheck['status'] =
+        idpDegradedReasons.length > 0
+          ? 'degraded'
+          : isLocalIdp
+            ? 'unconfigured'
+            : 'healthy';
+      components.push({
+        id: 'idp_sync',
+        label: 'IdP Directory Sync',
+        status: idpStatus,
+        latencyMs: null,
+        detail:
+          idpDegradedReasons.length > 0
+            ? idpDegradedReasons.join('; ')
+            : isLocalIdp
+              ? `Local directory mode (${idpConfig.activeProvider})`
+              : `Last synced ${idpConfig.lastSyncAt} (interval ${idpConfig.syncIntervalMinutes}m)`,
+      });
+
+      const nowMs = Date.now();
+      const activeKeys = allKeys.filter((k) => !k.revokedAt && Date.parse(k.expiresAt) > nowMs);
+      const activePhase1Keys = activeKeys.filter((k) => k.authPhase === 'phase1_portal').length;
+      const activeLoopbackKeys = activeKeys.filter((k) => k.authPhase === 'phase2_broker').length;
+      const expiringWithin7dKeys = activeKeys.filter(
+        (k) => Date.parse(k.expiresAt) - nowMs <= 7 * 86_400_000,
+      ).length;
+
+      const criticalDown =
+        components.some((c) => c.id === 'postgres' && c.status === 'down') ||
+        (redisConfigured &&
+          opsSettings.failClosedOnRedisError &&
+          components.some((c) => c.id === 'redis' && c.status === 'down')) ||
+        components.some((c) => c.id === 'gateway' && c.status === 'down');
+      const anyDegraded =
+        components.some((c) => c.status === 'degraded' || c.status === 'down') ||
+        slo24h.error5xxCount > 0;
+
+      const response: Omit<OpsHealthSummaryResponse, 'slo24h'> & {
+        slo24h: ExtendedGatewaySloSummary;
+      } = {
+        generatedAt: probes.generatedAt,
+        overallStatus: criticalDown ? 'down' : anyDegraded ? 'degraded' : 'healthy',
+        components,
+        slo24h,
+        workstationAuth: {
+          mtlsEnabled: services.config.mtlsEnabled,
+          allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+          activePhase1Keys,
+          expiringWithin7dKeys,
+          activeLoopbackKeys,
+        },
+        lastIdpSyncAt: idpConfig.lastSyncAt,
+      };
+      return response;
+    },
+  );
 
   // -------------------------------------------------------------------------
   // Operations & Guardrail Settings CRUD
@@ -2504,7 +2628,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
       action: 'ops.revoke_phase1_keys',
       targetType: 'phase1_keys',
       targetId: 'all',
-      summary: `Revoked ${revokedCount} Phase 1 static key(s) (disablePhase1=${input.disablePhase1}, reason=${input.reason})`,
+      summary: `Revoked ${revokedCount} Phase 1 static ${revokedCount === 1 ? 'key' : 'keys'} (disablePhase1=${input.disablePhase1}, reason=${input.reason})`,
       after: {
         revokedCount,
         litellmRevokedCount,
@@ -2588,7 +2712,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         rowCountSampled: act.buckets.length,
         message:
           act.summary.connected && !act.error
-            ? `Connected to LiteLLM OSS (${act.summary.syncedTeamsCount} team(s), ${act.summary.litellmRequests ?? 0} request(s) today).`
+            ? `Connected to LiteLLM OSS (${act.summary.syncedTeamsCount} ${act.summary.syncedTeamsCount === 1 ? 'team' : 'teams'}, ${act.summary.litellmRequests ?? 0} ${(act.summary.litellmRequests ?? 0) === 1 ? 'request' : 'requests'} today).`
             : (act.error ?? 'Unable to reach LiteLLM OSS telemetry API.'),
       };
       return out;

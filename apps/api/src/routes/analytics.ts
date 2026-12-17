@@ -32,6 +32,7 @@ import {
   type TopSpendersResponse,
   type TopUpRequest,
   type UsageTimeRange,
+  type User,
 } from '@agy/shared';
 import type { UsageAnalyticsBucketRow } from '../db/repository.js';
 import {
@@ -55,6 +56,19 @@ import {
   type AppServices,
 } from './context.js';
 import { listMergedBudgetAlerts } from './logs.js';
+
+function isInternalPreFlightProbe(
+  bucket: Pick<UsageAnalyticsBucketRow, 'servedModel' | 'requestedModel' | 'clientSurface'>,
+): boolean {
+  const served = (bucket.servedModel || '').trim().toLowerCase();
+  const requested = (bucket.requestedModel || '').trim().toLowerCase();
+  const surface = (bucket.clientSurface || '').trim().toLowerCase();
+  return (
+    served.startsWith('__agy_probe_') ||
+    requested.startsWith('__agy_probe_') ||
+    surface === 'ops-model-preflight'
+  );
+}
 
 function inferProvider(modelId: string, catalogById: Map<string, ModelCatalogEntry>): ModelProvider {
   const resolved = resolveModelAlias(modelId);
@@ -619,7 +633,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         : Promise.resolve(null),
     ]);
 
-    const filteredBuckets = unified.activeBuckets;
+    const filteredBuckets = unified.activeBuckets.filter((b) => !isInternalPreFlightProbe(b));
     const hourlySeries = unified.hourlySeries;
     const syncedTeamsCountFallback = tree.organizations.reduce(
       (acc, o) =>
@@ -1747,6 +1761,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
 
     for (const b of unified.activeBuckets) {
       if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
+      if (isInternalPreFlightProbe(b)) continue;
       const calc = computeBucketTokenCosts(b, catalogById);
       const childKey =
         childScopeType === 'bu'
@@ -1992,6 +2007,27 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
     const buById = new Map(bus.map((b) => [b.buId, b]));
     const teamById = new Map(teams.map((t) => [t.teamId, t]));
     const userById = new Map(allUsers.map((u) => [u.userId, u]));
+    const userByEmailLower = new Map<string, User>();
+    for (const u of allUsers) {
+      const emailKey = u.email?.trim().toLowerCase();
+      if (!emailKey) continue;
+      const existing = userByEmailLower.get(emailKey);
+      if (!existing || (existing.status !== 'active' && u.status === 'active')) {
+        userByEmailLower.set(emailKey, u);
+      }
+    }
+    const aliasIdsByCanonicalUid = new Map<string, Set<string>>();
+    for (const u of allUsers) {
+      const emailKey = u.email?.trim().toLowerCase();
+      const canonical = emailKey ? userByEmailLower.get(emailKey) : u;
+      const targetUid = canonical?.userId ?? u.userId;
+      let set = aliasIdsByCanonicalUid.get(targetUid);
+      if (!set) {
+        set = new Set<string>();
+        aliasIdsByCanonicalUid.set(targetUid, set);
+      }
+      set.add(u.userId);
+    }
     const policyByKey = new Map(allPolicies.map((p) => [`${p.scopeType}:${p.scopeId}`, p]));
     const catalogById = new Map(catalog.map((m) => [resolveModelAlias(m.modelId), m]));
 
@@ -2091,9 +2127,18 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       return true;
     };
 
-    const scopedActiveUsers = allUsers.filter(
-      (u) => u.status === 'active' && inScope(u.buId, u.teamId, u.userId),
-    );
+    const seenScopedEmails = new Set<string>();
+    const scopedActiveUsers = allUsers.filter((u) => {
+      if (u.status !== 'active' || !inScope(u.buId, u.teamId, u.userId)) return false;
+      const emailKey = u.email?.trim().toLowerCase();
+      if (emailKey) {
+        const canonical = userByEmailLower.get(emailKey);
+        if (canonical && canonical.userId !== u.userId) return false;
+        if (seenScopedEmails.has(emailKey)) return false;
+        seenScopedEmails.add(emailKey);
+      }
+      return true;
+    });
 
     const unified = await fetchUnifiedTelemetry({
       services,
@@ -2124,18 +2169,38 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       cachedInputTokens: number;
       cacheSavingsUsd: number;
       modelSpend: Map<string, number>;
+      aliasUserIds: Set<string>;
       fallbackEmail: string;
       fallbackBuId: string;
       fallbackTeamId: string;
     }
 
     const aggByUser = new Map<string, UserAgg>();
+    const unknownEmailCanonicalUid = new Map<string, string>();
     for (const b of unified.activeBuckets) {
       if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
-      if (!b.userId) continue;
-      if (!inScope(b.buId, b.teamId, b.userId)) continue;
+      if (isInternalPreFlightProbe(b)) continue;
+      if (!b.userId && !b.userEmail) continue;
+      const byId = b.userId ? userById.get(b.userId) : undefined;
+      const emailKey = (b.userEmail || byId?.email || '').trim().toLowerCase();
+      const canonicalByEmail = emailKey ? userByEmailLower.get(emailKey) : undefined;
+      const canonicalUser =
+        byId && byId.status === 'active' ? byId : (canonicalByEmail ?? byId);
+      let canonicalUid = canonicalUser?.userId ?? b.userId;
+      if (!canonicalUser && emailKey) {
+        const existingFallback = unknownEmailCanonicalUid.get(emailKey);
+        if (existingFallback) {
+          canonicalUid = existingFallback;
+        } else if (canonicalUid) {
+          unknownEmailCanonicalUid.set(emailKey, canonicalUid);
+        }
+      }
+      if (!canonicalUid) continue;
+      const resolvedBuId = canonicalUser?.buId ?? b.buId;
+      const resolvedTeamId = canonicalUser?.teamId ?? b.teamId;
+      if (!inScope(resolvedBuId, resolvedTeamId, canonicalUid)) continue;
       const calc = computeBucketTokenCosts(b, catalogById);
-      const cur = aggByUser.get(b.userId) ?? {
+      const cur = aggByUser.get(canonicalUid) ?? {
         spendUsd: 0,
         requestCount: 0,
         totalTokens: 0,
@@ -2143,10 +2208,12 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
         cachedInputTokens: 0,
         cacheSavingsUsd: 0,
         modelSpend: new Map<string, number>(),
-        fallbackEmail: b.userEmail || b.userId,
-        fallbackBuId: b.buId,
-        fallbackTeamId: b.teamId,
+        aliasUserIds: new Set<string>([canonicalUid]),
+        fallbackEmail: canonicalUser?.email || b.userEmail || canonicalUid,
+        fallbackBuId: resolvedBuId,
+        fallbackTeamId: resolvedTeamId,
       };
+      if (b.userId) cur.aliasUserIds.add(b.userId);
       cur.spendUsd += calc.totalUsd;
       cur.requestCount += b.requestCount;
       cur.totalTokens += calc.totalTokens;
@@ -2155,7 +2222,7 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       cur.cacheSavingsUsd += calc.cacheSavingsUsd;
       const resolvedModel = resolveModelAlias(b.servedModel);
       cur.modelSpend.set(resolvedModel, (cur.modelSpend.get(resolvedModel) ?? 0) + calc.totalUsd);
-      aggByUser.set(b.userId, cur);
+      aggByUser.set(canonicalUid, cur);
     }
 
     const candidateUserIds = new Set<string>([
@@ -2191,13 +2258,25 @@ export function registerAnalyticsRoutes(app: FastifyInstance, services: AppServi
       const policy = policyByKey.get(`user:${uid}`) ?? makeFallbackPolicy('user', uid);
       const monthlyUncapped = Boolean(policy.monthlyUncapped);
       const effectiveLimitUsd = computeEffectiveLimitUsd(policy, now);
-      const sqlMtdMicro = sqlRollup.monthlyByUser.get(uid)?.spendMicroUsd ?? 0;
-      const bqMtdMicro = bqRollup.monthlyByUser.get(uid)?.spendMicroUsd ?? 0;
+      const mergedAliasIds = new Set<string>([uid]);
+      for (const knownId of aliasIdsByCanonicalUid.get(uid) ?? []) {
+        mergedAliasIds.add(knownId);
+      }
+      for (const aliasId of agg?.aliasUserIds ?? []) {
+        mergedAliasIds.add(aliasId);
+      }
+      let sqlMtdMicro = 0;
+      let bqMtdMicro = 0;
+      let sqlDailyMicro = 0;
+      let bqDailyMicro = 0;
+      for (const aliasId of mergedAliasIds) {
+        sqlMtdMicro += sqlRollup.monthlyByUser.get(aliasId)?.spendMicroUsd ?? 0;
+        bqMtdMicro += bqRollup.monthlyByUser.get(aliasId)?.spendMicroUsd ?? 0;
+        sqlDailyMicro += sqlRollup.dailyByUser.get(aliasId) ?? 0;
+        bqDailyMicro += bqRollup.dailyByUser.get(aliasId) ?? 0;
+      }
       const mtdSpendUsd = microUsdToUsd(Math.max(sqlMtdMicro, bqMtdMicro));
-      const dailyMicro = Math.max(
-        sqlRollup.dailyByUser.get(uid) ?? 0,
-        bqRollup.dailyByUser.get(uid) ?? 0,
-      );
+      const dailyMicro = Math.max(sqlDailyMicro, bqDailyMicro);
       const dailySpendUsd = microUsdToUsd(dailyMicro);
       const dailyUtilPct =
         policy.dailyUsdLimit !== null && policy.dailyUsdLimit > 0

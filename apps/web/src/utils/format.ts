@@ -180,6 +180,29 @@ export function formatCompactUsd(usd: number | null | undefined): string {
   return formatCurrency(safe, 2);
 }
 
+/**
+ * Formats actual spend amounts for Org/BU/Team summary bars and compact cards:
+ * preserves 2-decimal precision for small non-zero spend ($0.01–$99.99, e.g. $2.28, $0.08)
+ * and sub-cent precision below $0.01, while keeping $0 and $100+ compact whole dollars.
+ * Honors the active org display currency when a non-USD currency is configured.
+ */
+export function formatSpendPrecise(amount: number | null | undefined): string {
+  const safe = typeof amount === 'number' && Number.isFinite(amount) ? amount : 0;
+  if (isLocalDisplayCurrencyActive()) {
+    return formatDisplayCurrency(safe);
+  }
+  const abs = Math.abs(safe);
+  if (abs === 0 || abs >= 100) {
+    return formatCurrency(safe, 0);
+  }
+  return formatCurrency(safe, abs < 0.01 ? 4 : 2);
+}
+
+export function pluralize(count: number, singular: string, plural?: string): string {
+  const safe = typeof count === 'number' && Number.isFinite(count) ? count : 0;
+  return `${safe} ${safe === 1 ? singular : (plural ?? `${singular}s`)}`;
+}
+
 export function formatTokens(count: number | null | undefined): string {
   const safe = typeof count === 'number' && Number.isFinite(count) ? Math.round(count) : 0;
   if (safe >= 1_000_000) return `${(safe / 1_000_000).toFixed(2)}M`;
@@ -366,5 +389,30 @@ export function formatSyncModeLabel(mode: string): string {
       return 'Standalone Local';
     default:
       return mode;
+  }
+}
+
+export function formatAuthMethodLabel(raw: string | null | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return 'Unknown';
+  switch (trimmed.toLowerCase()) {
+    case 'phase1_portal':
+      return 'Phase 1 Static Key';
+    case 'phase2_broker':
+      return 'Zero-Exposure Broker (DPoP)';
+    case 'phase2_loopback':
+      return 'Loopback SSO';
+    case 'citizen_dpop':
+      return 'Citizen DPoP';
+    case 'mtls_cert':
+      return 'mTLS Workstation Cert';
+    case 'direct_paygo':
+      return 'Direct Vertex PAYG';
+    default:
+      return trimmed
+        .replace(/[_-]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/\b\w/g, (ch) => ch.toUpperCase());
   }
 }

@@ -562,12 +562,12 @@ export function AuditLogsPage({
 
   return (
     <div className="space-y-5" data-testid="audit-logs-page">
-      {/* Split-Plane Switcher + Search/Filter Toolbar */}
-      <div className="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
+      {/* Split-Plane Switcher (Single-Line) + Separate Filter Toolbar */}
+      <div className="space-y-3">
         <div
           role="tablist"
           aria-label="Observability split plane"
-          className="inline-flex flex-wrap rounded-lg border border-border bg-surface-subtle p-0.5"
+          className="flex w-fit max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-border bg-surface-subtle p-0.5"
         >
           <button
             type="button"
@@ -579,7 +579,7 @@ export function AuditLogsPage({
               setPlane('finops');
               setPage(1);
             }}
-            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+            className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
               plane === 'finops'
                 ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
                 : 'text-ink-secondary hover:text-ink-primary'
@@ -597,7 +597,7 @@ export function AuditLogsPage({
               setPlane('tools');
               setPage(1);
             }}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
               plane === 'tools'
                 ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
                 : 'text-ink-secondary hover:text-ink-primary'
@@ -616,7 +616,7 @@ export function AuditLogsPage({
               setPlane('soc');
               setPage(1);
             }}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
               plane === 'soc'
                 ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
                 : 'text-ink-secondary hover:text-ink-primary'
@@ -635,7 +635,7 @@ export function AuditLogsPage({
               setPlane('alerts');
               setPage(1);
             }}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
               plane === 'alerts'
                 ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
                 : 'text-ink-secondary hover:text-ink-primary'
@@ -660,7 +660,7 @@ export function AuditLogsPage({
                 setPlane('admin');
                 setPage(1);
               }}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
                 plane === 'admin'
                   ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
                   : 'text-ink-secondary hover:text-ink-primary'
@@ -740,11 +740,22 @@ export function AuditLogsPage({
             </div>
           ) : null}
 
-          <div className="relative w-full sm:w-56">
+          <div className="relative w-full sm:w-52">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
             <input
               id="audit-search-input"
               data-testid="audit-search-input"
+              aria-label={
+                plane === 'finops'
+                  ? 'Filter FinOps ledger by user, model, or request ID'
+                  : plane === 'tools'
+                    ? 'Filter tool events by tool name, MCP server, user, or trace'
+                    : plane === 'soc'
+                      ? 'Filter SOC prompt audit by user, finding, or prompt'
+                      : plane === 'admin'
+                        ? 'Filter admin changes by actor, action, or target'
+                        : 'Filter gateway alerts by scope, user, or model'
+              }
               type="text"
               placeholder={
                 plane === 'finops'
@@ -949,8 +960,8 @@ export function AuditLogsPage({
 
       {/* Separation-of-Duties Context Strip */}
       {plane === 'finops' ? (
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary">
-          <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary sm:flex-nowrap">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <ShieldCheck className="h-4 w-4 shrink-0 text-accent" />
             <span>
               <strong className="font-semibold text-ink-primary">Plane A (BigQuery ag_finops):</strong>{' '}
@@ -958,7 +969,10 @@ export function AuditLogsPage({
               waterfall and Google Cloud Trace link.
             </span>
           </div>
-          <div className="flex items-center gap-1.5" data-testid="audit-telemetry-source-badge">
+          <div
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap"
+            data-testid="audit-telemetry-source-badge"
+          >
             <Database className="h-3.5 w-3.5 text-accent" />
             <StatusTag
               label={isBigQueryLive ? 'Live BigQuery' : 'SQL Ledger'}
@@ -968,8 +982,8 @@ export function AuditLogsPage({
           </div>
         </div>
       ) : plane === 'tools' ? (
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary">
-          <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary sm:flex-nowrap">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <Wrench className="h-4 w-4 shrink-0 text-plot" />
             <span>
               <strong className="font-semibold text-ink-primary">
@@ -979,18 +993,21 @@ export function AuditLogsPage({
               Client OTLP execution events (zero prompts, paths, commands, or stdout).
             </span>
           </div>
-          <StatusTag
-            label={isBigQueryLive ? 'Live BigQuery' : 'SQL Ledger'}
-            tone={isBigQueryLive ? 'healthy' : 'neutral'}
-            mono
-          />
+          <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
+            <Database className="h-3.5 w-3.5 text-accent" />
+            <StatusTag
+              label={isBigQueryLive ? 'Live BigQuery' : 'SQL Ledger'}
+              tone={isBigQueryLive ? 'healthy' : 'neutral'}
+              mono
+            />
+          </div>
         </div>
       ) : plane === 'soc' ? (
         <div
           data-testid="soc-separation-notice"
-          className="flex flex-wrap items-start justify-between gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-4 py-3 text-xs text-ink-primary"
+          className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-4 py-3 text-xs text-ink-primary sm:flex-nowrap sm:items-center"
         >
-          <div className="flex items-start gap-2.5">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
             <Lock className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" />
             <div>
               <p className="font-semibold text-status-alert">
@@ -1009,11 +1026,15 @@ export function AuditLogsPage({
               </p>
             </div>
           </div>
-          {isBigQueryLive ? <StatusTag label="Live BigQuery" tone="healthy" mono /> : null}
+          {isBigQueryLive ? (
+            <div className="shrink-0 whitespace-nowrap">
+              <StatusTag label="Live BigQuery" tone="healthy" mono />
+            </div>
+          ) : null}
         </div>
       ) : plane === 'admin' ? (
-        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary">
-          <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary sm:flex-nowrap">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <History className="h-4 w-4 shrink-0 text-plot" />
             <span>
               <strong className="font-semibold text-ink-primary">Immutable Admin Change Trail:</strong>{' '}
@@ -1021,14 +1042,16 @@ export function AuditLogsPage({
               edit, IdP configuration change, and user revocation with server-verified actor email.
             </span>
           </div>
-          <StatusTag label="CONTROL PLANE AUDIT" tone="cobalt" mono />
+          <div className="shrink-0 whitespace-nowrap">
+            <StatusTag label="CONTROL PLANE AUDIT" tone="cobalt" mono />
+          </div>
         </div>
       ) : (
         <div
           data-testid="alerts-source-notice"
-          className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary sm:flex-nowrap"
         >
-          <div className="flex items-center gap-2.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5">
             <Bell className="h-4 w-4 shrink-0 text-status-alert" />
             <span>
               <strong className="font-semibold text-ink-primary">Live Gateway Threshold Alerts:</strong>{' '}
@@ -1037,7 +1060,9 @@ export function AuditLogsPage({
               audit records across 70%, 85%, 90% downgrade, and 100% hard-stop events.
             </span>
           </div>
-          <StatusTag label="LIVE REDIS + SQL" tone="healthy" mono />
+          <div className="shrink-0 whitespace-nowrap">
+            <StatusTag label="LIVE REDIS + SQL" tone="healthy" mono />
+          </div>
         </div>
       )}
 
@@ -1060,124 +1085,162 @@ export function AuditLogsPage({
           ) : (
             <>
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[960px] border-collapse text-left text-xs">
+              <table className="w-full min-w-[820px] border-collapse text-left text-xs">
                 <thead>
                   <tr>
-                    <th className="ledger-th">Timestamp</th>
-                    <th className="ledger-th">User</th>
-                    <th className="ledger-th">BU / Team</th>
-                    <th className="ledger-th">Requested → Served</th>
-                    <th className="ledger-th">Action</th>
-                    <th className="ledger-th text-right">Tokens / Cached</th>
-                    <th className="ledger-th text-right">Cost</th>
-                    <th className="ledger-th text-right">Latency</th>
-                    <th className="ledger-th text-right">Trace</th>
+                    <th className="ledger-th px-2.5">Timestamp</th>
+                    <th className="ledger-th px-2.5">User</th>
+                    <th className="ledger-th px-2.5">BU / Team</th>
+                    <th className="ledger-th px-2.5">Requested → Served</th>
+                    <th className="ledger-th px-2.5">Action</th>
+                    <th className="ledger-th px-2.5 text-right">Tokens / Cached</th>
+                    <th className="ledger-th px-2.5 text-right">Cost / Latency</th>
+                    <th className="ledger-th px-2.5 text-right">Trace</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
-                  {finopsEvents.map((ev) => (
-                    <tr
-                      key={ev.eventId}
-                      data-testid={`finops-row-${ev.eventId}`}
-                      onClick={() => setSelectedTraceId(ev.traceId || ev.requestId)}
-                      className="cursor-pointer transition-colors hover:bg-surface-hover"
-                    >
-                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
-                        {formatDateTime(ev.eventTs)}
-                      </td>
-                      <td className="max-w-[240px] px-3.5 py-2.5">
-                        <p className="truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary">
-                          {ev.userEmail}
-                        </p>
-                        <p className="flex flex-wrap items-center gap-1.5 font-mono-tabular text-[10.5px] text-ink-muted">
-                          <span>{ev.clientSurface}</span>
-                          {ev.authMethod ? <span>· {ev.authMethod}</span> : null}
-                          <span className={ev.httpStatus >= 400 ? 'font-semibold text-status-blocked' : ''}>
-                            · HTTP {ev.httpStatus}
-                          </span>
-                          {ev.errorCode ? (
-                            <span className="rounded bg-status-blocked-bg px-1 py-0 text-[9.5px] font-semibold text-status-blocked">
-                              {ev.errorCode}
+                  {finopsEvents.map((ev) => {
+                    const userMetaTitle = [
+                      ev.clientSurface,
+                      ev.authMethod,
+                      `HTTP ${ev.httpStatus}`,
+                      ev.errorCode,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    const modelTitle = ev.wasDowngraded
+                      ? `${ev.requestedModel} → ${ev.servedModel}`
+                      : ev.servedModel;
+
+                    return (
+                      <tr
+                        key={ev.eventId}
+                        data-testid={`finops-row-${ev.eventId}`}
+                        onClick={() => setSelectedTraceId(ev.traceId || ev.requestId)}
+                        className="cursor-pointer transition-colors hover:bg-surface-hover"
+                      >
+                        <td className="px-2.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
+                          {formatDateTime(ev.eventTs)}
+                        </td>
+                        <td className="max-w-[195px] px-2.5 py-2.5">
+                          <p
+                            title={ev.userEmail}
+                            className="truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary"
+                          >
+                            {ev.userEmail}
+                          </p>
+                          <p
+                            title={userMetaTitle}
+                            className="flex items-center gap-1 overflow-hidden font-mono-tabular text-[10.5px] text-ink-muted"
+                          >
+                            <span className="truncate">
+                              {ev.clientSurface}
+                              {ev.authMethod ? ` · ${ev.authMethod}` : ''}
                             </span>
-                          ) : null}
-                        </p>
-                      </td>
-                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] whitespace-nowrap">
-                        <p className="text-ink-primary">{ev.buId}</p>
-                        <p className="text-[10.5px] text-ink-muted">{ev.teamId}</p>
-                      </td>
-                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11.5px] whitespace-nowrap">
-                        {ev.wasDowngraded ? (
-                          <div className="flex flex-col leading-tight">
-                            <span className="text-[10.5px] text-ink-muted line-through">
-                              {ev.requestedModel}
+                            <span
+                              className={`shrink-0 ${ev.httpStatus >= 400 ? 'font-semibold text-status-blocked' : ''}`}
+                            >
+                              · {ev.httpStatus}
                             </span>
-                            <span className="mt-0.5 inline-flex items-center gap-1">
-                              <span className="text-status-downgraded">→</span>
-                              <strong className="text-ink-primary">{ev.servedModel}</strong>
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-ink-primary">{ev.servedModel}</span>
-                        )}
-                        {ev.toolCallCount && ev.toolCallCount > 0 ? (
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1">
-                            <span className="rounded bg-blue-1/70 px-1.5 py-0 font-mono-tabular text-[10px] font-medium text-blue-5">
-                              {ev.toolCallCount} tool{ev.toolCallCount > 1 ? 's' : ''}
-                              {ev.toolNames && ev.toolNames.length > 0
-                                ? `: ${ev.toolNames.slice(0, 2).join(', ')}${ev.toolNames.length > 2 ? '…' : ''}`
-                                : ''}
-                            </span>
-                          </div>
-                        ) : null}
-                      </td>
-                      <td className="px-3.5 py-2.5 whitespace-nowrap">
-                        <BudgetDecisionTag
-                          decision={ev.budgetAction}
-                          httpStatus={ev.httpStatus}
-                          errorCode={ev.errorCode}
-                        />
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-[11px] whitespace-nowrap">
-                        <div className="text-ink-primary">
-                          {formatTokens(ev.inputTokens + ev.outputTokens + ev.thinkingTokens)}
-                        </div>
-                        <div className="flex items-center justify-end gap-1.5 text-[10px]">
-                          {ev.cachedInputTokens > 0 ? (
-                            <span className="text-status-healthy">
-                              {formatTokens(ev.cachedInputTokens)} cache
-                            </span>
-                          ) : null}
-                          {ev.thinkingTokens > 0 ? (
-                            <span className="text-ink-muted">
-                              {formatTokens(ev.thinkingTokens)} think
-                            </span>
-                          ) : null}
-                        </div>
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono-tabular font-semibold text-ink-primary whitespace-nowrap">
-                        {formatCurrency(ev.estimatedUsd, 4)}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
-                        {formatLatency(ev.latencyMs)}
-                      </td>
-                      <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          id={`view-trace-${ev.eventId}`}
-                          data-testid={`view-trace-${ev.eventId}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedTraceId(ev.traceId || ev.requestId);
-                          }}
-                          className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2.5 font-mono-tabular text-[11px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle"
+                            {ev.errorCode ? (
+                              <span className="shrink-0 rounded bg-status-blocked-bg px-1 py-0 text-[9.5px] font-semibold text-status-blocked">
+                                {ev.errorCode}
+                              </span>
+                            ) : null}
+                          </p>
+                        </td>
+                        <td
+                          className="max-w-[130px] px-2.5 py-2.5 font-mono-tabular text-[11px]"
+                          title={`${ev.buId} / ${ev.teamId}`}
                         >
-                          <Activity className="h-3 w-3" />
-                          Trace
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                          <p className="truncate text-ink-primary">{ev.buId}</p>
+                          <p className="truncate text-[10.5px] text-ink-muted">{ev.teamId}</p>
+                        </td>
+                        <td
+                          className="max-w-[155px] px-2.5 py-2.5 font-mono-tabular text-[11.5px]"
+                          title={modelTitle}
+                        >
+                          {ev.wasDowngraded ? (
+                            <div className="flex flex-col leading-tight">
+                              <span className="truncate text-[10.5px] text-ink-muted line-through">
+                                {ev.requestedModel}
+                              </span>
+                              <span className="mt-0.5 flex min-w-0 items-center gap-1">
+                                <span className="shrink-0 text-status-downgraded">→</span>
+                                <strong className="truncate text-ink-primary">
+                                  {ev.servedModel}
+                                </strong>
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="block truncate text-ink-primary">
+                              {ev.servedModel}
+                            </span>
+                          )}
+                          {ev.toolCallCount && ev.toolCallCount > 0 ? (
+                            <div className="mt-0.5 flex items-center gap-1 overflow-hidden">
+                              <span
+                                title={ev.toolNames?.join(', ')}
+                                className="truncate rounded bg-blue-1/70 px-1.5 py-0 font-mono-tabular text-[10px] font-medium text-blue-5"
+                              >
+                                {ev.toolCallCount} tool{ev.toolCallCount > 1 ? 's' : ''}
+                                {ev.toolNames && ev.toolNames.length > 0
+                                  ? `: ${ev.toolNames.slice(0, 2).join(', ')}${ev.toolNames.length > 2 ? '…' : ''}`
+                                  : ''}
+                              </span>
+                            </div>
+                          ) : null}
+                        </td>
+                        <td className="px-2.5 py-2.5 whitespace-nowrap">
+                          <BudgetDecisionTag
+                            decision={ev.budgetAction}
+                            httpStatus={ev.httpStatus}
+                            errorCode={ev.errorCode}
+                          />
+                        </td>
+                        <td className="px-2.5 py-2.5 text-right font-mono-tabular text-[11px] whitespace-nowrap">
+                          <div className="text-ink-primary">
+                            {formatTokens(ev.inputTokens + ev.outputTokens + ev.thinkingTokens)}
+                          </div>
+                          <div className="flex items-center justify-end gap-1.5 text-[10px]">
+                            {ev.cachedInputTokens > 0 ? (
+                              <span className="text-status-healthy">
+                                {formatTokens(ev.cachedInputTokens)} cache
+                              </span>
+                            ) : null}
+                            {ev.thinkingTokens > 0 ? (
+                              <span className="text-ink-muted">
+                                {formatTokens(ev.thinkingTokens)} think
+                              </span>
+                            ) : null}
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2.5 text-right font-mono-tabular whitespace-nowrap">
+                          <div className="font-semibold text-ink-primary">
+                            {formatCurrency(ev.estimatedUsd, 4)}
+                          </div>
+                          <div className="text-[10.5px] text-ink-muted">
+                            {formatLatency(ev.latencyMs)}
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2.5 text-right whitespace-nowrap">
+                          <button
+                            type="button"
+                            id={`view-trace-${ev.eventId}`}
+                            data-testid={`view-trace-${ev.eventId}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedTraceId(ev.traceId || ev.requestId);
+                            }}
+                            className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2 font-mono-tabular text-[11px] font-medium text-accent whitespace-nowrap transition-colors hover:border-accent hover:bg-accent-subtle"
+                          >
+                            <Activity className="h-3 w-3 shrink-0" />
+                            Trace
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1208,117 +1271,148 @@ export function AuditLogsPage({
           ) : (
             <>
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[980px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[820px] border-collapse text-left text-xs">
                   <thead>
                     <tr>
-                      <th className="ledger-th">Timestamp</th>
-                      <th className="ledger-th">User / Surface</th>
-                      <th className="ledger-th">Tool &amp; Category</th>
-                      <th className="ledger-th">Layer</th>
-                      <th className="ledger-th">Status</th>
-                      <th className="ledger-th text-right">Duration</th>
-                      <th className="ledger-th text-right">Payload / Schema</th>
-                      <th className="ledger-th text-right">Trace</th>
+                      <th className="ledger-th px-2.5">Timestamp</th>
+                      <th className="ledger-th px-2.5">User / Surface</th>
+                      <th className="ledger-th px-2.5">Tool &amp; Category</th>
+                      <th className="ledger-th px-2.5">Layer</th>
+                      <th className="ledger-th px-2.5">Status</th>
+                      <th className="ledger-th px-2.5 text-right">Duration</th>
+                      <th className="ledger-th px-2.5 text-right" title="Payload / Schema size">
+                        Payload
+                      </th>
+                      <th className="ledger-th px-2.5 text-right">Trace</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border">
-                    {toolEvents.map((ev) => (
-                      <tr
-                        key={ev.eventId}
-                        onClick={() => {
-                          if (ev.traceId) setSelectedTraceId(ev.traceId);
-                        }}
-                        className={
-                          ev.traceId
-                            ? 'cursor-pointer transition-colors hover:bg-surface-hover'
-                            : 'hover:bg-surface-hover/50'
-                        }
-                      >
-                        <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
-                          {formatDateTime(ev.eventTs)}
-                        </td>
-                        <td className="max-w-[230px] px-3.5 py-2.5">
-                          <p className="truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary">
-                            {ev.userEmail}
-                          </p>
-                          <p className="font-mono-tabular text-[10.5px] text-ink-muted">
-                            {ev.teamId} · {ev.clientSurface}
-                            {ev.clientVersion ? ` v${ev.clientVersion}` : ''}
-                          </p>
-                        </td>
-                        <td className="px-3.5 py-2.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-mono-tabular text-[11.5px] font-semibold text-ink-primary">
-                              {ev.toolName}
-                            </span>
-                            <span className="rounded bg-well px-1.5 py-0 font-mono-tabular text-[10px] text-mid">
-                              {ev.toolCategory}
-                            </span>
-                            {ev.mcpServer ? (
-                              <span className="rounded bg-blue-1/70 px-1.5 py-0 font-mono-tabular text-[10px] font-semibold text-blue-5">
-                                mcp:{ev.mcpServer}
-                              </span>
-                            ) : null}
-                          </div>
-                          {ev.servedModel ? (
-                            <p className="mt-0.5 font-mono-tabular text-[10.5px] text-ink-muted">
-                              model: {ev.servedModel}
-                            </p>
-                          ) : null}
-                        </td>
-                        <td className="px-3.5 py-2.5 whitespace-nowrap">
-                          <StatusTag
-                            label={ev.telemetrySource === 'client_otlp' ? 'CLIENT OTLP' : 'GATEWAY WIRE'}
-                            tone={ev.telemetrySource === 'client_otlp' ? 'cobalt' : 'neutral'}
-                            mono
-                          />
-                        </td>
-                        <td className="px-3.5 py-2.5 whitespace-nowrap">
-                          <StatusTag
-                            label={ev.status}
-                            tone={
-                              ev.status === 'ERROR' || ev.status === 'DENIED'
-                                ? 'blocked'
-                                : ev.status === 'CANCELED'
-                                  ? 'alert'
-                                  : ev.status === 'PROPOSED'
-                                    ? 'neutral'
-                                    : 'healthy'
-                            }
-                            mono
-                          />
-                        </td>
-                        <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
-                          {ev.durationMs !== null ? formatLatency(ev.durationMs) : '—'}
-                        </td>
-                        <td className="px-3.5 py-2.5 text-right font-mono-tabular text-[11px] text-ink-secondary whitespace-nowrap">
-                          {ev.resultEstTokens
-                            ? `${formatTokens(ev.resultEstTokens)} res`
-                            : ev.toolSchemaEstTokens
-                              ? `${formatTokens(ev.toolSchemaEstTokens)} schema`
-                              : ev.argBytes
-                                ? `${ev.argBytes} B args`
-                                : '—'}
-                        </td>
-                        <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
-                          {ev.traceId ? (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedTraceId(ev.traceId);
-                              }}
-                              className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2.5 font-mono-tabular text-[11px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle"
+                    {toolEvents.map((ev) => {
+                      const surfaceLine = `${ev.teamId} · ${ev.clientSurface}${ev.clientVersion ? ` v${ev.clientVersion}` : ''}`;
+                      return (
+                        <tr
+                          key={ev.eventId}
+                          onClick={() => {
+                            if (ev.traceId) setSelectedTraceId(ev.traceId);
+                          }}
+                          className={
+                            ev.traceId
+                              ? 'cursor-pointer transition-colors hover:bg-surface-hover'
+                              : 'hover:bg-surface-hover/50'
+                          }
+                        >
+                          <td className="px-2.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
+                            {formatDateTime(ev.eventTs)}
+                          </td>
+                          <td className="max-w-[185px] px-2.5 py-2.5">
+                            <p
+                              title={ev.userEmail}
+                              className="truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary"
                             >
-                              <Activity className="h-3 w-3" />
-                              Trace
-                            </button>
-                          ) : (
-                            <span className="text-[11px] text-ink-muted">—</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
+                              {ev.userEmail}
+                            </p>
+                            <p
+                              title={surfaceLine}
+                              className="truncate font-mono-tabular text-[10.5px] text-ink-muted"
+                            >
+                              {surfaceLine}
+                            </p>
+                          </td>
+                          <td className="max-w-[215px] px-2.5 py-2.5">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                title={ev.toolName}
+                                className="truncate font-mono-tabular text-[11.5px] font-semibold text-ink-primary"
+                              >
+                                {ev.toolName}
+                              </span>
+                              <span className="shrink-0 rounded bg-well px-1.5 py-0 font-mono-tabular text-[10px] text-mid">
+                                {ev.toolCategory}
+                              </span>
+                            </div>
+                            {ev.mcpServer || ev.servedModel ? (
+                              <div className="mt-0.5 flex min-w-0 items-center gap-1.5">
+                                {ev.mcpServer ? (
+                                  <span
+                                    title={`mcp:${ev.mcpServer}`}
+                                    className="shrink-0 rounded bg-blue-1/70 px-1.5 py-0 font-mono-tabular text-[10px] font-semibold text-blue-5"
+                                  >
+                                    mcp:{ev.mcpServer}
+                                  </span>
+                                ) : null}
+                                {ev.servedModel ? (
+                                  <span
+                                    title={`model: ${ev.servedModel}`}
+                                    className="truncate font-mono-tabular text-[10.5px] text-ink-muted"
+                                  >
+                                    {ev.servedModel}
+                                  </span>
+                                ) : null}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td className="px-2.5 py-2.5 whitespace-nowrap">
+                            <span
+                              title={
+                                ev.telemetrySource === 'client_otlp'
+                                  ? 'Layer 2: Client OTLP'
+                                  : 'Layer 1: Gateway Wire'
+                              }
+                            >
+                              <StatusTag
+                                label={ev.telemetrySource === 'client_otlp' ? 'OTLP' : 'WIRE'}
+                                tone={ev.telemetrySource === 'client_otlp' ? 'cobalt' : 'neutral'}
+                                mono
+                              />
+                            </span>
+                          </td>
+                          <td className="px-2.5 py-2.5 whitespace-nowrap">
+                            <StatusTag
+                              label={ev.status}
+                              tone={
+                                ev.status === 'ERROR' || ev.status === 'DENIED'
+                                  ? 'blocked'
+                                  : ev.status === 'CANCELED'
+                                    ? 'alert'
+                                    : ev.status === 'PROPOSED'
+                                      ? 'neutral'
+                                      : 'healthy'
+                              }
+                              mono
+                            />
+                          </td>
+                          <td className="px-2.5 py-2.5 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
+                            {ev.durationMs !== null ? formatLatency(ev.durationMs) : '—'}
+                          </td>
+                          <td className="px-2.5 py-2.5 text-right font-mono-tabular text-[11px] text-ink-secondary whitespace-nowrap">
+                            {ev.resultEstTokens
+                              ? `${formatTokens(ev.resultEstTokens)} res`
+                              : ev.toolSchemaEstTokens
+                                ? `${formatTokens(ev.toolSchemaEstTokens)} sch`
+                                : ev.argBytes
+                                  ? `${ev.argBytes} B`
+                                  : '—'}
+                          </td>
+                          <td className="px-2.5 py-2.5 text-right whitespace-nowrap">
+                            {ev.traceId ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedTraceId(ev.traceId);
+                                }}
+                                className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2 font-mono-tabular text-[11px] font-medium text-accent whitespace-nowrap transition-colors hover:border-accent hover:bg-accent-subtle"
+                              >
+                                <Activity className="h-3 w-3 shrink-0" />
+                                Trace
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-ink-muted">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

@@ -53,6 +53,7 @@ import {
   formatPercent,
   formatScopeLabel,
   formatTokens,
+  pluralize,
 } from '../utils/format';
 
 interface SimulatorPageProps {
@@ -94,7 +95,7 @@ const LIVE_GATEWAY_PRESETS: LivePromptPreset[] = [
   },
   {
     id: 'neon-downgrade',
-    label: 'Test 90% auto-downgrade with Gemini 4 Neon',
+    label: 'Test 90% auto-downgrade (Gemini 4 Neon)',
     badge: 'Neon → Hydrogen',
     recommendedModelId: 'gemini-4-neon',
     prompt:
@@ -102,7 +103,7 @@ const LIVE_GATEWAY_PRESETS: LivePromptPreset[] = [
   },
   {
     id: 'model-armor-sdp',
-    label: 'Test Model Armor SDP masking (synthetic SSN 123-45-6780)',
+    label: 'Test Model Armor SDP masking (synthetic SSN)',
     badge: 'Model Armor SDP',
     prompt:
       'Compliance verification test: a synthetic support case references test SSN 123-45-6780 and test email audit-test@company.example.com. Confirm receipt in one sentence without repeating sensitive identifiers.',
@@ -112,7 +113,7 @@ const LIVE_GATEWAY_PRESETS: LivePromptPreset[] = [
 const LOCAL_DEV_PRESETS: LocalDevPreset[] = [
   {
     id: 'standard',
-    label: 'Standard Gemini 4 Hydrogen Check',
+    label: 'Standard Gemini 4 Hydrogen check',
     badge: '~18K tok',
     recommendedModelId: 'gemini-4-hydrogen',
     prompt:
@@ -124,7 +125,7 @@ const LOCAL_DEV_PRESETS: LocalDevPreset[] = [
   },
   {
     id: 'heavy-loop',
-    label: 'Heavy Agentic Loop (~120K tokens)',
+    label: 'Heavy agentic loop (~120K tokens)',
     badge: '~120K tok',
     recommendedModelId: 'gemini-4-neon',
     prompt:
@@ -136,7 +137,7 @@ const LOCAL_DEV_PRESETS: LocalDevPreset[] = [
   },
   {
     id: 'dlp-test',
-    label: 'Model Armor SDP Masking (synthetic SSN 123-45-6780)',
+    label: 'Model Armor SDP masking (synthetic SSN)',
     badge: 'Model Armor SDP',
     prompt:
       'Debug why synthetic customer onboarding failed for SSN 123-45-6780 using synthetic test email ops-test@company.example.com.',
@@ -597,7 +598,10 @@ export function SimulatorPage({
           {/* User Selector (1,000+ user async search picker) */}
           <div>
             <div className="mb-1.5 flex items-center justify-between gap-2">
-              <label className="text-xs font-medium text-ink-secondary">
+              <label
+                htmlFor="scope-picker-trigger"
+                className="text-xs font-medium text-ink-secondary"
+              >
                 {isLiveGateway ? 'Execute As Engineer' : 'Simulate As Engineer'}
               </label>
               {isRunningAsSelf ? (
@@ -679,6 +683,7 @@ export function SimulatorPage({
             <select
               id="sim-model-select"
               data-testid="sim-model-select"
+              aria-label="Requested Vertex AI Model"
               value={selectedModelId}
               onChange={(e) => setSelectedModelId(e.target.value)}
               className="ledger-input font-mono-tabular"
@@ -706,7 +711,7 @@ export function SimulatorPage({
             <span className="ledger-label">
               {isLiveGateway ? 'Live Verification Presets' : 'Scenario Presets'}
             </span>
-            <div className="flex flex-wrap gap-1.5">
+            <div className="space-y-1.5">
               {isLiveGateway
                 ? LIVE_GATEWAY_PRESETS.map((preset) => (
                     <button
@@ -715,10 +720,10 @@ export function SimulatorPage({
                       id={`sim-preset-${preset.id}`}
                       data-testid={`sim-preset-${preset.id}`}
                       onClick={() => applyLivePreset(preset)}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-subtle/80 px-2.5 py-1.5 text-left text-[11.5px] font-medium text-ink-primary transition-colors hover:border-border-strong hover:bg-surface"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/75 px-3 py-2 text-left text-[11.5px] font-medium text-ink-primary transition-colors hover:border-border-strong hover:bg-surface"
                     >
-                      <span>{preset.label}</span>
-                      <span className="shrink-0 font-mono-tabular text-[10px] text-ink-muted">
+                      <span className="min-w-0 leading-snug">{preset.label}</span>
+                      <span className="shrink-0 rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-ink-muted">
                         {preset.badge}
                       </span>
                     </button>
@@ -730,10 +735,10 @@ export function SimulatorPage({
                       id={`sim-preset-${preset.id}`}
                       data-testid={`sim-preset-${preset.id}`}
                       onClick={() => applyLocalPreset(preset)}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-subtle/80 px-2.5 py-1.5 text-left text-[11.5px] font-medium text-ink-primary transition-colors hover:border-border-strong hover:bg-surface"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/75 px-3 py-2 text-left text-[11.5px] font-medium text-ink-primary transition-colors hover:border-border-strong hover:bg-surface"
                     >
-                      <span>{preset.label}</span>
-                      <span className="shrink-0 font-mono-tabular text-[10px] text-ink-muted">
+                      <span className="min-w-0 leading-snug">{preset.label}</span>
+                      <span className="shrink-0 rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-ink-muted">
                         {preset.badge}
                       </span>
                     </button>
@@ -749,6 +754,7 @@ export function SimulatorPage({
             <textarea
               id="sim-prompt-textarea"
               data-testid="sim-prompt-textarea"
+              aria-label="Prompt Payload"
               rows={3}
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
@@ -781,7 +787,9 @@ export function SimulatorPage({
               {showAdvancedTokens ? (
                 <div className="grid grid-cols-2 items-start gap-3 border-t border-border p-3">
                   <div>
-                    <label className="ledger-label">Input Tokens</label>
+                    <label htmlFor="sim-input-tokens" className="ledger-label">
+                      Input Tokens
+                    </label>
                     <input
                       id="sim-input-tokens"
                       type="number"
@@ -793,7 +801,9 @@ export function SimulatorPage({
                     />
                   </div>
                   <div>
-                    <label className="ledger-label">Cached Tokens</label>
+                    <label htmlFor="sim-cached-tokens" className="ledger-label">
+                      Cached Tokens
+                    </label>
                     <input
                       id="sim-cached-tokens"
                       type="number"
@@ -805,7 +815,9 @@ export function SimulatorPage({
                     />
                   </div>
                   <div>
-                    <label className="ledger-label">Output Tokens</label>
+                    <label htmlFor="sim-output-tokens" className="ledger-label">
+                      Output Tokens
+                    </label>
                     <input
                       id="sim-output-tokens"
                       type="number"
@@ -817,7 +829,9 @@ export function SimulatorPage({
                     />
                   </div>
                   <div>
-                    <label className="ledger-label">Thinking Tokens</label>
+                    <label htmlFor="sim-thinking-tokens" className="ledger-label">
+                      Thinking Tokens
+                    </label>
                     <input
                       id="sim-thinking-tokens"
                       type="number"
@@ -1254,7 +1268,7 @@ export function SimulatorPage({
               Live Session Execution Ledger
             </h2>
             <span className="font-mono-tabular text-[11px] text-ink-muted">
-              {history.length} request{history.length === 1 ? '' : 's'}
+              {pluralize(history.length, 'request')}
             </span>
           </div>
           {history.length === 0 ? (

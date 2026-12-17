@@ -34,10 +34,7 @@ export function SlideOverDrawer({
     if (!open) return;
     const previouslyFocused = document.activeElement as HTMLElement | null;
     const focusTimer = window.setTimeout(() => {
-      const container = panelRef.current;
-      if (!container) return;
-      const focusables = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
-      (focusables[0] ?? container).focus();
+      panelRef.current?.focus({ preventScroll: true });
     }, 30);
 
     const handleKey = (e: KeyboardEvent) => {
@@ -52,7 +49,10 @@ export function SlideOverDrawer({
         if (focusables.length === 0) return;
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        if (
+          e.shiftKey &&
+          (document.activeElement === first || document.activeElement === panelRef.current)
+        ) {
           e.preventDefault();
           last.focus();
         } else if (!e.shiftKey && document.activeElement === last) {
@@ -108,7 +108,7 @@ export function SlideOverDrawer({
                 id={testId ? `${testId}-close` : undefined}
                 onClick={onClose}
                 aria-label="Close drawer"
-                className="rounded-md p-1.5 text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink-primary"
+                className="rounded-md p-1.5 text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
               >
                 <X className="h-4 w-4" strokeWidth={1.75} />
               </button>

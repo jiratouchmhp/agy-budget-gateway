@@ -31,15 +31,42 @@ export function LoadingLedger({ rows = 6 }: { rows?: number }) {
   );
 }
 
+function deriveErrorBannerTitle(message: string): string {
+  const text = (message ?? '').trim();
+  if (!text) return 'Unable to load view';
+  if (/\b404\b|not found|does not exist|not enrolled/i.test(text)) {
+    return 'Resource not found';
+  }
+  if (
+    /\b(401|403)\b|forbidden|unauthorized|permission|access denied|insufficient|session expired/i.test(
+      text,
+    )
+  ) {
+    return 'Access restricted';
+  }
+  if (/\b400\b|invalid request|bad request|validation/i.test(text)) {
+    return 'Invalid request';
+  }
+  if (
+    /\b(502|503|504)\b|failed to fetch|networkerror|network error|econnrefused|timed out|timeout|unreachable/i.test(
+      text,
+    )
+  ) {
+    return 'Unable to reach Control Plane API';
+  }
+  return 'Unable to load view';
+}
+
 export function ErrorBanner({
   message,
   onRetry,
-  title = 'Unable to reach Control Plane API',
+  title,
 }: {
   message: string;
   onRetry?: () => void;
   title?: string;
 }) {
+  const resolvedTitle = title ?? deriveErrorBannerTitle(message);
   return (
     <div
       role="alert"
@@ -49,7 +76,7 @@ export function ErrorBanner({
       <div className="flex items-start gap-3">
         <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-status-blocked" strokeWidth={1.75} />
         <div>
-          <h3 className="text-sm font-semibold text-ink">{title}</h3>
+          <h3 className="text-sm font-semibold text-ink">{resolvedTitle}</h3>
           <p className="mt-0.5 text-xs leading-relaxed text-mid">{message}</p>
         </div>
       </div>

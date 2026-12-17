@@ -379,7 +379,15 @@ export interface BuildLiteLlmModelPayloadOptions {
 export interface DiscoverModelGardenOptions {
   projectId?: string | null;
   location?: string | null;
+  includeNonChat?: boolean;
   fetchImpl?: FetchImpl;
+}
+
+const NON_CHAT_MEDIA_MODEL_REGEX =
+  /(^|[-_])(tts|image|imagen|veo|embedding|chirp|lyria|audio|live-.*audio|medlm|translation)([-_]|$)/i;
+
+export function isNonChatSpecializedModel(modelId: string): boolean {
+  return NON_CHAT_MEDIA_MODEL_REGEX.test(modelId.trim());
 }
 
 export type ModelCandidateLiveTestInput = ModelCandidateTestInput & {
@@ -1581,6 +1589,9 @@ export async function discoverModelGardenCatalog(
         existingPreset.resourceName = resourceName;
         continue;
       }
+      if (!opts.includeNonChat && isNonChatSpecializedModel(rawSlug)) {
+        continue;
+      }
       if (extraAdded >= 20) continue;
       if (!/^[a-z0-9][a-z0-9._-]{1,63}$/i.test(rawSlug)) continue;
       const boundaries = classifyModelBoundaries('vertex_model_garden_maas', mappedProvider);
@@ -1646,7 +1657,7 @@ export async function discoverModelGardenCatalog(
       projectId,
       location,
       liveDiscoveryStatus: 'live',
-      liveDiscoveryMessage: `Live Vertex AI Model Garden discovery succeeded for project '${projectId}' (${location}); found ${dedicatedEndpoints.length} dedicated endpoint(s).`,
+      liveDiscoveryMessage: `Live Vertex AI Model Garden discovery succeeded for project '${projectId}' (${location}); found ${dedicatedEndpoints.length} dedicated ${dedicatedEndpoints.length === 1 ? 'endpoint' : 'endpoints'}.`,
       presets,
       dedicatedEndpoints,
     };

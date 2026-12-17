@@ -70,6 +70,7 @@ import {
   formatProviderLabel,
   formatTierLabel,
   formatTokens,
+  pluralize,
 } from '../../utils/format';
 
 export interface ModelWizardTeamOption {
@@ -103,7 +104,7 @@ const WIZARD_STEPS: Array<{ step: WizardStep; label: string }> = [
   { step: 1, label: '1. Source' },
   { step: 2, label: '2. Endpoint & Key' },
   { step: 3, label: '3. Pricing & Guardrails' },
-  { step: 4, label: '4. Status Check & Live Test' },
+  { step: 4, label: '4. Pre-Flight Check' },
   { step: 5, label: '5. Rollout & Publish' },
 ];
 
@@ -234,6 +235,22 @@ function slugifyModelAlias(raw: string): string {
   return /^[a-z0-9]/.test(cleaned) ? cleaned : `m-${cleaned}`;
 }
 
+function suggestUniqueAlias(baseId: string, existing: ModelCatalogEntry[]): string {
+  const normalizedBase = baseId.trim();
+  if (!normalizedBase) return '';
+  const existingSet = new Set(existing.map((m) => m.modelId.toLowerCase()));
+  const firstCandidate = `${normalizedBase}-pilot`.slice(0, 64);
+  if (!existingSet.has(firstCandidate.toLowerCase())) return firstCandidate;
+  let suffix = 2;
+  while (
+    existingSet.has(`${normalizedBase}-pilot-${suffix}`.slice(0, 64).toLowerCase()) &&
+    suffix < 100
+  ) {
+    suffix += 1;
+  }
+  return `${normalizedBase}-pilot-${suffix}`.slice(0, 64);
+}
+
 function formatCountdownSeconds(remainingSec: number): string {
   const safe = Math.max(0, Math.floor(remainingSec));
   const mins = Math.floor(safe / 60);
@@ -304,6 +321,7 @@ export function ModelOnboardingWizard({
   const [discoveryMessage, setDiscoveryMessage] = useState<string | null>(null);
   const [presetSearch, setPresetSearch] = useState('');
   const [presetFamily, setPresetFamily] = useState<PresetFamilyKey>('all');
+  const [inCatalogPresetSource, setInCatalogPresetSource] = useState<string | null>(null);
 
   // External provider credentials & teams state
   const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
@@ -450,7 +468,7 @@ export function ModelOnboardingWizard({
                 : 'Loaded curated Model Garden presets',
             description:
               res.liveDiscoveryMessage ??
-              `${res.presets.length} model preset(s) and ${res.dedicatedEndpoints.length} dedicated endpoint(s) available.`,
+              `${pluralize(res.presets.length, 'model preset')} and ${pluralize(res.dedicatedEndpoints.length, 'dedicated endpoint')} available.`,
           });
         }
       } catch (err) {
@@ -526,6 +544,7 @@ export function ModelOnboardingWizard({
 
     setPresetSearch('');
     setPresetFamily('all');
+    setInCatalogPresetSource(null);
     setShowProbeOptions(false);
     setProbePrompt('Reply with OK and confirm your model name in one brief sentence.');
     setTestResult(null);
@@ -863,6 +882,7 @@ export function ModelOnboardingWizard({
   function handleSelectSource(next: SourceChoice) {
     setSourceChoice(next);
     setStepError(null);
+    setInCatalogPresetSource(null);
     if (next === 'vertex_model_garden_maas') {
       const nextProv: ModelProvider = VERTEX_MAAS_PROVIDERS.includes(provider) ? provider : 'google';
       setProvider(nextProv);
@@ -892,10 +912,17 @@ export function ModelOnboardingWizard({
   }
 
   function applyModelGardenPreset(preset: ModelGardenPreset) {
+    const alreadyInCatalog = existingModels.some(
+      (m) => m.modelId.toLowerCase() === preset.modelId.toLowerCase(),
+    );
+    const resolvedModelId = alreadyInCatalog
+      ? suggestUniqueAlias(preset.modelId, existingModels)
+      : preset.modelId;
+
     setProvider(preset.provider);
     setTier(preset.tier);
-    setModelId(preset.modelId);
-    setDisplayName(preset.displayName);
+    setModelId(resolvedModelId);
+    setDisplayName(alreadyInCatalog ? `${preset.displayName} (Pilot)` : preset.displayName);
     setUpstreamModelId(preset.upstreamModelId);
     setVertexLocation(preset.defaultLocation || 'global');
     setWireProtocol(preset.wireProtocol);
@@ -905,6 +932,7 @@ export function ModelOnboardingWizard({
     setThinkingUsd(String(preset.thinkingOutputUsdPer1m));
     setLongThreshold(String(preset.longContextThreshold));
     setLongMultiplier(String(preset.longContextMultiplier));
+    setInCatalogPresetSource(alreadyInCatalog ? preset.modelId : null);
     setStepError(null);
   }
 
@@ -1530,6 +1558,8 @@ export function ModelOnboardingWizard({
                 {/* Card 1: Vertex AI Model Garden MaaS */}
                 <button
                   type="button"
+                  role="radio"
+                  aria-checked={sourceChoice === 'vertex_model_garden_maas'}
                   data-testid="source-card-vertex_model_garden_maas"
                   onClick={() => handleSelectSource('vertex_model_garden_maas')}
                   className={`flex flex-col justify-between rounded-xl border p-4 text-left transition-colors ${
@@ -1565,6 +1595,8 @@ export function ModelOnboardingWizard({
                 {/* Card 2: Vertex AI Dedicated Endpoint */}
                 <button
                   type="button"
+                  role="radio"
+                  aria-checked={sourceChoice === 'vertex_dedicated_endpoint'}
                   data-testid="source-card-vertex_dedicated_endpoint"
                   onClick={() => handleSelectSource('vertex_dedicated_endpoint')}
                   className={`flex flex-col justify-between rounded-xl border p-4 text-left transition-colors ${
@@ -1600,6 +1632,8 @@ export function ModelOnboardingWizard({
                 {/* Card 3: External Provider Custom API Key */}
                 <button
                   type="button"
+                  role="radio"
+                  aria-checked={sourceChoice === 'external_provider_key'}
                   data-testid="source-card-external_provider_key"
                   onClick={() => handleSelectSource('external_provider_key')}
                   className={`flex flex-col justify-between rounded-xl border p-4 text-left transition-colors ${
@@ -1736,6 +1770,7 @@ export function ModelOnboardingWizard({
                         <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                         <input
                           type="text"
+                          aria-label="Search Model Garden presets or publishers"
                           data-testid="model-garden-preset-search"
                           placeholder="Search models or publishers…"
                           value={presetSearch}
@@ -1767,23 +1802,32 @@ export function ModelOnboardingWizard({
                     {filteredPresets.length > 0 ? (
                       <div
                         data-testid="model-garden-preset-list"
-                        className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3"
+                        className="grid max-h-[230px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3"
                       >
-                        {filteredPresets.slice(0, 12).map((p) => {
-                          const isSelected = modelId.trim() === p.modelId;
+                        {filteredPresets.slice(0, 24).map((p) => {
                           const alreadyInCatalog = existingModels.some(
                             (m) => m.modelId.toLowerCase() === p.modelId.toLowerCase(),
                           );
+                          const isSelected =
+                            modelId.trim() === p.modelId ||
+                            (alreadyInCatalog && inCatalogPresetSource === p.modelId);
                           return (
                             <button
                               key={p.modelId}
                               type="button"
                               data-testid={`preset-chip-${p.modelId}`}
+                              title={
+                                alreadyInCatalog
+                                  ? `Already in catalog — selecting pre-fills a custom alias (e.g. ${p.modelId}-pilot) to avoid duplicate ID errors`
+                                  : p.description
+                              }
                               onClick={() => applyModelGardenPreset(p)}
                               className={`flex flex-col justify-between rounded-lg border p-2.5 text-left transition-colors ${
                                 isSelected
                                   ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/25'
-                                  : 'border-line bg-card hover:border-plot/50 hover:bg-surface-hover'
+                                  : alreadyInCatalog
+                                    ? 'border-line bg-card/85 opacity-75 hover:border-plot/50 hover:bg-surface-hover hover:opacity-100'
+                                    : 'border-line bg-card hover:border-plot/50 hover:bg-surface-hover'
                               }`}
                             >
                               <div className="flex items-start justify-between gap-1.5">
@@ -1902,13 +1946,36 @@ export function ModelOnboardingWizard({
                           type="text"
                           placeholder="claude-sonnet-5-5"
                           value={modelId}
-                          onChange={(e) => setModelId(e.target.value)}
+                          onChange={(e) => {
+                            setModelId(e.target.value);
+                            setInCatalogPresetSource(null);
+                          }}
                           className="ledger-input font-mono-tabular text-xs"
                         />
                         {duplicateModelExists ? (
-                          <p className="mt-1 text-[11px] font-medium text-status-blocked">
-                            Already exists in catalog — choose a unique alias (e.g.{' '}
-                            <code className="font-mono-tabular">{modelId.trim()}-v2</code>).
+                          <p className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-status-blocked">
+                            <span>
+                              Already exists in catalog — append a custom suffix (e.g.{' '}
+                              <code className="font-mono-tabular">-pilot</code>).
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setModelId(suggestUniqueAlias(modelId.trim(), existingModels))
+                              }
+                              className="font-semibold text-plot underline underline-offset-2 hover:text-blue-5"
+                            >
+                              Use {suggestUniqueAlias(modelId.trim(), existingModels)}
+                            </button>
+                          </p>
+                        ) : inCatalogPresetSource ? (
+                          <p className="mt-1 text-[11px] text-mid">
+                            <code className="font-mono-tabular text-ink">
+                              {inCatalogPresetSource}
+                            </code>{' '}
+                            is already in catalog — pre-filled custom alias with{' '}
+                            <code className="font-mono-tabular text-ink">-pilot</code> suffix to
+                            avoid duplicate ID errors.
                           </p>
                         ) : (
                           <p className="ledger-hint">
@@ -3223,10 +3290,16 @@ export function ModelOnboardingWizard({
               {/* Rollout Stage Selector */}
               <div className="space-y-3">
                 <span className="ledger-label">Rollout Stage</span>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3" role="radiogroup">
+                <div
+                  className="grid grid-cols-1 gap-3 sm:grid-cols-3"
+                  role="radiogroup"
+                  aria-label="Model rollout stage"
+                >
                   {/* Pilot */}
                   <button
                     type="button"
+                    role="radio"
+                    aria-checked={lifecycleStatus === 'pilot'}
                     data-testid="rollout-stage-pilot"
                     disabled={!preFlightCompleted}
                     onClick={() => setLifecycleStatus('pilot')}
@@ -3252,6 +3325,8 @@ export function ModelOnboardingWizard({
                   {/* Active GA */}
                   <button
                     type="button"
+                    role="radio"
+                    aria-checked={lifecycleStatus === 'active'}
                     data-testid="rollout-stage-active"
                     disabled={!preFlightCompleted}
                     onClick={() => setLifecycleStatus('active')}
@@ -3277,6 +3352,8 @@ export function ModelOnboardingWizard({
                   {/* Draft */}
                   <button
                     type="button"
+                    role="radio"
+                    aria-checked={lifecycleStatus === 'draft'}
                     data-testid="rollout-stage-draft"
                     onClick={() => setLifecycleStatus('draft')}
                     className={`flex flex-col justify-between rounded-xl border p-3.5 text-left transition-colors ${
@@ -3316,6 +3393,7 @@ export function ModelOnboardingWizard({
                       {loadedTeams.length > 6 ? (
                         <input
                           type="text"
+                          aria-label="Filter pilot teams"
                           placeholder="Filter teams…"
                           value={teamSearch}
                           onChange={(e) => setTeamSearch(e.target.value)}
@@ -3494,7 +3572,7 @@ export function ModelOnboardingWizard({
                     </p>
                     <p className="mt-1 font-semibold text-ink">
                       {lifecycleStatus === 'pilot'
-                        ? `Pilot (${selectedPilotTeamIds.length} team${selectedPilotTeamIds.length === 1 ? '' : 's'})`
+                        ? `Pilot (${pluralize(selectedPilotTeamIds.length, 'team')})`
                         : lifecycleStatus === 'active'
                           ? 'Active (Org-Wide GA)'
                           : 'Draft (Saved, Inactive)'}
@@ -3579,7 +3657,7 @@ export function ModelOnboardingWizard({
                 }}
                 className="ledger-btn-primary"
               >
-                Next: Status Check &amp; Live Test
+                Next: Pre-Flight Check
                 <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
               </button>
             ) : null}

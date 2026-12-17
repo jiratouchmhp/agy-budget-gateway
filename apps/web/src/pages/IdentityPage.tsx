@@ -19,6 +19,7 @@ import type {
   PartnerFederationConfig,
   UserNode,
   UserRole,
+  UserStatus,
 } from '@agy/shared';
 import {
   AlertTriangle,
@@ -29,6 +30,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldOff,
   Trash2,
@@ -53,6 +55,7 @@ import {
   updateIdpMapping,
   updateIdpSource,
   updateMultiIdpPolicies,
+  updateUser,
   type DiscoverIdentityGroupsResponse,
 } from '../api/client';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
@@ -74,9 +77,11 @@ import {
   formatRelativeTime,
   formatRoleLabel,
   formatSyncModeLabel,
+  pluralize,
 } from '../utils/format';
 
 type IdentitySubTab = 'mappings' | 'users' | 'partners';
+type IdentityUserStatusFilter = 'all' | UserStatus;
 
 type DetailedIdpSyncResult = IdpSyncResult & {
   plannedActions?: IdpSyncPlannedAction[];
@@ -212,6 +217,7 @@ export function IdentityPage({
   const [usersRes, setUsersRes] = useState<PaginatedUsersResponse | null>(null);
   const [userSearch, setUserSearch] = useState('');
   const [debouncedUserSearch, setDebouncedUserSearch] = useState('');
+  const [userStatusFilter, setUserStatusFilter] = useState<IdentityUserStatusFilter>('active');
   const [userSourceFilter, setUserSourceFilter] = useState('');
   const [conflictsOnly, setConflictsOnly] = useState(false);
   const [userPage, setUserPage] = useState(1);
@@ -235,6 +241,7 @@ export function IdentityPage({
     try {
       const res = await getPaginatedUsers({
         q: debouncedUserSearch || undefined,
+        userStatus: userStatusFilter === 'all' ? undefined : userStatusFilter,
         sourceId: userSourceFilter || undefined,
         hasConflict: conflictsOnly ? true : undefined,
         page: userPage,
@@ -245,7 +252,14 @@ export function IdentityPage({
     } catch {
       // keep previous page on transient error
     }
-  }, [debouncedUserSearch, userSourceFilter, conflictsOnly, userPage, userPageSize]);
+  }, [
+    debouncedUserSearch,
+    userStatusFilter,
+    userSourceFilter,
+    conflictsOnly,
+    userPage,
+    userPageSize,
+  ]);
 
   const loadData = useCallback(
     async (silent = false) => {
@@ -450,7 +464,7 @@ export function IdentityPage({
             : `Directory sync finished (${formatSyncModeLabel(res.syncMode)})`,
         description: dryRun
           ? `Planned: ${res.plannedCreates ?? 0} create · ${res.plannedUpdates ?? 0} update · ${res.plannedOffboards ?? 0} offboard.`
-          : `${res.groupsDiscovered} groups · ${res.usersCreated} created · ${res.usersUpdated} updated · ${res.usersOffboarded} offboarded · ${res.keysRevoked} key(s) revoked.`,
+          : `${pluralize(res.groupsDiscovered, 'group')} · ${res.usersCreated} created · ${res.usersUpdated} updated · ${res.usersOffboarded} offboarded · ${pluralize(res.keysRevoked, 'key')} revoked.`,
       });
       if (!dryRun) {
         await Promise.all([loadData(true), loadUsersPage()]);
@@ -564,7 +578,7 @@ export function IdentityPage({
         variant: res.warning || res.actionRequired ? 'warning' : 'success',
         title:
           res.groups.length > 0
-            ? `Discovered ${res.groups.length} live IdP group(s)`
+            ? `Discovered ${pluralize(res.groups.length, 'live IdP group')}`
             : `Group discovery finished (${formatSyncModeLabel(res.syncMode)})`,
         description:
           res.warning ?? 'Click any discovered group chip below to prefill a mapping rule.',
@@ -707,7 +721,7 @@ export function IdentityPage({
       pushToast({
         variant: 'warning',
         title: `Revoked & offboarded ${user.displayName}`,
-        description: `${res.revokedKeysCount} active virtual key(s) immediately invalidated.`,
+        description: `${pluralize(res.revokedKeysCount, 'active virtual key')} immediately invalidated.`,
       });
       await Promise.all([loadData(true), loadUsersPage()]);
     } catch (err) {
@@ -722,6 +736,27 @@ export function IdentityPage({
     }
   }
 
+  async function handleReactivateUser(user: UserNode) {
+    setBusyUserId(user.userId);
+    try {
+      await updateUser(user.userId, { status: 'active' });
+      pushToast({
+        variant: 'success',
+        title: `Reactivated ${user.displayName}`,
+        description: `${user.email} is now active across the gateway and Developer Portal.`,
+      });
+      await Promise.all([loadData(true), loadUsersPage()]);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Reactivation failed',
+        description: err instanceof Error ? err.message : 'Unable to reactivate user',
+      });
+    } finally {
+      setBusyUserId(null);
+    }
+  }
+
   if (loading && !status) return <LoadingLedger rows={6} />;
   if (error && !status) return <ErrorBanner message={error} onRetry={() => void loadData(false)} />;
   if (!status) return null;
@@ -731,7 +766,7 @@ export function IdentityPage({
     !lastSyncResult.warning &&
     !lastSyncResult.actionRequired;
   const conflictCount = status.directorySync.identityConflictCount;
-  const totalUsersBadge = usersRes?.total ?? status.directorySync.activeUsersCount;
+  const totalUsersBadge = usersRes?.facets.active ?? status.directorySync.activeUsersCount;
   const activeSyncTargetSourceId =
     mappingSourceFilter !== 'all' ? mappingSourceFilter : undefined;
 
@@ -770,7 +805,7 @@ export function IdentityPage({
         <div
           role="tablist"
           aria-label="Identity workspace sections"
-          className="inline-flex flex-wrap rounded-lg border border-line bg-well p-0.5 text-[12.5px]"
+          className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well p-0.5 text-[12.5px]"
         >
           <button
             type="button"
@@ -780,7 +815,7 @@ export function IdentityPage({
             aria-selected={activeSubTab === 'mappings'}
             onClick={() => setActiveSubTab('mappings')}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors',
+              'inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors',
               activeSubTab === 'mappings'
                 ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                 : 'text-mid hover:text-ink',
@@ -800,7 +835,7 @@ export function IdentityPage({
             aria-selected={activeSubTab === 'users'}
             onClick={() => setActiveSubTab('users')}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors',
+              'inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors',
               activeSubTab === 'users'
                 ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                 : 'text-mid hover:text-ink',
@@ -815,7 +850,7 @@ export function IdentityPage({
                 data-testid="identity-users-conflict-badge"
                 className="rounded border border-status-alert-border bg-status-alert-bg px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold text-status-alert"
               >
-                {conflictCount} conflict{conflictCount === 1 ? '' : 's'}
+                {pluralize(conflictCount, 'conflict')}
               </span>
             ) : null}
           </button>
@@ -828,7 +863,7 @@ export function IdentityPage({
             aria-selected={activeSubTab === 'partners'}
             onClick={() => setActiveSubTab('partners')}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors',
+              'inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors',
               activeSubTab === 'partners'
                 ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                 : 'text-mid hover:text-ink',
@@ -1134,7 +1169,9 @@ export function IdentityPage({
                                 label={formatIdpProviderLabel(m.idpProvider)}
                                 tone={providerTagTone(m.idpProvider)}
                               />
-                              {boundSource ? (
+                              {boundSource &&
+                              boundSource.name.trim().toLowerCase() !==
+                                formatIdpProviderLabel(m.idpProvider).trim().toLowerCase() ? (
                                 <span className="rounded border border-line bg-paper px-1.5 py-0.5 text-[10.5px] font-medium text-ink">
                                   {boundSource.name}
                                 </span>
@@ -1240,73 +1277,17 @@ export function IdentityPage({
           data-testid="identity-panel-users"
           className="ledger-surface overflow-hidden"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
-            <div>
-              <h2 className="text-[14.5px] font-semibold text-ink">
-                Users, Linked IdP Identities &amp; Instant Offboarding
-              </h2>
-              <p className="mt-0.5 text-xs text-muted">
-                1 canonical user shares 1 unified budget cap across all linked identity providers.
-                Revoking a user blocks gateway access within 1 second.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-muted" />
-                <input
-                  type="text"
-                  data-testid="identity-users-search"
-                  value={userSearch}
-                  onChange={(e) => setUserSearch(e.target.value)}
-                  placeholder="Search name or email…"
-                  className="h-8 w-52 rounded-lg border border-line bg-paper pr-2.5 pl-8 text-xs text-ink placeholder:text-muted focus:border-plot focus:bg-card focus:outline-none"
-                />
+          <div className="space-y-3 border-b border-line px-5 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-[14.5px] font-semibold text-ink">
+                  Users, Linked IdP Identities &amp; Instant Offboarding
+                </h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  1 canonical user shares 1 unified budget cap across all linked identity providers.
+                  Revoking a user blocks gateway access within 1 second.
+                </p>
               </div>
-
-              {sources.length > 0 ? (
-                <select
-                  aria-label="Filter users by identity source"
-                  data-testid="identity-users-source-filter"
-                  value={userSourceFilter}
-                  onChange={(e) => {
-                    setUserSourceFilter(e.target.value);
-                    setUserPage(1);
-                  }}
-                  className="ledger-input h-8 w-44 py-1 text-xs"
-                >
-                  <option value="">All Identity Sources</option>
-                  {sources.map((s) => (
-                    <option key={s.sourceId} value={s.sourceId}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
-              ) : null}
-
-              <button
-                type="button"
-                data-testid="identity-users-conflicts-toggle"
-                aria-pressed={conflictsOnly}
-                onClick={() => {
-                  setConflictsOnly((prev) => !prev);
-                  setUserPage(1);
-                }}
-                className={cn(
-                  'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors',
-                  conflictsOnly
-                    ? 'border-status-alert-border bg-status-alert-bg text-status-alert'
-                    : 'border-line bg-card text-mid hover:bg-well hover:text-ink',
-                )}
-              >
-                <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.75} />
-                Conflicts Only
-                {conflictCount > 0 ? (
-                  <span className="rounded bg-status-alert/15 px-1 font-mono-tabular text-[10.5px]">
-                    {conflictCount}
-                  </span>
-                ) : null}
-              </button>
 
               {onOpenPeople ? (
                 <button
@@ -1318,6 +1299,108 @@ export function IdentityPage({
                   <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>
               ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              {/* Account Status Segmented Filter (Defaults to Active) */}
+              <div
+                role="group"
+                aria-label="Filter users by account status"
+                data-testid="identity-users-status-filter"
+                className="inline-flex max-w-full items-center gap-0.5 overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well p-0.5 text-xs"
+              >
+                {(
+                  [
+                    { id: 'active', label: 'Active', count: usersRes?.facets.active },
+                    { id: 'suspended', label: 'Suspended', count: usersRes?.facets.suspended },
+                    { id: 'offboarded', label: 'Offboarded', count: usersRes?.facets.offboarded },
+                    { id: 'all', label: 'All', count: usersRes?.facets.total },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`identity-users-status-${opt.id}`}
+                    aria-pressed={userStatusFilter === opt.id}
+                    onClick={() => {
+                      setUserStatusFilter(opt.id);
+                      setUserPage(1);
+                    }}
+                    className={cn(
+                      'inline-flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors',
+                      userStatusFilter === opt.id
+                        ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                        : 'text-mid hover:text-ink',
+                    )}
+                  >
+                    <span>{opt.label}</span>
+                    {opt.count !== undefined ? (
+                      <span className="font-mono-tabular text-[10.5px] text-muted">
+                        {opt.count.toLocaleString('en-US')}
+                      </span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-muted" />
+                  <input
+                    type="text"
+                    aria-label="Search users by name or email"
+                    data-testid="identity-users-search"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    placeholder="Search name or email…"
+                    className="h-8 w-52 rounded-lg border border-line bg-paper pr-2.5 pl-8 text-xs text-ink placeholder:text-muted focus:border-plot focus:bg-card focus:outline-none"
+                  />
+                </div>
+
+                {sources.length > 0 ? (
+                  <select
+                    aria-label="Filter users by identity source"
+                    data-testid="identity-users-source-filter"
+                    value={userSourceFilter}
+                    onChange={(e) => {
+                      setUserSourceFilter(e.target.value);
+                      setUserPage(1);
+                    }}
+                    className="ledger-input h-8 w-44 py-1 text-xs"
+                  >
+                    <option value="">All Identity Sources</option>
+                    {sources.map((s) => (
+                      <option key={s.sourceId} value={s.sourceId}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+
+                <button
+                  type="button"
+                  data-testid="identity-users-conflicts-toggle"
+                  aria-pressed={conflictsOnly}
+                  onClick={() => {
+                    setConflictsOnly((prev) => !prev);
+                    setUserPage(1);
+                  }}
+                  className={cn(
+                    'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors',
+                    conflictsOnly
+                      ? 'border-status-alert-border bg-status-alert-bg text-status-alert'
+                      : 'border-line bg-card text-mid hover:bg-well hover:text-ink',
+                  )}
+                >
+                  <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  Conflicts Only
+                  {conflictCount > 0 ? (
+                    <span className="rounded bg-status-alert/15 px-1 font-mono-tabular text-[10.5px]">
+                      {conflictCount}
+                    </span>
+                  ) : null}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -1331,21 +1414,22 @@ export function IdentityPage({
               description={
                 conflictsOnly
                   ? 'All linked user accounts have a clear authoritative identity source.'
-                  : 'Try clearing the search query or identity source filter.'
+                  : 'Try switching the account status filter or clearing the search query.'
               }
               action={
-                userSearch || userSourceFilter || conflictsOnly ? (
+                userSearch || userSourceFilter || conflictsOnly || userStatusFilter !== 'all' ? (
                   <button
                     type="button"
                     onClick={() => {
                       setUserSearch('');
                       setUserSourceFilter('');
+                      setUserStatusFilter('all');
                       setConflictsOnly(false);
                       setUserPage(1);
                     }}
                     className="ledger-btn-secondary"
                   >
-                    Clear Filters
+                    Show All Users
                   </button>
                 ) : undefined
               }
@@ -1448,20 +1532,31 @@ export function IdentityPage({
                               Identities ({linkedCount})
                             </button>
 
-                            <button
-                              type="button"
-                              id={`btn-revoke-user-${user.userId}`}
-                              data-testid={`btn-revoke-user-${user.userId}`}
-                              disabled={
-                                busyUserId === user.userId ||
-                                (user.userStatus === 'offboarded' && user.activeKeyCount === 0)
-                              }
-                              onClick={() => setConfirmOffboardUser(user)}
-                              className="ledger-btn-danger h-7 px-2.5 text-[11.5px]"
-                            >
-                              <ShieldOff className="h-3.5 w-3.5" strokeWidth={1.75} />
-                              {user.userStatus === 'offboarded' ? 'Offboarded' : 'Offboard'}
-                            </button>
+                            {user.userStatus === 'offboarded' || user.userStatus === 'suspended' ? (
+                              <button
+                                type="button"
+                                id={`btn-reactivate-user-${user.userId}`}
+                                data-testid={`btn-reactivate-user-${user.userId}`}
+                                disabled={busyUserId === user.userId}
+                                onClick={() => void handleReactivateUser(user)}
+                                className="inline-flex h-7 items-center gap-1 rounded-md border border-status-healthy-border bg-positive-soft/75 px-2.5 text-[11.5px] font-medium text-positive transition-colors hover:bg-positive-soft disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                                {busyUserId === user.userId ? 'Reactivating…' : 'Reactivate'}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                id={`btn-revoke-user-${user.userId}`}
+                                data-testid={`btn-revoke-user-${user.userId}`}
+                                disabled={busyUserId === user.userId}
+                                onClick={() => setConfirmOffboardUser(user)}
+                                className="ledger-btn-danger h-7 px-2.5 text-[11.5px]"
+                              >
+                                <ShieldOff className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                Offboard
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>

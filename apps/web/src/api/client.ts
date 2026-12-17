@@ -1445,8 +1445,11 @@ export type ExtendedOpsHealthSummaryResponse = Omit<OpsHealthSummaryResponse, 's
   };
 };
 
-export async function getOpsHealthSummary(): Promise<ExtendedOpsHealthSummaryResponse> {
-  return requestJson<ExtendedOpsHealthSummaryResponse>('/api/v1/ops/health-summary');
+export async function getOpsHealthSummary(
+  force = false,
+): Promise<ExtendedOpsHealthSummaryResponse> {
+  const qs = force ? '?force=1' : '';
+  return requestJson<ExtendedOpsHealthSummaryResponse>(`/api/v1/ops/health-summary${qs}`);
 }
 
 export interface TenantConfigImportResponse extends TenantConfigImportResult {

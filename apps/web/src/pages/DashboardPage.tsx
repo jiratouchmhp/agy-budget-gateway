@@ -893,7 +893,7 @@ export function DashboardPage({
       {/* Unified Header & Filter Bar */}
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
             <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.02em] text-ink">
               Dashboard
             </h1>
@@ -901,7 +901,7 @@ export function DashboardPage({
             <div
               role="tablist"
               aria-label="FinOps dashboard section"
-              className="inline-flex rounded-lg bg-well p-0.5 text-[12.5px]"
+              className="inline-flex max-w-full overflow-x-auto no-scrollbar rounded-lg bg-well p-0.5 text-[12.5px]"
             >
               {(
                 [
@@ -921,7 +921,7 @@ export function DashboardPage({
                   aria-selected={dashTab === id}
                   onClick={() => setDashTab(id)}
                   className={cn(
-                    'rounded-md px-2.5 py-1 font-medium transition-colors',
+                    'shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition-colors',
                     dashTab === id
                       ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                       : 'text-mid hover:text-ink',
@@ -967,7 +967,7 @@ export function DashboardPage({
             <div
               role="group"
               aria-label="Dashboard timeframe"
-              className="inline-flex h-9 items-center rounded-lg bg-well p-0.5 text-[12.5px]"
+              className="inline-flex h-9 max-w-full items-center overflow-x-auto no-scrollbar rounded-lg bg-well p-0.5 text-[12.5px]"
             >
               {RANGE_OPTIONS.map((opt) => (
                 <button
@@ -977,7 +977,7 @@ export function DashboardPage({
                   data-testid={`dashboard-range-${opt.id}`}
                   onClick={() => setRange(opt.id)}
                   className={cn(
-                    'rounded-md px-2.5 py-1 font-medium transition-colors',
+                    'shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition-colors',
                     !month && range === opt.id
                       ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                       : 'text-mid hover:text-ink',
@@ -1692,14 +1692,21 @@ export function DashboardPage({
               )}
             </div>
 
-            <div className="mt-2.5 grid grid-cols-2 gap-x-3 gap-y-1 font-mono-tabular text-[11.5px]">
+            <div className="mt-2.5 grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11.5px]">
               {mixSegments.map((s) => (
-                <div key={s.label} className="flex items-center justify-between gap-1">
-                  <span className="flex items-center gap-1.5 text-mid">
-                    <span className={cn('size-2 rounded-[2px]', s.fill)} />
-                    <span className="truncate">{s.label}</span>
+                <div
+                  key={s.label}
+                  className="flex min-w-0 items-center justify-between gap-2"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5 text-mid">
+                    <span className={cn('size-2 shrink-0 rounded-[2px]', s.fill)} />
+                    <span className="truncate whitespace-nowrap" title={s.label}>
+                      {s.label}
+                    </span>
                   </span>
-                  <span className="text-ink">{formatCurrency(s.usd, 2)}</span>
+                  <span className="shrink-0 text-right font-mono-tabular tabular-nums text-ink">
+                    {formatCurrency(s.usd, 2)}
+                  </span>
                 </div>
               ))}
             </div>
@@ -2012,11 +2019,11 @@ export function DashboardPage({
       {/* Band 4: Unified Drill-Down Breakdown (Org -> BU -> Team -> User | Models | Daily Ledger) */}
       <section className="ledger-surface overflow-hidden" data-testid="dashboard-breakdown-card">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-6 py-4">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
             <div
               role="tablist"
               aria-label="Breakdown view"
-              className="inline-flex rounded-lg bg-well p-0.5 text-[12.5px]"
+              className="inline-flex max-w-full overflow-x-auto no-scrollbar rounded-lg bg-well p-0.5 text-[12.5px]"
             >
               <button
                 type="button"
@@ -2024,7 +2031,7 @@ export function DashboardPage({
                 aria-selected={breakdownTab === 'scope'}
                 onClick={() => setBreakdownTab('scope')}
                 className={cn(
-                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
                   breakdownTab === 'scope'
                     ? 'bg-card text-ink shadow-xs'
                     : 'text-mid hover:text-ink',
@@ -2038,7 +2045,7 @@ export function DashboardPage({
                 aria-selected={breakdownTab === 'model'}
                 onClick={() => setBreakdownTab('model')}
                 className={cn(
-                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
                   breakdownTab === 'model'
                     ? 'bg-card text-ink shadow-xs'
                     : 'text-mid hover:text-ink',
@@ -2052,7 +2059,7 @@ export function DashboardPage({
                 aria-selected={breakdownTab === 'daily'}
                 onClick={() => setBreakdownTab('daily')}
                 className={cn(
-                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
                   breakdownTab === 'daily'
                     ? 'bg-card text-ink shadow-xs'
                     : 'text-mid hover:text-ink',
@@ -2072,6 +2079,7 @@ export function DashboardPage({
                 />
                 <input
                   type="text"
+                  aria-label={`Filter ${childHeaderLabel.toLowerCase()}`}
                   value={childSearch}
                   onChange={(e) => setChildSearch(e.target.value)}
                   placeholder={`Filter ${childHeaderLabel.toLowerCase()}…`}
@@ -2402,6 +2410,7 @@ export function DashboardPage({
                 type="search"
                 id="top-spenders-search"
                 data-testid="top-spenders-search"
+                aria-label="Search top spenders by engineer, team, or cost center"
                 value={topSpendersSearch}
                 onChange={(e) => setTopSpendersSearch(e.target.value)}
                 placeholder="Search engineer, team, cost center…"

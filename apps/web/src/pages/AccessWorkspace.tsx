@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   FinOpsStatusClass,
   IdpOverallStatus,
@@ -16,6 +16,27 @@ import { IdentityPage } from './IdentityPage';
 
 export type AccessTab = 'identity' | 'keys' | 'audit';
 type KeysSubView = 'devices' | 'keys';
+
+function resolveDefaultKeysSubView(capabilities?: OpsCapabilities | null): KeysSubView {
+  if (
+    capabilities?.zeroExposureBrokerEnabled !== false ||
+    capabilities?.allowPhase1StaticKeys === false ||
+    capabilities?.deploymentProfile === 'government_citizen'
+  ) {
+    return 'devices';
+  }
+  return 'keys';
+}
+
+function formatHeadlineTooltip(text: string): string {
+  return text.replace(
+    /\b(\d[\d,]*)\s+([A-Za-z][A-Za-z0-9 -]*?)\(s\)/g,
+    (_match, rawCount: string, phrase: string) => {
+      const numeric = Number(rawCount.replace(/,/g, ''));
+      return `${rawCount} ${phrase}${numeric === 1 ? '' : 's'}`;
+    },
+  );
+}
 
 interface AccessWorkspaceProps {
   initialTab?: AccessTab;
@@ -106,8 +127,9 @@ export function AccessWorkspace({
   };
 
   const [activeTab, setActiveTab] = useState<AccessTab>(resolveValidTab(initialTab));
-  const [keysSubView, setKeysSubView] = useState<KeysSubView>(
-    capabilities?.deploymentProfile === 'government_citizen' ? 'devices' : 'keys',
+  const userSelectedKeysSubViewRef = useRef(false);
+  const [keysSubView, setKeysSubView] = useState<KeysSubView>(() =>
+    resolveDefaultKeysSubView(capabilities),
   );
   const [idpStatus, setIdpStatus] = useState<IdpStatusSummary | null>(null);
   const [openWizardNonce, setOpenWizardNonce] = useState(0);
@@ -115,6 +137,12 @@ export function AccessWorkspace({
   useEffect(() => {
     setActiveTab(resolveValidTab(initialTab));
   }, [initialTab, canViewIdentity, canViewKeys]);
+
+  useEffect(() => {
+    if (!userSelectedKeysSubViewRef.current && capabilities) {
+      setKeysSubView(resolveDefaultKeysSubView(capabilities));
+    }
+  }, [capabilities]);
 
   const fetchIdpStatus = useCallback(async () => {
     if (!canViewIdentity) return;
@@ -148,7 +176,7 @@ export function AccessWorkspace({
   return (
     <div className="space-y-5" data-testid="access-workspace">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-4">
           <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.02em] text-ink">
             {showTabBar ? 'Access' : 'Audit'}
           </h1>
@@ -157,7 +185,7 @@ export function AccessWorkspace({
             <div
               role="tablist"
               aria-label="Access section"
-              className="inline-flex rounded-lg bg-well p-0.5 text-[13px]"
+              className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg bg-well p-0.5 text-[13px]"
             >
               {canViewIdentity ? (
                 <button
@@ -167,7 +195,7 @@ export function AccessWorkspace({
                   aria-selected={activeTab === 'identity'}
                   onClick={() => setActiveTab('identity')}
                   className={cn(
-                    'inline-flex items-center gap-1.5 rounded-md px-3 py-1 font-medium transition-colors',
+                    'inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
                     activeTab === 'identity'
                       ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                       : 'text-mid hover:text-ink',
@@ -195,7 +223,7 @@ export function AccessWorkspace({
                   aria-selected={activeTab === 'keys'}
                   onClick={() => setActiveTab('keys')}
                   className={cn(
-                    'rounded-md px-3 py-1 font-medium transition-colors',
+                    'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
                     activeTab === 'keys'
                       ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                       : 'text-mid hover:text-ink',
@@ -211,7 +239,7 @@ export function AccessWorkspace({
                 aria-selected={activeTab === 'audit'}
                 onClick={() => setActiveTab('audit')}
                 className={cn(
-                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
                   activeTab === 'audit'
                     ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                     : 'text-mid hover:text-ink',
@@ -230,7 +258,11 @@ export function AccessWorkspace({
             id="access-idp-status-pill"
             data-testid="access-idp-status-pill"
             onClick={handleIdpPillClick}
-            title={idpStatus?.statusHeadline ?? 'Open Identity & SSO'}
+            title={
+              idpStatus?.statusHeadline
+                ? formatHeadlineTooltip(idpStatus.statusHeadline)
+                : 'Open Identity & SSO'
+            }
             className={cn(
               'inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
               pillMeta.pillClass,
@@ -259,7 +291,7 @@ export function AccessWorkspace({
             <div
               role="tablist"
               aria-label="Keys and enrolled devices view"
-              className="inline-flex rounded-lg border border-line bg-well p-0.5 text-[12.5px]"
+              className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well p-0.5 text-[12.5px]"
             >
               <button
                 type="button"
@@ -267,9 +299,12 @@ export function AccessWorkspace({
                 data-testid="keys-subview-devices"
                 role="tab"
                 aria-selected={keysSubView === 'devices'}
-                onClick={() => setKeysSubView('devices')}
+                onClick={() => {
+                  userSelectedKeysSubViewRef.current = true;
+                  setKeysSubView('devices');
+                }}
                 className={cn(
-                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
                   keysSubView === 'devices'
                     ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                     : 'text-mid hover:text-ink',
@@ -283,9 +318,12 @@ export function AccessWorkspace({
                 data-testid="keys-subview-keys"
                 role="tab"
                 aria-selected={keysSubView === 'keys'}
-                onClick={() => setKeysSubView('keys')}
+                onClick={() => {
+                  userSelectedKeysSubViewRef.current = true;
+                  setKeysSubView('keys');
+                }}
                 className={cn(
-                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
                   keysSubView === 'keys'
                     ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                     : 'text-mid hover:text-ink',

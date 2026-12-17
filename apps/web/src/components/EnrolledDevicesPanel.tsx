@@ -282,6 +282,7 @@ export function EnrolledDevicesPanel({
             <input
               id="devices-search-input"
               data-testid="devices-search-input"
+              aria-label="Search enrolled devices by user email, device name, OS, or key thumbprint"
               type="text"
               placeholder="Search user email, device name, OS, JKT…"
               value={search}

@@ -55,6 +55,20 @@ import {
   type AppServices,
 } from './context.js';
 
+export function isEphemeralProbeModel(model?: string | null): boolean {
+  return Boolean(model && model.trim().toLowerCase().startsWith('__agy_probe_'));
+}
+
+function isEphemeralProbeBucket(
+  bucket: Pick<UsageAnalyticsBucketRow, 'servedModel' | 'requestedModel' | 'clientSurface'>,
+): boolean {
+  return (
+    isEphemeralProbeModel(bucket.servedModel) ||
+    isEphemeralProbeModel(bucket.requestedModel) ||
+    (bucket.clientSurface || '').trim().toLowerCase() === 'ops-model-preflight'
+  );
+}
+
 function inferProvider(modelId: string, catalogById: Map<string, ModelCatalogEntry>): ModelProvider {
   const resolved = resolveModelAlias(modelId);
   const fromCatalog = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
@@ -264,6 +278,7 @@ function buildFocus12RecordsFromBuckets(params: {
   const records: Focus12Record[] = [];
   for (const b of buckets) {
     if (b.usageDate < rangeStartDate || b.usageDate > rangeEndDate) continue;
+    if (isEphemeralProbeBucket(b)) continue;
     const calc = computeBucketUsdBreakdown(b, catalogById);
     const pricing =
       catalogById.get(calc.resolvedServed) ??
@@ -625,6 +640,7 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       scopeType === 'org' ? 'bu' : scopeType === 'bu' ? 'team' : 'user';
 
     for (const b of unified.activeBuckets) {
+      if (isEphemeralProbeBucket(b)) continue;
       const calc = computeBucketUsdBreakdown(b, catalogById);
 
       const childKey =
@@ -745,6 +761,9 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
     };
 
     for (const sig of signalRows) {
+      if (isEphemeralProbeModel(sig.servedModel) || isEphemeralProbeModel(sig.requestedModel)) {
+        continue;
+      }
       const resolved = resolveModelAlias(sig.servedModel);
       const prov = inferProvider(resolved, catalogById);
       if (query.provider !== 'all' && prov !== query.provider) continue;
@@ -957,7 +976,9 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       });
 
     // Runaway Burst Events
-    const runawayBursts: RunawayBurstEvent[] = rawBursts.map((rb) => {
+    const runawayBursts: RunawayBurstEvent[] = rawBursts
+      .filter((rb) => !isEphemeralProbeModel(rb.topModel))
+      .map((rb) => {
       const reasons: RunawayTriggerReason[] = [];
       if (rb.spendUsd >= runawayUsdThreshold) reasons.push('hourly_spend');
       if (rb.requestCount >= runawayReqThreshold) reasons.push('hourly_requests');
@@ -1272,12 +1293,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       now,
     });
 
+    const nonProbeBuckets = unified.activeBuckets.filter((b) => !isEphemeralProbeBucket(b));
     const scopedActiveBuckets =
       scopeType === 'team'
-        ? unified.activeBuckets.filter((b) => b.teamId === scopeId)
+        ? nonProbeBuckets.filter((b) => b.teamId === scopeId)
         : scopeType === 'bu'
-          ? unified.activeBuckets.filter((b) => b.buId === scopeId)
-          : unified.activeBuckets;
+          ? nonProbeBuckets.filter((b) => b.buId === scopeId)
+          : nonProbeBuckets;
 
     const buSpend = new Map<
       string,
@@ -1641,12 +1663,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
       now,
     });
 
+    const nonProbeFocusBuckets = unified.activeBuckets.filter((b) => !isEphemeralProbeBucket(b));
     const scopedFocusBuckets =
       scopeType === 'team'
-        ? unified.activeBuckets.filter((b) => b.teamId === scopeId)
+        ? nonProbeFocusBuckets.filter((b) => b.teamId === scopeId)
         : scopeType === 'bu'
-          ? unified.activeBuckets.filter((b) => b.buId === scopeId)
-          : unified.activeBuckets;
+          ? nonProbeFocusBuckets.filter((b) => b.buId === scopeId)
+          : nonProbeFocusBuckets;
 
     const records = buildFocus12RecordsFromBuckets({
       buckets: scopedFocusBuckets,
@@ -1815,12 +1838,13 @@ export function registerFinOpsRoutes(app: FastifyInstance, services: AppServices
           ),
     ]);
 
+    const nonProbeDigestBuckets = unified.activeBuckets.filter((b) => !isEphemeralProbeBucket(b));
     const scopedDigestBuckets =
       scopeType === 'team'
-        ? unified.activeBuckets.filter((b) => b.teamId === scopeId)
+        ? nonProbeDigestBuckets.filter((b) => b.teamId === scopeId)
         : scopeType === 'bu'
-          ? unified.activeBuckets.filter((b) => b.buId === scopeId)
-          : unified.activeBuckets;
+          ? nonProbeDigestBuckets.filter((b) => b.buId === scopeId)
+          : nonProbeDigestBuckets;
 
     const prevKeySet = new Set(previousKeys);
     let mtdSpendUsd = 0;

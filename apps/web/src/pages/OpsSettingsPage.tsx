@@ -39,9 +39,11 @@ import { AntigravityLogo } from '../components/icons/BrandIcons';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { StatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
+import { cn } from '../utils/cn';
 import {
   formatDateTime,
   formatDisplayCurrency,
+  pluralize,
   setActiveDisplayCurrency,
 } from '../utils/format';
 
@@ -68,6 +70,13 @@ const CURRENCY_OPTIONS: Array<{
   { code: 'AUD', label: 'AUD (A$) — Australian Dollar', defaultRate: 1.53 },
 ];
 
+export interface EmbeddedWorkstationState {
+  allowPhase1StaticKeys: boolean;
+  onChangeAllowPhase1StaticKeys: (next: boolean) => void;
+  closeConfirmText: string;
+  onChangeCloseConfirmText: (next: string) => void;
+}
+
 interface OpsSettingsPageProps {
   capabilities?: OpsCapabilities | null;
   isOrgAdmin?: boolean;
@@ -76,11 +85,13 @@ interface OpsSettingsPageProps {
   operatorEmail?: string | null;
   opsSettings?: OpsSettings | null;
   activeSubTab?: SettingsSubTab;
+  embeddedWorkstation?: EmbeddedWorkstationState;
   onSettingsSaved?: (updated: OpsSettings) => void;
   onReloadSettings?: () => Promise<OpsSettings | null> | void;
   onRequestConfirmation?: (req: ImpactConfirmationRequest) => void;
   onOpenOnboarding?: () => void;
   onResetOnboarding?: () => Promise<void> | void;
+  onOpenModels?: () => void;
   onRefreshCapabilities?: () => void;
 }
 
@@ -105,11 +116,13 @@ export function OpsSettingsPage({
   onboardingCompleted = true,
   opsSettings: externalSettings,
   activeSubTab = 'guardrails',
+  embeddedWorkstation,
   onSettingsSaved,
   onReloadSettings,
   onRequestConfirmation,
   onOpenOnboarding,
   onResetOnboarding,
+  onOpenModels,
   onRefreshCapabilities,
 }: OpsSettingsPageProps) {
   const { pushToast } = useToast();
@@ -127,6 +140,9 @@ export function OpsSettingsPage({
   const [modelArmorTemplateId, setModelArmorTemplateId] = useState('');
   const [failClosedOnRedisError, setFailClosedOnRedisError] = useState(true);
   const [autoDowngradeEnabled, setAutoDowngradeEnabled] = useState(true);
+  const [allowManagedVaultApiKeys, setAllowManagedVaultApiKeys] = useState(
+    capabilities?.allowManagedVaultApiKeys ?? true,
+  );
   const [defaultUserMonthlyUsd, setDefaultUserMonthlyUsd] = useState('200');
   const [defaultUserDailyUsd, setDefaultUserDailyUsd] = useState('25');
   const [defaultResetTimezone, setDefaultResetTimezone] = useState('UTC');
@@ -177,11 +193,25 @@ export function OpsSettingsPage({
   const [importError, setImportError] = useState<string | null>(null);
   const importFileInputRef = useRef<HTMLInputElement>(null);
 
+  const effectiveAllowPhase1StaticKeys = embeddedWorkstation
+    ? embeddedWorkstation.allowPhase1StaticKeys
+    : allowPhase1StaticKeys;
+  const setEffectiveAllowPhase1StaticKeys = embeddedWorkstation
+    ? embeddedWorkstation.onChangeAllowPhase1StaticKeys
+    : setAllowPhase1StaticKeys;
+  const effectiveCloseConfirmText = embeddedWorkstation
+    ? embeddedWorkstation.closeConfirmText
+    : closeConfirmText;
+  const setEffectiveCloseConfirmText = embeddedWorkstation
+    ? embeddedWorkstation.onChangeCloseConfirmText
+    : setCloseConfirmText;
+
   const hydrateFromSettings = useCallback((s: OpsSettings) => {
     setModelArmorMode(s.modelArmorMode);
     setModelArmorTemplateId(s.modelArmorTemplateId);
     setFailClosedOnRedisError(s.failClosedOnRedisError);
     setAutoDowngradeEnabled(s.autoDowngradeEnabled);
+    setAllowManagedVaultApiKeys(s.allowManagedVaultApiKeys ?? true);
     setAllowPhase1StaticKeys(s.allowPhase1StaticKeys ?? true);
     setDefaultUserMonthlyUsd(String(s.defaultUserMonthlyUsdLimit ?? 200));
     setDefaultUserDailyUsd(
@@ -301,18 +331,18 @@ export function OpsSettingsPage({
 
   function handlePhase1Toggle(nextChecked: boolean) {
     if (readOnly) return;
-    if (nextChecked && !allowPhase1StaticKeys) {
+    if (nextChecked && !effectiveAllowPhase1StaticKeys) {
       requestConfirm({
         title: 'Open Phase 1 Static Virtual Keys?',
         description:
           'Developers will be allowed to mint static virtual keys from My Workspace. Keep Phase 1 disabled for hardened mTLS / Zero-Exposure Broker production.',
         confirmLabel: 'Open Phase 1 Keys',
         tone: 'alert',
-        onConfirm: () => setAllowPhase1StaticKeys(true),
+        onConfirm: () => setEffectiveAllowPhase1StaticKeys(true),
       });
       return;
     }
-    setAllowPhase1StaticKeys(nextChecked);
+    setEffectiveAllowPhase1StaticKeys(nextChecked);
   }
 
   async function handleSave(e: React.FormEvent) {
@@ -322,9 +352,9 @@ export function OpsSettingsPage({
     if (activeSubTab === 'workstation') {
       const closingPhase1WithoutMtls =
         (settings.allowPhase1StaticKeys ?? true) &&
-        !allowPhase1StaticKeys &&
+        !effectiveAllowPhase1StaticKeys &&
         capabilities?.mtlsEnabled === false;
-      if (closingPhase1WithoutMtls && closeConfirmText.trim().toUpperCase() !== 'CLOSE') {
+      if (closingPhase1WithoutMtls && effectiveCloseConfirmText.trim().toUpperCase() !== 'CLOSE') {
         pushToast({
           variant: 'warning',
           title: 'Type CLOSE to confirm',
@@ -342,10 +372,10 @@ export function OpsSettingsPage({
 
       if (activeSubTab === 'workstation') {
         updated = await updateOpsSettings({
-          allowPhase1StaticKeys,
+          allowPhase1StaticKeys: effectiveAllowPhase1StaticKeys,
           expectedUpdatedAt,
         });
-        setCloseConfirmText('');
+        setEffectiveCloseConfirmText('');
       } else if (activeSubTab === 'telemetry') {
         const recipients = alertEmailsRaw
           .split(/[,\n]+/)
@@ -404,6 +434,7 @@ export function OpsSettingsPage({
           modelArmorTemplateId: modelArmorTemplateId.trim(),
           failClosedOnRedisError,
           autoDowngradeEnabled,
+          allowManagedVaultApiKeys,
           defaultUserMonthlyUsdLimit:
             Number.isFinite(parsedDefaultMonthly) && parsedDefaultMonthly >= 0
               ? parsedDefaultMonthly
@@ -482,10 +513,10 @@ export function OpsSettingsPage({
     setRevokingPhase1(true);
     try {
       const res = await revokePhase1Keys({ disablePhase1: true });
-      setAllowPhase1StaticKeys(res.allowPhase1StaticKeys);
+      setEffectiveAllowPhase1StaticKeys(res.allowPhase1StaticKeys);
       setActivePhase1Count(0);
       setConfirmRevokePhase1(false);
-      setCloseConfirmText('');
+      setEffectiveCloseConfirmText('');
       if (onReloadSettings) {
         await onReloadSettings();
       } else {
@@ -495,7 +526,7 @@ export function OpsSettingsPage({
       pushToast({
         variant: 'success',
         title: 'Phase 1 static keys closed',
-        description: `Revoked ${res.revokedCount} active Phase 1 key(s) and locked Gateway to enterprise workstation authentication.`,
+        description: `Revoked ${pluralize(res.revokedCount, 'active Phase 1 key')} and locked Gateway to enterprise workstation authentication.`,
       });
     } catch (err) {
       pushToast({
@@ -688,7 +719,7 @@ export function OpsSettingsPage({
   const isDirty = Boolean(
     settings &&
       (activeSubTab === 'workstation'
-        ? allowPhase1StaticKeys !== (settings.allowPhase1StaticKeys ?? true)
+        ? effectiveAllowPhase1StaticKeys !== (settings.allowPhase1StaticKeys ?? true)
         : activeSubTab === 'telemetry'
           ? seatBenchmarkUsd !== String(settings.seatBenchmarkUsdPerUser ?? 30) ||
             cacheTargetPct !== String(settings.cacheTargetPct ?? 70) ||
@@ -704,6 +735,7 @@ export function OpsSettingsPage({
             modelArmorTemplateId.trim() !== settings.modelArmorTemplateId ||
             failClosedOnRedisError !== settings.failClosedOnRedisError ||
             autoDowngradeEnabled !== settings.autoDowngradeEnabled ||
+            allowManagedVaultApiKeys !== (settings.allowManagedVaultApiKeys ?? true) ||
             defaultUserMonthlyUsd !== String(settings.defaultUserMonthlyUsdLimit ?? 200) ||
             defaultUserDailyUsd !==
               (settings.defaultUserDailyUsdLimit !== null &&
@@ -724,60 +756,280 @@ export function OpsSettingsPage({
   --use-partitioned-tables \\
   --log-filter='protoPayload.serviceName="aiplatform.googleapis.com" AND protoPayload.methodName:("GenerateContent" OR "RawPredict") AND NOT protoPayload.authenticationInfo.principalEmail:"agy-gateway-sa"'`;
 
+  const workstationSection = (
+    <section
+      data-testid="ops-workstation-auth-policy"
+      className="ledger-surface space-y-4 p-5"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <Lock className="h-4 w-4 text-accent" />
+            <h2 className="text-[14.5px] font-semibold text-ink-primary">
+              Phase 1 Static Keys &amp; mTLS Posture
+            </h2>
+          </div>
+          <p className="mt-0.5 text-xs text-ink-secondary">
+            Keep Phase 1 static keys open strictly for pilot testing, then close them before
+            production rollout with Zero-Exposure Broker or corporate mTLS certificates.
+          </p>
+        </div>
+        <StatusTag
+          label={effectiveAllowPhase1StaticKeys ? 'PHASE 1 · TESTING OPEN' : 'PRODUCTION HARDENED'}
+          tone={effectiveAllowPhase1StaticKeys ? 'alert' : 'healthy'}
+          mono
+        />
+      </div>
+
+      <div className="space-y-3">
+        <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-paper p-3.5">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold text-ink-primary">
+                Allow Phase 1 Static Virtual Keys
+              </span>
+              <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
+                Testing / POC Only
+              </span>
+            </div>
+            <p className="text-[11.5px] leading-relaxed text-ink-secondary">
+              When OFF, developers cannot mint static keys in My Workspace and live Phase 1 keys
+              are blocked at the Gateway. Zero-Exposure DPoP broker and mTLS certificates remain
+              unaffected.
+            </p>
+          </div>
+          <button
+            type="button"
+            id="ops-allow-phase1-toggle"
+            data-testid="ops-allow-phase1-toggle"
+            role="switch"
+            aria-checked={effectiveAllowPhase1StaticKeys}
+            aria-label="Allow Phase 1 Static Virtual Keys"
+            disabled={readOnly}
+            onClick={() => handlePhase1Toggle(!effectiveAllowPhase1StaticKeys)}
+            className={cn(
+              'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
+              effectiveAllowPhase1StaticKeys
+                ? 'border-plot bg-plot'
+                : 'border-border-strong bg-well',
+            )}
+          >
+            <span
+              className={cn(
+                'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                effectiveAllowPhase1StaticKeys ? 'translate-x-4.5' : 'translate-x-0.5',
+              )}
+            />
+          </button>
+        </div>
+
+        {!readOnly &&
+        needsMtlsCloseGate &&
+        ((!effectiveAllowPhase1StaticKeys && (settings.allowPhase1StaticKeys ?? true)) ||
+          confirmRevokePhase1) ? (
+          <div
+            role="alert"
+            data-testid="ops-phase1-mtls-gate"
+            className="space-y-2 rounded-lg border border-status-alert-border bg-status-alert-bg/60 p-3.5 text-xs text-status-alert"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div>
+                <p className="font-semibold">
+                  mTLS workstation proxy is not enabled on this deployment yet
+                </p>
+                <p className="mt-0.5 text-ink-secondary">
+                  Ensure Zero-Exposure Broker devices are enrolled or mTLS is enabled before
+                  closing Phase 1 keys. Type{' '}
+                  <code className="font-mono-tabular font-semibold text-ink-primary">CLOSE</code>{' '}
+                  below to confirm.
+                </p>
+              </div>
+            </div>
+            <label htmlFor="ops-phase1-close-confirm" className="sr-only">
+              Type CLOSE to confirm disabling Phase 1 static virtual keys
+            </label>
+            <input
+              id="ops-phase1-close-confirm"
+              type="text"
+              aria-label="Type CLOSE to confirm disabling Phase 1 static virtual keys"
+              placeholder="Type CLOSE to confirm"
+              value={effectiveCloseConfirmText}
+              onChange={(e) => setEffectiveCloseConfirmText(e.target.value)}
+              className="ledger-input max-w-[220px] font-mono-tabular text-xs"
+            />
+          </div>
+        ) : null}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface p-3.5 text-xs">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <KeyRound className="h-3.5 w-3.5 text-mid" />
+              <span className="font-medium text-ink-primary">
+                Active Phase 1 Static Keys:{' '}
+                <span className="font-mono-tabular font-semibold">{activePhase1Count}</span>
+              </span>
+            </div>
+            <div className="flex items-center gap-2 text-[11px] text-ink-muted">
+              <ShieldCheck className="h-3.5 w-3.5 text-mid" />
+              <span>
+                mTLS Proxy Posture:{' '}
+                <span className="font-mono-tabular font-medium text-ink-secondary">
+                  {capabilities?.mtlsEnabled
+                    ? 'Enabled (ALB TrustConfig)'
+                    : 'Not Enabled (Use Zero-Exposure Broker)'}
+                </span>
+              </span>
+            </div>
+          </div>
+
+          {!readOnly ? (
+            !confirmRevokePhase1 ? (
+              <button
+                type="button"
+                id="btn-revoke-phase1-keys"
+                data-testid="btn-revoke-phase1-keys"
+                disabled={
+                  revokingPhase1 || (!effectiveAllowPhase1StaticKeys && activePhase1Count === 0)
+                }
+                onClick={() => setConfirmRevokePhase1(true)}
+                className="ledger-btn-secondary px-3 py-1.5 text-xs text-status-blocked hover:border-status-blocked-border hover:bg-status-blocked-bg disabled:opacity-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Close Phase 1 &amp; Revoke Keys
+              </button>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={revokingPhase1}
+                  onClick={() => {
+                    setConfirmRevokePhase1(false);
+                    setEffectiveCloseConfirmText('');
+                  }}
+                  className="ledger-btn-secondary px-2.5 py-1.5 text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  id="btn-confirm-revoke-phase1"
+                  data-testid="btn-confirm-revoke-phase1"
+                  disabled={
+                    revokingPhase1 ||
+                    (needsMtlsCloseGate &&
+                      effectiveCloseConfirmText.trim().toUpperCase() !== 'CLOSE')
+                  }
+                  onClick={() => void handleRevokeAllPhase1Keys()}
+                  className="rounded-lg bg-status-blocked px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                >
+                  {revokingPhase1 ? 'Revoking…' : 'Confirm Revoke All'}
+                </button>
+              </div>
+            )
+          ) : null}
+        </div>
+      </div>
+    </section>
+  );
+
+  if (activeSubTab === 'workstation' && embeddedWorkstation) {
+    return (
+      <div className="space-y-5" data-testid="ops-settings-page">
+        {workstationSection}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5" data-testid="ops-settings-page">
       {showWizardCard && activeSubTab === 'guardrails' ? (
-        <section
-          data-testid="ops-setup-wizard-card"
-          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/40 p-4"
-        >
-          <div className="flex items-start gap-3">
-            <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-accent-border bg-surface text-accent">
-              <Sparkles className="h-4 w-4" />
-            </span>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-[14px] font-semibold text-ink-primary">
-                  First-Time Setup Wizard
-                </h2>
-                <StatusTag
-                  label={onboardingCompleted ? 'COMPLETED' : 'INCOMPLETE'}
-                  tone={onboardingCompleted ? 'healthy' : 'alert'}
-                  mono
-                />
-              </div>
-              <p className="mt-0.5 text-xs text-ink-secondary">
-                Re-open the 4-step guided onboarding flow anytime to verify OIDC discovery, edit
-                IdP group role mappings, tune starter budget caps, or link BigQuery Cloud Billing.
-              </p>
+        onboardingCompleted ? (
+          <section
+            data-testid="ops-setup-wizard-card"
+            className="ledger-surface flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-plot" strokeWidth={1.75} />
+              <span className="text-xs font-medium text-ink-primary">
+                First-Time Setup:{' '}
+                <span className="font-semibold text-status-healthy">Completed</span>
+              </span>
             </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              id="btn-ops-open-wizard"
-              data-testid="btn-ops-open-wizard"
-              onClick={() => onOpenOnboarding?.()}
-              className="ledger-btn-primary text-xs"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              Open Setup Wizard
-            </button>
-            {onResetOnboarding ? (
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                id="btn-ops-reset-wizard"
-                data-testid="btn-ops-reset-wizard"
-                disabled={resettingWizard}
-                onClick={() => void handleResetWizardClick()}
-                className="ledger-btn-secondary text-xs"
+                id="btn-ops-open-wizard"
+                data-testid="btn-ops-open-wizard"
+                onClick={() => onOpenOnboarding?.()}
+                className="ledger-btn-secondary h-7 px-2.5 text-xs"
               >
-                <RotateCcw className={`h-3.5 w-3.5 ${resettingWizard ? 'animate-spin' : ''}`} />
-                {resettingWizard ? 'Resetting…' : 'Reset & Restart'}
+                Open Setup Wizard
               </button>
-            ) : null}
-          </div>
-        </section>
+              {onResetOnboarding ? (
+                <button
+                  type="button"
+                  id="btn-ops-reset-wizard"
+                  data-testid="btn-ops-reset-wizard"
+                  disabled={resettingWizard}
+                  onClick={() => void handleResetWizardClick()}
+                  className="ledger-btn-secondary h-7 px-2.5 text-xs"
+                >
+                  <RotateCcw className={`h-3 w-3 ${resettingWizard ? 'animate-spin' : ''}`} />
+                  {resettingWizard ? 'Resetting…' : 'Reset'}
+                </button>
+              ) : null}
+            </div>
+          </section>
+        ) : (
+          <section
+            data-testid="ops-setup-wizard-card"
+            className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/40 p-4"
+          >
+            <div className="flex items-start gap-3">
+              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-accent-border bg-surface text-accent">
+                <Sparkles className="h-4 w-4" />
+              </span>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-[14px] font-semibold text-ink-primary">
+                    First-Time Setup Wizard
+                  </h2>
+                  <StatusTag label="INCOMPLETE" tone="alert" mono />
+                </div>
+                <p className="mt-0.5 text-xs text-ink-secondary">
+                  Re-open the 4-step guided onboarding flow anytime to verify OIDC discovery, edit
+                  IdP group role mappings, tune starter budget caps, or link BigQuery Cloud Billing.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                id="btn-ops-open-wizard"
+                data-testid="btn-ops-open-wizard"
+                onClick={() => onOpenOnboarding?.()}
+                className="ledger-btn-primary text-xs"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Open Setup Wizard
+              </button>
+              {onResetOnboarding ? (
+                <button
+                  type="button"
+                  id="btn-ops-reset-wizard"
+                  data-testid="btn-ops-reset-wizard"
+                  disabled={resettingWizard}
+                  onClick={() => void handleResetWizardClick()}
+                  className="ledger-btn-secondary text-xs"
+                >
+                  <RotateCcw className={`h-3.5 w-3.5 ${resettingWizard ? 'animate-spin' : ''}`} />
+                  {resettingWizard ? 'Resetting…' : 'Reset & Restart'}
+                </button>
+              ) : null}
+            </div>
+          </section>
+        )
       ) : null}
 
       <form onSubmit={handleSave} className="space-y-5">
@@ -829,6 +1081,8 @@ export function OpsSettingsPage({
                       type="button"
                       id={`armor-mode-${opt.id}`}
                       data-testid={`armor-mode-${opt.id}`}
+                      role="radio"
+                      aria-checked={selected}
                       disabled={readOnly}
                       onClick={() => handleModelArmorSelect(opt.id)}
                       className={`rounded-lg border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
@@ -888,9 +1142,10 @@ export function OpsSettingsPage({
                     data-testid="toggle-fail-closed"
                     role="switch"
                     aria-checked={failClosedOnRedisError}
+                    aria-label="Fail-Closed on Redis Outage"
                     disabled={readOnly}
                     onClick={() => setFailClosedOnRedisError((v) => !v)}
-                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 ${
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50 ${
                       failClosedOnRedisError
                         ? 'border-accent bg-accent'
                         : 'border-border-strong bg-surface-subtle'
@@ -920,9 +1175,10 @@ export function OpsSettingsPage({
                     data-testid="toggle-auto-downgrade"
                     role="switch"
                     aria-checked={autoDowngradeEnabled}
+                    aria-label="Enable 90% Auto-Downgrade to Gemini 4 Hydrogen"
                     disabled={readOnly}
                     onClick={() => setAutoDowngradeEnabled((v) => !v)}
-                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 ${
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50 ${
                       autoDowngradeEnabled
                         ? 'border-accent bg-accent'
                         : 'border-border-strong bg-surface-subtle'
@@ -935,6 +1191,94 @@ export function OpsSettingsPage({
                     />
                   </button>
                 </div>
+              </div>
+            </section>
+
+            {/* External Model Credential Vault Policy */}
+            <section
+              data-testid="ops-external-vault-policy-card"
+              className="ledger-surface space-y-4 p-5"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-plot" strokeWidth={1.75} />
+                    <h2 className="text-[14.5px] font-semibold text-ink-primary">
+                      External Model Credential Vault Policy
+                    </h2>
+                  </div>
+                  <p className="mt-0.5 text-xs text-ink-secondary">
+                    Control how third-party external model API keys are stored. Keyless GCP Vertex
+                    AI ADC models are unaffected.
+                  </p>
+                </div>
+                <StatusTag
+                  label={
+                    allowManagedVaultApiKeys ? 'SECRET MANAGER + VAULT' : 'SECRET MANAGER ONLY'
+                  }
+                  tone={allowManagedVaultApiKeys ? 'cobalt' : 'healthy'}
+                  mono
+                />
+              </div>
+
+              <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-paper p-3.5">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Lock className="h-3.5 w-3.5 text-mid" strokeWidth={1.75} />
+                    <p className="text-xs font-semibold text-ink-primary">
+                      Allow Managed Encrypted Vault for External Model API Keys
+                    </p>
+                  </div>
+                  <p className="text-[11.5px] leading-relaxed text-ink-secondary">
+                    When <strong className="font-semibold text-ink-primary">OFF</strong>, strictly
+                    enforces GCP Secret Manager references (
+                    <code className="font-mono-tabular text-ink-primary">agy-ext-*</code>) only and
+                    blocks direct API key uploads or{' '}
+                    <code className="font-mono-tabular text-ink-primary">LITELLM_SALT_KEY</code>{' '}
+                    encrypted vault entries. Control Plane PostgreSQL never stores plaintext API
+                    keys in either mode.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  id="toggle-allow-managed-vault-api-keys"
+                  data-testid="toggle-allow-managed-vault-api-keys"
+                  role="switch"
+                  aria-checked={allowManagedVaultApiKeys}
+                  aria-label="Allow Managed Encrypted Vault for External Model API Keys"
+                  disabled={readOnly}
+                  onClick={() => setAllowManagedVaultApiKeys((v) => !v)}
+                  className={cn(
+                    'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
+                    allowManagedVaultApiKeys
+                      ? 'border-plot bg-plot'
+                      : 'border-border-strong bg-well',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                      allowManagedVaultApiKeys ? 'translate-x-4.5' : 'translate-x-0.5',
+                    )}
+                  />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-muted">
+                <span>
+                  {allowManagedVaultApiKeys
+                    ? 'Both agy-ext-* Secret Manager references and LiteLLM Encrypted Vault keys are permitted.'
+                    : 'Strict mode active: only keyless Vertex AI ADC and agy-ext-* Secret Manager references are allowed.'}
+                </span>
+                {onOpenModels ? (
+                  <button
+                    type="button"
+                    onClick={onOpenModels}
+                    className="font-medium text-plot hover:text-blue-5"
+                  >
+                    Open Models &amp; Credential Vault →
+                  </button>
+                ) : null}
               </div>
             </section>
 
@@ -1115,166 +1459,7 @@ export function OpsSettingsPage({
         {/* ================================================================ */}
         {/* SUB-TAB 2: WORKSTATION ACCESS (Phase 1 Kill-Switch & mTLS)       */}
         {/* ================================================================ */}
-        {activeSubTab === 'workstation' ? (
-          <section
-            data-testid="ops-workstation-auth-policy"
-            className="ledger-surface space-y-4 p-5"
-          >
-            <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <Lock className="h-4 w-4 text-accent" />
-                  <h2 className="text-[14.5px] font-semibold text-ink-primary">
-                    Phase 1 Static Keys &amp; mTLS Posture
-                  </h2>
-                </div>
-                <p className="mt-0.5 text-xs text-ink-secondary">
-                  Keep Phase 1 static keys open strictly for pilot testing, then close them before
-                  production rollout with Zero-Exposure Broker or corporate mTLS certificates.
-                </p>
-              </div>
-              <StatusTag
-                label={allowPhase1StaticKeys ? 'PHASE 1 · TESTING OPEN' : 'PRODUCTION HARDENED'}
-                tone={allowPhase1StaticKeys ? 'alert' : 'healthy'}
-                mono
-              />
-            </div>
-
-            <div className="space-y-3">
-              <label
-                htmlFor="ops-allow-phase1-toggle"
-                className="flex cursor-pointer items-start justify-between gap-4 rounded-lg border border-border bg-paper p-3.5"
-              >
-                <div className="space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-ink-primary">
-                      Allow Phase 1 Static Virtual Keys
-                    </span>
-                    <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
-                      Testing / POC Only
-                    </span>
-                  </div>
-                  <p className="text-[11.5px] leading-relaxed text-ink-secondary">
-                    When OFF, developers cannot mint static keys in My Workspace and live Phase 1
-                    keys are blocked at the Gateway. Zero-Exposure DPoP broker and mTLS certificates
-                    remain unaffected.
-                  </p>
-                </div>
-                <input
-                  id="ops-allow-phase1-toggle"
-                  data-testid="ops-allow-phase1-toggle"
-                  type="checkbox"
-                  disabled={readOnly}
-                  checked={allowPhase1StaticKeys}
-                  onChange={(e) => handlePhase1Toggle(e.target.checked)}
-                  className="mt-1 h-4 w-4 shrink-0 rounded border-border accent-blue-5 disabled:opacity-50"
-                />
-              </label>
-
-              {!readOnly &&
-              needsMtlsCloseGate &&
-              ((!allowPhase1StaticKeys && (settings.allowPhase1StaticKeys ?? true)) ||
-                confirmRevokePhase1) ? (
-                <div
-                  role="alert"
-                  data-testid="ops-phase1-mtls-gate"
-                  className="space-y-2 rounded-lg border border-status-alert-border bg-status-alert-bg/60 p-3.5 text-xs text-status-alert"
-                >
-                  <div className="flex items-start gap-2">
-                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <div>
-                      <p className="font-semibold">
-                        mTLS workstation proxy is not enabled on this deployment yet
-                      </p>
-                      <p className="mt-0.5 text-ink-secondary">
-                        Ensure Zero-Exposure Broker devices are enrolled or mTLS is enabled before
-                        closing Phase 1 keys. Type{' '}
-                        <code className="font-mono-tabular font-semibold text-ink-primary">
-                          CLOSE
-                        </code>{' '}
-                        below to confirm.
-                      </p>
-                    </div>
-                  </div>
-                  <input
-                    id="ops-phase1-close-confirm"
-                    type="text"
-                    placeholder="Type CLOSE to confirm"
-                    value={closeConfirmText}
-                    onChange={(e) => setCloseConfirmText(e.target.value)}
-                    className="ledger-input max-w-[220px] font-mono-tabular text-xs"
-                  />
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface p-3.5 text-xs">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-2">
-                    <KeyRound className="h-3.5 w-3.5 text-mid" />
-                    <span className="font-medium text-ink-primary">
-                      Active Phase 1 Static Keys:{' '}
-                      <span className="font-mono-tabular font-semibold">{activePhase1Count}</span>
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 text-[11px] text-ink-muted">
-                    <ShieldCheck className="h-3.5 w-3.5 text-mid" />
-                    <span>
-                      mTLS Proxy Posture:{' '}
-                      <span className="font-mono-tabular font-medium text-ink-secondary">
-                        {capabilities?.mtlsEnabled
-                          ? 'Enabled (ALB TrustConfig)'
-                          : 'Not Enabled (Use Zero-Exposure Broker)'}
-                      </span>
-                    </span>
-                  </div>
-                </div>
-
-                {!readOnly ? (
-                  !confirmRevokePhase1 ? (
-                    <button
-                      type="button"
-                      id="btn-revoke-phase1-keys"
-                      data-testid="btn-revoke-phase1-keys"
-                      disabled={revokingPhase1 || (!allowPhase1StaticKeys && activePhase1Count === 0)}
-                      onClick={() => setConfirmRevokePhase1(true)}
-                      className="ledger-btn-secondary px-3 py-1.5 text-xs text-status-blocked hover:border-status-blocked-border hover:bg-status-blocked-bg disabled:opacity-50"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Close Phase 1 &amp; Revoke Keys
-                    </button>
-                  ) : (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={revokingPhase1}
-                        onClick={() => {
-                          setConfirmRevokePhase1(false);
-                          setCloseConfirmText('');
-                        }}
-                        className="ledger-btn-secondary px-2.5 py-1.5 text-xs"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        id="btn-confirm-revoke-phase1"
-                        data-testid="btn-confirm-revoke-phase1"
-                        disabled={
-                          revokingPhase1 ||
-                          (needsMtlsCloseGate && closeConfirmText.trim().toUpperCase() !== 'CLOSE')
-                        }
-                        onClick={() => void handleRevokeAllPhase1Keys()}
-                        className="rounded-lg bg-status-blocked px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
-                      >
-                        {revokingPhase1 ? 'Revoking…' : 'Confirm Revoke All'}
-                      </button>
-                    </div>
-                  )
-                ) : null}
-              </div>
-            </div>
-          </section>
-        ) : null}
+        {activeSubTab === 'workstation' ? workstationSection : null}
 
         {/* ================================================================ */}
         {/* SUB-TAB 4: TELEMETRY & ALERTS                                    */}
@@ -1756,6 +1941,7 @@ export function OpsSettingsPage({
                   ref={importFileInputRef}
                   id="input-import-tenant-config"
                   data-testid="input-import-tenant-config"
+                  aria-label="Import tenant configuration JSON"
                   type="file"
                   accept=".json,application/json"
                   onChange={(e) => void handleImportFileSelected(e)}

@@ -19,6 +19,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Cloud,
   Edit3,
@@ -71,6 +72,7 @@ import {
   formatProviderLabel,
   formatTierLabel,
   formatTokens,
+  pluralize,
 } from '../utils/format';
 
 type ProviderFilter = 'all' | ModelProvider;
@@ -181,6 +183,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
   const [syncingModelId, setSyncingModelId] = useState<string | null>(null);
   const [syncingAllDrift, setSyncingAllDrift] = useState(false);
   const [promotingModelId, setPromotingModelId] = useState<string | null>(null);
+  const [showReadinessDetails, setShowReadinessDetails] = useState(false);
 
   // Guided Model Onboarding Wizard modal state
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -322,7 +325,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
     () =>
       models.filter(
         (m) =>
-          (m.enabled || Boolean(m.litellmModelId)) &&
+          m.enabled &&
           m.routeSyncStatus === 'drift_missing_in_gateway',
       ),
     [models],
@@ -499,7 +502,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
     if (failedCount === 0) {
       pushToast({
         variant: 'success',
-        title: `Synced ${syncedCount} drifted route${syncedCount === 1 ? '' : 's'}`,
+        title: `Synced ${pluralize(syncedCount, 'drifted route')}`,
         description: 'All drifted models are now registered live in LiteLLM OSS Gateway.',
       });
     } else {
@@ -821,7 +824,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
             <span className="text-border-strong">·</span>
             <span className="font-mono-tabular text-xs font-medium text-mid">
               {canViewCredentials
-                ? `${externalCredentials.length} external credential${externalCredentials.length === 1 ? '' : 's'}`
+                ? pluralize(externalCredentials.length, 'external credential')
                 : 'Org Admin vault'}
             </span>
           </div>
@@ -878,7 +881,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
               )}
               <span className="truncate text-sm font-semibold text-ink">
                 {routerReadinessState === 'drift'
-                  ? `${driftedActiveModels.length} route${driftedActiveModels.length === 1 ? '' : 's'} missing in Gateway`
+                  ? `${pluralize(driftedActiveModels.length, 'route')} missing in Gateway`
                   : routerReadinessState === 'degraded'
                     ? failingOrWarnCheck?.label ?? 'Pre-flight check degraded'
                     : readiness?.gatewayStoreModelInDb
@@ -905,25 +908,138 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
             ) : null}
           </div>
 
-          <p className="mt-1.5 truncate text-[11.5px] text-muted">
-            {routerReadinessState === 'drift'
-              ? 'Use Sync Route on drifted rows (or Sync Drift above) to re-register without redeploy.'
-              : routerReadinessState === 'degraded'
-                ? failingOrWarnCheck?.detail ??
-                  'One or more gateway or ADC readiness checks reported a warning.'
-                : readiness
-                  ? `Model Armor: ${readiness.activeModelArmorMode} · Redis agy:model:* (15s TTL)`
-                  : 'Pricing, toggles & 90% fallbacks propagate via agy:model:* (15s TTL)'}
-          </p>
+          <div className="mt-1.5 flex items-center justify-between gap-2 text-[11.5px] text-muted">
+            <span className="truncate">
+              {routerReadinessState === 'drift'
+                ? 'Use Sync Route on drifted rows (or Sync Drift above) to re-register without redeploy.'
+                : routerReadinessState === 'degraded'
+                  ? failingOrWarnCheck?.detail ??
+                    'One or more gateway or ADC readiness checks reported a warning.'
+                  : readiness
+                    ? `Model Armor: ${readiness.activeModelArmorMode} · Redis agy:model:* (15s TTL)`
+                    : 'Pricing, toggles & 90% fallbacks propagate via agy:model:* (15s TTL)'}
+            </span>
+            {readiness && readiness.checks.length > 0 ? (
+              <button
+                type="button"
+                id="btn-toggle-readiness-checks"
+                data-testid="btn-toggle-readiness-checks"
+                aria-expanded={showReadinessDetails}
+                aria-controls="models-readiness-checks-panel"
+                onClick={() => setShowReadinessDetails((prev) => !prev)}
+                className="inline-flex shrink-0 items-center gap-1 font-medium text-plot hover:text-blue-5"
+              >
+                <span>
+                  {showReadinessDetails
+                    ? 'Hide checks'
+                    : `View ${pluralize(readiness.checks.length, 'check')}`}
+                </span>
+                <ChevronDown
+                  className={cn(
+                    'h-3 w-3 transition-transform',
+                    showReadinessDetails && 'rotate-180',
+                  )}
+                  strokeWidth={2}
+                />
+              </button>
+            ) : null}
+          </div>
         </div>
       </section>
+
+      {/* Expandable 5-Check Live Prerequisite Readiness Strip */}
+      {showReadinessDetails && readiness && readiness.checks.length > 0 ? (
+        <section
+          id="models-readiness-checks-panel"
+          data-testid="models-readiness-checks-panel"
+          aria-label="Live prerequisite readiness checks"
+          className="ledger-surface p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
+                Live Prerequisite Readiness
+              </span>
+              <StatusTag
+                label={`${readiness.checks.filter((c) => c.status === 'pass').length}/${readiness.checks.length} PASSED`}
+                tone={
+                  readiness.overallStatus === 'blocked'
+                    ? 'blocked'
+                    : readiness.overallStatus === 'degraded'
+                      ? 'alert'
+                      : 'healthy'
+                }
+                mono
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                aria-label="Re-check prerequisite readiness"
+                disabled={refreshing}
+                onClick={() => void loadCatalogWorkspace(true)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-mid transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
+              >
+                <RefreshCw className={cn('h-3 w-3', refreshing && 'animate-spin')} strokeWidth={1.75} />
+                Re-check
+              </button>
+              <button
+                type="button"
+                aria-label="Hide prerequisite readiness checks"
+                onClick={() => setShowReadinessDetails(false)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+              >
+                Hide
+              </button>
+            </div>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+            {readiness.checks.map((chk) => (
+              <div
+                key={chk.id}
+                data-testid={`models-readiness-check-${chk.id}`}
+                title={chk.remediation ? `${chk.detail} — ${chk.remediation}` : chk.detail}
+                className={cn(
+                  'rounded-lg border px-3 py-2.5 text-xs',
+                  chk.status === 'fail'
+                    ? 'border-status-blocked-border bg-status-blocked-bg/35'
+                    : chk.status === 'warn'
+                      ? 'border-status-alert-border bg-status-alert-bg/35'
+                      : 'border-line bg-paper/75',
+                )}
+              >
+                <div className="flex items-start justify-between gap-1.5">
+                  <div className="flex min-w-0 items-start gap-1.5">
+                    {renderCheckIcon(chk.status)}
+                    <span className="truncate font-semibold text-ink">{chk.label}</span>
+                  </div>
+                  {typeof chk.latencyMs === 'number' ? (
+                    <span className="shrink-0 font-mono-tabular text-[10.5px] text-muted">
+                      {formatLatency(chk.latencyMs)}
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-mid">
+                  {chk.detail}
+                </p>
+                {chk.remediation && chk.status !== 'pass' ? (
+                  <p className="mt-1 line-clamp-2 text-[10.5px] font-medium text-status-alert">
+                    {chk.remediation}
+                  </p>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {/* Clean 2-Tab Sub-Switcher: Model Catalog | Provider Credentials */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
           role="tablist"
           aria-label="Models workspace views"
-          className="inline-flex rounded-lg border border-line bg-well/80 p-0.5 text-[12.5px]"
+          className="inline-flex max-w-full flex-nowrap overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well/80 p-0.5 text-[12.5px]"
         >
           <button
             type="button"
@@ -1040,20 +1156,21 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         /* TAB 1: MODEL CATALOG */
         <div className="space-y-4">
           {/* Dynamic Provider Filter Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center justify-between gap-3">
             <div
               role="group"
               aria-label="Filter by provider"
-              className="inline-flex flex-wrap rounded-lg border border-line bg-well/70 p-0.5"
+              className="inline-flex max-w-full flex-nowrap items-center overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well/70 p-0.5"
             >
               {availableProviderFilters.map((p) => (
                 <button
                   key={p}
                   type="button"
                   id={`models-filter-${p}`}
+                  aria-pressed={providerFilter === p}
                   onClick={() => setProviderFilter(p)}
                   className={cn(
-                    'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                    'shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
                     providerFilter === p
                       ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                       : 'text-mid hover:text-ink',
@@ -1158,19 +1275,22 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
               />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[1060px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[860px] border-collapse text-left text-xs">
                   <thead>
                     <tr>
-                      <th className="ledger-th">Model &amp; Routing Status</th>
-                      <th className="ledger-th">Provider / Boundary</th>
-                      <th className="ledger-th text-center">Enabled</th>
-                      <th className="ledger-th text-right">Input / 1M</th>
-                      <th className="ledger-th text-right">Output / 1M</th>
-                      <th className="ledger-th text-right">Cached / 1M</th>
-                      <th className="ledger-th text-right">Long Ctx</th>
-                      <th className="ledger-th">90% Downgrade</th>
+                      <th className="ledger-th px-3">Model &amp; Routing Status</th>
+                      <th className="ledger-th px-3">Provider / Boundary</th>
+                      <th className="ledger-th px-3 text-center">Enabled</th>
+                      <th
+                        className="ledger-th px-3 text-right"
+                        title="Input / Output (and Cached) USD per 1M tokens"
+                      >
+                        Pricing (/1M)
+                      </th>
+                      <th className="ledger-th px-3 text-right">Long Ctx</th>
+                      <th className="ledger-th px-3">90% Downgrade</th>
                       {canManageModels ? (
-                        <th className="ledger-th text-right">Actions</th>
+                        <th className="ledger-th px-3 text-right">Actions</th>
                       ) : null}
                     </tr>
                   </thead>
@@ -1186,7 +1306,14 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                         lifecycle !== 'draft' &&
                         (m.routeSyncStatus === 'drift_missing_in_gateway' ||
                           m.servedByGateway === false);
-                      const isTrueDrift = isMissingInGateway && (m.enabled || Boolean(m.litellmModelId));
+                      const needsRouteSync =
+                        m.enabled &&
+                        lifecycle !== 'draft' &&
+                        !isRouted &&
+                        m.routeSyncStatus !== 'synced' &&
+                        m.routeSyncStatus !== 'config_yaml' &&
+                        (isMissingInGateway || m.routeSyncStatus === 'draft_not_routed');
+                      const isTrueDrift = m.enabled && isMissingInGateway;
                       const canPromote =
                         canManageModels && (lifecycle === 'draft' || lifecycle === 'pilot');
 
@@ -1199,9 +1326,9 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                             !m.enabled && 'opacity-70',
                           )}
                         >
-                          <td className="px-3.5 py-3">
-                            <div className="flex items-start gap-2.5">
-                              <div className="mt-0.5">
+                          <td className="px-3 py-3">
+                            <div className="flex items-start gap-2">
+                              <div className="mt-0.5 shrink-0">
                                 <ModelVendorIcon
                                   modelId={m.modelId}
                                   provider={m.provider}
@@ -1218,7 +1345,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                                     <span
                                       title={
                                         m.pilotTeamIds && m.pilotTeamIds.length > 0
-                                          ? `Pilot restricted to ${m.pilotTeamIds.length} team(s)`
+                                          ? `Pilot restricted to ${pluralize(m.pilotTeamIds.length, 'team')}`
                                           : 'Pilot rollout stage'
                                       }
                                     >
@@ -1240,7 +1367,11 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                                   ) : null}
 
                                   {/* Routing Sync Status Tag */}
-                                  {isRouted ? (
+                                  {lifecycle !== 'draft' && !m.enabled ? (
+                                    <span title="Model is disabled in the catalog and not routed to developers.">
+                                      <StatusTag label="Disabled" tone="neutral" />
+                                    </span>
+                                  ) : isRouted ? (
                                     <span
                                       title={
                                         m.routeSyncStatus === 'synced'
@@ -1252,32 +1383,26 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                                     </span>
                                   ) : isTrueDrift ? (
                                     <span
-                                      title="Enabled or dynamically registered in Control Plane, but missing from live LiteLLM /v1/models. Click Sync Route to re-register without redeploying."
+                                      title="Enabled in Control Plane, but missing from live LiteLLM /v1/models. Click Sync Route to re-register without redeploying."
                                     >
                                       <StatusTag label="DRIFT — SYNC" tone="alert" mono />
                                     </span>
-                                  ) : isMissingInGateway ? (
-                                    <span
-                                      title="Not registered in LiteLLM /v1/models yet. Click Sync Route to publish dynamically."
-                                    >
-                                      <StatusTag label="NOT ROUTED" tone="neutral" mono />
+                                  ) : needsRouteSync ? (
+                                    <span title="Enabled model not yet synced to LiteLLM /v1/models. Click Sync Route to publish dynamically.">
+                                      <StatusTag label="PENDING SYNC" tone="alert" mono />
                                     </span>
                                   ) : null}
 
-                                  {/* 1-Click Sync Route Button on Drifted / Unrouted Models */}
-                                  {canManageModels && isMissingInGateway ? (
+                                  {/* 1-Click Sync Route Button ONLY for enabled models not yet synced */}
+                                  {canManageModels && needsRouteSync ? (
                                     <button
                                       type="button"
                                       id={`sync-model-${m.modelId}`}
                                       data-testid={`sync-model-${m.modelId}`}
+                                      aria-label={`Sync route for ${m.displayName}`}
                                       disabled={syncingModelId === m.modelId}
                                       onClick={() => void handleSyncRoute(m)}
-                                      className={cn(
-                                        'inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-semibold transition-colors disabled:opacity-50',
-                                        isTrueDrift
-                                          ? 'border-status-alert-border bg-status-alert-bg/60 text-status-alert hover:bg-status-alert-bg'
-                                          : 'border-line bg-card text-mid hover:border-border-strong hover:text-ink',
-                                      )}
+                                      className="inline-flex items-center gap-1 rounded-md border border-status-alert-border bg-status-alert-bg/60 px-1.5 py-0.5 text-[10.5px] font-semibold text-status-alert transition-colors hover:bg-status-alert-bg disabled:opacity-50"
                                     >
                                       <RefreshCw
                                         className={cn(
@@ -1303,7 +1428,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                             </div>
                           </td>
 
-                          <td className="px-3.5 py-3 whitespace-nowrap">
+                          <td className="px-3 py-3 whitespace-nowrap">
                             <div className="space-y-1">
                               <div className="flex items-center gap-1.5">
                                 <span className="font-medium text-ink">
@@ -1337,7 +1462,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                             </div>
                           </td>
 
-                          <td className="px-3.5 py-3 text-center">
+                          <td className="px-3 py-3 text-center">
                             {canManageModels ? (
                               <button
                                 type="button"
@@ -1345,11 +1470,12 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                                 data-testid={`toggle-model-${m.modelId}`}
                                 role="switch"
                                 aria-checked={m.enabled}
+                                aria-label={`Enable or disable ${m.displayName}`}
                                 disabled={busyModelId === m.modelId || lifecycle === 'draft'}
                                 title={
                                   lifecycle === 'draft'
                                     ? 'Draft models require Pre-Flight Verification via Promote to GA before enabling'
-                                    : undefined
+                                    : `${m.enabled ? 'Disable' : 'Enable'} ${m.displayName}`
                                 }
                                 onClick={() => void handleToggleEnabled(m)}
                                 className={cn(
@@ -1374,27 +1500,37 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                             )}
                           </td>
 
-                          <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink whitespace-nowrap">
-                            {formatModelRate(m.inputUsdPer1m)}
+                          <td
+                            className="px-3 py-3 text-right whitespace-nowrap"
+                            title={`Input ${formatModelRate(m.inputUsdPer1m)} / Output ${formatModelRate(m.outputUsdPer1m)} / Cached ${formatModelRate(m.cachedInputUsdPer1m)} per 1M tokens`}
+                          >
+                            <div className="font-mono-tabular text-xs font-semibold text-ink">
+                              {formatModelRate(m.inputUsdPer1m)}{' '}
+                              <span className="font-normal text-muted">/</span>{' '}
+                              {formatModelRate(m.outputUsdPer1m)}
+                            </div>
+                            <div className="mt-0.5 font-mono-tabular text-[11px] text-muted">
+                              Cache{' '}
+                              <span className="font-medium text-positive">
+                                {formatModelRate(m.cachedInputUsdPer1m)}
+                              </span>
+                            </div>
                           </td>
-                          <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink whitespace-nowrap">
-                            {formatModelRate(m.outputUsdPer1m)}
-                          </td>
-                          <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-positive whitespace-nowrap">
-                            {formatModelRate(m.cachedInputUsdPer1m)}
-                          </td>
-                          <td className="px-3.5 py-3 text-right font-mono-tabular text-mid whitespace-nowrap">
+                          <td className="px-3 py-3 text-right font-mono-tabular text-[11.5px] text-mid whitespace-nowrap">
                             {m.longContextMultiplier > 1
                               ? `>${Math.round(m.longContextThreshold / 1000)}K ×${m.longContextMultiplier.toFixed(1)}`
                               : m.longContextThreshold >= 1_000_000
                                 ? '1M · 1.0×'
                                 : '1.0×'}
                           </td>
-                          <td className="px-3.5 py-3 font-mono-tabular text-[11.5px] whitespace-nowrap">
+                          <td className="px-3 py-3 font-mono-tabular text-[11.5px] whitespace-nowrap">
                             {m.downgradeTargetModelId ? (
-                              <span className="inline-flex items-center gap-1 text-status-downgraded">
+                              <span
+                                title={m.downgradeTargetModelId}
+                                className="inline-flex max-w-[155px] items-center gap-1 text-status-downgraded"
+                              >
                                 <ArrowRight className="h-3 w-3 shrink-0" />
-                                {m.downgradeTargetModelId}
+                                <span className="truncate">{m.downgradeTargetModelId}</span>
                               </span>
                             ) : (
                               <span className="text-muted">Economy floor</span>
@@ -1402,16 +1538,17 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                           </td>
 
                           {canManageModels ? (
-                            <td className="px-3.5 py-3 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center justify-end gap-1.5">
+                            <td className="px-3 py-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-1">
                                 {canPromote ? (
                                   <button
                                     type="button"
                                     id={`promote-model-${m.modelId}`}
                                     data-testid={`promote-model-${m.modelId}`}
+                                    aria-label={`Promote ${m.displayName} to GA`}
                                     disabled={promotingModelId === m.modelId}
                                     onClick={() => void handlePromoteModel(m)}
-                                    className="ledger-btn-secondary h-7 border-accent-border bg-accent-subtle/50 px-2.5 py-0 text-[11.5px] text-plot hover:bg-accent-subtle"
+                                    className="ledger-btn-secondary h-7 border-accent-border bg-accent-subtle/50 px-2 py-0 text-[11px] text-plot hover:bg-accent-subtle"
                                   >
                                     <ShieldCheck className="h-3 w-3" strokeWidth={1.75} />
                                     {promotingModelId === m.modelId
@@ -1424,6 +1561,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                                   type="button"
                                   id={`test-model-${m.modelId}`}
                                   data-testid={`test-model-${m.modelId}`}
+                                  aria-label={`Test ${m.displayName} live`}
                                   disabled={!m.enabled}
                                   title={
                                     m.enabled
@@ -1431,7 +1569,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                                       : 'Enable model to run a live probe'
                                   }
                                   onClick={() => openLiveTestDrawer(m)}
-                                  className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-plot"
+                                  className="ledger-btn-secondary h-7 px-2 py-0 text-[11px] text-plot"
                                 >
                                   <Play className="h-3 w-3" />
                                   Test Live
@@ -1441,8 +1579,10 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                                   type="button"
                                   id={`edit-model-${m.modelId}`}
                                   data-testid={`edit-model-${m.modelId}`}
+                                  aria-label={`Edit ${m.displayName}`}
+                                  title={`Edit ${m.displayName}`}
                                   onClick={() => openEditDrawer(m)}
-                                  className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
+                                  className="ledger-btn-secondary h-7 px-2 py-0 text-[11px]"
                                 >
                                   <Edit3 className="h-3 w-3" />
                                   Edit

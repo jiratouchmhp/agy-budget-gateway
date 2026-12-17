@@ -19,7 +19,24 @@ import {
 } from '../api/client';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { StatusTag } from '../components/StatusTag';
-import { formatDateTime, formatLatency } from '../utils/format';
+import {
+  formatAuthMethodLabel,
+  formatDateTime,
+  formatLatency,
+  pluralize,
+} from '../utils/format';
+
+const ISO_TIMESTAMP_RE =
+  /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b/g;
+const PAREN_PLURAL_RE = /\b(\d+)\s+([a-zA-Z]+)\(s\)/g;
+
+function formatComponentDetail(detail: string): string {
+  return detail
+    .replace(ISO_TIMESTAMP_RE, (iso) => formatDateTime(iso))
+    .replace(PAREN_PLURAL_RE, (_match, countStr: string, singular: string) =>
+      pluralize(Number(countStr), singular),
+    );
+}
 
 interface SystemHealthPageProps {
   onJumpToAuditErrors?: () => void;
@@ -65,12 +82,12 @@ export function SystemHealthPage({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadHealth = useCallback(async (isRefresh = false) => {
-    if (isRefresh) setRefreshing(true);
+  const loadHealth = useCallback(async (forceRefresh = false) => {
+    if (forceRefresh) setRefreshing(true);
     else setLoading(true);
     setError(null);
     try {
-      const data = await getOpsHealthSummary();
+      const data = await getOpsHealthSummary(forceRefresh);
       setSummary(data);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to fetch system health summary');
@@ -239,7 +256,8 @@ export function SystemHealthPage({
                 <strong className="text-status-alert">{slo24h.modelArmorBlock400Count}</strong> 400
               </span>
               <span>
-                <strong className="text-status-downgraded">{slo24h.downgradeCount}</strong> downgrades
+                <strong className="text-status-downgraded">{slo24h.downgradeCount}</strong>{' '}
+                {slo24h.downgradeCount === 1 ? 'downgrade' : 'downgrades'}
               </span>
             </div>
           </div>
@@ -250,7 +268,10 @@ export function SystemHealthPage({
               onClick={onJumpToAuditErrors}
               className="mt-2.5 inline-flex items-center gap-1 text-[11.5px] font-medium text-accent hover:underline"
             >
-              Inspect {totalErrorEvents > 0 ? `${totalErrorEvents} error/block event(s)` : 'error logs'}
+              Inspect{' '}
+              {totalErrorEvents > 0
+                ? pluralize(totalErrorEvents, 'error/block event')
+                : 'error logs'}
               <ArrowRight className="h-3 w-3" />
             </button>
           ) : null}
@@ -288,7 +309,9 @@ export function SystemHealthPage({
                         mono
                       />
                     </div>
-                    <p className="mt-0.5 text-xs text-ink-secondary">{comp.detail}</p>
+                    <p className="mt-0.5 text-xs text-ink-secondary">
+                      {formatComponentDetail(comp.detail)}
+                    </p>
                   </div>
                   <div className="font-mono-tabular text-xs text-ink-muted whitespace-nowrap">
                     {comp.latencyMs !== null ? formatLatency(comp.latencyMs) : '—'}
@@ -438,8 +461,8 @@ export function SystemHealthPage({
                 return (
                   <div key={method} className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-mono-tabular font-medium text-ink-primary">
-                        {method}
+                      <span className="font-medium text-ink-primary" title={method}>
+                        {formatAuthMethodLabel(method)}
                       </span>
                       <span className="font-mono-tabular text-ink-secondary">
                         {count.toLocaleString()} ({pct}%)

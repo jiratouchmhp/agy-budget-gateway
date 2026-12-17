@@ -18,9 +18,7 @@ import {
   Copy,
   Download,
   Info,
-  KeyRound,
   Laptop,
-  Lock,
   Package,
   Puzzle,
   Save,
@@ -40,7 +38,7 @@ import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { StatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
 import { cn } from '../utils/cn';
-import { setActiveDisplayCurrency } from '../utils/format';
+import { formatDateTime, setActiveDisplayCurrency } from '../utils/format';
 import { ModelsPage } from './ModelsPage';
 import {
   OpsSettingsPage,
@@ -174,13 +172,11 @@ export function GatewayWorkspace({
   );
   const [enforceAntigravityClientOnly, setEnforceAntigravityClientOnly] = useState<boolean>(false);
   const [requireCitizenIdDedup, setRequireCitizenIdDedup] = useState<boolean>(false);
-  const [savingBrokerSettings, setSavingBrokerSettings] = useState<boolean>(false);
-
-  // External Model Credential Vault Policy state (Guardrails & Models sub-tab)
-  const [allowManagedVaultApiKeys, setAllowManagedVaultApiKeys] = useState<boolean>(
-    capabilities?.allowManagedVaultApiKeys ?? true,
+  const [allowPhase1StaticKeys, setAllowPhase1StaticKeys] = useState<boolean>(
+    capabilities?.allowPhase1StaticKeys ?? true,
   );
-  const [savingVaultPolicy, setSavingVaultPolicy] = useState<boolean>(false);
+  const [phase1CloseConfirmText, setPhase1CloseConfirmText] = useState<string>('');
+  const [savingBrokerSettings, setSavingBrokerSettings] = useState<boolean>(false);
 
   // Client Distribution Channels state (Distribution & MDM sub-tab)
   const [distIdeExtensionEnabled, setDistIdeExtensionEnabled] = useState<boolean>(
@@ -263,7 +259,7 @@ export function GatewayWorkspace({
     setBrokerAccessTokenTtlSeconds(String(settingsRes.brokerAccessTokenTtlSeconds ?? 900));
     setEnforceAntigravityClientOnly(Boolean(settingsRes.enforceAntigravityClientOnly));
     setRequireCitizenIdDedup(Boolean(settingsRes.requireCitizenIdDedup));
-    setAllowManagedVaultApiKeys(settingsRes.allowManagedVaultApiKeys ?? true);
+    setAllowPhase1StaticKeys(settingsRes.allowPhase1StaticKeys ?? true);
     setDistIdeExtensionEnabled(settingsRes.distIdeExtensionEnabled ?? true);
     setDistDesktopInstallerEnabled(settingsRes.distDesktopInstallerEnabled ?? true);
     setDistMdmKitsEnabled(settingsRes.distMdmKitsEnabled ?? true);
@@ -346,14 +342,15 @@ export function GatewayWorkspace({
     await loadOpsWorkspaceData();
   }, [loadOpsWorkspaceData, pushToast]);
 
-  const brokerSettingsDirty = Boolean(
+  const workstationSettingsDirty = Boolean(
     opsSettings &&
       (deploymentProfile !== (opsSettings.deploymentProfile ?? 'enterprise') ||
         zeroExposureBrokerEnabled !== (opsSettings.zeroExposureBrokerEnabled ?? true) ||
         maxDevicesPerUser !== String(opsSettings.maxDevicesPerUser ?? 2) ||
         brokerAccessTokenTtlSeconds !== String(opsSettings.brokerAccessTokenTtlSeconds ?? 900) ||
         enforceAntigravityClientOnly !== Boolean(opsSettings.enforceAntigravityClientOnly) ||
-        requireCitizenIdDedup !== Boolean(opsSettings.requireCitizenIdDedup)),
+        requireCitizenIdDedup !== Boolean(opsSettings.requireCitizenIdDedup) ||
+        allowPhase1StaticKeys !== (opsSettings.allowPhase1StaticKeys ?? true)),
   );
 
   const distributionDirty = Boolean(
@@ -443,42 +440,6 @@ export function GatewayWorkspace({
     setZeroExposureBrokerEnabled(true);
   }
 
-  async function handleToggleManagedVaultApiKeys() {
-    if (!canEditOpsSettings || !opsSettings || savingVaultPolicy) return;
-    const nextValue = !allowManagedVaultApiKeys;
-    setAllowManagedVaultApiKeys(nextValue);
-    setSavingVaultPolicy(true);
-    try {
-      const updated = await updateOpsSettings({
-        allowManagedVaultApiKeys: nextValue,
-        expectedUpdatedAt: opsSettings.updatedAt,
-      });
-      handleSettingsSaved(updated);
-      pushToast({
-        variant: 'success',
-        title: nextValue
-          ? 'Managed Encrypted Vault enabled'
-          : 'Enforcing strict GCP Secret Manager only',
-        description: nextValue
-          ? 'External models may use GCP Secret Manager (agy-ext-*) or LITELLM_SALT_KEY encrypted vault credentials.'
-          : 'Direct API key uploads and encrypted-vault rotations are now blocked (allowManagedVaultApiKeys=false); use agy-ext-* Secret Manager references only.',
-      });
-    } catch (err) {
-      setAllowManagedVaultApiKeys(opsSettings.allowManagedVaultApiKeys ?? true);
-      if (err instanceof ApiError && (err.status === 409 || err.code === 'STALE_SETTINGS')) {
-        await handleStaleSettingsConflict();
-      } else {
-        pushToast({
-          variant: 'error',
-          title: 'Failed to update credential vault policy',
-          description: err instanceof Error ? err.message : 'Unable to update Ops settings',
-        });
-      }
-    } finally {
-      setSavingVaultPolicy(false);
-    }
-  }
-
   function handleApplyCitizenSafePreset() {
     if (!canEditOpsSettings) return;
     setDeploymentProfile('government_citizen');
@@ -564,9 +525,24 @@ export function GatewayWorkspace({
     }
   }
 
-  async function handleSaveBrokerSettings(e: React.FormEvent) {
+  async function handleSaveWorkstationAccessPolicy(e: React.FormEvent) {
     e.preventDefault();
     if (!canEditOpsSettings || !opsSettings) return;
+
+    const closingPhase1WithoutMtls =
+      (opsSettings.allowPhase1StaticKeys ?? true) &&
+      !allowPhase1StaticKeys &&
+      capabilities?.mtlsEnabled === false;
+    if (closingPhase1WithoutMtls && phase1CloseConfirmText.trim().toUpperCase() !== 'CLOSE') {
+      pushToast({
+        variant: 'warning',
+        title: 'Type CLOSE to confirm',
+        description:
+          'mTLS workstation certificate proxy is not enabled yet. Type CLOSE in the confirmation field before closing Phase 1.',
+      });
+      return;
+    }
+
     setSavingBrokerSettings(true);
     try {
       const parsedMaxDevices = Math.max(1, Math.min(10, Math.round(Number(maxDevicesPerUser) || 2)));
@@ -581,13 +557,15 @@ export function GatewayWorkspace({
         brokerAccessTokenTtlSeconds: parsedTtl,
         enforceAntigravityClientOnly,
         requireCitizenIdDedup,
+        allowPhase1StaticKeys,
         expectedUpdatedAt: opsSettings.updatedAt,
       });
+      setPhase1CloseConfirmText('');
       handleSettingsSaved(updated);
       pushToast({
         variant: 'success',
-        title: 'Deployment profile & broker policy saved',
-        description: `Profile set to ${deploymentProfile === 'government_citizen' ? 'Government / Citizen Zero-Exposure' : 'Enterprise'} (${parsedMaxDevices} devices/user, ${parsedTtl}s token TTL).`,
+        title: 'Workstation access policy saved',
+        description: `Profile: ${deploymentProfile === 'government_citizen' ? 'Government / Citizen Zero-Exposure' : 'Enterprise'} (${parsedMaxDevices} devices/user, ${parsedTtl}s TTL, Phase 1 static keys ${allowPhase1StaticKeys ? 'open' : 'closed'}).`,
       });
     } catch (err) {
       if (err instanceof ApiError && (err.status === 409 || err.code === 'STALE_SETTINGS')) {
@@ -595,7 +573,7 @@ export function GatewayWorkspace({
       } else {
         pushToast({
           variant: 'error',
-          title: 'Failed to save broker settings',
+          title: 'Failed to save workstation access policy',
           description: err instanceof Error ? err.message : 'Unable to update Ops settings',
         });
       }
@@ -682,7 +660,7 @@ export function GatewayWorkspace({
   return (
     <div className="space-y-5" data-testid="gateway-workspace">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-4">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-4">
           <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.02em] text-ink">
             Gateway
           </h1>
@@ -690,7 +668,7 @@ export function GatewayWorkspace({
           <div
             role="tablist"
             aria-label="Gateway section"
-            className="inline-flex rounded-lg bg-well p-0.5 text-[13px]"
+            className="inline-flex max-w-full items-center overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg bg-well p-0.5 text-[13px]"
           >
             <button
               type="button"
@@ -699,7 +677,7 @@ export function GatewayWorkspace({
               aria-selected={activeTab === 'models'}
               onClick={() => selectGatewayTab('models')}
               className={cn(
-                'rounded-md px-3 py-1 font-medium transition-colors',
+                'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
                 activeTab === 'models'
                   ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                   : 'text-mid hover:text-ink',
@@ -715,7 +693,7 @@ export function GatewayWorkspace({
                 aria-selected={activeTab === 'console'}
                 onClick={() => selectGatewayTab('console')}
                 className={cn(
-                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
                   activeTab === 'console'
                     ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                     : 'text-mid hover:text-ink',
@@ -733,7 +711,7 @@ export function GatewayWorkspace({
                 aria-selected={activeTab === 'health'}
                 onClick={() => selectGatewayTab('health')}
                 className={cn(
-                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
                   activeTab === 'health'
                     ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                     : 'text-mid hover:text-ink',
@@ -750,7 +728,7 @@ export function GatewayWorkspace({
                 aria-selected={activeTab === 'ops'}
                 onClick={() => selectGatewayTab('ops')}
                 className={cn(
-                  'rounded-md px-3 py-1 font-medium transition-colors',
+                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
                   activeTab === 'ops'
                     ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                     : 'text-mid hover:text-ink',
@@ -784,7 +762,7 @@ export function GatewayWorkspace({
             <div
               role="tablist"
               aria-label="Guardrails and settings sections"
-              className="inline-flex flex-wrap rounded-lg border border-line bg-well/80 p-0.5 text-[12.5px]"
+              className="inline-flex max-w-full items-center overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well/80 p-0.5 text-[12.5px]"
             >
               {settingsSubTabs.map((t) => (
                 <button
@@ -796,7 +774,7 @@ export function GatewayWorkspace({
                   aria-selected={settingsSubTab === t.id}
                   onClick={() => setSettingsSubTab(t.id)}
                   className={cn(
-                    'rounded-md px-3 py-1.5 font-medium transition-colors',
+                    'shrink-0 whitespace-nowrap rounded-md px-3 py-1.5 font-medium transition-colors',
                     settingsSubTab === t.id
                       ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
                       : 'text-mid hover:text-ink',
@@ -857,127 +835,38 @@ export function GatewayWorkspace({
                     onRequestConfirmation={setPendingConfirm}
                     onOpenOnboarding={onOpenOnboarding}
                     onResetOnboarding={onResetOnboarding}
+                    onOpenModels={() => selectGatewayTab('models')}
                     onRefreshCapabilities={onRefreshCapabilities}
                   />
-
-                  {settingsSubTab === 'guardrails' ? (
-                    <section
-                      data-testid="ops-external-vault-policy-card"
-                      className="ledger-surface space-y-4 p-5"
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line pb-3">
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <KeyRound className="h-4 w-4 text-plot" strokeWidth={1.75} />
-                            <h2 className="text-[14.5px] font-semibold text-ink">
-                              External Model Credential Vault Policy
-                            </h2>
-                          </div>
-                          <p className="mt-0.5 text-xs text-mid">
-                            Control how third-party external model API keys are stored. Keyless GCP
-                            Vertex AI ADC models are unaffected.
-                          </p>
-                        </div>
-                        <StatusTag
-                          label={
-                            allowManagedVaultApiKeys
-                              ? 'SECRET MANAGER + VAULT'
-                              : 'SECRET MANAGER ONLY'
-                          }
-                          tone={allowManagedVaultApiKeys ? 'cobalt' : 'healthy'}
-                          mono
-                        />
-                      </div>
-
-                      <div className="flex items-start justify-between gap-4 rounded-lg border border-line bg-paper p-3.5">
-                        <div className="space-y-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <Lock className="h-3.5 w-3.5 text-mid" strokeWidth={1.75} />
-                            <p className="text-xs font-semibold text-ink">
-                              Allow Managed Encrypted Vault for External Model API Keys
-                            </p>
-                          </div>
-                          <p className="text-[11.5px] leading-relaxed text-mid">
-                            When <strong className="font-semibold text-ink">OFF</strong>, strictly
-                            enforces GCP Secret Manager references (
-                            <code className="font-mono-tabular text-ink">agy-ext-*</code>) only and
-                            blocks direct API key uploads or{' '}
-                            <code className="font-mono-tabular text-ink">LITELLM_SALT_KEY</code>{' '}
-                            encrypted vault entries. Control Plane PostgreSQL never stores plaintext
-                            API keys in either mode.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          id="toggle-allow-managed-vault-api-keys"
-                          data-testid="toggle-allow-managed-vault-api-keys"
-                          role="switch"
-                          aria-checked={allowManagedVaultApiKeys}
-                          disabled={!canEditOpsSettings || savingVaultPolicy}
-                          onClick={() => void handleToggleManagedVaultApiKeys()}
-                          className={cn(
-                            'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50',
-                            allowManagedVaultApiKeys
-                              ? 'border-plot bg-plot'
-                              : 'border-border-strong bg-well',
-                          )}
-                        >
-                          <span
-                            className={cn(
-                              'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
-                              allowManagedVaultApiKeys ? 'translate-x-4.5' : 'translate-x-0.5',
-                            )}
-                          />
-                        </button>
-                      </div>
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted">
-                        <span>
-                          {savingVaultPolicy
-                            ? 'Persisting policy to Control Plane & Redis…'
-                            : allowManagedVaultApiKeys
-                              ? 'Both agy-ext-* Secret Manager references and LiteLLM Encrypted Vault keys are permitted.'
-                              : 'Strict mode active: only keyless Vertex AI ADC and agy-ext-* Secret Manager references are allowed.'}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => selectGatewayTab('models')}
-                          className="font-medium text-plot hover:text-blue-5"
-                        >
-                          Open Models &amp; Credential Vault →
-                        </button>
-                      </div>
-                    </section>
-                  ) : null}
                 </div>
               ) : null}
 
               {/* SUB-TAB 2: WORKSTATION ACCESS */}
               {settingsSubTab === 'workstation' ? (
-                <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">
-                  {/* Left: Deployment Profile & Zero-Exposure Broker Policy */}
-                  <form
-                    onSubmit={handleSaveBrokerSettings}
-                    data-testid="gateway-zero-exposure-broker-card"
-                    className="ledger-surface space-y-5 p-5 xl:col-span-7"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line pb-3.5">
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <ShieldCheck className="h-4 w-4 text-plot" strokeWidth={1.75} />
-                          <h2 className="text-[14.5px] font-semibold text-ink">
-                            Deployment Profile &amp; Zero-Exposure Broker
-                          </h2>
+                <form
+                  onSubmit={handleSaveWorkstationAccessPolicy}
+                  className="space-y-5"
+                  data-testid="workstation-access-unified-form"
+                >
+                  <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-12">
+                    {/* Left: Deployment Profile & Zero-Exposure Broker Policy */}
+                    <section
+                      data-testid="gateway-zero-exposure-broker-card"
+                      className="ledger-surface space-y-5 p-5 xl:col-span-7"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line pb-3.5">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <ShieldCheck className="h-4 w-4 text-plot" strokeWidth={1.75} />
+                            <h2 className="text-[14.5px] font-semibold text-ink">
+                              Deployment Profile &amp; Zero-Exposure Broker
+                            </h2>
+                          </div>
+                          <p className="mt-0.5 text-xs text-mid">
+                            Control workstation authentication posture, ES256 + RFC 9449 DPoP broker
+                            token limits, and citizen deduplication guardrails.
+                          </p>
                         </div>
-                        <p className="mt-0.5 text-xs text-mid">
-                          Control workstation authentication posture, ES256 + RFC 9449 DPoP broker
-                          token limits, and citizen deduplication guardrails.
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {brokerSettingsDirty && canEditOpsSettings ? (
-                          <StatusTag label="UNSAVED" tone="alert" mono />
-                        ) : null}
                         <StatusTag
                           label={
                             deploymentProfile === 'government_citizen'
@@ -988,253 +877,280 @@ export function GatewayWorkspace({
                           mono
                         />
                       </div>
-                    </div>
 
-                    {/* Deployment Profile Selector */}
-                    <div className="space-y-2">
-                      <span className="ledger-label">Deployment Profile</span>
-                      <div
-                        role="radiogroup"
-                        aria-label="Deployment profile"
-                        data-testid="deployment-profile-selector"
-                        className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
-                      >
-                        {(
-                          [
-                            {
-                              id: 'enterprise' as DeploymentProfile,
-                              label: 'Enterprise',
-                              hint: 'Corporate SSO / IAP, Jamf & Intune mTLS certificates, DPoP broker, and optional pilot keys.',
-                            },
-                            {
-                              id: 'government_citizen' as DeploymentProfile,
-                              label: 'Government / Citizen Zero-Exposure',
-                              hint: 'Enforces 1-click DPoP enrollment, hides legacy Phase 1 static keys, supports ThaID handoff.',
-                            },
-                          ] as const
-                        ).map((opt) => {
-                          const selected = deploymentProfile === opt.id;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              id={`profile-mode-${opt.id}`}
-                              data-testid={`profile-mode-${opt.id}`}
-                              disabled={!canEditOpsSettings}
-                              onClick={() => setDeploymentProfile(opt.id)}
+                      {/* Deployment Profile Selector */}
+                      <div className="space-y-2">
+                        <span className="ledger-label">Deployment Profile</span>
+                        <div
+                          role="radiogroup"
+                          aria-label="Deployment profile"
+                          data-testid="deployment-profile-selector"
+                          className="grid grid-cols-1 gap-2.5 sm:grid-cols-2"
+                        >
+                          {(
+                            [
+                              {
+                                id: 'enterprise' as DeploymentProfile,
+                                label: 'Enterprise',
+                                hint: 'Corporate SSO / IAP, Jamf & Intune mTLS certificates, DPoP broker, and optional pilot keys.',
+                              },
+                              {
+                                id: 'government_citizen' as DeploymentProfile,
+                                label: 'Government / Citizen Zero-Exposure',
+                                hint: 'Enforces 1-click DPoP enrollment, hides legacy Phase 1 static keys, supports ThaID handoff.',
+                              },
+                            ] as const
+                          ).map((opt) => {
+                            const selected = deploymentProfile === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                id={`profile-mode-${opt.id}`}
+                                data-testid={`profile-mode-${opt.id}`}
+                                role="radio"
+                                aria-checked={selected}
+                                disabled={!canEditOpsSettings}
+                                onClick={() => setDeploymentProfile(opt.id)}
+                                className={cn(
+                                  'rounded-lg border p-3.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60',
+                                  selected
+                                    ? 'border-plot bg-accent-subtle/60'
+                                    : 'border-line bg-card hover:bg-surface-hover',
+                                )}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-semibold text-ink">
+                                    {opt.label}
+                                  </span>
+                                  {selected ? (
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-plot" strokeWidth={2} />
+                                  ) : null}
+                                </div>
+                                <p className="mt-1 text-[11.5px] leading-snug text-mid">
+                                  {opt.hint}
+                                </p>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Broker & Citizen Guardrail Switches */}
+                      <div className="divide-y divide-line rounded-lg border border-line">
+                        <div className="flex items-center justify-between gap-4 p-3.5">
+                          <div>
+                            <p className="text-xs font-semibold text-ink">
+                              Enable Zero-Exposure Broker (ES256 + DPoP)
+                            </p>
+                            <p className="mt-0.5 text-[11.5px] text-muted">
+                              Allows <code className="font-mono-tabular">agy-connect</code> device
+                              enrollment and short-lived hardware-bound token rotation.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            id="toggle-zero-exposure-broker"
+                            data-testid="toggle-zero-exposure-broker"
+                            role="switch"
+                            aria-checked={zeroExposureBrokerEnabled}
+                            aria-label="Enable Zero-Exposure Broker (ES256 + DPoP)"
+                            disabled={!canEditOpsSettings}
+                            onClick={handleToggleZeroExposureBroker}
+                            className={cn(
+                              'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
+                              zeroExposureBrokerEnabled
+                                ? 'border-plot bg-plot'
+                                : 'border-border-strong bg-well',
+                            )}
+                          >
+                            <span
                               className={cn(
-                                'rounded-lg border p-3.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60',
-                                selected
-                                  ? 'border-plot bg-accent-subtle/60'
-                                  : 'border-line bg-card hover:bg-surface-hover',
+                                'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                                zeroExposureBrokerEnabled ? 'translate-x-4.5' : 'translate-x-0.5',
                               )}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs font-semibold text-ink">{opt.label}</span>
-                                {selected ? (
-                                  <Check className="h-3.5 w-3.5 shrink-0 text-plot" strokeWidth={2} />
-                                ) : null}
-                              </div>
-                              <p className="mt-1 text-[11.5px] leading-snug text-mid">{opt.hint}</p>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
+                            />
+                          </button>
+                        </div>
 
-                    {/* Broker & Citizen Guardrail Switches */}
-                    <div className="divide-y divide-line rounded-lg border border-line">
-                      <div className="flex items-center justify-between gap-4 p-3.5">
+                        <div className="flex items-center justify-between gap-4 p-3.5">
+                          <div>
+                            <p className="text-xs font-semibold text-ink">
+                              Enforce Antigravity Client Only
+                            </p>
+                            <p className="mt-0.5 text-[11.5px] text-muted">
+                              Blocks arbitrary scripts or third-party clients from reusing broker
+                              tokens outside Antigravity /{' '}
+                              <code className="font-mono-tabular">agy-connect</code>.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            id="toggle-enforce-antigravity-client"
+                            data-testid="toggle-enforce-antigravity-client"
+                            role="switch"
+                            aria-checked={enforceAntigravityClientOnly}
+                            aria-label="Enforce Antigravity Client Only"
+                            disabled={!canEditOpsSettings}
+                            onClick={() => setEnforceAntigravityClientOnly((v) => !v)}
+                            className={cn(
+                              'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
+                              enforceAntigravityClientOnly
+                                ? 'border-plot bg-plot'
+                                : 'border-border-strong bg-well',
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                                enforceAntigravityClientOnly
+                                  ? 'translate-x-4.5'
+                                  : 'translate-x-0.5',
+                              )}
+                            />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-4 p-3.5">
+                          <div>
+                            <p className="text-xs font-semibold text-ink">
+                              Require Citizen ID Deduplication (1 Citizen = 1 Grant)
+                            </p>
+                            <p className="mt-0.5 text-[11.5px] text-muted">
+                              Enforces HMAC-SHA256 national ID deduplication on OIDC and partner
+                              handoff so multiple emails cannot claim duplicate grants.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            id="toggle-require-citizen-dedup"
+                            data-testid="toggle-require-citizen-dedup"
+                            role="switch"
+                            aria-checked={requireCitizenIdDedup}
+                            aria-label="Require Citizen ID Deduplication (1 Citizen = 1 Grant)"
+                            disabled={!canEditOpsSettings}
+                            onClick={() => setRequireCitizenIdDedup((v) => !v)}
+                            className={cn(
+                              'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
+                              requireCitizenIdDedup
+                                ? 'border-plot bg-plot'
+                                : 'border-border-strong bg-well',
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                                requireCitizenIdDedup ? 'translate-x-4.5' : 'translate-x-0.5',
+                              )}
+                            />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Numeric Limits */}
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                         <div>
-                          <p className="text-xs font-semibold text-ink">
-                            Enable Zero-Exposure Broker (ES256 + DPoP)
-                          </p>
-                          <p className="mt-0.5 text-[11.5px] text-muted">
-                            Allows <code className="font-mono-tabular">agy-connect</code> device
-                            enrollment and short-lived hardware-bound token rotation.
+                          <label htmlFor="ops-max-devices-per-user" className="ledger-label">
+                            Max Enrolled Devices / User
+                          </label>
+                          <input
+                            id="ops-max-devices-per-user"
+                            data-testid="ops-max-devices-per-user"
+                            type="number"
+                            min="1"
+                            max="10"
+                            disabled={!canEditOpsSettings}
+                            value={maxDevicesPerUser}
+                            onChange={(e) => setMaxDevicesPerUser(e.target.value)}
+                            className="ledger-input font-mono-tabular"
+                          />
+                          <p className="ledger-hint">
+                            Enrolling beyond this cap automatically evicts and revokes the oldest
+                            device.
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          id="toggle-zero-exposure-broker"
-                          data-testid="toggle-zero-exposure-broker"
-                          role="switch"
-                          aria-checked={zeroExposureBrokerEnabled}
-                          disabled={!canEditOpsSettings}
-                          onClick={handleToggleZeroExposureBroker}
-                          className={cn(
-                            'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50',
-                            zeroExposureBrokerEnabled
-                              ? 'border-plot bg-plot'
-                              : 'border-border-strong bg-well',
-                          )}
-                        >
-                          <span
-                            className={cn(
-                              'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
-                              zeroExposureBrokerEnabled ? 'translate-x-4.5' : 'translate-x-0.5',
-                            )}
-                          />
-                        </button>
-                      </div>
 
-                      <div className="flex items-center justify-between gap-4 p-3.5">
                         <div>
-                          <p className="text-xs font-semibold text-ink">
-                            Enforce Antigravity Client Only
-                          </p>
-                          <p className="mt-0.5 text-[11.5px] text-muted">
-                            Blocks arbitrary scripts or third-party clients from reusing broker
-                            tokens outside Antigravity /{' '}
-                            <code className="font-mono-tabular">agy-connect</code>.
+                          <label htmlFor="ops-broker-ttl-seconds" className="ledger-label">
+                            Access Token TTL (Seconds)
+                          </label>
+                          <input
+                            id="ops-broker-ttl-seconds"
+                            data-testid="ops-broker-ttl-seconds"
+                            type="number"
+                            min="300"
+                            max="3600"
+                            step="60"
+                            disabled={!canEditOpsSettings}
+                            value={brokerAccessTokenTtlSeconds}
+                            onChange={(e) => setBrokerAccessTokenTtlSeconds(e.target.value)}
+                            className="ledger-input font-mono-tabular"
+                          />
+                          <p className="ledger-hint">
+                            Short-lived ES256 token lifetime (300–3600s; default 900s / 15 min).
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          id="toggle-enforce-antigravity-client"
-                          data-testid="toggle-enforce-antigravity-client"
-                          role="switch"
-                          aria-checked={enforceAntigravityClientOnly}
-                          disabled={!canEditOpsSettings}
-                          onClick={() => setEnforceAntigravityClientOnly((v) => !v)}
-                          className={cn(
-                            'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50',
-                            enforceAntigravityClientOnly
-                              ? 'border-plot bg-plot'
-                              : 'border-border-strong bg-well',
-                          )}
-                        >
-                          <span
-                            className={cn(
-                              'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
-                              enforceAntigravityClientOnly ? 'translate-x-4.5' : 'translate-x-0.5',
-                            )}
-                          />
-                        </button>
                       </div>
 
-                      <div className="flex items-center justify-between gap-4 p-3.5">
-                        <div>
-                          <p className="text-xs font-semibold text-ink">
-                            Require Citizen ID Deduplication (1 Citizen = 1 Grant)
-                          </p>
-                          <p className="mt-0.5 text-[11.5px] text-muted">
-                            Enforces HMAC-SHA256 national ID deduplication on OIDC and partner
-                            handoff so multiple emails cannot claim duplicate grants.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          id="toggle-require-citizen-dedup"
-                          data-testid="toggle-require-citizen-dedup"
-                          role="switch"
-                          aria-checked={requireCitizenIdDedup}
-                          disabled={!canEditOpsSettings}
-                          onClick={() => setRequireCitizenIdDedup((v) => !v)}
-                          className={cn(
-                            'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50',
-                            requireCitizenIdDedup
-                              ? 'border-plot bg-plot'
-                              : 'border-border-strong bg-well',
-                          )}
-                        >
-                          <span
-                            className={cn(
-                              'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
-                              requireCitizenIdDedup ? 'translate-x-4.5' : 'translate-x-0.5',
-                            )}
-                          />
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Numeric Limits */}
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                      <div>
-                        <label htmlFor="ops-max-devices-per-user" className="ledger-label">
-                          Max Enrolled Devices / User
-                        </label>
-                        <input
-                          id="ops-max-devices-per-user"
-                          data-testid="ops-max-devices-per-user"
-                          type="number"
-                          min="1"
-                          max="10"
-                          disabled={!canEditOpsSettings}
-                          value={maxDevicesPerUser}
-                          onChange={(e) => setMaxDevicesPerUser(e.target.value)}
-                          className="ledger-input font-mono-tabular"
-                        />
-                        <p className="ledger-hint">
-                          Enrolling beyond this cap automatically evicts and revokes the oldest
-                          device.
-                        </p>
-                      </div>
-
-                      <div>
-                        <label htmlFor="ops-broker-ttl-seconds" className="ledger-label">
-                          Access Token TTL (Seconds)
-                        </label>
-                        <input
-                          id="ops-broker-ttl-seconds"
-                          data-testid="ops-broker-ttl-seconds"
-                          type="number"
-                          min="300"
-                          max="3600"
-                          step="60"
-                          disabled={!canEditOpsSettings}
-                          value={brokerAccessTokenTtlSeconds}
-                          onChange={(e) => setBrokerAccessTokenTtlSeconds(e.target.value)}
-                          className="ledger-input font-mono-tabular"
-                        />
-                        <p className="ledger-hint">
-                          Short-lived ES256 token lifetime (300–3600s; default 900s / 15 min).
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3.5">
-                      <span className="font-mono-tabular text-[11px] text-muted">
+                      <div className="border-t border-line pt-3 font-mono-tabular text-[11px] text-muted">
                         {capabilities?.agyConnectBinariesAvailable
                           ? 'agy-connect binaries ready'
                           : 'Prebuilt agy-connect binaries not mounted on server'}
-                      </span>
-                      {canEditOpsSettings ? (
-                        <button
-                          type="submit"
-                          id="btn-save-broker-profile"
-                          data-testid="btn-save-broker-profile"
-                          disabled={savingBrokerSettings}
-                          className="ledger-btn-primary"
-                        >
-                          <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
-                          {savingBrokerSettings ? 'Saving…' : 'Save Profile & Broker Policy'}
-                        </button>
-                      ) : (
-                        <span className="text-xs text-muted">Read-only</span>
-                      )}
-                    </div>
-                  </form>
+                      </div>
+                    </section>
 
-                  {/* Right: Phase 1 Static Key Kill-Switch & mTLS Posture */}
-                  <div className="xl:col-span-5">
-                    <OpsSettingsPage
-                      capabilities={capabilities}
-                      isOrgAdmin={isOrgAdmin}
-                      readOnly={!canEditOpsSettings}
-                      onboardingCompleted={onboardingCompleted}
-                      operatorEmail={operatorEmail}
-                      opsSettings={opsSettings}
-                      activeSubTab="workstation"
-                      onSettingsSaved={handleSettingsSaved}
-                      onReloadSettings={loadOpsWorkspaceData}
-                      onRequestConfirmation={setPendingConfirm}
-                      onOpenOnboarding={onOpenOnboarding}
-                      onResetOnboarding={onResetOnboarding}
-                      onRefreshCapabilities={onRefreshCapabilities}
-                    />
+                    {/* Right: Phase 1 Static Key Kill-Switch & mTLS Posture */}
+                    <div className="xl:col-span-5">
+                      <OpsSettingsPage
+                        capabilities={capabilities}
+                        isOrgAdmin={isOrgAdmin}
+                        readOnly={!canEditOpsSettings}
+                        onboardingCompleted={onboardingCompleted}
+                        operatorEmail={operatorEmail}
+                        opsSettings={opsSettings}
+                        activeSubTab="workstation"
+                        embeddedWorkstation={{
+                          allowPhase1StaticKeys,
+                          onChangeAllowPhase1StaticKeys: setAllowPhase1StaticKeys,
+                          closeConfirmText: phase1CloseConfirmText,
+                          onChangeCloseConfirmText: setPhase1CloseConfirmText,
+                        }}
+                        onSettingsSaved={handleSettingsSaved}
+                        onReloadSettings={loadOpsWorkspaceData}
+                        onRequestConfirmation={setPendingConfirm}
+                        onOpenOnboarding={onOpenOnboarding}
+                        onResetOnboarding={onResetOnboarding}
+                        onRefreshCapabilities={onRefreshCapabilities}
+                      />
+                    </div>
                   </div>
-                </div>
+
+                  {/* Single Unified Workstation Access Save Bar */}
+                  <div className="ledger-surface flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono-tabular text-[11px] text-ink-muted">
+                        Last saved {formatDateTime(opsSettings.updatedAt)}
+                      </span>
+                      {workstationSettingsDirty && canEditOpsSettings ? (
+                        <StatusTag label="UNSAVED CHANGES" tone="alert" mono />
+                      ) : null}
+                    </div>
+                    {canEditOpsSettings ? (
+                      <button
+                        type="submit"
+                        id="btn-save-ops-settings"
+                        data-testid="btn-save-ops-settings"
+                        disabled={savingBrokerSettings}
+                        className="ledger-btn-primary"
+                      >
+                        <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        {savingBrokerSettings ? 'Saving…' : 'Save Workstation Access Policy'}
+                      </button>
+                    ) : (
+                      <span className="text-xs text-muted">Read-only (Org Admin required)</span>
+                    )}
+                  </div>
+                </form>
               ) : null}
 
               {/* SUB-TAB 3: DISTRIBUTION & MDM */}
@@ -1506,6 +1422,7 @@ export function GatewayWorkspace({
                                     data-testid="toggle-dist-ide-extension"
                                     role="switch"
                                     aria-checked={distIdeExtensionEnabled}
+                                    aria-label="Enable Antigravity IDE Extension distribution channel"
                                     disabled={!canEditOpsSettings}
                                     onClick={() =>
                                       handleTogglePortalChannel(
@@ -1514,7 +1431,7 @@ export function GatewayWorkspace({
                                       )
                                     }
                                     className={cn(
-                                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50',
+                                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
                                       distIdeExtensionEnabled
                                         ? 'border-plot bg-plot'
                                         : 'border-border-strong bg-well',
@@ -1657,6 +1574,7 @@ export function GatewayWorkspace({
                                     data-testid="toggle-dist-desktop-installer"
                                     role="switch"
                                     aria-checked={distDesktopInstallerEnabled}
+                                    aria-label="Enable Signed Desktop Installers distribution channel"
                                     disabled={!canEditOpsSettings}
                                     onClick={() =>
                                       handleTogglePortalChannel(
@@ -1665,7 +1583,7 @@ export function GatewayWorkspace({
                                       )
                                     }
                                     className={cn(
-                                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50',
+                                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
                                       distDesktopInstallerEnabled
                                         ? 'border-plot bg-plot'
                                         : 'border-border-strong bg-well',
@@ -1780,10 +1698,11 @@ export function GatewayWorkspace({
                                   data-testid="toggle-dist-mdm-kits"
                                   role="switch"
                                   aria-checked={distMdmKitsEnabled}
+                                  aria-label="Enable Enterprise MDM Kits distribution channel"
                                   disabled={!canEditOpsSettings}
                                   onClick={() => setDistMdmKitsEnabled((v) => !v)}
                                   className={cn(
-                                    'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50',
+                                    'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
                                     distMdmKitsEnabled
                                       ? 'border-plot bg-plot'
                                       : 'border-border-strong bg-well',
@@ -1844,6 +1763,7 @@ export function GatewayWorkspace({
                                     data-testid="toggle-dist-browser-workspace"
                                     role="switch"
                                     aria-checked={distBrowserWorkspaceEnabled}
+                                    aria-label="Enable Browser Cloud Workspace distribution channel"
                                     disabled={!canEditOpsSettings}
                                     onClick={() =>
                                       handleTogglePortalChannel(
@@ -1852,7 +1772,7 @@ export function GatewayWorkspace({
                                       )
                                     }
                                     className={cn(
-                                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50',
+                                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
                                       distBrowserWorkspaceEnabled
                                         ? 'border-plot bg-plot'
                                         : 'border-border-strong bg-well',
@@ -1959,6 +1879,7 @@ export function GatewayWorkspace({
                                 data-testid="toggle-dist-pipe-to-shell"
                                 role="switch"
                                 aria-checked={allowPipeToShellInstallers}
+                                aria-label="Enable Pipe-to-Shell installer scripts"
                                 disabled={!canEditOpsSettings}
                                 onClick={() =>
                                   handleTogglePortalChannel(
@@ -1967,7 +1888,7 @@ export function GatewayWorkspace({
                                   )
                                 }
                                 className={cn(
-                                  'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50',
+                                  'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
                                   allowPipeToShellInstallers
                                     ? 'border-status-alert bg-status-alert'
                                     : 'border-border-strong bg-well',

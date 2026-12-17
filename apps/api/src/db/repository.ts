@@ -1037,6 +1037,23 @@ function toModelWireProtocol(raw: unknown): ModelWireProtocol {
   return 'genai';
 }
 
+function defaultWireProtocolForProvider(provider: string): ModelWireProtocol {
+  const normalized = provider.trim().toLowerCase();
+  if (normalized === 'anthropic') return 'anthropic';
+  if (
+    normalized === 'openai' ||
+    normalized === 'xai' ||
+    normalized === 'meta' ||
+    normalized === 'mistral' ||
+    normalized === 'deepseek' ||
+    normalized === 'azure_openai' ||
+    normalized === 'custom_openai'
+  ) {
+    return 'openai';
+  }
+  return 'genai';
+}
+
 function toModelLifecycleStatus(raw: unknown): ModelLifecycleStatus {
   const s = toStr(raw);
   if (s === 'draft' || s === 'pilot' || s === 'active' || s === 'deprecated') {
@@ -2645,6 +2662,12 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       }
     }
     this.db.exec(
+      "UPDATE model_catalog SET wire_protocol = 'anthropic' WHERE LOWER(provider) = 'anthropic' AND wire_protocol = 'genai';",
+    );
+    this.db.exec(
+      "UPDATE model_catalog SET wire_protocol = 'openai' WHERE LOWER(provider) IN ('openai', 'xai', 'meta', 'mistral', 'deepseek', 'azure_openai', 'custom_openai') AND wire_protocol = 'genai';",
+    );
+    this.db.exec(
       'CREATE INDEX IF NOT EXISTS idx_model_catalog_credential ON model_catalog (credential_id);',
     );
     this.db.exec(
@@ -3465,7 +3488,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.longContextMultiplier ?? 1.0,
         toTrimmedNull(input.downgradeTargetModelId),
         input.deploymentBackend ?? 'vertex_model_garden_maas',
-        input.wireProtocol ?? 'genai',
+        input.wireProtocol ?? defaultWireProtocolForProvider(input.provider),
         toTrimmedNull(input.upstreamModelId),
         toTrimmedNull(input.vertexProject),
         toTrimmedNull(input.vertexLocation),
@@ -5491,6 +5514,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
                 SUM(CASE WHEN budget_action = 'BLOCK' THEN 1 ELSE 0 END) AS blocked_count
          FROM finops_events
          WHERE event_ts >= ?
+           AND substr(lower(COALESCE(served_model, '')), 1, 12) <> '__agy_probe_'
+           AND substr(lower(COALESCE(requested_model, '')), 1, 12) <> '__agy_probe_'
+           AND lower(COALESCE(client_surface, '')) <> 'ops-model-preflight'
          GROUP BY org_id, bu_id, team_id, user_id`,
       )
       .all(params.monthStartIso) as SqlRow[];
@@ -5507,6 +5533,9 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         `SELECT user_id, SUM(cost_micro_usd) AS spend_micro
          FROM finops_events
          WHERE event_ts >= ?
+           AND substr(lower(COALESCE(served_model, '')), 1, 12) <> '__agy_probe_'
+           AND substr(lower(COALESCE(requested_model, '')), 1, 12) <> '__agy_probe_'
+           AND lower(COALESCE(client_surface, '')) <> 'ops-model-preflight'
          GROUP BY user_id`,
       )
       .all(params.dayStartIso) as SqlRow[];

@@ -394,26 +394,52 @@ export function ChargebackFocusTab({
             />
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[640px] border-collapse text-left text-[11.5px]">
+              <table className="w-full border-collapse text-left text-[11.5px]">
                 <thead>
                   <tr>
-                    <th className="ledger-th">Charge Date</th>
-                    <th className="ledger-th">SubAccount (BU)</th>
-                    <th className="ledger-th">SkuPriceId</th>
-                    <th className="ledger-th text-right">Qty (1M)</th>
-                    <th className="ledger-th text-right">ListCost</th>
-                    <th className="ledger-th text-right">EffectiveCost</th>
+                    <th className="ledger-th px-2 py-2" title="Charge Date">
+                      Date
+                    </th>
+                    <th className="ledger-th px-2 py-2" title="SubAccount (Business Unit)">
+                      BU
+                    </th>
+                    <th className="ledger-th px-2 py-2" title="SkuPriceId">
+                      SKU
+                    </th>
+                    <th className="ledger-th px-2 py-2 text-right" title="Pricing Quantity (1M tokens)">
+                      Qty
+                    </th>
+                    <th className="ledger-th px-2 py-2 text-right" title="ListCost (USD)">
+                      List
+                    </th>
+                    <th className="ledger-th px-2 py-2 text-right" title="EffectiveCost (USD)">
+                      Effective
+                    </th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line font-mono-tabular">
                   {focusPreview.slice(0, 8).map((r, idx) => (
                     <tr key={`${r.ChargePeriodStart}-${r.SkuPriceId}-${idx}`} className="hover:bg-surface-hover">
-                      <td className="px-4 py-2 text-mid">{r.ChargePeriodStart.slice(0, 10)}</td>
-                      <td className="px-4 py-2 font-sans text-ink">{r.SubAccountName}</td>
-                      <td className="px-4 py-2 text-mid">{r.SkuPriceId}</td>
-                      <td className="px-4 py-2 text-right text-mid">{r.PricingQuantity.toFixed(4)}</td>
-                      <td className="px-4 py-2 text-right text-muted">{formatCurrency(r.ListCost, 4)}</td>
-                      <td className="px-4 py-2 text-right font-semibold text-ink">
+                      <td className="whitespace-nowrap px-2 py-2 tabular-nums text-mid">
+                        {r.ChargePeriodStart.slice(0, 10)}
+                      </td>
+                      <td className="px-2 py-2 font-sans text-ink">
+                        <div className="max-w-[90px] truncate" title={r.SubAccountName}>
+                          {r.SubAccountName}
+                        </div>
+                      </td>
+                      <td className="px-2 py-2 text-mid">
+                        <div className="max-w-[155px] truncate" title={r.SkuPriceId}>
+                          {r.SkuPriceId}
+                        </div>
+                      </td>
+                      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-mid">
+                        {r.PricingQuantity.toFixed(4)}
+                      </td>
+                      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-muted">
+                        {formatCurrency(r.ListCost, 4)}
+                      </td>
+                      <td className="whitespace-nowrap px-2 py-2 text-right font-semibold tabular-nums text-ink">
                         {formatCurrency(r.EffectiveCost, 4)}
                       </td>
                     </tr>
