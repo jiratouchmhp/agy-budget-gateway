@@ -962,6 +962,13 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         longContextThreshold: m.longContextThreshold,
         longContextMultiplier: m.longContextMultiplier,
         downgradeTargetModelId: m.downgradeTargetModelId,
+        // Strictly export sanitized routing metadata only — NEVER export API keys or secret refs
+        deploymentBackend: m.deploymentBackend ?? 'vertex_model_garden_maas',
+        wireProtocol: m.wireProtocol ?? 'genai',
+        upstreamModelId: m.upstreamModelId ?? null,
+        vertexLocation: m.vertexLocation ?? null,
+        egressBoundary: m.egressBoundary ?? 'in_perimeter_gcp',
+        lifecycleStatus: m.lifecycleStatus ?? 'active',
       })),
       // Strictly omit webhook URLs (slackWebhookUrl / teamsWebhookUrl) from export
       opsSettings: {
@@ -975,6 +982,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         promptAuditRetentionDays: opsSettings.promptAuditRetentionDays,
         autoDowngradeEnabled: opsSettings.autoDowngradeEnabled,
         allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+        allowManagedVaultApiKeys: opsSettings.allowManagedVaultApiKeys ?? true,
         defaultUserMonthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit,
         defaultUserDailyUsdLimit: opsSettings.defaultUserDailyUsdLimit,
         seatBenchmarkUsdPerUser: opsSettings.seatBenchmarkUsdPerUser,
@@ -1273,22 +1281,45 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         }
 
         for (const m of cfg.models) {
+          const {
+            inlineApiKey: _omitInlineApiKey,
+            verificationToken: _omitVerificationToken,
+            ...safeModelImport
+          } = m;
           if (await services.repo.getModel(m.modelId)) {
             await services.repo.updateModel(m.modelId, {
-              displayName: m.displayName,
-              provider: m.provider,
-              tier: m.tier,
-              enabled: m.enabled,
-              inputUsdPer1m: m.inputUsdPer1m,
-              outputUsdPer1m: m.outputUsdPer1m,
-              cachedInputUsdPer1m: m.cachedInputUsdPer1m,
-              thinkingOutputUsdPer1m: m.thinkingOutputUsdPer1m,
-              longContextThreshold: m.longContextThreshold,
-              longContextMultiplier: m.longContextMultiplier,
-              downgradeTargetModelId: m.downgradeTargetModelId,
+              displayName: safeModelImport.displayName,
+              provider: safeModelImport.provider,
+              tier: safeModelImport.tier,
+              enabled: safeModelImport.enabled,
+              inputUsdPer1m: safeModelImport.inputUsdPer1m,
+              outputUsdPer1m: safeModelImport.outputUsdPer1m,
+              cachedInputUsdPer1m: safeModelImport.cachedInputUsdPer1m,
+              thinkingOutputUsdPer1m: safeModelImport.thinkingOutputUsdPer1m,
+              longContextThreshold: safeModelImport.longContextThreshold,
+              longContextMultiplier: safeModelImport.longContextMultiplier,
+              downgradeTargetModelId: safeModelImport.downgradeTargetModelId,
+              ...(safeModelImport.deploymentBackend !== undefined
+                ? { deploymentBackend: safeModelImport.deploymentBackend }
+                : {}),
+              ...(safeModelImport.wireProtocol !== undefined
+                ? { wireProtocol: safeModelImport.wireProtocol }
+                : {}),
+              ...(safeModelImport.upstreamModelId !== undefined
+                ? { upstreamModelId: safeModelImport.upstreamModelId }
+                : {}),
+              ...(safeModelImport.vertexLocation !== undefined
+                ? { vertexLocation: safeModelImport.vertexLocation }
+                : {}),
+              ...(safeModelImport.egressBoundary !== undefined
+                ? { egressBoundary: safeModelImport.egressBoundary }
+                : {}),
+              ...(safeModelImport.lifecycleStatus !== undefined
+                ? { lifecycleStatus: safeModelImport.lifecycleStatus }
+                : {}),
             });
           } else {
-            await services.repo.createModel(m);
+            await services.repo.createModel(safeModelImport);
           }
         }
 

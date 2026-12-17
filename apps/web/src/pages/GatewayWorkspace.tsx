@@ -18,7 +18,9 @@ import {
   Copy,
   Download,
   Info,
+  KeyRound,
   Laptop,
+  Lock,
   Package,
   Puzzle,
   Save,
@@ -174,6 +176,12 @@ export function GatewayWorkspace({
   const [requireCitizenIdDedup, setRequireCitizenIdDedup] = useState<boolean>(false);
   const [savingBrokerSettings, setSavingBrokerSettings] = useState<boolean>(false);
 
+  // External Model Credential Vault Policy state (Guardrails & Models sub-tab)
+  const [allowManagedVaultApiKeys, setAllowManagedVaultApiKeys] = useState<boolean>(
+    capabilities?.allowManagedVaultApiKeys ?? true,
+  );
+  const [savingVaultPolicy, setSavingVaultPolicy] = useState<boolean>(false);
+
   // Client Distribution Channels state (Distribution & MDM sub-tab)
   const [distIdeExtensionEnabled, setDistIdeExtensionEnabled] = useState<boolean>(
     capabilities?.distIdeExtensionEnabled ?? true,
@@ -255,6 +263,7 @@ export function GatewayWorkspace({
     setBrokerAccessTokenTtlSeconds(String(settingsRes.brokerAccessTokenTtlSeconds ?? 900));
     setEnforceAntigravityClientOnly(Boolean(settingsRes.enforceAntigravityClientOnly));
     setRequireCitizenIdDedup(Boolean(settingsRes.requireCitizenIdDedup));
+    setAllowManagedVaultApiKeys(settingsRes.allowManagedVaultApiKeys ?? true);
     setDistIdeExtensionEnabled(settingsRes.distIdeExtensionEnabled ?? true);
     setDistDesktopInstallerEnabled(settingsRes.distDesktopInstallerEnabled ?? true);
     setDistMdmKitsEnabled(settingsRes.distMdmKitsEnabled ?? true);
@@ -432,6 +441,42 @@ export function GatewayWorkspace({
       return;
     }
     setZeroExposureBrokerEnabled(true);
+  }
+
+  async function handleToggleManagedVaultApiKeys() {
+    if (!canEditOpsSettings || !opsSettings || savingVaultPolicy) return;
+    const nextValue = !allowManagedVaultApiKeys;
+    setAllowManagedVaultApiKeys(nextValue);
+    setSavingVaultPolicy(true);
+    try {
+      const updated = await updateOpsSettings({
+        allowManagedVaultApiKeys: nextValue,
+        expectedUpdatedAt: opsSettings.updatedAt,
+      });
+      handleSettingsSaved(updated);
+      pushToast({
+        variant: 'success',
+        title: nextValue
+          ? 'Managed Encrypted Vault enabled'
+          : 'Enforcing strict GCP Secret Manager only',
+        description: nextValue
+          ? 'External models may use GCP Secret Manager (agy-ext-*) or LITELLM_SALT_KEY encrypted vault credentials.'
+          : 'Direct API key uploads and encrypted-vault rotations are now blocked (allowManagedVaultApiKeys=false); use agy-ext-* Secret Manager references only.',
+      });
+    } catch (err) {
+      setAllowManagedVaultApiKeys(opsSettings.allowManagedVaultApiKeys ?? true);
+      if (err instanceof ApiError && (err.status === 409 || err.code === 'STALE_SETTINGS')) {
+        await handleStaleSettingsConflict();
+      } else {
+        pushToast({
+          variant: 'error',
+          title: 'Failed to update credential vault policy',
+          description: err instanceof Error ? err.message : 'Unable to update Ops settings',
+        });
+      }
+    } finally {
+      setSavingVaultPolicy(false);
+    }
   }
 
   function handleApplyCitizenSafePreset() {
@@ -798,21 +843,113 @@ export function GatewayWorkspace({
             <>
               {/* SUB-TAB 1 & 4: GUARDRAILS & MODELS / TELEMETRY & ALERTS */}
               {settingsSubTab === 'guardrails' || settingsSubTab === 'telemetry' ? (
-                <OpsSettingsPage
-                  capabilities={capabilities}
-                  isOrgAdmin={isOrgAdmin}
-                  readOnly={!canEditOpsSettings}
-                  onboardingCompleted={onboardingCompleted}
-                  operatorEmail={operatorEmail}
-                  opsSettings={opsSettings}
-                  activeSubTab={settingsSubTab}
-                  onSettingsSaved={handleSettingsSaved}
-                  onReloadSettings={loadOpsWorkspaceData}
-                  onRequestConfirmation={setPendingConfirm}
-                  onOpenOnboarding={onOpenOnboarding}
-                  onResetOnboarding={onResetOnboarding}
-                  onRefreshCapabilities={onRefreshCapabilities}
-                />
+                <div className="space-y-5">
+                  <OpsSettingsPage
+                    capabilities={capabilities}
+                    isOrgAdmin={isOrgAdmin}
+                    readOnly={!canEditOpsSettings}
+                    onboardingCompleted={onboardingCompleted}
+                    operatorEmail={operatorEmail}
+                    opsSettings={opsSettings}
+                    activeSubTab={settingsSubTab}
+                    onSettingsSaved={handleSettingsSaved}
+                    onReloadSettings={loadOpsWorkspaceData}
+                    onRequestConfirmation={setPendingConfirm}
+                    onOpenOnboarding={onOpenOnboarding}
+                    onResetOnboarding={onResetOnboarding}
+                    onRefreshCapabilities={onRefreshCapabilities}
+                  />
+
+                  {settingsSubTab === 'guardrails' ? (
+                    <section
+                      data-testid="ops-external-vault-policy-card"
+                      className="ledger-surface space-y-4 p-5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line pb-3">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <KeyRound className="h-4 w-4 text-plot" strokeWidth={1.75} />
+                            <h2 className="text-[14.5px] font-semibold text-ink">
+                              External Model Credential Vault Policy
+                            </h2>
+                          </div>
+                          <p className="mt-0.5 text-xs text-mid">
+                            Control how third-party external model API keys are stored. Keyless GCP
+                            Vertex AI ADC models are unaffected.
+                          </p>
+                        </div>
+                        <StatusTag
+                          label={
+                            allowManagedVaultApiKeys
+                              ? 'SECRET MANAGER + VAULT'
+                              : 'SECRET MANAGER ONLY'
+                          }
+                          tone={allowManagedVaultApiKeys ? 'cobalt' : 'healthy'}
+                          mono
+                        />
+                      </div>
+
+                      <div className="flex items-start justify-between gap-4 rounded-lg border border-line bg-paper p-3.5">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Lock className="h-3.5 w-3.5 text-mid" strokeWidth={1.75} />
+                            <p className="text-xs font-semibold text-ink">
+                              Allow Managed Encrypted Vault for External Model API Keys
+                            </p>
+                          </div>
+                          <p className="text-[11.5px] leading-relaxed text-mid">
+                            When <strong className="font-semibold text-ink">OFF</strong>, strictly
+                            enforces GCP Secret Manager references (
+                            <code className="font-mono-tabular text-ink">agy-ext-*</code>) only and
+                            blocks direct API key uploads or{' '}
+                            <code className="font-mono-tabular text-ink">LITELLM_SALT_KEY</code>{' '}
+                            encrypted vault entries. Control Plane PostgreSQL never stores plaintext
+                            API keys in either mode.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          id="toggle-allow-managed-vault-api-keys"
+                          data-testid="toggle-allow-managed-vault-api-keys"
+                          role="switch"
+                          aria-checked={allowManagedVaultApiKeys}
+                          disabled={!canEditOpsSettings || savingVaultPolicy}
+                          onClick={() => void handleToggleManagedVaultApiKeys()}
+                          className={cn(
+                            'relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50',
+                            allowManagedVaultApiKeys
+                              ? 'border-plot bg-plot'
+                              : 'border-border-strong bg-well',
+                          )}
+                        >
+                          <span
+                            className={cn(
+                              'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                              allowManagedVaultApiKeys ? 'translate-x-4.5' : 'translate-x-0.5',
+                            )}
+                          />
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-muted">
+                        <span>
+                          {savingVaultPolicy
+                            ? 'Persisting policy to Control Plane & Redis…'
+                            : allowManagedVaultApiKeys
+                              ? 'Both agy-ext-* Secret Manager references and LiteLLM Encrypted Vault keys are permitted.'
+                              : 'Strict mode active: only keyless Vertex AI ADC and agy-ext-* Secret Manager references are allowed.'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => selectGatewayTab('models')}
+                          className="font-medium text-plot hover:text-blue-5"
+                        >
+                          Open Models &amp; Credential Vault →
+                        </button>
+                      </div>
+                    </section>
+                  ) : null}
+                </div>
               ) : null}
 
               {/* SUB-TAB 2: WORKSTATION ACCESS */}

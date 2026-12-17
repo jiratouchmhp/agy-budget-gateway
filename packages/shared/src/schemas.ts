@@ -108,9 +108,75 @@ export const BudgetStatusSchema = z.enum(['healthy', 'alert', 'downgraded', 'blo
 
 export const BudgetDecisionSchema = z.enum(['ALLOW', 'DOWNGRADE', 'BLOCK']);
 
-export const ModelProviderSchema = z.enum(['google', 'anthropic', 'openai', 'xai']);
+export const ModelProviderSchema = z.enum([
+  'google',
+  'anthropic',
+  'openai',
+  'xai',
+  'meta',
+  'mistral',
+  'deepseek',
+  'azure_openai',
+  'custom_openai',
+]);
+
+export const ModelProviderFilterSchema = z.enum([
+  'all',
+  'google',
+  'anthropic',
+  'openai',
+  'xai',
+  'meta',
+  'mistral',
+  'deepseek',
+  'azure_openai',
+  'custom_openai',
+]);
 
 export const ModelTierSchema = z.enum(['flash_lite', 'flash', 'pro', 'frontier']);
+
+export const ModelDeploymentBackendSchema = z.enum([
+  'vertex_model_garden_maas',
+  'vertex_dedicated_endpoint',
+  'external_provider_key',
+  'openai_compatible_custom',
+]);
+
+export const ModelWireProtocolSchema = z.enum(['genai', 'openai', 'anthropic']);
+
+export const ModelLifecycleStatusSchema = z.enum(['draft', 'pilot', 'active', 'deprecated']);
+
+export const ModelEgressBoundarySchema = z.enum(['in_perimeter_gcp', 'external_egress']);
+
+export const ModelBillingReconciliationSchema = z.enum([
+  'gcp_billing_export',
+  'gateway_estimated_only',
+]);
+
+export const ModelRouteSyncStatusSchema = z.enum([
+  'synced',
+  'config_yaml',
+  'drift_missing_in_gateway',
+  'draft_not_routed',
+  'offline',
+]);
+
+export const ProviderCredentialStorageModeSchema = z.enum([
+  'gcp_adc_keyless',
+  'gcp_secret_manager',
+  'litellm_encrypted_vault',
+]);
+
+export const ProviderCredentialStatusSchema = z.enum([
+  'verified',
+  'unverified',
+  'error',
+  'disabled',
+]);
+
+export const ModelPreFlightStatusSchema = z.enum(['completed', 'incomplete', 'failed']);
+
+export const ModelLiveTestStatusSchema = z.enum(['passed', 'warning', 'failed']);
 
 export const ModelArmorModeSchema = z.enum(['enforce_mask', 'observe_only', 'disabled']);
 
@@ -333,6 +399,218 @@ const OptionalNullableSafeHttpsUrlSchema = z
       ),
   ])
   .transform((val) => (val === '' ? null : val));
+
+/** Matches valid GCP Project IDs (standard lowercase slug or legacy `domain:project`). */
+export const GCP_PROJECT_ID_REGEX =
+  /^(?:[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?:)?[a-z][a-z0-9-]{4,29}$/;
+
+/** Strictly validates GCP Secret Manager resource references (`projects/<project>/secrets/<secret>[/versions/<num|latest>]`). */
+export const SAFE_SECRET_MANAGER_REF_REGEX =
+  /^projects\/[a-z0-9-]{4,64}\/secrets\/[A-Za-z0-9_-]{3,128}(\/versions\/([0-9]+|latest))?$/;
+
+/**
+ * Blocks LiteLLM / shell environment variable interpolation syntax (`os.environ/...` and `${...}`)
+ * in user-supplied model routing and credential fields (mitigates CVE-2026-59819).
+ */
+export function containsEnvInterpolation(val: string): boolean {
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  return /os\.environ\s*[\/[.]/i.test(trimmed) || /\$\{[^}]*\}/.test(trimmed);
+}
+
+const NO_ENV_INTERPOLATION_MESSAGE =
+  'Must not contain environment variable interpolation (os.environ/ or ${...})';
+
+const SafeWriteOnlyApiKeySchema = z
+  .string()
+  .trim()
+  .min(4, 'API key must be at least 4 characters')
+  .max(4096)
+  .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+  .refine((v) => !/[\r\n\0]/.test(v), 'API key must not contain newline or control characters');
+
+const OptionalNullableWriteOnlyApiKeySchema = z
+  .union([z.literal(''), z.null(), SafeWriteOnlyApiKeySchema])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalInlineApiKeySchema = z
+  .union([z.literal(''), z.null(), SafeWriteOnlyApiKeySchema])
+  .transform((val) => (val === '' || val === null ? undefined : val))
+  .optional();
+
+const OptionalNullableSecretManagerRefSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .max(256)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine(
+        (v) => SAFE_SECRET_MANAGER_REF_REGEX.test(v),
+        'Secret Manager reference must match projects/<project>/secrets/<secret>[/versions/<version|latest>]',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableSafeApiBaseSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .max(512)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine((v) => {
+        try {
+          new URL(v);
+          return true;
+        } catch {
+          return false;
+        }
+      }, 'API base must be a valid https:// URL')
+      .refine(
+        isSafeHttpsIssuerUrl,
+        'API base must be an https:// URL targeting a non-private, non-metadata host',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableUpstreamModelIdSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(256)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine(
+        (v) => /^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/.test(v),
+        'Upstream model ID must contain only letters, digits, and . _ : / @ -',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableVertexProjectSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .max(128)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine(
+        (v) => GCP_PROJECT_ID_REGEX.test(v),
+        'Vertex project must be a valid lowercase Google Cloud project ID',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableVertexLocationSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .max(64)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine(
+        (v) => /^[a-z][a-z0-9-]{1,63}$/.test(v),
+        'Vertex location must be a valid GCP region or "global" (e.g. us-central1, global)',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableVertexEndpointIdSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .max(256)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine(
+        (v) =>
+          /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(v) ||
+          /^projects\/[a-z0-9-]{4,64}\/locations\/[a-z][a-z0-9-]{1,63}\/endpoints\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(
+            v,
+          ),
+        'Vertex endpoint ID must be an endpoint ID or projects/<project>/locations/<location>/endpoints/<id>',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableApiVersionSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine(
+        (v) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v),
+        'API version must contain only letters, digits, ".", "_", or "-"',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableCredentialIdSchema = z
+  .union([z.literal(''), z.null(), z.string().trim().min(1).max(128)])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableLiteLlmIdentifierSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE)
+      .refine(
+        (v) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v),
+        'Identifier must contain only letters, digits, ".", "_", or "-"',
+      ),
+  ])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableDeprecationNoticeSchema = z
+  .union([z.literal(''), z.null(), z.string().trim().min(1).max(500)])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalNullableModelIdRefSchema = z
+  .union([z.literal(''), z.null(), SlugIdSchema])
+  .transform((val) => (val === '' ? null : val));
+
+const OptionalVerificationTokenSchema = z
+  .union([
+    z.literal(''),
+    z.null(),
+    z
+      .string()
+      .trim()
+      .min(8)
+      .max(2048)
+      .refine((v) => !containsEnvInterpolation(v), NO_ENV_INTERPOLATION_MESSAGE),
+  ])
+  .transform((val) => (val === '' || val === null ? undefined : val))
+  .optional();
+
+const PilotTeamIdsSchema = z
+  .array(z.string().trim().min(1).max(64))
+  .max(100)
+  .transform((arr) => Array.from(new Set(arr)));
 
 const OptionalNullableSourceIdSchema = z
   .union([z.literal(''), z.null(), z.string().trim().min(1).max(64)])
@@ -645,7 +923,7 @@ export const UsageAnalyticsQuerySchema = z.object({
   range: UsageTimeRangeSchema.default('mtd'),
   month: BillingMonthParamSchema,
   source: TelemetrySourceIdSchema.default('all'),
-  provider: z.enum(['all', 'google', 'anthropic', 'openai', 'xai']).default('all'),
+  provider: ModelProviderFilterSchema.default('all'),
   modelId: z.string().trim().max(128).optional(),
   clientSurface: z.string().trim().max(64).optional(),
   childSearch: z.string().trim().max(120).optional(),
@@ -735,6 +1013,29 @@ export const ModelCatalogEntrySchema = z.object({
   longContextThreshold: z.number().int().min(0).max(10_000_000),
   longContextMultiplier: z.number().min(1).max(20),
   downgradeTargetModelId: z.string().trim().min(1).nullable(),
+  servedByGateway: z.boolean().optional(),
+  deploymentBackend: ModelDeploymentBackendSchema.optional(),
+  wireProtocol: ModelWireProtocolSchema.optional(),
+  upstreamModelId: z.string().nullable().optional(),
+  vertexProject: z.string().nullable().optional(),
+  vertexLocation: z.string().nullable().optional(),
+  vertexEndpointId: z.string().nullable().optional(),
+  apiBase: z.string().nullable().optional(),
+  credentialId: z.string().nullable().optional(),
+  credentialName: z.string().nullable().optional(),
+  litellmModelId: z.string().nullable().optional(),
+  lifecycleStatus: ModelLifecycleStatusSchema.optional(),
+  egressBoundary: ModelEgressBoundarySchema.optional(),
+  billingReconciliation: ModelBillingReconciliationSchema.optional(),
+  pilotTeamIds: z.array(z.string()).optional(),
+  deprecationNotice: z.string().nullable().optional(),
+  replacementModelId: z.string().nullable().optional(),
+  complianceApprovedBy: z.string().nullable().optional(),
+  complianceApprovedAt: z.string().nullable().optional(),
+  lastLiveTestAt: z.string().nullable().optional(),
+  lastLiveTestStatus: ModelLiveTestStatusSchema.nullable().optional(),
+  lastLiveTestLatencyMs: z.number().min(0).nullable().optional(),
+  routeSyncStatus: ModelRouteSyncStatusSchema.optional(),
   updatedAt: z.string().optional(),
 });
 
@@ -751,6 +1052,38 @@ export const CreateModelCatalogInputSchema = z.object({
   longContextThreshold: z.number().int().min(0).max(10_000_000).default(200_000),
   longContextMultiplier: z.number().min(1).max(20).default(1.0),
   downgradeTargetModelId: z.string().trim().min(1).nullable().default(null),
+  deploymentBackend: ModelDeploymentBackendSchema.optional(),
+  wireProtocol: ModelWireProtocolSchema.optional(),
+  upstreamModelId: OptionalNullableUpstreamModelIdSchema.optional(),
+  vertexProject: OptionalNullableVertexProjectSchema.optional(),
+  vertexLocation: OptionalNullableVertexLocationSchema.optional(),
+  vertexEndpointId: OptionalNullableVertexEndpointIdSchema.optional(),
+  apiBase: OptionalNullableSafeApiBaseSchema.optional(),
+  credentialId: OptionalNullableCredentialIdSchema.optional(),
+  credentialName: z
+    .union([z.literal(''), z.null(), z.string().trim().max(120)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  litellmModelId: OptionalNullableLiteLlmIdentifierSchema.optional(),
+  lifecycleStatus: ModelLifecycleStatusSchema.optional(),
+  egressBoundary: ModelEgressBoundarySchema.optional(),
+  billingReconciliation: ModelBillingReconciliationSchema.optional(),
+  pilotTeamIds: PilotTeamIdsSchema.optional(),
+  deprecationNotice: OptionalNullableDeprecationNoticeSchema.optional(),
+  replacementModelId: OptionalNullableModelIdRefSchema.optional(),
+  complianceApprovedBy: z
+    .union([z.literal(''), z.null(), z.string().trim().max(120)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  complianceApprovedAt: OptionalNullableIsoDatetimeSchema.optional(),
+  lastLiveTestAt: OptionalNullableIsoDatetimeSchema.optional(),
+  lastLiveTestStatus: ModelLiveTestStatusSchema.nullable().optional(),
+  lastLiveTestLatencyMs: z.number().min(0).max(600_000).nullable().optional(),
+  routeSyncStatus: ModelRouteSyncStatusSchema.optional(),
+  verificationToken: OptionalVerificationTokenSchema,
+  enforcePreFlightCheck: z.boolean().optional(),
+  complianceAcknowledged: z.boolean().optional(),
+  inlineApiKey: OptionalInlineApiKeySchema,
 });
 
 export const UpdateModelCatalogInputSchema = z.object({
@@ -765,7 +1098,330 @@ export const UpdateModelCatalogInputSchema = z.object({
   longContextThreshold: z.number().int().min(0).max(10_000_000).optional(),
   longContextMultiplier: z.number().min(1).max(20).optional(),
   downgradeTargetModelId: z.string().trim().min(1).nullable().optional(),
+  deploymentBackend: ModelDeploymentBackendSchema.optional(),
+  wireProtocol: ModelWireProtocolSchema.optional(),
+  upstreamModelId: OptionalNullableUpstreamModelIdSchema.optional(),
+  vertexProject: OptionalNullableVertexProjectSchema.optional(),
+  vertexLocation: OptionalNullableVertexLocationSchema.optional(),
+  vertexEndpointId: OptionalNullableVertexEndpointIdSchema.optional(),
+  apiBase: OptionalNullableSafeApiBaseSchema.optional(),
+  credentialId: OptionalNullableCredentialIdSchema.optional(),
+  credentialName: z
+    .union([z.literal(''), z.null(), z.string().trim().max(120)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  litellmModelId: OptionalNullableLiteLlmIdentifierSchema.optional(),
+  lifecycleStatus: ModelLifecycleStatusSchema.optional(),
+  egressBoundary: ModelEgressBoundarySchema.optional(),
+  billingReconciliation: ModelBillingReconciliationSchema.optional(),
+  pilotTeamIds: PilotTeamIdsSchema.optional(),
+  deprecationNotice: OptionalNullableDeprecationNoticeSchema.optional(),
+  replacementModelId: OptionalNullableModelIdRefSchema.optional(),
+  complianceApprovedBy: z
+    .union([z.literal(''), z.null(), z.string().trim().max(120)])
+    .transform((val) => (val === '' ? null : val))
+    .optional(),
+  complianceApprovedAt: OptionalNullableIsoDatetimeSchema.optional(),
+  lastLiveTestAt: OptionalNullableIsoDatetimeSchema.optional(),
+  lastLiveTestStatus: ModelLiveTestStatusSchema.nullable().optional(),
+  lastLiveTestLatencyMs: z.number().min(0).max(600_000).nullable().optional(),
+  routeSyncStatus: ModelRouteSyncStatusSchema.optional(),
+  verificationToken: OptionalVerificationTokenSchema,
+  complianceAcknowledged: z.boolean().optional(),
 });
+
+export const ProviderCredentialSchema = z.object({
+  credentialId: z.string().min(1),
+  name: z.string().min(1),
+  provider: ModelProviderSchema,
+  storageMode: ProviderCredentialStorageModeSchema,
+  secretManagerRef: z.string().nullable(),
+  maskedKeyPreview: z.string().nullable(),
+  keyFingerprintSha256: z.string().nullable(),
+  litellmCredentialName: z.string().nullable(),
+  apiBase: z.string().nullable(),
+  apiVersion: z.string().nullable(),
+  status: ProviderCredentialStatusSchema,
+  lastTestedAt: z.string().nullable(),
+  lastTestStatus: z.enum(['passed', 'failed']).nullable(),
+  lastTestMessage: z.string().nullable(),
+  rotatedAt: z.string().nullable(),
+  expiresAt: z.string().nullable(),
+  boundModelCount: z.number().int().min(0).optional(),
+  createdBy: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+
+export const CreateProviderCredentialInputSchema = z
+  .object({
+    credentialId: SlugIdSchema.optional(),
+    name: z.string().trim().min(2).max(120),
+    provider: ModelProviderSchema,
+    storageMode: ProviderCredentialStorageModeSchema,
+    secretManagerRef: OptionalNullableSecretManagerRefSchema.optional().default(null),
+    apiKey: OptionalNullableWriteOnlyApiKeySchema.optional().default(null),
+    litellmCredentialName: OptionalNullableLiteLlmIdentifierSchema.optional().default(null),
+    apiBase: OptionalNullableSafeApiBaseSchema.optional().default(null),
+    apiVersion: OptionalNullableApiVersionSchema.optional().default(null),
+    expiresAt: OptionalNullableIsoDatetimeSchema.optional().default(null),
+  })
+  .superRefine((val, ctx) => {
+    if (val.storageMode === 'gcp_secret_manager' && !val.secretManagerRef) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['secretManagerRef'],
+        message: 'secretManagerRef is required when storageMode is gcp_secret_manager',
+      });
+    }
+    if (val.storageMode === 'litellm_encrypted_vault' && !val.apiKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['apiKey'],
+        message: 'apiKey is required when storageMode is litellm_encrypted_vault',
+      });
+    }
+    if (val.storageMode !== 'litellm_encrypted_vault' && val.apiKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['apiKey'],
+        message: 'Raw apiKey is only permitted when storageMode is litellm_encrypted_vault',
+      });
+    }
+  });
+
+export const UpdateProviderCredentialInputSchema = z
+  .object({
+    name: z.string().trim().min(2).max(120).optional(),
+    provider: ModelProviderSchema.optional(),
+    storageMode: ProviderCredentialStorageModeSchema.optional(),
+    secretManagerRef: OptionalNullableSecretManagerRefSchema.optional(),
+    litellmCredentialName: OptionalNullableLiteLlmIdentifierSchema.optional(),
+    apiBase: OptionalNullableSafeApiBaseSchema.optional(),
+    apiVersion: OptionalNullableApiVersionSchema.optional(),
+    status: ProviderCredentialStatusSchema.optional(),
+    expiresAt: OptionalNullableIsoDatetimeSchema.optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.storageMode === 'gcp_secret_manager' && val.secretManagerRef === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['secretManagerRef'],
+        message: 'secretManagerRef cannot be cleared when storageMode is gcp_secret_manager',
+      });
+    }
+  });
+
+export const RotateProviderCredentialInputSchema = z
+  .object({
+    secretManagerRef: OptionalNullableSecretManagerRefSchema.optional(),
+    apiKey: OptionalNullableWriteOnlyApiKeySchema.optional(),
+    expiresAt: OptionalNullableIsoDatetimeSchema.optional(),
+    reason: z.string().trim().min(2).max(250).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (!val.secretManagerRef && !val.apiKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['apiKey'],
+        message: 'Specify a new secretManagerRef or apiKey to rotate this credential',
+      });
+    }
+    if (val.secretManagerRef && val.apiKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['apiKey'],
+        message: 'Provide either secretManagerRef or apiKey, not both',
+      });
+    }
+  });
+
+export const TestProviderCredentialInputSchema = z
+  .object({
+    credentialId: OptionalNullableCredentialIdSchema.optional(),
+    provider: ModelProviderSchema.optional(),
+    storageMode: ProviderCredentialStorageModeSchema.optional(),
+    secretManagerRef: OptionalNullableSecretManagerRefSchema.optional(),
+    apiKey: OptionalNullableWriteOnlyApiKeySchema.optional(),
+    apiBase: OptionalNullableSafeApiBaseSchema.optional(),
+    apiVersion: OptionalNullableApiVersionSchema.optional(),
+    probeModelId: OptionalNullableUpstreamModelIdSchema.optional(),
+    persistStatus: z.boolean().optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (!val.credentialId && val.storageMode) {
+      if (val.storageMode === 'gcp_secret_manager' && !val.secretManagerRef) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['secretManagerRef'],
+          message: 'secretManagerRef is required when storageMode is gcp_secret_manager',
+        });
+      }
+      if (val.storageMode === 'litellm_encrypted_vault' && !val.apiKey) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['apiKey'],
+          message: 'apiKey is required when storageMode is litellm_encrypted_vault',
+        });
+      }
+    }
+    if (val.storageMode && val.storageMode !== 'litellm_encrypted_vault' && val.apiKey) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['apiKey'],
+        message: 'Raw apiKey is only permitted when storageMode is litellm_encrypted_vault',
+      });
+    }
+  });
+
+export const ProviderCredentialTestResponseSchema = z.object({
+  ok: z.boolean(),
+  storageMode: ProviderCredentialStorageModeSchema,
+  latencyMs: z.number().min(0),
+  message: z.string(),
+  maskedKeyPreview: z.string().nullable().optional(),
+  discoveredUpstreamModels: z.array(z.string()).optional(),
+  remediation: z.string().nullable().optional(),
+});
+
+export const ModelOnboardingReadinessCheckSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  severity: z.enum(['critical', 'warning', 'info']),
+  status: z.enum(['pass', 'warn', 'fail']),
+  latencyMs: z.number().min(0).optional(),
+  detail: z.string(),
+  remediation: z.string().nullable().optional(),
+});
+
+export const ModelOnboardingReadinessResponseSchema = z.object({
+  overallStatus: z.enum(['completed', 'degraded', 'blocked']),
+  readyToOnboard: z.boolean(),
+  checkedAt: z.string(),
+  checks: z.array(ModelOnboardingReadinessCheckSchema),
+  gatewayStoreModelInDb: z.boolean(),
+  allowManagedVaultApiKeys: z.boolean(),
+  defaultGcpProjectId: z.string().nullable(),
+  defaultGcpRegion: z.string(),
+  activeModelArmorMode: ModelArmorModeSchema,
+});
+
+export const ModelCandidateTestCheckSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  severity: z.enum(['critical', 'warning', 'info']),
+  status: z.enum(['pass', 'warn', 'fail', 'skipped']),
+  latencyMs: z.number().min(0).optional(),
+  detail: z.string(),
+  remediation: z.string().nullable().optional(),
+});
+
+export const ModelCandidateTestInputSchema = z.object({
+  modelId: SlugIdSchema,
+  displayName: z.string().trim().min(2).max(120).optional(),
+  provider: ModelProviderSchema,
+  tier: ModelTierSchema.optional(),
+  deploymentBackend: ModelDeploymentBackendSchema.default('vertex_model_garden_maas'),
+  wireProtocol: ModelWireProtocolSchema.optional(),
+  upstreamModelId: OptionalNullableUpstreamModelIdSchema.optional(),
+  vertexProject: OptionalNullableVertexProjectSchema.optional(),
+  vertexLocation: OptionalNullableVertexLocationSchema.optional(),
+  vertexEndpointId: OptionalNullableVertexEndpointIdSchema.optional(),
+  apiBase: OptionalNullableSafeApiBaseSchema.optional(),
+  credentialId: OptionalNullableCredentialIdSchema.optional(),
+  inlineApiKey: OptionalInlineApiKeySchema,
+  inputUsdPer1m: z.number().min(0).max(10_000).optional(),
+  outputUsdPer1m: z.number().min(0).max(10_000).optional(),
+  cachedInputUsdPer1m: z.number().min(0).max(10_000).optional(),
+  thinkingOutputUsdPer1m: z.number().min(0).max(10_000).optional(),
+  longContextThreshold: z.number().int().min(0).max(10_000_000).optional(),
+  longContextMultiplier: z.number().min(1).max(20).optional(),
+  lifecycleStatus: ModelLifecycleStatusSchema.optional(),
+  complianceAcknowledged: z.boolean().optional(),
+  probePrompt: z.string().trim().min(1).max(4_000).optional(),
+  maxOutputTokens: z.number().int().min(1).max(8_192).optional(),
+});
+
+export const ModelCandidateTestResponseSchema = z.object({
+  ok: z.boolean(),
+  preFlightStatus: ModelPreFlightStatusSchema,
+  canPublish: z.boolean(),
+  verificationToken: z.string().nullable(),
+  verificationExpiresAt: z.string().nullable(),
+  specFingerprint: z.string(),
+  testedAt: z.string(),
+  totalLatencyMs: z.number().min(0),
+  completedChecks: z.number().int().min(0),
+  totalChecks: z.number().int().min(0),
+  checks: z.array(ModelCandidateTestCheckSchema),
+  probeResponseText: z.string().optional(),
+  probeUsage: z
+    .object({
+      inputTokens: z.number().int().min(0),
+      outputTokens: z.number().int().min(0),
+      estimatedUsd: z.number().min(0),
+    })
+    .optional(),
+  detectedWireProtocol: ModelWireProtocolSchema,
+  egressBoundary: ModelEgressBoundarySchema,
+  billingReconciliation: ModelBillingReconciliationSchema,
+});
+
+export const ModelGardenPresetSchema = z.object({
+  modelId: z.string().min(1),
+  displayName: z.string().min(1),
+  provider: ModelProviderSchema,
+  tier: ModelTierSchema,
+  deploymentBackend: ModelDeploymentBackendSchema,
+  wireProtocol: ModelWireProtocolSchema,
+  upstreamModelId: z.string().min(1),
+  defaultLocation: z.string().min(1),
+  inputUsdPer1m: z.number().min(0),
+  outputUsdPer1m: z.number().min(0),
+  cachedInputUsdPer1m: z.number().min(0),
+  thinkingOutputUsdPer1m: z.number().min(0),
+  longContextThreshold: z.number().int().min(0),
+  longContextMultiplier: z.number().min(1),
+  description: z.string(),
+  isLiveDiscovered: z.boolean().optional(),
+  resourceName: z.string().optional(),
+});
+
+export const ModelGardenDedicatedEndpointSchema = z.object({
+  endpointId: z.string().min(1),
+  displayName: z.string().min(1),
+  location: z.string().min(1),
+  resourceName: z.string().min(1),
+  deployedModelsCount: z.number().int().min(0),
+});
+
+export const ModelGardenDiscoveryResponseSchema = z.object({
+  projectId: z.string().nullable(),
+  location: z.string(),
+  liveDiscoveryStatus: z.enum(['live', 'presets_only']),
+  liveDiscoveryMessage: z.string().nullable(),
+  presets: z.array(ModelGardenPresetSchema),
+  dedicatedEndpoints: z.array(ModelGardenDedicatedEndpointSchema),
+});
+
+export const PromoteModelLifecycleInputSchema = z
+  .object({
+    lifecycleStatus: ModelLifecycleStatusSchema,
+    pilotTeamIds: PilotTeamIdsSchema.optional(),
+    deprecationNotice: OptionalNullableDeprecationNoticeSchema.optional(),
+    replacementModelId: OptionalNullableModelIdRefSchema.optional(),
+    verificationToken: OptionalVerificationTokenSchema,
+    complianceAcknowledged: z.boolean().optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.lifecycleStatus === 'pilot' && val.pilotTeamIds && val.pilotTeamIds.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['pilotTeamIds'],
+        message: 'pilotTeamIds must contain at least one team when explicitly provided for pilot stage',
+      });
+    }
+  });
 
 // ---------------------------------------------------------------------------
 // (d) Operations & Guardrail Settings CRUD Schemas
@@ -784,6 +1440,7 @@ export const OpsSettingsSchema = z.object({
   promptAuditRetentionDays: z.number().int().min(1).max(3650),
   autoDowngradeEnabled: z.boolean(),
   allowPhase1StaticKeys: z.boolean().default(true),
+  allowManagedVaultApiKeys: z.boolean().optional().default(false),
   defaultUserMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   defaultUserDailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
   seatBenchmarkUsdPerUser: z.number().min(0).max(1_000).optional(),
@@ -829,6 +1486,7 @@ export const UpdateOpsSettingsInputSchema = z.object({
   promptAuditRetentionDays: z.number().int().min(1).max(3650).optional(),
   autoDowngradeEnabled: z.boolean().optional(),
   allowPhase1StaticKeys: z.boolean().optional(),
+  allowManagedVaultApiKeys: z.boolean().optional(),
   defaultUserMonthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   defaultUserDailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
   seatBenchmarkUsdPerUser: z.number().min(0).max(1_000).optional(),
@@ -1749,6 +2407,7 @@ export const FinOpsLogsQuerySchema = z.object({
   buId: z.string().trim().optional(),
   teamId: z.string().trim().optional(),
   userId: z.string().trim().optional(),
+  provider: ModelProviderFilterSchema.optional(),
   modelId: z.string().trim().optional(),
   budgetAction: BudgetDecisionSchema.optional(),
   httpStatusClass: FinOpsStatusClassSchema.optional(),
@@ -1929,6 +2588,7 @@ export const OpsCapabilitiesSchema = z.object({
   directVertexPaygConfigured: z.boolean().optional(),
   billingModel: z.literal('vertex_payg').optional(),
   allowPhase1StaticKeys: z.boolean().optional(),
+  allowManagedVaultApiKeys: z.boolean().optional(),
   mtlsEnabled: z.boolean().optional(),
   activePhase1KeyCount: z.number().int().min(0).optional(),
   deploymentProfile: DeploymentProfileSchema.optional(),
@@ -1965,10 +2625,6 @@ export const DirectPaygoLocationSchema = z.enum(['global', 'us', 'eu']);
  */
 export const WIF_PROVIDER_RESOURCE_REGEX =
   /^(?:\/\/iam\.googleapis\.com\/)?locations\/[^/\s]+\/workforcePools\/[^/\s]+\/providers\/[^/\s]+$/;
-
-/** Matches valid GCP Project IDs (standard lowercase slug or legacy `domain:project`). */
-export const GCP_PROJECT_ID_REGEX =
-  /^(?:[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?:)?[a-z][a-z0-9-]{4,29}$/;
 
 export const DirectPaygoMdmQuerySchema = z.object({
   gcpProjectId: z
@@ -2194,7 +2850,7 @@ export const FinOpsEfficiencyQuerySchema = z.object({
   range: UsageTimeRangeSchema.default('14d'),
   month: BillingMonthParamSchema,
   source: TelemetrySourceIdSchema.default('all'),
-  provider: z.enum(['all', 'google', 'anthropic', 'openai', 'xai']).default('all'),
+  provider: ModelProviderFilterSchema.default('all'),
   modelId: z.string().trim().max(128).optional(),
   clientSurface: z.string().trim().max(64).optional(),
 });
@@ -2205,7 +2861,7 @@ export const ChargebackQuerySchema = z.object({
   range: UsageTimeRangeSchema.default('mtd'),
   month: BillingMonthParamSchema,
   source: TelemetrySourceIdSchema.default('all'),
-  provider: z.enum(['all', 'google', 'anthropic', 'openai', 'xai']).default('all'),
+  provider: ModelProviderFilterSchema.default('all'),
 });
 
 export const SendFinOpsDigestInputSchema = z.object({

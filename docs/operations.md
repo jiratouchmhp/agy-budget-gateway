@@ -103,7 +103,7 @@ gcloud pubsub subscriptions pull "agy-budget-alerts-sub-<ENV>" \
 
 ### Canonical model catalog (December 2026 USD per 1M tokens)
 
-Four first-party Gemini 4 models ship enabled by default. Seven third-party Model Garden partner models ship pre-priced and disabled until enabled in Vertex AI Model Garden and uncommented in `gateway/config.yaml`. Both `packages/shared/src/pricing.ts` and `gateway/callbacks.py` use this table.
+Four first-party Gemini 4 models ship enabled by default in `gateway/config.yaml` so baseline 1P routing is always available on cold start. Seven third-party Model Garden partner models ship pre-priced and disabled until enabled in Vertex AI Model Garden and onboarded or synced dynamically via **Gateway → Models** (`store_model_in_db: true`, zero Cloud Run redeploy). Both `packages/shared/src/pricing.ts` and `gateway/callbacks.py` use this table.
 
 | Model ID | Provider | Tier | Input / 1M | Output & Thinking / 1M | Cached / 1M | Long Context | 90% Downgrade Target |
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -119,11 +119,66 @@ Four first-party Gemini 4 models ship enabled by default. Seven third-party Mode
 | `gpt-6.3-astra` | `openai` | `frontier` | `$8.00` | `$40.00` | `$0.40` | `>272K` (`2.0x`) | `gemini-4-hydrogen` |
 | `grok-4.7` | `xai` | `pro` | `$2.00` | `$6.00` | `$0.50` | `>200K` (`2.0x`) | `gemini-4-hydrogen` |
 
+### Enterprise Model Onboarding Workflow & Zero-Redeploy Routing (`store_model_in_db: true`)
+
+`gateway/config.yaml` enables `general_settings.store_model_in_db: true` alongside `allow_requests_on_db_unavailable: true`. Baseline 1P Gemini 4 models remain declared in `gateway/config.yaml` for resilient cold starts, while all additional models register dynamically through LiteLLM OSS (`/model/new`, `/model/update`, `/model/delete`) with **zero Cloud Run redeploys**:
+
+- **Supported backends:**
+  1. **Vertex AI Model Garden MaaS (`vertex_model_garden_maas`):** In-perimeter GCP (`in_perimeter_gcp`), keyless `agy-gateway-sa` ADC auth, reconciled against BigQuery Cloud Billing Export (`gcp_billing_export`). Live project discovery is available via `GET /api/v1/models/discover-model-garden`.
+  2. **Vertex AI Dedicated Endpoints (`vertex_dedicated_endpoint`):** In-perimeter GCP private/fine-tuned endpoints (`projects/<project>/locations/<region>/endpoints/<id>`) using keyless ADC.
+  3. **External Provider Keys & Custom OpenAI-Compatible (`external_provider_key`, `openai_compatible_custom`):** External egress (`external_egress`), billed via gateway estimates (`gateway_estimated_only`), authenticated via **Provider Credentials** (GCP Secret Manager `agy-ext-*` or LiteLLM Encrypted Vault).
+- **Mandatory Pre-Flight Completion Gate:** Before creating or promoting any `pilot` or `active` model, the operator must pass `POST /api/v1/models/test-candidate` (or Step 4 of **+ Onboard Model**). The server validates gateway router health, credential reachability, SSRF/interpolation safety (blocking `os.environ/` and `${...}`), pricing sanity, and executes a real completion probe, returning a 15-minute HMAC-signed `verificationToken` bound to the candidate's exact routing spec. Requests without a fresh matching token fail closed with `HTTP 412 PREFLIGHT_CHECK_INCOMPLETE`. Operators may still save unverified entries as inactive **`draft`** records and verify them later via **Promote to GA**.
+- **Pilot-to-GA Lifecycle & Deprecation:**
+  - **Pilot (`lifecycleStatus: "pilot"`):** Automatically adds the model to selected pilot teams' `allowedModelIds` allowlists (synced to Redis) so only those teams can invoke it while FinOps verifies latency and token burn.
+  - **Promote to GA (`POST /api/v1/models/:modelId/promote`):** Moves a `pilot` model (or a pre-flight verified `draft` model) to org-wide `active` status, registers its LiteLLM DB route if absent, clears pilot team scoping, and syncs Redis `agy:model:<modelId>`.
+  - **Deprecation:** Use **Edit** (`PATCH /api/v1/models/:modelId`) to adjust USD/1M pricing, 90% auto-downgrade targets, or mark a model `deprecated` with a `deprecationNotice` and `replacementModelId`.
+- **Live Drift Detection & 1-Click Route Sync:** `GET /api/v1/models` reconciles Control Plane catalog records against live LiteLLM `/model/info` and `/v1/models`. If an enabled or DB-managed model is missing in LiteLLM (for example after a database restore), the **Gateway → Models** status strip surfaces **`DRIFT DETECTED`** and marks affected rows **`DRIFT — SYNC`**. Click **Sync Route** (or call `POST /api/v1/models/:modelId/sync-gateway`) to re-register the route live without redeploying Cloud Run.
+
+### External Provider Credential Vaulting and Zero-Downtime Rotation
+
+Raw external provider API keys are **never** stored in Control Plane PostgreSQL, returned by any `GET` endpoint, written to admin audit logs, or included in `/api/v1/ops/export-config` snapshots. Manage all external credentials under **Gateway → Models → Provider Credentials** (`/api/v1/model-credentials`, restricted to `org_admin`).
+
+| Storage Mode | How keys are resolved at runtime | Security & Governance Posture |
+| :--- | :--- | :--- |
+| **GCP Secret Manager (`gcp_secret_manager` — Recommended)** | Control Plane stores only the validated resource reference `projects/<project>/secrets/agy-ext-<name>/versions/<ver\|latest>` and registers `agy_secret_ref` on the LiteLLM route. On each request, `gateway/callbacks.py` validates the same-project `agy-ext-` prefix, fetches the secret via ADC (cached 300s in memory), injects `api_key`, and unconditionally strips `agy_secret_ref` before forwarding upstream. | Strict least privilege (`external_provider_secret_ids` in Terraform grants `roles/secretmanager.secretAccessor` per secret to `agy-gateway-sa-<env>`). Platform secrets (such as `agy-pg-password-*`) are rejected fail-closed with `HTTP 403`. |
+| **LiteLLM Encrypted Vault (`litellm_encrypted_vault`)** | Control Plane stores only masked preview (`sk-...1234`), SHA-256 fingerprint, and expiry metadata. On model registration or rotation, the write-only key is forwarded over internal IAM-authenticated HTTPS to LiteLLM `/model/new` or `/model/update`, where LiteLLM encrypts it in its own DB using `LITELLM_SALT_KEY`. | Convenient for rapid pilots when Secret Manager IAM is not yet provisioned. Can be disabled org-wide anytime by setting **Allow Managed Encrypted Vault for External Model API Keys** (`allowManagedVaultApiKeys`) to **OFF** in **Gateway → Guardrails & Settings → Guardrails & Models** (`HTTP 403 MANAGED_VAULT_DISABLED`). |
+
+#### Zero-downtime external key rotation
+
+Both storage modes enforce **live test-before-rotate** so a mistyped replacement key never breaks live inference routes, and deletion of any credential still bound to a model is blocked (`HTTP 409 CREDENTIAL_IN_USE`):
+
+1. **GCP Secret Manager mode (`agy-ext-*`):**
+   ```bash
+   # 1. Add the new secret version in GCP Secret Manager (keep the previous version enabled briefly during cutover):
+   printf '%s' '<NEW_EXTERNAL_API_KEY>' | \
+     gcloud secrets versions add "agy-ext-openai-prod" \
+       --data-file=- \
+       --project="my-gcp-project" \
+       --quiet
+
+   # 2. Verify live and update bound LiteLLM routes (or pin to a specific version number, e.g. /versions/2):
+   curl -X POST "${CONTROL_PLANE_URL}/api/v1/model-credentials/<CREDENTIAL_ID>/rotate" \
+     -H "Authorization: Bearer <ORG_ADMIN_TOKEN>" \
+     -H "Content-Type: application/json" \
+     -d '{
+       "secretManagerRef": "projects/my-gcp-project/secrets/agy-ext-openai-prod/versions/latest",
+       "reason": "Quarterly key rotation"
+     }'
+   ```
+   When referencing `/versions/latest`, `gateway/callbacks.py` picks up the new Secret Manager version automatically within its 300-second in-process cache TTL (or immediately if rotating to an explicit new version number such as `/versions/2`). Disable the superseded Secret Manager version after verifying live traffic.
+2. **LiteLLM Encrypted Vault mode:** Open **Gateway → Models → Provider Credentials**, click **Rotate Key** on the credential row, paste the replacement key, click **Test New Key**, and confirm **Rotate**. The Control Plane verifies the replacement key live against the upstream provider first, then atomically updates every bound LiteLLM DB model route via `/model/update` with zero Gateway restart.
+
+> **CRITICAL WARNING — NEVER rotate `LITELLM_SALT_KEY` (`agy-litellm-salt-key-<env>`) once DB-backed models exist!**
+> LiteLLM OSS encrypts DB-stored credentials and model parameters in its PostgreSQL database (`store_model_in_db: true`) using `LITELLM_SALT_KEY`. Changing or rotating `agy-litellm-salt-key-<env>` after any DB-backed model has been registered **permanently breaks decryption** for all existing DB-backed models and causes Gateway startup or inference failures across every dynamically onboarded route.
+> - Exclude `agy-litellm-salt-key-<env>` from automated or periodic secret rotation schedules.
+> - Only set `agy-litellm-salt-key-<env>` once at initial environment bootstrap (`infra/scripts/bootstrap_gcp.sh`).
+> - If `agy-litellm-salt-key-<env>` is ever compromised and must be replaced as an emergency incident procedure, schedule a maintenance window: delete all DB-backed models in LiteLLM first, rotate `agy-litellm-salt-key-<env>`, roll `agy-litellm-gateway-<env>`, and re-register every dynamic model via **Sync Route** (for Vertex ADC / `agy-ext-*` Secret Manager models) or fresh credential rotation (for encrypted-vault models).
+
 ### Live Redis propagation and Live LLM Console
 
-Editing prices, long-context rules, enablement flags, or downgrade targets in **Model Catalog & Pricing** (`POST/PATCH/DELETE /api/v1/models`) writes directly to Redis `agy:model:<model_id>`. Running Gateway workers refresh model hashes and `agy:ops:settings` every 15 seconds, so price and guardrail changes apply without redeploying Cloud Run. Redeploy the Gateway only when adding a new upstream publisher route to `gateway/config.yaml`.
+Editing prices, long-context rules, enablement flags, deprecation notices, or downgrade targets in **Gateway → Models** (`POST/PATCH/DELETE /api/v1/models`) writes directly to Redis `agy:model:<model_id>`. Running Gateway workers refresh model hashes and `agy:ops:settings` every 15 seconds, so price, lifecycle, and guardrail changes apply without redeploying Cloud Run.
 
-To test any enabled model without installing `agy`, click **Test Live** in **Model Catalog & Pricing** to open the **Live LLM Console**, or call the API:
+To test any enabled model (Vertex AI GenAI, Anthropic, or OpenAI-compatible) without installing `agy`, click **Test Live** in **Gateway → Models** to open the **Live Model Probe**, or call the API:
 
 ```bash
 curl -X POST "${CONTROL_PLANE_URL}/api/v1/models/gemini-4-hydrogen/test" \
@@ -259,6 +314,8 @@ gcloud run services update "agy-control-plane-<ENV>" \
 - `agy-self-serve-invite-code-<env>`: Changes the required registration invite code in `local_pilot` mode (roll `agy-control-plane-<env>`).
 - `agy-bootstrap-admin-password-<env>`: Applies on bootstrap when the admin has no password hash yet.
 - `agy-client-ip-hash-salt-<env>`: HMAC-SHA256 salt mounted as `CLIENT_IP_HASH_SALT` on `agy-litellm-gateway-<env>` for Plane B SOC `client_ip_hash` correlation (roll `agy-litellm-gateway-<env>` after updating).
+- **`agy-litellm-salt-key-<env>` (`LITELLM_SALT_KEY` — DO NOT ROTATE):** Static encryption key for LiteLLM DB-backed models (`store_model_in_db: true`). **Never rotate this secret once DB-backed models exist** — see [Section 2](#external-provider-credential-vaulting-and-zero-downtime-rotation).
+- **`agy-ext-*` (External Model Provider API Keys):** Customer-managed Secret Manager secrets for external LLM providers. Follow the zero-downtime test-before-rotate workflow in [Section 2](#zero-downtime-external-key-rotation).
 - For **`agy-broker-signing-key-<env>`** and **`agy-citizen-id-pepper-<env>`**, follow the dedicated procedures and safety constraints in [Section 4](#rotating-agy-broker-signing-key-env-and-agy-citizen-id-pepper-env).
 
 ### Tenant Config Export & Import (Promoting Configs Across Environments)
@@ -684,6 +741,9 @@ Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes 
 | OIDC callback fails with `?auth_error=...` | `invalid_state` (10m cookie expired or origin mismatch), `token_exchange_failed` (wrong Redirect URI or stale secret), `invalid_id_token`, `unmapped_group`, `duplicate_citizen` (National ID already claimed under `requireCitizenIdDedup`), or `cohort_expired` | Verify `https://<HOST>/api/v1/auth/oidc/callback`, update `agy-oidc-client-secret-<env>`, confirm Cloud NAT reaches `jwks_uri`, and inspect citizen deduplication / cohort expiry state |
 | `export_windows_scep_cert.ps1` fails with "private key is marked non-exportable" | Intune SCEP profile enrolled the key into TPM KSP or disabled "Key exportable" | Update the Intune SCEP profile to use **Software KSP** with **Key exportable** enabled, re-issue the cert, and re-run the Proactive Remediation |
 | Gateway returns `HTTP 400` | Model Armor blocked the prompt or response, or a 3P partner model is not enabled in Model Garden | Inspect `ag_audit_prompts.prompt_audit_events` for `BLOCKED` verdicts; confirm 3P publisher model enablement in Vertex AI Model Garden |
+| Model create or promote returns `HTTP 412` (`PREFLIGHT_CHECK_INCOMPLETE`) | Live pre-flight verification was skipped, expired (>15m), or inputs changed after testing | Re-run Step 4 (**Status Check & Live Test**) or `POST /api/v1/models/test-candidate` to mint a fresh `verificationToken` matching the exact routing spec |
+| External credential create/rotate returns `HTTP 403` (`MANAGED_VAULT_DISABLED`) | Enterprise policy enforces strict Secret Manager mode (`allowManagedVaultApiKeys: false`) | Store the key in GCP Secret Manager under an `agy-ext-*` secret name and register its reference, or enable **Allow Managed Encrypted Vault** in **Gateway → Guardrails & Settings → Guardrails & Models** |
+| Model row displays `DRIFT — SYNC` in **Gateway → Models** | Enabled or DB-managed model is absent from live LiteLLM `/v1/models` (for example after a DB restore) | Click **Sync Route** on the row (or **Sync Drift** in the top readiness strip) to re-register via `POST /api/v1/models/:modelId/sync-gateway` with zero redeploy |
 | Gateway returns `HTTP 429` | One of the 5 budget scopes hit 100%, or Vertex AI upstream quota is exhausted | Read `triggered_scope` in the response; approve a top-up (`POST /api/v1/topups/:id/decide`) or issue an emergency override; check Vertex AI quotas if budgets have headroom |
 | Gateway or `/api/v1/health` returns `HTTP 503` | Fail-closed breaker tripped: Memorystore unreachable (`BUDGET_FAIL_OPEN=false`), policies unsynced, Cloud SQL unreachable, or Model Armor timeout (`MODEL_ARMOR_FAIL_ON_ERROR=true`) | Check `GET /api/v1/health` (`dbConnected`, `redisConnected`, `policiesSynced`); verify Memorystore health, PSA peering, `agy-redis-auth-<env>`, and Model Armor SA DLP roles |
 | Dashboard shows `NOT_CONFIGURED` or empty charts | `BQ_BILLING_EXPORT_TABLE` unset, BigQuery streaming buffer lag (5 to 30s), or missing `roles/bigquery.dataViewer` on cross-project billing dataset | Check `GET /api/v1/ops/capabilities`; set the billing table in Step 2 or **Gateway → Guardrails & Settings → Telemetry & Alerts** and grant `roles/bigquery.dataViewer` to `agy-control-plane-sa-<env>` |

@@ -2,16 +2,22 @@ import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   CreateModelCatalogInputSchema,
+  CreateProviderCredentialInputSchema,
   DirectPaygoMdmQuerySchema,
-  GCP_PROJECT_ID_REGEX,
+  ModelCandidateTestInputSchema,
   ModelLiveTestInputSchema,
   MtlsMdmQuerySchema,
+  PromoteModelLifecycleInputSchema,
   RevokePhase1KeysInputSchema,
+  RotateProviderCredentialInputSchema,
+  TestProviderCredentialInputSchema,
   TestTelemetrySourceInputSchema,
   TestWebhookInputSchema,
   UpdateModelCatalogInputSchema,
   UpdateOpsSettingsInputSchema,
+  UpdateProviderCredentialInputSchema,
   computeCostBreakdown,
+  containsEnvInterpolation,
   isSafeHttpsIssuerUrl,
   resolveModelAlias,
   type BudgetDecision,
@@ -20,9 +26,13 @@ import {
   type IdpProvider,
   type ModelArmorVerdict,
   type ModelCatalogEntry,
+  type ModelDeploymentBackend,
+  type ModelLifecycleStatus,
   type ModelLiveTestResponse,
+  type ModelRouteSyncStatus,
   type OpsCapabilities,
   type OpsHealthSummaryResponse,
+  type ProviderCredentialStatus,
   type RevokePhase1KeysResponse,
   type TestTelemetrySourceResponse,
   type TestWebhookResponse,
@@ -31,6 +41,24 @@ import {
 } from '@agy/shared';
 import { isStandaloneIdpProvider } from '../config.js';
 import type { ExtendedGatewaySloSummary } from '../services/bigqueryTelemetry.js';
+import type {
+  LiteLlmDetailedModelInfo,
+  LiteLlmRegisterModelPayload,
+} from '../services/litellmClient.js';
+import {
+  assertSafeModelApiBase,
+  buildLiteLlmModelPayload,
+  checkModelOnboardingReadiness,
+  classifyModelBoundaries,
+  computeCandidateSpecFingerprint,
+  discoverModelGardenCatalog,
+  maskApiKey,
+  resolveDeploymentGcpProjectId,
+  runModelCandidateLiveTest,
+  testProviderCredentialLive,
+  validateExternalSecretManagerRef,
+  verifyModelVerificationToken,
+} from '../services/modelOnboardingService.js';
 import {
   getAuthenticatedUser,
   hasAgyConnectBinaries,
@@ -56,19 +84,112 @@ function getOidcProviderLabel(provider: IdpProvider): string {
   }
 }
 
-function resolveDeploymentGcpProjectId(services: AppServices): string | null {
-  const candidates = [
-    process.env.GCP_PROJECT_ID,
-    process.env.GOOGLE_CLOUD_PROJECT,
-    services.config.bqFinopsTable ? services.config.bqFinopsTable.split('.')[0] : '',
-  ];
-  for (const raw of candidates) {
-    const trimmed = (raw ?? '').trim();
-    if (trimmed && GCP_PROJECT_ID_REGEX.test(trimmed)) {
-      return trimmed;
+function sanitizeRouteError(raw: string, candidateSecret?: string | null): string {
+  let out = raw;
+  if (candidateSecret && candidateSecret.trim().length >= 4) {
+    const trimmed = candidateSecret.trim();
+    out = out.split(trimmed).join('[REDACTED]');
+    const encoded = encodeURIComponent(trimmed);
+    if (encoded !== trimmed) {
+      out = out.split(encoded).join('[REDACTED]');
     }
   }
-  return null;
+  return out
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]')
+    .replace(/AIza[A-Za-z0-9_-]{16,}/g, '[REDACTED_KEY]')
+    .replace(/xai-[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]');
+}
+
+function findDetailedModelMatch(
+  model: ModelCatalogEntry,
+  detailedModels: LiteLlmDetailedModelInfo[] | null,
+): LiteLlmDetailedModelInfo | null {
+  if (!detailedModels || detailedModels.length === 0) return null;
+  if (model.litellmModelId) {
+    const byId = detailedModels.find((d) => d.litellmModelId === model.litellmModelId);
+    if (byId) return byId;
+  }
+  const canonical = resolveModelAlias(model.modelId);
+  const nameMatches = detailedModels.filter(
+    (d) => d.modelName === model.modelId || resolveModelAlias(d.modelName) === canonical,
+  );
+  if (nameMatches.length === 0) return null;
+  return nameMatches.find((d) => d.isDbModel) ?? nameMatches[0];
+}
+
+async function ensureModelInPilotTeamAllowlists(
+  services: AppServices,
+  modelId: string,
+  pilotTeamIds: string[],
+  actorEmail: string,
+): Promise<string[]> {
+  const uniqueTeamIds = Array.from(new Set(pilotTeamIds.map((id) => id.trim()).filter(Boolean)));
+  if (uniqueTeamIds.length === 0) return [];
+
+  const allModels = await services.repo.listModels();
+  const baseEnabledIds = allModels
+    .filter((m) => m.enabled && (m.lifecycleStatus ?? 'active') !== 'pilot' && m.modelId !== modelId)
+    .map((m) => m.modelId);
+
+  const updatedTeams: string[] = [];
+  for (const teamId of uniqueTeamIds) {
+    const team = await services.repo.getTeam(teamId);
+    if (!team) continue;
+    const existingPolicy = await services.repo.getBudgetPolicy('team', teamId);
+    const currentAllowed = existingPolicy?.allowedModelIds ?? null;
+    if (currentAllowed && currentAllowed.includes(modelId)) {
+      continue;
+    }
+    const nextAllowed =
+      currentAllowed && currentAllowed.length > 0
+        ? Array.from(new Set([...currentAllowed, modelId])).slice(0, 64)
+        : Array.from(new Set([...baseEnabledIds, modelId])).slice(0, 64);
+
+    const saved = await services.repo.upsertBudgetPolicy('team', teamId, {
+      monthlyUsdLimit: existingPolicy?.monthlyUsdLimit ?? 1_000,
+      monthlyUncapped: existingPolicy?.monthlyUncapped,
+      dailyUsdLimit: existingPolicy?.dailyUsdLimit ?? null,
+      alertPct1: existingPolicy?.alertPct1,
+      alertPct2: existingPolicy?.alertPct2,
+      downgradePct: existingPolicy?.downgradePct,
+      hardStopPct: existingPolicy?.hardStopPct,
+      downgradeMap: existingPolicy?.downgradeMap,
+      tempTopupUsd: existingPolicy?.tempTopupUsd,
+      tempTopupExpiresAt: existingPolicy?.tempTopupExpiresAt,
+      activeTopupGrants: existingPolicy?.activeTopupGrants,
+      resetTimezone: existingPolicy?.resetTimezone,
+      tpmLimit: existingPolicy?.tpmLimit,
+      rpmLimit: existingPolicy?.rpmLimit,
+      maxParallelRequests: existingPolicy?.maxParallelRequests,
+      allowedModelIds: nextAllowed,
+      updatedBy: actorEmail,
+    });
+    await services.budgetEngine.syncPolicyToRedis(saved);
+    updatedTeams.push(teamId);
+  }
+  return updatedTeams;
+}
+
+async function findDowngradeTargetReferences(
+  services: AppServices,
+  modelId: string,
+): Promise<{ referencingModels: string[]; referencingPoliciesCount: number }> {
+  const [allModels, allPolicies] = await Promise.all([
+    services.repo.listModels(),
+    services.repo.listBudgetPolicies(),
+  ]);
+  const referencingModels = allModels
+    .filter(
+      (m) => m.enabled && m.modelId !== modelId && m.downgradeTargetModelId === modelId,
+    )
+    .map((m) => m.modelId);
+  const referencingPolicies = allPolicies.filter((p) =>
+    Object.values(p.downgradeMap ?? {}).includes(modelId),
+  );
+  return {
+    referencingModels,
+    referencingPoliciesCount: referencingPolicies.length,
+  };
 }
 
 export async function buildOpsCapabilities(services: AppServices): Promise<OpsCapabilities> {
@@ -150,6 +271,7 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     directVertexPaygConfigured,
     billingModel: 'vertex_payg',
     allowPhase1StaticKeys: opsSettings.allowPhase1StaticKeys,
+    allowManagedVaultApiKeys: opsSettings.allowManagedVaultApiKeys ?? true,
     mtlsEnabled: services.config.mtlsEnabled,
     activePhase1KeyCount: activePhase1Keys.length,
     deploymentProfile: opsSettings.deploymentProfile ?? 'enterprise',
@@ -197,10 +319,22 @@ const MTLS_DEFAULT_PATHS: Record<
   },
 };
 
-function mapMdmProvider(provider: ModelCatalogEntry['provider']): string {
+function mapMdmProvider(provider: ModelCatalogEntry['provider']): 'google' | 'anthropic' | 'openai' {
   // Antigravity MDM admin_settings.schema.json accepts 'google' | 'openai' | 'anthropic'
-  if (provider === 'xai') return 'openai';
-  return provider;
+  switch (provider) {
+    case 'google':
+      return 'google';
+    case 'anthropic':
+      return 'anthropic';
+    case 'openai':
+    case 'xai':
+    case 'meta':
+    case 'mistral':
+    case 'deepseek':
+    case 'azure_openai':
+    case 'custom_openai':
+      return 'openai';
+  }
 }
 
 function computePercentile(values: number[], percentile: number): number | null {
@@ -241,46 +375,752 @@ function computeEffectiveAllowedModelSet(
 
 export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppServices): void {
   // -------------------------------------------------------------------------
-  // Model Garden Catalog & Pricing CRUD
+  // Model Garden Catalog, Onboarding Pre-Flight Gate & Pricing CRUD
   // -------------------------------------------------------------------------
 
   app.get('/api/v1/models', async () => {
-    const [models, servedSet] = await Promise.all([
+    const [models, detailedModels, servedSet] = await Promise.all([
       services.repo.listModels(),
+      services.litellmClient.isRemote
+        ? services.litellmClient.listDetailedModels().catch(() => null)
+        : Promise.resolve(null),
       services.litellmClient.isRemote
         ? services.litellmClient.listServedModels().catch(() => null)
         : Promise.resolve(null),
     ]);
+
+    const gatewayReachable =
+      services.litellmClient.isRemote && (detailedModels !== null || servedSet !== null);
+
     return {
-      models: models.map((m) => ({
-        ...m,
-        servedByGateway: servedSet
-          ? servedSet.has(m.modelId) || servedSet.has(resolveModelAlias(m.modelId))
-          : undefined,
-      })),
+      models: models.map((m) => {
+        const lifecycle: ModelLifecycleStatus = m.lifecycleStatus ?? 'active';
+        if (!gatewayReachable) {
+          const routeSyncStatus: ModelRouteSyncStatus =
+            lifecycle === 'draft' ? 'draft_not_routed' : 'offline';
+          return {
+            ...m,
+            servedByGateway: undefined,
+            routeSyncStatus,
+          };
+        }
+
+        const matchedDetail = findDetailedModelMatch(m, detailedModels);
+        const inServedSet = Boolean(
+          servedSet && (servedSet.has(m.modelId) || servedSet.has(resolveModelAlias(m.modelId))),
+        );
+        const isServed = Boolean(matchedDetail || inServedSet);
+
+        let routeSyncStatus: ModelRouteSyncStatus;
+        if (lifecycle === 'draft' && !isServed) {
+          routeSyncStatus = 'draft_not_routed';
+        } else if (matchedDetail) {
+          routeSyncStatus = matchedDetail.isDbModel ? 'synced' : 'config_yaml';
+        } else if (inServedSet) {
+          routeSyncStatus = m.litellmModelId ? 'synced' : 'config_yaml';
+        } else {
+          routeSyncStatus = 'drift_missing_in_gateway';
+        }
+
+        return {
+          ...m,
+          servedByGateway: isServed,
+          routeSyncStatus,
+        };
+      }),
     };
+  });
+
+  app.get('/api/v1/models/onboarding-readiness', async () => {
+    return checkModelOnboardingReadiness(services);
+  });
+
+  app.get<{
+    Querystring: {
+      projectId?: string;
+      location?: string;
+      publisher?: string;
+    };
+  }>('/api/v1/models/discover-model-garden', async (req) => {
+    const projectId = req.query?.projectId?.trim() || undefined;
+    const location = req.query?.location?.trim() || undefined;
+    const rawPublisher = req.query?.publisher?.trim().toLowerCase() || '';
+
+    const result = await discoverModelGardenCatalog(services, {
+      projectId,
+      location,
+    });
+
+    if (rawPublisher && rawPublisher !== 'all') {
+      const normalizedPub =
+        rawPublisher === 'mistralai'
+          ? 'mistral'
+          : rawPublisher === 'deepseek-ai'
+            ? 'deepseek'
+            : rawPublisher;
+      return {
+        ...result,
+        presets: result.presets.filter(
+          (p) =>
+            p.provider.toLowerCase() === normalizedPub ||
+            p.upstreamModelId.toLowerCase().includes(`/${rawPublisher}/`),
+        ),
+      };
+    }
+
+    return result;
+  });
+
+  app.post('/api/v1/models/test-candidate', async (req, reply) => {
+    const input = parseOrReply(ModelCandidateTestInputSchema, req.body, reply);
+    if (!input) return;
+
+    const rawBody =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : null;
+    const rawQuery =
+      req.query && typeof req.query === 'object' ? (req.query as Record<string, unknown>) : null;
+    const explicitAllowExisting =
+      rawBody?.allowExisting !== undefined
+        ? rawBody.allowExisting === true || rawBody.allowExisting === 'true'
+        : rawQuery?.allowExisting !== undefined
+          ? rawQuery.allowExisting === true || rawQuery.allowExisting === 'true'
+          : undefined;
+
+    let allowExisting = explicitAllowExisting ?? false;
+    if (explicitAllowExisting === undefined) {
+      const existing = await services.repo.getModel(input.modelId);
+      if (existing && (existing.lifecycleStatus ?? 'active') === 'draft') {
+        allowExisting = true;
+      }
+    }
+
+    return runModelCandidateLiveTest({ ...input, allowExisting }, services, req);
   });
 
   app.post('/api/v1/models', async (req, reply) => {
     const input = parseOrReply(CreateModelCatalogInputSchema, req.body, reply);
     if (!input) return;
-    const existing = await services.repo.getModel(input.modelId);
+
+    const [opsSettings, existing, boundCredential] = await Promise.all([
+      services.repo.getOpsSettings(),
+      services.repo.getModel(input.modelId),
+      input.credentialId
+        ? services.repo.getProviderCredential(input.credentialId)
+        : Promise.resolve(null),
+    ]);
+
+    if (input.credentialId && !boundCredential) {
+      return reply.code(400).send({
+        error: `Bound provider credential '${input.credentialId}' was not found.`,
+        code: 'CREDENTIAL_NOT_FOUND',
+      });
+    }
+    if (boundCredential && boundCredential.status === 'disabled') {
+      return reply.code(400).send({
+        error: `Bound provider credential '${boundCredential.name}' is disabled.`,
+        code: 'CREDENTIAL_DISABLED',
+      });
+    }
+
+    const usesManagedVault =
+      Boolean(input.inlineApiKey) || boundCredential?.storageMode === 'litellm_encrypted_vault';
+    if (usesManagedVault && opsSettings.allowManagedVaultApiKeys === false) {
+      return reply.code(403).send({
+        error:
+          'LiteLLM Encrypted Vault & inline API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false). Use GCP Secret Manager (agy-ext-*) or keyless Vertex AI ADC instead.',
+        code: 'MANAGED_VAULT_DISABLED',
+      });
+    }
+
     if (existing) {
       return reply
         .code(409)
         .send({ error: `Model '${input.modelId}' already exists`, code: 'MODEL_EXISTS' });
     }
-    const created = await services.repo.createModel(input);
+
+    const deploymentBackend: ModelDeploymentBackend =
+      input.deploymentBackend ?? 'vertex_model_garden_maas';
+    const boundaries = classifyModelBoundaries(deploymentBackend, input.provider);
+    const wireProtocol = input.wireProtocol ?? boundaries.defaultWireProtocol;
+    const egressBoundary = boundaries.egressBoundary;
+    const billingReconciliation = boundaries.billingReconciliation;
+    const lifecycleStatus: ModelLifecycleStatus =
+      input.lifecycleStatus ?? (input.enabled === false ? 'draft' : 'active');
+    const effectiveEnabled = lifecycleStatus === 'draft' ? false : input.enabled;
+
+    const effectiveApiBase = input.apiBase ?? boundCredential?.apiBase ?? null;
+    const safeApiBase = assertSafeModelApiBase(effectiveApiBase);
+    if (!safeApiBase.ok) {
+      return reply.code(400).send({
+        error: safeApiBase.error,
+        code: 'INVALID_API_BASE',
+      });
+    }
+
+    // HARD PRE-FLIGHT CHECK GATE
+    const requiresPreFlightGate =
+      (lifecycleStatus === 'pilot' || lifecycleStatus === 'active') &&
+      (services.litellmClient.isRemote || input.enforcePreFlightCheck === true);
+
+    let verifiedMeta: { testedAt: string; latencyMs: number } | null = null;
+    if (requiresPreFlightGate) {
+      if (!input.verificationToken) {
+        return reply.code(412).send({
+          error:
+            'Pre-flight readiness & live verification status must be Completed before adding an active or pilot model.',
+          code: 'PREFLIGHT_CHECK_INCOMPLETE',
+        });
+      }
+      const expectedFingerprint = computeCandidateSpecFingerprint({
+        modelId: input.modelId,
+        provider: input.provider,
+        deploymentBackend,
+        wireProtocol,
+        upstreamModelId: input.upstreamModelId ?? null,
+        vertexProject: input.vertexProject ?? null,
+        vertexLocation: input.vertexLocation ?? null,
+        vertexEndpointId: input.vertexEndpointId ?? null,
+        apiBase: input.apiBase ?? null,
+        credentialId: input.credentialId ?? null,
+      });
+      const verified = verifyModelVerificationToken(
+        services.sessionSecret,
+        input.verificationToken,
+        expectedFingerprint,
+      );
+      if (!verified.valid) {
+        return reply.code(412).send({
+          error: verified.reason,
+          code: verified.code,
+        });
+      }
+      verifiedMeta = { testedAt: verified.testedAt, latencyMs: verified.latencyMs };
+    }
+
+    if (
+      egressBoundary === 'external_egress' &&
+      input.enforcePreFlightCheck === true &&
+      !input.complianceAcknowledged
+    ) {
+      return reply.code(400).send({
+        error:
+          'External egress models require explicit compliance acknowledgement (prompts leave the GCP VPC perimeter and spend uses gateway estimates).',
+        code: 'COMPLIANCE_ACK_REQUIRED',
+      });
+    }
+
+    // Dynamic LiteLLM OSS registration for live pilot/active models
+    let registeredLitellmModelId: string | null = input.litellmModelId ?? null;
+    if (
+      (lifecycleStatus === 'pilot' || lifecycleStatus === 'active') &&
+      services.litellmClient.isRemote
+    ) {
+      let payload: LiteLlmRegisterModelPayload;
+      try {
+        payload = buildLiteLlmModelPayload(
+          {
+            modelId: input.modelId,
+            provider: input.provider,
+            deploymentBackend,
+            wireProtocol,
+            upstreamModelId: input.upstreamModelId ?? null,
+            vertexProject: input.vertexProject ?? null,
+            vertexLocation: input.vertexLocation ?? null,
+            vertexEndpointId: input.vertexEndpointId ?? null,
+            apiBase: safeApiBase.normalized,
+            inputUsdPer1m: input.inputUsdPer1m,
+            outputUsdPer1m: input.outputUsdPer1m,
+            cachedInputUsdPer1m: input.cachedInputUsdPer1m,
+          },
+          {
+            defaultProjectId: resolveDeploymentGcpProjectId(services),
+            resolvedApiKey: input.inlineApiKey ?? null,
+            secretManagerRef:
+              boundCredential?.storageMode === 'gcp_secret_manager'
+                ? boundCredential.secretManagerRef
+                : null,
+            apiVersion: boundCredential?.apiVersion ?? null,
+          },
+        );
+      } catch (err) {
+        return reply.code(400).send({
+          error: sanitizeRouteError(
+            err instanceof Error ? err.message : 'Invalid LiteLLM model routing parameters.',
+            input.inlineApiKey,
+          ),
+          code: 'INVALID_MODEL_ROUTE',
+        });
+      }
+
+      const registered = await services.litellmClient.registerModel(payload);
+      registeredLitellmModelId = registered.litellmModelId;
+    }
+
+    const actorEmail = resolveActorEmail(req, 'ops-admin');
+    const {
+      inlineApiKey: _redactedInlineApiKey,
+      verificationToken: _verificationToken,
+      enforcePreFlightCheck: _enforcePreFlightCheck,
+      complianceAcknowledged: _complianceAcknowledged,
+      ...safeModelFields
+    } = input;
+
+    let created: ModelCatalogEntry;
+    try {
+      created = await services.repo.createModel({
+        ...safeModelFields,
+        enabled: effectiveEnabled,
+        deploymentBackend,
+        wireProtocol,
+        egressBoundary,
+        billingReconciliation,
+        lifecycleStatus,
+        litellmModelId: registeredLitellmModelId,
+        complianceApprovedBy:
+          egressBoundary === 'external_egress' && input.complianceAcknowledged
+            ? (input.complianceApprovedBy ?? actorEmail)
+            : (input.complianceApprovedBy ?? null),
+        complianceApprovedAt:
+          egressBoundary === 'external_egress' && input.complianceAcknowledged
+            ? (input.complianceApprovedAt ?? new Date().toISOString())
+            : (input.complianceApprovedAt ?? null),
+        lastLiveTestAt: verifiedMeta
+          ? (input.lastLiveTestAt ?? verifiedMeta.testedAt)
+          : (input.lastLiveTestAt ?? null),
+        lastLiveTestStatus: verifiedMeta
+          ? (input.lastLiveTestStatus ?? 'passed')
+          : (input.lastLiveTestStatus ?? null),
+        lastLiveTestLatencyMs: verifiedMeta
+          ? (input.lastLiveTestLatencyMs ?? verifiedMeta.latencyMs)
+          : (input.lastLiveTestLatencyMs ?? null),
+      });
+    } catch (err) {
+      if (registeredLitellmModelId && services.litellmClient.isRemote) {
+        await services.litellmClient.deleteRegisteredModel(registeredLitellmModelId).catch(() => {});
+      }
+      throw err;
+    }
+
+    let pilotTeamsSynced: string[] = [];
+    if (lifecycleStatus === 'pilot' && input.pilotTeamIds && input.pilotTeamIds.length > 0) {
+      pilotTeamsSynced = await ensureModelInPilotTeamAllowlists(
+        services,
+        created.modelId,
+        input.pilotTeamIds,
+        actorEmail,
+      );
+    }
+
     await services.budgetEngine.syncModelToRedis(created);
     await recordAdminAudit(services, req, {
       action: 'model.create',
       targetType: 'model',
       targetId: created.modelId,
-      summary: `Added model '${created.modelId}' (${created.provider}, $${created.inputUsdPer1m}/$${created.outputUsdPer1m} per 1M)`,
-      after: created,
+      summary:
+        `Added model '${created.modelId}' (${created.provider}, ${created.lifecycleStatus ?? 'active'}, ${created.deploymentBackend ?? 'vertex_model_garden_maas'}, $${created.inputUsdPer1m}/$${created.outputUsdPer1m} per 1M)` +
+        (pilotTeamsSynced.length > 0
+          ? `; added to pilot team allowlist(s): ${pilotTeamsSynced.join(', ')}`
+          : ''),
+      after: {
+        ...created,
+        ...(pilotTeamsSynced.length > 0 ? { pilotTeamsSynced } : {}),
+      },
     });
     return reply.code(201).send(created);
   });
+
+  app.post<{ Params: { modelId: string } }>(
+    '/api/v1/models/:modelId/sync-gateway',
+    async (req, reply) => {
+      const model = await services.repo.getModel(req.params.modelId);
+      if (!model) {
+        return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
+      }
+
+      const rawBody =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : null;
+      const rawInlineApiKey =
+        typeof rawBody?.inlineApiKey === 'string' && rawBody.inlineApiKey.trim().length > 0
+          ? rawBody.inlineApiKey.trim()
+          : null;
+
+      if (rawInlineApiKey && (containsEnvInterpolation(rawInlineApiKey) || /[\r\n\0]/.test(rawInlineApiKey))) {
+        return reply.code(400).send({
+          error: 'inlineApiKey must not contain environment variable interpolation or control characters.',
+          code: 'INVALID_API_KEY',
+        });
+      }
+
+      const [opsSettings, boundCredential] = await Promise.all([
+        services.repo.getOpsSettings(),
+        model.credentialId
+          ? services.repo.getProviderCredential(model.credentialId)
+          : Promise.resolve(null),
+      ]);
+
+      const usesManagedVault =
+        Boolean(rawInlineApiKey) || boundCredential?.storageMode === 'litellm_encrypted_vault';
+      if (usesManagedVault && opsSettings.allowManagedVaultApiKeys === false) {
+        return reply.code(403).send({
+          error:
+            'LiteLLM Encrypted Vault & inline API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+          code: 'MANAGED_VAULT_DISABLED',
+        });
+      }
+
+      if (!services.litellmClient.isRemote) {
+        await services.budgetEngine.syncModelToRedis(model);
+        return {
+          synced: false,
+          model,
+          litellmModelId: model.litellmModelId ?? null,
+          routeSyncStatus: 'offline' as ModelRouteSyncStatus,
+          message: 'LiteLLM OSS Gateway is not configured (local dev mode).',
+        };
+      }
+
+      const deploymentBackend: ModelDeploymentBackend =
+        model.deploymentBackend ?? 'vertex_model_garden_maas';
+      const isExternalBackend =
+        deploymentBackend === 'external_provider_key' ||
+        deploymentBackend === 'openai_compatible_custom';
+
+      if (
+        isExternalBackend &&
+        boundCredential?.storageMode === 'litellm_encrypted_vault' &&
+        !rawInlineApiKey
+      ) {
+        return reply.code(400).send({
+          error:
+            'Drifted external models using LiteLLM Encrypted Vault require inlineApiKey to re-register (Control Plane DB never stores raw keys).',
+          code: 'API_KEY_REQUIRED_FOR_SYNC',
+        });
+      }
+
+      let payload: LiteLlmRegisterModelPayload;
+      try {
+        payload = buildLiteLlmModelPayload(
+          {
+            modelId: model.modelId,
+            provider: model.provider,
+            deploymentBackend,
+            wireProtocol: model.wireProtocol,
+            upstreamModelId: model.upstreamModelId ?? null,
+            vertexProject: model.vertexProject ?? null,
+            vertexLocation: model.vertexLocation ?? null,
+            vertexEndpointId: model.vertexEndpointId ?? null,
+            apiBase: model.apiBase ?? boundCredential?.apiBase ?? null,
+            inputUsdPer1m: model.inputUsdPer1m,
+            outputUsdPer1m: model.outputUsdPer1m,
+            cachedInputUsdPer1m: model.cachedInputUsdPer1m,
+          },
+          {
+            defaultProjectId: resolveDeploymentGcpProjectId(services),
+            resolvedApiKey: rawInlineApiKey,
+            secretManagerRef:
+              boundCredential?.storageMode === 'gcp_secret_manager'
+                ? boundCredential.secretManagerRef
+                : null,
+            apiVersion: boundCredential?.apiVersion ?? null,
+          },
+        );
+      } catch (err) {
+        return reply.code(400).send({
+          error: sanitizeRouteError(
+            err instanceof Error ? err.message : 'Invalid LiteLLM model routing parameters.',
+            rawInlineApiKey,
+          ),
+          code: 'INVALID_MODEL_ROUTE',
+        });
+      }
+
+      const registered = await services.litellmClient.registerModel(payload);
+      const updated =
+        (await services.repo.updateModel(model.modelId, {
+          litellmModelId: registered.litellmModelId,
+        })) ?? model;
+      await services.budgetEngine.syncModelToRedis(updated);
+
+      await recordAdminAudit(services, req, {
+        action: 'model.sync_gateway',
+        targetType: 'model',
+        targetId: model.modelId,
+        summary: `Reconciled drifted model '${model.modelId}' into LiteLLM OSS Gateway (litellmModelId=${registered.litellmModelId})`,
+        before: { litellmModelId: model.litellmModelId ?? null },
+        after: { litellmModelId: registered.litellmModelId, synced: registered.synced },
+      });
+
+      return {
+        synced: registered.synced,
+        model: updated,
+        litellmModelId: registered.litellmModelId,
+        routeSyncStatus: 'synced' as ModelRouteSyncStatus,
+      };
+    },
+  );
+
+  app.post<{ Params: { modelId: string } }>(
+    '/api/v1/models/:modelId/promote',
+    async (req, reply) => {
+      const input = parseOrReply(PromoteModelLifecycleInputSchema, req.body, reply);
+      if (!input) return;
+
+      const before = await services.repo.getModel(req.params.modelId);
+      if (!before) {
+        return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
+      }
+
+      const [opsSettings, boundCredential] = await Promise.all([
+        services.repo.getOpsSettings(),
+        before.credentialId
+          ? services.repo.getProviderCredential(before.credentialId)
+          : Promise.resolve(null),
+      ]);
+
+      const prevLifecycle: ModelLifecycleStatus = before.lifecycleStatus ?? 'active';
+      const nextLifecycle: ModelLifecycleStatus = input.lifecycleStatus;
+      const deploymentBackend: ModelDeploymentBackend =
+        before.deploymentBackend ?? 'vertex_model_garden_maas';
+      const boundaries = classifyModelBoundaries(deploymentBackend, before.provider);
+      const wireProtocol = before.wireProtocol ?? boundaries.defaultWireProtocol;
+      const egressBoundary = before.egressBoundary ?? boundaries.egressBoundary;
+
+      const isPromotingFromDraft =
+        prevLifecycle === 'draft' && (nextLifecycle === 'pilot' || nextLifecycle === 'active');
+
+      // Enforce Pre-Flight Verification Token on draft -> pilot/active promotions (and validate whenever provided)
+      let verifiedMeta: { testedAt: string; latencyMs: number } | null = null;
+      if (isPromotingFromDraft || Boolean(input.verificationToken)) {
+        if (!input.verificationToken) {
+          return reply.code(412).send({
+            error:
+              'Pre-flight readiness & live verification status must be Completed before promoting a draft model to pilot or active.',
+            code: 'PREFLIGHT_CHECK_INCOMPLETE',
+          });
+        }
+        const expectedFingerprint = computeCandidateSpecFingerprint({
+          modelId: before.modelId,
+          provider: before.provider,
+          deploymentBackend,
+          wireProtocol,
+          upstreamModelId: before.upstreamModelId ?? null,
+          vertexProject: before.vertexProject ?? null,
+          vertexLocation: before.vertexLocation ?? null,
+          vertexEndpointId: before.vertexEndpointId ?? null,
+          apiBase: before.apiBase ?? null,
+          credentialId: before.credentialId ?? null,
+        });
+        const verified = verifyModelVerificationToken(
+          services.sessionSecret,
+          input.verificationToken,
+          expectedFingerprint,
+        );
+        if (!verified.valid) {
+          return reply.code(412).send({
+            error: verified.reason,
+            code: verified.code,
+          });
+        }
+        verifiedMeta = { testedAt: verified.testedAt, latencyMs: verified.latencyMs };
+      }
+
+      if (
+        isPromotingFromDraft &&
+        egressBoundary === 'external_egress' &&
+        !before.complianceApprovedAt &&
+        !input.complianceAcknowledged
+      ) {
+        return reply.code(400).send({
+          error:
+            'External egress models require compliance acknowledgement before promoting from draft.',
+          code: 'COMPLIANCE_ACK_REQUIRED',
+        });
+      }
+
+      const rawBody =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : null;
+      const rawInlineApiKey =
+        typeof rawBody?.inlineApiKey === 'string' && rawBody.inlineApiKey.trim().length > 0
+          ? rawBody.inlineApiKey.trim()
+          : null;
+      if (
+        rawInlineApiKey &&
+        (containsEnvInterpolation(rawInlineApiKey) || /[\r\n\0]/.test(rawInlineApiKey))
+      ) {
+        return reply.code(400).send({
+          error:
+            'inlineApiKey must not contain environment variable interpolation or control characters.',
+          code: 'INVALID_API_KEY',
+        });
+      }
+
+      // Register dynamically in LiteLLM OSS if promoting to pilot/active and not yet routed
+      let nextLitellmModelId: string | null = before.litellmModelId ?? null;
+      if (
+        (nextLifecycle === 'pilot' || nextLifecycle === 'active') &&
+        services.litellmClient.isRemote &&
+        !nextLitellmModelId
+      ) {
+        const servedSet = await services.litellmClient.listServedModels().catch(() => null);
+        const alreadyServed = Boolean(
+          servedSet &&
+            (servedSet.has(before.modelId) || servedSet.has(resolveModelAlias(before.modelId))),
+        );
+        if (!alreadyServed) {
+          if (
+            (Boolean(rawInlineApiKey) ||
+              boundCredential?.storageMode === 'litellm_encrypted_vault') &&
+            opsSettings.allowManagedVaultApiKeys === false
+          ) {
+            return reply.code(403).send({
+              error:
+                'LiteLLM Encrypted Vault credentials are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+              code: 'MANAGED_VAULT_DISABLED',
+            });
+          }
+
+          let payload: LiteLlmRegisterModelPayload;
+          try {
+            payload = buildLiteLlmModelPayload(
+              {
+                modelId: before.modelId,
+                provider: before.provider,
+                deploymentBackend,
+                wireProtocol,
+                upstreamModelId: before.upstreamModelId ?? null,
+                vertexProject: before.vertexProject ?? null,
+                vertexLocation: before.vertexLocation ?? null,
+                vertexEndpointId: before.vertexEndpointId ?? null,
+                apiBase: before.apiBase ?? boundCredential?.apiBase ?? null,
+                inputUsdPer1m: before.inputUsdPer1m,
+                outputUsdPer1m: before.outputUsdPer1m,
+                cachedInputUsdPer1m: before.cachedInputUsdPer1m,
+              },
+              {
+                defaultProjectId: resolveDeploymentGcpProjectId(services),
+                resolvedApiKey: rawInlineApiKey,
+                secretManagerRef:
+                  boundCredential?.storageMode === 'gcp_secret_manager'
+                    ? boundCredential.secretManagerRef
+                    : null,
+                apiVersion: boundCredential?.apiVersion ?? null,
+              },
+            );
+          } catch (err) {
+            return reply.code(400).send({
+              error: sanitizeRouteError(
+                err instanceof Error ? err.message : 'Invalid LiteLLM model routing parameters.',
+                rawInlineApiKey,
+              ),
+              code: 'INVALID_MODEL_ROUTE',
+            });
+          }
+
+          const registered = await services.litellmClient.registerModel(payload);
+          nextLitellmModelId = registered.litellmModelId;
+        }
+      }
+
+      const actorEmail = resolveActorEmail(req, 'ops-admin');
+      const nextEnabled =
+        nextLifecycle === 'draft'
+          ? false
+          : nextLifecycle === 'pilot' || nextLifecycle === 'active'
+            ? true
+            : before.enabled;
+      const nextPilotTeamIds =
+        input.pilotTeamIds !== undefined
+          ? input.pilotTeamIds
+          : nextLifecycle === 'active'
+            ? []
+            : (before.pilotTeamIds ?? []);
+      const nextDeprecationNotice =
+        input.deprecationNotice !== undefined
+          ? input.deprecationNotice
+          : nextLifecycle === 'active' || nextLifecycle === 'pilot'
+            ? null
+            : (before.deprecationNotice ?? null);
+      const nextReplacementModelId =
+        input.replacementModelId !== undefined
+          ? input.replacementModelId
+          : nextLifecycle === 'active' || nextLifecycle === 'pilot'
+            ? null
+            : (before.replacementModelId ?? null);
+
+      const updated = await services.repo.updateModel(before.modelId, {
+        lifecycleStatus: nextLifecycle,
+        enabled: nextEnabled,
+        pilotTeamIds: nextPilotTeamIds,
+        deprecationNotice: nextDeprecationNotice,
+        replacementModelId: nextReplacementModelId,
+        litellmModelId: nextLitellmModelId,
+        ...(egressBoundary === 'external_egress' &&
+        input.complianceAcknowledged &&
+        !before.complianceApprovedAt
+          ? {
+              complianceApprovedBy: actorEmail,
+              complianceApprovedAt: new Date().toISOString(),
+            }
+          : {}),
+        ...(verifiedMeta
+          ? {
+              lastLiveTestAt: verifiedMeta.testedAt,
+              lastLiveTestStatus: 'passed' as const,
+              lastLiveTestLatencyMs: verifiedMeta.latencyMs,
+            }
+          : {}),
+      });
+      if (!updated) {
+        return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
+      }
+
+      let pilotTeamsSynced: string[] = [];
+      if (nextLifecycle === 'pilot' && nextPilotTeamIds.length > 0) {
+        pilotTeamsSynced = await ensureModelInPilotTeamAllowlists(
+          services,
+          updated.modelId,
+          nextPilotTeamIds,
+          actorEmail,
+        );
+      }
+
+      await services.budgetEngine.syncModelToRedis(updated);
+      await recordAdminAudit(services, req, {
+        action: 'model.promote',
+        targetType: 'model',
+        targetId: updated.modelId,
+        summary:
+          `Promoted model '${updated.modelId}' lifecycle from '${prevLifecycle}' to '${nextLifecycle}' (enabled=${updated.enabled})` +
+          (pilotTeamsSynced.length > 0
+            ? `; added to pilot team allowlist(s): ${pilotTeamsSynced.join(', ')}`
+            : ''),
+        before: {
+          lifecycleStatus: prevLifecycle,
+          enabled: before.enabled,
+          pilotTeamIds: before.pilotTeamIds ?? [],
+          litellmModelId: before.litellmModelId ?? null,
+          deprecationNotice: before.deprecationNotice ?? null,
+          replacementModelId: before.replacementModelId ?? null,
+        },
+        after: {
+          lifecycleStatus: updated.lifecycleStatus ?? nextLifecycle,
+          enabled: updated.enabled,
+          pilotTeamIds: updated.pilotTeamIds ?? [],
+          litellmModelId: updated.litellmModelId ?? null,
+          deprecationNotice: updated.deprecationNotice ?? null,
+          replacementModelId: updated.replacementModelId ?? null,
+          ...(pilotTeamsSynced.length > 0 ? { pilotTeamsSynced } : {}),
+        },
+      });
+      return updated;
+    },
+  );
 
   app.patch<{ Params: { modelId: string } }>('/api/v1/models/:modelId', async (req, reply) => {
     const input = parseOrReply(UpdateModelCatalogInputSchema, req.body, reply);
@@ -292,34 +1132,46 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
     const q = (req.query ?? {}) as Record<string, unknown>;
     const force = String(q.force ?? 'false').toLowerCase() === 'true';
 
+    if (input.credentialId) {
+      const [opsSettings, boundCredential] = await Promise.all([
+        services.repo.getOpsSettings(),
+        services.repo.getProviderCredential(input.credentialId),
+      ]);
+      if (!boundCredential) {
+        return reply.code(400).send({
+          error: `Bound provider credential '${input.credentialId}' was not found.`,
+          code: 'CREDENTIAL_NOT_FOUND',
+        });
+      }
+      if (
+        boundCredential.storageMode === 'litellm_encrypted_vault' &&
+        opsSettings.allowManagedVaultApiKeys === false
+      ) {
+        return reply.code(403).send({
+          error:
+            'LiteLLM Encrypted Vault credentials are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+          code: 'MANAGED_VAULT_DISABLED',
+        });
+      }
+    }
+
     // Guard against disabling a model that is actively configured as a 90% downgrade target
     if (input.enabled === false && before.enabled && !force) {
-      const [allModels, allPolicies] = await Promise.all([
-        services.repo.listModels(),
-        services.repo.listBudgetPolicies(),
-      ]);
-      const referencingModels = allModels
-        .filter(
-          (m) =>
-            m.enabled &&
-            m.modelId !== req.params.modelId &&
-            m.downgradeTargetModelId === req.params.modelId,
-        )
-        .map((m) => m.modelId);
-      const referencingPolicies = allPolicies.filter((p) =>
-        Object.values(p.downgradeMap ?? {}).includes(req.params.modelId),
+      const { referencingModels, referencingPoliciesCount } = await findDowngradeTargetReferences(
+        services,
+        req.params.modelId,
       );
-      if (referencingModels.length > 0 || referencingPolicies.length > 0) {
+      if (referencingModels.length > 0 || referencingPoliciesCount > 0) {
         return reply.code(409).send({
           error:
             `Cannot disable '${req.params.modelId}' because it is an active 90% auto-downgrade target` +
             (referencingModels.length > 0
               ? ` for model(s): ${referencingModels.join(', ')}`
-              : ` in ${referencingPolicies.length} budget policy downgrade map(s)`) +
+              : ` in ${referencingPoliciesCount} budget policy downgrade map(s)`) +
             '. Reassign downgrade targets first or pass ?force=true.',
           code: 'DOWNGRADE_TARGET_IN_USE',
           referencingModels,
-          referencingPoliciesCount: referencingPolicies.length,
+          referencingPoliciesCount,
         });
       }
     }
@@ -352,6 +1204,37 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
 
   app.delete<{ Params: { modelId: string } }>('/api/v1/models/:modelId', async (req, reply) => {
     const before = await services.repo.getModel(req.params.modelId);
+    if (!before) {
+      return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
+    }
+    const q = (req.query ?? {}) as Record<string, unknown>;
+    const force = String(q.force ?? 'false').toLowerCase() === 'true';
+
+    // Guard against deleting a model actively referenced as a 90% auto-downgrade target
+    if (!force) {
+      const { referencingModels, referencingPoliciesCount } = await findDowngradeTargetReferences(
+        services,
+        req.params.modelId,
+      );
+      if (referencingModels.length > 0 || referencingPoliciesCount > 0) {
+        return reply.code(409).send({
+          error:
+            `Cannot delete '${req.params.modelId}' because it is an active 90% auto-downgrade target` +
+            (referencingModels.length > 0
+              ? ` for model(s): ${referencingModels.join(', ')}`
+              : ` in ${referencingPoliciesCount} budget policy downgrade map(s)`) +
+            '. Reassign downgrade targets first or pass ?force=true.',
+          code: 'DOWNGRADE_TARGET_IN_USE',
+          referencingModels,
+          referencingPoliciesCount,
+        });
+      }
+    }
+
+    if (before.litellmModelId) {
+      await services.litellmClient.deleteRegisteredModel(before.litellmModelId);
+    }
+
     const deleted = await services.repo.deleteModel(req.params.modelId);
     if (!deleted) {
       return reply.code(404).send({ error: 'Model not found', code: 'NOT_FOUND' });
@@ -424,13 +1307,22 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         });
 
         try {
-          const liveRes = await services.litellmClient.invokeNativeGenAi({
+          const liveRes = await services.litellmClient.invokeModelProbe({
             modelId: model.modelId,
             apiKey: tempKey.apiKey,
             prompt,
             maxOutputTokens,
             clientSurface: 'ops-model-test',
+            wireProtocol: model.wireProtocol ?? 'genai',
           });
+
+          await services.repo
+            .updateModel(model.modelId, {
+              lastLiveTestAt: new Date().toISOString(),
+              lastLiveTestStatus: liveRes.ok ? 'passed' : 'failed',
+              lastLiveTestLatencyMs: liveRes.latencyMs,
+            })
+            .catch(() => {});
 
           const rawServed =
             liveRes.agyHeaders['X-AGY-Served-Model'] || liveRes.modelVersion || model.modelId;
@@ -549,6 +1441,13 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
           },
           error: `Enterprise AI budget exhausted at scope '${reservation.triggeredScope}' (${reservation.highestPct}% used).`,
         };
+        await services.repo
+          .updateModel(model.modelId, {
+            lastLiveTestAt: new Date().toISOString(),
+            lastLiveTestStatus: 'failed',
+            lastLiveTestLatencyMs: response.latencyMs,
+          })
+          .catch(() => {});
         return response;
       }
 
@@ -586,7 +1485,467 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         },
         error: null,
       };
+      await services.repo
+        .updateModel(model.modelId, {
+          lastLiveTestAt: new Date().toISOString(),
+          lastLiveTestStatus: 'passed',
+          lastLiveTestLatencyMs: response.latencyMs,
+        })
+        .catch(() => {});
       return response;
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // Provider Credential Vault Endpoints (org_admin-only, Zero Plaintext in DB)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/v1/model-credentials', async () => {
+    const [credentials, opsSettings] = await Promise.all([
+      services.repo.listProviderCredentials(),
+      services.repo.getOpsSettings(),
+    ]);
+    return {
+      credentials,
+      allowManagedVaultApiKeys: opsSettings.allowManagedVaultApiKeys ?? true,
+    };
+  });
+
+  app.post('/api/v1/model-credentials/test', async (req, reply) => {
+    const input = parseOrReply(TestProviderCredentialInputSchema, req.body ?? {}, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    let effectiveStorageMode = input.storageMode;
+    if (!effectiveStorageMode && input.credentialId) {
+      const existing = await services.repo.getProviderCredential(input.credentialId);
+      effectiveStorageMode = existing?.storageMode;
+    }
+
+    if (
+      opsSettings.allowManagedVaultApiKeys === false &&
+      (effectiveStorageMode === 'litellm_encrypted_vault' || Boolean(input.apiKey))
+    ) {
+      return reply.code(403).send({
+        error:
+          'LiteLLM Encrypted Vault API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+        code: 'MANAGED_VAULT_DISABLED',
+      });
+    }
+
+    return testProviderCredentialLive(input, services);
+  });
+
+  app.post('/api/v1/model-credentials', async (req, reply) => {
+    const input = parseOrReply(CreateProviderCredentialInputSchema, req.body, reply);
+    if (!input) return;
+
+    const opsSettings = await services.repo.getOpsSettings();
+    if (
+      input.storageMode === 'litellm_encrypted_vault' &&
+      opsSettings.allowManagedVaultApiKeys === false
+    ) {
+      return reply.code(403).send({
+        error:
+          'LiteLLM Encrypted Vault API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false). Use GCP Secret Manager (agy-ext-*) instead.',
+        code: 'MANAGED_VAULT_DISABLED',
+      });
+    }
+
+    if (input.credentialId) {
+      const existing = await services.repo.getProviderCredential(input.credentialId);
+      if (existing) {
+        return reply.code(409).send({
+          error: `Provider credential '${input.credentialId}' already exists.`,
+          code: 'CREDENTIAL_EXISTS',
+        });
+      }
+    }
+
+    const safeApiBase = assertSafeModelApiBase(input.apiBase);
+    if (!safeApiBase.ok) {
+      return reply.code(400).send({
+        error: safeApiBase.error,
+        code: 'INVALID_API_BASE',
+      });
+    }
+
+    let canonicalSecretRef: string | null = null;
+    let maskedKeyPreview: string | null = null;
+    let keyFingerprintSha256: string | null = null;
+
+    if (input.storageMode === 'gcp_secret_manager') {
+      const refCheck = validateExternalSecretManagerRef(
+        input.secretManagerRef,
+        resolveDeploymentGcpProjectId(services),
+      );
+      if (!refCheck.ok) {
+        return reply.code(400).send({
+          error: refCheck.error,
+          code: 'INVALID_SECRET_MANAGER_REF',
+          remediation: refCheck.remediation,
+        });
+      }
+      canonicalSecretRef = refCheck.canonicalRef;
+    } else if (input.storageMode === 'litellm_encrypted_vault' && input.apiKey) {
+      const masked = maskApiKey(input.apiKey);
+      maskedKeyPreview = masked.maskedKeyPreview;
+      keyFingerprintSha256 = masked.keyFingerprintSha256;
+    }
+
+    const rawBody =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : null;
+    const verifyLive = rawBody?.verifyLive === true;
+
+    let status: ProviderCredentialStatus = 'unverified';
+    let lastTestedAt: string | null = null;
+    let lastTestStatus: 'passed' | 'failed' | null = null;
+    let lastTestMessage: string | null = null;
+
+    if (verifyLive) {
+      const liveTest = await testProviderCredentialLive(
+        {
+          provider: input.provider,
+          storageMode: input.storageMode,
+          secretManagerRef: canonicalSecretRef,
+          apiKey: input.apiKey ?? null,
+          apiBase: safeApiBase.normalized,
+          apiVersion: input.apiVersion ?? null,
+          persistStatus: false,
+        },
+        services,
+      );
+      status = liveTest.ok ? 'verified' : 'error';
+      lastTestedAt = new Date().toISOString();
+      lastTestStatus = liveTest.ok ? 'passed' : 'failed';
+      lastTestMessage = sanitizeRouteError(liveTest.message, input.apiKey).slice(0, 500);
+    }
+
+    const actorEmail = resolveActorEmail(req, 'org-admin');
+    const created = await services.repo.createProviderCredential({
+      credentialId: input.credentialId,
+      name: input.name,
+      provider: input.provider,
+      storageMode: input.storageMode,
+      secretManagerRef: canonicalSecretRef,
+      maskedKeyPreview,
+      keyFingerprintSha256,
+      litellmCredentialName: input.litellmCredentialName ?? null,
+      apiBase: safeApiBase.normalized,
+      apiVersion: input.apiVersion ?? null,
+      status,
+      lastTestedAt,
+      lastTestStatus,
+      lastTestMessage,
+      expiresAt: input.expiresAt ?? null,
+      createdBy: actorEmail,
+    });
+
+    await recordAdminAudit(services, req, {
+      action: 'model_credential.create',
+      targetType: 'provider_credential',
+      targetId: created.credentialId,
+      summary: `Created provider credential '${created.name}' (${created.provider}, ${created.storageMode}, status=${created.status})`,
+      after: created,
+    });
+
+    return reply.code(201).send(created);
+  });
+
+  app.patch<{ Params: { credentialId: string } }>(
+    '/api/v1/model-credentials/:credentialId',
+    async (req, reply) => {
+      const input = parseOrReply(UpdateProviderCredentialInputSchema, req.body, reply);
+      if (!input) return;
+
+      const before = await services.repo.getProviderCredential(req.params.credentialId);
+      if (!before) {
+        return reply.code(404).send({ error: 'Provider credential not found', code: 'NOT_FOUND' });
+      }
+
+      const nextStorageMode = input.storageMode ?? before.storageMode;
+      const opsSettings = await services.repo.getOpsSettings();
+      if (
+        nextStorageMode === 'litellm_encrypted_vault' &&
+        opsSettings.allowManagedVaultApiKeys === false
+      ) {
+        return reply.code(403).send({
+          error:
+            'LiteLLM Encrypted Vault API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+          code: 'MANAGED_VAULT_DISABLED',
+        });
+      }
+
+      let nextSecretRef = input.secretManagerRef;
+      if (nextStorageMode === 'gcp_secret_manager' && input.secretManagerRef !== undefined) {
+        const refCheck = validateExternalSecretManagerRef(
+          input.secretManagerRef,
+          resolveDeploymentGcpProjectId(services),
+        );
+        if (!refCheck.ok) {
+          return reply.code(400).send({
+            error: refCheck.error,
+            code: 'INVALID_SECRET_MANAGER_REF',
+            remediation: refCheck.remediation,
+          });
+        }
+        nextSecretRef = refCheck.canonicalRef;
+      }
+
+      let nextApiBase: string | null | undefined = undefined;
+      if (input.apiBase !== undefined) {
+        const safeApiBase = assertSafeModelApiBase(input.apiBase);
+        if (!safeApiBase.ok) {
+          return reply.code(400).send({
+            error: safeApiBase.error,
+            code: 'INVALID_API_BASE',
+          });
+        }
+        nextApiBase = safeApiBase.normalized;
+      }
+
+      const updated = await services.repo.updateProviderCredential(req.params.credentialId, {
+        ...input,
+        ...(nextSecretRef !== undefined ? { secretManagerRef: nextSecretRef } : {}),
+        ...(nextApiBase !== undefined ? { apiBase: nextApiBase } : {}),
+      });
+      if (!updated) {
+        return reply.code(404).send({ error: 'Provider credential not found', code: 'NOT_FOUND' });
+      }
+
+      await recordAdminAudit(services, req, {
+        action: 'model_credential.update',
+        targetType: 'provider_credential',
+        targetId: updated.credentialId,
+        summary: `Updated provider credential '${updated.name}' (${updated.provider}, status=${updated.status})`,
+        before,
+        after: updated,
+      });
+
+      return updated;
+    },
+  );
+
+  app.post<{ Params: { credentialId: string } }>(
+    '/api/v1/model-credentials/:credentialId/rotate',
+    async (req, reply) => {
+      const input = parseOrReply(RotateProviderCredentialInputSchema, req.body, reply);
+      if (!input) return;
+
+      const before = await services.repo.getProviderCredential(req.params.credentialId);
+      if (!before) {
+        return reply.code(404).send({ error: 'Provider credential not found', code: 'NOT_FOUND' });
+      }
+
+      const opsSettings = await services.repo.getOpsSettings();
+      if (input.apiKey && opsSettings.allowManagedVaultApiKeys === false) {
+        return reply.code(403).send({
+          error:
+            'LiteLLM Encrypted Vault API keys are disabled by enterprise policy (allowManagedVaultApiKeys=false).',
+          code: 'MANAGED_VAULT_DISABLED',
+        });
+      }
+
+      if (input.apiKey && before.storageMode !== 'litellm_encrypted_vault') {
+        return reply.code(400).send({
+          error: `Cannot rotate a '${before.storageMode}' credential with a raw API key.`,
+          code: 'INVALID_ROTATION_MODE',
+        });
+      }
+      if (input.secretManagerRef && before.storageMode !== 'gcp_secret_manager') {
+        return reply.code(400).send({
+          error: `Cannot rotate a '${before.storageMode}' credential with a Secret Manager reference.`,
+          code: 'INVALID_ROTATION_MODE',
+        });
+      }
+
+      let canonicalSecretRef: string | null = before.secretManagerRef;
+      if (input.secretManagerRef) {
+        const refCheck = validateExternalSecretManagerRef(
+          input.secretManagerRef,
+          resolveDeploymentGcpProjectId(services),
+        );
+        if (!refCheck.ok) {
+          return reply.code(400).send({
+            error: refCheck.error,
+            code: 'INVALID_SECRET_MANAGER_REF',
+            remediation: refCheck.remediation,
+          });
+        }
+        canonicalSecretRef = refCheck.canonicalRef;
+      }
+
+      const rawBody =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : null;
+      const requestedSkipLiveTest = rawBody?.skipLiveTest === true;
+      const skipLiveTest =
+        requestedSkipLiveTest &&
+        (!services.litellmClient.isRemote || services.config.nodeEnv === 'test');
+
+      let testResult: Awaited<ReturnType<typeof testProviderCredentialLive>> | null = null;
+      if (!skipLiveTest) {
+        testResult = await testProviderCredentialLive(
+          {
+            provider: before.provider,
+            storageMode: before.storageMode,
+            secretManagerRef: canonicalSecretRef,
+            apiKey: input.apiKey ?? null,
+            apiBase: before.apiBase,
+            apiVersion: before.apiVersion,
+            persistStatus: false,
+          },
+          services,
+        );
+        if (!testResult.ok) {
+          return reply.code(400).send({
+            error: sanitizeRouteError(testResult.message, input.apiKey),
+            code: 'CREDENTIAL_TEST_FAILED',
+            remediation: testResult.remediation ?? null,
+          });
+        }
+      }
+
+      const boundModels = await services.repo.listModelsByCredential(before.credentialId);
+      const defaultProjectId = resolveDeploymentGcpProjectId(services);
+      let updatedGatewayModels = 0;
+
+      for (const boundModel of boundModels) {
+        if (!boundModel.litellmModelId || !services.litellmClient.isRemote) {
+          continue;
+        }
+        let payload: LiteLlmRegisterModelPayload;
+        try {
+          payload = buildLiteLlmModelPayload(
+            {
+              modelId: boundModel.modelId,
+              provider: boundModel.provider,
+              deploymentBackend: boundModel.deploymentBackend ?? 'external_provider_key',
+              wireProtocol: boundModel.wireProtocol,
+              upstreamModelId: boundModel.upstreamModelId ?? null,
+              vertexProject: boundModel.vertexProject ?? null,
+              vertexLocation: boundModel.vertexLocation ?? null,
+              vertexEndpointId: boundModel.vertexEndpointId ?? null,
+              apiBase: boundModel.apiBase ?? before.apiBase ?? null,
+              inputUsdPer1m: boundModel.inputUsdPer1m,
+              outputUsdPer1m: boundModel.outputUsdPer1m,
+              cachedInputUsdPer1m: boundModel.cachedInputUsdPer1m,
+            },
+            {
+              defaultProjectId,
+              resolvedApiKey: input.apiKey ?? null,
+              secretManagerRef:
+                before.storageMode === 'gcp_secret_manager' ? canonicalSecretRef : null,
+              apiVersion: before.apiVersion ?? null,
+            },
+          );
+        } catch (err) {
+          return reply.code(400).send({
+            error: sanitizeRouteError(
+              err instanceof Error ? err.message : 'Invalid bound model routing parameters.',
+              input.apiKey,
+            ),
+            code: 'INVALID_MODEL_ROUTE',
+          });
+        }
+        await services.litellmClient.updateRegisteredModel(boundModel.litellmModelId, {
+          model_name: payload.model_name,
+          litellm_params: payload.litellm_params,
+          model_info: payload.model_info,
+        });
+        updatedGatewayModels += 1;
+      }
+
+      const rotatedAt = new Date().toISOString();
+      const masked = input.apiKey ? maskApiKey(input.apiKey) : null;
+      const updated = await services.repo.updateProviderCredential(before.credentialId, {
+        secretManagerRef: canonicalSecretRef,
+        ...(masked
+          ? {
+              maskedKeyPreview: masked.maskedKeyPreview,
+              keyFingerprintSha256: masked.keyFingerprintSha256,
+            }
+          : {}),
+        status: testResult ? 'verified' : before.status,
+        lastTestedAt: testResult ? rotatedAt : before.lastTestedAt,
+        lastTestStatus: testResult ? 'passed' : before.lastTestStatus,
+        lastTestMessage: testResult
+          ? sanitizeRouteError(testResult.message, input.apiKey).slice(0, 500)
+          : before.lastTestMessage,
+        rotatedAt,
+        ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+      });
+      if (!updated) {
+        return reply.code(404).send({ error: 'Provider credential not found', code: 'NOT_FOUND' });
+      }
+
+      const boundModelIds = boundModels.map((m) => m.modelId);
+      await recordAdminAudit(services, req, {
+        action: 'model_credential.rotate',
+        targetType: 'provider_credential',
+        targetId: updated.credentialId,
+        summary: `Rotated provider credential '${updated.name}' (${updated.provider}); updated ${updatedGatewayModels} live gateway route(s)`,
+        before: {
+          maskedKeyPreview: before.maskedKeyPreview,
+          keyFingerprintSha256: before.keyFingerprintSha256,
+          secretManagerRef: before.secretManagerRef,
+          rotatedAt: before.rotatedAt,
+        },
+        after: {
+          maskedKeyPreview: updated.maskedKeyPreview,
+          keyFingerprintSha256: updated.keyFingerprintSha256,
+          secretManagerRef: updated.secretManagerRef,
+          rotatedAt: updated.rotatedAt,
+          updatedGatewayModels,
+          boundModelIds,
+          ...(input.reason ? { reason: input.reason } : {}),
+        },
+      });
+
+      return {
+        ...updated,
+        credential: { ...updated },
+        updatedGatewayModels,
+        boundModelIds,
+      };
+    },
+  );
+
+  app.delete<{ Params: { credentialId: string } }>(
+    '/api/v1/model-credentials/:credentialId',
+    async (req, reply) => {
+      const before = await services.repo.getProviderCredential(req.params.credentialId);
+      if (!before) {
+        return reply.code(404).send({ error: 'Provider credential not found', code: 'NOT_FOUND' });
+      }
+
+      const boundModels = await services.repo.listModelsByCredential(req.params.credentialId);
+      if (boundModels.length > 0) {
+        const boundModelIds = boundModels.map((m) => m.modelId);
+        return reply.code(409).send({
+          error: `Cannot delete credential '${before.name}' because it is actively bound to ${boundModelIds.length} model(s): ${boundModelIds.join(', ')}. Reassign or delete those models first.`,
+          code: 'CREDENTIAL_IN_USE',
+          boundModelIds,
+        });
+      }
+
+      const deleted = await services.repo.deleteProviderCredential(req.params.credentialId);
+      if (!deleted) {
+        return reply.code(404).send({ error: 'Provider credential not found', code: 'NOT_FOUND' });
+      }
+
+      await recordAdminAudit(services, req, {
+        action: 'model_credential.delete',
+        targetType: 'provider_credential',
+        targetId: req.params.credentialId,
+        summary: `Deleted provider credential '${before.name}' (${before.provider}, ${before.storageMode})`,
+        before,
+      });
+
+      return { deleted: true, credentialId: req.params.credentialId };
     },
   );
 
@@ -968,6 +2327,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         modelArmorMode: before.modelArmorMode,
         modelArmorTemplateId: before.modelArmorTemplateId,
         allowPhase1StaticKeys: before.allowPhase1StaticKeys,
+        allowManagedVaultApiKeys: before.allowManagedVaultApiKeys,
         autoDowngradeEnabled: before.autoDowngradeEnabled,
         failClosedOnRedisError: before.failClosedOnRedisError,
         defaultResetTimezone: before.defaultResetTimezone,
@@ -998,6 +2358,7 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         modelArmorMode: updated.modelArmorMode,
         modelArmorTemplateId: updated.modelArmorTemplateId,
         allowPhase1StaticKeys: updated.allowPhase1StaticKeys,
+        allowManagedVaultApiKeys: updated.allowManagedVaultApiKeys,
         autoDowngradeEnabled: updated.autoDowngradeEnabled,
         failClosedOnRedisError: updated.failClosedOnRedisError,
         defaultResetTimezone: updated.defaultResetTimezone,

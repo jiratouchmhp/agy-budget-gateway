@@ -461,6 +461,21 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' && pathname === '/api/v1/ops/export-config') {
     return ['org_admin'];
   }
+  // Model Onboarding readiness & Model Garden discovery require elevated admin roles
+  if (
+    (m === 'GET' || m === 'HEAD') &&
+    (pathname === '/api/v1/models/onboarding-readiness' ||
+      pathname === '/api/v1/models/discover-model-garden')
+  ) {
+    return ['org_admin', 'bu_admin'];
+  }
+  // Provider Credential Vault metadata & management is strictly org_admin (GET/POST/PATCH/DELETE)
+  if (
+    pathname === '/api/v1/model-credentials' ||
+    pathname.startsWith('/api/v1/model-credentials/')
+  ) {
+    return ['org_admin'];
+  }
   // SRE System Health & SLO Summary
   if (m === 'GET' && pathname === '/api/v1/ops/health-summary') {
     return ['org_admin', 'bu_admin', 'finops_viewer'];
@@ -518,7 +533,12 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     /^\/api\/v1\/identity\/users\/[^/]+\/unlink-identity\/[^/]+$/.test(pathname) ||
     /^\/api\/v1\/identity\/users\/[^/]+\/resolve-conflict$/.test(pathname) ||
     pathname === '/api/v1/models' ||
+    pathname === '/api/v1/models/test-candidate' ||
+    /^\/api\/v1\/models\/[^/]+\/sync-gateway$/.test(pathname) ||
+    /^\/api\/v1\/models\/[^/]+\/promote$/.test(pathname) ||
     pathname.startsWith('/api/v1/models/') ||
+    pathname === '/api/v1/model-credentials' ||
+    pathname.startsWith('/api/v1/model-credentials/') ||
     pathname === '/api/v1/ops/settings' ||
     pathname === '/api/v1/ops/export-config' ||
     pathname === '/api/v1/ops/import-config' ||

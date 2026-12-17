@@ -212,6 +212,16 @@ resource "google_secret_manager_secret_iam_member" "control_plane_secret_access"
   member    = "serviceAccount:${google_service_account.control_plane_sa.email}"
 }
 
+# Opt-in least-privilege Secret Manager access for customer-managed external provider keys
+# (`agy-ext-*` prefix only — NEVER grant project-wide Secret Manager access to gateway_sa).
+resource "google_secret_manager_secret_iam_member" "gateway_external_provider_secret_access" {
+  for_each  = toset(var.external_provider_secret_ids)
+  project   = var.project_id
+  secret_id = each.value
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${google_service_account.gateway_sa.email}"
+}
+
 # NOTE (VPC Service Controls):
 # In production, enroll this project into your organization's VPC-SC perimeter
 # restricting `aiplatform.googleapis.com`, `modelarmor.googleapis.com`,

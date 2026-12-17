@@ -308,8 +308,66 @@ The Developer Portal (`?mode=portal`) uses a restrained, single-focus layout wit
 | `extensionMarketplaceUrl` | `null` | Optional Open VSX listing URL (for example, `https://open-vsx.org/extension/gov-agy/agy-connect`) shown alongside the direct `.vsix` download. |
 | `officialDownloadDomain` | `null` | Optional agency-branded `https://` download origin (for example, `https://downloads.agency.go.th`) that replaces the default Cloud Run / Gateway host in `manifest`, `partner/handoff`, and portal links. |
 | `hostedCloudIdeUrl` | `null` | Required `https://` URL when `distBrowserWorkspaceEnabled` is `true`. |
+| `allowManagedVaultApiKeys` | `true` | Controls whether Org Admins can store external model keys in LiteLLM's `LITELLM_SALT_KEY` encrypted vault (`Gateway → Guardrails & Settings → Guardrails & Models`). Set `false` to enforce GCP Secret Manager references (`agy-ext-*`) only. |
 
 Use the **Artifact Availability** readout in **Gateway → Operations** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confirm which artifacts are baked into `/app/client-downloads` (`agy-connect.vsix`, 6 Go binaries, and Linux `.deb`/`.rpm` ship in every Control Plane container build; signed macOS `.pkg` and Windows `.msi` are produced by `.github/workflows/release-client.yml`).
+
+### 5. Enterprise Model Onboarding & External Provider Credentials (`Gateway → Models`)
+
+The four first-party Gemini 4 models ship active out of the box via `gateway/config.yaml`. Because the LiteLLM OSS Gateway runs with `general_settings.store_model_in_db: true`, Org Admins can onboard additional Vertex AI Model Garden partner models, private Vertex Dedicated Endpoints, or external provider API models directly from **Gateway → Models → + Onboard Model** with **zero Cloud Run redeploys**.
+
+#### Choosing a model deployment backend
+
+| Backend | Egress Boundary | Upstream Auth | Billing Reconciliation | Wire Protocol | When to use |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Vertex AI Model Garden (MaaS)** | `in_perimeter_gcp` | Keyless GCP ADC (`agy-gateway-sa`) | `gcp_billing_export` (BigQuery Cloud Billing) | `genai`, `anthropic`, or `openai` | Default choice for 1P Gemini 4 and 3P partner models (Claude, GPT, Grok, Llama 4, DeepSeek R1, Mistral) hosted inside GCP with unified Cloud Billing. |
+| **Vertex AI Dedicated Endpoint** | `in_perimeter_gcp` | Keyless GCP ADC (`agy-gateway-sa`) | `gcp_billing_export` | `genai` or `openai` | Fine-tuned models, private weights, or dedicated GPU/TPU endpoints deployed under `projects/<project>/locations/<region>/endpoints/<id>`. |
+| **External Provider / Custom OpenAI-Compatible** | `external_egress` | GCP Secret Manager (`agy-ext-*`, recommended) or LiteLLM Encrypted Vault | `gateway_estimated_only` | `openai`, `anthropic`, or `genai` | Models only available outside GCP (direct OpenAI, Anthropic, xAI, Azure OpenAI, DeepSeek, Mistral, or an internal HTTPS OpenAI-compatible gateway). |
+
+#### Walking through the 5-step Model Onboarding Wizard
+
+Open **Gateway → Models**, review the **Executive Readiness** strip (catalog egress split, credential vault policy, and live router readiness from `GET /api/v1/models/onboarding-readiness`), and click **+ Onboard Model**:
+
+1. **Source & Boundary:** Choose Vertex AI Model Garden MaaS (supports live project discovery and curated presets via `GET /api/v1/models/discover-model-garden`), Vertex Dedicated Endpoint, or External Provider API Key.
+2. **Endpoint & Credential:** Set the alias (`modelId`), display name, upstream model ID or endpoint ID, wire protocol, and (for external models) select or register a credential under **Provider Credentials**. Raw API keys are never stored in Control Plane PostgreSQL or returned by any GET API.
+3. **Pricing & Guardrails:** Enter USD per 1M token rates (input, output, cached input, thinking output), long-context threshold/multiplier, and the 90% auto-downgrade fallback target (typically `gemini-4-hydrogen`). Verify sample charges in the inline estimator.
+4. **Status Check & Mandatory Pre-Flight Completion Gate:** Runs `POST /api/v1/models/test-candidate` against the unsaved candidate configuration (validating Gateway router readiness, credential access, SSRF/interpolation safety, pricing, and a real completion probe). Passing issues a single-use, 15-minute HMAC-signed `verificationToken` bound to the exact candidate fields.
+   - Any edit to Steps 1–3 invalidates the token and requires re-running the check.
+   - Publishing a `pilot` or `active` model without a completed pre-flight token is blocked server-side with `HTTP 412 PREFLIGHT_CHECK_INCOMPLETE`.
+   - If upstream provisioning is not ready yet, you may save the entry as an inactive **`draft`** (not routed in LiteLLM) and run verification later via **Promote to GA**.
+5. **Rollout & Publish:**
+   - **Pilot (Recommended first):** Scopes the new model to selected pilot teams by appending `modelId` to those teams' `allowedModelIds` policies in PostgreSQL and Redis. Once validated, click **Promote to GA** on the model row (`POST /api/v1/models/:modelId/promote`) to clear pilot restrictions and open access org-wide.
+   - **Active (Org-Wide GA):** Registers the model immediately via LiteLLM `/model/new` (`store_model_in_db: true`), pushes pricing to Redis `agy:model:<modelId>`, and includes it in generated MDM `admin_settings.json` bundles.
+   - **External Egress Acknowledgement:** External-key models require explicit compliance acknowledgement confirming prompts exit the GCP VPC perimeter and spend tracks as `gateway_estimated_only`.
+
+#### Setting up GCP Secret Manager (`agy-ext-*`) credentials for external models
+
+For production deployments, keep external provider keys in GCP Secret Manager rather than uploading raw keys through the browser:
+
+1. Create a secret in the deployment GCP project with the mandatory `agy-ext-` prefix (platform secrets such as `agy-pg-password-*` are blocked fail-closed by both the Control Plane and `gateway/callbacks.py`):
+   ```bash
+   gcloud secrets create "agy-ext-openai-prod" \
+     --replication-policy="automatic" \
+     --project="my-gcp-project"
+
+   printf '%s' '<YOUR_PROVIDER_API_KEY>' | \
+     gcloud secrets versions add "agy-ext-openai-prod" \
+       --data-file=- \
+       --project="my-gcp-project" \
+       --quiet
+   ```
+2. Grant least-privilege access to `agy-gateway-sa-<env>` by listing the secret ID in `environments/<env>/overrides.tfvars` and applying Terraform (or binding `roles/secretmanager.secretAccessor` directly on that secret):
+   ```hcl
+   external_provider_secret_ids = [
+     "agy-ext-openai-prod",
+   ]
+   ```
+   Also grant `roles/secretmanager.viewer` on the secret to `agy-control-plane-sa-<env>` if you want the Control Plane pre-flight check to verify secret metadata existence.
+3. Register `projects/my-gcp-project/secrets/agy-ext-openai-prod/versions/latest` under **Gateway → Models → Provider Credentials → + Add External Credential** (or inline during Wizard Step 2) and click **Test Connectivity**.
+4. *(Recommended for hardened environments)* Turn **Allow Managed Encrypted Vault for External Model API Keys** **OFF** (`allowManagedVaultApiKeys: false`) in **Gateway → Guardrails & Settings → Guardrails & Models** to enforce strict `agy-ext-*` Secret Manager references only.
+
+> **Critical Warning — Never rotate `LITELLM_SALT_KEY` (`agy-litellm-salt-key-<env>`) after DB-backed models exist.**
+> If you use LiteLLM's encrypted vault mode (`storageMode: "litellm_encrypted_vault"`), LiteLLM encrypts stored provider credentials with `LITELLM_SALT_KEY`. Rotating that secret permanently breaks decryption of all existing DB-backed model routes. See [Day-2 Operations — External Provider Credential Vaulting](operations.md#external-provider-credential-vaulting-and-zero-downtime-rotation) before rotating any gateway secret.
 
 ---
 

@@ -61,8 +61,17 @@ function inferProvider(modelId: string, catalogById: Map<string, ModelCatalogEnt
   if (fromCatalog) return fromCatalog.provider;
   const lower = resolved.toLowerCase();
   if (lower.includes('claude')) return 'anthropic';
+  if (lower.includes('azure')) return 'azure_openai';
   if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3')) return 'openai';
   if (lower.includes('grok')) return 'xai';
+  if (lower.includes('llama') || lower.includes('meta/')) return 'meta';
+  if (lower.includes('mistral') || lower.includes('codestral') || lower.includes('mixtral')) {
+    return 'mistral';
+  }
+  if (lower.includes('deepseek')) return 'deepseek';
+  if (lower.includes('gemini') || lower.includes('palm') || lower.includes('imagen')) {
+    return 'google';
+  }
   return 'google';
 }
 
@@ -76,8 +85,16 @@ function publisherNameForProvider(provider: ModelProvider): string {
       return 'OpenAI';
     case 'xai':
       return 'xAI';
-    default:
-      return 'Vertex AI Model Garden';
+    case 'meta':
+      return 'Meta';
+    case 'mistral':
+      return 'Mistral AI';
+    case 'deepseek':
+      return 'DeepSeek';
+    case 'azure_openai':
+      return 'Microsoft Azure OpenAI';
+    case 'custom_openai':
+      return 'Custom OpenAI-Compatible';
   }
 }
 

@@ -241,9 +241,22 @@ function sanitizeSafeUrl(raw: string): string {
   return normalized;
 }
 
-function mapMdmProvider(provider: ModelCatalogEntry['provider']): string {
-  if (provider === 'xai') return 'openai';
-  return provider;
+function mapMdmProvider(provider: ModelCatalogEntry['provider']): 'google' | 'anthropic' | 'openai' {
+  // Antigravity MDM admin_settings.schema.json accepts 'google' | 'openai' | 'anthropic'
+  switch (provider) {
+    case 'google':
+      return 'google';
+    case 'anthropic':
+      return 'anthropic';
+    case 'openai':
+    case 'xai':
+    case 'meta':
+    case 'mistral':
+    case 'deepseek':
+    case 'azure_openai':
+    case 'custom_openai':
+      return 'openai';
+  }
 }
 
 function computeEffectiveAllowedModelSet(

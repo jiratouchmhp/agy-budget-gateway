@@ -38,8 +38,14 @@ import {
   type IdpSourceConfig,
   type IssuedKey,
   type ModelArmorVerdict,
+  type ModelBillingReconciliation,
   type ModelCatalogEntry,
+  type ModelDeploymentBackend,
+  type ModelEgressBoundary,
+  type ModelLifecycleStatus,
+  type ModelLiveTestStatus,
   type ModelProvider,
+  type ModelWireProtocol,
   type MultiIdpConflictPolicy,
   type OnboardingState,
   type OpsSettings,
@@ -47,6 +53,9 @@ import {
   type PartnerFederationConfig,
   type PartnerVerificationMethod,
   type PrimaryDistributionChannel,
+  type ProviderCredential,
+  type ProviderCredentialStatus,
+  type ProviderCredentialStorageMode,
   type ScopeType,
   type SocAuditEvent,
   type Team,
@@ -401,6 +410,54 @@ export interface ApproveBrokerEnrollmentInput {
   exchangeCode: string;
 }
 
+/**
+ * Persistence input for creating a `provider_credentials` metadata row.
+ * Strictly excludes plaintext `apiKey` material — raw external keys are never
+ * stored in the Control Plane database.
+ */
+export interface CreateProviderCredentialRecordInput {
+  credentialId?: string;
+  name: string;
+  provider: ModelProvider;
+  storageMode: ProviderCredentialStorageMode;
+  secretManagerRef?: string | null;
+  maskedKeyPreview?: string | null;
+  keyFingerprintSha256?: string | null;
+  litellmCredentialName?: string | null;
+  apiBase?: string | null;
+  apiVersion?: string | null;
+  status?: ProviderCredentialStatus;
+  lastTestedAt?: string | null;
+  lastTestStatus?: 'passed' | 'failed' | null;
+  lastTestMessage?: string | null;
+  rotatedAt?: string | null;
+  expiresAt?: string | null;
+  createdBy?: string | null;
+  createdAt?: string;
+}
+
+/**
+ * Persistence patch for updating a `provider_credentials` metadata row.
+ * Strictly excludes plaintext `apiKey` material.
+ */
+export interface UpdateProviderCredentialRecordInput {
+  name?: string;
+  provider?: ModelProvider;
+  storageMode?: ProviderCredentialStorageMode;
+  secretManagerRef?: string | null;
+  maskedKeyPreview?: string | null;
+  keyFingerprintSha256?: string | null;
+  litellmCredentialName?: string | null;
+  apiBase?: string | null;
+  apiVersion?: string | null;
+  status?: ProviderCredentialStatus;
+  lastTestedAt?: string | null;
+  lastTestStatus?: 'passed' | 'failed' | null;
+  lastTestMessage?: string | null;
+  rotatedAt?: string | null;
+  expiresAt?: string | null;
+}
+
 export interface ControlPlaneRepository {
   readonly driver: 'sqlite' | 'postgres';
   init(): Promise<void>;
@@ -469,6 +526,7 @@ export interface ControlPlaneRepository {
 
   // Model Catalog
   listModels(): Promise<ModelCatalogEntry[]>;
+  listModelsByCredential(credentialId: string): Promise<ModelCatalogEntry[]>;
   getModel(modelId: string): Promise<ModelCatalogEntry | null>;
   createModel(input: CreateModelCatalogInput): Promise<ModelCatalogEntry>;
   updateModel(
@@ -476,6 +534,18 @@ export interface ControlPlaneRepository {
     input: UpdateModelCatalogInput,
   ): Promise<ModelCatalogEntry | null>;
   deleteModel(modelId: string): Promise<boolean>;
+
+  // Provider Credentials
+  listProviderCredentials(): Promise<ProviderCredential[]>;
+  getProviderCredential(credentialId: string): Promise<ProviderCredential | null>;
+  createProviderCredential(
+    input: CreateProviderCredentialRecordInput,
+  ): Promise<ProviderCredential>;
+  updateProviderCredential(
+    credentialId: string,
+    patch: UpdateProviderCredentialRecordInput,
+  ): Promise<ProviderCredential | null>;
+  deleteProviderCredential(credentialId: string): Promise<boolean>;
 
   // Ops Settings
   hasOpsSettings(): Promise<boolean>;
@@ -803,6 +873,7 @@ export function makeDefaultIdpConfig(nowIso: string): IdpConfig {
 export function makeDefaultOpsSettings(nowIso: string): OpsSettings {
   return {
     ...DEFAULT_OPS_SETTINGS,
+    allowManagedVaultApiKeys: DEFAULT_OPS_SETTINGS.allowManagedVaultApiKeys ?? true,
     alertEmailRecipients: [...DEFAULT_OPS_SETTINGS.alertEmailRecipients],
     updatedAt: nowIso,
   };
@@ -828,6 +899,12 @@ function toStr(v: unknown, fallback = ''): string {
 function toNullStr(v: unknown): string | null {
   if (v === null || v === undefined || v === '') return null;
   return String(v);
+}
+
+function toTrimmedNull(v: string | null | undefined): string | null {
+  if (v === null || v === undefined) return null;
+  const trimmed = v.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function parseJson<T>(raw: unknown, fallback: T): T {
@@ -939,7 +1016,88 @@ function mapPolicyRow(r: SqlRow): BudgetPolicy {
   };
 }
 
+function toModelDeploymentBackend(raw: unknown): ModelDeploymentBackend {
+  const s = toStr(raw);
+  if (
+    s === 'vertex_model_garden_maas' ||
+    s === 'vertex_dedicated_endpoint' ||
+    s === 'external_provider_key' ||
+    s === 'openai_compatible_custom'
+  ) {
+    return s;
+  }
+  return 'vertex_model_garden_maas';
+}
+
+function toModelWireProtocol(raw: unknown): ModelWireProtocol {
+  const s = toStr(raw);
+  if (s === 'genai' || s === 'openai' || s === 'anthropic') {
+    return s;
+  }
+  return 'genai';
+}
+
+function toModelLifecycleStatus(raw: unknown): ModelLifecycleStatus {
+  const s = toStr(raw);
+  if (s === 'draft' || s === 'pilot' || s === 'active' || s === 'deprecated') {
+    return s;
+  }
+  return 'active';
+}
+
+function toModelEgressBoundary(raw: unknown): ModelEgressBoundary {
+  const s = toStr(raw);
+  if (s === 'in_perimeter_gcp' || s === 'external_egress') {
+    return s;
+  }
+  return 'in_perimeter_gcp';
+}
+
+function toModelBillingReconciliation(raw: unknown): ModelBillingReconciliation {
+  const s = toStr(raw);
+  if (s === 'gcp_billing_export' || s === 'gateway_estimated_only') {
+    return s;
+  }
+  return 'gcp_billing_export';
+}
+
+function toModelLiveTestStatus(raw: unknown): ModelLiveTestStatus | null {
+  const s = toStr(raw);
+  if (s === 'passed' || s === 'warning' || s === 'failed') {
+    return s;
+  }
+  return null;
+}
+
+function toProviderCredentialStorageMode(raw: unknown): ProviderCredentialStorageMode {
+  const s = toStr(raw);
+  if (s === 'gcp_adc_keyless' || s === 'gcp_secret_manager' || s === 'litellm_encrypted_vault') {
+    return s;
+  }
+  return 'gcp_adc_keyless';
+}
+
+function toProviderCredentialStatus(raw: unknown): ProviderCredentialStatus {
+  const s = toStr(raw);
+  if (s === 'verified' || s === 'unverified' || s === 'error' || s === 'disabled') {
+    return s;
+  }
+  return 'unverified';
+}
+
+function toProviderCredentialTestStatus(raw: unknown): 'passed' | 'failed' | null {
+  const s = toStr(raw);
+  if (s === 'passed' || s === 'failed') {
+    return s;
+  }
+  return null;
+}
+
 function mapModelRow(r: SqlRow): ModelCatalogEntry {
+  const rawPilotTeams = parseJson<unknown>(r.pilot_team_ids_json, []);
+  const pilotTeamIds = Array.isArray(rawPilotTeams)
+    ? rawPilotTeams.map((v) => toStr(v).trim()).filter(Boolean)
+    : [];
   return {
     modelId: toStr(r.model_id),
     displayName: toStr(r.display_name),
@@ -953,6 +1111,55 @@ function mapModelRow(r: SqlRow): ModelCatalogEntry {
     longContextThreshold: toNum(r.long_context_threshold, 200_000),
     longContextMultiplier: toNum(r.long_context_multiplier, 1.0),
     downgradeTargetModelId: toNullStr(r.downgrade_target_model_id),
+    deploymentBackend: toModelDeploymentBackend(r.deployment_backend),
+    wireProtocol: toModelWireProtocol(r.wire_protocol),
+    upstreamModelId: toNullStr(r.upstream_model_id),
+    vertexProject: toNullStr(r.vertex_project),
+    vertexLocation: toNullStr(r.vertex_location),
+    vertexEndpointId: toNullStr(r.vertex_endpoint_id),
+    apiBase: toNullStr(r.api_base),
+    credentialId: toNullStr(r.credential_id),
+    credentialName: toNullStr(r.credential_name),
+    litellmModelId: toNullStr(r.litellm_model_id),
+    lifecycleStatus: toModelLifecycleStatus(r.lifecycle_status),
+    egressBoundary: toModelEgressBoundary(r.egress_boundary),
+    billingReconciliation: toModelBillingReconciliation(r.billing_reconciliation),
+    pilotTeamIds,
+    deprecationNotice: toNullStr(r.deprecation_notice),
+    replacementModelId: toNullStr(r.replacement_model_id),
+    complianceApprovedBy: toNullStr(r.compliance_approved_by),
+    complianceApprovedAt: toNullStr(r.compliance_approved_at),
+    lastLiveTestAt: toNullStr(r.last_live_test_at),
+    lastLiveTestStatus: toModelLiveTestStatus(r.last_live_test_status),
+    lastLiveTestLatencyMs:
+      r.last_live_test_latency_ms === null || r.last_live_test_latency_ms === undefined
+        ? null
+        : toNum(r.last_live_test_latency_ms),
+    updatedAt: toStr(r.updated_at),
+  };
+}
+
+function mapProviderCredentialRow(r: SqlRow): ProviderCredential {
+  return {
+    credentialId: toStr(r.credential_id),
+    name: toStr(r.name),
+    provider: toStr(r.provider) as ModelProvider,
+    storageMode: toProviderCredentialStorageMode(r.storage_mode),
+    secretManagerRef: toNullStr(r.secret_manager_ref),
+    maskedKeyPreview: toNullStr(r.masked_key_preview),
+    keyFingerprintSha256: toNullStr(r.key_fingerprint_sha256),
+    litellmCredentialName: toNullStr(r.litellm_credential_name),
+    apiBase: toNullStr(r.api_base),
+    apiVersion: toNullStr(r.api_version),
+    status: toProviderCredentialStatus(r.status),
+    lastTestedAt: toNullStr(r.last_tested_at),
+    lastTestStatus: toProviderCredentialTestStatus(r.last_test_status),
+    lastTestMessage: toNullStr(r.last_test_message),
+    rotatedAt: toNullStr(r.rotated_at),
+    expiresAt: toNullStr(r.expires_at),
+    boundModelCount: Math.max(0, Math.round(toNum(r.bound_model_count, 0))),
+    createdBy: toNullStr(r.created_by),
+    createdAt: toStr(r.created_at),
     updatedAt: toStr(r.updated_at),
   };
 }
@@ -995,6 +1202,10 @@ function mapOpsRow(r: SqlRow): OpsSettings {
       r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
         ? true
         : toBool(r.allow_phase1_static_keys),
+    allowManagedVaultApiKeys:
+      r.allow_managed_vault_api_keys === undefined || r.allow_managed_vault_api_keys === null
+        ? true
+        : toBool(r.allow_managed_vault_api_keys),
     defaultUserMonthlyUsdLimit:
       r.default_user_monthly_usd_limit === undefined || r.default_user_monthly_usd_limit === null
         ? 100
@@ -1752,6 +1963,28 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         UNIQUE (scope_type, scope_id)
       );
 
+      CREATE TABLE IF NOT EXISTS provider_credentials (
+        credential_id           TEXT PRIMARY KEY,
+        name                    TEXT NOT NULL,
+        provider                TEXT NOT NULL,
+        storage_mode            TEXT NOT NULL CHECK (storage_mode IN ('gcp_adc_keyless', 'gcp_secret_manager', 'litellm_encrypted_vault')),
+        secret_manager_ref      TEXT,
+        masked_key_preview      TEXT,
+        key_fingerprint_sha256  TEXT,
+        litellm_credential_name TEXT,
+        api_base                TEXT,
+        api_version             TEXT,
+        status                  TEXT NOT NULL DEFAULT 'unverified' CHECK (status IN ('verified', 'unverified', 'error', 'disabled')),
+        last_tested_at          TEXT,
+        last_test_status        TEXT CHECK (last_test_status IS NULL OR last_test_status IN ('passed', 'failed')),
+        last_test_message       TEXT,
+        rotated_at              TEXT,
+        expires_at              TEXT,
+        created_by              TEXT,
+        created_at              TEXT NOT NULL,
+        updated_at              TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS model_catalog (
         model_id                   TEXT PRIMARY KEY,
         display_name               TEXT NOT NULL,
@@ -1765,6 +1998,26 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         long_context_threshold     INTEGER NOT NULL DEFAULT 200000,
         long_context_multiplier    REAL NOT NULL DEFAULT 1.0,
         downgrade_target_model_id  TEXT,
+        deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
+        wire_protocol              TEXT NOT NULL DEFAULT 'genai',
+        upstream_model_id          TEXT,
+        vertex_project             TEXT,
+        vertex_location            TEXT,
+        vertex_endpoint_id         TEXT,
+        api_base                   TEXT,
+        credential_id              TEXT,
+        litellm_model_id           TEXT,
+        lifecycle_status           TEXT NOT NULL DEFAULT 'active',
+        egress_boundary            TEXT NOT NULL DEFAULT 'in_perimeter_gcp',
+        billing_reconciliation     TEXT NOT NULL DEFAULT 'gcp_billing_export',
+        pilot_team_ids_json        TEXT NOT NULL DEFAULT '[]',
+        deprecation_notice         TEXT,
+        replacement_model_id       TEXT,
+        compliance_approved_by     TEXT,
+        compliance_approved_at     TEXT,
+        last_live_test_at          TEXT,
+        last_live_test_status      TEXT,
+        last_live_test_latency_ms  INTEGER,
         updated_at                 TEXT NOT NULL
       );
 
@@ -1782,6 +2035,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         prompt_audit_retention_days     INTEGER NOT NULL DEFAULT 90,
         auto_downgrade_enabled          INTEGER NOT NULL DEFAULT 1,
         allow_phase1_static_keys        INTEGER NOT NULL DEFAULT 1,
+        allow_managed_vault_api_keys    INTEGER NOT NULL DEFAULT 1,
         bq_billing_export_table         TEXT,
         bq_agy_vertex_direct_table      TEXT,
         bq_agy_vertex_audit_table       TEXT,
@@ -2079,6 +2333,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_user_identities_user ON user_identities (user_id);
       CREATE INDEX IF NOT EXISTS idx_user_identities_source ON user_identities (source_id);
       CREATE INDEX IF NOT EXISTS idx_user_identities_email ON user_identities (LOWER(external_email));
+      CREATE INDEX IF NOT EXISTS idx_provider_credentials_provider ON provider_credentials (provider);
+      CREATE INDEX IF NOT EXISTS idx_provider_credentials_status ON provider_credentials (status);
     `);
 
     // Idempotent column migrations for existing local SQLite databases
@@ -2121,6 +2377,11 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     if (!opsCols.some((c) => toStr(c.name) === 'allow_phase1_static_keys')) {
       this.db.exec(
         'ALTER TABLE ops_settings ADD COLUMN allow_phase1_static_keys INTEGER NOT NULL DEFAULT 1;',
+      );
+    }
+    if (!opsCols.some((c) => toStr(c.name) === 'allow_managed_vault_api_keys')) {
+      this.db.exec(
+        'ALTER TABLE ops_settings ADD COLUMN allow_managed_vault_api_keys INTEGER NOT NULL DEFAULT 1;',
       );
     }
     if (!opsCols.some((c) => toStr(c.name) === 'default_user_monthly_usd_limit')) {
@@ -2333,6 +2594,62 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         "ALTER TABLE partner_federation_configs ADD COLUMN allowed_team_ids_json TEXT NOT NULL DEFAULT '[]';",
       );
     }
+    const modelCols = this.db.prepare('PRAGMA table_info(model_catalog)').all() as SqlRow[];
+    const modelColNames = new Set(modelCols.map((c) => toStr(c.name)));
+    const modelMigrations: Array<[string, string]> = [
+      [
+        'deployment_backend',
+        "ALTER TABLE model_catalog ADD COLUMN deployment_backend TEXT NOT NULL DEFAULT 'vertex_model_garden_maas';",
+      ],
+      [
+        'wire_protocol',
+        "ALTER TABLE model_catalog ADD COLUMN wire_protocol TEXT NOT NULL DEFAULT 'genai';",
+      ],
+      ['upstream_model_id', 'ALTER TABLE model_catalog ADD COLUMN upstream_model_id TEXT;'],
+      ['vertex_project', 'ALTER TABLE model_catalog ADD COLUMN vertex_project TEXT;'],
+      ['vertex_location', 'ALTER TABLE model_catalog ADD COLUMN vertex_location TEXT;'],
+      ['vertex_endpoint_id', 'ALTER TABLE model_catalog ADD COLUMN vertex_endpoint_id TEXT;'],
+      ['api_base', 'ALTER TABLE model_catalog ADD COLUMN api_base TEXT;'],
+      ['credential_id', 'ALTER TABLE model_catalog ADD COLUMN credential_id TEXT;'],
+      ['litellm_model_id', 'ALTER TABLE model_catalog ADD COLUMN litellm_model_id TEXT;'],
+      [
+        'lifecycle_status',
+        "ALTER TABLE model_catalog ADD COLUMN lifecycle_status TEXT NOT NULL DEFAULT 'active';",
+      ],
+      [
+        'egress_boundary',
+        "ALTER TABLE model_catalog ADD COLUMN egress_boundary TEXT NOT NULL DEFAULT 'in_perimeter_gcp';",
+      ],
+      [
+        'billing_reconciliation',
+        "ALTER TABLE model_catalog ADD COLUMN billing_reconciliation TEXT NOT NULL DEFAULT 'gcp_billing_export';",
+      ],
+      [
+        'pilot_team_ids_json',
+        "ALTER TABLE model_catalog ADD COLUMN pilot_team_ids_json TEXT NOT NULL DEFAULT '[]';",
+      ],
+      ['deprecation_notice', 'ALTER TABLE model_catalog ADD COLUMN deprecation_notice TEXT;'],
+      ['replacement_model_id', 'ALTER TABLE model_catalog ADD COLUMN replacement_model_id TEXT;'],
+      ['compliance_approved_by', 'ALTER TABLE model_catalog ADD COLUMN compliance_approved_by TEXT;'],
+      ['compliance_approved_at', 'ALTER TABLE model_catalog ADD COLUMN compliance_approved_at TEXT;'],
+      ['last_live_test_at', 'ALTER TABLE model_catalog ADD COLUMN last_live_test_at TEXT;'],
+      ['last_live_test_status', 'ALTER TABLE model_catalog ADD COLUMN last_live_test_status TEXT;'],
+      [
+        'last_live_test_latency_ms',
+        'ALTER TABLE model_catalog ADD COLUMN last_live_test_latency_ms INTEGER;',
+      ],
+    ];
+    for (const [colName, alterSql] of modelMigrations) {
+      if (!modelColNames.has(colName)) {
+        this.db.exec(alterSql);
+      }
+    }
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_model_catalog_credential ON model_catalog (credential_id);',
+    );
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_model_catalog_lifecycle ON model_catalog (lifecycle_status);',
+    );
 
     // Backfill primary `idp_sources` row from existing `idp_config` if `idp_sources` is empty
     const sourceCountRow = this.db
@@ -2471,6 +2788,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'idp_sources',
         'idp_config',
         'model_catalog',
+        'provider_credentials',
       ];
       for (const table of tables) {
         db.exec(`DELETE FROM ${table};`);
@@ -3063,28 +3381,75 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
 
   public async listModels(): Promise<ModelCatalogEntry[]> {
     const rows = this.conn()
-      .prepare('SELECT * FROM model_catalog ORDER BY provider ASC, input_usd_per_1m ASC')
+      .prepare(
+        `SELECT mc.*, pc.name AS credential_name
+         FROM model_catalog mc
+         LEFT JOIN provider_credentials pc ON pc.credential_id = mc.credential_id
+         ORDER BY mc.provider ASC, mc.input_usd_per_1m ASC`,
+      )
       .all() as SqlRow[];
+    return rows.map(mapModelRow);
+  }
+
+  public async listModelsByCredential(credentialId: string): Promise<ModelCatalogEntry[]> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT mc.*, pc.name AS credential_name
+         FROM model_catalog mc
+         LEFT JOIN provider_credentials pc ON pc.credential_id = mc.credential_id
+         WHERE mc.credential_id = ?
+         ORDER BY mc.provider ASC, mc.model_id ASC`,
+      )
+      .all(credentialId) as SqlRow[];
     return rows.map(mapModelRow);
   }
 
   public async getModel(modelId: string): Promise<ModelCatalogEntry | null> {
     const row = this.conn()
-      .prepare('SELECT * FROM model_catalog WHERE model_id = ?')
+      .prepare(
+        `SELECT mc.*, pc.name AS credential_name
+         FROM model_catalog mc
+         LEFT JOIN provider_credentials pc ON pc.credential_id = mc.credential_id
+         WHERE mc.model_id = ?`,
+      )
       .get(modelId) as SqlRow | undefined;
     return row ? mapModelRow(row) : null;
   }
 
   public async createModel(input: CreateModelCatalogInput): Promise<ModelCatalogEntry> {
     const now = new Date().toISOString();
+    const pilotTeamIds = Array.from(
+      new Set((input.pilotTeamIds ?? []).map((id) => id.trim()).filter(Boolean)),
+    );
     this.conn()
       .prepare(
         `INSERT INTO model_catalog (
            model_id, display_name, provider, tier, enabled,
            input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m,
            thinking_output_usd_per_1m, long_context_threshold, long_context_multiplier,
-           downgrade_target_model_id, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           downgrade_target_model_id,
+           deployment_backend, wire_protocol, upstream_model_id,
+           vertex_project, vertex_location, vertex_endpoint_id,
+           api_base, credential_id, litellm_model_id,
+           lifecycle_status, egress_boundary, billing_reconciliation,
+           pilot_team_ids_json, deprecation_notice, replacement_model_id,
+           compliance_approved_by, compliance_approved_at,
+           last_live_test_at, last_live_test_status, last_live_test_latency_ms,
+           updated_at
+         ) VALUES (
+           ?, ?, ?, ?, ?,
+           ?, ?, ?,
+           ?, ?, ?,
+           ?,
+           ?, ?, ?,
+           ?, ?, ?,
+           ?, ?, ?,
+           ?, ?, ?,
+           ?, ?, ?,
+           ?, ?,
+           ?, ?, ?,
+           ?
+         )`,
       )
       .run(
         input.modelId,
@@ -3098,7 +3463,27 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.thinkingOutputUsdPer1m ?? input.outputUsdPer1m,
         input.longContextThreshold ?? 200_000,
         input.longContextMultiplier ?? 1.0,
-        input.downgradeTargetModelId ?? null,
+        toTrimmedNull(input.downgradeTargetModelId),
+        input.deploymentBackend ?? 'vertex_model_garden_maas',
+        input.wireProtocol ?? 'genai',
+        toTrimmedNull(input.upstreamModelId),
+        toTrimmedNull(input.vertexProject),
+        toTrimmedNull(input.vertexLocation),
+        toTrimmedNull(input.vertexEndpointId),
+        toTrimmedNull(input.apiBase),
+        toTrimmedNull(input.credentialId),
+        toTrimmedNull(input.litellmModelId),
+        input.lifecycleStatus ?? 'active',
+        input.egressBoundary ?? 'in_perimeter_gcp',
+        input.billingReconciliation ?? 'gcp_billing_export',
+        JSON.stringify(pilotTeamIds),
+        toTrimmedNull(input.deprecationNotice),
+        toTrimmedNull(input.replacementModelId),
+        toTrimmedNull(input.complianceApprovedBy),
+        toTrimmedNull(input.complianceApprovedAt),
+        toTrimmedNull(input.lastLiveTestAt),
+        input.lastLiveTestStatus ?? null,
+        input.lastLiveTestLatencyMs ?? null,
         now,
       );
     return (await this.getModel(input.modelId))!;
@@ -3111,13 +3496,25 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     const existing = await this.getModel(modelId);
     if (!existing) return null;
     const now = new Date().toISOString();
+    const nextPilotTeamIds =
+      input.pilotTeamIds !== undefined
+        ? Array.from(new Set(input.pilotTeamIds.map((id) => id.trim()).filter(Boolean)))
+        : (existing.pilotTeamIds ?? []);
     this.conn()
       .prepare(
         `UPDATE model_catalog
          SET display_name = ?, provider = ?, tier = ?, enabled = ?,
              input_usd_per_1m = ?, output_usd_per_1m = ?, cached_input_usd_per_1m = ?,
              thinking_output_usd_per_1m = ?, long_context_threshold = ?,
-             long_context_multiplier = ?, downgrade_target_model_id = ?, updated_at = ?
+             long_context_multiplier = ?, downgrade_target_model_id = ?,
+             deployment_backend = ?, wire_protocol = ?, upstream_model_id = ?,
+             vertex_project = ?, vertex_location = ?, vertex_endpoint_id = ?,
+             api_base = ?, credential_id = ?, litellm_model_id = ?,
+             lifecycle_status = ?, egress_boundary = ?, billing_reconciliation = ?,
+             pilot_team_ids_json = ?, deprecation_notice = ?, replacement_model_id = ?,
+             compliance_approved_by = ?, compliance_approved_at = ?,
+             last_live_test_at = ?, last_live_test_status = ?, last_live_test_latency_ms = ?,
+             updated_at = ?
          WHERE model_id = ?`,
       )
       .run(
@@ -3132,8 +3529,56 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.longContextThreshold ?? existing.longContextThreshold,
         input.longContextMultiplier ?? existing.longContextMultiplier,
         input.downgradeTargetModelId !== undefined
-          ? input.downgradeTargetModelId
+          ? toTrimmedNull(input.downgradeTargetModelId)
           : existing.downgradeTargetModelId,
+        input.deploymentBackend ?? existing.deploymentBackend ?? 'vertex_model_garden_maas',
+        input.wireProtocol ?? existing.wireProtocol ?? 'genai',
+        input.upstreamModelId !== undefined
+          ? toTrimmedNull(input.upstreamModelId)
+          : (existing.upstreamModelId ?? null),
+        input.vertexProject !== undefined
+          ? toTrimmedNull(input.vertexProject)
+          : (existing.vertexProject ?? null),
+        input.vertexLocation !== undefined
+          ? toTrimmedNull(input.vertexLocation)
+          : (existing.vertexLocation ?? null),
+        input.vertexEndpointId !== undefined
+          ? toTrimmedNull(input.vertexEndpointId)
+          : (existing.vertexEndpointId ?? null),
+        input.apiBase !== undefined
+          ? toTrimmedNull(input.apiBase)
+          : (existing.apiBase ?? null),
+        input.credentialId !== undefined
+          ? toTrimmedNull(input.credentialId)
+          : (existing.credentialId ?? null),
+        input.litellmModelId !== undefined
+          ? toTrimmedNull(input.litellmModelId)
+          : (existing.litellmModelId ?? null),
+        input.lifecycleStatus ?? existing.lifecycleStatus ?? 'active',
+        input.egressBoundary ?? existing.egressBoundary ?? 'in_perimeter_gcp',
+        input.billingReconciliation ?? existing.billingReconciliation ?? 'gcp_billing_export',
+        JSON.stringify(nextPilotTeamIds),
+        input.deprecationNotice !== undefined
+          ? toTrimmedNull(input.deprecationNotice)
+          : (existing.deprecationNotice ?? null),
+        input.replacementModelId !== undefined
+          ? toTrimmedNull(input.replacementModelId)
+          : (existing.replacementModelId ?? null),
+        input.complianceApprovedBy !== undefined
+          ? toTrimmedNull(input.complianceApprovedBy)
+          : (existing.complianceApprovedBy ?? null),
+        input.complianceApprovedAt !== undefined
+          ? toTrimmedNull(input.complianceApprovedAt)
+          : (existing.complianceApprovedAt ?? null),
+        input.lastLiveTestAt !== undefined
+          ? toTrimmedNull(input.lastLiveTestAt)
+          : (existing.lastLiveTestAt ?? null),
+        input.lastLiveTestStatus !== undefined
+          ? input.lastLiveTestStatus
+          : (existing.lastLiveTestStatus ?? null),
+        input.lastLiveTestLatencyMs !== undefined
+          ? input.lastLiveTestLatencyMs
+          : (existing.lastLiveTestLatencyMs ?? null),
         now,
         modelId,
       );
@@ -3145,6 +3590,153 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       .prepare('DELETE FROM model_catalog WHERE model_id = ?')
       .run(modelId);
     return Number(result.changes) > 0;
+  }
+
+  // -------------------------------------------------------------------------
+  // Provider Credentials (Metadata Only — Never Stores Plaintext API Keys)
+  // -------------------------------------------------------------------------
+
+  public async listProviderCredentials(): Promise<ProviderCredential[]> {
+    const rows = this.conn()
+      .prepare(
+        `SELECT pc.*, COALESCE(mc.cnt, 0) AS bound_model_count
+         FROM provider_credentials pc
+         LEFT JOIN (
+           SELECT credential_id, COUNT(*) AS cnt
+           FROM model_catalog
+           WHERE credential_id IS NOT NULL
+           GROUP BY credential_id
+         ) mc ON mc.credential_id = pc.credential_id
+         ORDER BY pc.provider ASC, pc.name ASC, pc.created_at ASC`,
+      )
+      .all() as SqlRow[];
+    return rows.map(mapProviderCredentialRow);
+  }
+
+  public async getProviderCredential(credentialId: string): Promise<ProviderCredential | null> {
+    const row = this.conn()
+      .prepare(
+        `SELECT pc.*,
+                (SELECT COUNT(*) FROM model_catalog mc WHERE mc.credential_id = pc.credential_id) AS bound_model_count
+         FROM provider_credentials pc
+         WHERE pc.credential_id = ?`,
+      )
+      .get(credentialId) as SqlRow | undefined;
+    return row ? mapProviderCredentialRow(row) : null;
+  }
+
+  public async createProviderCredential(
+    input: CreateProviderCredentialRecordInput,
+  ): Promise<ProviderCredential> {
+    const now = new Date().toISOString();
+    const createdAt = input.createdAt ?? now;
+    const credentialId = input.credentialId?.trim() || slugify('cred', input.name);
+    this.conn()
+      .prepare(
+        `INSERT INTO provider_credentials (
+           credential_id, name, provider, storage_mode,
+           secret_manager_ref, masked_key_preview, key_fingerprint_sha256,
+           litellm_credential_name, api_base, api_version,
+           status, last_tested_at, last_test_status, last_test_message,
+           rotated_at, expires_at, created_by, created_at, updated_at
+         ) VALUES (
+           ?, ?, ?, ?,
+           ?, ?, ?,
+           ?, ?, ?,
+           ?, ?, ?, ?,
+           ?, ?, ?, ?, ?
+         )`,
+      )
+      .run(
+        credentialId,
+        input.name.trim(),
+        input.provider,
+        input.storageMode,
+        toTrimmedNull(input.secretManagerRef),
+        toTrimmedNull(input.maskedKeyPreview),
+        toTrimmedNull(input.keyFingerprintSha256),
+        toTrimmedNull(input.litellmCredentialName),
+        toTrimmedNull(input.apiBase),
+        toTrimmedNull(input.apiVersion),
+        input.status ?? 'unverified',
+        toTrimmedNull(input.lastTestedAt),
+        input.lastTestStatus ?? null,
+        toTrimmedNull(input.lastTestMessage),
+        toTrimmedNull(input.rotatedAt),
+        toTrimmedNull(input.expiresAt),
+        toTrimmedNull(input.createdBy),
+        createdAt,
+        createdAt,
+      );
+    return (await this.getProviderCredential(credentialId))!;
+  }
+
+  public async updateProviderCredential(
+    credentialId: string,
+    patch: UpdateProviderCredentialRecordInput,
+  ): Promise<ProviderCredential | null> {
+    const existing = await this.getProviderCredential(credentialId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.conn()
+      .prepare(
+        `UPDATE provider_credentials
+         SET name = ?, provider = ?, storage_mode = ?,
+             secret_manager_ref = ?, masked_key_preview = ?, key_fingerprint_sha256 = ?,
+             litellm_credential_name = ?, api_base = ?, api_version = ?,
+             status = ?, last_tested_at = ?, last_test_status = ?, last_test_message = ?,
+             rotated_at = ?, expires_at = ?, updated_at = ?
+         WHERE credential_id = ?`,
+      )
+      .run(
+        patch.name !== undefined ? patch.name.trim() : existing.name,
+        patch.provider ?? existing.provider,
+        patch.storageMode ?? existing.storageMode,
+        patch.secretManagerRef !== undefined
+          ? toTrimmedNull(patch.secretManagerRef)
+          : existing.secretManagerRef,
+        patch.maskedKeyPreview !== undefined
+          ? toTrimmedNull(patch.maskedKeyPreview)
+          : existing.maskedKeyPreview,
+        patch.keyFingerprintSha256 !== undefined
+          ? toTrimmedNull(patch.keyFingerprintSha256)
+          : existing.keyFingerprintSha256,
+        patch.litellmCredentialName !== undefined
+          ? toTrimmedNull(patch.litellmCredentialName)
+          : existing.litellmCredentialName,
+        patch.apiBase !== undefined ? toTrimmedNull(patch.apiBase) : existing.apiBase,
+        patch.apiVersion !== undefined ? toTrimmedNull(patch.apiVersion) : existing.apiVersion,
+        patch.status ?? existing.status,
+        patch.lastTestedAt !== undefined
+          ? toTrimmedNull(patch.lastTestedAt)
+          : existing.lastTestedAt,
+        patch.lastTestStatus !== undefined ? patch.lastTestStatus : existing.lastTestStatus,
+        patch.lastTestMessage !== undefined
+          ? toTrimmedNull(patch.lastTestMessage)
+          : existing.lastTestMessage,
+        patch.rotatedAt !== undefined ? toTrimmedNull(patch.rotatedAt) : existing.rotatedAt,
+        patch.expiresAt !== undefined ? toTrimmedNull(patch.expiresAt) : existing.expiresAt,
+        now,
+        credentialId,
+      );
+    return this.getProviderCredential(credentialId);
+  }
+
+  public async deleteProviderCredential(credentialId: string): Promise<boolean> {
+    return this.withTransaction(async () => {
+      const db = this.conn();
+      const result = db
+        .prepare('DELETE FROM provider_credentials WHERE credential_id = ?')
+        .run(credentialId);
+      const deleted = Number(result.changes) > 0;
+      if (deleted) {
+        const now = new Date().toISOString();
+        db.prepare(
+          'UPDATE model_catalog SET credential_id = NULL, updated_at = ? WHERE credential_id = ?',
+        ).run(now, credentialId);
+      }
+      return deleted;
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -3189,6 +3781,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
       autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
       allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
+      allowManagedVaultApiKeys:
+        input.allowManagedVaultApiKeys ?? current.allowManagedVaultApiKeys ?? true,
       defaultUserMonthlyUsdLimit:
         input.defaultUserMonthlyUsdLimit !== undefined
           ? input.defaultUserMonthlyUsdLimit
@@ -3284,6 +3878,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
            default_reset_timezone, gateway_public_host, control_plane_host,
            prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
+           allow_managed_vault_api_keys,
            default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
            cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
            bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
@@ -3294,7 +3889,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
            official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
            updated_by, updated_at
-         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES ('default', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            model_armor_mode = excluded.model_armor_mode,
            model_armor_template_id = excluded.model_armor_template_id,
@@ -3308,6 +3903,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            prompt_audit_retention_days = excluded.prompt_audit_retention_days,
            auto_downgrade_enabled = excluded.auto_downgrade_enabled,
            allow_phase1_static_keys = excluded.allow_phase1_static_keys,
+           allow_managed_vault_api_keys = excluded.allow_managed_vault_api_keys,
            default_user_monthly_usd_limit = excluded.default_user_monthly_usd_limit,
            default_user_daily_usd_limit = excluded.default_user_daily_usd_limit,
            seat_benchmark_usd_per_user = excluded.seat_benchmark_usd_per_user,
@@ -3352,6 +3948,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled ? 1 : 0,
         next.allowPhase1StaticKeys ? 1 : 0,
+        (next.allowManagedVaultApiKeys ?? true) ? 1 : 0,
         next.defaultUserMonthlyUsdLimit ?? 100,
         next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
         next.seatBenchmarkUsdPerUser ?? 30,

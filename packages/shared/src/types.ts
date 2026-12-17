@@ -84,9 +84,50 @@ export type BudgetStatus = 'healthy' | 'alert' | 'downgraded' | 'blocked';
 
 export type BudgetDecision = 'ALLOW' | 'DOWNGRADE' | 'BLOCK';
 
-export type ModelProvider = 'google' | 'anthropic' | 'openai' | 'xai';
+export type ModelProvider =
+  | 'google'
+  | 'anthropic'
+  | 'openai'
+  | 'xai'
+  | 'meta'
+  | 'mistral'
+  | 'deepseek'
+  | 'azure_openai'
+  | 'custom_openai';
 
 export type ModelTier = 'flash_lite' | 'flash' | 'pro' | 'frontier';
+
+export type ModelDeploymentBackend =
+  | 'vertex_model_garden_maas'
+  | 'vertex_dedicated_endpoint'
+  | 'external_provider_key'
+  | 'openai_compatible_custom';
+
+export type ModelWireProtocol = 'genai' | 'openai' | 'anthropic';
+
+export type ModelLifecycleStatus = 'draft' | 'pilot' | 'active' | 'deprecated';
+
+export type ModelEgressBoundary = 'in_perimeter_gcp' | 'external_egress';
+
+export type ModelBillingReconciliation = 'gcp_billing_export' | 'gateway_estimated_only';
+
+export type ModelRouteSyncStatus =
+  | 'synced'
+  | 'config_yaml'
+  | 'drift_missing_in_gateway'
+  | 'draft_not_routed'
+  | 'offline';
+
+export type ProviderCredentialStorageMode =
+  | 'gcp_adc_keyless'
+  | 'gcp_secret_manager'
+  | 'litellm_encrypted_vault';
+
+export type ProviderCredentialStatus = 'verified' | 'unverified' | 'error' | 'disabled';
+
+export type ModelPreFlightStatus = 'completed' | 'incomplete' | 'failed';
+
+export type ModelLiveTestStatus = 'passed' | 'warning' | 'failed';
 
 export type ModelArmorMode = 'enforce_mask' | 'observe_only' | 'disabled';
 
@@ -442,6 +483,28 @@ export interface ModelCatalogEntry {
   downgradeTargetModelId: string | null;
   /** True when the live LiteLLM Gateway actively serves this model via `/v1/models` (undefined when offline). */
   servedByGateway?: boolean;
+  deploymentBackend?: ModelDeploymentBackend;
+  wireProtocol?: ModelWireProtocol;
+  upstreamModelId?: string | null;
+  vertexProject?: string | null;
+  vertexLocation?: string | null;
+  vertexEndpointId?: string | null;
+  apiBase?: string | null;
+  credentialId?: string | null;
+  credentialName?: string | null;
+  litellmModelId?: string | null;
+  lifecycleStatus?: ModelLifecycleStatus;
+  egressBoundary?: ModelEgressBoundary;
+  billingReconciliation?: ModelBillingReconciliation;
+  pilotTeamIds?: string[];
+  deprecationNotice?: string | null;
+  replacementModelId?: string | null;
+  complianceApprovedBy?: string | null;
+  complianceApprovedAt?: string | null;
+  lastLiveTestAt?: string | null;
+  lastLiveTestStatus?: ModelLiveTestStatus | null;
+  lastLiveTestLatencyMs?: number | null;
+  routeSyncStatus?: ModelRouteSyncStatus;
   updatedAt?: string;
 }
 
@@ -458,6 +521,33 @@ export interface CreateModelCatalogInput {
   longContextThreshold?: number;
   longContextMultiplier?: number;
   downgradeTargetModelId?: string | null;
+  deploymentBackend?: ModelDeploymentBackend;
+  wireProtocol?: ModelWireProtocol;
+  upstreamModelId?: string | null;
+  vertexProject?: string | null;
+  vertexLocation?: string | null;
+  vertexEndpointId?: string | null;
+  apiBase?: string | null;
+  credentialId?: string | null;
+  credentialName?: string | null;
+  litellmModelId?: string | null;
+  lifecycleStatus?: ModelLifecycleStatus;
+  egressBoundary?: ModelEgressBoundary;
+  billingReconciliation?: ModelBillingReconciliation;
+  pilotTeamIds?: string[];
+  deprecationNotice?: string | null;
+  replacementModelId?: string | null;
+  complianceApprovedBy?: string | null;
+  complianceApprovedAt?: string | null;
+  lastLiveTestAt?: string | null;
+  lastLiveTestStatus?: ModelLiveTestStatus | null;
+  lastLiveTestLatencyMs?: number | null;
+  routeSyncStatus?: ModelRouteSyncStatus;
+  verificationToken?: string;
+  enforcePreFlightCheck?: boolean;
+  complianceAcknowledged?: boolean;
+  /** Write-only inline API key (rejected when allowManagedVaultApiKeys === false; prefer credentialId). */
+  inlineApiKey?: string;
 }
 
 export interface UpdateModelCatalogInput {
@@ -472,6 +562,239 @@ export interface UpdateModelCatalogInput {
   longContextThreshold?: number;
   longContextMultiplier?: number;
   downgradeTargetModelId?: string | null;
+  deploymentBackend?: ModelDeploymentBackend;
+  wireProtocol?: ModelWireProtocol;
+  upstreamModelId?: string | null;
+  vertexProject?: string | null;
+  vertexLocation?: string | null;
+  vertexEndpointId?: string | null;
+  apiBase?: string | null;
+  credentialId?: string | null;
+  credentialName?: string | null;
+  litellmModelId?: string | null;
+  lifecycleStatus?: ModelLifecycleStatus;
+  egressBoundary?: ModelEgressBoundary;
+  billingReconciliation?: ModelBillingReconciliation;
+  pilotTeamIds?: string[];
+  deprecationNotice?: string | null;
+  replacementModelId?: string | null;
+  complianceApprovedBy?: string | null;
+  complianceApprovedAt?: string | null;
+  lastLiveTestAt?: string | null;
+  lastLiveTestStatus?: ModelLiveTestStatus | null;
+  lastLiveTestLatencyMs?: number | null;
+  routeSyncStatus?: ModelRouteSyncStatus;
+  verificationToken?: string;
+  complianceAcknowledged?: boolean;
+}
+
+/** Provider credential vault metadata (NEVER includes raw secret material). */
+export interface ProviderCredential {
+  credentialId: string;
+  name: string;
+  provider: ModelProvider;
+  storageMode: ProviderCredentialStorageMode;
+  secretManagerRef: string | null;
+  maskedKeyPreview: string | null;
+  keyFingerprintSha256: string | null;
+  litellmCredentialName: string | null;
+  apiBase: string | null;
+  apiVersion: string | null;
+  status: ProviderCredentialStatus;
+  lastTestedAt: string | null;
+  lastTestStatus: 'passed' | 'failed' | null;
+  lastTestMessage: string | null;
+  rotatedAt: string | null;
+  expiresAt: string | null;
+  boundModelCount?: number;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateProviderCredentialInput {
+  credentialId?: string;
+  name: string;
+  provider: ModelProvider;
+  storageMode: ProviderCredentialStorageMode;
+  secretManagerRef?: string | null;
+  /** Write-only external provider API key (used only when storageMode === 'litellm_encrypted_vault'). */
+  apiKey?: string | null;
+  litellmCredentialName?: string | null;
+  apiBase?: string | null;
+  apiVersion?: string | null;
+  expiresAt?: string | null;
+}
+
+export interface UpdateProviderCredentialInput {
+  name?: string;
+  provider?: ModelProvider;
+  storageMode?: ProviderCredentialStorageMode;
+  secretManagerRef?: string | null;
+  litellmCredentialName?: string | null;
+  apiBase?: string | null;
+  apiVersion?: string | null;
+  status?: ProviderCredentialStatus;
+  expiresAt?: string | null;
+}
+
+export interface RotateProviderCredentialInput {
+  secretManagerRef?: string | null;
+  /** Write-only replacement API key (used only when storageMode === 'litellm_encrypted_vault'). */
+  apiKey?: string | null;
+  expiresAt?: string | null;
+  reason?: string;
+}
+
+export interface TestProviderCredentialInput {
+  credentialId?: string | null;
+  provider?: ModelProvider;
+  storageMode?: ProviderCredentialStorageMode;
+  secretManagerRef?: string | null;
+  /** Write-only external provider API key for draft connectivity testing. */
+  apiKey?: string | null;
+  apiBase?: string | null;
+  apiVersion?: string | null;
+  probeModelId?: string | null;
+  persistStatus?: boolean;
+}
+
+export interface ProviderCredentialTestResponse {
+  ok: boolean;
+  storageMode: ProviderCredentialStorageMode;
+  latencyMs: number;
+  message: string;
+  maskedKeyPreview?: string | null;
+  discoveredUpstreamModels?: string[];
+  remediation?: string | null;
+}
+
+export interface ModelOnboardingReadinessCheck {
+  id: string;
+  label: string;
+  severity: 'critical' | 'warning' | 'info';
+  status: 'pass' | 'warn' | 'fail';
+  latencyMs?: number;
+  detail: string;
+  remediation?: string | null;
+}
+
+export interface ModelOnboardingReadinessResponse {
+  overallStatus: 'completed' | 'degraded' | 'blocked';
+  readyToOnboard: boolean;
+  checkedAt: string;
+  checks: ModelOnboardingReadinessCheck[];
+  gatewayStoreModelInDb: boolean;
+  allowManagedVaultApiKeys: boolean;
+  defaultGcpProjectId: string | null;
+  defaultGcpRegion: string;
+  activeModelArmorMode: ModelArmorMode;
+}
+
+export interface ModelCandidateTestCheck {
+  id: string;
+  label: string;
+  severity: 'critical' | 'warning' | 'info';
+  status: 'pass' | 'warn' | 'fail' | 'skipped';
+  latencyMs?: number;
+  detail: string;
+  remediation?: string | null;
+}
+
+export interface ModelCandidateTestInput {
+  modelId: string;
+  displayName?: string;
+  provider: ModelProvider;
+  tier?: ModelTier;
+  deploymentBackend?: ModelDeploymentBackend;
+  wireProtocol?: ModelWireProtocol;
+  upstreamModelId?: string | null;
+  vertexProject?: string | null;
+  vertexLocation?: string | null;
+  vertexEndpointId?: string | null;
+  apiBase?: string | null;
+  credentialId?: string | null;
+  /** Write-only inline API key for candidate pre-flight test (rejected if allowManagedVaultApiKeys === false). */
+  inlineApiKey?: string;
+  inputUsdPer1m?: number;
+  outputUsdPer1m?: number;
+  cachedInputUsdPer1m?: number;
+  thinkingOutputUsdPer1m?: number;
+  longContextThreshold?: number;
+  longContextMultiplier?: number;
+  lifecycleStatus?: ModelLifecycleStatus;
+  complianceAcknowledged?: boolean;
+  probePrompt?: string;
+  maxOutputTokens?: number;
+}
+
+export interface ModelCandidateTestResponse {
+  ok: boolean;
+  preFlightStatus: ModelPreFlightStatus;
+  canPublish: boolean;
+  verificationToken: string | null;
+  verificationExpiresAt: string | null;
+  specFingerprint: string;
+  testedAt: string;
+  totalLatencyMs: number;
+  completedChecks: number;
+  totalChecks: number;
+  checks: ModelCandidateTestCheck[];
+  probeResponseText?: string;
+  probeUsage?: {
+    inputTokens: number;
+    outputTokens: number;
+    estimatedUsd: number;
+  };
+  detectedWireProtocol: ModelWireProtocol;
+  egressBoundary: ModelEgressBoundary;
+  billingReconciliation: ModelBillingReconciliation;
+}
+
+export interface ModelGardenPreset {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  deploymentBackend: ModelDeploymentBackend;
+  wireProtocol: ModelWireProtocol;
+  upstreamModelId: string;
+  defaultLocation: string;
+  inputUsdPer1m: number;
+  outputUsdPer1m: number;
+  cachedInputUsdPer1m: number;
+  thinkingOutputUsdPer1m: number;
+  longContextThreshold: number;
+  longContextMultiplier: number;
+  description: string;
+  isLiveDiscovered?: boolean;
+  resourceName?: string;
+}
+
+export interface ModelGardenDedicatedEndpoint {
+  endpointId: string;
+  displayName: string;
+  location: string;
+  resourceName: string;
+  deployedModelsCount: number;
+}
+
+export interface ModelGardenDiscoveryResponse {
+  projectId: string | null;
+  location: string;
+  liveDiscoveryStatus: 'live' | 'presets_only';
+  liveDiscoveryMessage: string | null;
+  presets: ModelGardenPreset[];
+  dedicatedEndpoints: ModelGardenDedicatedEndpoint[];
+}
+
+export interface PromoteModelLifecycleInput {
+  lifecycleStatus: ModelLifecycleStatus;
+  pilotTeamIds?: string[];
+  deprecationNotice?: string | null;
+  replacementModelId?: string | null;
+  verificationToken?: string;
+  complianceAcknowledged?: boolean;
 }
 
 export interface CostCalculationInput {
@@ -532,6 +855,8 @@ export interface OpsSettings {
   autoDowngradeEnabled: boolean;
   /** Enables Phase 1 static virtual keys (Testing / POC Only). Set false for hardened mTLS production. */
   allowPhase1StaticKeys: boolean;
+  /** Enables LiteLLM encrypted vault storage for external provider API keys (default false — prefer GCP ADC or Secret Manager). */
+  allowManagedVaultApiKeys?: boolean;
   /** Default monthly USD cap applied to newly provisioned users (IAP JIT, IdP sync, self-enroll). */
   defaultUserMonthlyUsdLimit?: number;
   /** Default daily USD cap applied to newly provisioned users. */
@@ -604,6 +929,7 @@ export interface UpdateOpsSettingsInput {
   promptAuditRetentionDays?: number;
   autoDowngradeEnabled?: boolean;
   allowPhase1StaticKeys?: boolean;
+  allowManagedVaultApiKeys?: boolean;
   defaultUserMonthlyUsdLimit?: number;
   defaultUserDailyUsdLimit?: number | null;
   seatBenchmarkUsdPerUser?: number;
@@ -1822,6 +2148,8 @@ export interface OpsCapabilities {
   billingModel?: 'vertex_payg';
   /** True when Phase 1 self-serve static virtual keys (Testing / POC Only) are enabled. */
   allowPhase1StaticKeys?: boolean;
+  /** True when LiteLLM encrypted vault storage for external provider API keys is permitted by Org Admin policy. */
+  allowManagedVaultApiKeys?: boolean;
   /** True when Gateway mTLS workstation certificate proxy headers are trusted. */
   mtlsEnabled?: boolean;
   /** Number of currently active (non-revoked, non-expired) Phase 1 static keys across the org. */

@@ -34,6 +34,7 @@ Provides three production hooks:
 from __future__ import annotations
 
 import asyncio
+import base64
 import codecs
 import contextlib
 import datetime as dt
@@ -47,7 +48,9 @@ import random
 import re
 import sys
 import tempfile
+import threading
 import time
+import urllib.request
 import uuid
 try:
     from zoneinfo import ZoneInfo
@@ -185,6 +188,11 @@ MODEL_PREFIXES: Tuple[str, ...] = (
     "openai/",
     "anthropic/",
     "xai/",
+    "meta/",
+    "mistral/",
+    "deepseek/",
+    "azure/",
+    "openai_compatible/",
 )
 
 EFFORT_SUFFIXES: Tuple[str, ...] = (
@@ -259,6 +267,279 @@ INTEGER_SCHEMA_KEYS = {
 }
 
 GEMINI_ONLY_SCHEMA_KEYS = {"propertyOrdering", "nullable"}
+
+EXTERNAL_SECRET_CACHE_TTL_SEC = 300.0
+_ENV_INTERPOLATION_RE = re.compile(r"os\.environ\s*[/.\[]|\$\{[^}]*\}", re.IGNORECASE)
+_SAFE_PROJECT_ID_RE = re.compile(
+    r"^(?:[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?:)?[a-z][a-z0-9-]{2,62}\Z"
+)
+_EXTERNAL_SECRET_CACHE: Dict[str, Tuple[float, str]] = {}
+_EXTERNAL_SECRET_CACHE_LOCK = threading.Lock()
+_EXTERNAL_SECRET_ADC_CREDS: Any = None
+_EXTERNAL_SECRET_ADC_LOCK = threading.Lock()
+
+
+def clear_external_secret_cache() -> None:
+    """Clear the in-process Secret Manager runtime key cache."""
+    with _EXTERNAL_SECRET_CACHE_LOCK:
+        _EXTERNAL_SECRET_CACHE.clear()
+
+
+def validate_external_secret_ref(secret_ref: str, expected_project_id: str) -> Tuple[bool, str]:
+    """Strictly validate an opt-in GCP Secret Manager reference for external provider keys.
+
+    Enforces `^projects/<expected_project_id>/secrets/agy-ext-[A-Za-z0-9_-]+(/versions/([0-9]+|latest))?$`
+    and rejects cross-project references, platform secrets (`agy-litellm-master-key`,
+    `agy-pg-password`, `agy-litellm-salt-key`), path traversal, control characters, and
+    `os.environ/...` interpolations.
+
+    Returns `(True, canonical_versioned_ref)` when valid or `(False, error_reason)` when rejected.
+    """
+    if not isinstance(expected_project_id, str) or not expected_project_id.strip():
+        return False, "expected_project_id is required to validate Secret Manager references"
+    proj = expected_project_id.strip()
+    if ".." in proj or "/" in proj or not _SAFE_PROJECT_ID_RE.match(proj):
+        return False, "expected_project_id is not a valid GCP project ID"
+
+    if not isinstance(secret_ref, str) or not secret_ref:
+        return False, "Secret Manager reference must be a non-empty string"
+    if any(ch in secret_ref for ch in ("\r", "\n", "\0", "\t", " ")):
+        return False, "Secret Manager reference must not contain whitespace or control characters"
+    if len(secret_ref) > 320:
+        return False, "Secret Manager reference exceeds maximum allowed length"
+    if _ENV_INTERPOLATION_RE.search(secret_ref):
+        return False, "Environment variable interpolation is forbidden in Secret Manager references"
+    if (
+        ".." in secret_ref
+        or "\\" in secret_ref
+        or "?" in secret_ref
+        or "#" in secret_ref
+        or "%" in secret_ref
+    ):
+        return False, "Path traversal or query/escape sequences are forbidden in Secret Manager references"
+
+    pattern = re.compile(
+        rf"^projects/{re.escape(proj)}/secrets/(agy-ext-[A-Za-z0-9_-]+)(?:/versions/([0-9]+|latest))?\Z"
+    )
+    match = pattern.match(secret_ref)
+    if not match:
+        if secret_ref.startswith("projects/") and not secret_ref.startswith(
+            f"projects/{proj}/secrets/"
+        ):
+            return False, "Cross-project Secret Manager references are forbidden"
+        return (
+            False,
+            "Secret Manager reference must match "
+            "projects/<expected_project_id>/secrets/agy-ext-<name>[/versions/<num|latest>]",
+        )
+
+    secret_name = match.group(1)
+    version = match.group(2) or "latest"
+    if len(secret_name) > 255:
+        return False, "Secret ID exceeds maximum Secret Manager length"
+    canonical_ref = f"projects/{proj}/secrets/{secret_name}/versions/{version}"
+    return True, canonical_ref
+
+
+def _get_secret_manager_access_token_sync() -> str:
+    """Obtain a GCP OAuth2 access token via Gateway ADC (`google.auth.default`)."""
+    global _EXTERNAL_SECRET_ADC_CREDS
+    with _EXTERNAL_SECRET_ADC_LOCK:
+        if _EXTERNAL_SECRET_ADC_CREDS is None:
+            if google is None:
+                raise RuntimeError("google-auth package is not installed")
+            creds, _ = google.auth.default(
+                scopes=["https://www.googleapis.com/auth/cloud-platform"]
+            )
+            _EXTERNAL_SECRET_ADC_CREDS = creds
+        if not getattr(_EXTERNAL_SECRET_ADC_CREDS, "valid", False) or getattr(
+            _EXTERNAL_SECRET_ADC_CREDS, "expired", True
+        ):
+            if GoogleAuthRequest is None:
+                raise RuntimeError("google.auth.transport.requests is not available")
+            _EXTERNAL_SECRET_ADC_CREDS.refresh(GoogleAuthRequest())
+        token = getattr(_EXTERNAL_SECRET_ADC_CREDS, "token", None)
+        if not token:
+            raise RuntimeError("Unable to obtain GCP access token for Secret Manager")
+        return str(token)
+
+
+def _fetch_secret_manager_rest_sync(canonical_ref: str, timeout_sec: float = 10.0) -> str:
+    """Fetch and base64-decode a Secret Manager version via REST API using Gateway ADC."""
+    token = _get_secret_manager_access_token_sync()
+    url = f"https://secretmanager.googleapis.com/v1/{canonical_ref}:access"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    if httpx is not None:
+        resp = httpx.get(url, headers=headers, timeout=timeout_sec)
+        resp.raise_for_status()
+        body = resp.json()
+    else:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # noqa: S310
+            body = json.loads(resp.read().decode("utf-8"))
+
+    if not isinstance(body, dict):
+        raise RuntimeError("Unexpected non-JSON-object response from Secret Manager")
+    payload = body.get("payload")
+    b64_data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(b64_data, str) or not b64_data:
+        raise RuntimeError("Secret Manager response missing payload.data")
+    return base64.b64decode(b64_data).decode("utf-8")
+
+
+def _decode_fetched_secret_payload(raw_val: Any) -> str:
+    """Decode plaintext, bytes, or Secret Manager JSON dict payloads without logging values."""
+    if isinstance(raw_val, dict):
+        payload = raw_val.get("payload")
+        b64_data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(b64_data, str) or not b64_data:
+            raise RuntimeError("Secret Manager payload missing data field")
+        decoded = base64.b64decode(b64_data).decode("utf-8")
+    elif isinstance(raw_val, (bytes, bytearray)):
+        decoded = bytes(raw_val).decode("utf-8")
+    elif isinstance(raw_val, str):
+        decoded = raw_val
+    else:
+        raise RuntimeError("Unsupported Secret Manager fetcher return type")
+
+    secret_val = decoded.strip()
+    if not secret_val:
+        raise RuntimeError("Resolved Secret Manager secret value is empty")
+    if any(ch in secret_val for ch in ("\r", "\n", "\0")):
+        raise ValueError("Resolved Secret Manager secret contains invalid control characters")
+    return secret_val
+
+
+def resolve_external_secret_value(
+    secret_ref: str,
+    *,
+    expected_project_id: Optional[str] = None,
+    ttl_sec: float = EXTERNAL_SECRET_CACHE_TTL_SEC,
+    fetcher: Optional[Callable[..., Any]] = None,
+) -> str:
+    """Validate, fetch, and cache in-process (default 300s) an external provider Secret Manager key.
+
+    NEVER logs the resolved plaintext secret or embeds secret material in error messages.
+    """
+    proj = (
+        expected_project_id.strip()
+        if isinstance(expected_project_id, str)
+        else os.getenv("GCP_PROJECT_ID", "").strip()
+    )
+    ok, canonical_or_err = validate_external_secret_ref(secret_ref, proj)
+    if not ok:
+        raise ValueError(canonical_or_err)
+    canonical_ref = canonical_or_err
+
+    use_cache = float(ttl_sec) > 0
+    now_mono = time.monotonic()
+    if use_cache:
+        with _EXTERNAL_SECRET_CACHE_LOCK:
+            cached = _EXTERNAL_SECRET_CACHE.get(canonical_ref)
+            if cached is not None and now_mono < cached[0]:
+                return cached[1]
+
+    raw_val = (
+        fetcher(canonical_ref)
+        if fetcher is not None
+        else _fetch_secret_manager_rest_sync(canonical_ref)
+    )
+    secret_val = _decode_fetched_secret_payload(raw_val)
+
+    if use_cache:
+        with _EXTERNAL_SECRET_CACHE_LOCK:
+            _EXTERNAL_SECRET_CACHE[canonical_ref] = (
+                time.monotonic() + float(ttl_sec),
+                secret_val,
+            )
+    return secret_val
+
+
+async def _resolve_and_inject_external_secret_key(
+    data: Dict[str, Any],
+    *,
+    expected_project_id: Optional[str] = None,
+    fetcher: Optional[Callable[..., Any]] = None,
+) -> bool:
+    """Resolve and inject `api_key` when `data` or `data['litellm_params']` carries `agy_secret_ref`.
+
+    Unconditionally strips `agy_secret_ref` before forwarding upstream and never logs secret values.
+    """
+    if not isinstance(data, dict):
+        return False
+
+    lp = data.get("litellm_params")
+    lp_is_dict = isinstance(lp, dict)
+
+    raw_ref: Any = None
+    if lp_is_dict and "agy_secret_ref" in lp:
+        raw_ref = lp.pop("agy_secret_ref", None)
+    if "agy_secret_ref" in data:
+        top_ref = data.pop("agy_secret_ref", None)
+        if raw_ref is None or (isinstance(raw_ref, str) and not raw_ref.strip()):
+            raw_ref = top_ref
+
+    if raw_ref is None or (isinstance(raw_ref, str) and not raw_ref.strip()):
+        return False
+
+    loop = asyncio.get_running_loop()
+    try:
+        secret_val = await loop.run_in_executor(
+            None,
+            lambda: resolve_external_secret_value(
+                raw_ref if isinstance(raw_ref, str) else "",
+                expected_project_id=expected_project_id,
+                fetcher=fetcher,
+            ),
+        )
+    except ValueError as exc:
+        logger.warning("Rejected external provider secret reference: %s", exc)
+        raise HTTPException(
+            status_code=403,
+            detail=f"Invalid external provider secret reference: {exc}",
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "Failed to resolve external provider secret from Secret Manager (%s)",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to resolve external provider credential from Secret Manager.",
+        ) from exc
+
+    data["api_key"] = secret_val
+    if lp_is_dict:
+        lp["api_key"] = secret_val
+    return True
+
+
+def _merge_stream_usage(request_data: Dict[str, Any], frame: Any) -> None:
+    """Capture and merge stream usage across GenAI, OpenAI, and Anthropic SSE frames."""
+    if not isinstance(frame, dict):
+        return
+    usage_meta: Optional[Dict[str, Any]] = None
+    for key in ("usageMetadata", "usage_metadata", "usage"):
+        candidate = frame.get(key)
+        if isinstance(candidate, dict) and candidate:
+            usage_meta = candidate
+            break
+    if usage_meta is None:
+        msg = frame.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("usage"), dict) and msg["usage"]:
+            usage_meta = msg["usage"]
+    if not usage_meta:
+        return
+    existing = _lookup_metadata_key(request_data, "_agy_stream_usage")
+    if isinstance(existing, dict) and existing:
+        merged = dict(existing)
+        merged.update(usage_meta)
+    else:
+        merged = dict(usage_meta)
+    _sync_metadata_key(request_data, "_agy_stream_usage", merged)
 
 
 def _normalize_model_id(raw_model: Any) -> str:
@@ -1355,6 +1636,9 @@ class AntigravityCompatCallback(CustomLogger):
                             queue = genai_call_ids.get(fn_name)
                             if queue:
                                 fr["id"] = queue.pop(0)
+
+        # 7. Resolve opt-in Secret Manager `agy_secret_ref` -> `api_key` and strip before forwarding
+        await _resolve_and_inject_external_secret_key(data)
 
         return data
 
@@ -2471,10 +2755,8 @@ class NativeGenAIModelArmorCallback(CustomLogger):
         if not isinstance(frame, dict):
             return None, other_lines, "", [], False
 
-        # Capture stream usageMetadata / OpenAI usage so settlement always has exact counts
-        usage_meta = frame.get("usageMetadata") or frame.get("usage_metadata") or frame.get("usage")
-        if isinstance(usage_meta, dict):
-            _sync_metadata_key(request_data, "_agy_stream_usage", usage_meta)
+        # Capture stream usageMetadata / OpenAI usage / Anthropic message_start usage
+        _merge_stream_usage(request_data, frame)
 
         texts: List[str] = []
         setters: List[Callable[[str], None]] = []
@@ -3162,6 +3444,17 @@ class HierarchicalBudgetCallback(CustomLogger):
                 continue
             effective = set(scope_allowed) if effective is None else (effective & scope_allowed)
         return effective
+
+    @staticmethod
+    def _extract_model_routing_metadata(
+        model_cfg: Optional[Dict[str, str]],
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Read optional dynamic routing metadata (`egress_boundary`, `wire_protocol`) from `agy:model:<id>`."""
+        if not isinstance(model_cfg, dict) or not model_cfg:
+            return None, None
+        raw_egress = str(model_cfg.get("egress_boundary") or "").strip().lower()
+        raw_proto = str(model_cfg.get("wire_protocol") or "").strip().lower()
+        return (raw_egress or None), (raw_proto or None)
 
     async def _get_model_config(self, model_id: str) -> Optional[Dict[str, str]]:
         """Read live model config hash `agy:model:<model_id>` with 15s TTL in-memory cache."""
@@ -4276,6 +4569,13 @@ class HierarchicalBudgetCallback(CustomLogger):
                             served_model,
                         )
 
+            served_model_cfg = (
+                model_cfg
+                if served_model == requested_model
+                else await self._get_model_config(served_model)
+            )
+            egress_boundary, wire_protocol = self._extract_model_routing_metadata(served_model_cfg)
+
             if span is not None:
                 try:
                     span.set_attribute("agy.budget.action", effective_action)
@@ -4283,8 +4583,15 @@ class HierarchicalBudgetCallback(CustomLogger):
                     span.set_attribute("agy.budget.highest_pct", highest_pct)
                     span.set_attribute("agy.budget.check_ms", budget_check_ms)
                     span.set_attribute("agy.served_model", served_model)
+                    if egress_boundary:
+                        span.set_attribute("agy.egress_boundary", egress_boundary)
+                    if wire_protocol:
+                        span.set_attribute("agy.wire_protocol", wire_protocol)
                 except Exception:
                     pass
+
+        # Resolve opt-in Secret Manager `agy_secret_ref` if still present (no-op if handled by compat hook)
+        await _resolve_and_inject_external_secret_key(data)
 
         # Attach tracking state in metadata for post-call settlement & headers
         req_tool_meta = _extract_request_tool_metadata(data)
@@ -4295,6 +4602,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             "hierarchy": hierarchy,
             "requested_model": requested_model,
             "served_model": served_model,
+            "egress_boundary": egress_boundary,
+            "wire_protocol": wire_protocol,
             "budget_action": effective_action,
             "triggered_scope": triggered_scope,
             "client_surface": client_surface,
@@ -4376,8 +4685,7 @@ class HierarchicalBudgetCallback(CustomLogger):
             except json.JSONDecodeError:
                 return
             streamed_output_chars += _count_frame_text_chars(parsed)
-            if isinstance(parsed, dict) and isinstance(parsed.get("usage"), dict):
-                _sync_metadata_key(req_data, "_agy_stream_usage", parsed["usage"])
+            _merge_stream_usage(req_data, parsed)
             _scan_sse_payload_for_tools(parsed, genai_stream_tools, openai_stream_tools, req_data)
 
         try:
@@ -4980,6 +5288,16 @@ class HierarchicalBudgetCallback(CustomLogger):
                     if isinstance(text, str) and text and text != "redacted-by-litellm":
                         parts_out.append(text)
             return "".join(parts_out)
+
+        content_blocks = _safe_field(response_obj, "content")
+        if isinstance(content_blocks, list):
+            anth_parts: List[str] = []
+            for blk in content_blocks:
+                text = _safe_field(blk, "text")
+                if isinstance(text, str) and text and text != "redacted-by-litellm":
+                    anth_parts.append(text)
+            if anth_parts:
+                return "".join(anth_parts)
         return ""
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
@@ -5003,6 +5321,9 @@ class HierarchicalBudgetCallback(CustomLogger):
 
         served_model = ctx["served_model"]
         model_cfg = await self._get_model_config(served_model)
+        cfg_egress, cfg_proto = self._extract_model_routing_metadata(model_cfg)
+        egress_boundary = cfg_egress or ctx.get("egress_boundary")
+        wire_protocol = cfg_proto or ctx.get("wire_protocol")
         cost_micro = self._compute_cost_micro_usd(
             served_model,
             in_tok,
@@ -5120,6 +5441,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             auth_method=auth_method,
             requested_model=ctx["requested_model"],
             served_model=served_model,
+            egress_boundary=egress_boundary,
+            wire_protocol=wire_protocol,
             budget_action=ctx["budget_action"],
             triggered_scope=ctx["triggered_scope"],
             input_tokens=in_tok,
@@ -5196,6 +5519,8 @@ class HierarchicalBudgetCallback(CustomLogger):
             auth_method=auth_method,
             requested_model=ctx["requested_model"],
             served_model=ctx["served_model"],
+            egress_boundary=ctx.get("egress_boundary"),
+            wire_protocol=ctx.get("wire_protocol"),
             budget_action=ctx["budget_action"],
             triggered_scope=ctx["triggered_scope"],
             latency_ms=latency_ms,

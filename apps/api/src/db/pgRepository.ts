@@ -36,8 +36,14 @@ import {
   type IdpSourceConfig,
   type IssuedKey,
   type ModelArmorVerdict,
+  type ModelBillingReconciliation,
   type ModelCatalogEntry,
+  type ModelDeploymentBackend,
+  type ModelEgressBoundary,
+  type ModelLifecycleStatus,
+  type ModelLiveTestStatus,
   type ModelProvider,
+  type ModelWireProtocol,
   type MultiIdpConflictPolicy,
   type OnboardingState,
   type OpsSettings,
@@ -45,6 +51,9 @@ import {
   type PartnerFederationConfig,
   type PartnerVerificationMethod,
   type PrimaryDistributionChannel,
+  type ProviderCredential,
+  type ProviderCredentialStatus,
+  type ProviderCredentialStorageMode,
   type ScopeType,
   type SocAuditEvent,
   type Team,
@@ -89,6 +98,7 @@ import {
   type CreateEnrolledDeviceInput,
   type CreateIssuedKeyRecordInput,
   type CreatePartnerSsoCodeInput,
+  type CreateProviderCredentialRecordInput,
   type CreateTopUpRecordInput,
   type DailySpendAggregateRow,
   type EfficiencySignalRow,
@@ -107,6 +117,7 @@ import {
   type ToolUsageQueryFilter,
   type UpdateIdpSourcePatch,
   type UpdateIdpSyncDiagnosticsInput,
+  type UpdateProviderCredentialRecordInput,
   type UpdateUserIdentityStatusPatch,
   type UpsertUserIdentityInput,
   type UsageAnalyticsBucketRow,
@@ -140,6 +151,12 @@ function toBool(v: unknown): boolean {
 function toNullStr(v: unknown): string | null {
   if (v === null || v === undefined || v === '') return null;
   return String(v);
+}
+
+function toTrimmedNull(v: string | null | undefined): string | null {
+  if (v === null || v === undefined) return null;
+  const trimmed = v.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function parseJson<T>(raw: unknown, fallback: T): T {
@@ -256,7 +273,93 @@ function mapPolicyRow(r: PgRow): BudgetPolicy {
   };
 }
 
+function toModelDeploymentBackend(raw: unknown): ModelDeploymentBackend {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (
+    s === 'vertex_model_garden_maas' ||
+    s === 'vertex_dedicated_endpoint' ||
+    s === 'external_provider_key' ||
+    s === 'openai_compatible_custom'
+  ) {
+    return s;
+  }
+  return 'vertex_model_garden_maas';
+}
+
+function toModelWireProtocol(raw: unknown): ModelWireProtocol {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (s === 'genai' || s === 'openai' || s === 'anthropic') {
+    return s;
+  }
+  return 'genai';
+}
+
+function toModelLifecycleStatus(raw: unknown): ModelLifecycleStatus {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (s === 'draft' || s === 'pilot' || s === 'active' || s === 'deprecated') {
+    return s;
+  }
+  return 'active';
+}
+
+function toModelEgressBoundary(raw: unknown): ModelEgressBoundary {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (s === 'in_perimeter_gcp' || s === 'external_egress') {
+    return s;
+  }
+  return 'in_perimeter_gcp';
+}
+
+function toModelBillingReconciliation(raw: unknown): ModelBillingReconciliation {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (s === 'gcp_billing_export' || s === 'gateway_estimated_only') {
+    return s;
+  }
+  return 'gcp_billing_export';
+}
+
+function toModelLiveTestStatus(raw: unknown): ModelLiveTestStatus | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw);
+  if (s === 'passed' || s === 'warning' || s === 'failed') {
+    return s;
+  }
+  return null;
+}
+
+function toProviderCredentialStorageMode(raw: unknown): ProviderCredentialStorageMode {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (s === 'gcp_adc_keyless' || s === 'gcp_secret_manager' || s === 'litellm_encrypted_vault') {
+    return s;
+  }
+  return 'gcp_adc_keyless';
+}
+
+function toProviderCredentialStatus(raw: unknown): ProviderCredentialStatus {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  if (s === 'verified' || s === 'unverified' || s === 'error' || s === 'disabled') {
+    return s;
+  }
+  return 'unverified';
+}
+
+function toProviderCredentialTestStatus(raw: unknown): 'passed' | 'failed' | null {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw);
+  if (s === 'passed' || s === 'failed') {
+    return s;
+  }
+  return null;
+}
+
 function mapModelRow(r: PgRow): ModelCatalogEntry {
+  const rawPilotTeams = parseJson<unknown>(r.pilot_team_ids_json, []);
+  const pilotTeamIds = Array.isArray(rawPilotTeams)
+    ? rawPilotTeams
+        .filter((v) => v !== null && v !== undefined)
+        .map((v) => String(v).trim())
+        .filter(Boolean)
+    : [];
   return {
     modelId: String(r.model_id),
     displayName: String(r.display_name),
@@ -270,6 +373,55 @@ function mapModelRow(r: PgRow): ModelCatalogEntry {
     longContextThreshold: toNum(r.long_context_threshold, 200_000),
     longContextMultiplier: toNum(r.long_context_multiplier, 1.0),
     downgradeTargetModelId: toNullStr(r.downgrade_target_model_id),
+    deploymentBackend: toModelDeploymentBackend(r.deployment_backend),
+    wireProtocol: toModelWireProtocol(r.wire_protocol),
+    upstreamModelId: toNullStr(r.upstream_model_id),
+    vertexProject: toNullStr(r.vertex_project),
+    vertexLocation: toNullStr(r.vertex_location),
+    vertexEndpointId: toNullStr(r.vertex_endpoint_id),
+    apiBase: toNullStr(r.api_base),
+    credentialId: toNullStr(r.credential_id),
+    credentialName: toNullStr(r.credential_name),
+    litellmModelId: toNullStr(r.litellm_model_id),
+    lifecycleStatus: toModelLifecycleStatus(r.lifecycle_status),
+    egressBoundary: toModelEgressBoundary(r.egress_boundary),
+    billingReconciliation: toModelBillingReconciliation(r.billing_reconciliation),
+    pilotTeamIds,
+    deprecationNotice: toNullStr(r.deprecation_notice),
+    replacementModelId: toNullStr(r.replacement_model_id),
+    complianceApprovedBy: toNullStr(r.compliance_approved_by),
+    complianceApprovedAt: toNullIso(r.compliance_approved_at),
+    lastLiveTestAt: toNullIso(r.last_live_test_at),
+    lastLiveTestStatus: toModelLiveTestStatus(r.last_live_test_status),
+    lastLiveTestLatencyMs:
+      r.last_live_test_latency_ms === null || r.last_live_test_latency_ms === undefined
+        ? null
+        : toNum(r.last_live_test_latency_ms),
+    updatedAt: toIso(r.updated_at),
+  };
+}
+
+function mapProviderCredentialRow(r: PgRow): ProviderCredential {
+  return {
+    credentialId: String(r.credential_id),
+    name: String(r.name),
+    provider: String(r.provider) as ModelProvider,
+    storageMode: toProviderCredentialStorageMode(r.storage_mode),
+    secretManagerRef: toNullStr(r.secret_manager_ref),
+    maskedKeyPreview: toNullStr(r.masked_key_preview),
+    keyFingerprintSha256: toNullStr(r.key_fingerprint_sha256),
+    litellmCredentialName: toNullStr(r.litellm_credential_name),
+    apiBase: toNullStr(r.api_base),
+    apiVersion: toNullStr(r.api_version),
+    status: toProviderCredentialStatus(r.status),
+    lastTestedAt: toNullIso(r.last_tested_at),
+    lastTestStatus: toProviderCredentialTestStatus(r.last_test_status),
+    lastTestMessage: toNullStr(r.last_test_message),
+    rotatedAt: toNullIso(r.rotated_at),
+    expiresAt: toNullIso(r.expires_at),
+    boundModelCount: Math.max(0, Math.round(toNum(r.bound_model_count, 0))),
+    createdBy: toNullStr(r.created_by),
+    createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
   };
 }
@@ -312,6 +464,10 @@ function mapOpsRow(r: PgRow): OpsSettings {
       r.allow_phase1_static_keys === undefined || r.allow_phase1_static_keys === null
         ? true
         : toBool(r.allow_phase1_static_keys),
+    allowManagedVaultApiKeys:
+      r.allow_managed_vault_api_keys === undefined || r.allow_managed_vault_api_keys === null
+        ? true
+        : toBool(r.allow_managed_vault_api_keys),
     defaultUserMonthlyUsdLimit:
       r.default_user_monthly_usd_limit === undefined || r.default_user_monthly_usd_limit === null
         ? 100
@@ -1304,6 +1460,28 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS active_topup_grants_json JSONB NOT NULL DEFAULT '[]'::jsonb;
       ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS allowed_models_json JSONB;
 
+      CREATE TABLE IF NOT EXISTS provider_credentials (
+        credential_id           TEXT PRIMARY KEY,
+        name                    TEXT NOT NULL,
+        provider                TEXT NOT NULL,
+        storage_mode            TEXT NOT NULL CHECK (storage_mode IN ('gcp_adc_keyless', 'gcp_secret_manager', 'litellm_encrypted_vault')),
+        secret_manager_ref      TEXT,
+        masked_key_preview      TEXT,
+        key_fingerprint_sha256  TEXT,
+        litellm_credential_name TEXT,
+        api_base                TEXT,
+        api_version             TEXT,
+        status                  TEXT NOT NULL DEFAULT 'unverified' CHECK (status IN ('verified', 'unverified', 'error', 'disabled')),
+        last_tested_at          TIMESTAMPTZ,
+        last_test_status        TEXT CHECK (last_test_status IS NULL OR last_test_status IN ('passed', 'failed')),
+        last_test_message       TEXT,
+        rotated_at              TIMESTAMPTZ,
+        expires_at              TIMESTAMPTZ,
+        created_by              TEXT,
+        created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
       CREATE TABLE IF NOT EXISTS model_catalog (
         model_id                   TEXT PRIMARY KEY,
         display_name               TEXT NOT NULL,
@@ -1317,8 +1495,48 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         long_context_threshold     INT NOT NULL DEFAULT 200000,
         long_context_multiplier    NUMERIC(6, 3) NOT NULL DEFAULT 1.0,
         downgrade_target_model_id  TEXT,
+        deployment_backend         TEXT NOT NULL DEFAULT 'vertex_model_garden_maas',
+        wire_protocol              TEXT NOT NULL DEFAULT 'genai',
+        upstream_model_id          TEXT,
+        vertex_project             TEXT,
+        vertex_location            TEXT,
+        vertex_endpoint_id         TEXT,
+        api_base                   TEXT,
+        credential_id              TEXT,
+        litellm_model_id           TEXT,
+        lifecycle_status           TEXT NOT NULL DEFAULT 'active',
+        egress_boundary            TEXT NOT NULL DEFAULT 'in_perimeter_gcp',
+        billing_reconciliation     TEXT NOT NULL DEFAULT 'gcp_billing_export',
+        pilot_team_ids_json        JSONB NOT NULL DEFAULT '[]'::jsonb,
+        deprecation_notice         TEXT,
+        replacement_model_id       TEXT,
+        compliance_approved_by     TEXT,
+        compliance_approved_at     TIMESTAMPTZ,
+        last_live_test_at          TIMESTAMPTZ,
+        last_live_test_status      TEXT,
+        last_live_test_latency_ms  INT,
         updated_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS deployment_backend TEXT NOT NULL DEFAULT 'vertex_model_garden_maas';
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS wire_protocol TEXT NOT NULL DEFAULT 'genai';
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS upstream_model_id TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS vertex_project TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS vertex_location TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS vertex_endpoint_id TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS api_base TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS credential_id TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS litellm_model_id TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS lifecycle_status TEXT NOT NULL DEFAULT 'active';
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS egress_boundary TEXT NOT NULL DEFAULT 'in_perimeter_gcp';
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS billing_reconciliation TEXT NOT NULL DEFAULT 'gcp_billing_export';
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS pilot_team_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS deprecation_notice TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS replacement_model_id TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS compliance_approved_by TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS compliance_approved_at TIMESTAMPTZ;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_at TIMESTAMPTZ;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_status TEXT;
+      ALTER TABLE model_catalog ADD COLUMN IF NOT EXISTS last_live_test_latency_ms INT;
 
       CREATE TABLE IF NOT EXISTS ops_settings (
         id                           TEXT PRIMARY KEY,
@@ -1334,6 +1552,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         prompt_audit_retention_days  INT NOT NULL DEFAULT 90,
         auto_downgrade_enabled       BOOLEAN NOT NULL DEFAULT TRUE,
         allow_phase1_static_keys     BOOLEAN NOT NULL DEFAULT TRUE,
+        allow_managed_vault_api_keys BOOLEAN NOT NULL DEFAULT TRUE,
         bq_billing_export_table      TEXT,
         bq_agy_vertex_direct_table   TEXT,
         bq_agy_vertex_audit_table    TEXT,
@@ -1344,6 +1563,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_direct_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS bq_agy_vertex_audit_table TEXT;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_phase1_static_keys BOOLEAN NOT NULL DEFAULT TRUE;
+      ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS allow_managed_vault_api_keys BOOLEAN NOT NULL DEFAULT TRUE;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_user_monthly_usd_limit NUMERIC(12, 4) NOT NULL DEFAULT 100;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS default_user_daily_usd_limit NUMERIC(12, 4) DEFAULT 25;
       ALTER TABLE ops_settings ADD COLUMN IF NOT EXISTS seat_benchmark_usd_per_user NUMERIC(12, 4) NOT NULL DEFAULT 30;
@@ -1670,6 +1890,10 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       CREATE INDEX IF NOT EXISTS idx_pg_user_identities_user ON user_identities (user_id);
       CREATE INDEX IF NOT EXISTS idx_pg_user_identities_source ON user_identities (source_id);
       CREATE INDEX IF NOT EXISTS idx_pg_user_identities_email ON user_identities (LOWER(external_email));
+      CREATE INDEX IF NOT EXISTS idx_pg_provider_credentials_provider ON provider_credentials (provider);
+      CREATE INDEX IF NOT EXISTS idx_pg_provider_credentials_status ON provider_credentials (status);
+      CREATE INDEX IF NOT EXISTS idx_pg_model_catalog_credential ON model_catalog (credential_id);
+      CREATE INDEX IF NOT EXISTS idx_pg_model_catalog_lifecycle ON model_catalog (lifecycle_status);
     `;
       const lockClient = this.bootstrapLockClient.getStore();
       if (lockClient) {
@@ -1780,7 +2004,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           ops_settings,
           idp_sources,
           idp_config,
-          model_catalog
+          model_catalog,
+          provider_credentials
         CASCADE
       `);
     });
@@ -2307,27 +2532,69 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   // Model Catalog
   public async listModels(): Promise<ModelCatalogEntry[]> {
     const res = await this.query(
-      'SELECT * FROM model_catalog ORDER BY provider ASC, input_usd_per_1m ASC',
+      `SELECT mc.*, pc.name AS credential_name
+       FROM model_catalog mc
+       LEFT JOIN provider_credentials pc ON pc.credential_id = mc.credential_id
+       ORDER BY mc.provider ASC, mc.input_usd_per_1m ASC`,
+    );
+    return res.rows.map(mapModelRow);
+  }
+
+  public async listModelsByCredential(credentialId: string): Promise<ModelCatalogEntry[]> {
+    const res = await this.query(
+      `SELECT mc.*, pc.name AS credential_name
+       FROM model_catalog mc
+       LEFT JOIN provider_credentials pc ON pc.credential_id = mc.credential_id
+       WHERE mc.credential_id = $1
+       ORDER BY mc.provider ASC, mc.model_id ASC`,
+      [credentialId],
     );
     return res.rows.map(mapModelRow);
   }
 
   public async getModel(modelId: string): Promise<ModelCatalogEntry | null> {
-    const res = await this.query('SELECT * FROM model_catalog WHERE model_id = $1', [
-      modelId,
-    ]);
+    const res = await this.query(
+      `SELECT mc.*, pc.name AS credential_name
+       FROM model_catalog mc
+       LEFT JOIN provider_credentials pc ON pc.credential_id = mc.credential_id
+       WHERE mc.model_id = $1`,
+      [modelId],
+    );
     return res.rows[0] ? mapModelRow(res.rows[0]) : null;
   }
 
   public async createModel(input: CreateModelCatalogInput): Promise<ModelCatalogEntry> {
-    const res = await this.query(
+    const pilotTeamIds = Array.from(
+      new Set((input.pilotTeamIds ?? []).map((id) => id.trim()).filter(Boolean)),
+    );
+    await this.query(
       `INSERT INTO model_catalog (
          model_id, display_name, provider, tier, enabled,
          input_usd_per_1m, output_usd_per_1m, cached_input_usd_per_1m,
          thinking_output_usd_per_1m, long_context_threshold, long_context_multiplier,
-         downgrade_target_model_id, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
-       RETURNING *`,
+         downgrade_target_model_id,
+         deployment_backend, wire_protocol, upstream_model_id,
+         vertex_project, vertex_location, vertex_endpoint_id,
+         api_base, credential_id, litellm_model_id,
+         lifecycle_status, egress_boundary, billing_reconciliation,
+         pilot_team_ids_json, deprecation_notice, replacement_model_id,
+         compliance_approved_by, compliance_approved_at,
+         last_live_test_at, last_live_test_status, last_live_test_latency_ms,
+         updated_at
+       ) VALUES (
+         $1, $2, $3, $4, $5,
+         $6, $7, $8,
+         $9, $10, $11,
+         $12,
+         $13, $14, $15,
+         $16, $17, $18,
+         $19, $20, $21,
+         $22, $23, $24,
+         $25::jsonb, $26, $27,
+         $28, $29::timestamptz,
+         $30::timestamptz, $31, $32,
+         NOW()
+       )`,
       [
         input.modelId,
         input.displayName,
@@ -2340,10 +2607,32 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.thinkingOutputUsdPer1m ?? input.outputUsdPer1m,
         input.longContextThreshold ?? 200_000,
         input.longContextMultiplier ?? 1.0,
-        input.downgradeTargetModelId ?? null,
+        toTrimmedNull(input.downgradeTargetModelId),
+        input.deploymentBackend ?? 'vertex_model_garden_maas',
+        input.wireProtocol ?? 'genai',
+        toTrimmedNull(input.upstreamModelId),
+        toTrimmedNull(input.vertexProject),
+        toTrimmedNull(input.vertexLocation),
+        toTrimmedNull(input.vertexEndpointId),
+        toTrimmedNull(input.apiBase),
+        toTrimmedNull(input.credentialId),
+        toTrimmedNull(input.litellmModelId),
+        input.lifecycleStatus ?? 'active',
+        input.egressBoundary ?? 'in_perimeter_gcp',
+        input.billingReconciliation ?? 'gcp_billing_export',
+        JSON.stringify(pilotTeamIds),
+        toTrimmedNull(input.deprecationNotice),
+        toTrimmedNull(input.replacementModelId),
+        toTrimmedNull(input.complianceApprovedBy),
+        toTrimmedNull(input.complianceApprovedAt),
+        toTrimmedNull(input.lastLiveTestAt),
+        input.lastLiveTestStatus ?? null,
+        typeof input.lastLiveTestLatencyMs === 'number'
+          ? Math.round(input.lastLiveTestLatencyMs)
+          : null,
       ],
     );
-    return mapModelRow(res.rows[0]);
+    return (await this.getModel(input.modelId))!;
   }
 
   public async updateModel(
@@ -2352,13 +2641,29 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
   ): Promise<ModelCatalogEntry | null> {
     const existing = await this.getModel(modelId);
     if (!existing) return null;
-    const res = await this.query(
+    const nextPilotTeamIds =
+      input.pilotTeamIds !== undefined
+        ? Array.from(new Set(input.pilotTeamIds.map((id) => id.trim()).filter(Boolean)))
+        : (existing.pilotTeamIds ?? []);
+    const nextLatencyMs =
+      input.lastLiveTestLatencyMs !== undefined
+        ? input.lastLiveTestLatencyMs
+        : (existing.lastLiveTestLatencyMs ?? null);
+    await this.query(
       `UPDATE model_catalog
        SET display_name = $1, provider = $2, tier = $3, enabled = $4,
            input_usd_per_1m = $5, output_usd_per_1m = $6, cached_input_usd_per_1m = $7,
            thinking_output_usd_per_1m = $8, long_context_threshold = $9,
-           long_context_multiplier = $10, downgrade_target_model_id = $11, updated_at = NOW()
-       WHERE model_id = $12 RETURNING *`,
+           long_context_multiplier = $10, downgrade_target_model_id = $11,
+           deployment_backend = $12, wire_protocol = $13, upstream_model_id = $14,
+           vertex_project = $15, vertex_location = $16, vertex_endpoint_id = $17,
+           api_base = $18, credential_id = $19, litellm_model_id = $20,
+           lifecycle_status = $21, egress_boundary = $22, billing_reconciliation = $23,
+           pilot_team_ids_json = $24::jsonb, deprecation_notice = $25, replacement_model_id = $26,
+           compliance_approved_by = $27, compliance_approved_at = $28::timestamptz,
+           last_live_test_at = $29::timestamptz, last_live_test_status = $30,
+           last_live_test_latency_ms = $31, updated_at = NOW()
+       WHERE model_id = $32`,
       [
         input.displayName ?? existing.displayName,
         input.provider ?? existing.provider,
@@ -2371,17 +2676,201 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.longContextThreshold ?? existing.longContextThreshold,
         input.longContextMultiplier ?? existing.longContextMultiplier,
         input.downgradeTargetModelId !== undefined
-          ? input.downgradeTargetModelId
+          ? toTrimmedNull(input.downgradeTargetModelId)
           : existing.downgradeTargetModelId,
+        input.deploymentBackend ?? existing.deploymentBackend ?? 'vertex_model_garden_maas',
+        input.wireProtocol ?? existing.wireProtocol ?? 'genai',
+        input.upstreamModelId !== undefined
+          ? toTrimmedNull(input.upstreamModelId)
+          : (existing.upstreamModelId ?? null),
+        input.vertexProject !== undefined
+          ? toTrimmedNull(input.vertexProject)
+          : (existing.vertexProject ?? null),
+        input.vertexLocation !== undefined
+          ? toTrimmedNull(input.vertexLocation)
+          : (existing.vertexLocation ?? null),
+        input.vertexEndpointId !== undefined
+          ? toTrimmedNull(input.vertexEndpointId)
+          : (existing.vertexEndpointId ?? null),
+        input.apiBase !== undefined
+          ? toTrimmedNull(input.apiBase)
+          : (existing.apiBase ?? null),
+        input.credentialId !== undefined
+          ? toTrimmedNull(input.credentialId)
+          : (existing.credentialId ?? null),
+        input.litellmModelId !== undefined
+          ? toTrimmedNull(input.litellmModelId)
+          : (existing.litellmModelId ?? null),
+        input.lifecycleStatus ?? existing.lifecycleStatus ?? 'active',
+        input.egressBoundary ?? existing.egressBoundary ?? 'in_perimeter_gcp',
+        input.billingReconciliation ?? existing.billingReconciliation ?? 'gcp_billing_export',
+        JSON.stringify(nextPilotTeamIds),
+        input.deprecationNotice !== undefined
+          ? toTrimmedNull(input.deprecationNotice)
+          : (existing.deprecationNotice ?? null),
+        input.replacementModelId !== undefined
+          ? toTrimmedNull(input.replacementModelId)
+          : (existing.replacementModelId ?? null),
+        input.complianceApprovedBy !== undefined
+          ? toTrimmedNull(input.complianceApprovedBy)
+          : (existing.complianceApprovedBy ?? null),
+        input.complianceApprovedAt !== undefined
+          ? toTrimmedNull(input.complianceApprovedAt)
+          : (existing.complianceApprovedAt ?? null),
+        input.lastLiveTestAt !== undefined
+          ? toTrimmedNull(input.lastLiveTestAt)
+          : (existing.lastLiveTestAt ?? null),
+        input.lastLiveTestStatus !== undefined
+          ? input.lastLiveTestStatus
+          : (existing.lastLiveTestStatus ?? null),
+        typeof nextLatencyMs === 'number' ? Math.round(nextLatencyMs) : null,
         modelId,
       ],
     );
-    return res.rows[0] ? mapModelRow(res.rows[0]) : null;
+    return this.getModel(modelId);
   }
 
   public async deleteModel(modelId: string): Promise<boolean> {
     const res = await this.query('DELETE FROM model_catalog WHERE model_id = $1', [modelId]);
     return (res.rowCount ?? 0) > 0;
+  }
+
+  // Provider Credentials (Metadata Only — Never Stores Plaintext API Keys)
+  public async listProviderCredentials(): Promise<ProviderCredential[]> {
+    const res = await this.query(
+      `SELECT pc.*, COALESCE(mc.cnt, 0) AS bound_model_count
+       FROM provider_credentials pc
+       LEFT JOIN (
+         SELECT credential_id, COUNT(*)::int AS cnt
+         FROM model_catalog
+         WHERE credential_id IS NOT NULL
+         GROUP BY credential_id
+       ) mc ON mc.credential_id = pc.credential_id
+       ORDER BY pc.provider ASC, pc.name ASC, pc.created_at ASC`,
+    );
+    return res.rows.map(mapProviderCredentialRow);
+  }
+
+  public async getProviderCredential(credentialId: string): Promise<ProviderCredential | null> {
+    const res = await this.query(
+      `SELECT pc.*,
+              (SELECT COUNT(*)::int FROM model_catalog mc WHERE mc.credential_id = pc.credential_id) AS bound_model_count
+       FROM provider_credentials pc
+       WHERE pc.credential_id = $1`,
+      [credentialId],
+    );
+    return res.rows[0] ? mapProviderCredentialRow(res.rows[0]) : null;
+  }
+
+  public async createProviderCredential(
+    input: CreateProviderCredentialRecordInput,
+  ): Promise<ProviderCredential> {
+    const now = new Date().toISOString();
+    const createdAt = input.createdAt ?? now;
+    const credentialId = input.credentialId?.trim() || slugify('cred', input.name);
+    await this.query(
+      `INSERT INTO provider_credentials (
+         credential_id, name, provider, storage_mode,
+         secret_manager_ref, masked_key_preview, key_fingerprint_sha256,
+         litellm_credential_name, api_base, api_version,
+         status, last_tested_at, last_test_status, last_test_message,
+         rotated_at, expires_at, created_by, created_at, updated_at
+       ) VALUES (
+         $1, $2, $3, $4,
+         $5, $6, $7,
+         $8, $9, $10,
+         $11, $12::timestamptz, $13, $14,
+         $15::timestamptz, $16::timestamptz, $17, $18::timestamptz, $19::timestamptz
+       )`,
+      [
+        credentialId,
+        input.name.trim(),
+        input.provider,
+        input.storageMode,
+        toTrimmedNull(input.secretManagerRef),
+        toTrimmedNull(input.maskedKeyPreview),
+        toTrimmedNull(input.keyFingerprintSha256),
+        toTrimmedNull(input.litellmCredentialName),
+        toTrimmedNull(input.apiBase),
+        toTrimmedNull(input.apiVersion),
+        input.status ?? 'unverified',
+        toTrimmedNull(input.lastTestedAt),
+        input.lastTestStatus ?? null,
+        toTrimmedNull(input.lastTestMessage),
+        toTrimmedNull(input.rotatedAt),
+        toTrimmedNull(input.expiresAt),
+        toTrimmedNull(input.createdBy),
+        createdAt,
+        createdAt,
+      ],
+    );
+    return (await this.getProviderCredential(credentialId))!;
+  }
+
+  public async updateProviderCredential(
+    credentialId: string,
+    patch: UpdateProviderCredentialRecordInput,
+  ): Promise<ProviderCredential | null> {
+    const existing = await this.getProviderCredential(credentialId);
+    if (!existing) return null;
+    await this.query(
+      `UPDATE provider_credentials
+       SET name = $1, provider = $2, storage_mode = $3,
+           secret_manager_ref = $4, masked_key_preview = $5, key_fingerprint_sha256 = $6,
+           litellm_credential_name = $7, api_base = $8, api_version = $9,
+           status = $10, last_tested_at = $11::timestamptz, last_test_status = $12,
+           last_test_message = $13, rotated_at = $14::timestamptz, expires_at = $15::timestamptz,
+           updated_at = NOW()
+       WHERE credential_id = $16`,
+      [
+        patch.name !== undefined ? patch.name.trim() : existing.name,
+        patch.provider ?? existing.provider,
+        patch.storageMode ?? existing.storageMode,
+        patch.secretManagerRef !== undefined
+          ? toTrimmedNull(patch.secretManagerRef)
+          : existing.secretManagerRef,
+        patch.maskedKeyPreview !== undefined
+          ? toTrimmedNull(patch.maskedKeyPreview)
+          : existing.maskedKeyPreview,
+        patch.keyFingerprintSha256 !== undefined
+          ? toTrimmedNull(patch.keyFingerprintSha256)
+          : existing.keyFingerprintSha256,
+        patch.litellmCredentialName !== undefined
+          ? toTrimmedNull(patch.litellmCredentialName)
+          : existing.litellmCredentialName,
+        patch.apiBase !== undefined ? toTrimmedNull(patch.apiBase) : existing.apiBase,
+        patch.apiVersion !== undefined ? toTrimmedNull(patch.apiVersion) : existing.apiVersion,
+        patch.status ?? existing.status,
+        patch.lastTestedAt !== undefined
+          ? toTrimmedNull(patch.lastTestedAt)
+          : existing.lastTestedAt,
+        patch.lastTestStatus !== undefined ? patch.lastTestStatus : existing.lastTestStatus,
+        patch.lastTestMessage !== undefined
+          ? toTrimmedNull(patch.lastTestMessage)
+          : existing.lastTestMessage,
+        patch.rotatedAt !== undefined ? toTrimmedNull(patch.rotatedAt) : existing.rotatedAt,
+        patch.expiresAt !== undefined ? toTrimmedNull(patch.expiresAt) : existing.expiresAt,
+        credentialId,
+      ],
+    );
+    return this.getProviderCredential(credentialId);
+  }
+
+  public async deleteProviderCredential(credentialId: string): Promise<boolean> {
+    return this.withTransaction(async () => {
+      const res = await this.query(
+        'DELETE FROM provider_credentials WHERE credential_id = $1',
+        [credentialId],
+      );
+      const deleted = (res.rowCount ?? 0) > 0;
+      if (deleted) {
+        await this.query(
+          'UPDATE model_catalog SET credential_id = NULL, updated_at = NOW() WHERE credential_id = $1',
+          [credentialId],
+        );
+      }
+      return deleted;
+    });
   }
 
   // Ops Settings
@@ -2417,6 +2906,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         input.promptAuditRetentionDays ?? current.promptAuditRetentionDays,
       autoDowngradeEnabled: input.autoDowngradeEnabled ?? current.autoDowngradeEnabled,
       allowPhase1StaticKeys: input.allowPhase1StaticKeys ?? current.allowPhase1StaticKeys,
+      allowManagedVaultApiKeys:
+        input.allowManagedVaultApiKeys ?? current.allowManagedVaultApiKeys ?? true,
       defaultUserMonthlyUsdLimit:
         input.defaultUserMonthlyUsdLimit !== undefined
           ? input.defaultUserMonthlyUsdLimit
@@ -2511,6 +3002,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          slack_webhook_url, teams_webhook_url, alert_email_recipients_json,
          default_reset_timezone, gateway_public_host, control_plane_host,
          prompt_audit_retention_days, auto_downgrade_enabled, allow_phase1_static_keys,
+         allow_managed_vault_api_keys,
          default_user_monthly_usd_limit, default_user_daily_usd_limit, seat_benchmark_usd_per_user,
          cache_target_pct, runaway_hourly_usd, runaway_hourly_req,
          bq_billing_export_table, bq_agy_vertex_direct_table, bq_agy_vertex_audit_table,
@@ -2521,7 +3013,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          primary_distribution_channel, extension_publisher_id, extension_marketplace_url,
          official_download_domain, hosted_cloud_ide_url, display_currency, exchange_rate_to_usd,
          updated_by, updated_at
-       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, NOW())
+       ) VALUES ('default', $1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, NOW())
        ON CONFLICT (id) DO UPDATE SET
          model_armor_mode = EXCLUDED.model_armor_mode,
          model_armor_template_id = EXCLUDED.model_armor_template_id,
@@ -2535,6 +3027,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          prompt_audit_retention_days = EXCLUDED.prompt_audit_retention_days,
          auto_downgrade_enabled = EXCLUDED.auto_downgrade_enabled,
          allow_phase1_static_keys = EXCLUDED.allow_phase1_static_keys,
+         allow_managed_vault_api_keys = EXCLUDED.allow_managed_vault_api_keys,
          default_user_monthly_usd_limit = EXCLUDED.default_user_monthly_usd_limit,
          default_user_daily_usd_limit = EXCLUDED.default_user_daily_usd_limit,
          seat_benchmark_usd_per_user = EXCLUDED.seat_benchmark_usd_per_user,
@@ -2579,6 +3072,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.promptAuditRetentionDays,
         next.autoDowngradeEnabled,
         next.allowPhase1StaticKeys,
+        next.allowManagedVaultApiKeys ?? true,
         next.defaultUserMonthlyUsdLimit ?? 100,
         next.defaultUserDailyUsdLimit !== undefined ? next.defaultUserDailyUsdLimit : 25,
         next.seatBenchmarkUsdPerUser ?? 30,

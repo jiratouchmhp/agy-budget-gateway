@@ -3,6 +3,7 @@ import {
   resolveModelAlias,
   type AuthPhase,
   type LiteLlmNativeSyncSummary,
+  type ModelWireProtocol,
   type User,
 } from '@agy/shared';
 import type { AppConfig } from '../config.js';
@@ -56,6 +57,24 @@ export interface InvokeNativeGenAiInput {
   prompt: string;
   maxOutputTokens?: number;
   clientSurface?: string;
+}
+
+export interface InvokeModelProbeInput extends InvokeNativeGenAiInput {
+  wireProtocol?: ModelWireProtocol;
+}
+
+export interface LiteLlmDetailedModelInfo {
+  modelName: string;
+  litellmModelId: string | null;
+  upstreamModel: string | null;
+  apiBase: string | null;
+  isDbModel: boolean;
+}
+
+export interface LiteLlmRegisterModelPayload {
+  model_name: string;
+  litellm_params: Record<string, unknown>;
+  model_info?: Record<string, unknown>;
 }
 
 export interface InvokeNativeGenAiResult {
@@ -119,6 +138,70 @@ function isTimeoutError(err: unknown): boolean {
   );
 }
 
+function sanitizeLiteLlmErrorSnippet(raw: string, maxLen = 250): string {
+  return raw
+    .replace(/sk-[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]')
+    .replace(/AIza[A-Za-z0-9_-]{16,}/g, '[REDACTED_KEY]')
+    .replace(/xai-[A-Za-z0-9_-]{8,}/g, '[REDACTED_KEY]')
+    .replace(/("api_key"\s*:\s*")[^"]+(")/gi, '$1[REDACTED]$2')
+    .slice(0, maxLen);
+}
+
+function toSafeInt(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function extractAgyHeaders(headers: Headers): Record<string, string> {
+  const agyHeaders: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    if (key.toLowerCase().startsWith('x-agy-')) {
+      const canonical = key
+        .split('-')
+        .map((seg, idx) =>
+          idx === 0
+            ? 'X'
+            : seg.toLowerCase() === 'agy'
+              ? 'AGY'
+              : seg.charAt(0).toUpperCase() + seg.slice(1).toLowerCase(),
+        )
+        .join('-');
+      agyHeaders[canonical] = value;
+    }
+  });
+  return agyHeaders;
+}
+
+function extractGatewayErrorMessage(
+  obj: Record<string, unknown>,
+  rawText: string,
+  httpStatus: number,
+): string {
+  const nestedErr =
+    obj.error && typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : null;
+  const detailVal = obj.detail;
+  const detailObj =
+    detailVal && typeof detailVal === 'object' ? (detailVal as Record<string, unknown>) : null;
+  const detailNestedErr =
+    detailObj?.error && typeof detailObj.error === 'object'
+      ? (detailObj.error as Record<string, unknown>)
+      : null;
+
+  const rawMsg =
+    (nestedErr && typeof nestedErr.message === 'string' ? nestedErr.message : null) ||
+    (typeof detailVal === 'string' ? detailVal : null) ||
+    (detailObj && typeof detailObj.message === 'string' ? detailObj.message : null) ||
+    (detailNestedErr && typeof detailNestedErr.message === 'string'
+      ? detailNestedErr.message
+      : null) ||
+    (typeof obj.error === 'string' ? obj.error : null) ||
+    (typeof obj.message === 'string' ? obj.message : null) ||
+    rawText.slice(0, 300) ||
+    `Gateway returned HTTP ${httpStatus}`;
+
+  return sanitizeLiteLlmErrorSnippet(rawMsg, 300);
+}
+
 /**
  * LiteLLM OSS Virtual Key Client.
  * - In GCP / Docker mode (`LITELLM_INTERNAL_URL` set): proxies `/key/generate` & `/key/delete`
@@ -153,6 +236,10 @@ export class LiteLlmClient {
 
   public invalidateCachedIdToken(): void {
     this.cachedIdToken = null;
+  }
+
+  public invalidateServedModelsCache(): void {
+    this.cachedServedModels = null;
   }
 
   /**
@@ -910,22 +997,7 @@ export class LiteLlmClient {
 
     const latencyMs = Math.max(1, Math.round(this.now() - startedMs));
 
-    const agyHeaders: Record<string, string> = {};
-    res.headers.forEach((value, key) => {
-      if (key.toLowerCase().startsWith('x-agy-')) {
-        const canonical = key
-          .split('-')
-          .map((seg, idx) =>
-            idx === 0
-              ? 'X'
-              : seg.toLowerCase() === 'agy'
-                ? 'AGY'
-                : seg.charAt(0).toUpperCase() + seg.slice(1).toLowerCase(),
-          )
-          .join('-');
-        agyHeaders[canonical] = value;
-      }
-    });
+    const agyHeaders = extractAgyHeaders(res.headers);
 
     const rawText = await res.text().catch(() => '');
     let parsed: unknown = null;
@@ -956,10 +1028,6 @@ export class LiteLlmClient {
     const responseText = textChunks.join('');
 
     const usageObj = (obj.usageMetadata ?? obj.usage_metadata ?? {}) as Record<string, unknown>;
-    const toSafeInt = (v: unknown): number => {
-      const n = Number(v);
-      return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
-    };
     const usageMetadata = {
       inputTokens: toSafeInt(usageObj.promptTokenCount ?? usageObj.prompt_token_count),
       cachedInputTokens: toSafeInt(
@@ -974,22 +1042,7 @@ export class LiteLlmClient {
         ? obj.modelVersion.trim()
         : null;
 
-    let errorMessage: string | null = null;
-    if (!res.ok) {
-      const nestedErr =
-        obj.error && typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : null;
-      const detailVal = obj.detail;
-      errorMessage =
-        (nestedErr && typeof nestedErr.message === 'string' ? nestedErr.message : null) ||
-        (typeof detailVal === 'string' ? detailVal : null) ||
-        (detailVal && typeof detailVal === 'object' && typeof (detailVal as Record<string, unknown>).message === 'string'
-          ? String((detailVal as Record<string, unknown>).message)
-          : null) ||
-        (typeof obj.error === 'string' ? obj.error : null) ||
-        (typeof obj.message === 'string' ? obj.message : null) ||
-        rawText.slice(0, 300) ||
-        `Gateway returned HTTP ${res.status}`;
-    }
+    const errorMessage = res.ok ? null : extractGatewayErrorMessage(obj, rawText, res.status);
 
     return {
       ok: res.ok,
@@ -1002,6 +1055,370 @@ export class LiteLlmClient {
       errorMessage,
       rawBody: parsed,
     };
+  }
+
+  /**
+   * Executes a multi-protocol inference probe (`genai`, `openai`, or `anthropic`) against the live
+   * LiteLLM OSS Gateway using the caller's virtual API key and returns a unified `InvokeNativeGenAiResult`.
+   */
+  public async invokeModelProbe(
+    input: InvokeModelProbeInput,
+  ): Promise<InvokeNativeGenAiResult> {
+    const wireProtocol: ModelWireProtocol = input.wireProtocol ?? 'genai';
+    if (wireProtocol === 'genai') {
+      return this.invokeNativeGenAi(input);
+    }
+
+    if (!this.isRemote) {
+      throw new LiteLlmUpstreamError(
+        'Cannot invoke remote LiteLLM gateway when LITELLM_INTERNAL_URL is not configured.',
+        503,
+        'LITELLM_NOT_CONFIGURED',
+      );
+    }
+
+    const maxTokens =
+      input.maxOutputTokens !== undefined && input.maxOutputTokens > 0
+        ? Math.floor(input.maxOutputTokens)
+        : 1_024;
+    const endpointPath = wireProtocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions';
+    const url = `${this.config.litellmInternalUrl}${endpointPath}`;
+    const requestPayload: Record<string, unknown> =
+      wireProtocol === 'anthropic'
+        ? {
+            model: input.modelId,
+            max_tokens: maxTokens,
+            messages: [{ role: 'user', content: input.prompt }],
+          }
+        : {
+            model: input.modelId,
+            messages: [{ role: 'user', content: input.prompt }],
+            max_tokens: maxTokens,
+          };
+    const bodyStr = JSON.stringify(requestPayload);
+
+    const buildHeaders = async (): Promise<Record<string, string>> => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${input.apiKey}`,
+      };
+      if (wireProtocol === 'anthropic') {
+        headers['anthropic-version'] = '2023-06-01';
+        headers['x-api-key'] = input.apiKey;
+      }
+      if (input.clientSurface) {
+        headers['X-AGY-Client-Surface'] = input.clientSurface;
+      }
+      const serverlessAuth = await this.getServerlessAuthHeader();
+      if (serverlessAuth) {
+        headers['X-Serverless-Authorization'] = serverlessAuth;
+      }
+      return headers;
+    };
+
+    const startedMs = this.now();
+    const execute = async (): Promise<Response> => {
+      const headers = await buildHeaders();
+      try {
+        return await this.fetchImpl(url, {
+          method: 'POST',
+          headers,
+          body: bodyStr,
+          signal: AbortSignal.timeout(60_000),
+        });
+      } catch (err) {
+        if (err instanceof LiteLlmUpstreamError) throw err;
+        const timedOut = isTimeoutError(err);
+        throw new LiteLlmUpstreamError(
+          `LiteLLM ${endpointPath} ${timedOut ? 'timed out' : 'request failed'}: ${err instanceof Error ? err.message : String(err)}`,
+          timedOut ? 504 : 502,
+          timedOut ? 'LITELLM_TIMEOUT' : 'LITELLM_UNREACHABLE',
+        );
+      }
+    };
+
+    let res = await execute();
+    if (
+      (res.status === 401 || res.status === 403) &&
+      this.config.litellmIamAudience.trim().length > 0
+    ) {
+      const peekText = await res.clone().text().catch(() => '');
+      if (!peekText.includes('disabled by enterprise policy')) {
+        await res.text().catch(() => '');
+        this.invalidateCachedIdToken();
+        res = await execute();
+      }
+    }
+
+    const latencyMs = Math.max(1, Math.round(this.now() - startedMs));
+    const agyHeaders = extractAgyHeaders(res.headers);
+
+    const rawText = await res.text().catch(() => '');
+    let parsed: unknown = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = { rawText };
+      }
+    }
+    const obj = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
+    const usageObj = (
+      obj.usage && typeof obj.usage === 'object' ? obj.usage : {}
+    ) as Record<string, unknown>;
+
+    let responseText = '';
+    let usageMetadata: InvokeNativeGenAiResult['usageMetadata'];
+
+    if (wireProtocol === 'anthropic') {
+      const textChunks: string[] = [];
+      if (Array.isArray(obj.content)) {
+        for (const block of obj.content as Array<Record<string, unknown>>) {
+          if (block?.type === 'thinking') continue;
+          if (typeof block?.text === 'string' && block.text.length > 0) {
+            textChunks.push(block.text);
+          }
+        }
+      }
+      responseText = textChunks.join('');
+      usageMetadata = {
+        inputTokens: toSafeInt(usageObj.input_tokens),
+        cachedInputTokens: toSafeInt(usageObj.cache_read_input_tokens),
+        outputTokens: toSafeInt(usageObj.output_tokens),
+        thinkingTokens: toSafeInt(usageObj.thinking_tokens ?? usageObj.reasoning_tokens),
+      };
+    } else {
+      if (Array.isArray(obj.choices) && obj.choices.length > 0) {
+        const firstChoice = obj.choices[0] as Record<string, unknown> | undefined;
+        const message = firstChoice?.message as Record<string, unknown> | undefined;
+        const content = message?.content;
+        if (typeof content === 'string') {
+          responseText = content;
+        } else if (Array.isArray(content)) {
+          const textChunks: string[] = [];
+          for (const part of content as Array<Record<string, unknown>>) {
+            if (typeof part?.text === 'string' && part.text.length > 0) {
+              textChunks.push(part.text);
+            }
+          }
+          responseText = textChunks.join('');
+        }
+      }
+      const promptDetails =
+        usageObj.prompt_tokens_details && typeof usageObj.prompt_tokens_details === 'object'
+          ? (usageObj.prompt_tokens_details as Record<string, unknown>)
+          : null;
+      const completionDetails =
+        usageObj.completion_tokens_details && typeof usageObj.completion_tokens_details === 'object'
+          ? (usageObj.completion_tokens_details as Record<string, unknown>)
+          : null;
+      usageMetadata = {
+        inputTokens: toSafeInt(usageObj.prompt_tokens ?? usageObj.input_tokens),
+        cachedInputTokens: toSafeInt(
+          promptDetails?.cached_tokens ?? usageObj.cache_read_input_tokens,
+        ),
+        outputTokens: toSafeInt(usageObj.completion_tokens ?? usageObj.output_tokens),
+        thinkingTokens: toSafeInt(
+          completionDetails?.reasoning_tokens ?? usageObj.reasoning_tokens,
+        ),
+      };
+    }
+
+    const modelVersion =
+      typeof obj.model === 'string' && obj.model.trim().length > 0
+        ? obj.model.trim()
+        : typeof obj.modelVersion === 'string' && obj.modelVersion.trim().length > 0
+          ? obj.modelVersion.trim()
+          : null;
+
+    const errorMessage = res.ok ? null : extractGatewayErrorMessage(obj, rawText, res.status);
+
+    return {
+      ok: res.ok,
+      httpStatus: res.status,
+      latencyMs,
+      responseText,
+      modelVersion,
+      usageMetadata,
+      agyHeaders,
+      errorMessage,
+      rawBody: parsed,
+    };
+  }
+
+  /**
+   * Registers a new dynamic model deployment on LiteLLM OSS via `POST /model/new`.
+   * Requires `general_settings.store_model_in_db: true` on the remote LiteLLM OSS Gateway.
+   */
+  public async registerModel(
+    payload: LiteLlmRegisterModelPayload,
+  ): Promise<{ litellmModelId: string; synced: boolean }> {
+    if (!this.isRemote) {
+      return {
+        litellmModelId: `local-${payload.model_name}`,
+        synced: false,
+      };
+    }
+
+    const res = await this.postLiteLlm('/model/new', payload, 10_000);
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      throw new LiteLlmUpstreamError(
+        `LiteLLM /model/new failed (${res.status}): ${sanitizeLiteLlmErrorSnippet(bodyText, 250)}`,
+        502,
+        'LITELLM_MODEL_REGISTER_FAILED',
+      );
+    }
+
+    const raw = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const modelInfo =
+      raw.model_info && typeof raw.model_info === 'object'
+        ? (raw.model_info as Record<string, unknown>)
+        : null;
+    const dataObj =
+      raw.data && typeof raw.data === 'object' ? (raw.data as Record<string, unknown>) : null;
+    const dataModelInfo =
+      dataObj?.model_info && typeof dataObj.model_info === 'object'
+        ? (dataObj.model_info as Record<string, unknown>)
+        : null;
+
+    const litellmModelId =
+      (typeof modelInfo?.id === 'string' && modelInfo.id.trim()) ||
+      (typeof dataModelInfo?.id === 'string' && dataModelInfo.id.trim()) ||
+      (typeof raw.id === 'string' && raw.id.trim()) ||
+      (typeof dataObj?.id === 'string' && dataObj.id.trim()) ||
+      (typeof raw.model_id === 'string' && raw.model_id.trim()) ||
+      (typeof payload.model_info?.id === 'string' && payload.model_info.id.trim()) ||
+      payload.model_name;
+
+    this.cachedServedModels = null;
+    return { litellmModelId, synced: true };
+  }
+
+  /**
+   * Updates an existing dynamic model deployment on LiteLLM OSS via `POST /model/update`.
+   */
+  public async updateRegisteredModel(
+    litellmModelId: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ synced: boolean }> {
+    if (!this.isRemote) {
+      return { synced: false };
+    }
+
+    const existingModelInfo =
+      payload.model_info &&
+      typeof payload.model_info === 'object' &&
+      !Array.isArray(payload.model_info)
+        ? (payload.model_info as Record<string, unknown>)
+        : {};
+    const updateBody: Record<string, unknown> = {
+      ...payload,
+      model_info: {
+        ...existingModelInfo,
+        id: litellmModelId,
+      },
+    };
+
+    const res = await this.postLiteLlm('/model/update', updateBody, 10_000);
+    if (!res.ok) {
+      const bodyText = await res.text().catch(() => '');
+      throw new LiteLlmUpstreamError(
+        `LiteLLM /model/update failed (${res.status}): ${sanitizeLiteLlmErrorSnippet(bodyText, 250)}`,
+        502,
+        'LITELLM_MODEL_UPDATE_FAILED',
+      );
+    }
+
+    this.cachedServedModels = null;
+    return { synced: true };
+  }
+
+  /**
+   * Deletes a dynamic model deployment from LiteLLM OSS via `POST /model/delete`.
+   * Treats HTTP 404 as cleanly deleted and invalidates the served-models cache.
+   */
+  public async deleteRegisteredModel(litellmModelId: string): Promise<{ deleted: boolean }> {
+    if (!this.isRemote) {
+      return { deleted: false };
+    }
+
+    const res = await this.postLiteLlm('/model/delete', { id: litellmModelId }, 8_000);
+    if (res.ok || res.status === 404) {
+      this.cachedServedModels = null;
+      return { deleted: true };
+    }
+
+    const bodyText = await res.text().catch(() => '');
+    throw new LiteLlmUpstreamError(
+      `LiteLLM /model/delete failed (${res.status}): ${sanitizeLiteLlmErrorSnippet(bodyText, 250)}`,
+      502,
+      'LITELLM_MODEL_DELETE_FAILED',
+    );
+  }
+
+  /**
+   * Lists detailed model route metadata from LiteLLM OSS `GET /model/info` (5s timeout).
+   * Strictly extracts safe routing metadata only — NEVER returns `api_key` or secret material.
+   */
+  public async listDetailedModels(): Promise<LiteLlmDetailedModelInfo[] | null> {
+    if (!this.isRemote) return null;
+    try {
+      const res = await this.getLiteLlm('/model/info', 5_000);
+      if (!res.ok) return null;
+      const body = (await res.json().catch(() => null)) as
+        | { data?: unknown }
+        | unknown[]
+        | null;
+      const rawItems = Array.isArray(body)
+        ? body
+        : body && typeof body === 'object' && Array.isArray((body as { data?: unknown }).data)
+          ? ((body as { data: unknown[] }).data)
+          : null;
+      if (!rawItems) return null;
+
+      const results: LiteLlmDetailedModelInfo[] = [];
+      for (const rawItem of rawItems) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as Record<string, unknown>;
+        const modelName = typeof item.model_name === 'string' ? item.model_name.trim() : '';
+        if (!modelName) continue;
+
+        const modelInfo =
+          item.model_info && typeof item.model_info === 'object'
+            ? (item.model_info as Record<string, unknown>)
+            : null;
+        const litellmParams =
+          item.litellm_params && typeof item.litellm_params === 'object'
+            ? (item.litellm_params as Record<string, unknown>)
+            : null;
+
+        const litellmModelId =
+          typeof modelInfo?.id === 'string' && modelInfo.id.trim().length > 0
+            ? modelInfo.id.trim()
+            : null;
+        const upstreamModel =
+          typeof litellmParams?.model === 'string' && litellmParams.model.trim().length > 0
+            ? litellmParams.model.trim()
+            : null;
+        const apiBase =
+          typeof litellmParams?.api_base === 'string' && litellmParams.api_base.trim().length > 0
+            ? litellmParams.api_base.trim()
+            : null;
+        const isDbModel = modelInfo?.db_model === true;
+
+        results.push({
+          modelName,
+          litellmModelId,
+          upstreamModel,
+          apiBase,
+          isDbModel,
+        });
+      }
+      return results;
+    } catch {
+      return null;
+    }
   }
 
   /**

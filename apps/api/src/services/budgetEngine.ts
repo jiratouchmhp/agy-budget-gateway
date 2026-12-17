@@ -466,6 +466,10 @@ export class BudgetEngine {
     }
   }
 
+  public async pingRedis(timeoutMs = 2_000): Promise<boolean> {
+    return this.ping(timeoutMs);
+  }
+
   public async close(): Promise<void> {
     if (this.redis) {
       const client = this.redis;
@@ -639,6 +643,15 @@ export class BudgetEngine {
   }
 
   private static serializeModelForRedis(model: ModelCatalogEntry): Record<string, string> {
+    const deploymentBackend = model.deploymentBackend ?? 'vertex_model_garden_maas';
+    const wireProtocol = model.wireProtocol ?? 'genai';
+    const egressBoundary =
+      model.egressBoundary ??
+      (deploymentBackend === 'vertex_model_garden_maas' ||
+      deploymentBackend === 'vertex_dedicated_endpoint'
+        ? 'in_perimeter_gcp'
+        : 'external_egress');
+    const lifecycleStatus = model.lifecycleStatus ?? 'active';
     return {
       enabled: model.enabled ? 'true' : 'false',
       input_usd_per_1m: String(model.inputUsdPer1m),
@@ -648,6 +661,10 @@ export class BudgetEngine {
       long_context_threshold: String(model.longContextThreshold),
       long_context_multiplier: String(model.longContextMultiplier),
       downgrade_target_model_id: model.downgradeTargetModelId ?? '',
+      deployment_backend: deploymentBackend,
+      wire_protocol: wireProtocol,
+      egress_boundary: egressBoundary,
+      lifecycle_status: lifecycleStatus,
     };
   }
 

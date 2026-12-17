@@ -261,23 +261,148 @@ export function GrokIcon({ size = 16, className }: IconProps) {
   );
 }
 
+/** Clean geometric vector mark for Meta / Llama models. */
+export function MetaIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.74-8z" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for Mistral AI models. */
+export function MistralIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      className={cn('shrink-0', className)}
+    >
+      <path d="M3 4h4v4H3V4zm14 0h4v4h-4V4zM3 8h8v4H3V8zm10 0h8v4h-8V8zM3 12h18v4H3v-4zm0 4h4v4H3v-4zm7 0h4v4h-4v-4zm7 0h4v4h-4v-4z" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for DeepSeek models. */
+export function DeepSeekIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <circle cx="12" cy="12" r="9" />
+      <path d="M15.8 8.2l-2.4 6.2-6.2 2.4 2.4-6.2 6.2-2.4z" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for Azure OpenAI endpoints. */
+export function AzureIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <path d="M13 3L4 19h5l2.5-4.5L15 19h5L13 3z" />
+      <path d="M9.5 14.5h6" />
+    </svg>
+  );
+}
+
+/** Clean geometric vector mark for Custom OpenAI-compatible endpoints. */
+export function CustomEndpointIcon({ size = 16, className }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.9}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={cn('shrink-0', className)}
+    >
+      <rect x="3" y="4" width="18" height="6" rx="1.5" />
+      <rect x="3" y="14" width="18" height="6" rx="1.5" />
+      <circle cx="7" cy="7" r="1" fill="currentColor" />
+      <circle cx="7" cy="17" r="1" fill="currentColor" />
+    </svg>
+  );
+}
+
+const KNOWN_MODEL_PROVIDERS: ReadonlySet<ModelProvider> = new Set<ModelProvider>([
+  'google',
+  'anthropic',
+  'openai',
+  'xai',
+  'meta',
+  'mistral',
+  'deepseek',
+  'azure_openai',
+  'custom_openai',
+]);
+
 export function inferVendorFromModel(
   modelId?: string | null,
   provider?: ModelProvider | string | null,
 ): ModelProvider {
-  const p = (provider ?? '').toLowerCase();
-  if (p === 'google' || p === 'anthropic' || p === 'openai' || p === 'xai') {
+  const p = (provider ?? '').toLowerCase() as ModelProvider;
+  if (KNOWN_MODEL_PROVIDERS.has(p)) {
     return p;
   }
   const lower = (modelId ?? '').toLowerCase();
   if (lower.includes('claude') || lower.includes('opus') || lower.includes('sonnet') || lower.includes('haiku') || lower.includes('fable')) {
     return 'anthropic';
   }
-  if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3')) {
+  if (lower.includes('azure')) {
+    return 'azure_openai';
+  }
+  if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3') || lower.includes('o4')) {
     return 'openai';
   }
   if (lower.includes('grok')) {
     return 'xai';
+  }
+  if (lower.includes('llama') || lower.includes('meta')) {
+    return 'meta';
+  }
+  if (lower.includes('mistral') || lower.includes('codestral') || lower.includes('mixtral')) {
+    return 'mistral';
+  }
+  if (lower.includes('deepseek')) {
+    return 'deepseek';
   }
   return 'google';
 }
@@ -302,6 +427,11 @@ export function ModelVendorIcon({
     anthropic: { text: 'text-[#d97757]', bg: 'bg-[#fdf1ec]' },
     openai: { text: 'text-[#0a0c10]', bg: 'bg-[#f3f4f6]' },
     xai: { text: 'text-[#334155]', bg: 'bg-[#f1f5f9]' },
+    meta: { text: 'text-[#0082fb]', bg: 'bg-[#ebf4ff]' },
+    mistral: { text: 'text-[#ea580c]', bg: 'bg-[#fff3eb]' },
+    deepseek: { text: 'text-[#2563eb]', bg: 'bg-[#eff6ff]' },
+    azure_openai: { text: 'text-[#0078d4]', bg: 'bg-[#ebf5ff]' },
+    custom_openai: { text: 'text-[#475569]', bg: 'bg-[#f1f5f9]' },
   };
   const palette = colorMap[resolved];
 
@@ -312,6 +442,16 @@ export function ModelVendorIcon({
       <OpenAiIcon size={size} className={palette.text} />
     ) : resolved === 'xai' ? (
       <GrokIcon size={size} className={palette.text} />
+    ) : resolved === 'meta' ? (
+      <MetaIcon size={size} className={palette.text} />
+    ) : resolved === 'mistral' ? (
+      <MistralIcon size={size} className={palette.text} />
+    ) : resolved === 'deepseek' ? (
+      <DeepSeekIcon size={size} className={palette.text} />
+    ) : resolved === 'azure_openai' ? (
+      <AzureIcon size={size} className={palette.text} />
+    ) : resolved === 'custom_openai' ? (
+      <CustomEndpointIcon size={size} className={palette.text} />
     ) : (
       <GeminiIcon size={size} className={palette.text} />
     );

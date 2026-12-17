@@ -1,9 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
+  ModelCandidateTestCheck,
+  ModelCandidateTestResponse,
   ModelCatalogEntry,
+  ModelDeploymentBackend,
+  ModelEgressBoundary,
+  ModelLifecycleStatus,
   ModelLiveTestResponse,
+  ModelOnboardingReadinessResponse,
   ModelProvider,
   ModelTier,
+  ModelWireProtocol,
+  ProviderCredential,
   UserRole,
 } from '@agy/shared';
 import { computeCostBreakdown } from '@agy/shared';
@@ -12,23 +20,40 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  Cloud,
   Edit3,
+  Globe,
+  KeyRound,
+  Lock,
+  MinusCircle,
   Play,
   Plus,
   RefreshCw,
   Save,
   Shield,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   XCircle,
 } from 'lucide-react';
 import {
   ApiError,
-  createModel,
   deleteModel,
+  getHierarchy,
+  getModelOnboardingReadiness,
   getModels,
+  getProviderCredentials,
+  promoteModelLifecycle,
+  syncModelToGateway,
+  testCandidateModel,
   testModelLive,
   updateModel,
 } from '../api/client';
+import {
+  ModelOnboardingWizard,
+  type ModelWizardTeamOption,
+} from '../components/models/ModelOnboardingWizard';
+import { ProviderCredentialsTab } from '../components/models/ProviderCredentialsTab';
 import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
 import { ModelVendorIcon } from '../components/icons/BrandIcons';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
@@ -38,6 +63,7 @@ import {
   StatusTag,
 } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
+import { cn } from '../utils/cn';
 import {
   formatCurrency,
   formatLatency,
@@ -48,27 +74,120 @@ import {
 } from '../utils/format';
 
 type ProviderFilter = 'all' | ModelProvider;
+type ModelsSubTab = 'catalog' | 'credentials';
 
 const DEFAULT_TEST_PROMPT = 'Reply with OK and your model name in one short sentence.';
+
+const BASE_PROVIDER_FILTERS: ModelProvider[] = ['google', 'anthropic', 'openai', 'xai'];
+const EXTRA_PROVIDER_ORDER: ModelProvider[] = [
+  'meta',
+  'mistral',
+  'deepseek',
+  'azure_openai',
+  'custom_openai',
+];
 
 interface ModelsPageProps {
   userRole?: UserRole | null;
 }
 
+function resolveEgressBoundary(m: ModelCatalogEntry): ModelEgressBoundary {
+  if (m.egressBoundary) return m.egressBoundary;
+  if (
+    m.deploymentBackend === 'external_provider_key' ||
+    m.deploymentBackend === 'openai_compatible_custom'
+  ) {
+    return 'external_egress';
+  }
+  return 'in_perimeter_gcp';
+}
+
+function resolveLifecycleStatus(m: ModelCatalogEntry): ModelLifecycleStatus {
+  return m.lifecycleStatus ?? 'active';
+}
+
+function resolveWireProtocol(m: ModelCatalogEntry): ModelWireProtocol {
+  if (m.wireProtocol) return m.wireProtocol;
+  if (m.provider === 'google') return 'genai';
+  if (m.provider === 'anthropic') return 'anthropic';
+  return 'openai';
+}
+
+function resolveDeploymentBackend(m: ModelCatalogEntry): ModelDeploymentBackend {
+  return m.deploymentBackend ?? 'vertex_model_garden_maas';
+}
+
+function formatWireProtocolLabel(protocol: ModelWireProtocol | undefined): string {
+  switch (protocol) {
+    case 'genai':
+      return 'GenAI';
+    case 'anthropic':
+      return 'Anthropic';
+    case 'openai':
+      return 'OpenAI';
+    default:
+      return 'GenAI';
+  }
+}
+
+function formatBackendLabel(model: ModelCatalogEntry): string {
+  const backend = resolveDeploymentBackend(model);
+  switch (backend) {
+    case 'vertex_model_garden_maas':
+      return 'Vertex AI Model Garden';
+    case 'vertex_dedicated_endpoint':
+      return 'Vertex AI Dedicated Endpoint';
+    case 'external_provider_key':
+      return `External Provider · ${formatProviderLabel(model.provider)}`;
+    case 'openai_compatible_custom':
+      return 'Custom OpenAI-Compatible';
+  }
+}
+
+function renderCheckIcon(status: ModelCandidateTestCheck['status']) {
+  switch (status) {
+    case 'pass':
+      return <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-positive" strokeWidth={1.75} />;
+    case 'warn':
+      return (
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" strokeWidth={1.75} />
+      );
+    case 'fail':
+      return <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-status-blocked" strokeWidth={1.75} />;
+    case 'skipped':
+      return <MinusCircle className="mt-0.5 h-4 w-4 shrink-0 text-muted" strokeWidth={1.75} />;
+  }
+}
+
 export function ModelsPage({ userRole = null }: ModelsPageProps) {
   const canManageModels = !userRole || userRole === 'org_admin';
+  const canViewReadiness = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
+  const canViewCredentials = !userRole || userRole === 'org_admin';
+
   const { pushToast } = useToast();
+  const [activeSubTab, setActiveSubTab] = useState<ModelsSubTab>('catalog');
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
+  const [readiness, setReadiness] = useState<ModelOnboardingReadinessResponse | null>(null);
+  const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
+  const [allowManagedVaultApiKeys, setAllowManagedVaultApiKeys] = useState<boolean>(true);
+  const [wizardTeams, setWizardTeams] = useState<ModelWizardTeamOption[]>([]);
+
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>('all');
-  const [busyModelId, setBusyModelId] = useState<string | null>(null);
 
-  // Create / Edit drawer state
-  const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null);
-  const [editingModelId, setEditingModelId] = useState('');
+  const [busyModelId, setBusyModelId] = useState<string | null>(null);
+  const [syncingModelId, setSyncingModelId] = useState<string | null>(null);
+  const [syncingAllDrift, setSyncingAllDrift] = useState(false);
+  const [promotingModelId, setPromotingModelId] = useState<string | null>(null);
+
+  // Guided Model Onboarding Wizard modal state
+  const [wizardOpen, setWizardOpen] = useState(false);
+
+  // Focused Edit Pricing & Lifecycle drawer state (existing models only)
+  const [editingModel, setEditingModel] = useState<ModelCatalogEntry | null>(null);
   const [displayName, setDisplayName] = useState('');
-  const [provider, setProvider] = useState<ModelProvider>('anthropic');
   const [tier, setTier] = useState<ModelTier>('frontier');
   const [enabled, setEnabled] = useState(true);
   const [inputUsd, setInputUsd] = useState('2.00');
@@ -78,8 +197,23 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
   const [longThreshold, setLongThreshold] = useState('1000000');
   const [longMultiplier, setLongMultiplier] = useState('1.0');
   const [downgradeTarget, setDowngradeTarget] = useState('gemini-4-hydrogen');
+  const [markDeprecated, setMarkDeprecated] = useState(false);
+  const [deprecationNotice, setDeprecationNotice] = useState('');
+  const [replacementModelId, setReplacementModelId] = useState('');
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Draft Pre-Flight Promotion drawer state
+  const [promoteDraftTarget, setPromoteDraftTarget] = useState<ModelCatalogEntry | null>(null);
+  const [promoteNextStage, setPromoteNextStage] = useState<'active' | 'pilot'>('active');
+  const [promotePilotTeamIds, setPromotePilotTeamIds] = useState<string[]>([]);
+  const [promoteComplianceAck, setPromoteComplianceAck] = useState(false);
+  const [promoteTesting, setPromoteTesting] = useState(false);
+  const [promoteTestResult, setPromoteTestResult] = useState<ModelCandidateTestResponse | null>(
+    null,
+  );
+  const [promoteTestError, setPromoteTestError] = useState<string | null>(null);
+  const [promotingDraft, setPromotingDraft] = useState(false);
 
   // Live Model Test drawer state
   const [testingModel, setTestingModel] = useState<ModelCatalogEntry | null>(null);
@@ -99,47 +233,130 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
     message: string;
   } | null>(null);
 
-  const loadModels = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    setError(null);
-    try {
-      const list = await getModels();
-      setModels(list);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load model catalog');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadCatalogWorkspace = useCallback(
+    async (silent = false) => {
+      if (!silent) {
+        setLoading(true);
+      } else {
+        setRefreshing(true);
+      }
+      setError(null);
+      try {
+        const [modelsList, readinessRes, credRes, hierarchyRes] = await Promise.all([
+          getModels(),
+          canViewReadiness ? getModelOnboardingReadiness().catch(() => null) : Promise.resolve(null),
+          canViewCredentials ? getProviderCredentials().catch(() => null) : Promise.resolve(null),
+          canManageModels
+            ? getHierarchy({ includeUsers: false }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+
+        setModels(modelsList);
+        if (readinessRes) {
+          setReadiness(readinessRes);
+          setAllowManagedVaultApiKeys(readinessRes.allowManagedVaultApiKeys);
+        }
+        if (credRes) {
+          setCredentials(credRes.credentials);
+          setAllowManagedVaultApiKeys(credRes.allowManagedVaultApiKeys);
+        }
+        if (hierarchyRes) {
+          const flatTeams: ModelWizardTeamOption[] = [];
+          for (const org of hierarchyRes.organizations) {
+            for (const bu of org.businessUnits) {
+              for (const team of bu.teams) {
+                flatTeams.push({
+                  teamId: team.teamId,
+                  name: team.name,
+                  buId: bu.buId,
+                  buName: bu.name,
+                  active: team.active,
+                });
+              }
+            }
+          }
+          setWizardTeams(flatTeams);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to load model catalog');
+      } finally {
+        setLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [canManageModels, canViewCredentials, canViewReadiness],
+  );
 
   useEffect(() => {
-    void loadModels(false);
-  }, [loadModels]);
+    void loadCatalogWorkspace(false);
+  }, [loadCatalogWorkspace]);
 
-  function openCreateDrawer() {
-    if (!canManageModels) return;
-    setEditorMode('create');
-    setEditingModelId('');
-    setDisplayName('');
-    setProvider('anthropic');
-    setTier('frontier');
-    setEnabled(true);
-    setInputUsd('2.00');
-    setOutputUsd('10.00');
-    setCachedUsd('0.10');
-    setThinkingUsd('10.00');
-    setLongThreshold('1000000');
-    setLongMultiplier('1.0');
-    setDowngradeTarget('gemini-4-hydrogen');
-    setFormError(null);
-  }
+  const externalCredentials = useMemo(
+    () => credentials.filter((c) => c.storageMode !== 'gcp_adc_keyless'),
+    [credentials],
+  );
+
+  const availableProviderFilters = useMemo<ProviderFilter[]>(() => {
+    const present = new Set<ModelProvider>(models.map((m) => m.provider));
+    const extras = EXTRA_PROVIDER_ORDER.filter((p) => present.has(p));
+    for (const p of present) {
+      if (!BASE_PROVIDER_FILTERS.includes(p) && !extras.includes(p)) {
+        extras.push(p);
+      }
+    }
+    return ['all', ...BASE_PROVIDER_FILTERS, ...extras];
+  }, [models]);
+
+  useEffect(() => {
+    if (providerFilter !== 'all' && !availableProviderFilters.includes(providerFilter)) {
+      setProviderFilter('all');
+    }
+  }, [providerFilter, availableProviderFilters]);
+
+  const filteredModels = useMemo(() => {
+    if (providerFilter === 'all') return models;
+    return models.filter((m) => m.provider === providerFilter);
+  }, [models, providerFilter]);
+
+  const driftedActiveModels = useMemo(
+    () =>
+      models.filter(
+        (m) =>
+          (m.enabled || Boolean(m.litellmModelId)) &&
+          m.routeSyncStatus === 'drift_missing_in_gateway',
+      ),
+    [models],
+  );
+
+  const activeRoutedCount = useMemo(
+    () =>
+      models.filter(
+        (m) =>
+          m.enabled &&
+          (m.servedByGateway === true ||
+            m.routeSyncStatus === 'synced' ||
+            m.routeSyncStatus === 'config_yaml' ||
+            m.routeSyncStatus === 'offline' ||
+            m.servedByGateway === undefined),
+      ).length,
+    [models],
+  );
+
+  const inPerimeterVertexCount = useMemo(
+    () => models.filter((m) => resolveEgressBoundary(m) === 'in_perimeter_gcp').length,
+    [models],
+  );
+
+  const externalKeyModelCount = useMemo(
+    () => models.filter((m) => resolveEgressBoundary(m) === 'external_egress').length,
+    [models],
+  );
 
   function openEditDrawer(m: ModelCatalogEntry) {
     if (!canManageModels) return;
-    setEditorMode('edit');
-    setEditingModelId(m.modelId);
+    const lifecycle = resolveLifecycleStatus(m);
+    setEditingModel(m);
     setDisplayName(m.displayName);
-    setProvider(m.provider);
     setTier(m.tier);
     setEnabled(m.enabled);
     setInputUsd(String(m.inputUsdPer1m));
@@ -149,6 +366,9 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
     setLongThreshold(String(m.longContextThreshold));
     setLongMultiplier(String(m.longContextMultiplier));
     setDowngradeTarget(m.downgradeTargetModelId ?? '');
+    setMarkDeprecated(lifecycle === 'deprecated');
+    setDeprecationNotice(m.deprecationNotice ?? '');
+    setReplacementModelId(m.replacementModelId ?? '');
     setFormError(null);
   }
 
@@ -209,7 +429,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         description:
           'Synced live to Gateway Redis (agy:model:*) and regenerated MDM admin_settings.json.',
       });
-      await loadModels(true);
+      await loadCatalogWorkspace(true);
     } catch (err) {
       if (
         !force &&
@@ -230,6 +450,185 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
     }
   }
 
+  async function handleSyncRoute(m: ModelCatalogEntry) {
+    if (!canManageModels) return;
+    setSyncingModelId(m.modelId);
+    try {
+      await syncModelToGateway(m.modelId);
+      pushToast({
+        variant: 'success',
+        title: `Synced route for ${m.displayName}`,
+        description: `Registered '${m.modelId}' live in LiteLLM OSS Gateway (store_model_in_db) and Redis.`,
+      });
+      await loadCatalogWorkspace(true);
+    } catch (err) {
+      const isVaultKeyNeeded =
+        err instanceof ApiError && err.code === 'API_KEY_REQUIRED_FOR_SYNC';
+      pushToast({
+        variant: isVaultKeyNeeded ? 'warning' : 'error',
+        title: isVaultKeyNeeded ? 'Credential key required to re-register' : 'Route sync failed',
+        description: isVaultKeyNeeded
+          ? 'Encrypted Vault keys are never stored in Control Plane DB. Rotate or re-bind the credential under Provider Credentials.'
+          : err instanceof Error
+            ? err.message
+            : 'Unable to sync model route to LiteLLM Gateway',
+      });
+    } finally {
+      setSyncingModelId(null);
+    }
+  }
+
+  async function handleSyncAllDrifted() {
+    if (!canManageModels || driftedActiveModels.length === 0) return;
+    setSyncingAllDrift(true);
+    let syncedCount = 0;
+    let failedCount = 0;
+    let firstFailure: string | null = null;
+    for (const model of driftedActiveModels) {
+      try {
+        await syncModelToGateway(model.modelId);
+        syncedCount += 1;
+      } catch (err) {
+        failedCount += 1;
+        if (!firstFailure) {
+          firstFailure = err instanceof Error ? err.message : `Failed to sync ${model.modelId}`;
+        }
+      }
+    }
+    setSyncingAllDrift(false);
+    if (failedCount === 0) {
+      pushToast({
+        variant: 'success',
+        title: `Synced ${syncedCount} drifted route${syncedCount === 1 ? '' : 's'}`,
+        description: 'All drifted models are now registered live in LiteLLM OSS Gateway.',
+      });
+    } else {
+      pushToast({
+        variant: 'warning',
+        title: `Synced ${syncedCount}, ${failedCount} failed`,
+        description: firstFailure ?? 'Some drifted routes require credential re-binding.',
+      });
+    }
+    await loadCatalogWorkspace(true);
+  }
+
+  const runDraftPreFlight = useCallback(async (model: ModelCatalogEntry) => {
+    setPromoteTesting(true);
+    setPromoteTestError(null);
+    setPromoteTestResult(null);
+    try {
+      const res = await testCandidateModel({
+        modelId: model.modelId,
+        displayName: model.displayName,
+        provider: model.provider,
+        tier: model.tier,
+        deploymentBackend: resolveDeploymentBackend(model),
+        wireProtocol: resolveWireProtocol(model),
+        upstreamModelId: model.upstreamModelId ?? null,
+        vertexProject: model.vertexProject ?? null,
+        vertexLocation: model.vertexLocation ?? null,
+        vertexEndpointId: model.vertexEndpointId ?? null,
+        apiBase: model.apiBase ?? null,
+        credentialId: model.credentialId ?? null,
+        inputUsdPer1m: model.inputUsdPer1m,
+        outputUsdPer1m: model.outputUsdPer1m,
+        cachedInputUsdPer1m: model.cachedInputUsdPer1m,
+        thinkingOutputUsdPer1m: model.thinkingOutputUsdPer1m,
+        longContextThreshold: model.longContextThreshold,
+        longContextMultiplier: model.longContextMultiplier,
+        probePrompt: DEFAULT_TEST_PROMPT,
+      });
+      setPromoteTestResult(res);
+    } catch (err) {
+      setPromoteTestError(
+        err instanceof Error ? err.message : 'Pre-flight check failed for draft model',
+      );
+    } finally {
+      setPromoteTesting(false);
+    }
+  }, []);
+
+  async function handlePromoteModel(m: ModelCatalogEntry) {
+    if (!canManageModels) return;
+    const lifecycle = resolveLifecycleStatus(m);
+
+    // Draft models require a fresh Pre-Flight Verification token before promotion
+    if (lifecycle === 'draft') {
+      setPromoteDraftTarget(m);
+      setPromoteNextStage('active');
+      setPromotePilotTeamIds(
+        m.pilotTeamIds && m.pilotTeamIds.length > 0
+          ? m.pilotTeamIds
+          : wizardTeams.length > 0
+            ? [wizardTeams[0].teamId]
+            : [],
+      );
+      setPromoteComplianceAck(Boolean(m.complianceApprovedAt));
+      void runDraftPreFlight(m);
+      return;
+    }
+
+    // Pilot models can promote straight to Org-Wide GA
+    setPromotingModelId(m.modelId);
+    try {
+      await promoteModelLifecycle(m.modelId, { lifecycleStatus: 'active' });
+      pushToast({
+        variant: 'success',
+        title: `Promoted ${m.displayName} to GA`,
+        description:
+          'Model is now active org-wide (pilot team restriction cleared) and synced to Gateway Redis.',
+      });
+      await loadCatalogWorkspace(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Promotion failed',
+        description: err instanceof Error ? err.message : 'Unable to promote model lifecycle',
+      });
+    } finally {
+      setPromotingModelId(null);
+    }
+  }
+
+  async function handleConfirmDraftPromotion() {
+    if (!promoteDraftTarget || !promoteTestResult?.verificationToken) return;
+    const needsComplianceAck =
+      resolveEgressBoundary(promoteDraftTarget) === 'external_egress' &&
+      !promoteDraftTarget.complianceApprovedAt;
+    if (needsComplianceAck && !promoteComplianceAck) return;
+    if (promoteNextStage === 'pilot' && promotePilotTeamIds.length === 0) return;
+
+    setPromotingDraft(true);
+    try {
+      await promoteModelLifecycle(promoteDraftTarget.modelId, {
+        lifecycleStatus: promoteNextStage,
+        verificationToken: promoteTestResult.verificationToken,
+        ...(promoteNextStage === 'pilot' ? { pilotTeamIds: promotePilotTeamIds } : {}),
+        ...(needsComplianceAck ? { complianceAcknowledged: true } : {}),
+      });
+      pushToast({
+        variant: 'success',
+        title:
+          promoteNextStage === 'active'
+            ? `Promoted ${promoteDraftTarget.displayName} to GA`
+            : `Promoted ${promoteDraftTarget.displayName} to Pilot`,
+        description:
+          'Pre-flight verification passed; model registered live in LiteLLM Gateway and Redis.',
+      });
+      setPromoteDraftTarget(null);
+      setPromoteTestResult(null);
+      await loadCatalogWorkspace(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Draft promotion failed',
+        description: err instanceof Error ? err.message : 'Unable to promote draft model',
+      });
+    } finally {
+      setPromotingDraft(false);
+    }
+  }
+
   async function handleConfirmDelete() {
     if (!canManageModels || !deleteTarget) return;
     setDeleting(true);
@@ -241,7 +640,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         description: `Removed '${deleteTarget.modelId}' from Control Plane catalog and Gateway Redis.`,
       });
       setDeleteTarget(null);
-      await loadModels(true);
+      await loadCatalogWorkspace(true);
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -253,16 +652,26 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
     }
   }
 
-  async function handleSaveModel(e: React.FormEvent) {
+  async function handleSaveEditModel(e: React.FormEvent) {
     e.preventDefault();
+    if (!editingModel) return;
     setFormError(null);
     setSaving(true);
     try {
-      const payload = {
+      const currentLifecycle = resolveLifecycleStatus(editingModel);
+      const nextLifecycle: ModelLifecycleStatus =
+        currentLifecycle === 'draft' || currentLifecycle === 'pilot'
+          ? markDeprecated
+            ? 'deprecated'
+            : currentLifecycle
+          : markDeprecated
+            ? 'deprecated'
+            : 'active';
+
+      await updateModel(editingModel.modelId, {
         displayName: displayName.trim(),
-        provider,
         tier,
-        enabled,
+        enabled: currentLifecycle === 'draft' && !markDeprecated ? editingModel.enabled : enabled,
         inputUsdPer1m: Number(inputUsd),
         outputUsdPer1m: Number(outputUsd),
         cachedInputUsdPer1m: Number(cachedUsd),
@@ -270,43 +679,28 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         longContextThreshold: Math.round(Number(longThreshold) || 1_000_000),
         longContextMultiplier: Math.max(1, Number(longMultiplier) || 1),
         downgradeTargetModelId: downgradeTarget.trim() || null,
-      };
+        lifecycleStatus: nextLifecycle,
+        deprecationNotice: markDeprecated ? deprecationNotice.trim() || null : null,
+        replacementModelId: markDeprecated ? replacementModelId.trim() || null : null,
+      });
 
-      if (editorMode === 'create') {
-        await createModel({
-          modelId: editingModelId.trim(),
-          ...payload,
-        });
-        pushToast({
-          variant: 'success',
-          title: `Added ${payload.displayName}`,
-          description: 'Model synced live to Gateway Redis billing & MDM config.',
-        });
-      } else if (editorMode === 'edit') {
-        await updateModel(editingModelId, payload);
-        pushToast({
-          variant: 'success',
-          title: `Updated pricing for ${payload.displayName}`,
-          description: 'New micro-USD rates synced to Gateway Redis immediately.',
-        });
-      }
-      setEditorMode(null);
-      await loadModels(true);
+      pushToast({
+        variant: 'success',
+        title: `Updated ${displayName.trim() || editingModel.displayName}`,
+        description: 'Pricing, downgrade target, and lifecycle metadata synced live to Gateway Redis.',
+      });
+      setEditingModel(null);
+      await loadCatalogWorkspace(true);
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Failed to save model');
+      setFormError(err instanceof Error ? err.message : 'Failed to update model');
     } finally {
       setSaving(false);
     }
   }
 
-  const filteredModels = useMemo(() => {
-    if (providerFilter === 'all') return models;
-    return models.filter((m) => m.provider === providerFilter);
-  }, [models, providerFilter]);
-
   const sampleCost = useMemo(() => {
     return computeCostBreakdown({
-      modelId: editingModelId || 'preview',
+      modelId: editingModel?.modelId || 'preview',
       inputTokens: 100_000,
       cachedTokens: 50_000,
       outputTokens: 4_000,
@@ -320,404 +714,1000 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         longContextMultiplier: Math.max(1, Number(longMultiplier) || 1),
       },
     });
-  }, [editingModelId, inputUsd, outputUsd, cachedUsd, thinkingUsd, longThreshold, longMultiplier]);
+  }, [editingModel?.modelId, inputUsd, outputUsd, cachedUsd, thinkingUsd, longThreshold, longMultiplier]);
 
   if (loading && models.length === 0) return <LoadingLedger rows={7} />;
   if (error && models.length === 0) {
-    return <ErrorBanner message={error} onRetry={() => void loadModels(false)} />;
+    return <ErrorBanner message={error} onRetry={() => void loadCatalogWorkspace(false)} />;
   }
 
-  const firstPartyModels = models.filter((m) => m.provider === 'google');
-  const firstPartyEnabled = firstPartyModels.filter((m) => m.enabled).length;
-  const thirdPartyModels = models.filter((m) => m.provider !== 'google');
-  const thirdPartyEnabled = thirdPartyModels.filter((m) => m.enabled).length;
+  // Derive Column 3 Gateway Router & Pre-Flight readiness status
+  const failingOrWarnCheck = readiness?.checks.find(
+    (c) => c.status === 'fail' || c.status === 'warn',
+  );
+  const routerReadinessState: 'drift' | 'ready' | 'degraded' =
+    driftedActiveModels.length > 0
+      ? 'drift'
+      : readiness && readiness.overallStatus !== 'completed'
+        ? 'degraded'
+        : 'ready';
+
+  const draftPreFlightCompleted = Boolean(
+    promoteTestResult &&
+      promoteTestResult.preFlightStatus === 'completed' &&
+      Boolean(promoteTestResult.verificationToken),
+  );
+  const draftNeedsComplianceAck = Boolean(
+    promoteDraftTarget &&
+      resolveEgressBoundary(promoteDraftTarget) === 'external_egress' &&
+      !promoteDraftTarget.complianceApprovedAt,
+  );
+  const canConfirmDraftPromote = Boolean(
+    draftPreFlightCompleted &&
+      !promoteTesting &&
+      !promotingDraft &&
+      (!draftNeedsComplianceAck || promoteComplianceAck) &&
+      (promoteNextStage !== 'pilot' || promotePilotTeamIds.length > 0),
+  );
 
   return (
     <div className="space-y-5" data-testid="models-page">
-      {/* Executive Catalog Summary Strip */}
+      {/* Executive Readiness & Model Catalog Status Strip (3 calm columns) */}
       <section
-        aria-label="Model catalog summary"
-        className="ledger-surface grid grid-cols-1 divide-y divide-border md:grid-cols-3 md:divide-x md:divide-y-0"
+        aria-label="Model catalog and readiness summary"
+        data-testid="models-executive-readiness-strip"
+        className="ledger-surface grid grid-cols-1 divide-y divide-line md:grid-cols-3 md:divide-x md:divide-y-0"
       >
+        {/* Column 1: Model Catalog & Egress Split */}
         <div className="flex flex-col justify-between p-4">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              1P Gemini 4 Models
+            <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
+              Model Catalog &amp; Egress Split
             </span>
-            <StatusTag label="GOOGLE 1P" tone="healthy" mono />
+            <StatusTag
+              label={externalKeyModelCount > 0 ? 'HYBRID EGRESS' : 'IN-PERIMETER GCP'}
+              tone={externalKeyModelCount > 0 ? 'cobalt' : 'healthy'}
+              mono
+            />
           </div>
           <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-primary">
-              {firstPartyEnabled}
+            <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
+              {activeRoutedCount}
             </span>
-            <span className="font-mono-tabular text-xs text-ink-muted">
-              / {firstPartyModels.length} enabled
+            <span className="font-mono-tabular text-xs text-muted">
+              active routed / {models.length} catalog
             </span>
           </div>
-          <p className="mt-1.5 text-[11.5px] text-ink-muted">
-            Hydrogen, Neon, Carbon &amp; Argon native Vertex AI endpoints
+          <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-mid">
+            <span className="inline-flex items-center gap-1">
+              <Cloud className="h-3.5 w-3.5 text-positive" strokeWidth={1.75} />
+              <strong className="font-mono-tabular font-medium text-ink">
+                {inPerimeterVertexCount}
+              </strong>{' '}
+              In-Perimeter Vertex
+            </span>
+            <span className="text-border-strong">·</span>
+            <span className="inline-flex items-center gap-1">
+              <Globe
+                className={cn(
+                  'h-3.5 w-3.5',
+                  externalKeyModelCount > 0 ? 'text-status-alert' : 'text-muted',
+                )}
+                strokeWidth={1.75}
+              />
+              <strong className="font-mono-tabular font-medium text-ink">
+                {externalKeyModelCount}
+              </strong>{' '}
+              External Key
+            </span>
           </p>
         </div>
 
+        {/* Column 2: Provider Credential Vault */}
         <div className="flex flex-col justify-between p-4">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              3P Partner Models
+            <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
+              Provider Credential Vault
             </span>
-            <StatusTag label="MODEL GARDEN" tone="cobalt" mono />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink-primary">
-              {thirdPartyModels.length}
-            </span>
-            <span className="font-mono-tabular text-xs text-ink-muted">
-              available · {thirdPartyEnabled} enabled
-            </span>
-          </div>
-          <p className="mt-1.5 text-[11.5px] text-ink-muted">
-            Anthropic Claude 5.x, OpenAI GPT-6.x &amp; xAI Grok partner catalog
-          </p>
-        </div>
-
-        <div className="flex flex-col justify-between p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-ink-muted uppercase">
-              Gateway Enforcement Sync
-            </span>
-            <StatusTag label="SYNCED LIVE" tone="healthy" mono />
+            <StatusTag
+              label={allowManagedVaultApiKeys ? 'SM + VAULT' : 'SECRET MANAGER ONLY'}
+              tone={allowManagedVaultApiKeys ? 'cobalt' : 'healthy'}
+              mono
+            />
           </div>
           <div className="mt-2 flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-status-healthy" />
-            <span className="text-sm font-semibold text-ink-primary">
-              Synced live to Gateway Redis
+            <ShieldCheck className="h-4 w-4 shrink-0 text-positive" strokeWidth={1.75} />
+            <span className="text-sm font-semibold text-ink">GCP ADC (Keyless)</span>
+            <span className="text-border-strong">·</span>
+            <span className="font-mono-tabular text-xs font-medium text-mid">
+              {canViewCredentials
+                ? `${externalCredentials.length} external credential${externalCredentials.length === 1 ? '' : 's'}`
+                : 'Org Admin vault'}
             </span>
           </div>
-          <p className="mt-1.5 text-[11.5px] text-ink-muted">
-            Pricing, toggles &amp; 90% fallback targets propagate via{' '}
-            <code className="font-mono-tabular text-ink-secondary">agy:model:*</code> (15s TTL)
+          <div className="mt-1.5 flex items-center justify-between gap-2 text-[11.5px] text-muted">
+            <span className="truncate">
+              Zero plaintext keys in Control Plane DB
+            </span>
+            {activeSubTab === 'catalog' ? (
+              <button
+                type="button"
+                id="btn-quick-switch-credentials"
+                data-testid="btn-quick-switch-credentials"
+                onClick={() => setActiveSubTab('credentials')}
+                className="inline-flex shrink-0 items-center gap-1 font-medium text-plot hover:text-blue-5"
+              >
+                Provider Credentials
+                <ArrowRight className="h-3 w-3" strokeWidth={2} />
+              </button>
+            ) : (
+              <span className="font-mono-tabular text-[11px] font-medium text-plot">
+                Viewing vault
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Column 3: Gateway Router & Pre-Flight Status */}
+        <div className="flex flex-col justify-between p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
+              Gateway Router &amp; Pre-Flight Status
+            </span>
+            {routerReadinessState === 'drift' ? (
+              <StatusTag label="DRIFT DETECTED" tone="alert" mono />
+            ) : routerReadinessState === 'degraded' ? (
+              <StatusTag
+                label={readiness?.overallStatus === 'blocked' ? 'DEGRADED · BLOCKED' : 'DEGRADED'}
+                tone={readiness?.overallStatus === 'blocked' ? 'blocked' : 'alert'}
+                mono
+              />
+            ) : (
+              <StatusTag label="READY" tone="healthy" mono />
+            )}
+          </div>
+
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              {routerReadinessState === 'drift' ? (
+                <AlertTriangle className="h-4 w-4 shrink-0 text-status-alert" strokeWidth={1.75} />
+              ) : routerReadinessState === 'degraded' ? (
+                <ShieldAlert className="h-4 w-4 shrink-0 text-status-alert" strokeWidth={1.75} />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-positive" strokeWidth={1.75} />
+              )}
+              <span className="truncate text-sm font-semibold text-ink">
+                {routerReadinessState === 'drift'
+                  ? `${driftedActiveModels.length} route${driftedActiveModels.length === 1 ? '' : 's'} missing in Gateway`
+                  : routerReadinessState === 'degraded'
+                    ? failingOrWarnCheck?.label ?? 'Pre-flight check degraded'
+                    : readiness?.gatewayStoreModelInDb
+                      ? 'Dynamic DB Routing Ready'
+                      : 'Synced live to Gateway Redis'}
+              </span>
+            </div>
+
+            {routerReadinessState === 'drift' && canManageModels ? (
+              <button
+                type="button"
+                id="btn-sync-all-drifted"
+                data-testid="btn-sync-all-drifted"
+                disabled={syncingAllDrift}
+                onClick={() => void handleSyncAllDrifted()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-status-alert-border bg-status-alert-bg/60 px-2 py-0.5 text-[11px] font-semibold text-status-alert transition-colors hover:bg-status-alert-bg disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={cn('h-3 w-3', syncingAllDrift && 'animate-spin')}
+                  strokeWidth={2}
+                />
+                {syncingAllDrift ? 'Syncing…' : 'Sync Drift'}
+              </button>
+            ) : null}
+          </div>
+
+          <p className="mt-1.5 truncate text-[11.5px] text-muted">
+            {routerReadinessState === 'drift'
+              ? 'Use Sync Route on drifted rows (or Sync Drift above) to re-register without redeploy.'
+              : routerReadinessState === 'degraded'
+                ? failingOrWarnCheck?.detail ??
+                  'One or more gateway or ADC readiness checks reported a warning.'
+                : readiness
+                  ? `Model Armor: ${readiness.activeModelArmorMode} · Redis agy:model:* (15s TTL)`
+                  : 'Pricing, toggles & 90% fallbacks propagate via agy:model:* (15s TTL)'}
           </p>
         </div>
       </section>
 
-      {/* Filter & Action Toolbar */}
+      {/* Clean 2-Tab Sub-Switcher: Model Catalog | Provider Credentials */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div
-          role="group"
-          aria-label="Filter by provider"
-          className="inline-flex flex-wrap rounded-lg border border-border bg-surface-subtle p-0.5"
+          role="tablist"
+          aria-label="Models workspace views"
+          className="inline-flex rounded-lg border border-line bg-well/80 p-0.5 text-[12.5px]"
         >
-          {(['all', 'google', 'anthropic', 'openai', 'xai'] as ProviderFilter[]).map((p) => (
-            <button
-              key={p}
-              type="button"
-              id={`models-filter-${p}`}
-              onClick={() => setProviderFilter(p)}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
-                providerFilter === p
-                  ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                  : 'text-ink-secondary hover:text-ink-primary'
-              }`}
-            >
-              {p === 'all' ? `All Providers (${models.length})` : formatProviderLabel(p)}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex items-center gap-2">
-          {!canManageModels ? (
-            <span data-testid="models-readonly-notice">
-              <StatusTag label="Read-only · Org Admin required to edit" tone="neutral" />
-            </span>
-          ) : null}
           <button
             type="button"
-            id="models-refresh-btn"
-            onClick={() => void loadModels(true)}
-            className="ledger-btn-secondary"
+            id="models-subtab-catalog"
+            data-testid="models-subtab-catalog"
+            role="tab"
+            aria-selected={activeSubTab === 'catalog'}
+            onClick={() => setActiveSubTab('catalog')}
+            className={cn(
+              'inline-flex items-center gap-2 rounded-md px-3 py-1.5 font-medium transition-colors',
+              activeSubTab === 'catalog'
+                ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                : 'text-mid hover:text-ink',
+            )}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Refresh
+            <span>Model Catalog</span>
+            <span
+              className={cn(
+                'rounded-full px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold',
+                activeSubTab === 'catalog' ? 'bg-well text-ink' : 'bg-card/70 text-muted',
+              )}
+            >
+              {models.length}
+            </span>
           </button>
-          {canManageModels ? (
+
+          <button
+            type="button"
+            id="models-subtab-credentials"
+            data-testid="models-subtab-credentials"
+            role="tab"
+            aria-selected={activeSubTab === 'credentials'}
+            onClick={() => setActiveSubTab('credentials')}
+            className={cn(
+              'inline-flex items-center gap-2 rounded-md px-3 py-1.5 font-medium transition-colors',
+              activeSubTab === 'credentials'
+                ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                : 'text-mid hover:text-ink',
+            )}
+          >
+            <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <span>Provider Credentials</span>
+            <span
+              className={cn(
+                'rounded-full px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold',
+                activeSubTab === 'credentials' ? 'bg-well text-ink' : 'bg-card/70 text-muted',
+              )}
+            >
+              {canViewCredentials ? externalCredentials.length : '—'}
+            </span>
+          </button>
+        </div>
+
+        {activeSubTab === 'catalog' ? (
+          <div className="flex items-center gap-2">
+            {!canManageModels ? (
+              <span data-testid="models-readonly-notice">
+                <StatusTag label="Read-only · Org Admin required to edit" tone="neutral" />
+              </span>
+            ) : null}
             <button
               type="button"
-              id="btn-add-model"
-              data-testid="btn-add-model"
-              onClick={openCreateDrawer}
-              className="ledger-btn-primary"
+              id="models-refresh-btn"
+              onClick={() => void loadCatalogWorkspace(true)}
+              disabled={refreshing}
+              className="ledger-btn-secondary"
             >
-              <Plus className="h-3.5 w-3.5" />
-              Add Model
+              <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+              Refresh
             </button>
-          ) : null}
-        </div>
+            {canManageModels ? (
+              <button
+                type="button"
+                id="btn-onboard-model"
+                data-testid="btn-onboard-model"
+                onClick={() => setWizardOpen(true)}
+                className="ledger-btn-primary"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Onboard Model
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
-      {/* Downgrade Target Conflict Guard Banner */}
-      {forceDisableConflict ? (
-        <section
-          role="alertdialog"
-          aria-label="Downgrade target in use"
-          data-testid="downgrade-target-conflict-banner"
-          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-status-alert-border bg-status-alert-bg/60 p-4"
-        >
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" />
-            <div className="text-xs">
-              <p className="font-semibold text-status-alert">
-                {forceDisableConflict.model.displayName} is an active 90% auto-downgrade target
+      {/* TAB 2: PROVIDER CREDENTIALS */}
+      {activeSubTab === 'credentials' ? (
+        canViewCredentials ? (
+          <ProviderCredentialsTab
+            canManageCredentials={canManageModels}
+            credentials={credentials}
+            allowManagedVaultApiKeys={allowManagedVaultApiKeys}
+            gcpProjectId={readiness?.defaultGcpProjectId ?? null}
+            onCredentialsChanged={() => loadCatalogWorkspace(true)}
+          />
+        ) : (
+          <section
+            data-testid="credentials-restricted-notice"
+            className="ledger-surface flex items-start gap-3 p-5 text-xs"
+          >
+            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-muted" strokeWidth={1.75} />
+            <div>
+              <p className="font-semibold text-ink">Org Admin role required</p>
+              <p className="mt-1 leading-relaxed text-mid">
+                Provider Credential Vault metadata, GCP Secret Manager references (
+                <code className="font-mono-tabular">agy-ext-*</code>), and key rotations are
+                restricted to Organization Administrators.
               </p>
-              <p className="mt-0.5 text-ink-secondary">{forceDisableConflict.message}</p>
+            </div>
+          </section>
+        )
+      ) : (
+        /* TAB 1: MODEL CATALOG */
+        <div className="space-y-4">
+          {/* Dynamic Provider Filter Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="group"
+              aria-label="Filter by provider"
+              className="inline-flex flex-wrap rounded-lg border border-line bg-well/70 p-0.5"
+            >
+              {availableProviderFilters.map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  id={`models-filter-${p}`}
+                  onClick={() => setProviderFilter(p)}
+                  className={cn(
+                    'rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                    providerFilter === p
+                      ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                      : 'text-mid hover:text-ink',
+                  )}
+                >
+                  {p === 'all' ? `All Providers (${models.length})` : formatProviderLabel(p)}
+                </button>
+              ))}
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setForceDisableConflict(null)}
-              className="ledger-btn-secondary text-xs"
-            >
-              Keep Enabled
-            </button>
-            <button
-              type="button"
-              disabled={busyModelId === forceDisableConflict.model.modelId}
-              onClick={() => void handleToggleEnabled(forceDisableConflict.model, true)}
-              className="ledger-btn-danger text-xs"
-            >
-              Force Disable Anyway
-            </button>
-          </div>
-        </section>
-      ) : null}
 
-      {/* Inline Safe Delete Confirmation Banner */}
-      {deleteTarget ? (
-        <section
-          role="alertdialog"
-          aria-label="Confirm model deletion"
-          data-testid="delete-model-confirm-banner"
-          className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-status-blocked-border bg-status-blocked-bg/55 p-4"
-        >
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-blocked" />
-            <div className="text-xs">
-              <p className="font-semibold text-status-blocked">
-                Delete {deleteTarget.displayName} (
-                <code className="font-mono-tabular">{deleteTarget.modelId}</code>)?
-              </p>
-              <p className="mt-0.5 text-ink-secondary">
-                Removes this endpoint from the Control Plane catalog, deletes its live Gateway Redis
-                hash, and excludes it from generated MDM configurations.
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
+          {/* Downgrade Target Conflict Guard Banner */}
+          {forceDisableConflict ? (
+            <section
+              role="alertdialog"
+              aria-label="Downgrade target in use"
+              data-testid="downgrade-target-conflict-banner"
+              className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-status-alert-border bg-status-alert-bg/60 p-4"
+            >
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" />
+                <div className="text-xs">
+                  <p className="font-semibold text-status-alert">
+                    {forceDisableConflict.model.displayName} is an active 90% auto-downgrade target
+                  </p>
+                  <p className="mt-0.5 text-mid">{forceDisableConflict.message}</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setForceDisableConflict(null)}
+                  className="ledger-btn-secondary text-xs"
+                >
+                  Keep Enabled
+                </button>
+                <button
+                  type="button"
+                  disabled={busyModelId === forceDisableConflict.model.modelId}
+                  onClick={() => void handleToggleEnabled(forceDisableConflict.model, true)}
+                  className="ledger-btn-danger text-xs"
+                >
+                  Force Disable Anyway
+                </button>
+              </div>
+            </section>
+          ) : null}
+
+          {/* Inline Safe Delete Confirmation Banner */}
+          {deleteTarget ? (
+            <section
+              role="alertdialog"
+              aria-label="Confirm model deletion"
+              data-testid="delete-model-confirm-banner"
+              className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-status-blocked-border bg-status-blocked-bg/55 p-4"
+            >
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-blocked" />
+                <div className="text-xs">
+                  <p className="font-semibold text-status-blocked">
+                    Delete {deleteTarget.displayName} (
+                    <code className="font-mono-tabular">{deleteTarget.modelId}</code>)?
+                  </p>
+                  <p className="mt-0.5 text-mid">
+                    Removes this endpoint from the Control Plane catalog, unregisters its LiteLLM DB
+                    route (if dynamically managed), deletes its live Gateway Redis hash, and
+                    excludes it from generated MDM configurations.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  id="btn-cancel-delete-model"
+                  disabled={deleting}
+                  onClick={() => setDeleteTarget(null)}
+                  className="ledger-btn-secondary text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  id="btn-confirm-delete-model"
+                  data-testid="btn-confirm-delete-model"
+                  disabled={deleting}
+                  onClick={() => void handleConfirmDelete()}
+                  className="ledger-btn-danger text-xs"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {deleting ? 'Deleting…' : 'Confirm Delete'}
+                </button>
+              </div>
+            </section>
+          ) : null}
+
+          {/* Pricing & Routing Ledger Table */}
+          <section className="ledger-surface overflow-hidden">
+            {filteredModels.length === 0 ? (
+              <EmptyState
+                title="No models for selected provider"
+                description="Onboard a Vertex AI Model Garden endpoint or external provider model, or switch the provider filter."
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[1060px] border-collapse text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th className="ledger-th">Model &amp; Routing Status</th>
+                      <th className="ledger-th">Provider / Boundary</th>
+                      <th className="ledger-th text-center">Enabled</th>
+                      <th className="ledger-th text-right">Input / 1M</th>
+                      <th className="ledger-th text-right">Output / 1M</th>
+                      <th className="ledger-th text-right">Cached / 1M</th>
+                      <th className="ledger-th text-right">Long Ctx</th>
+                      <th className="ledger-th">90% Downgrade</th>
+                      {canManageModels ? (
+                        <th className="ledger-th text-right">Actions</th>
+                      ) : null}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {filteredModels.map((m) => {
+                      const lifecycle = resolveLifecycleStatus(m);
+                      const egress = resolveEgressBoundary(m);
+                      const isRouted =
+                        m.routeSyncStatus === 'synced' ||
+                        m.routeSyncStatus === 'config_yaml' ||
+                        m.servedByGateway === true;
+                      const isMissingInGateway =
+                        lifecycle !== 'draft' &&
+                        (m.routeSyncStatus === 'drift_missing_in_gateway' ||
+                          m.servedByGateway === false);
+                      const isTrueDrift = isMissingInGateway && (m.enabled || Boolean(m.litellmModelId));
+                      const canPromote =
+                        canManageModels && (lifecycle === 'draft' || lifecycle === 'pilot');
+
+                      return (
+                        <tr
+                          key={m.modelId}
+                          data-testid={`model-row-${m.modelId}`}
+                          className={cn(
+                            'transition-colors hover:bg-surface-hover',
+                            !m.enabled && 'opacity-70',
+                          )}
+                        >
+                          <td className="px-3.5 py-3">
+                            <div className="flex items-start gap-2.5">
+                              <div className="mt-0.5">
+                                <ModelVendorIcon
+                                  modelId={m.modelId}
+                                  provider={m.provider}
+                                  size={15}
+                                  withChip
+                                />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <p className="font-semibold text-ink">{m.displayName}</p>
+
+                                  {/* Lifecycle Status Tag */}
+                                  {lifecycle === 'pilot' ? (
+                                    <span
+                                      title={
+                                        m.pilotTeamIds && m.pilotTeamIds.length > 0
+                                          ? `Pilot restricted to ${m.pilotTeamIds.length} team(s)`
+                                          : 'Pilot rollout stage'
+                                      }
+                                    >
+                                      <StatusTag label="PILOT" tone="cobalt" mono />
+                                    </span>
+                                  ) : lifecycle === 'draft' ? (
+                                    <StatusTag label="DRAFT" tone="neutral" mono />
+                                  ) : lifecycle === 'deprecated' ? (
+                                    <span
+                                      title={
+                                        m.deprecationNotice ||
+                                        (m.replacementModelId
+                                          ? `Replacement: ${m.replacementModelId}`
+                                          : 'Deprecated model')
+                                      }
+                                    >
+                                      <StatusTag label="DEPRECATED" tone="alert" mono />
+                                    </span>
+                                  ) : null}
+
+                                  {/* Routing Sync Status Tag */}
+                                  {isRouted ? (
+                                    <span
+                                      title={
+                                        m.routeSyncStatus === 'synced'
+                                          ? 'Registered live in LiteLLM DB (store_model_in_db)'
+                                          : 'Served via baseline LiteLLM config.yaml'
+                                      }
+                                    >
+                                      <StatusTag label="ROUTED" tone="healthy" mono />
+                                    </span>
+                                  ) : isTrueDrift ? (
+                                    <span
+                                      title="Enabled or dynamically registered in Control Plane, but missing from live LiteLLM /v1/models. Click Sync Route to re-register without redeploying."
+                                    >
+                                      <StatusTag label="DRIFT — SYNC" tone="alert" mono />
+                                    </span>
+                                  ) : isMissingInGateway ? (
+                                    <span
+                                      title="Not registered in LiteLLM /v1/models yet. Click Sync Route to publish dynamically."
+                                    >
+                                      <StatusTag label="NOT ROUTED" tone="neutral" mono />
+                                    </span>
+                                  ) : null}
+
+                                  {/* 1-Click Sync Route Button on Drifted / Unrouted Models */}
+                                  {canManageModels && isMissingInGateway ? (
+                                    <button
+                                      type="button"
+                                      id={`sync-model-${m.modelId}`}
+                                      data-testid={`sync-model-${m.modelId}`}
+                                      disabled={syncingModelId === m.modelId}
+                                      onClick={() => void handleSyncRoute(m)}
+                                      className={cn(
+                                        'inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-semibold transition-colors disabled:opacity-50',
+                                        isTrueDrift
+                                          ? 'border-status-alert-border bg-status-alert-bg/60 text-status-alert hover:bg-status-alert-bg'
+                                          : 'border-line bg-card text-mid hover:border-border-strong hover:text-ink',
+                                      )}
+                                    >
+                                      <RefreshCw
+                                        className={cn(
+                                          'h-2.5 w-2.5',
+                                          syncingModelId === m.modelId && 'animate-spin',
+                                        )}
+                                        strokeWidth={2}
+                                      />
+                                      {syncingModelId === m.modelId ? 'Syncing…' : 'Sync Route'}
+                                    </button>
+                                  ) : null}
+                                </div>
+
+                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono-tabular text-[11px] text-muted">
+                                  <span>{m.modelId}</span>
+                                  {m.deprecationNotice ? (
+                                    <span className="truncate text-status-alert">
+                                      · {m.deprecationNotice}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+
+                          <td className="px-3.5 py-3 whitespace-nowrap">
+                            <div className="space-y-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-medium text-ink">
+                                  {formatProviderLabel(m.provider)}
+                                </span>
+                                <span className="text-border-strong">·</span>
+                                <span className="text-muted">{formatTierLabel(m.tier)}</span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                {egress === 'external_egress' ? (
+                                  <span
+                                    title="External provider API key — inference traffic exits GCP VPC perimeter"
+                                    className="inline-flex items-center gap-1 rounded border border-status-alert-border bg-status-alert-bg/45 px-1.5 py-0.5 text-[10.5px] font-medium text-status-alert"
+                                  >
+                                    <KeyRound className="h-2.5 w-2.5" strokeWidth={2} />
+                                    External Key
+                                  </span>
+                                ) : (
+                                  <span
+                                    title="In-perimeter GCP Vertex AI keyless ADC authentication"
+                                    className="inline-flex items-center gap-1 rounded border border-line bg-paper px-1.5 py-0.5 text-[10.5px] font-medium text-mid"
+                                  >
+                                    <Cloud className="h-2.5 w-2.5 text-positive" strokeWidth={2} />
+                                    Vertex ADC
+                                  </span>
+                                )}
+                                <span className="font-mono-tabular text-[10.5px] text-muted">
+                                  {formatWireProtocolLabel(m.wireProtocol)}
+                                </span>
+                              </div>
+                            </div>
+                          </td>
+
+                          <td className="px-3.5 py-3 text-center">
+                            {canManageModels ? (
+                              <button
+                                type="button"
+                                id={`toggle-model-${m.modelId}`}
+                                data-testid={`toggle-model-${m.modelId}`}
+                                role="switch"
+                                aria-checked={m.enabled}
+                                disabled={busyModelId === m.modelId || lifecycle === 'draft'}
+                                title={
+                                  lifecycle === 'draft'
+                                    ? 'Draft models require Pre-Flight Verification via Promote to GA before enabling'
+                                    : undefined
+                                }
+                                onClick={() => void handleToggleEnabled(m)}
+                                className={cn(
+                                  'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-45',
+                                  m.enabled
+                                    ? 'border-plot bg-plot'
+                                    : 'border-border-strong bg-well',
+                                )}
+                              >
+                                <span
+                                  className={cn(
+                                    'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                                    m.enabled ? 'translate-x-4.5' : 'translate-x-0.5',
+                                  )}
+                                />
+                              </button>
+                            ) : (
+                              <StatusTag
+                                label={m.enabled ? 'Enabled' : 'Disabled'}
+                                tone={m.enabled ? 'healthy' : 'neutral'}
+                              />
+                            )}
+                          </td>
+
+                          <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink whitespace-nowrap">
+                            {formatModelRate(m.inputUsdPer1m)}
+                          </td>
+                          <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink whitespace-nowrap">
+                            {formatModelRate(m.outputUsdPer1m)}
+                          </td>
+                          <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-positive whitespace-nowrap">
+                            {formatModelRate(m.cachedInputUsdPer1m)}
+                          </td>
+                          <td className="px-3.5 py-3 text-right font-mono-tabular text-mid whitespace-nowrap">
+                            {m.longContextMultiplier > 1
+                              ? `>${Math.round(m.longContextThreshold / 1000)}K ×${m.longContextMultiplier.toFixed(1)}`
+                              : m.longContextThreshold >= 1_000_000
+                                ? '1M · 1.0×'
+                                : '1.0×'}
+                          </td>
+                          <td className="px-3.5 py-3 font-mono-tabular text-[11.5px] whitespace-nowrap">
+                            {m.downgradeTargetModelId ? (
+                              <span className="inline-flex items-center gap-1 text-status-downgraded">
+                                <ArrowRight className="h-3 w-3 shrink-0" />
+                                {m.downgradeTargetModelId}
+                              </span>
+                            ) : (
+                              <span className="text-muted">Economy floor</span>
+                            )}
+                          </td>
+
+                          {canManageModels ? (
+                            <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {canPromote ? (
+                                  <button
+                                    type="button"
+                                    id={`promote-model-${m.modelId}`}
+                                    data-testid={`promote-model-${m.modelId}`}
+                                    disabled={promotingModelId === m.modelId}
+                                    onClick={() => void handlePromoteModel(m)}
+                                    className="ledger-btn-secondary h-7 border-accent-border bg-accent-subtle/50 px-2.5 py-0 text-[11.5px] text-plot hover:bg-accent-subtle"
+                                  >
+                                    <ShieldCheck className="h-3 w-3" strokeWidth={1.75} />
+                                    {promotingModelId === m.modelId
+                                      ? 'Promoting…'
+                                      : 'Promote to GA'}
+                                  </button>
+                                ) : null}
+
+                                <button
+                                  type="button"
+                                  id={`test-model-${m.modelId}`}
+                                  data-testid={`test-model-${m.modelId}`}
+                                  disabled={!m.enabled}
+                                  title={
+                                    m.enabled
+                                      ? `Run live gateway probe for ${m.displayName} (${formatWireProtocolLabel(m.wireProtocol)})`
+                                      : 'Enable model to run a live probe'
+                                  }
+                                  onClick={() => openLiveTestDrawer(m)}
+                                  className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-plot"
+                                >
+                                  <Play className="h-3 w-3" />
+                                  Test Live
+                                </button>
+
+                                <button
+                                  type="button"
+                                  id={`edit-model-${m.modelId}`}
+                                  data-testid={`edit-model-${m.modelId}`}
+                                  onClick={() => openEditDrawer(m)}
+                                  className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
+                                >
+                                  <Edit3 className="h-3 w-3" />
+                                  Edit
+                                </button>
+
+                                <button
+                                  type="button"
+                                  id={`delete-model-${m.modelId}`}
+                                  data-testid={`delete-model-${m.modelId}`}
+                                  aria-label={`Delete ${m.displayName}`}
+                                  title={`Delete ${m.displayName}`}
+                                  onClick={() => setDeleteTarget(m)}
+                                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-line bg-card text-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </td>
+                          ) : null}
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* Guided Enterprise Model Onboarding Wizard */}
+      <ModelOnboardingWizard
+        open={wizardOpen}
+        onClose={() => setWizardOpen(false)}
+        existingModels={models}
+        teams={wizardTeams}
+        onCreated={async () => {
+          setWizardOpen(false);
+          await loadCatalogWorkspace(true);
+        }}
+      />
+
+      {/* Draft Model Pre-Flight Verification & Promotion Drawer */}
+      <SlideOverDrawer
+        open={promoteDraftTarget !== null}
+        onClose={() => {
+          if (!promotingDraft) {
+            setPromoteDraftTarget(null);
+            setPromoteTestResult(null);
+            setPromoteTestError(null);
+          }
+        }}
+        title={
+          promoteDraftTarget
+            ? `Verify & Promote — ${promoteDraftTarget.displayName}`
+            : 'Verify & Promote Model'
+        }
+        subtitle="Draft models must pass live Pre-Flight Verification before routing live traffic."
+        widthClass="max-w-xl"
+        testId="model-promote-draft-drawer"
+        footer={
+          <>
             <button
               type="button"
-              id="btn-cancel-delete-model"
-              disabled={deleting}
-              onClick={() => setDeleteTarget(null)}
-              className="ledger-btn-secondary text-xs"
+              disabled={promotingDraft}
+              onClick={() => {
+                setPromoteDraftTarget(null);
+                setPromoteTestResult(null);
+                setPromoteTestError(null);
+              }}
+              className="ledger-btn-secondary"
             >
               Cancel
             </button>
             <button
               type="button"
-              id="btn-confirm-delete-model"
-              data-testid="btn-confirm-delete-model"
-              disabled={deleting}
-              onClick={() => void handleConfirmDelete()}
-              className="ledger-btn-danger text-xs"
+              id="btn-confirm-promote-draft"
+              data-testid="btn-confirm-promote-draft"
+              disabled={!canConfirmDraftPromote}
+              onClick={() => void handleConfirmDraftPromotion()}
+              className="ledger-btn-primary"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              {deleting ? 'Deleting…' : 'Confirm Delete'}
+              <ShieldCheck className="h-3.5 w-3.5" strokeWidth={1.75} />
+              {promotingDraft
+                ? 'Promoting…'
+                : promoteNextStage === 'active'
+                  ? 'Promote to GA'
+                  : 'Promote to Pilot'}
             </button>
-          </div>
-        </section>
-      ) : null}
+          </>
+        }
+      >
+        {promoteDraftTarget ? (
+          <div className="space-y-5">
+            {/* Target Stage Selector */}
+            <div className="space-y-2">
+              <span className="ledger-label">Target Rollout Stage</span>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <button
+                  type="button"
+                  onClick={() => setPromoteNextStage('active')}
+                  className={cn(
+                    'rounded-lg border p-3 text-left transition-colors',
+                    promoteNextStage === 'active'
+                      ? 'border-plot bg-accent-subtle/60'
+                      : 'border-line bg-card hover:bg-surface-hover',
+                  )}
+                >
+                  <p className="text-xs font-semibold text-ink">Active (Org-Wide GA)</p>
+                  <p className="mt-0.5 text-[11px] text-mid">
+                    Enable for all org scopes and register live in LiteLLM Gateway.
+                  </p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPromoteNextStage('pilot')}
+                  className={cn(
+                    'rounded-lg border p-3 text-left transition-colors',
+                    promoteNextStage === 'pilot'
+                      ? 'border-plot bg-accent-subtle/60'
+                      : 'border-line bg-card hover:bg-surface-hover',
+                  )}
+                >
+                  <p className="text-xs font-semibold text-ink">Pilot (Selected Teams)</p>
+                  <p className="mt-0.5 text-[11px] text-mid">
+                    Scope access to specific pilot team allowlists before org-wide GA.
+                  </p>
+                </button>
+              </div>
+            </div>
 
-      {/* Pricing Ledger Table */}
-      <section className="ledger-surface overflow-hidden">
-        {filteredModels.length === 0 ? (
-          <EmptyState
-            title="No models for selected provider"
-            description="Add a new Vertex AI Model Garden endpoint or switch the provider filter."
-          />
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[980px] border-collapse text-left text-xs">
-              <thead>
-                <tr>
-                  <th className="ledger-th">Model</th>
-                  <th className="ledger-th">Provider / Tier</th>
-                  <th className="ledger-th text-center">Enabled</th>
-                  <th className="ledger-th text-right">Input / 1M</th>
-                  <th className="ledger-th text-right">Output / 1M</th>
-                  <th className="ledger-th text-right">Cached / 1M</th>
-                  <th className="ledger-th text-right">Long Ctx</th>
-                  <th className="ledger-th">90% Downgrade</th>
-                  {canManageModels ? (
-                    <th className="ledger-th text-right">Actions</th>
-                  ) : null}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {filteredModels.map((m) => (
-                  <tr
-                    key={m.modelId}
-                    data-testid={`model-row-${m.modelId}`}
-                    className={`transition-colors hover:bg-surface-hover ${
-                      !m.enabled ? 'opacity-65' : ''
-                    }`}
-                  >
-                    <td className="px-3.5 py-3">
-                      <div className="flex items-center gap-2.5">
-                        <ModelVendorIcon modelId={m.modelId} provider={m.provider} size={15} withChip />
-                        <div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <p className="font-semibold text-ink-primary">{m.displayName}</p>
-                            {m.servedByGateway === true ? (
-                              <StatusTag label="ROUTED" tone="healthy" mono />
-                            ) : m.servedByGateway === false ? (
-                              <span
-                                title="Not currently exposed by LiteLLM /v1/models — uncomment its entry in gateway/config.yaml and redeploy the gateway before enabling."
-                              >
-                                <StatusTag label="NEEDS GATEWAY ROUTE" tone="alert" mono />
-                              </span>
-                            ) : null}
-                          </div>
-                          <p className="font-mono-tabular text-[11px] text-ink-muted">{m.modelId}</p>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-3.5 py-3 whitespace-nowrap">
-                      <div className="flex items-center gap-1.5">
-                        <StatusTag
-                          label={m.provider === 'google' ? '1P' : '3P'}
-                          tone={m.provider === 'google' ? 'healthy' : 'cobalt'}
-                          mono
-                        />
-                        <span className="text-ink-secondary">
-                          {formatProviderLabel(m.provider)}
-                        </span>
-                        <span className="text-border-strong">·</span>
-                        <span className="text-ink-muted">{formatTierLabel(m.tier)}</span>
-                      </div>
-                    </td>
-                    <td className="px-3.5 py-3 text-center">
-                      {canManageModels ? (
-                        <button
-                          type="button"
-                          id={`toggle-model-${m.modelId}`}
-                          data-testid={`toggle-model-${m.modelId}`}
-                          role="switch"
-                          aria-checked={m.enabled}
-                          disabled={busyModelId === m.modelId}
-                          onClick={() => void handleToggleEnabled(m)}
-                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                            m.enabled
-                              ? 'border-accent bg-accent'
-                              : 'border-border-strong bg-surface-subtle'
-                          }`}
+            {promoteNextStage === 'pilot' ? (
+              <div className="space-y-2 rounded-lg border border-line bg-paper p-3.5">
+                <span className="ledger-label">Pilot Teams</span>
+                {wizardTeams.length === 0 ? (
+                  <p className="text-xs text-muted">No teams available in hierarchy.</p>
+                ) : (
+                  <div className="max-h-40 space-y-1.5 overflow-y-auto">
+                    {wizardTeams.map((t) => {
+                      const checked = promotePilotTeamIds.includes(t.teamId);
+                      return (
+                        <label
+                          key={t.teamId}
+                          className="flex cursor-pointer items-center gap-2 rounded-md border border-line bg-card px-2.5 py-1.5 text-xs"
                         >
-                          <span
-                            className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
-                              m.enabled ? 'translate-x-4.5' : 'translate-x-0.5'
-                            }`}
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setPromotePilotTeamIds((prev) =>
+                                e.target.checked
+                                  ? Array.from(new Set([...prev, t.teamId]))
+                                  : prev.filter((id) => id !== t.teamId),
+                              );
+                            }}
+                            className="h-3.5 w-3.5 accent-plot"
                           />
-                        </button>
-                      ) : (
-                        <StatusTag
-                          label={m.enabled ? 'Enabled' : 'Disabled'}
-                          tone={m.enabled ? 'healthy' : 'neutral'}
-                        />
-                      )}
-                    </td>
-                    <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink-primary whitespace-nowrap">
-                      {formatModelRate(m.inputUsdPer1m)}
-                    </td>
-                    <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-ink-primary whitespace-nowrap">
-                      {formatModelRate(m.outputUsdPer1m)}
-                    </td>
-                    <td className="px-3.5 py-3 text-right font-mono-tabular font-medium text-status-healthy whitespace-nowrap">
-                      {formatModelRate(m.cachedInputUsdPer1m)}
-                    </td>
-                    <td className="px-3.5 py-3 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
-                      {m.longContextMultiplier > 1
-                        ? `>${Math.round(m.longContextThreshold / 1000)}K ×${m.longContextMultiplier.toFixed(1)}`
-                        : m.longContextThreshold >= 1_000_000
-                          ? '1M · 1.0×'
-                          : '1.0×'}
-                    </td>
-                    <td className="px-3.5 py-3 font-mono-tabular text-[11.5px] whitespace-nowrap">
-                      {m.downgradeTargetModelId ? (
-                        <span className="inline-flex items-center gap-1 text-status-downgraded">
-                          <ArrowRight className="h-3 w-3 shrink-0" />
-                          {m.downgradeTargetModelId}
-                        </span>
-                      ) : (
-                        <span className="text-ink-muted">Economy floor</span>
-                      )}
-                    </td>
-                    {canManageModels ? (
-                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            id={`test-model-${m.modelId}`}
-                            data-testid={`test-model-${m.modelId}`}
-                            disabled={!m.enabled}
-                            title={
-                              m.enabled
-                                ? `Run live Vertex AI gateway probe for ${m.displayName}`
-                                : 'Enable model to run a live probe'
-                            }
-                            onClick={() => openLiveTestDrawer(m)}
-                            className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
-                          >
-                            <Play className="h-3 w-3" />
-                            Test Live
-                          </button>
-                          <button
-                            type="button"
-                            id={`edit-model-${m.modelId}`}
-                            data-testid={`edit-model-${m.modelId}`}
-                            onClick={() => openEditDrawer(m)}
-                            className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px]"
-                          >
-                            <Edit3 className="h-3 w-3" />
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            id={`delete-model-${m.modelId}`}
-                            data-testid={`delete-model-${m.modelId}`}
-                            aria-label={`Delete ${m.displayName}`}
-                            title={`Delete ${m.displayName}`}
-                            onClick={() => setDeleteTarget(m)}
-                            className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-border bg-surface text-ink-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    ) : null}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+                          <span className="font-medium text-ink">{t.name}</span>
+                          {t.buName ? (
+                            <span className="text-[11px] text-muted">({t.buName})</span>
+                          ) : null}
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : null}
 
-      {/* Live Model Probe Drawer */}
+            {/* Pre-Flight Verification Check Output */}
+            <div className="space-y-3 rounded-lg border border-line bg-paper p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-ink">
+                    Mandatory Pre-Flight Verification
+                  </span>
+                  {promoteTestResult ? (
+                    <StatusTag
+                      label={
+                        draftPreFlightCompleted
+                          ? 'COMPLETED'
+                          : promoteTestResult.preFlightStatus.toUpperCase()
+                      }
+                      tone={draftPreFlightCompleted ? 'healthy' : 'blocked'}
+                      mono
+                    />
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  disabled={promoteTesting}
+                  onClick={() => void runDraftPreFlight(promoteDraftTarget)}
+                  className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
+                >
+                  <RefreshCw className={cn('h-3 w-3', promoteTesting && 'animate-spin')} />
+                  {promoteTesting ? 'Checking…' : 'Re-run Check'}
+                </button>
+              </div>
+
+              {promoteTesting ? (
+                <div className="flex items-center gap-2 py-2 text-xs text-mid">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin text-plot" />
+                  Running credential, schema, and live completion probe for{' '}
+                  <code className="font-mono-tabular text-ink">{promoteDraftTarget.modelId}</code>…
+                </div>
+              ) : promoteTestError ? (
+                <div className="rounded-md border border-status-blocked-border bg-status-blocked-bg/60 p-3 text-xs text-status-blocked">
+                  {promoteTestError}
+                </div>
+              ) : promoteTestResult ? (
+                <div className="divide-y divide-line rounded-lg border border-line bg-card">
+                  {promoteTestResult.checks.map((chk) => (
+                    <div key={chk.id} className="flex items-start gap-2.5 p-3 text-xs">
+                      {renderCheckIcon(chk.status)}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-medium text-ink">{chk.label}</span>
+                          {typeof chk.latencyMs === 'number' ? (
+                            <span className="font-mono-tabular text-[11px] text-muted">
+                              {formatLatency(chk.latencyMs)}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] text-mid">{chk.detail}</p>
+                        {chk.remediation ? (
+                          <p className="mt-1 text-[11px] font-medium text-status-alert">
+                            Remediation: {chk.remediation}
+                          </p>
+                        ) : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+
+            {draftNeedsComplianceAck ? (
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/45 p-3.5 text-xs">
+                <input
+                  type="checkbox"
+                  checked={promoteComplianceAck}
+                  onChange={(e) => setPromoteComplianceAck(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-plot"
+                />
+                <span className="leading-relaxed text-mid">
+                  <strong className="font-semibold text-ink">
+                    External Egress Compliance Acknowledgement:
+                  </strong>{' '}
+                  Confirm prompts leave the GCP VPC perimeter and spend reconciles via gateway
+                  estimates (<code className="font-mono-tabular">gateway_estimated_only</code>).
+                </span>
+              </label>
+            ) : null}
+          </div>
+        ) : null}
+      </SlideOverDrawer>
+
+      {/* Live Model Probe Drawer (Multi-Protocol) */}
       <SlideOverDrawer
         open={testingModel !== null}
         onClose={() => setTestingModel(null)}
         title={testingModel ? `Live Model Probe — ${testingModel.displayName}` : 'Live Model Probe'}
         subtitle={
           testingModel
-            ? `POST /api/v1/models/${testingModel.modelId}/test · Ephemeral 5m key revoked automatically`
+            ? `POST /api/v1/models/${testingModel.modelId}/test · ${formatBackendLabel(testingModel)} (${formatWireProtocolLabel(testingModel.wireProtocol)})`
             : undefined
         }
         widthClass="max-w-xl"
@@ -752,7 +1742,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         {testingModel ? (
           <div className="space-y-5">
             {/* Editable Probe Inputs */}
-            <div className="space-y-3 rounded-lg border border-border bg-surface-subtle/40 p-4">
+            <div className="space-y-3 rounded-lg border border-line bg-paper p-4">
               <div>
                 <label htmlFor="model-test-prompt" className="ledger-label">
                   Probe Prompt
@@ -780,9 +1770,9 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                     className="ledger-input font-mono-tabular"
                   />
                 </div>
-                <div className="pt-5 text-xs text-ink-muted">
+                <div className="pt-5 text-xs text-muted">
                   Catalog rates:{' '}
-                  <span className="font-mono-tabular font-medium text-ink-primary">
+                  <span className="font-mono-tabular font-medium text-ink">
                     {formatModelRate(testingModel.inputUsdPer1m)} in /{' '}
                     {formatModelRate(testingModel.outputUsdPer1m)} out
                   </span>
@@ -794,17 +1784,19 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
             {runningTest ? (
               <div
                 data-testid="model-test-loading"
-                className="space-y-3 rounded-lg border border-border bg-surface p-5 text-xs"
+                className="space-y-3 rounded-lg border border-line bg-card p-5 text-xs"
               >
-                <div className="flex items-center gap-2.5 text-ink-primary">
-                  <RefreshCw className="h-4 w-4 animate-spin text-accent" />
+                <div className="flex items-center gap-2.5 text-ink">
+                  <RefreshCw className="h-4 w-4 animate-spin text-plot" />
                   <span className="font-semibold">
                     Executing live probe for {testingModel.modelId}…
                   </span>
                 </div>
-                <p className="text-ink-muted">
-                  Minting 5-minute virtual key, invoking LiteLLM Gateway → Vertex AI, enforcing
-                  5-scope Redis budgets &amp; Model Armor SDP, and revoking ephemeral key on completion.
+                <p className="text-muted">
+                  Minting 5-minute virtual key, invoking LiteLLM Gateway →{' '}
+                  {formatBackendLabel(testingModel)} (
+                  {formatWireProtocolLabel(testingModel.wireProtocol)}), enforcing 5-scope Redis
+                  budgets &amp; Model Armor SDP, and revoking ephemeral key on completion.
                 </p>
               </div>
             ) : testError ? (
@@ -818,12 +1810,12 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
             ) : testResult ? (
               <div className="space-y-4" data-testid="model-test-result">
                 {/* Execution Mode + Decision Header */}
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/50 px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3.5 py-2.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <StatusTag
                       label={
                         testResult.executionMode === 'live_gateway'
-                          ? 'LIVE VERTEX AI GATEWAY'
+                          ? `LIVE GATEWAY · ${formatWireProtocolLabel(testingModel.wireProtocol).toUpperCase()}`
                           : 'LOCAL DEV'
                       }
                       tone={testResult.executionMode === 'live_gateway' ? 'healthy' : 'alert'}
@@ -840,18 +1832,18 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                     />
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <Shield className="h-3.5 w-3.5 text-ink-muted" />
+                    <Shield className="h-3.5 w-3.5 text-muted" />
                     <ModelArmorVerdictTag verdict={testResult.modelArmorVerdict} />
                   </div>
                 </div>
 
                 {/* Metrics 4-Up Grid */}
-                <div className="grid grid-cols-2 divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+                <div className="grid grid-cols-2 divide-y divide-line overflow-hidden rounded-lg border border-line bg-card sm:grid-cols-4 sm:divide-x sm:divide-y-0">
                   <div className="p-3">
-                    <span className="block text-[10.5px] font-semibold tracking-wider text-ink-muted uppercase">
+                    <span className="block text-[10.5px] font-semibold tracking-wider text-muted uppercase">
                       Served Model
                     </span>
-                    <p className="mt-1 truncate font-mono-tabular text-xs font-semibold text-ink-primary">
+                    <p className="mt-1 truncate font-mono-tabular text-xs font-semibold text-ink">
                       {testResult.servedModel}
                     </p>
                     {testResult.servedModel !== testResult.requestedModel ? (
@@ -861,25 +1853,25 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                     ) : null}
                   </div>
                   <div className="p-3">
-                    <span className="block text-[10.5px] font-semibold tracking-wider text-ink-muted uppercase">
+                    <span className="block text-[10.5px] font-semibold tracking-wider text-muted uppercase">
                       Latency
                     </span>
-                    <p className="mt-1 flex items-center gap-1 font-mono-tabular text-xs font-semibold text-ink-primary">
-                      <Clock className="h-3 w-3 text-accent" />
+                    <p className="mt-1 flex items-center gap-1 font-mono-tabular text-xs font-semibold text-ink">
+                      <Clock className="h-3 w-3 text-plot" />
                       {formatLatency(testResult.latencyMs)}
                     </p>
                   </div>
                   <div className="p-3">
-                    <span className="block text-[10.5px] font-semibold tracking-wider text-ink-muted uppercase">
+                    <span className="block text-[10.5px] font-semibold tracking-wider text-muted uppercase">
                       Tokens
                     </span>
-                    <p className="mt-1 font-mono-tabular text-xs font-semibold text-ink-primary">
+                    <p className="mt-1 font-mono-tabular text-xs font-semibold text-ink">
                       {formatTokens(testResult.usage.inputTokens)} in /{' '}
                       {formatTokens(testResult.usage.outputTokens)} out
                     </p>
                     {testResult.usage.cachedInputTokens > 0 ||
                     testResult.usage.thinkingTokens > 0 ? (
-                      <span className="font-mono-tabular text-[10px] text-ink-muted">
+                      <span className="font-mono-tabular text-[10px] text-muted">
                         {testResult.usage.cachedInputTokens > 0
                           ? `${formatTokens(testResult.usage.cachedInputTokens)} cache `
                           : ''}
@@ -890,13 +1882,13 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                     ) : null}
                   </div>
                   <div className="p-3">
-                    <span className="block text-[10.5px] font-semibold tracking-wider text-ink-muted uppercase">
+                    <span className="block text-[10.5px] font-semibold tracking-wider text-muted uppercase">
                       Settled Cost
                     </span>
-                    <p className="mt-1 font-mono-tabular text-xs font-semibold text-ink-primary">
+                    <p className="mt-1 font-mono-tabular text-xs font-semibold text-ink">
                       {formatCurrency(testResult.usage.estimatedUsd, 4)}
                     </p>
-                    <span className="font-mono-tabular text-[10px] text-ink-muted">
+                    <span className="font-mono-tabular text-[10px] text-muted">
                       {testResult.usage.costMicroUsd.toLocaleString()} µUSD
                     </span>
                   </div>
@@ -912,10 +1904,12 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                   </div>
                 ) : null}
 
-                {/* Response Text or Error */}
+                {/* Dynamic Protocol / Backend Response Output */}
                 <div>
-                  <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-                    {testResult.ok ? 'Vertex AI Response Output' : 'Gateway Error Response'}
+                  <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-muted uppercase">
+                    {testResult.ok
+                      ? `${formatBackendLabel(testingModel)} (${formatWireProtocolLabel(testingModel.wireProtocol)}) Response Output`
+                      : 'Gateway Error Response'}
                   </p>
                   {testResult.ok ? (
                     <div
@@ -936,14 +1930,14 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         ) : null}
       </SlideOverDrawer>
 
-      {/* Model Editor Slide-Over Drawer */}
+      {/* Focused Edit Pricing & Lifecycle Slide-Over Drawer (Existing Models Only) */}
       <SlideOverDrawer
-        open={editorMode !== null}
-        onClose={() => setEditorMode(null)}
+        open={editingModel !== null}
+        onClose={() => setEditingModel(null)}
         title={
-          editorMode === 'create'
-            ? 'Add Vertex AI Model Garden Endpoint'
-            : `Edit Pricing — ${displayName}`
+          editingModel
+            ? `Edit Pricing & Lifecycle — ${editingModel.displayName}`
+            : 'Edit Pricing & Lifecycle'
         }
         subtitle="Rates are stored in USD per 1M tokens and synced immediately to Gateway Redis."
         testId="model-editor-drawer"
@@ -952,7 +1946,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
             <button
               type="button"
               id="model-editor-cancel"
-              onClick={() => setEditorMode(null)}
+              onClick={() => setEditingModel(null)}
               className="ledger-btn-secondary"
               disabled={saving}
             >
@@ -967,242 +1961,294 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
               disabled={saving}
             >
               <Save className="h-3.5 w-3.5" />
-              {saving ? 'Saving…' : editorMode === 'create' ? 'Create Model' : 'Save Pricing'}
+              {saving ? 'Saving…' : 'Save Pricing & Lifecycle'}
             </button>
           </>
         }
       >
-        <form id="model-editor-form" onSubmit={handleSaveModel} className="space-y-4">
-          {formError ? (
-            <div
-              role="alert"
-              className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked"
-            >
-              {formError}
-            </div>
-          ) : null}
+        {editingModel ? (
+          <form id="model-editor-form" onSubmit={handleSaveEditModel} className="space-y-4">
+            {formError ? (
+              <div
+                role="alert"
+                className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked"
+              >
+                {formError}
+              </div>
+            ) : null}
 
-          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="model-id-input" className="ledger-label">
-                Model ID
-              </label>
-              <input
-                id="model-id-input"
-                data-testid="model-id-input"
-                type="text"
-                required
-                disabled={editorMode === 'edit'}
-                placeholder="e.g. claude-fable-5-2"
-                value={editingModelId}
-                onChange={(e) => setEditingModelId(e.target.value)}
-                className="ledger-input font-mono-tabular"
+            {/* Immutable Routing Context */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3.5 py-2.5 text-xs">
+              <div className="min-w-0">
+                <span className="font-mono-tabular font-semibold text-ink">
+                  {editingModel.modelId}
+                </span>
+                <span className="mx-1.5 text-border-strong">·</span>
+                <span className="text-mid">{formatBackendLabel(editingModel)}</span>
+              </div>
+              <StatusTag
+                label={resolveLifecycleStatus(editingModel).toUpperCase()}
+                tone={
+                  resolveLifecycleStatus(editingModel) === 'active'
+                    ? 'healthy'
+                    : resolveLifecycleStatus(editingModel) === 'pilot'
+                      ? 'cobalt'
+                      : resolveLifecycleStatus(editingModel) === 'deprecated'
+                        ? 'alert'
+                        : 'neutral'
+                }
+                mono
               />
             </div>
 
-            <div>
-              <label htmlFor="model-name-input" className="ledger-label">
-                Display Name
-              </label>
-              <input
-                id="model-name-input"
-                data-testid="model-name-input"
-                type="text"
-                required
-                placeholder="Claude Fable 5.2"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                className="ledger-input"
-              />
-            </div>
-          </div>
+            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+              <div>
+                <label htmlFor="model-name-input" className="ledger-label">
+                  Display Name
+                </label>
+                <input
+                  id="model-name-input"
+                  data-testid="model-name-input"
+                  type="text"
+                  required
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  className="ledger-input"
+                />
+              </div>
 
-          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+              <div>
+                <label htmlFor="model-tier-select" className="ledger-label">
+                  Routing Tier
+                </label>
+                <select
+                  id="model-tier-select"
+                  value={tier}
+                  onChange={(e) => setTier(e.target.value as ModelTier)}
+                  className="ledger-input"
+                >
+                  <option value="flash_lite">Flash-Lite</option>
+                  <option value="flash">Flash</option>
+                  <option value="pro">Pro</option>
+                  <option value="frontier">Frontier</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 items-start gap-4 border-t border-line pt-4 sm:grid-cols-2">
+              <div>
+                <label htmlFor="model-input-usd" className="ledger-label">
+                  Input USD / 1M
+                </label>
+                <input
+                  id="model-input-usd"
+                  data-testid="model-input-usd"
+                  type="number"
+                  step="0.001"
+                  min="0"
+                  required
+                  value={inputUsd}
+                  onChange={(e) => setInputUsd(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label htmlFor="model-output-usd" className="ledger-label">
+                  Output USD / 1M
+                </label>
+                <input
+                  id="model-output-usd"
+                  data-testid="model-output-usd"
+                  type="number"
+                  step="0.001"
+                  min="0"
+                  required
+                  value={outputUsd}
+                  onChange={(e) => setOutputUsd(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label htmlFor="model-cached-usd" className="ledger-label">
+                  Cached Input USD / 1M
+                </label>
+                <input
+                  id="model-cached-usd"
+                  type="number"
+                  step="0.001"
+                  min="0"
+                  required
+                  value={cachedUsd}
+                  onChange={(e) => setCachedUsd(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+                <p className="ledger-hint">Supports sub-cent precision (e.g. 0.075).</p>
+              </div>
+              <div>
+                <label htmlFor="model-thinking-usd" className="ledger-label">
+                  Thinking Output USD / 1M
+                </label>
+                <input
+                  id="model-thinking-usd"
+                  type="number"
+                  step="0.001"
+                  min="0"
+                  required
+                  value={thinkingUsd}
+                  onChange={(e) => setThinkingUsd(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+              <div>
+                <label htmlFor="model-lc-threshold" className="ledger-label">
+                  Long Context Threshold
+                </label>
+                <input
+                  id="model-lc-threshold"
+                  type="number"
+                  step="10000"
+                  min="0"
+                  value={longThreshold}
+                  onChange={(e) => setLongThreshold(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label htmlFor="model-lc-mult" className="ledger-label">
+                  Long Context Multiplier
+                </label>
+                <input
+                  id="model-lc-mult"
+                  type="number"
+                  step="0.1"
+                  min="1"
+                  value={longMultiplier}
+                  onChange={(e) => setLongMultiplier(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+            </div>
+
             <div>
-              <label htmlFor="model-provider-select" className="ledger-label">
-                Provider
+              <label htmlFor="model-downgrade-target" className="ledger-label">
+                90% Downgrade Target Model
               </label>
               <select
-                id="model-provider-select"
-                value={provider}
-                onChange={(e) => setProvider(e.target.value as ModelProvider)}
-                className="ledger-input"
+                id="model-downgrade-target"
+                value={downgradeTarget}
+                onChange={(e) => setDowngradeTarget(e.target.value)}
+                className="ledger-input font-mono-tabular"
               >
-                <option value="google">Google (1P Vertex)</option>
-                <option value="anthropic">Anthropic (3P Model Garden)</option>
-                <option value="openai">OpenAI (3P Model Garden)</option>
-                <option value="xai">xAI (3P Model Garden)</option>
+                <option value="">None (Economy floor model)</option>
+                {models
+                  .filter((item) => item.modelId !== editingModel.modelId)
+                  .map((item) => (
+                    <option key={item.modelId} value={item.modelId}>
+                      {item.modelId} ({item.displayName})
+                    </option>
+                  ))}
               </select>
             </div>
 
-            <div>
-              <label htmlFor="model-tier-select" className="ledger-label">
-                Routing Tier
-              </label>
-              <select
-                id="model-tier-select"
-                value={tier}
-                onChange={(e) => setTier(e.target.value as ModelTier)}
-                className="ledger-input"
-              >
-                <option value="flash_lite">Flash-Lite</option>
-                <option value="flash">Flash</option>
-                <option value="pro">Pro</option>
-                <option value="frontier">Frontier</option>
-              </select>
-            </div>
-          </div>
+            {/* Lifecycle & Deprecation Notice */}
+            <div className="space-y-3 border-t border-line pt-4">
+              {resolveLifecycleStatus(editingModel) !== 'draft' ? (
+                <label className="flex items-center gap-2.5 text-xs font-medium text-ink">
+                  <input
+                    id="model-enabled-checkbox"
+                    type="checkbox"
+                    checked={enabled}
+                    onChange={(e) => setEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-plot"
+                  />
+                  Publish model to Gateway Redis &amp; Antigravity MDM catalog
+                </label>
+              ) : (
+                <p className="text-[11.5px] text-mid">
+                  This model is in <strong className="text-ink">Draft</strong> state. Use{' '}
+                  <strong className="text-ink">Promote to GA</strong> in the catalog table to run
+                  Pre-Flight Verification and enable live routing.
+                </p>
+              )}
 
-          <div className="grid grid-cols-1 items-start gap-4 border-t border-border pt-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="model-input-usd" className="ledger-label">
-                Input USD / 1M
+              <label className="flex items-center gap-2.5 text-xs font-medium text-ink">
+                <input
+                  id="model-deprecated-checkbox"
+                  data-testid="model-deprecated-checkbox"
+                  type="checkbox"
+                  checked={markDeprecated}
+                  onChange={(e) => setMarkDeprecated(e.target.checked)}
+                  className="h-4 w-4 accent-plot"
+                />
+                Mark model as deprecated (surface migration notice)
               </label>
-              <input
-                id="model-input-usd"
-                data-testid="model-input-usd"
-                type="number"
-                step="0.001"
-                min="0"
-                required
-                value={inputUsd}
-                onChange={(e) => setInputUsd(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-            </div>
-            <div>
-              <label htmlFor="model-output-usd" className="ledger-label">
-                Output USD / 1M
-              </label>
-              <input
-                id="model-output-usd"
-                data-testid="model-output-usd"
-                type="number"
-                step="0.001"
-                min="0"
-                required
-                value={outputUsd}
-                onChange={(e) => setOutputUsd(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-            </div>
-            <div>
-              <label htmlFor="model-cached-usd" className="ledger-label">
-                Cached Input USD / 1M
-              </label>
-              <input
-                id="model-cached-usd"
-                type="number"
-                step="0.001"
-                min="0"
-                required
-                value={cachedUsd}
-                onChange={(e) => setCachedUsd(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-              <p className="ledger-hint">Supports sub-cent precision (e.g. 0.075).</p>
-            </div>
-            <div>
-              <label htmlFor="model-thinking-usd" className="ledger-label">
-                Thinking Output USD / 1M
-              </label>
-              <input
-                id="model-thinking-usd"
-                type="number"
-                step="0.001"
-                min="0"
-                required
-                value={thinkingUsd}
-                onChange={(e) => setThinkingUsd(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-            </div>
-          </div>
 
-          <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="model-lc-threshold" className="ledger-label">
-                Long Context Threshold
-              </label>
-              <input
-                id="model-lc-threshold"
-                type="number"
-                step="10000"
-                min="0"
-                value={longThreshold}
-                onChange={(e) => setLongThreshold(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
+              {markDeprecated ? (
+                <div className="space-y-3 rounded-lg border border-status-alert-border bg-status-alert-bg/35 p-3.5">
+                  <div>
+                    <label htmlFor="model-deprecation-notice" className="ledger-label">
+                      Deprecation Notice
+                    </label>
+                    <input
+                      id="model-deprecation-notice"
+                      data-testid="model-deprecation-notice"
+                      type="text"
+                      maxLength={300}
+                      placeholder="e.g. Retiring 2027-03-01; migrate workloads to gemini-4-neon"
+                      value={deprecationNotice}
+                      onChange={(e) => setDeprecationNotice(e.target.value)}
+                      className="ledger-input text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="model-replacement-select" className="ledger-label">
+                      Recommended Replacement Model (Optional)
+                    </label>
+                    <select
+                      id="model-replacement-select"
+                      value={replacementModelId}
+                      onChange={(e) => setReplacementModelId(e.target.value)}
+                      className="ledger-input font-mono-tabular text-xs"
+                    >
+                      <option value="">None specified</option>
+                      {models
+                        .filter((item) => item.modelId !== editingModel.modelId && item.enabled)
+                        .map((item) => (
+                          <option key={item.modelId} value={item.modelId}>
+                            {item.modelId} ({item.displayName})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                </div>
+              ) : null}
             </div>
-            <div>
-              <label htmlFor="model-lc-mult" className="ledger-label">
-                Long Context Multiplier
-              </label>
-              <input
-                id="model-lc-mult"
-                type="number"
-                step="0.1"
-                min="1"
-                value={longMultiplier}
-                onChange={(e) => setLongMultiplier(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-            </div>
-          </div>
 
-          <div>
-            <label htmlFor="model-downgrade-target" className="ledger-label">
-              90% Downgrade Target Model
-            </label>
-            <select
-              id="model-downgrade-target"
-              value={downgradeTarget}
-              onChange={(e) => setDowngradeTarget(e.target.value)}
-              className="ledger-input font-mono-tabular"
-            >
-              <option value="">None (Economy floor model)</option>
-              {models
-                .filter((item) => item.modelId !== editingModelId)
-                .map((item) => (
-                  <option key={item.modelId} value={item.modelId}>
-                    {item.modelId} ({item.displayName})
-                  </option>
-                ))}
-            </select>
-          </div>
-
-          <label className="flex items-center gap-2.5 pt-1 text-xs font-medium text-ink-primary">
-            <input
-              id="model-enabled-checkbox"
-              type="checkbox"
-              checked={enabled}
-              onChange={(e) => setEnabled(e.target.checked)}
-              className="h-4 w-4 accent-accent"
-            />
-            Publish model to Gateway Redis &amp; Antigravity MDM catalog
-          </label>
-
-          {/* Live Sample Cost Estimator */}
-          <div className="rounded-lg border border-border bg-surface-subtle/70 p-3.5 text-xs">
-            <p className="font-semibold text-ink-primary">Live Pricing Verification</p>
-            <p className="mt-0.5 text-[11px] text-ink-muted">
-              100K input (50% cached) + 4K output tokens:
-            </p>
-            <div className="mt-2 flex items-center justify-between font-mono-tabular">
-              <span className="text-ink-secondary">Estimated Charge</span>
-              <span className="font-semibold text-ink-primary">
-                {formatCurrency(sampleCost.costUsd, 4)} ({sampleCost.costMicroUsd.toLocaleString()}{' '}
-                µUSD)
-              </span>
+            {/* Live Sample Cost Estimator */}
+            <div className="rounded-lg border border-line bg-paper p-3.5 text-xs">
+              <p className="font-semibold text-ink">Live Pricing Verification</p>
+              <p className="mt-0.5 text-[11px] text-muted">
+                100K input (50% cached) + 4K output tokens:
+              </p>
+              <div className="mt-2 flex items-center justify-between font-mono-tabular">
+                <span className="text-mid">Estimated Charge</span>
+                <span className="font-semibold text-ink">
+                  {formatCurrency(sampleCost.costUsd, 4)} ({sampleCost.costMicroUsd.toLocaleString()}{' '}
+                  µUSD)
+                </span>
+              </div>
+              <div className="mt-1 flex items-center justify-between font-mono-tabular">
+                <span className="text-mid">Prompt Cache Savings</span>
+                <span className="font-semibold text-positive">
+                  {formatCurrency(sampleCost.cacheSavingsUsd, 4)}
+                </span>
+              </div>
             </div>
-            <div className="mt-1 flex items-center justify-between font-mono-tabular">
-              <span className="text-ink-secondary">Prompt Cache Savings</span>
-              <span className="font-semibold text-status-healthy">
-                {formatCurrency(sampleCost.cacheSavingsUsd, 4)}
-              </span>
-            </div>
-          </div>
-        </form>
+          </form>
+        ) : null}
       </SlideOverDrawer>
     </div>
   );

@@ -196,7 +196,13 @@ general_settings:
   redis_host: os.environ/REDIS_HOST
   redis_port: os.environ/REDIS_PORT
   redis_password: os.environ/REDIS_PASSWORD
-  store_model_in_db: false
+  # Dynamic DB-backed model routing (Phase 2A): enables Control Plane live model registration
+  # while keeping the 4 baseline 1P Gemini 4 models in `model_list` available at cold start.
+  # CRITICAL WARNING: NEVER rotate `LITELLM_SALT_KEY` once DB-backed models exist!
+  # LiteLLM encrypts DB-stored provider credentials using `LITELLM_SALT_KEY`; rotating it
+  # permanently breaks decryption of all existing DB-backed model credentials.
+  store_model_in_db: true
+  allow_requests_on_db_unavailable: true
   # Hybrid auth: verifies corporate mTLS workstation certificates via GCP ALB headers
   # (gated by MTLS_TRUST_PROXY_HEADERS=true + X-AGY-LB-Edge-Secret), and falls back cleanly
   # to LiteLLM Virtual Keys (Phase 1 testing when open, Phase 2 loopback, ops probes).

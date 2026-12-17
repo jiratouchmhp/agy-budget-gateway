@@ -30,3 +30,17 @@ variable "enable_console_soc_audit_viewer" {
   type        = bool
   default     = true
 }
+
+variable "external_provider_secret_ids" {
+  description = "Optional list of customer-managed Secret Manager secret IDs (strictly prefixed with 'agy-ext-') granted least-privilege roles/secretmanager.secretAccessor to gateway_sa."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for secret_id in var.external_provider_secret_ids :
+      can(regex("^agy-ext-[A-Za-z0-9_-]+$", secret_id))
+    ])
+    error_message = "Every entry in external_provider_secret_ids must start with 'agy-ext-' and contain only letters, digits, underscores, or hyphens."
+  }
+}

@@ -246,11 +246,21 @@ export function formatProviderLabel(provider: string): string {
     case 'google':
       return 'Google (1P)';
     case 'anthropic':
-      return 'Anthropic (3P)';
+      return 'Anthropic';
     case 'openai':
-      return 'OpenAI (3P)';
+      return 'OpenAI';
     case 'xai':
-      return 'xAI (3P)';
+      return 'xAI';
+    case 'meta':
+      return 'Meta Llama';
+    case 'mistral':
+      return 'Mistral AI';
+    case 'deepseek':
+      return 'DeepSeek';
+    case 'azure_openai':
+      return 'Azure OpenAI';
+    case 'custom_openai':
+      return 'Custom OpenAI-Compatible';
     default:
       return provider;
   }

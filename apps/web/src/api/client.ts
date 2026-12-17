@@ -26,6 +26,7 @@ import type {
   CreateModelCatalogInput,
   CreateOrgInput,
   CreatePartnerFederationInput,
+  CreateProviderCredentialInput,
   CreateTeamInput,
   CreateTopUpInput,
   CreateUserInput,
@@ -60,9 +61,13 @@ import type {
   MdmBundleResponse,
   MdmConfigProfile,
   ModelArmorVerdict,
+  ModelCandidateTestInput,
+  ModelCandidateTestResponse,
   ModelCatalogEntry,
+  ModelGardenDiscoveryResponse,
   ModelLiveTestInput,
   ModelLiveTestResponse,
+  ModelOnboardingReadinessResponse,
   MultiIdpConflictPolicy,
   OnboardingCompleteInput,
   OnboardingHierarchySummary,
@@ -89,10 +94,14 @@ import type {
   PortalScopeSummary,
   PortalWhoAmIResponse,
   PrimaryDistributionChannel,
+  PromoteModelLifecycleInput,
+  ProviderCredential,
+  ProviderCredentialTestResponse,
   PublicTeamOption,
   RevokePhase1KeysResponse,
   RevokeUserInput,
   RevokeUserResponse,
+  RotateProviderCredentialInput,
   ScopeCheckSnapshot,
   ScopeType,
   SeedMode,
@@ -109,6 +118,7 @@ import type {
   TenantConfigExport,
   TenantConfigImportInput,
   TenantConfigImportResult,
+  TestProviderCredentialInput,
   TestTelemetrySourceInput,
   TestTelemetrySourceResponse,
   TestWebhookInput,
@@ -887,9 +897,11 @@ export async function updateModel(
 
 export async function deleteModel(
   modelId: string,
+  opts?: { force?: boolean },
 ): Promise<{ deleted: boolean; modelId: string }> {
+  const qs = opts?.force ? '?force=true' : '';
   return requestJson<{ deleted: boolean; modelId: string }>(
-    `/api/v1/models/${encodeURIComponent(modelId)}`,
+    `/api/v1/models/${encodeURIComponent(modelId)}${qs}`,
     {
       method: 'DELETE',
     },
@@ -905,6 +917,127 @@ export async function testModelLive(
     {
       method: 'POST',
       body: JSON.stringify(input),
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Guided Model Onboarding, Pre-Flight Verification & Provider Credential Vault
+// ---------------------------------------------------------------------------
+
+export async function getModelOnboardingReadiness(): Promise<ModelOnboardingReadinessResponse> {
+  return requestJson<ModelOnboardingReadinessResponse>('/api/v1/models/onboarding-readiness');
+}
+
+export async function discoverModelGarden(params?: {
+  projectId?: string;
+  location?: string;
+  publisher?: string;
+}): Promise<ModelGardenDiscoveryResponse> {
+  const qs = toQueryString({
+    projectId: params?.projectId?.trim() || undefined,
+    location: params?.location?.trim() || undefined,
+    publisher: params?.publisher?.trim() || undefined,
+  });
+  return requestJson<ModelGardenDiscoveryResponse>(`/api/v1/models/discover-model-garden${qs}`);
+}
+
+export async function testCandidateModel(
+  payload: ModelCandidateTestInput | Record<string, unknown>,
+): Promise<ModelCandidateTestResponse> {
+  return requestJson<ModelCandidateTestResponse>('/api/v1/models/test-candidate', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function syncModelToGateway(modelId: string): Promise<ModelCatalogEntry> {
+  const res = await requestJson<
+    { model?: ModelCatalogEntry; routeSyncStatus?: ModelCatalogEntry['routeSyncStatus'] } & ModelCatalogEntry
+  >(`/api/v1/models/${encodeURIComponent(modelId)}/sync-gateway`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  if (res.model) {
+    return {
+      ...res.model,
+      ...(res.routeSyncStatus ? { routeSyncStatus: res.routeSyncStatus } : {}),
+    };
+  }
+  return res;
+}
+
+export async function promoteModelLifecycle(
+  modelId: string,
+  payload: PromoteModelLifecycleInput,
+): Promise<ModelCatalogEntry> {
+  const res = await requestJson<{ model?: ModelCatalogEntry } & ModelCatalogEntry>(
+    `/api/v1/models/${encodeURIComponent(modelId)}/promote`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+  return res.model ?? res;
+}
+
+export async function getProviderCredentials(): Promise<{
+  credentials: ProviderCredential[];
+  allowManagedVaultApiKeys: boolean;
+}> {
+  const data = await requestJson<{
+    credentials?: ProviderCredential[];
+    allowManagedVaultApiKeys?: boolean;
+  }>('/api/v1/model-credentials');
+  return {
+    credentials: unwrapArray<ProviderCredential>(data, ['credentials', 'items', 'data']),
+    allowManagedVaultApiKeys: Boolean(data?.allowManagedVaultApiKeys),
+  };
+}
+
+export async function testProviderCredential(
+  payload: TestProviderCredentialInput | Record<string, unknown>,
+): Promise<ProviderCredentialTestResponse> {
+  return requestJson<ProviderCredentialTestResponse>('/api/v1/model-credentials/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function createProviderCredential(
+  payload: (CreateProviderCredentialInput & { verifyLive?: boolean }) | Record<string, unknown>,
+): Promise<ProviderCredential> {
+  const res = await requestJson<{ credential?: ProviderCredential } & ProviderCredential>(
+    '/api/v1/model-credentials',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+  return res.credential ?? res;
+}
+
+export async function rotateProviderCredential(
+  credentialId: string,
+  payload: RotateProviderCredentialInput | Record<string, unknown>,
+): Promise<ProviderCredential> {
+  const res = await requestJson<{ credential?: ProviderCredential } & ProviderCredential>(
+    `/api/v1/model-credentials/${encodeURIComponent(credentialId)}/rotate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  );
+  return res.credential ?? res;
+}
+
+export async function deleteProviderCredential(
+  credentialId: string,
+): Promise<{ deleted: boolean; credentialId: string }> {
+  return requestJson<{ deleted: boolean; credentialId: string }>(
+    `/api/v1/model-credentials/${encodeURIComponent(credentialId)}`,
+    {
+      method: 'DELETE',
     },
   );
 }

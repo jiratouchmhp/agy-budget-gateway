@@ -3749,5 +3749,417 @@ class TestPhase1BHardeningAndPerformance(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("CLIENT_IP_HASH_SALT" in m for m in warn_cm.output))
 
 
+class TestPhase2ADynamicRoutingAndSecretResolver(unittest.IsolatedAsyncioTestCase):
+    """Covers Phase 2A-2 dynamic DB routing, scoped Secret Manager resolver, multi-protocol & egress logs."""
+
+    def setUp(self) -> None:
+        callbacks.clear_external_secret_cache()
+
+    def tearDown(self) -> None:
+        callbacks.clear_external_secret_cache()
+
+    def test_config_yaml_enables_db_routing_and_keeps_baseline_gemini4_models(self) -> None:
+        cfg_text = (GATEWAY_DIR / "config.yaml").read_text(encoding="utf-8")
+        cfg = yaml.safe_load(cfg_text)
+
+        general = cfg["general_settings"]
+        self.assertIs(general.get("store_model_in_db"), True)
+        self.assertIs(general.get("allow_requests_on_db_unavailable"), True)
+        self.assertIn("LITELLM_SALT_KEY", cfg_text)
+
+        model_names = {entry["model_name"] for entry in cfg["model_list"]}
+        self.assertEqual(
+            model_names,
+            {
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-argon",
+            },
+        )
+
+    def test_validate_external_secret_ref_enforces_project_prefix_and_rejects_traversal(self) -> None:
+        ok, canonical = callbacks.validate_external_secret_ref(
+            "projects/demo-proj/secrets/agy-ext-openai/versions/latest",
+            "demo-proj",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(canonical, "projects/demo-proj/secrets/agy-ext-openai/versions/latest")
+
+        ok_num, canonical_num = callbacks.validate_external_secret_ref(
+            "projects/demo-proj/secrets/agy-ext-anthropic_prod/versions/4",
+            "demo-proj",
+        )
+        self.assertTrue(ok_num)
+        self.assertEqual(canonical_num, "projects/demo-proj/secrets/agy-ext-anthropic_prod/versions/4")
+
+        ok_unversioned, canonical_unversioned = callbacks.validate_external_secret_ref(
+            "projects/demo-proj/secrets/agy-ext-deepseek",
+            "demo-proj",
+        )
+        self.assertTrue(ok_unversioned)
+        self.assertEqual(
+            canonical_unversioned,
+            "projects/demo-proj/secrets/agy-ext-deepseek/versions/latest",
+        )
+
+        rejected_cases = [
+            # Cross-project access
+            "projects/other-proj/secrets/agy-ext-openai/versions/latest",
+            # Platform secrets (must NEVER be accessible via external key resolver)
+            "projects/demo-proj/secrets/agy-litellm-master-key/versions/latest",
+            "projects/demo-proj/secrets/agy-pg-password/versions/latest",
+            "projects/demo-proj/secrets/agy-litellm-salt-key/versions/latest",
+            "projects/demo-proj/secrets/agy-litellm-master-key-prod/versions/latest",
+            # Path traversal and URL/query smuggling
+            "projects/demo-proj/secrets/agy-ext-openai/versions/../../agy-pg-password/versions/latest",
+            "projects/demo-proj/secrets/agy-ext-../versions/latest",
+            "projects/demo-proj/secrets/agy-ext-openai/versions/latest?alt=json",
+            "projects/demo-proj/secrets/agy-ext-openai/versions/latest%2f..%2fagy-pg-password",
+            # Environment variable interpolation (CVE-2026-59819 mitigation)
+            "os.environ/LITELLM_MASTER_KEY",
+            "os.environ[PG_PASSWORD]",
+            "${LITELLM_MASTER_KEY}",
+            "projects/demo-proj/secrets/agy-ext-${SECRET}/versions/latest",
+            # Control characters / empty suffix / bad version
+            "projects/demo-proj/secrets/agy-ext-openai/versions/latest\n",
+            "projects/demo-proj/secrets/agy-ext-/versions/latest",
+            "projects/demo-proj/secrets/agy-ext-openai/versions/abc",
+            # Accidentally pasted raw API key must be rejected without echoing key in error
+            "sk-live-secret-never-echo-999",
+        ]
+        for bad_ref in rejected_cases:
+            valid, reason = callbacks.validate_external_secret_ref(bad_ref, "demo-proj")
+            self.assertFalse(valid, f"Expected rejection for {bad_ref!r}")
+            self.assertTrue(reason)
+            self.assertNotIn("sk-live-secret-never-echo-999", reason)
+
+        # Missing expected_project_id fails closed
+        valid_empty_proj, _ = callbacks.validate_external_secret_ref(
+            "projects/demo-proj/secrets/agy-ext-openai/versions/latest",
+            "",
+        )
+        self.assertFalse(valid_empty_proj)
+
+    def test_resolve_external_secret_value_caches_and_never_logs_secret_material(self) -> None:
+        import base64
+        import logging
+
+        secret_plaintext = "sk-live-external-super-secret-42"
+        fetch_calls: List[str] = []
+
+        def fake_fetcher(canonical_ref: str) -> Dict[str, Any]:
+            fetch_calls.append(canonical_ref)
+            return {
+                "payload": {
+                    "data": base64.b64encode(f"{secret_plaintext}\n".encode("utf-8")).decode("ascii")
+                }
+            }
+
+        captured_logs: List[str] = []
+
+        class _CaptureHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                captured_logs.append(self.format(record))
+
+        handler = _CaptureHandler()
+        callbacks.logger.addHandler(handler)
+        callbacks._structured_logger.addHandler(handler)
+        try:
+            ref = "projects/demo-proj/secrets/agy-ext-openai/versions/latest"
+            val1 = callbacks.resolve_external_secret_value(
+                ref,
+                expected_project_id="demo-proj",
+                ttl_sec=300.0,
+                fetcher=fake_fetcher,
+            )
+            val2 = callbacks.resolve_external_secret_value(
+                ref,
+                expected_project_id="demo-proj",
+                ttl_sec=300.0,
+                fetcher=fake_fetcher,
+            )
+            self.assertEqual(val1, secret_plaintext)
+            self.assertEqual(val2, secret_plaintext)
+            self.assertEqual(fetch_calls, [ref])
+
+            # Expired TTL forces a fresh fetch
+            with callbacks._EXTERNAL_SECRET_CACHE_LOCK:
+                callbacks._EXTERNAL_SECRET_CACHE[ref] = (0.0, secret_plaintext)
+            val3 = callbacks.resolve_external_secret_value(
+                ref,
+                expected_project_id="demo-proj",
+                ttl_sec=300.0,
+                fetcher=fake_fetcher,
+            )
+            self.assertEqual(val3, secret_plaintext)
+            self.assertEqual(len(fetch_calls), 2)
+
+            # Invalid ref rejects before calling fetcher
+            with self.assertRaises(ValueError):
+                callbacks.resolve_external_secret_value(
+                    "projects/other-proj/secrets/agy-ext-openai/versions/latest",
+                    expected_project_id="demo-proj",
+                    fetcher=fake_fetcher,
+                )
+            self.assertEqual(len(fetch_calls), 2)
+
+            # Default REST API fetch path uses Secret Manager v1 :access URL + ADC Bearer token
+            callbacks.clear_external_secret_cache()
+            requested_urls: List[str] = []
+            requested_headers: List[Dict[str, str]] = []
+
+            class _FakeResp:
+                def raise_for_status(self) -> None:
+                    return None
+
+                def json(self) -> Dict[str, Any]:
+                    return {
+                        "payload": {
+                            "data": base64.b64encode(secret_plaintext.encode("utf-8")).decode("ascii")
+                        }
+                    }
+
+            def fake_httpx_get(url: str, headers: Dict[str, str], timeout: float) -> _FakeResp:
+                requested_urls.append(url)
+                requested_headers.append(headers)
+                return _FakeResp()
+
+            with (
+                mock.patch.object(
+                    callbacks, "_get_secret_manager_access_token_sync", return_value="fake-adc-token"
+                ),
+                mock.patch.object(callbacks, "httpx", SimpleNamespace(get=fake_httpx_get)),
+            ):
+                rest_val = callbacks.resolve_external_secret_value(
+                    "projects/demo-proj/secrets/agy-ext-mistral",
+                    expected_project_id="demo-proj",
+                )
+            self.assertEqual(rest_val, secret_plaintext)
+            self.assertEqual(
+                requested_urls,
+                [
+                    "https://secretmanager.googleapis.com/v1/"
+                    "projects/demo-proj/secrets/agy-ext-mistral/versions/latest:access"
+                ],
+            )
+            self.assertEqual(requested_headers[0]["Authorization"], "Bearer fake-adc-token")
+        finally:
+            callbacks.logger.removeHandler(handler)
+            callbacks._structured_logger.removeHandler(handler)
+
+        for log_line in captured_logs:
+            self.assertNotIn(secret_plaintext, log_line)
+
+    async def test_compat_pre_call_hook_injects_resolved_api_key_and_strips_agy_secret_ref(self) -> None:
+        compat = callbacks.AntigravityCompatCallback()
+        secret_plaintext = "sk-live-injected-runtime-key"
+
+        with (
+            mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "demo-proj"}, clear=False),
+            mock.patch.object(
+                callbacks, "resolve_external_secret_value", return_value=secret_plaintext
+            ) as mock_resolve,
+        ):
+            payload_lp: Dict[str, Any] = {
+                "model": "openai/gpt-5",
+                "litellm_params": {
+                    "model": "openai/gpt-5",
+                    "agy_secret_ref": "projects/demo-proj/secrets/agy-ext-openai/versions/latest",
+                },
+            }
+            out_lp = await compat.async_pre_call_hook(_make_user_key_dict(), None, payload_lp, "completion")
+            self.assertNotIn("agy_secret_ref", out_lp)
+            self.assertNotIn("agy_secret_ref", out_lp["litellm_params"])
+            self.assertEqual(out_lp["api_key"], secret_plaintext)
+            self.assertEqual(out_lp["litellm_params"]["api_key"], secret_plaintext)
+            mock_resolve.assert_called_once()
+
+            payload_top: Dict[str, Any] = {
+                "model": "deepseek/deepseek-r1",
+                "agy_secret_ref": "projects/demo-proj/secrets/agy-ext-deepseek/versions/2",
+            }
+            out_top = await compat.async_pre_call_hook(_make_user_key_dict(), None, payload_top, "completion")
+            self.assertNotIn("agy_secret_ref", out_top)
+            self.assertEqual(out_top["api_key"], secret_plaintext)
+
+        # Forbidden secret ref fails closed with HTTP 403 and still strips agy_secret_ref
+        with mock.patch.dict(os.environ, {"GCP_PROJECT_ID": "demo-proj"}, clear=False):
+            bad_payload: Dict[str, Any] = {
+                "model": "openai/gpt-5",
+                "litellm_params": {
+                    "agy_secret_ref": "projects/demo-proj/secrets/agy-pg-password/versions/latest",
+                },
+            }
+            with self.assertLogs(callbacks.logger, level="WARNING"):
+                with self.assertRaises(HTTPException) as cm_403:
+                    await compat.async_pre_call_hook(
+                        _make_user_key_dict(), None, bad_payload, "completion"
+                    )
+            self.assertEqual(cm_403.exception.status_code, 403)
+            self.assertNotIn("agy_secret_ref", bad_payload["litellm_params"])
+            self.assertNotIn("api_key", bad_payload)
+
+    async def test_dynamic_model_prefix_normalization_pricing_and_egress_boundary_logging(self) -> None:
+        self.assertEqual(callbacks._normalize_model_id("meta/llama-4-maverick"), "llama-4-maverick")
+        self.assertEqual(
+            callbacks._normalize_model_id("vertex_ai/meta/llama-4-maverick"),
+            "llama-4-maverick",
+        )
+        self.assertEqual(callbacks._normalize_model_id("mistral/mistral-large-2"), "mistral-large-2")
+        self.assertEqual(callbacks._normalize_model_id("deepseek/deepseek-r1"), "deepseek-r1")
+        self.assertEqual(callbacks._normalize_model_id("azure/gpt-4o-eastus"), "gpt-4o-eastus")
+        self.assertEqual(
+            callbacks._normalize_model_id("openai_compatible/qwen-3-coder"),
+            "qwen-3-coder",
+        )
+
+        dynamic_hashes = {
+            "agy:model:llama-4-maverick": {
+                "enabled": "true",
+                "input_usd_per_1m": "0.50",
+                "output_usd_per_1m": "2.00",
+                "cached_input_usd_per_1m": "0.10",
+                "egress_boundary": "in_perimeter_gcp",
+                "wire_protocol": "openai",
+            },
+            "agy:model:mistral-large-2": {
+                "enabled": "true",
+                "input_usd_per_1m": "2.00",
+                "output_usd_per_1m": "6.00",
+                "cached_input_usd_per_1m": "0.20",
+                "egress_boundary": "in_perimeter_gcp",
+                "wire_protocol": "openai",
+            },
+            "agy:model:deepseek-r1": {
+                "enabled": "true",
+                "input_usd_per_1m": "1.20",
+                "output_usd_per_1m": "4.80",
+                "cached_input_usd_per_1m": "0.30",
+                "egress_boundary": "external_egress",
+                "wire_protocol": "openai",
+            },
+            "agy:model:gpt-4o-eastus": {
+                "enabled": "true",
+                "input_usd_per_1m": "2.50",
+                "output_usd_per_1m": "10.00",
+                "cached_input_usd_per_1m": "1.25",
+                "egress_boundary": "external_egress",
+                "wire_protocol": "openai",
+            },
+        }
+
+        cases = [
+            ("vertex_ai/meta/llama-4-maverick", "llama-4-maverick", "in_perimeter_gcp", "250000"),
+            ("mistral/mistral-large-2", "mistral-large-2", "in_perimeter_gcp", "800000"),
+            ("deepseek/deepseek-r1", "deepseek-r1", "external_egress", "600000"),
+            ("azure/gpt-4o-eastus", "gpt-4o-eastus", "external_egress", "1250000"),
+        ]
+        for raw_model, expected_norm, expected_egress, expected_micro_usd in cases:
+            fake_redis = FakeAsyncRedis(check_result=["ALLOW", "", 10, ""], hashes=dynamic_hashes)
+            cb = callbacks.HierarchicalBudgetCallback()
+            cb._redis = fake_redis
+            cb._lua_sha = "fake-sha"
+
+            req_data: Dict[str, Any] = {
+                "model": raw_model,
+                "messages": [{"role": "user", "content": "Hello"}],
+            }
+            out = await cb.async_pre_call_hook(_make_user_key_dict(), None, req_data, "completion")
+            ctx = out["metadata"]["_agy_ctx"]
+            self.assertEqual(ctx["requested_model"], expected_norm)
+            self.assertEqual(ctx["egress_boundary"], expected_egress)
+            self.assertEqual(ctx["wire_protocol"], "openai")
+
+            emitted_logs: List[str] = []
+            with mock.patch.object(
+                callbacks._structured_logger, "info", side_effect=emitted_logs.append
+            ):
+                await cb.async_log_success_event(
+                    kwargs={"litellm_params": {"metadata": out["metadata"]}},
+                    response_obj={
+                        "usage": {"prompt_tokens": 100_000, "completion_tokens": 100_000},
+                        "choices": [{"message": {"content": "ok"}}],
+                    },
+                    start_time=0.0,
+                    end_time=1.0,
+                )
+            # Verify live Redis dynamic pricing settlement
+            self.assertEqual(fake_redis.calls[1]["argv"][2], expected_micro_usd)
+
+            # Verify structured completion log contains egress_boundary + wire_protocol + baseline fields
+            self.assertEqual(len(emitted_logs), 1)
+            log_obj = json.loads(emitted_logs[0])
+            self.assertEqual(log_obj["message"], "Gateway inference completed")
+            self.assertEqual(log_obj["served_model"], expected_norm)
+            self.assertEqual(log_obj["egress_boundary"], expected_egress)
+            self.assertEqual(log_obj["wire_protocol"], "openai")
+            self.assertEqual(log_obj["http_status"], 200)
+            self.assertEqual(log_obj["input_tokens"], 100_000)
+            self.assertEqual(log_obj["output_tokens"], 100_000)
+
+        # Verify Anthropic multi-frame SSE usage merge (message_start + message_delta)
+        anth_redis = FakeAsyncRedis(
+            check_result=["ALLOW", "", 10, ""],
+            hashes={
+                "agy:model:claude-sonnet-5-5": {
+                    "enabled": "true",
+                    "input_usd_per_1m": "2.00",
+                    "output_usd_per_1m": "10.00",
+                    "egress_boundary": "external_egress",
+                    "wire_protocol": "anthropic",
+                }
+            },
+        )
+        cb_anth = callbacks.HierarchicalBudgetCallback()
+        cb_anth._redis = anth_redis
+        cb_anth._lua_sha = "fake-sha"
+        anth_req: Dict[str, Any] = {
+            "model": "anthropic/claude-sonnet-5-5",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }
+        anth_out = await cb_anth.async_pre_call_hook(
+            _make_user_key_dict(), None, anth_req, "anthropic_messages"
+        )
+
+        async def _anth_sse():
+            yield b'data: {"type":"message_start","message":{"usage":{"input_tokens":50000}}}\n\n'
+            yield b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi!"}}\n\n'
+            yield b'data: {"type":"message_delta","usage":{"output_tokens":10000}}\n\n'
+
+        chunks = [
+            c
+            async for c in cb_anth.async_post_call_streaming_iterator_hook(
+                _make_user_key_dict(), _anth_sse(), anth_out
+            )
+        ]
+        self.assertEqual(len(chunks), 3)
+        await cb_anth.async_log_success_event(
+            kwargs={"litellm_params": {"metadata": anth_out["metadata"]}},
+            response_obj=None,
+            start_time=0.0,
+            end_time=1.0,
+        )
+        # 50k*$2 + 10k*$10 = 100,000 + 100,000 = 200,000 micro-USD
+        self.assertEqual(anth_redis.calls[1]["argv"][2], "200000")
+
+    def test_terraform_security_module_scopes_external_secret_iam_to_explicit_agy_ext_list(self) -> None:
+        sec_dir = GATEWAY_DIR.parent / "infra" / "terraform" / "modules" / "security"
+        main_tf = (sec_dir / "main.tf").read_text(encoding="utf-8")
+        vars_tf = (sec_dir / "variables.tf").read_text(encoding="utf-8")
+
+        self.assertIn('variable "external_provider_secret_ids"', vars_tf)
+        self.assertIn("agy-ext-", vars_tf)
+        self.assertIn(
+            'resource "google_secret_manager_secret_iam_member" "gateway_external_provider_secret_access"',
+            main_tf,
+        )
+        self.assertIn("for_each  = toset(var.external_provider_secret_ids)", main_tf)
+        self.assertIn('role      = "roles/secretmanager.secretAccessor"', main_tf)
+        # Ensure gateway_project_roles never includes project-wide Secret Manager access
+        project_roles_block = main_tf.split("gateway_project_roles = [", 1)[1].split("]", 1)[0]
+        self.assertNotIn("secretmanager", project_roles_block)
+
+
 if __name__ == "__main__":
     unittest.main()
