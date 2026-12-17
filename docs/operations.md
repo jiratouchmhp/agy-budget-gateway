@@ -161,7 +161,22 @@ Reconciliation status values:
 
 Cloud Scheduler job `agy-idp-directory-sync-<env>` runs every 15 minutes (`*/15 * * * *` UTC). In `multi_device` or IAP deployments it triggers Cloud Run Job `agy-idp-directory-sync-job-<env>` via OAuth. In `internal_vpc` without IAP it sends an OIDC-signed `POST /api/v1/identity/sync` to the Control Plane.
 
-In `directory_api_live` mode (Google Cloud Identity or Entra ID), sync creates or updates mapped group members and offboards users removed from all mapped groups (or disabled in Entra) when `autoOffboardEnabled` is true. Virtual keys are deleted immediately (`BOOTSTRAP_ADMIN_EMAIL` is excluded to avoid lockout).
+In `directory_api_live` mode (Google Cloud Identity or Entra ID), sync creates or updates mapped group members and offboards users removed from all mapped groups (or disabled in Entra) when `autoOffboardEnabled` is true. Virtual keys and DPoP devices are revoked immediately (`BOOTSTRAP_ADMIN_EMAIL` is excluded to avoid lockout).
+
+### Managing multiple Identity Providers (Multi-IdP User Lifecycle)
+
+Organizations running hybrid identity estates (for example, Google Cloud Identity for core engineering plus Microsoft Entra ID for corporate subsidiaries, or Generic OIDC / ThaID for contractors and citizens) can connect multiple sources in **Access → Identity & SSO** (`/api/v1/identity/sources`). Every real person resolves to **one canonical `user_id` and one unified monthly/daily budget cap**, linked to one or more external subjects in `user_identities`:
+
+- **Account Linking Policy (`PUT /api/v1/identity/policies`):**
+  - `verified_email` *(default)*: Links an incoming identity from another enabled source to an existing canonical user only when `email_verified=true`, the email domain matches the source's `allowedDomains` (if configured), and lower-trust partner sources cannot hijack privileged admin roles.
+  - `strict_per_source`: Never auto-links across different IdP sources by email; flags `IDENTITY_CONFLICT` until an `org_admin` links or resolves the account explicitly.
+- **Multi-Source Conflict Precedence (`multiIdpConflictPolicy`):**
+  - `source_priority` *(default)*: The enabled source with the lowest integer `priority` owns the user's authoritative BU, Team, and Role; secondary sources still link cleanly for SSO sign-in without overwriting team/role assignments.
+  - `highest_privilege`: Authoritative source sets BU/Team while keeping the highest-privilege mapped role across active sources.
+  - `manual_review`: Preserves current BU/Team/Role and sets `identityConflict=true`, surfacing the user under **Access → Identity & SSO → Users & Multi-IdP Links (Conflicts Only)** where an `org_admin` picks the winning source (`POST /api/v1/identity/users/:userId/resolve-conflict`).
+- **Safe Cross-Source Offboarding (`crossSourceOffboardPolicy`):**
+  - `primary_authoritative` *(default)*: Removing a user from a **secondary** IdP only unlinks that secondary identity (`user_identities.status = 'unlinked'`) and keeps their active keys/devices intact while active in their primary IdP; disabling or removing them from their authoritative primary source triggers full offboarding and immediate key/device revocation.
+  - `all_sources_absent`: Unlinks removed sources individually and triggers full offboarding only when absent from every enabled linked source (or explicitly disabled in their authoritative IdP). Manual admin suspensions (`statusSource = 'admin'`) always win over all IdP sources.
 
 Run a dry-run preview first (`POST /api/v1/identity/sync?dryRun=true`) to inspect planned creates, updates, and offboards with zero database writes, or trigger a live sync manually:
 

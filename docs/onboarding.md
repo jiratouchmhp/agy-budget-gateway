@@ -233,8 +233,18 @@ Until onboarding completes, `org_admin` users land in the 4-Step Setup Wizard (`
 Endpoints: `POST /api/v1/onboarding/test-idp`, `POST /api/v1/onboarding/idp`
 
 1. Confirm `activeProvider` and provider fields (`gcpDomain`/`gcpCustomerId`, `entraTenantId`/`entraClientId`, `oidcIssuerUrl`/`oidcClientId`, or `allowLocalSelfRegistration` for `standalone_local`).
-2. Click **Test IdP & Discover Live Groups**. The backend validates `<issuer>/.well-known/openid-configuration` through an SSRF guard (HTTPS only, no private or metadata IPs) and queries live groups from Cloud Identity or Microsoft Graph.
+2. Click **Test IdP & Discover Live Groups**. The backend validates `<issuer>/.well-known/openid-configuration` and `jwks_uri` through an SSRF guard (HTTPS only, no private or metadata IPs), checks `AUTH_MODE` compatibility, probes live groups from Cloud Identity or Microsoft Graph, and flags potential admin-lockout issues before saving.
 3. Confirm the sync interval (default `15` minutes) and `autoOffboardEnabled` (`true` recommended), then save to advance to Step 2.
+
+#### Day-2 IdP Onboarding & Multi-IdP Setup Wizard (`Access → Identity & SSO`)
+
+After initial onboarding, **Access** displays an always-visible IdP health indicator in the workspace header (`Connected`, `Action Required`, `Local Mode`, or `Not Configured`) alongside a status-first **Identity & SSO** overview. Click **Set Up IdP** or **+ Connect IdP** to open the 5-step **IdP Setup Wizard** without exposing raw multi-provider forms:
+
+1. **Choose Provider & Role:** Select `Google Cloud Identity`, `Microsoft Entra ID`, `Generic OIDC` (Okta / Ping / Keycloak / ThaID Direct), or `Standalone Local`. When connecting multiple identity sources, assign each source a name, priority rank (lower = higher authority), and optional allowed email domains.
+2. **Connection & Setup Guide:** Fill only the fields required by the chosen provider alongside copyable Service Account email or OIDC Redirect URI instructions.
+3. **Live Pre-Flight Test (Required Before Apply):** Calls `POST /api/v1/identity/test-connection` against the **unsaved candidate settings** (zero database writes). Verifies `AUTH_MODE` compatibility, SSRF-guarded OIDC discovery, live JWKS signing keys, server secret readiness, live Directory API group discovery, admin lockout safety, and an optional user/group access resolution preview. Critical failures block Apply; soft warnings (such as `JIT Claims Only` before `Groups Reader` is granted) require explicit acknowledgement.
+4. **Group Mappings, Policy & Candidate Dry-Run:** Map live discovered groups and run a candidate dry-run sync (`POST /api/v1/identity/sync?dryRun=true` with staged config and mappings) to inspect planned creates, updates, offboards, or cross-source unlinks before committing.
+5. **Review Diff & Apply:** Review changes, apply the source + staged mappings, and optionally run an initial live directory sync. Third-party citizen portals (`Partner Portals (ThaID)`) also include a pre-save **Test Connection** check (`POST /api/v1/identity/partners/test`) for live JWKS, PEM, or HMAC validation.
 
 #### Step 2: Organization, Teams & Budgets
 
