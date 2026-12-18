@@ -1,15 +1,26 @@
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import type {
-  AuthSessionResponse,
-  BudgetStatus,
-  FinOpsStatusClass,
-  OpsCapabilities,
-  PortalWhoAmIResponse,
-  ScopeType,
-  TelemetrySourceId,
-  UsageTimeRange,
+import {
+  getRoleCapabilities,
+  type AuthSessionResponse,
+  type BudgetStatus,
+  type FinOpsStatusClass,
+  type OpsCapabilities,
+  type PortalWhoAmIResponse,
+  type ScopeType,
+  type TelemetrySourceId,
+  type UsageTimeRange,
+  type UserRole,
 } from '@agy/shared';
-import { Command, Lock, RefreshCw, ShieldAlert } from 'lucide-react';
+import {
+  Command,
+  Lock,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  UserPlus,
+  X,
+} from 'lucide-react';
 import {
   getCapabilities,
   getHealth,
@@ -211,8 +222,11 @@ function readInitialRoute(): {
   }
   if (rawTab === 'access' || rawTab === 'identity') {
     const at: AccessTab =
-      rawSub === 'audit' || rawSub === 'keys' ? rawSub : 'identity';
+      rawSub === 'audit' || rawSub === 'keys' || rawSub === 'roles' ? rawSub : 'identity';
     return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: at, range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+  }
+  if (rawTab === 'roles') {
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'roles', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
   }
   if (rawTab === 'audit') {
     return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'audit', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
@@ -261,6 +275,8 @@ export function App() {
   const [budgetsStatusFilter, setBudgetsStatusFilter] = useState<'all' | BudgetStatus>(
     initial.budgetsStatus,
   );
+  const [peopleRoleFilter, setPeopleRoleFilter] = useState<UserRole | ''>('');
+  const [addUserNonce, setAddUserNonce] = useState(0);
   const [gatewayTab, setGatewayTab] = useState<GatewayTab>(initial.gatewayTab);
   const [accessTab, setAccessTab] = useState<AccessTab>(initial.accessTab);
   const [auditInitialPlane, setAuditInitialPlane] = useState<'finops' | 'tools' | 'soc' | 'alerts' | 'admin'>(
@@ -291,8 +307,8 @@ export function App() {
   const [capabilities, setCapabilities] = useState<OpsCapabilities | null>(null);
   const [whoAmI, setWhoAmI] = useState<PortalWhoAmIResponse | null>(null);
   const [onboardingCompleted, setOnboardingCompleted] = useState(true);
-  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
-  const [wizardForcedOpen, setWizardForcedOpen] = useState(false);
+  const [quickStartDismissed, setQuickStartDismissed] = useState(false);
+  const [onboardingWizardOpen, setOnboardingWizardOpen] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [iapSessionExpired, setIapSessionExpired] = useState(false);
   const [deviceApprovalIntent, setDeviceApprovalIntent] = useState<DeviceApprovalIntent | null>(
@@ -391,26 +407,27 @@ export function App() {
 
   const userRole = whoAmI?.user?.role ?? null;
   const userTeamId = whoAmI?.user?.teamId ?? null;
+  const currentUserId = whoAmI?.user?.userId ?? null;
+  const currentBuId = whoAmI?.user?.buId ?? null;
   const isAuthenticated = whoAmI?.authenticated ?? false;
   const isUnenrolledIap = Boolean(isAuthenticated && whoAmI?.authSource === 'iap' && !whoAmI?.user);
   const isIapAccessPending = Boolean(
     isUnenrolledIap && (capabilities?.unmappedUserPolicy === 'deny' || !whoAmI?.canSelfEnroll),
   );
-  const isDeveloperLocked = userRole === 'developer' || isUnenrolledIap;
-  const isOrgAdmin = userRole === 'org_admin';
-  const isAdminRole = !isAuthenticated || userRole === 'org_admin' || userRole === 'bu_admin';
-  const canAccessOpsConsole = !isDeveloperLocked;
+  const isDevOpenUnauthenticated = !isAuthenticated && capabilities?.authMode === 'dev_open';
+  const effectiveRole: UserRole | null = isDevOpenUnauthenticated ? 'org_admin' : userRole;
+  const roleCaps = getRoleCapabilities(effectiveRole);
+  const isOrgAdmin = effectiveRole === 'org_admin';
+  const canAccessOpsConsole = roleCaps.canViewOrgAndFinops && !isUnenrolledIap;
   const isLiveGateway = capabilities?.liveGatewayConnected === true;
   const showSimulator =
     (isLiveGateway || capabilities?.enableGatewaySimulator !== false) &&
-    (!isAuthenticated || userRole !== 'finops_viewer');
-  const canViewHealth =
-    !isAuthenticated || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'finops_viewer';
-  const canViewIdentity = isAdminRole;
-  const canViewKeys =
-    !isAuthenticated || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'team_manager';
-  const canViewOps = isAdminRole;
-  const canViewAdminAudit = isAdminRole || userRole === 'finops_viewer';
+    roleCaps.canUseGatewaySimulator;
+  const canViewHealth = roleCaps.canViewSystemHealth;
+  const canViewIdentity = roleCaps.canManageIdentityAndSync || roleCaps.canViewIdentityReadOnly;
+  const canViewKeys = roleCaps.canManageDevicesAndKeys;
+  const canViewOps = roleCaps.canManageSettingsAndGuardrails || roleCaps.canViewSettingsReadOnly;
+  const canViewAdminAudit = roleCaps.canViewAdminAudit;
 
   const isAuthGateMode =
     capabilities?.authMode === 'oidc_sso' ||
@@ -426,14 +443,39 @@ export function App() {
       !isIapAccessPending &&
       !isUnenrolledIap,
   );
+  // Direct Admin Landing: never auto-lock org_admin into the full-screen Setup Wizard on first login.
+  // Admins open the Setup Wizard explicitly from the sidebar or the dismissible Quick Start strip.
   const showOnboardingWizard =
     !requiresAuthGate &&
     !requiresGcpIapAuth &&
     !isIapAccessPending &&
     !showDeviceApproval &&
-    (wizardForcedOpen || (isOrgAdmin && !onboardingCompleted && !onboardingDismissed));
+    onboardingWizardOpen;
 
   const effectiveMode: AppMode = canAccessOpsConsole ? mode : 'portal';
+  const showQuickStartStrip =
+    effectiveMode === 'admin' &&
+    isOrgAdmin &&
+    Boolean(capabilities) &&
+    !capabilities?.onboardingCompleted &&
+    !onboardingCompleted &&
+    !quickStartDismissed;
+
+  const resolveDefaultAccessTab = useCallback((): AccessTab => {
+    if (canViewIdentity) return 'identity';
+    if (canViewKeys) return 'keys';
+    return 'roles';
+  }, [canViewIdentity, canViewKeys]);
+
+  // Keep active accessTab valid for the signed-in role (e.g. finops_viewer -> 'roles')
+  useEffect(() => {
+    if (booting || !canAccessOpsConsole) return;
+    if (accessTab === 'identity' && !canViewIdentity) {
+      setAccessTab(resolveDefaultAccessTab());
+    } else if (accessTab === 'keys' && !canViewKeys) {
+      setAccessTab(resolveDefaultAccessTab());
+    }
+  }, [booting, canAccessOpsConsole, accessTab, canViewIdentity, canViewKeys, resolveDefaultAccessTab]);
 
   // Global ⌘K / Ctrl+K quick search shortcut (Ops Console)
   useEffect(() => {
@@ -624,8 +666,8 @@ export function App() {
   }
 
   async function handleAuthenticated(session: AuthSessionResponse) {
-    setOnboardingDismissed(false);
-    setWizardForcedOpen(false);
+    setQuickStartDismissed(false);
+    setOnboardingWizardOpen(false);
     setOnboardingCompleted(session.onboardingCompleted);
 
     if (session.user.role === 'developer') {
@@ -643,8 +685,9 @@ export function App() {
       await logoutUser();
     } finally {
       setSigningOut(false);
-      setWizardForcedOpen(false);
-      setOnboardingDismissed(false);
+      setOnboardingWizardOpen(false);
+      setQuickStartDismissed(false);
+      setPeopleRoleFilter('');
       setPendingTopupsCount(0);
       setOrgQuota(null);
       setActivityOpen(false);
@@ -655,46 +698,75 @@ export function App() {
 
   async function handleOnboardingCompleted() {
     setOnboardingCompleted(true);
-    setOnboardingDismissed(false);
-    setWizardForcedOpen(false);
+    setQuickStartDismissed(true);
+    setOnboardingWizardOpen(false);
     setMode('admin');
     setActiveSection('dashboard');
     await loadBootContext(false);
   }
 
   function handleOnboardingSkip() {
-    setOnboardingDismissed(true);
-    setWizardForcedOpen(false);
+    setOnboardingWizardOpen(false);
     setMode('admin');
     setActiveSection('dashboard');
   }
 
   function handleOpenOnboarding() {
-    setOnboardingDismissed(false);
-    setWizardForcedOpen(true);
+    setOnboardingWizardOpen(true);
   }
 
   async function handleResetOnboarding() {
     await resetOnboarding();
     setOnboardingCompleted(false);
-    setOnboardingDismissed(false);
-    setWizardForcedOpen(true);
+    setQuickStartDismissed(false);
+    setOnboardingWizardOpen(true);
     await loadBootContext(false);
   }
 
   function handleSelectSection(section: PrimarySection) {
-    if (section !== 'budgets') setBudgetsStatusFilter('all');
+    if (section !== 'budgets') {
+      setBudgetsStatusFilter('all');
+      setPeopleRoleFilter('');
+    }
     if (section !== 'dashboard') setDashboardScope(null);
+    if (section === 'access') {
+      if (
+        (accessTab === 'identity' && !canViewIdentity) ||
+        (accessTab === 'keys' && !canViewKeys)
+      ) {
+        setAccessTab(resolveDefaultAccessTab());
+      }
+    }
     setMode('admin');
     setActiveSection(section);
   }
 
   function handleSelectBudgetsTab(tab: BudgetsTab) {
     setBudgetsStatusFilter('all');
+    setPeopleRoleFilter('');
     setDashboardScope(null);
     setBudgetsTab(tab);
     setMode('admin');
     setActiveSection('budgets');
+  }
+
+  function handleOpenPeopleWithRole(role?: UserRole) {
+    setDashboardScope(null);
+    setBudgetsStatusFilter('all');
+    setPeopleRoleFilter(role ?? '');
+    setBudgetsTab('people');
+    setMode('admin');
+    setActiveSection('budgets');
+  }
+
+  function handleQuickStartAddLocalUser() {
+    setDashboardScope(null);
+    setBudgetsStatusFilter('all');
+    setPeopleRoleFilter('');
+    setBudgetsTab('people');
+    setMode('admin');
+    setActiveSection('budgets');
+    setAddUserNonce((n) => n + 1);
   }
 
   function handleSelectGatewayTab(tab: GatewayTab) {
@@ -939,6 +1011,60 @@ export function App() {
               />
 
               <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-7">
+                {showQuickStartStrip ? (
+                  <div
+                    data-testid="quickstart-strip"
+                    className="mb-5 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-line bg-card px-4 py-2.5 text-xs shadow-[var(--shadow-ledger)]"
+                  >
+                    <p className="min-w-0 text-mid">
+                      <span className="font-semibold text-ink">Starter workspace ready</span>
+                      <span className="mx-1.5 text-muted">·</span>
+                      <span>Add local users or connect your corporate IdP anytime.</span>
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        id="quickstart-add-local-user"
+                        data-testid="quickstart-add-local-user"
+                        onClick={handleQuickStartAddLocalUser}
+                        className="ledger-btn-primary h-7 px-2.5 text-[11.5px]"
+                      >
+                        <UserPlus className="size-3.5" strokeWidth={1.8} />
+                        Add Local User
+                      </button>
+                      <button
+                        type="button"
+                        id="quickstart-connect-idp"
+                        data-testid="quickstart-connect-idp"
+                        onClick={() => handleSelectAccessTab('identity')}
+                        className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
+                      >
+                        <ShieldCheck className="size-3.5" strokeWidth={1.8} />
+                        Connect IdP
+                      </button>
+                      <button
+                        type="button"
+                        id="quickstart-open-wizard"
+                        data-testid="quickstart-open-wizard"
+                        onClick={handleOpenOnboarding}
+                        className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
+                      >
+                        <Sparkles className="size-3.5" strokeWidth={1.8} />
+                        Open Setup Wizard
+                      </button>
+                      <button
+                        type="button"
+                        id="quickstart-dismiss"
+                        data-testid="quickstart-dismiss"
+                        aria-label="Dismiss quick start strip"
+                        onClick={() => setQuickStartDismissed(true)}
+                        className="grid size-7 place-items-center rounded-lg text-muted transition-colors hover:bg-well hover:text-ink"
+                      >
+                        <X className="size-3.5" strokeWidth={1.8} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
                 <WorkspaceErrorBoundary>
                   {effectiveMode === 'portal' ? (
                     <Suspense fallback={<LoadingLedger rows={5} />}>
@@ -952,7 +1078,7 @@ export function App() {
                     <DashboardPage
                       capabilities={capabilities}
                       approverEmail={whoAmI?.user?.email}
-                      userRole={userRole}
+                      userRole={effectiveRole}
                       userTeamId={userTeamId}
                       isOrgAdmin={isOrgAdmin}
                       onboardingCompleted={onboardingCompleted}
@@ -973,20 +1099,28 @@ export function App() {
                       initialTab={budgetsTab}
                       onTabChange={setBudgetsTab}
                       initialStatusFilter={budgetsStatusFilter}
-                      userRole={userRole}
+                      initialRoleFilter={peopleRoleFilter}
+                      onRoleFilterChange={setPeopleRoleFilter}
+                      userRole={effectiveRole}
+                      isOrgAdmin={isOrgAdmin}
+                      currentUserId={currentUserId}
+                      currentBuId={currentBuId}
                       userTeamId={userTeamId}
+                      capabilities={capabilities}
                       operatorEmail={whoAmI?.user?.email}
                       pendingTopupsCount={pendingTopupsCount}
                       onPendingCountChange={setPendingTopupsCount}
                       onInspectUsage={handleInspectScopeUsage}
+                      openAddUserNonce={addUserNonce}
                     />
                   ) : activeSection === 'gateway' ? (
                     <GatewayWorkspace
                       initialTab={gatewayTab}
                       onTabChange={setGatewayTab}
                       capabilities={capabilities}
-                      userRole={userRole}
+                      userRole={effectiveRole}
                       isOrgAdmin={isOrgAdmin}
+                      currentBuId={currentBuId}
                       onboardingCompleted={onboardingCompleted}
                       operatorEmail={whoAmI?.user?.email}
                       canViewOps={canViewOps}
@@ -1013,10 +1147,11 @@ export function App() {
                     <div
                       onClickCapture={(e) => {
                         const btn = (e.target as HTMLElement | null)?.closest?.(
-                          '#access-tab-identity, #access-tab-keys, #access-tab-audit',
+                          '#access-tab-identity, #access-tab-roles, #access-tab-keys, #access-tab-audit',
                         );
                         if (!btn) return;
                         if (btn.id === 'access-tab-identity') setAccessTab('identity');
+                        else if (btn.id === 'access-tab-roles') setAccessTab('roles');
                         else if (btn.id === 'access-tab-keys') setAccessTab('keys');
                         else if (btn.id === 'access-tab-audit') setAccessTab('audit');
                       }}
@@ -1026,12 +1161,10 @@ export function App() {
                         initialAuditPlane={auditInitialPlane}
                         initialAuditStatusClass={auditInitialStatusClass}
                         capabilities={capabilities}
-                        userRole={userRole}
+                        userRole={effectiveRole}
                         canViewIdentity={canViewIdentity}
-                        onOpenPeople={() => {
-                          setBudgetsTab('people');
-                          setActiveSection('budgets');
-                        }}
+                        onOpenPeople={() => handleOpenPeopleWithRole()}
+                        onOpenPeopleWithRole={handleOpenPeopleWithRole}
                       />
                     </div>
                   )}

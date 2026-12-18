@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   EXTENSION_PUBLISHER_ID_REGEX,
+  getRoleCapabilities,
   type DeploymentProfile,
   type MdmBundleResponse,
   type OpsCapabilities,
@@ -57,6 +58,7 @@ interface GatewayWorkspaceProps {
   capabilities?: OpsCapabilities | null;
   userRole?: UserRole | null;
   isOrgAdmin?: boolean;
+  currentBuId?: string | null;
   onboardingCompleted?: boolean;
   operatorEmail?: string | null;
   canViewOps: boolean;
@@ -122,6 +124,7 @@ export function GatewayWorkspace({
   capabilities,
   userRole = null,
   isOrgAdmin = false,
+  currentBuId = null,
   onboardingCompleted = true,
   operatorEmail = null,
   canViewOps,
@@ -134,13 +137,21 @@ export function GatewayWorkspace({
   onRefreshCapabilities,
 }: GatewayWorkspaceProps) {
   const { pushToast } = useToast();
-  const canViewHealth =
-    !userRole || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'finops_viewer';
-  const canEditOpsSettings = isOrgAdmin || capabilities?.authMode === 'dev_open';
+  const effectiveRole: UserRole | null =
+    userRole ?? (capabilities?.authMode === 'dev_open' ? 'org_admin' : null);
+  const roleCaps = getRoleCapabilities(effectiveRole);
+  const effectiveIsOrgAdmin = isOrgAdmin || effectiveRole === 'org_admin';
+  const effectiveCanUseConsole = canUseConsole && roleCaps.canUseGatewaySimulator;
+  const canViewHealth = roleCaps.canViewSystemHealth;
+  const effectiveCanViewOps =
+    canViewOps &&
+    (roleCaps.canManageSettingsAndGuardrails || roleCaps.canViewSettingsReadOnly);
+  const canEditOpsSettings =
+    roleCaps.canManageSettingsAndGuardrails || capabilities?.authMode === 'dev_open';
 
   const resolveValidTab = (tab: GatewayTab): GatewayTab => {
-    if (tab === 'ops' && !canViewOps) return 'models';
-    if (tab === 'console' && !canUseConsole) return 'models';
+    if (tab === 'ops' && !effectiveCanViewOps) return 'models';
+    if (tab === 'console' && !effectiveCanUseConsole) return 'models';
     if (tab === 'health' && !canViewHealth) return 'models';
     return tab;
   };
@@ -232,7 +243,7 @@ export function GatewayWorkspace({
 
   useEffect(() => {
     setActiveTab(resolveValidTab(initialTab));
-  }, [initialTab, canViewOps, canUseConsole, canViewHealth]);
+  }, [initialTab, effectiveCanViewOps, effectiveCanUseConsole, canViewHealth]);
 
   useEffect(() => {
     if (!mdmModeTouched && capabilities) {
@@ -273,7 +284,7 @@ export function GatewayWorkspace({
   }, []);
 
   const loadOpsWorkspaceData = useCallback(async (): Promise<OpsSettings | null> => {
-    if (!canViewOps) return null;
+    if (!effectiveCanViewOps) return null;
     setLoadingOpsSettings(true);
     setOpsSettingsError(null);
     try {
@@ -290,6 +301,7 @@ export function GatewayWorkspace({
         const opts: Array<{ value: string; label: string; buId?: string; teamId?: string }> = [];
         for (const org of treeRes.organizations) {
           for (const bu of org.businessUnits) {
+            if (effectiveRole === 'bu_admin' && currentBuId && bu.buId !== currentBuId) continue;
             opts.push({ value: `bu:${bu.buId}`, label: `BU · ${bu.name}`, buId: bu.buId });
             for (const team of bu.teams) {
               opts.push({
@@ -312,13 +324,13 @@ export function GatewayWorkspace({
     } finally {
       setLoadingOpsSettings(false);
     }
-  }, [canViewOps, hydrateFromOpsSettings]);
+  }, [effectiveCanViewOps, effectiveRole, currentBuId, hydrateFromOpsSettings]);
 
   useEffect(() => {
-    if (activeTab === 'ops' && canViewOps) {
+    if (activeTab === 'ops' && effectiveCanViewOps) {
       void loadOpsWorkspaceData();
     }
-  }, [activeTab, canViewOps, loadOpsWorkspaceData]);
+  }, [activeTab, effectiveCanViewOps, loadOpsWorkspaceData]);
 
   const handleSettingsSaved = useCallback(
     (updated: OpsSettings) => {
@@ -690,9 +702,9 @@ export function GatewayWorkspace({
                 : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
             )}
           >
-            Models
+            {roleCaps.canManageModelsAndVault ? 'Models & Vault' : 'Models'}
           </button>
-          {canUseConsole ? (
+          {effectiveCanUseConsole ? (
             <button
               type="button"
               id="gateway-tab-console"
@@ -727,7 +739,7 @@ export function GatewayWorkspace({
               System Health
             </button>
           ) : null}
-          {canViewOps ? (
+          {effectiveCanViewOps ? (
             <button
               type="button"
               id="gateway-tab-ops"
@@ -748,8 +760,8 @@ export function GatewayWorkspace({
       </div>
 
       {activeTab === 'models' ? (
-        <ModelsPage userRole={userRole} />
-      ) : activeTab === 'console' && canUseConsole ? (
+        <ModelsPage userRole={effectiveRole ?? 'developer'} />
+      ) : activeTab === 'console' && effectiveCanUseConsole ? (
         <SimulatorPage
           capabilities={capabilities}
           operatorEmail={operatorEmail}
@@ -759,9 +771,9 @@ export function GatewayWorkspace({
         <SystemHealthPage
           onJumpToAuditErrors={onJumpToAuditErrors}
           onJumpToActiveKeys={onJumpToActiveKeys}
-          onJumpToSettings={canViewOps ? () => selectGatewayTab('ops') : undefined}
+          onJumpToSettings={effectiveCanViewOps ? () => selectGatewayTab('ops') : undefined}
         />
-      ) : activeTab === 'ops' && canViewOps ? (
+      ) : activeTab === 'ops' && effectiveCanViewOps ? (
         <div className="space-y-5" data-testid="gateway-ops-settings-unified">
           {/* Preline Admin Account Settings Underline Sub-Navigation */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line">
@@ -830,7 +842,8 @@ export function GatewayWorkspace({
                 <div className="space-y-5">
                   <OpsSettingsPage
                     capabilities={capabilities}
-                    isOrgAdmin={isOrgAdmin}
+                    userRole={effectiveRole}
+                    isOrgAdmin={effectiveIsOrgAdmin}
                     readOnly={!canEditOpsSettings}
                     onboardingCompleted={onboardingCompleted}
                     operatorEmail={operatorEmail}
@@ -1109,7 +1122,8 @@ export function GatewayWorkspace({
                     <div className="xl:col-span-5">
                       <OpsSettingsPage
                         capabilities={capabilities}
-                        isOrgAdmin={isOrgAdmin}
+                        userRole={effectiveRole}
+                        isOrgAdmin={effectiveIsOrgAdmin}
                         readOnly={!canEditOpsSettings}
                         onboardingCompleted={onboardingCompleted}
                         operatorEmail={operatorEmail}
@@ -2306,7 +2320,7 @@ export function GatewayWorkspace({
           ) : null}
         </div>
       ) : (
-        <ModelsPage userRole={userRole} />
+        <ModelsPage userRole={effectiveRole ?? 'developer'} />
       )}
 
       {/* Impact Confirmation Dialog (GW-03) */}

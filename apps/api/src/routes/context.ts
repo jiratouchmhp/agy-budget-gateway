@@ -51,6 +51,11 @@ import {
 import type { IdpAdapter } from '../services/idpAdapter.js';
 import type { IdpDirectorySyncService } from '../services/idpDirectorySync.js';
 import type { FetchImpl, LiteLlmClient } from '../services/litellmClient.js';
+import {
+  isEmailDomainAllowedForSource,
+  isExplicitPlatformManagedMode,
+  resolveEffectiveRoleManagementMode,
+} from '../services/multiIdpUserResolver.js';
 
 export interface AppServices {
   config: AppConfig;
@@ -253,20 +258,131 @@ export function resolveAllowlistedServiceAccountUser(
 }
 
 /**
- * Attempts live Google Cloud Identity group lookup for an IAP-authenticated user who is not
- * yet in `users`. If any group matches `idp_group_mappings`, creates the active user with their
- * mapped BU/Team/Role and syncs their default budget policy to Redis immediately.
+ * Attempts live Google Cloud Identity provisioning for an IAP-authenticated user who is not
+ * yet in `users`.
+ * - In `platform_managed` mode: respects `unmappedUserPolicy === 'deny'` (returns null -> 403),
+ *   and when JIT is enabled with an explicitly configured platform-managed / directory setup,
+ *   provisions directly into `defaultTeamId` (or first active team) as `developer` without
+ *   requiring any IdP group mappings.
+ * - In `idp_group_mapped` mode: looks up live Cloud Identity groups and creates the user
+ *   with their matched BU/Team/Role.
+ * Syncs both budget policy and user identity to Redis immediately.
  */
 export async function tryAutoProvisionIapUser(
   services: AppServices,
   iapIdentity: IapIdentity,
 ): Promise<User | null> {
   const emailLower = iapIdentity.email.trim().toLowerCase();
-  const [idpConfig, mappings] = await Promise.all([
+  const [idpConfig, allSources, mappings] = await Promise.all([
     services.repo.getIdpConfig(),
+    services.repo.listIdpSources(),
     services.repo.listIdpGroupMappings(),
   ]);
+  const primaryGcpSource =
+    allSources.find((s) => s.provider === 'gcp_cloud_identity' && s.isPrimary) ??
+    allSources.find((s) => s.provider === 'gcp_cloud_identity' && s.enabled) ??
+    null;
   const gcpMappings = mappings.filter((m) => m.idpProvider === 'gcp_cloud_identity');
+  const configuredRoleMode =
+    primaryGcpSource?.roleManagementMode ?? idpConfig.roleManagementMode ?? 'platform_managed';
+  const effectiveUnmappedPolicy =
+    primaryGcpSource?.unmappedUserPolicy ?? idpConfig.unmappedUserPolicy;
+  const explicitlyPlatformManaged = isExplicitPlatformManagedMode(
+    services.repo,
+    primaryGcpSource?.sourceId ?? null,
+  );
+  const effectiveRoleManagementMode = resolveEffectiveRoleManagementMode({
+    configuredMode: configuredRoleMode,
+    sourceMappingsCount: gcpMappings.length,
+    unmappedUserPolicy: effectiveUnmappedPolicy,
+    explicitlyPlatformManaged,
+  });
+
+  if (effectiveRoleManagementMode === 'platform_managed') {
+    if (effectiveUnmappedPolicy === 'deny') {
+      return null;
+    }
+    const effectiveGcpCustomerId = (
+      primaryGcpSource?.gcpCustomerId ||
+      idpConfig.gcpCustomerId ||
+      ''
+    ).trim();
+    if (!explicitlyPlatformManaged && !effectiveGcpCustomerId) {
+      return null;
+    }
+    const domainCheckSource = {
+      allowedDomains: primaryGcpSource?.allowedDomains ?? [],
+      gcpDomain: primaryGcpSource?.gcpDomain || idpConfig.gcpDomain || '',
+      provider: 'gcp_cloud_identity' as const,
+    };
+    if (!isEmailDomainAllowedForSource(emailLower, domainCheckSource)) {
+      return null;
+    }
+
+    const teams = await services.repo.listTeams();
+    const preferredDefaultTeamId = primaryGcpSource?.defaultTeamId ?? idpConfig.defaultTeamId;
+    const defaultTeam =
+      (preferredDefaultTeamId
+        ? teams.find((t) => t.teamId === preferredDefaultTeamId && t.active)
+        : undefined) ??
+      teams.find((t) => t.active) ??
+      teams[0] ??
+      null;
+    if (!defaultTeam || !defaultTeam.active || isCohortExpired(defaultTeam.expiresAt)) {
+      return null;
+    }
+
+    const nowIso = new Date().toISOString();
+    const idpSubject = `iap:${iapIdentity.subject || emailLower}`;
+    let created: User;
+    try {
+      created = await services.repo.createUser({
+        email: emailLower,
+        displayName: deriveDisplayNameFromEmail(emailLower),
+        orgId: defaultTeam.orgId,
+        buId: defaultTeam.buId,
+        teamId: defaultTeam.teamId,
+        role: 'developer',
+        status: 'active',
+        statusSource: 'idp',
+        idpProvider: 'gcp_cloud_identity',
+        idpSubject,
+        authoritativeSourceId: primaryGcpSource?.sourceId ?? null,
+        lastIdpSyncAt: nowIso,
+      });
+    } catch {
+      const raced = await services.repo.getUserByEmail(emailLower);
+      return raced;
+    }
+
+    await services.repo.upsertUserIdentity({
+      userId: created.userId,
+      sourceId: primaryGcpSource?.sourceId ?? null,
+      idpProvider: 'gcp_cloud_identity',
+      idpSubject,
+      externalEmail: emailLower,
+      emailVerified: true,
+      isAuthoritative: true,
+      status: 'active',
+      lastGroups: [],
+      lastSeenAt: nowIso,
+    });
+
+    const opsSettings = await services.repo.getOpsSettings();
+    const policy = await services.repo.upsertBudgetPolicy('user', created.userId, {
+      monthlyUsdLimit: opsSettings.defaultUserMonthlyUsdLimit ?? 100,
+      dailyUsdLimit:
+        opsSettings.defaultUserDailyUsdLimit !== undefined
+          ? opsSettings.defaultUserDailyUsdLimit
+          : 25,
+      downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+      updatedBy: 'iap-platform-managed-jit',
+    });
+    await services.budgetEngine.syncPolicyToRedis(policy);
+    await services.budgetEngine.syncUserIdentityToRedis(created);
+    return created;
+  }
+
   if (gcpMappings.length === 0) {
     return null;
   }
@@ -300,6 +416,7 @@ export async function tryAutoProvisionIapUser(
       teamId: targetTeam.teamId,
       role: matched.assignedRole,
       status: 'active',
+      statusSource: 'idp',
       idpProvider: 'gcp_cloud_identity',
       idpSubject: `iap:${iapIdentity.subject || emailLower}`,
     });

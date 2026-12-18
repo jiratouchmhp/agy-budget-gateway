@@ -9,6 +9,7 @@ import type {
   AdminAuditEvent,
   AuthLoginInput,
   AuthMode,
+  AuthPosture,
   AuthRegisterInput,
   AuthSessionResponse,
   BudgetAlertEvent,
@@ -49,6 +50,7 @@ import type {
   IdpGroupMapping,
   IdpLiveTestResponse,
   IdpProvider,
+  IdpRoleManagementMode,
   IdpSourceConfig,
   IdpStatusSummary,
   IdpSyncCandidateConfig,
@@ -101,6 +103,7 @@ import type {
   RevokePhase1KeysResponse,
   RevokeUserInput,
   RevokeUserResponse,
+  RolesMatrixResponse,
   RotateProviderCredentialInput,
   ScopeCheckSnapshot,
   ScopeType,
@@ -158,15 +161,18 @@ import type {
 } from '@agy/shared';
 
 export type {
+  AuthPosture,
   BulkApplyDailyCapMode,
   DisplayCurrency,
   EnrollmentDeepLinks,
+  IdpRoleManagementMode,
   PartnerHandoffDownloads,
   PartnerHandoffInstallCommands,
   PartnerHandoffResponse,
   PortalMeResponse,
   PortalScopeSummary,
   PrimaryDistributionChannel,
+  RolesMatrixResponse,
   SelfBootstrapResponse,
   SetupManifestArtifact,
   SetupManifestResponse,
@@ -240,6 +246,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       } else if (
         !url.startsWith('/api/v1/auth/login') &&
         !url.startsWith('/api/v1/auth/register') &&
+        !url.startsWith('/api/v1/auth/change-password') &&
         !url.startsWith('/api/v1/portal/whoami')
       ) {
         for (const listener of unauthorizedListeners) {
@@ -475,6 +482,16 @@ export async function logoutUser(): Promise<{ authenticated: boolean }> {
   });
 }
 
+export async function changeOwnPassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<{ updated: boolean }> {
+  return requestJson<{ updated: boolean }>('/api/v1/auth/change-password', {
+    method: 'POST',
+    body: JSON.stringify({ currentPassword, newPassword }),
+  });
+}
+
 export function getOidcLoginUrl(): string {
   return '/api/v1/auth/oidc/start';
 }
@@ -508,6 +525,7 @@ export interface OnboardingSaveIdpInput {
   oidcGroupsClaim?: string;
   allowLocalSelfRegistration?: boolean;
   unmappedUserPolicy?: UnmappedUserPolicy;
+  roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId?: string | null;
   syncIntervalMinutes?: number;
   autoOffboardEnabled?: boolean;
@@ -528,6 +546,7 @@ export interface OnboardingSaveRoleMappingsInput {
   replaceExisting?: boolean;
   mappings: OnboardingRoleMappingRuleInput[];
   unmappedUserPolicy?: UnmappedUserPolicy;
+  roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId?: string | null;
 }
 
@@ -803,7 +822,9 @@ export async function updateTeam(teamId: string, input: UpdateTeamInput): Promis
   });
 }
 
-export async function createUser(input: CreateUserInput): Promise<User> {
+export async function createUser(
+  input: CreateUserInput & { password?: string },
+): Promise<User> {
   const res = await requestJson<{ user?: User } & User>('/api/v1/hierarchy/users', {
     method: 'POST',
     body: JSON.stringify(input),
@@ -816,6 +837,19 @@ export async function updateUser(userId: string, input: UpdateUserInput): Promis
     method: 'PATCH',
     body: JSON.stringify(input),
   });
+}
+
+export async function setUserPassword(
+  userId: string,
+  password: string,
+): Promise<{ updated: boolean; userId: string }> {
+  return requestJson<{ updated: boolean; userId: string }>(
+    `/api/v1/hierarchy/users/${encodeURIComponent(userId)}/password`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    },
+  );
 }
 
 export async function upsertBudgetPolicy(
@@ -1131,11 +1165,17 @@ export async function getIdpConfig(): Promise<IdpConfig> {
   return requestJson<IdpConfig>('/api/v1/identity/config');
 }
 
-export async function updateIdpConfig(input: UpdateIdpConfigInput): Promise<IdpConfig> {
+export async function updateIdpConfig(
+  input: UpdateIdpConfigInput & { roleManagementMode?: IdpRoleManagementMode },
+): Promise<IdpConfig> {
   return requestJson<IdpConfig>('/api/v1/identity/config', {
     method: 'PUT',
     body: JSON.stringify(input),
   });
+}
+
+export async function getRolesMatrix(): Promise<RolesMatrixResponse> {
+  return requestJson<RolesMatrixResponse>('/api/v1/roles/matrix');
 }
 
 export async function getIdpStatus(): Promise<IdpStatusSummary> {
@@ -1169,7 +1209,9 @@ export async function getIdpSources(): Promise<IdpSourceConfig[]> {
   return unwrapArray<IdpSourceConfig>(data, ['sources', 'items', 'data']);
 }
 
-export async function createIdpSource(payload: CreateIdpSourceInput): Promise<IdpSourceConfig> {
+export async function createIdpSource(
+  payload: CreateIdpSourceInput & { roleManagementMode?: IdpRoleManagementMode },
+): Promise<IdpSourceConfig> {
   return requestJson<IdpSourceConfig>('/api/v1/identity/sources', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -1178,7 +1220,7 @@ export async function createIdpSource(payload: CreateIdpSourceInput): Promise<Id
 
 export async function updateIdpSource(
   sourceId: string,
-  payload: UpdateIdpSourceInput,
+  payload: UpdateIdpSourceInput & { roleManagementMode?: IdpRoleManagementMode },
 ): Promise<IdpSourceConfig> {
   return requestJson<IdpSourceConfig>(
     `/api/v1/identity/sources/${encodeURIComponent(sourceId)}`,

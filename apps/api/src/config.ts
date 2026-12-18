@@ -88,6 +88,8 @@ export interface AppConfig {
   bootstrapAdminEmail: string;
   /** Optional initial platform admin password hashed with scrypt when missing */
   bootstrapAdminPassword: string;
+  /** When true (`BOOTSTRAP_SKIP_WIZARD=true`), mark onboarding completed on Day-0 bootstrap */
+  bootstrapSkipWizard: boolean;
   /** HMAC-SHA256 signing secret for HTTP-only `agy_session` cookies in self_serve mode */
   sessionSecret: string;
   /** Optional allowlist of email domains permitted to self-register in self_serve mode */
@@ -399,6 +401,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     bootstrapConfigJson: env.BOOTSTRAP_CONFIG_JSON?.trim() ?? '',
     bootstrapAdminEmail: env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase() ?? '',
     bootstrapAdminPassword: env.BOOTSTRAP_ADMIN_PASSWORD?.trim() ?? '',
+    bootstrapSkipWizard: env.BOOTSTRAP_SKIP_WIZARD?.trim().toLowerCase() === 'true',
     sessionSecret,
     selfServeAllowedDomains: parseCsvList(env.SELF_SERVE_ALLOWED_DOMAINS).map((d) =>
       d.toLowerCase().replace(/^@/, ''),

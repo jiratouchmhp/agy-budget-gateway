@@ -10,7 +10,6 @@ import {
   ArrowRight,
   CheckCircle2,
   ChevronDown,
-  Clock,
   Eye,
   EyeOff,
   Lock,
@@ -152,19 +151,24 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
   const { locale, setLocale, copy } = usePortalLocale();
   const t = copy.authGate;
 
-  // Determine which of the 3 mutually exclusive states applies
-  const isDay0Setup = !capabilities.onboardingCompleted;
-  const isEnterpriseSsoState =
-    capabilities.onboardingCompleted &&
-    (capabilities.authMode === 'oidc_sso' ||
-      (capabilities.oidcSsoReady &&
-        capabilities.bootstrapAdminRetired &&
-        isExternalIdp(capabilities.activeIdpProvider)));
-  const isStandaloneLocalState = !isDay0Setup && !isEnterpriseSsoState;
+  // 3 clean, mutually exclusive sign-in states:
+  // 1) IdP-Enforced: bootstrapAdminRetired === true or authMode === 'gcp_identity'
+  // 2) Hybrid Transition: oidcSsoReady && !bootstrapAdminRetired
+  // 3) Standalone Local: !oidcSsoReady (direct Email + Password form — never collapsed in <details>)
+  const isIdpEnforced =
+    capabilities.authMode === 'gcp_identity' ||
+    capabilities.bootstrapAdminRetired === true;
+  const isHybridTransition = !isIdpEnforced && capabilities.oidcSsoReady === true;
+  const isStandaloneLocal = !isIdpEnforced && !isHybridTransition;
+
+  const allowExplicitBreakGlass =
+    (capabilities as OpsCapabilities & { allowBootstrapRecovery?: boolean })
+      .allowBootstrapRecovery === true;
 
   const canShowSelfRegistration =
-    isStandaloneLocalState &&
+    isStandaloneLocal &&
     capabilities.allowLocalSelfRegistration === true &&
+    capabilities.onboardingCompleted === true &&
     !isExternalIdp(capabilities.activeIdpProvider);
 
   const [tab, setTab] = useState<AuthTab>('login');
@@ -190,7 +194,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
 
-  // Register state (only used in State C when allowLocalSelfRegistration === true)
+  // Register state (only when Standalone Local + allowLocalSelfRegistration + onboardingCompleted)
   const [teams, setTeams] = useState<PublicTeamOption[]>([]);
   const [loadingTeams, setLoadingTeams] = useState(false);
   const [displayName, setDisplayName] = useState('');
@@ -205,10 +209,10 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (isDay0Setup) {
-      document.title = `${t.day0Title} — Antigravity`;
-    } else if (isEnterpriseSsoState) {
+    if (isIdpEnforced) {
       document.title = `${t.ssoButtonPrefix} ${capabilities.oidcProviderLabel} — Antigravity`;
+    } else if (isHybridTransition) {
+      document.title = `${t.localSignInTitle} — Antigravity`;
     } else {
       document.title =
         tab === 'register' && canShowSelfRegistration
@@ -216,8 +220,8 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
           : `${t.localSignInTitle} — Antigravity`;
     }
   }, [
-    isDay0Setup,
-    isEnterpriseSsoState,
+    isIdpEnforced,
+    isHybridTransition,
     capabilities.oidcProviderLabel,
     tab,
     canShowSelfRegistration,
@@ -340,12 +344,83 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
     });
   }, [capabilities.enabledOidcSources]);
   const hasMultiOidcSources = enabledOidcSources.length > 1;
+  const isPlatformManagedRoles = capabilities.roleManagementMode === 'platform_managed';
 
-  const headerBadgeLabel = isDay0Setup
-    ? t.badgeInitialSetup
-    : isEnterpriseSsoState
-      ? t.badgeEnterpriseSso
-      : formatAuthModeLabel(capabilities.authMode).toUpperCase();
+  const headerBadgeLabel = isIdpEnforced
+    ? t.badgeEnterpriseSso
+    : isHybridTransition
+      ? 'HYBRID SSO'
+      : !capabilities.onboardingCompleted
+        ? t.badgeInitialSetup
+        : formatAuthModeLabel(capabilities.authMode).toUpperCase();
+
+  function renderSsoButtons() {
+    if (hasMultiOidcSources) {
+      return (
+        <div className="space-y-2.5" data-testid="multi-oidc-signin-list">
+          {enabledOidcSources.map((src, index) => {
+            const sourceLoginUrl = `${oidcLoginUrl}?sourceId=${encodeURIComponent(src.sourceId)}`;
+            const isPrimaryBtn = src.isPrimary || index === 0;
+            return (
+              <a
+                key={src.sourceId}
+                href={sourceLoginUrl}
+                id={isPrimaryBtn ? 'btn-oidc-sso-login' : `btn-oidc-sso-login-${src.sourceId}`}
+                data-testid={`btn-oidc-sso-source-${src.sourceId}`}
+                className={
+                  isPrimaryBtn
+                    ? 'flex w-full items-center justify-between gap-3 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:border-accent-hover hover:bg-accent-hover'
+                    : 'flex w-full items-center justify-between gap-3 rounded-lg border border-line bg-card px-4 py-2.5 text-[13px] font-semibold text-ink transition-colors hover:border-plot hover:bg-paper'
+                }
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <Lock
+                    className={`h-4 w-4 shrink-0 ${isPrimaryBtn ? 'text-white' : 'text-plot'}`}
+                  />
+                  <span className="min-w-0 text-left">
+                    <span className="block truncate">
+                      {t.ssoButtonPrefix} {src.name}
+                    </span>
+                    {src.allowedDomains.length > 0 ? (
+                      <span
+                        className={`block truncate font-mono-tabular text-[10.5px] font-normal ${
+                          isPrimaryBtn ? 'text-white/80' : 'text-muted'
+                        }`}
+                      >
+                        {src.allowedDomains.map((d) => `@${d}`).join(', ')}
+                      </span>
+                    ) : (
+                      <span
+                        className={`block truncate text-[10.5px] font-normal ${
+                          isPrimaryBtn ? 'text-white/80' : 'text-muted'
+                        }`}
+                      >
+                        {formatIdpProviderLabel(src.provider)}
+                      </span>
+                    )}
+                  </span>
+                </span>
+                <ArrowRight className="h-4 w-4 shrink-0" />
+              </a>
+            );
+          })}
+        </div>
+      );
+    }
+
+    return (
+      <a
+        href={oidcLoginUrl}
+        id="btn-oidc-sso-login"
+        data-testid="btn-oidc-sso-login"
+        className="ledger-btn-primary w-full py-3 text-[13.5px] font-semibold"
+      >
+        <Lock className="h-4 w-4" aria-hidden="true" />
+        {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
+        <ArrowRight className="h-4 w-4" aria-hidden="true" />
+      </a>
+    );
+  }
 
   return (
     <div
@@ -427,137 +502,9 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
         ) : null}
 
         {/* ================================================================= */}
-        {/* STATE A — PRE-SETUP NEUTRAL GATE (!capabilities.onboardingCompleted) */}
-        {/* ONB-09: Calm visitor message; admin sign-in tucked in disclosure  */}
+        {/* STATE C — IDP-ENFORCED (bootstrapAdminRetired || gcp_identity)    */}
         {/* ================================================================= */}
-        {isDay0Setup ? (
-          <section
-            data-testid="auth-state-day0"
-            className="preline-card overflow-hidden"
-          >
-            <div className="border-b border-line bg-paper/70 px-6 py-5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-plot uppercase">
-                  <Clock className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
-                  {t.badgeInitialSetup}
-                </span>
-              </div>
-              <h1 className="mt-2.5 text-[19px] font-semibold tracking-tight text-ink">
-                {t.day0Title}
-              </h1>
-              <p className="mt-1.5 text-xs leading-relaxed text-mid">
-                {t.day0Subtitle}
-              </p>
-            </div>
-
-            <div className="space-y-5 p-6">
-              <div className="rounded-lg border border-line bg-paper px-4 py-3 text-xs leading-relaxed text-mid">
-                {t.day0Notice}
-              </div>
-
-              <details
-                data-testid="day0-admin-signin-disclosure"
-                open={Boolean(error)}
-                className="group border-t border-border pt-4"
-              >
-                <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-ink-secondary transition-colors hover:text-ink-primary">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Lock className="h-3.5 w-3.5 text-ink-muted" strokeWidth={1.75} />
-                    {t.day0AdminDisclosure}
-                  </span>
-                  <ChevronDown className="h-3.5 w-3.5 text-ink-muted transition-transform group-open:rotate-180" />
-                </summary>
-
-                <div className="mt-4 space-y-4 rounded-lg border border-border bg-surface-subtle/35 p-4">
-                  <p className="text-[11.5px] leading-relaxed text-ink-secondary">
-                    {t.day0AdminHint}
-                  </p>
-
-                  {error ? (
-                    <div
-                      role="alert"
-                      data-testid="auth-error-banner"
-                      className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked"
-                    >
-                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                      <span className="leading-relaxed">{error}</span>
-                    </div>
-                  ) : null}
-
-                  <form
-                    onSubmit={handleLoginSubmit}
-                    data-testid="auth-login-form"
-                    className="space-y-3.5"
-                  >
-                    <div>
-                      <label htmlFor="auth-login-email" className="ledger-label">
-                        {t.day0AdminEmailLabel}
-                      </label>
-                      <input
-                        id="auth-login-email"
-                        data-testid="auth-login-email"
-                        type="email"
-                        autoComplete="email"
-                        required
-                        placeholder="admin@organization.example"
-                        value={loginEmail}
-                        onChange={(e) => setLoginEmail(e.target.value)}
-                        className="ledger-input"
-                      />
-                    </div>
-
-                    <div>
-                      <label htmlFor="auth-login-password" className="ledger-label">
-                        {t.day0AdminPasswordLabel}
-                      </label>
-                      <div className="relative">
-                        <input
-                          id="auth-login-password"
-                          data-testid="auth-login-password"
-                          type={showLoginPassword ? 'text' : 'password'}
-                          autoComplete="current-password"
-                          required
-                          placeholder={t.day0AdminPasswordPlaceholder}
-                          value={loginPassword}
-                          onChange={(e) => setLoginPassword(e.target.value)}
-                          className="ledger-input pr-10"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowLoginPassword((v) => !v)}
-                          aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
-                          className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-ink-muted hover:bg-surface-subtle hover:text-ink-primary"
-                        >
-                          {showLoginPassword ? (
-                            <EyeOff className="h-3.5 w-3.5" />
-                          ) : (
-                            <Eye className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-
-                    <button
-                      type="submit"
-                      id="btn-auth-login"
-                      data-testid="btn-auth-login"
-                      disabled={submitting}
-                      className="ledger-btn-primary w-full py-2.5 text-[13px] font-semibold"
-                    >
-                      {submitting ? t.day0SubmitBusy : t.day0SubmitIdle}
-                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  </form>
-                </div>
-              </details>
-            </div>
-          </section>
-        ) : null}
-
-        {/* ================================================================= */}
-        {/* STATE B — ENTERPRISE SSO STEADY-STATE (AUTH_MODE === 'oidc_sso')  */}
-        {/* ================================================================= */}
-        {isEnterpriseSsoState ? (
+        {isIdpEnforced ? (
           <section
             data-testid="auth-state-sso"
             className="preline-card overflow-hidden"
@@ -584,7 +531,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
             </div>
 
             <div className="space-y-5 p-6">
-              {!capabilities.oidcSsoReady ? (
+              {!capabilities.oidcSsoReady && capabilities.authMode !== 'gcp_identity' ? (
                 <div
                   role="alert"
                   className="flex items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/70 px-3.5 py-2.5 text-xs text-status-alert"
@@ -594,85 +541,43 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                 </div>
               ) : null}
 
-              {hasMultiOidcSources ? (
-                <div className="space-y-2.5" data-testid="multi-oidc-signin-list">
-                  {enabledOidcSources.map((src, index) => {
-                    const sourceLoginUrl = `${oidcLoginUrl}?sourceId=${encodeURIComponent(src.sourceId)}`;
-                    const isPrimaryBtn = src.isPrimary || index === 0;
-                    return (
-                      <a
-                        key={src.sourceId}
-                        href={sourceLoginUrl}
-                        id={isPrimaryBtn ? 'btn-oidc-sso-login' : `btn-oidc-sso-login-${src.sourceId}`}
-                        data-testid={`btn-oidc-sso-source-${src.sourceId}`}
-                        className={
-                          isPrimaryBtn
-                            ? 'flex w-full items-center justify-between gap-3 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:border-accent-hover hover:bg-accent-hover'
-                            : 'flex w-full items-center justify-between gap-3 rounded-lg border border-line bg-card px-4 py-2.5 text-[13px] font-semibold text-ink transition-colors hover:border-plot hover:bg-paper'
-                        }
-                      >
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <Lock
-                            className={`h-4 w-4 shrink-0 ${isPrimaryBtn ? 'text-white' : 'text-plot'}`}
-                          />
-                          <span className="min-w-0 text-left">
-                            <span className="block truncate">
-                              {t.ssoButtonPrefix} {src.name}
-                            </span>
-                            {src.allowedDomains.length > 0 ? (
-                              <span
-                                className={`block truncate font-mono-tabular text-[10.5px] font-normal ${
-                                  isPrimaryBtn ? 'text-white/80' : 'text-muted'
-                                }`}
-                              >
-                                {src.allowedDomains.map((d) => `@${d}`).join(', ')}
-                              </span>
-                            ) : (
-                              <span
-                                className={`block truncate text-[10.5px] font-normal ${
-                                  isPrimaryBtn ? 'text-white/80' : 'text-muted'
-                                }`}
-                              >
-                                {formatIdpProviderLabel(src.provider)}
-                              </span>
-                            )}
-                          </span>
-                        </span>
-                        <ArrowRight className="h-4 w-4 shrink-0" />
-                      </a>
-                    );
-                  })}
-                </div>
-              ) : (
-                <a
-                  href={oidcLoginUrl}
+              {capabilities.authMode === 'gcp_identity' && !capabilities.oidcSsoReady ? (
+                <button
+                  type="button"
                   id="btn-oidc-sso-login"
                   data-testid="btn-oidc-sso-login"
+                  onClick={() => window.location.reload()}
                   className="ledger-btn-primary w-full py-3 text-[13.5px] font-semibold"
                 >
                   <Lock className="h-4 w-4" aria-hidden="true" />
-                  {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
+                  {t.ssoButtonPrefix} {formatIdpProviderLabel('gcp_cloud_identity')}
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
-                </a>
+                </button>
+              ) : (
+                renderSsoButtons()
               )}
 
               <div className="rounded-lg border border-border bg-surface-subtle/40 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-ink-secondary">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium text-ink-primary">{t.accessPolicyLabel}</span>
                   <span className="font-mono-tabular text-[10.5px] text-ink-muted">
-                    {capabilities.unmappedUserPolicy === 'deny'
-                      ? t.accessPolicyStrictTag
-                      : t.accessPolicyJitTag}
+                    {isPlatformManagedRoles
+                      ? 'PLATFORM-MANAGED ROLES'
+                      : capabilities.unmappedUserPolicy === 'deny'
+                        ? t.accessPolicyStrictTag
+                        : t.accessPolicyJitTag}
                   </span>
                 </div>
                 <p className="mt-1">
-                  {capabilities.unmappedUserPolicy === 'deny'
-                    ? t.accessPolicyStrictDesc
-                    : t.accessPolicyJitDesc}
+                  {isPlatformManagedRoles
+                    ? 'Your identity provider verifies sign-in and employment status. Workspace admins manage roles and team budgets directly inside this platform.'
+                    : capabilities.unmappedUserPolicy === 'deny'
+                      ? t.accessPolicyStrictDesc
+                      : t.accessPolicyJitDesc}
                 </p>
               </div>
 
-              {!capabilities.bootstrapAdminRetired ? (
+              {allowExplicitBreakGlass ? (
                 <details
                   data-testid="break-glass-recovery"
                   className="group border-t border-border pt-4"
@@ -767,9 +672,135 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
         ) : null}
 
         {/* ================================================================= */}
-        {/* STATE C — STANDALONE LOCAL MODE (local_pilot | self_serve)        */}
+        {/* STATE B — HYBRID TRANSITION (SSO primary + direct local sign-in)  */}
         {/* ================================================================= */}
-        {isStandaloneLocalState ? (
+        {isHybridTransition ? (
+          <section
+            data-testid="auth-state-hybrid"
+            className="preline-card overflow-hidden"
+          >
+            <div className="border-b border-line bg-paper/70 px-6 py-5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-plot uppercase">
+                  <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                  {t.ssoTag}
+                </span>
+                <StatusTag
+                  label={
+                    hasMultiOidcSources
+                      ? `${enabledOidcSources.length} SSO Providers`
+                      : formatIdpProviderLabel(capabilities.activeIdpProvider)
+                  }
+                  tone="healthy"
+                />
+              </div>
+              <h1 className="mt-2.5 text-[20px] font-semibold tracking-tight text-ink">
+                {t.ssoTitle}
+              </h1>
+              <p className="mt-1 text-xs leading-relaxed text-mid">
+                {capabilities.onboardingCompleted
+                  ? t.ssoSubtitle
+                  : 'Sign in with your organization SSO provider or local administrator credentials to finish setup.'}
+              </p>
+            </div>
+
+            <div className="space-y-5 p-6">
+              {/* Prominent SSO action(s) at top */}
+              {renderSsoButtons()}
+
+              {/* Subtle divider between SSO and direct local account form */}
+              <div className="relative flex items-center py-1" role="separator">
+                <div className="flex-1 border-t border-line" />
+                <span className="px-3 text-[11px] font-medium text-muted">
+                  or sign in with local account
+                </span>
+                <div className="flex-1 border-t border-line" />
+              </div>
+
+              {error ? (
+                <div
+                  role="alert"
+                  data-testid="auth-error-banner"
+                  className="flex items-start gap-2.5 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3.5 py-2.5 text-xs text-status-blocked"
+                >
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span className="leading-relaxed">{error}</span>
+                </div>
+              ) : null}
+
+              {/* Direct Email + Password Form (never collapsed) */}
+              <form
+                onSubmit={handleLoginSubmit}
+                data-testid="auth-login-form"
+                className="space-y-3.5"
+              >
+                <div>
+                  <label htmlFor="auth-login-email" className="ledger-label">
+                    {t.workEmailLabel}
+                  </label>
+                  <input
+                    id="auth-login-email"
+                    data-testid="auth-login-email"
+                    type="email"
+                    autoComplete="email"
+                    required
+                    placeholder="you@organization.example"
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    className="ledger-input"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="auth-login-password" className="ledger-label">
+                    {t.passwordLabel}
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="auth-login-password"
+                      data-testid="auth-login-password"
+                      type={showLoginPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      required
+                      placeholder={t.passwordPlaceholder}
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      className="ledger-input pr-10"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowLoginPassword((v) => !v)}
+                      aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                      className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-ink-muted hover:bg-surface-subtle hover:text-ink-primary"
+                    >
+                      {showLoginPassword ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  id="btn-auth-login"
+                  data-testid="btn-auth-login"
+                  disabled={submitting}
+                  className="ledger-btn-secondary w-full justify-center py-2.5 text-[13px] font-semibold"
+                >
+                  {submitting ? t.signInBusy : t.signInIdle}
+                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </form>
+            </div>
+          </section>
+        ) : null}
+
+        {/* ================================================================= */}
+        {/* STATE A — STANDALONE LOCAL (!oidcSsoReady, direct Sign-In card)   */}
+        {/* ================================================================= */}
+        {isStandaloneLocal ? (
           <section
             data-testid="auth-state-local"
             className="preline-card overflow-hidden"
@@ -837,7 +868,11 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     <h1 className="text-[18px] font-semibold tracking-tight text-ink-primary">
                       {t.localSignInTitle}
                     </h1>
-                    <p className="mt-0.5 text-xs text-ink-secondary">{t.localSignInSubtitle}</p>
+                    <p className="mt-0.5 text-xs text-ink-secondary">
+                      {capabilities.onboardingCompleted
+                        ? t.localSignInSubtitle
+                        : 'Sign in with your administrator email and password to complete initial workspace setup.'}
+                    </p>
                   </div>
 
                   <div>
@@ -898,33 +933,6 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     {submitting ? t.signInBusy : t.signInIdle}
                     <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
-
-                  {isExternalIdp(capabilities.activeIdpProvider) && capabilities.oidcSsoReady ? (
-                    <div className="space-y-2 border-t border-line pt-4">
-                      {hasMultiOidcSources ? (
-                        enabledOidcSources.map((src) => (
-                          <a
-                            key={src.sourceId}
-                            href={`${oidcLoginUrl}?sourceId=${encodeURIComponent(src.sourceId)}`}
-                            data-testid={`btn-oidc-sso-source-${src.sourceId}`}
-                            className="ledger-btn-secondary w-full justify-center py-2 text-xs"
-                          >
-                            <Lock className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
-                            {t.ssoButtonPrefix} {src.name}
-                          </a>
-                        ))
-                      ) : (
-                        <a
-                          href={oidcLoginUrl}
-                          data-testid="btn-oidc-sso-login"
-                          className="ledger-btn-secondary w-full justify-center py-2 text-xs"
-                        >
-                          <Lock className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
-                          {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
-                        </a>
-                      )}
-                    </div>
-                  ) : null}
 
                   <div className="border-t border-line pt-4 text-center text-xs text-muted">
                     {canShowSelfRegistration ? (
@@ -1144,12 +1152,10 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
       <footer className="border-t border-line bg-card/70 py-3.5">
         <div className="mx-auto flex max-w-[960px] flex-wrap items-center justify-between gap-2 px-5 text-[11.5px] text-muted lg:px-8">
           <span>{t.footerSecurity}</span>
-          {!isDay0Setup ? (
-            <span className="font-mono-tabular">
-              {formatAuthModeLabel(capabilities.authMode)} ·{' '}
-              {formatIdpProviderLabel(capabilities.activeIdpProvider)}
-            </span>
-          ) : null}
+          <span className="font-mono-tabular">
+            {formatAuthModeLabel(capabilities.authMode)} ·{' '}
+            {formatIdpProviderLabel(capabilities.activeIdpProvider)}
+          </span>
         </div>
       </footer>
     </div>

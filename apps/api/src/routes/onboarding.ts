@@ -10,6 +10,7 @@ import {
   OnboardingSaveUsersInputSchema,
   OnboardingTestBillingInputSchema,
   OnboardingTestIdpInputSchema,
+  ROLE_PERMISSIONS_MATRIX,
   TenantConfigImportInputSchema,
   type BudgetPolicy,
   type OnboardingHierarchySummary,
@@ -17,7 +18,6 @@ import {
   type OnboardingTestBillingResponse,
   type OnboardingTestIdpResponse,
   type OpsSettings,
-  type RolePermissionEntry,
   type Team,
   type TenantConfigExport,
   type TenantConfigImportResult,
@@ -46,89 +46,6 @@ const OnboardingCompleteExtendedSchema = OnboardingCompleteInputSchema.extend({
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
 });
-
-export const ROLE_PERMISSIONS_MATRIX: RolePermissionEntry[] = [
-  {
-    role: 'org_admin',
-    label: 'Org Admin',
-    description: 'Full platform governance, onboarding wizard, IdP config, budgets, and SOC prompt audit.',
-    permissions: {
-      viewOverview: true,
-      manageHierarchy: true,
-      manageBudgets: true,
-      approveTopups: true,
-      manageModelsAndOps: true,
-      manageIdentityAndOnboarding: true,
-      viewFinopsLogs: true,
-      viewSocAuditLogs: true,
-      useDeveloperPortal: true,
-    },
-  },
-  {
-    role: 'bu_admin',
-    label: 'BU Admin',
-    description: 'Manages Business Units, Teams, budgets, top-ups, models, identity sync, and SOC audit.',
-    permissions: {
-      viewOverview: true,
-      manageHierarchy: true,
-      manageBudgets: true,
-      approveTopups: true,
-      manageModelsAndOps: true,
-      manageIdentityAndOnboarding: false,
-      viewFinopsLogs: true,
-      viewSocAuditLogs: true,
-      useDeveloperPortal: true,
-    },
-  },
-  {
-    role: 'team_manager',
-    label: 'Team Manager',
-    description: 'Approves team/developer top-ups, tunes budget policies, and monitors FinOps spend.',
-    permissions: {
-      viewOverview: true,
-      manageHierarchy: false,
-      manageBudgets: true,
-      approveTopups: true,
-      manageModelsAndOps: false,
-      manageIdentityAndOnboarding: false,
-      viewFinopsLogs: true,
-      viewSocAuditLogs: false,
-      useDeveloperPortal: true,
-    },
-  },
-  {
-    role: 'finops_viewer',
-    label: 'FinOps Viewer',
-    description: 'Read-only access to Overview KPIs, FinOps ledger, and alert acknowledgements (zero prompt bodies).',
-    permissions: {
-      viewOverview: true,
-      manageHierarchy: false,
-      manageBudgets: false,
-      approveTopups: false,
-      manageModelsAndOps: false,
-      manageIdentityAndOnboarding: false,
-      viewFinopsLogs: true,
-      viewSocAuditLogs: false,
-      useDeveloperPortal: true,
-    },
-  },
-  {
-    role: 'developer',
-    label: 'Developer',
-    description: 'Self-serve Developer Portal access for personal virtual keys, quota tracking, and top-up requests.',
-    permissions: {
-      viewOverview: false,
-      manageHierarchy: false,
-      manageBudgets: false,
-      approveTopups: false,
-      manageModelsAndOps: false,
-      manageIdentityAndOnboarding: false,
-      viewFinopsLogs: false,
-      viewSocAuditLogs: false,
-      useDeveloperPortal: true,
-    },
-  },
-];
 
 function assertOrgAdmin(req: FastifyRequest, reply: FastifyReply): boolean {
   const authUser = getAuthenticatedUser(req);
@@ -295,6 +212,9 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       oidcCitizenIdClaim: input.oidcCitizenIdClaim,
       allowLocalSelfRegistration: input.allowLocalSelfRegistration,
       unmappedUserPolicy: input.unmappedUserPolicy,
+      ...(input.roleManagementMode !== undefined
+        ? { roleManagementMode: input.roleManagementMode }
+        : {}),
       defaultTeamId: input.defaultTeamId,
       syncIntervalMinutes: input.syncIntervalMinutes,
       autoOffboardEnabled: input.autoOffboardEnabled,
@@ -595,13 +515,27 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
       }
     });
 
+    const nextRoleManagementMode =
+      input.roleManagementMode !== undefined
+        ? input.roleManagementMode
+        : input.mappings.length > 0
+          ? 'idp_group_mapped'
+          : undefined;
+
     let idpConfig = await services.repo.getIdpConfig();
-    if (input.unmappedUserPolicy !== undefined || input.defaultTeamId !== undefined) {
+    if (
+      input.unmappedUserPolicy !== undefined ||
+      input.defaultTeamId !== undefined ||
+      nextRoleManagementMode !== undefined
+    ) {
       idpConfig = await services.repo.upsertIdpConfig({
         ...(input.unmappedUserPolicy !== undefined
           ? { unmappedUserPolicy: input.unmappedUserPolicy }
           : {}),
         ...(input.defaultTeamId !== undefined ? { defaultTeamId: input.defaultTeamId } : {}),
+        ...(nextRoleManagementMode !== undefined
+          ? { roleManagementMode: nextRoleManagementMode }
+          : {}),
       });
     }
 
@@ -1028,6 +962,7 @@ export function registerOnboardingRoutes(app: FastifyInstance, services: AppServ
         oidcAcrValues: idpConfig.oidcAcrValues ?? '',
         oidcCitizenIdClaim: idpConfig.oidcCitizenIdClaim ?? '',
         unmappedUserPolicy: idpConfig.unmappedUserPolicy,
+        roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
         defaultTeamId: idpConfig.defaultTeamId,
         allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
         syncIntervalMinutes: idpConfig.syncIntervalMinutes,

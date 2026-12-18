@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { IdpSyncResult } from '@agy/shared';
+import type { IdpRoleManagementMode, IdpSyncResult } from '@agy/shared';
 import { isPostgresUrl, loadConfig, type AppConfig } from './config.js';
 import { PgControlPlaneRepository } from './db/pgRepository.js';
 import { SqliteControlPlaneRepository, type ControlPlaneRepository } from './db/repository.js';
@@ -21,10 +21,14 @@ import { LiteLlmClient } from './services/litellmClient.js';
  * (where Cloud Scheduler HTTP OIDC tokens targeting *.run.app receive HTTP 401)
  * or inside strict VPC-SC perimeters.
  */
+export interface IdpSyncJobResult extends IdpSyncResult {
+  roleManagementMode: IdpRoleManagementMode;
+}
+
 export async function runIdpSyncJob(
   configOverrides: Partial<AppConfig> = {},
   syncOptions: IdpDirectorySyncOptions = {},
-): Promise<IdpSyncResult> {
+): Promise<IdpSyncJobResult> {
   const config = loadConfig(configOverrides);
   const repo: ControlPlaneRepository = isPostgresUrl(config.databaseUrl)
     ? new PgControlPlaneRepository(config.databaseUrl)
@@ -34,16 +38,22 @@ export async function runIdpSyncJob(
   try {
     await repo.init();
     await budgetEngine.init();
+    const idpConfig = await repo.getIdpConfig();
     const idpAdapter = new IdpAdapter(config);
     const litellmClient = new LiteLlmClient(config);
     const directorySyncService = new IdpDirectorySyncService(config, syncOptions);
-    return await idpAdapter.runDirectorySync(
+    const result = await idpAdapter.runDirectorySync(
       repo,
       litellmClient,
       budgetEngine,
       config,
       directorySyncService,
+      { syncAllSources: true },
     );
+    return {
+      ...result,
+      roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
+    };
   } finally {
     await budgetEngine.close();
     await repo.close();
@@ -70,6 +80,8 @@ if (isMainModule()) {
           event: 'idp_directory_sync_completed',
           source: 'cloud_run_job',
           ...result,
+          roleManagementMode: result.roleManagementMode,
+          usersOffboarded: result.usersOffboarded,
         }),
       );
     })

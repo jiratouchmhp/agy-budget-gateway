@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS idp_config (
     oidc_acr_values                TEXT NOT NULL DEFAULT '',
     oidc_citizen_id_claim          TEXT NOT NULL DEFAULT '',
     unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
+    role_management_mode           TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
     default_team_id                TEXT,
     allow_local_self_registration  BOOLEAN NOT NULL DEFAULT FALSE,
     bootstrap_admin_retired        BOOLEAN NOT NULL DEFAULT FALSE,
@@ -88,8 +89,51 @@ CREATE TABLE IF NOT EXISTS idp_config (
     last_sync_mode                 TEXT,
     last_sync_groups_discovered    INT,
     last_offboard_skipped_reason   TEXT,
+    last_live_test_at              TIMESTAMPTZ,
+    last_live_test_status          TEXT CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed')),
+    last_live_test_summary         TEXT,
+    account_linking_policy         TEXT NOT NULL DEFAULT 'verified_email' CHECK (account_linking_policy IN ('verified_email', 'strict_per_source')),
+    multi_idp_conflict_policy      TEXT NOT NULL DEFAULT 'source_priority' CHECK (multi_idp_conflict_policy IN ('source_priority', 'highest_privilege', 'manual_review')),
+    cross_source_offboard_policy   TEXT NOT NULL DEFAULT 'primary_authoritative' CHECK (cross_source_offboard_policy IN ('primary_authoritative', 'all_sources_absent')),
     auto_offboard_enabled          BOOLEAN NOT NULL DEFAULT TRUE,
     updated_at                     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS idp_sources (
+    source_id                     TEXT PRIMARY KEY,
+    name                          TEXT NOT NULL,
+    provider                      TEXT NOT NULL CHECK (provider IN ('entra_id', 'gcp_cloud_identity', 'generic_oidc', 'standalone_local', 'self_serve')),
+    enabled                       BOOLEAN NOT NULL DEFAULT TRUE,
+    is_primary                    BOOLEAN NOT NULL DEFAULT FALSE,
+    priority                      INT NOT NULL DEFAULT 100,
+    allowed_domains_json          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    entra_tenant_id               TEXT NOT NULL DEFAULT '',
+    entra_client_id               TEXT NOT NULL DEFAULT '',
+    entra_issuer_url              TEXT NOT NULL DEFAULT '',
+    gcp_client_id                 TEXT NOT NULL DEFAULT '',
+    gcp_domain                    TEXT NOT NULL DEFAULT '',
+    gcp_customer_id               TEXT NOT NULL DEFAULT '',
+    oidc_issuer_url               TEXT NOT NULL DEFAULT '',
+    oidc_client_id                TEXT NOT NULL DEFAULT '',
+    oidc_groups_claim             TEXT NOT NULL DEFAULT 'groups',
+    oidc_scopes                   TEXT NOT NULL DEFAULT '',
+    oidc_acr_values               TEXT NOT NULL DEFAULT '',
+    oidc_citizen_id_claim         TEXT NOT NULL DEFAULT '',
+    allow_local_self_registration BOOLEAN NOT NULL DEFAULT FALSE,
+    unmapped_user_policy          TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
+    role_management_mode          TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
+    default_team_id               TEXT,
+    sync_interval_minutes         INT NOT NULL DEFAULT 15,
+    auto_offboard_enabled         BOOLEAN NOT NULL DEFAULT FALSE,
+    last_live_test_at             TIMESTAMPTZ,
+    last_live_test_status         TEXT CHECK (last_live_test_status IS NULL OR last_live_test_status IN ('passed', 'warning', 'failed')),
+    last_live_test_summary        TEXT,
+    last_sync_at                  TIMESTAMPTZ,
+    last_sync_mode                TEXT,
+    last_sync_groups_discovered   INT,
+    last_offboard_skipped_reason  TEXT,
+    created_at                    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at                    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS idp_group_mappings (
@@ -493,3 +537,4 @@ CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_bootstrap ON broker_enrollm
 CREATE INDEX IF NOT EXISTS idx_pg_broker_enrollments_expires ON broker_enrollments (expires_at);
 CREATE INDEX IF NOT EXISTS idx_pg_partner_assertion_jtis_exp ON partner_assertion_jtis (expires_at);
 CREATE INDEX IF NOT EXISTS idx_pg_partner_sso_codes_expires ON partner_sso_codes (expires_at);
+CREATE INDEX IF NOT EXISTS idx_pg_idp_sources_order ON idp_sources (is_primary DESC, priority ASC, created_at ASC);

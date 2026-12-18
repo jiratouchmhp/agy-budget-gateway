@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
-import type {
-  HierarchyTreeResponse,
-  ScopeType,
-  TopUpRequest,
-  TopUpScopeType,
-  UserRole,
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  getRoleCapabilities,
+  type HierarchyTreeResponse,
+  type PaginatedUsersResponse,
+  type ScopeType,
+  type TopUpRequest,
+  type TopUpScopeType,
+  type UserRole,
 } from '@agy/shared';
 import {
   Building2,
@@ -18,6 +20,7 @@ import {
   Lock,
   Plus,
   RefreshCw,
+  Search,
   ShieldCheck,
   User,
   Users,
@@ -29,6 +32,7 @@ import {
   createTopUp,
   decideTopUp,
   getHierarchy,
+  getPaginatedUsers,
   getTopUpsPage,
 } from '../api/client';
 import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
@@ -54,6 +58,9 @@ type TabFilter = 'pending' | 'approved' | 'rejected' | 'expired' | 'all';
 interface TopUpsPageProps {
   operatorEmail?: string | null;
   userRole?: UserRole | null;
+  isOrgAdmin?: boolean;
+  currentUserId?: string | null;
+  currentBuId?: string | null;
   userTeamId?: string | null;
   onPendingCountChange?: (count: number) => void;
   onDecided?: () => void;
@@ -87,12 +94,21 @@ function scopeIcon(scopeType: TopUpScopeType) {
 export function TopUpsPage({
   operatorEmail = null,
   userRole = null,
+  isOrgAdmin: isOrgAdminProp,
+  currentUserId = null,
+  currentBuId = null,
   userTeamId = null,
   onPendingCountChange,
   onDecided,
 }: TopUpsPageProps) {
-  const isAdmin = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
+  const roleCaps = getRoleCapabilities(userRole);
+  const isOrgAdmin = isOrgAdminProp ?? userRole === 'org_admin';
+  const isBuAdmin = userRole === 'bu_admin';
   const isTeamManager = userRole === 'team_manager';
+  const isFinopsViewer = userRole === 'finops_viewer';
+  const canRequestTopUp = !isFinopsViewer && userRole !== null;
+  const canIssueEmergency = roleCaps.canIssueEmergencyTopUp;
+  const useBuScopedEmergencyPicker = isBuAdmin;
   const { pushToast } = useToast();
   const [requests, setRequests] = useState<TopUpRequest[]>([]);
   const [hierarchy, setHierarchy] = useState<HierarchyTreeResponse | null>(null);
@@ -107,18 +123,97 @@ export function TopUpsPage({
   const [decisionNotes, setDecisionNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  // Create / Emergency drawer (1,000+ user scalable AsyncScopePicker)
+  // Create / Emergency drawer (1,000+ user scalable AsyncScopePicker + BU Admin SoD-filtered picker)
   const [drawerMode, setDrawerMode] = useState<'request' | 'emergency' | null>(null);
   const [scopeSelection, setScopeSelection] = useState<ScopeSelection>({
     scopeType: 'user',
     scopeId: '',
     label: 'Select target…',
   });
+  const [buEmergencyTab, setBuEmergencyTab] = useState<'team' | 'user'>('team');
+  const [buEmergencyQuery, setBuEmergencyQuery] = useState('');
+  const [buEmergencyUsers, setBuEmergencyUsers] = useState<PaginatedUsersResponse['items']>([]);
+  const [buEmergencyLoadingUsers, setBuEmergencyLoadingUsers] = useState(false);
   const [amountUsd, setAmountUsd] = useState('150');
   const [durationDays, setDurationDays] = useState('7');
   const [justification, setJustification] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  // BU-scoped teams for BU Admin emergency picker (excludes org & bu scopes completely)
+  const buEmergencyTeams = useMemo(() => {
+    const out: Array<{ teamId: string; name: string; buName: string; userCount: number }> = [];
+    for (const org of hierarchy?.organizations ?? []) {
+      for (const bu of org.businessUnits) {
+        if (currentBuId && bu.buId !== currentBuId) continue;
+        for (const tm of bu.teams) {
+          out.push({
+            teamId: tm.teamId,
+            name: tm.name,
+            buName: bu.name,
+            userCount: tm.userCount,
+          });
+        }
+      }
+    }
+    const q = buEmergencyQuery.trim().toLowerCase();
+    return q
+      ? out.filter(
+          (t) =>
+            t.name.toLowerCase().includes(q) ||
+            t.buName.toLowerCase().includes(q) ||
+            t.teamId.toLowerCase().includes(q),
+        )
+      : out;
+  }, [hierarchy, currentBuId, buEmergencyQuery]);
+
+  // Async server-backed user search for BU Admin emergency top-ups (excludes self & org_admin)
+  useEffect(() => {
+    if (drawerMode !== 'emergency' || !useBuScopedEmergencyPicker || buEmergencyTab !== 'user') {
+      return;
+    }
+    let active = true;
+    setBuEmergencyLoadingUsers(true);
+    const timer = window.setTimeout(() => {
+      getPaginatedUsers({
+        q: buEmergencyQuery.trim() || undefined,
+        buId: currentBuId || undefined,
+        userStatus: 'active',
+        sortBy: 'spend_desc',
+        page: 1,
+        pageSize: 20,
+      })
+        .then((res) => {
+          if (!active) return;
+          const filtered = res.items.filter(
+            (u) =>
+              u.userId !== currentUserId &&
+              (!operatorEmail ||
+                u.email.trim().toLowerCase() !== operatorEmail.trim().toLowerCase()) &&
+              u.role !== 'org_admin',
+          );
+          setBuEmergencyUsers(filtered);
+        })
+        .catch(() => {
+          if (active) setBuEmergencyUsers([]);
+        })
+        .finally(() => {
+          if (active) setBuEmergencyLoadingUsers(false);
+        });
+    }, 180);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [
+    drawerMode,
+    useBuScopedEmergencyPicker,
+    buEmergencyTab,
+    buEmergencyQuery,
+    currentBuId,
+    currentUserId,
+    operatorEmail,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -169,22 +264,48 @@ export function TopUpsPage({
   }, [loadData]);
 
   function isSelfAuthoredRequest(req: TopUpRequest): boolean {
-    if (!operatorEmail) return false;
-    return req.requesterEmail.trim().toLowerCase() === operatorEmail.trim().toLowerCase();
+    if (currentUserId && req.requesterUserId === currentUserId) return true;
+    if (
+      operatorEmail &&
+      req.requesterEmail.trim().toLowerCase() === operatorEmail.trim().toLowerCase()
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function isSelfTargetRequest(req: TopUpRequest): boolean {
+    return req.scopeType === 'user' && Boolean(currentUserId) && req.scopeId === currentUserId;
   }
 
   function canDecideRequest(req: TopUpRequest): boolean {
     if (req.status !== 'pending') return false;
+    if (!roleCaps.canApproveTopUps) return false;
     if (isSelfAuthoredRequest(req)) return false;
+    if (isSelfTargetRequest(req)) return false;
     if (typeof req.canDecide === 'boolean') return req.canDecide;
-    if (isAdmin) return true;
+    if (isOrgAdmin) return true;
+    if (isBuAdmin) {
+      if (req.scopeType === 'bu' && currentBuId && req.scopeId === currentBuId) return false;
+      return true;
+    }
     if (!isTeamManager || !userTeamId) return false;
     return req.scopeType === 'user';
   }
 
   function openDrawer(mode: 'request' | 'emergency') {
+    if (isFinopsViewer) return;
+    if (mode === 'emergency' && !canIssueEmergency) return;
     setDrawerMode(mode);
-    const defaultTeam = hierarchy?.organizations[0]?.businessUnits[0]?.teams[0];
+    setBuEmergencyTab('team');
+    setBuEmergencyQuery('');
+    const candidateBus =
+      isBuAdmin && currentBuId
+        ? (hierarchy?.organizations[0]?.businessUnits ?? []).filter((b) => b.buId === currentBuId)
+        : (hierarchy?.organizations[0]?.businessUnits ?? []);
+    const defaultTeam = isTeamManager && userTeamId
+      ? candidateBus.flatMap((b) => b.teams).find((t) => t.teamId === userTeamId)
+      : candidateBus[0]?.teams[0];
     setScopeSelection(
       defaultTeam
         ? { scopeType: 'team', scopeId: defaultTeam.teamId, label: defaultTeam.name }
@@ -237,6 +358,24 @@ export function TopUpsPage({
     if (!scopeSelection.scopeId) {
       setFormError('Select a target scope or engineer first.');
       return;
+    }
+    if (drawerMode === 'emergency' && isBuAdmin) {
+      if (scopeSelection.scopeType === 'org' || scopeSelection.scopeType === 'bu') {
+        setFormError(
+          'Segregation of duties: BU Admins cannot issue emergency top-ups to Org or Business Unit scopes.',
+        );
+        return;
+      }
+      if (
+        scopeSelection.scopeType === 'user' &&
+        ((currentUserId && scopeSelection.scopeId === currentUserId) ||
+          scopeSelection.user?.role === 'org_admin')
+      ) {
+        setFormError(
+          'Segregation of duties: BU Admins cannot issue emergency top-ups to themselves or Org Admins.',
+        );
+        return;
+      }
     }
     setFormError(null);
     setSubmitting(true);
@@ -358,17 +497,19 @@ export function TopUpsPage({
             <RefreshCw className="size-3.5" strokeWidth={1.75} />
             Refresh
           </button>
-          <button
-            type="button"
-            id="btn-new-topup-request"
-            data-testid="btn-new-topup-request"
-            onClick={() => openDrawer('request')}
-            className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
-          >
-            <Plus className="size-3.5" strokeWidth={2} />
-            New Request
-          </button>
-          {isAdmin ? (
+          {canRequestTopUp ? (
+            <button
+              type="button"
+              id="btn-new-topup-request"
+              data-testid="btn-new-topup-request"
+              onClick={() => openDrawer('request')}
+              className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+            >
+              <Plus className="size-3.5" strokeWidth={2} />
+              New Request
+            </button>
+          ) : null}
+          {canIssueEmergency ? (
             <button
               type="button"
               id="btn-emergency-topup"
@@ -396,17 +537,31 @@ export function TopUpsPage({
             }
             description={
               activeTab === 'pending'
-                ? 'All budget override requests are clear. Submit a new quota request or apply an emergency Ops override if a scope reaches 100%.'
+                ? isFinopsViewer
+                  ? 'All budget override requests are clear. FinOps Viewers have read-only visibility into top-up approvals.'
+                  : 'All budget override requests are clear. Submit a new quota request or apply an emergency Ops override if a scope reaches 100%.'
                 : 'No quota top-up tickets match this lifecycle filter.'
             }
-            actionLabel={isAdmin ? 'Emergency Top-Up' : 'New Request'}
-            onAction={() => openDrawer(isAdmin ? 'emergency' : 'request')}
+            actionLabel={
+              canIssueEmergency
+                ? 'Emergency Top-Up'
+                : canRequestTopUp
+                  ? 'New Request'
+                  : undefined
+            }
+            onAction={
+              canIssueEmergency
+                ? () => openDrawer('emergency')
+                : canRequestTopUp
+                  ? () => openDrawer('request')
+                  : undefined
+            }
           />
         </section>
       ) : (
         <div className="space-y-3">
           {requests.map((req) => {
-            const selfRequest = isSelfAuthoredRequest(req);
+            const selfRequest = isSelfAuthoredRequest(req) || isSelfTargetRequest(req);
             const canDecide = canDecideRequest(req);
             const pendingAge = req.status === 'pending' ? formatPendingAge(req.createdAt) : null;
             const hasScopeMetrics =
@@ -526,7 +681,7 @@ export function TopUpsPage({
                 </div>
 
                 {/* Pending Approval Decision / SoD Guardrail Footer */}
-                {req.status === 'pending' ? (
+                {req.status === 'pending' && !isFinopsViewer ? (
                   <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-card px-5 py-3">
                     {canDecide ? (
                       <>
@@ -759,22 +914,173 @@ export function TopUpsPage({
             <label className="mb-1.5 block text-xs font-medium text-mid">
               Target Scope or Engineer
             </label>
-            <AsyncScopePicker
-              tree={hierarchy}
-              value={scopeSelection}
-              allowedScopeTypes={
-                drawerMode === 'emergency'
-                  ? (['user', 'team', 'bu', 'org'] as ScopeType[])
-                  : isTeamManager
-                    ? (['user', 'team'] as ScopeType[])
-                    : (['user', 'team', 'bu'] as ScopeType[])
-              }
-              userTeamId={isTeamManager ? userTeamId : null}
-              onChange={setScopeSelection}
-            />
-            <p className="ledger-hint mt-1.5">
-              Searches live across all organizations, teams, and engineers.
-            </p>
+            {drawerMode === 'emergency' && useBuScopedEmergencyPicker ? (
+              <div
+                data-testid="bu-admin-emergency-target-picker"
+                className="space-y-2.5 rounded-xl border border-line bg-paper/60 p-3"
+              >
+                <div className="grid grid-cols-2 gap-1 rounded-lg bg-well p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuEmergencyTab('team');
+                      setBuEmergencyQuery('');
+                    }}
+                    className={cn(
+                      'rounded-md py-1 text-xs font-medium transition-colors',
+                      buEmergencyTab === 'team'
+                        ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                        : 'text-mid hover:text-ink',
+                    )}
+                  >
+                    Team (Own BU)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBuEmergencyTab('user');
+                      setBuEmergencyQuery('');
+                    }}
+                    className={cn(
+                      'rounded-md py-1 text-xs font-medium transition-colors',
+                      buEmergencyTab === 'user'
+                        ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                        : 'text-mid hover:text-ink',
+                    )}
+                  >
+                    Engineer (Own BU)
+                  </button>
+                </div>
+
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted"
+                    strokeWidth={1.75}
+                  />
+                  <input
+                    type="text"
+                    value={buEmergencyQuery}
+                    onChange={(e) => setBuEmergencyQuery(e.target.value)}
+                    placeholder={
+                      buEmergencyTab === 'user'
+                        ? 'Search engineers in your BU (excludes self & Org Admins)…'
+                        : 'Filter teams in your BU…'
+                    }
+                    className="w-full rounded-lg border border-line bg-card py-1.5 pr-3 pl-8 text-xs text-ink placeholder:text-muted focus:border-plot focus:outline-none"
+                  />
+                </div>
+
+                <div className="max-h-48 overflow-y-auto rounded-lg border border-line bg-card p-1">
+                  {buEmergencyTab === 'team' ? (
+                    buEmergencyTeams.length === 0 ? (
+                      <p className="px-2.5 py-4 text-center text-xs text-muted">
+                        No teams found in your Business Unit
+                      </p>
+                    ) : (
+                      <ul className="space-y-0.5">
+                        {buEmergencyTeams.map((tm) => {
+                          const selected =
+                            scopeSelection.scopeType === 'team' &&
+                            scopeSelection.scopeId === tm.teamId;
+                          return (
+                            <li key={tm.teamId}>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setScopeSelection({
+                                    scopeType: 'team',
+                                    scopeId: tm.teamId,
+                                    label: tm.name,
+                                  })
+                                }
+                                className={cn(
+                                  'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors',
+                                  selected ? 'bg-accent-subtle text-ink font-medium' : 'hover:bg-well/70',
+                                )}
+                              >
+                                <span className="truncate">{tm.name}</span>
+                                <span className="shrink-0 font-mono-tabular text-[11px] text-muted">
+                                  {tm.userCount} users
+                                </span>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    )
+                  ) : buEmergencyLoadingUsers ? (
+                    <p className="px-2.5 py-4 text-center text-xs text-muted">
+                      Searching directory…
+                    </p>
+                  ) : buEmergencyUsers.length === 0 ? (
+                    <p className="px-2.5 py-4 text-center text-xs text-muted">
+                      No eligible engineers found
+                    </p>
+                  ) : (
+                    <ul className="space-y-0.5">
+                      {buEmergencyUsers.map((u) => {
+                        const selected =
+                          scopeSelection.scopeType === 'user' &&
+                          scopeSelection.scopeId === u.userId;
+                        return (
+                          <li key={u.userId}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setScopeSelection({
+                                  scopeType: 'user',
+                                  scopeId: u.userId,
+                                  label: u.displayName,
+                                  user: u,
+                                })
+                              }
+                              className={cn(
+                                'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors',
+                                selected ? 'bg-accent-subtle text-ink font-medium' : 'hover:bg-well/70',
+                              )}
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-medium text-ink">{u.displayName}</p>
+                                <p className="truncate font-mono-tabular text-[10.5px] text-muted">
+                                  {u.email} · {u.teamName}
+                                </p>
+                              </div>
+                              <span className="shrink-0 font-mono-tabular text-[11px] text-mid">
+                                ${u.monthlySpendUsd.toFixed(0)}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+                <p className="text-[11px] text-muted">
+                  Segregation of duties: BU Admins may issue emergency top-ups to teams and non-admin
+                  members within their own Business Unit only (Org, own BU, self, and Org Admins are
+                  excluded).
+                </p>
+              </div>
+            ) : (
+              <>
+                <AsyncScopePicker
+                  tree={hierarchy}
+                  value={scopeSelection}
+                  allowedScopeTypes={
+                    drawerMode === 'emergency'
+                      ? (['user', 'team', 'bu', 'org'] as ScopeType[])
+                      : isTeamManager
+                        ? (['user', 'team'] as ScopeType[])
+                        : (['user', 'team', 'bu'] as ScopeType[])
+                  }
+                  userTeamId={isTeamManager ? userTeamId : null}
+                  onChange={setScopeSelection}
+                />
+                <p className="ledger-hint mt-1.5">
+                  Searches live across all organizations, teams, and engineers.
+                </p>
+              </>
+            )}
           </div>
 
           <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">

@@ -3,12 +3,12 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   AuthLoginInputSchema,
   AuthRegisterInputSchema,
+  ChangeOwnPasswordInputSchema,
   DEFAULT_DOWNGRADE_MAP,
   type AuthSessionResponse,
   type PublicTeamOption,
 } from '@agy/shared';
 import {
-  isExternalIdpProvider,
   isLocalAuthMode,
   isStandaloneIdpProvider,
 } from '../config.js';
@@ -24,7 +24,12 @@ import {
   hashPassword,
   verifyPassword,
 } from '../services/sessionAuth.js';
-import { parseOrReply, type AppServices } from './context.js';
+import {
+  getAuthenticatedUser,
+  parseOrReply,
+  recordAdminAudit,
+  type AppServices,
+} from './context.js';
 
 function isSecureCookieRequest(req: FastifyRequest, nodeEnv: string): boolean {
   if (nodeEnv === 'production') return true;
@@ -194,14 +199,17 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
     return reply.code(201).send(response);
   });
 
-  // Email + Password Login (Day-0 Bootstrap Admin OR Standalone Local Mode; retired once external IdP takes over)
+  // Email + Password Login:
+  // - Standalone Local (no IdP): active users with a password_hash sign in via email + password
+  // - Hybrid Transition (!bootstrapAdminRetired even with an OIDC IdP connected): local login works alongside SSO
+  // - IdP-Enforced (bootstrapAdminRetired === true or authMode === 'gcp_identity'): rejected with 403 unless ALLOW_BOOTSTRAP_RECOVERY=true
   app.post('/api/v1/auth/login', async (req, reply) => {
     const allowBootstrapRecovery = services.config.allowBootstrapRecovery === true;
 
     if (services.config.authMode === 'gcp_identity' && !allowBootstrapRecovery) {
       return reply.code(403).send({
         error: 'Password login is disabled when AUTH_MODE=gcp_identity. Sign in via Google Cloud Identity SSO.',
-        code: 'SELF_SERVE_DISABLED',
+        code: 'LOCAL_AUTH_DISABLED',
       });
     }
 
@@ -210,8 +218,7 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       services.repo.getIdpConfig(),
     ]);
 
-    const bootstrapRetiredActive =
-      idpConfig.bootstrapAdminRetired && isExternalIdpProvider(idpConfig.activeProvider);
+    const bootstrapRetiredActive = idpConfig.bootstrapAdminRetired === true;
     const isRecoveryBypass =
       allowBootstrapRecovery &&
       (bootstrapRetiredActive || services.config.authMode === 'gcp_identity');
@@ -317,6 +324,73 @@ export function registerAuthRoutes(app: FastifyInstance, services: AppServices):
       onboardingCompleted: onboardingState.completed,
     };
     return reply.code(200).send(response);
+  });
+
+  // Authenticated user self-service local password change
+  app.post('/api/v1/auth/change-password', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (!authUser) {
+      return reply.code(401).send({
+        error: 'Authentication required to change password',
+        code: 'UNAUTHENTICATED',
+      });
+    }
+    if (authUser.status !== 'active') {
+      return reply.code(403).send({
+        error: `Access denied: enterprise account is '${authUser.status}'`,
+        code: 'USER_INACTIVE',
+      });
+    }
+
+    const input = parseOrReply(ChangeOwnPasswordInputSchema, req.body, reply);
+    if (!input) return;
+
+    const idpConfig = await services.repo.getIdpConfig();
+    if (services.config.authMode === 'gcp_identity') {
+      return reply.code(403).send({
+        error: 'Local password changes are disabled when AUTH_MODE=gcp_identity.',
+        code: 'LOCAL_AUTH_DISABLED',
+      });
+    }
+    if (idpConfig.bootstrapAdminRetired && !isLocalAuthMode(services.config.authMode)) {
+      return reply.code(403).send({
+        error: 'Local passwords have been retired. Manage your password in your enterprise IdP.',
+        code: 'BOOTSTRAP_ADMIN_RETIRED',
+      });
+    }
+
+    const existingHash = await services.repo.getUserPasswordHashByEmail(authUser.email);
+    if (!existingHash) {
+      return reply.code(400).send({
+        error:
+          'Your account does not have a local password. Manage credentials through your identity provider.',
+        code: 'PASSWORD_NOT_ALLOWED_FOR_IDP_USER',
+      });
+    }
+
+    if (!verifyPassword(input.currentPassword, existingHash)) {
+      return reply.code(401).send({
+        error: 'Current password is incorrect',
+        code: 'INVALID_CURRENT_PASSWORD',
+      });
+    }
+
+    const newHash = hashPassword(input.newPassword);
+    await services.repo.setUserPasswordHash(authUser.userId, newHash);
+
+    await recordAdminAudit(services, req, {
+      action: 'user.password_changed',
+      targetType: 'user',
+      targetId: authUser.userId,
+      summary: `User '${authUser.email}' changed their own local password`,
+      after: {
+        userId: authUser.userId,
+        email: authUser.email,
+        hasLocalPassword: true,
+      },
+    });
+
+    return reply.code(200).send({ updated: true });
   });
 
   // Logout (clears `agy_session` cookie)

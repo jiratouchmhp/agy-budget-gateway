@@ -2,7 +2,7 @@
 
 Use this guide to deploy Antigravity Enterprise Budget Gateway to Google Cloud, verify the live stack, and tear it down cleanly. Deploying creates billable GCP resources: Cloud Run, Cloud SQL, Memorystore Redis, Cloud NAT, BigQuery, Secret Manager, and Cloud KMS.
 
-> **Want a local preview first?** Run `make demo-local` to explore the Admin Console and **My Workspace** with the seeded Acme Global Financial dataset and no cloud resources. See the [Demo Guide](../DEMOGUIDE.md) and [Local Development](local-development.md).
+> **Want a local run first?** Run `make start-local` for a clean starter workspace with zero mock data and a ready admin login (`admin@local.dev` / `local-admin-password-change-me`), or run `make demo-local` to explore the seeded Acme Global Financial dataset. See the [Demo Guide](../DEMOGUIDE.md) and [Local Development](local-development.md).
 
 ## Prerequisites
 
@@ -51,39 +51,68 @@ Confirm that billing is linked to your target project and that the four default 
 
 To serve partner models from Anthropic, OpenAI, or xAI, enable them in Vertex AI Model Garden first. You can then onboard them post-deploy from **Gateway → Models & Vault → + Onboard Model** without redeploying, or uncomment them in `gateway/config.yaml` before deploying. See [Day-2 Operations](operations.md) for ongoing model management.
 
+## Choose Your Starting Path
+
+You can deploy in two clean ways depending on whether your corporate identity provider is ready today:
+
+1. **Start with Ready Admin (Standalone Local, Zero Mock Data):** Run `./setup.sh --starter` (or choose Option 1 in `./setup.sh`). It asks only for your GCP Project ID, Region, and Admin Email, sets `AUTH_MODE=local_pilot`, `SEED_MODE=bootstrap`, `BOOTSTRAP_SKIP_WIZARD=true`, and `MODE=multi_device`, and needs no Google Workspace Admin Console access up front. After deploy, sign in directly to the Admin Console, add local users with generated initial passwords under **Budgets -> People**, or connect your corporate IdP anytime under **Access -> Identity & SSO**.
+2. **Connect Corporate IdP on Day 0 (Google Cloud Identity / Entra ID / Okta / OIDC):** Run `./setup.sh` and choose Option 2 (`gcp_identity`) or Option 3 (`oidc_sso`), or pass `--gcp-identity` / `--oidc` with `--non-interactive`. You can also switch between **Platform-Managed Roles** (IdP syncs users and automatic offboarding only) and **IdP Group-Mapped Roles** later in **Access -> Identity & SSO**.
+
 ## Path A: Interactive Setup (`./setup.sh` or `make init`)
 
-For a first deployment, run the interactive setup wizard to generate your environment files:
+For the fastest Day-0 deploy with zero mock data and no IdP prerequisites, run Quick Starter:
+
+```bash
+./setup.sh --starter
+```
+
+`./setup.sh --starter` prompts only for:
+
+1. Target GCP Project ID.
+2. Primary GCP Region (defaults to `us-central1`).
+3. Initial Admin Email.
+
+For full interactive environment configuration (including corporate IdP options, custom sizing, and ingress mode), run:
 
 ```bash
 ./setup.sh
 ```
 
-`make init` runs the same script. It checks prerequisites, detects your active `gcloud` account and Cloud Identity customer ID when available, and prompts for five inputs:
+`make init` runs the same script. It checks prerequisites, detects your active `gcloud` account and Cloud Identity customer ID when needed, and prompts for:
 
 1. Environment name (`pilot`, `staging`, or `prod`).
 2. Target GCP project ID and primary region.
-3. Control Plane auth mode (`gcp_identity`, `oidc_sso`, or `local_pilot`) and provider settings. In `oidc_sso` mode, you can enter `OIDC_CLIENT_SECRET_INITIAL` at a silent prompt to seed Secret Manager without saving the secret in `deploy.env`.
-4. Sizing profile (`pilot` or `ha_prod`) and ingress mode (`multi_device` or `internal_vpc`).
-5. Organization display name and monthly USD budget cap.
+3. Control Plane auth mode:
+   - Option 1: **Quick Starter** (`local_pilot`, `SEED_MODE=bootstrap`, `BOOTSTRAP_SKIP_WIZARD=true`, ready admin login, add local users or connect IdP later in UI).
+   - Option 2: **`gcp_identity`** (Google Cloud Identity / Workspace with Cloud Run IAP).
+   - Option 3: **`oidc_sso`** (Microsoft Entra ID / Okta / Generic OIDC; silent prompt for `OIDC_CLIENT_SECRET_INITIAL` uploads to Secret Manager without saving it in `deploy.env`).
+   - Option 4: **`local_pilot`** (standalone local accounts with custom self-registration domains).
+4. Sizing profile (`pilot` or `ha_prod`) and ingress mode (`multi_device` or `internal_vpc`) for non-starter modes.
+5. Organization display name and monthly USD budget cap for non-starter modes.
 
-The wizard writes two gitignored files under `environments/<env>/`:
+The wizard writes two gitignored files under `environments/<env>/` (pass `--dry-run` to inspect planned values without writing files):
 
-- `environments/<env>/deploy.env`: Shell variables read by `make deploy`, `make verify`, `make verify-prod`, and `make destroy`. For APAC regions without a local Model Armor endpoint, it auto-maps `MODEL_ARMOR_LOCATION` to the nearest supported regional endpoint (see [Customer Handoff](customer-handoff.md#1-apac-region-and-data-residency-matrix)). Override this with `--model-armor-location`. The file also includes `LITELLM_BASE_IMAGE` digest pinning notes.
+- `environments/<env>/deploy.env`: Shell variables read by `make deploy`, `make verify`, `make verify-prod`, and `make destroy`, including `BOOTSTRAP_SKIP_WIZARD`. For APAC regions without a local Model Armor endpoint, it auto-maps `MODEL_ARMOR_LOCATION` to the nearest supported regional endpoint (see [Customer Handoff](customer-handoff.md#1-apac-region-and-data-residency-matrix)). Override this with `--model-armor-location`. The file also includes `LITELLM_BASE_IMAGE` digest pinning notes.
 - `environments/<env>/bootstrap.json`: Day-0 organization, team, budget, and IdP configuration copied from `config/templates/`. It leaves `roleMappings` empty (`[]`) so placeholder group names never take effect by accident.
 
-To keep custom Terraform variables across redeploys—such as `enable_gateway_mtls`, `vpc_cidr`, `enable_monitoring_alerts`, or `oidc_service_account_roles`—put them in `environments/<env>/overrides.tfvars`. Both `deploy.sh` and `destroy.sh` load `generated.auto.tfvars` followed by `overrides.tfvars` automatically.
+To keep custom Terraform variables across redeploys (such as `enable_gateway_mtls`, `vpc_cidr`, `enable_monitoring_alerts`, or `oidc_service_account_roles`), put them in `environments/<env>/overrides.tfvars`. Both `deploy.sh` and `destroy.sh` load `generated.auto.tfvars` followed by `overrides.tfvars` automatically.
 
 `.gitignore` excludes `environments/*` except `environments/example.env`, keeping real project IDs, customer IDs, and domain names out of Git.
 
 To generate environment files without prompts, use `--non-interactive`:
 
 ```bash
-./setup.sh --non-interactive \
+# Quick Starter (zero mock data, ready admin login, connect IdP later in UI)
+./setup.sh --starter --non-interactive \
+  --project my-gcp-project \
+  --region us-central1 \
+  --admin-email admin@company.com
+
+# Google Cloud Identity / Workspace with Cloud Run IAP
+./setup.sh --non-interactive --gcp-identity \
   --env pilot \
   --project my-gcp-project \
   --region us-central1 \
-  --auth-mode gcp_identity \
   --domain company.com \
   --gcp-customer-id C0XXXXXXX \
   --iap-members "user:admin@company.com,domain:company.com" \
@@ -131,14 +160,14 @@ Teams using Terraform Cloud, Atlantis, or custom CI can bypass `deploy.sh` and d
    | Secret Name | Purpose |
    | :--- | :--- |
    | `agy-litellm-master-key` | Control Plane to Gateway admin key |
-   | `agy-litellm-salt-key` | LiteLLM encryption salt — **never rotate after keys are issued** |
+   | `agy-litellm-salt-key` | LiteLLM encryption salt (**never rotate after keys are issued**) |
    | `agy-pg-password` | Cloud SQL PostgreSQL password |
    | `agy-oidc-client-secret` | External IdP client secret (placeholder until replaced for `oidc_sso`) |
    | `agy-session-secret` | Control Plane browser session signing secret |
    | `agy-bootstrap-admin-password` | Initial local admin password for `local_pilot` |
    | `agy-self-serve-invite-code` | Optional self-registration invite code |
    | `agy-broker-signing-key` | Signing key for short-lived workstation broker tokens |
-   | `agy-citizen-id-pepper` | Hash pepper for citizen-program IDs — **never rotate mid-cohort** |
+   | `agy-citizen-id-pepper` | Hash pepper for citizen-program IDs (**never rotate mid-cohort**) |
    | `agy-client-ip-hash-salt` | Salt for hashing client IPs in audit records |
 
 3. **Build and pin container digests.** For production builds, resolve an immutable `linux/amd64` LiteLLM base digest:
@@ -162,7 +191,7 @@ Never commit `environments/<env>/*`, `infra/terraform/terraform.tfvars`, `*.tfst
 
 ## Starting Configuration Reference
 
-Production deployments run with `SEED_MODE=bootstrap`. On first startup—when the `organizations` table is empty—the Control Plane reads `BOOTSTRAP_CONFIG_JSON` (loaded from `bootstrap.json`) and initializes your hierarchy with zero synthetic users, spend, or events.
+Production deployments run with `SEED_MODE=bootstrap`. On first startup (when the `organizations` table is empty), the Control Plane reads `BOOTSTRAP_CONFIG_JSON` (loaded from `bootstrap.json`) and initializes your hierarchy with zero synthetic users, spend, or events. Set `BOOTSTRAP_SKIP_WIZARD=true` to mark starter onboarding complete immediately so admins land directly in the Admin Console.
 
 `BootstrapConfigSchema` in `packages/shared/src/schemas.ts` validates every bootstrap file:
 
@@ -258,7 +287,7 @@ This runs `bash infra/scripts/deploy.sh --config environments/pilot/deploy.env` 
 4. Builds both container images in Cloud Build with `agy-cloudbuild-sa-<env>` and pins their `@sha256:` digests. For reproducible `ha_prod` builds, set `LITELLM_BASE_IMAGE="ghcr.io/berriai/litellm@sha256:<digest>"` and `REQUIRE_PINNED_LITELLM_DIGEST="true"`.
 5. Writes `environments/<env>/generated.auto.tfvars` and loads `environments/<env>/overrides.tfvars` if present, leaving `infra/terraform/terraform.tfvars` untouched. It selects the workspace (`terraform workspace select -or-create <env>`) or GCS prefix (`agy/<PROJECT_ID>/<ENV>`) and aborts if existing state targets a different `project_id`. Finally, it imports the 10 pre-seeded secrets, any existing Cloud KMS keyring/key, and `ag_finops.tool_usage_events`, then runs `terraform plan` and `terraform apply`.
 
-For config-only changes—such as updating `IAP_MEMBERS`, `BQ_BILLING_EXPORT_TABLE`, or `BOOTSTRAP_CONFIG`—skip container rebuilds with `--skip-build`:
+For config-only changes (such as updating `IAP_MEMBERS`, `BQ_BILLING_EXPORT_TABLE`, or `BOOTSTRAP_CONFIG`), skip container rebuilds with `--skip-build`:
 
 ```bash
 bash infra/scripts/deploy.sh --config environments/pilot/deploy.env --skip-build --yes
@@ -274,7 +303,7 @@ Run the full 8-gate live verification suite against a pilot stack:
 make verify ENV=pilot
 ```
 
-For production stacks where Phase 1 static keys are disabled—or whenever you want a strictly read-only check with no canary users, key minting, or budget mutations—run `--prod-safe`:
+For production stacks where Phase 1 static keys are disabled, or whenever you want a strictly read-only check with no canary users, key minting, or budget mutations, run `--prod-safe`:
 
 ```bash
 make verify-prod ENV=prod
@@ -317,8 +346,8 @@ Passing `--delete-project` to `infra/scripts/destroy.sh` scans for non-`agy-*` C
 
 ## Next Steps
 
-- Run the local preview (`make demo-local`) and live walkthrough in the [Demo Guide](../DEMOGUIDE.md).
-- Configure your IdP and finish the 4-step Setup Wizard in [Admin and Developer Onboarding](onboarding.md).
+- Run a clean local starter (`make start-local`) or the seeded walkthrough (`make demo-local`) in the [Demo Guide](../DEMOGUIDE.md).
+- Manage local users, connect your corporate IdP, choose Platform-Managed or Group-Mapped roles, and review the 5-role permissions matrix in [Admin and Developer Onboarding](onboarding.md).
 - Review Pay-As-You-Go billing, APAC data residency, monthly cost estimates, and the IT checklist in [Customer Handoff and APAC Replication](customer-handoff.md).
 - Inspect architecture, IAM, sizing, and security boundaries in [Infrastructure and Security](infrastructure.md).
 - Bookmark [Day-2 Operations](operations.md) for model onboarding, budget management, and incident recovery.

@@ -20,7 +20,9 @@ import { extractGroupsFromClaims } from '../services/idpAdapter.js';
 import type { FetchImpl } from '../services/litellmClient.js';
 import {
   idpSourceToConfig,
+  isExplicitPlatformManagedMode,
   resolveCanonicalUserForSource,
+  resolveEffectiveRoleManagementMode,
   resolveMultiSourceMembershipChange,
 } from '../services/multiIdpUserResolver.js';
 import {
@@ -239,6 +241,7 @@ function synthesizeFallbackPrimarySource(
     oidcCitizenIdClaim: idpConfig.oidcCitizenIdClaim ?? '',
     allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
     unmappedUserPolicy: idpConfig.unmappedUserPolicy,
+    roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
     defaultTeamId: idpConfig.defaultTeamId,
     syncIntervalMinutes: idpConfig.syncIntervalMinutes,
     autoOffboardEnabled: idpConfig.autoOffboardEnabled,
@@ -719,14 +722,6 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       }
     }
 
-    // Fallback 2: Google Cloud Identity live group lookup
-    if (groups.length === 0 && stateData.provider === 'gcp_cloud_identity') {
-      const lookup = await services.idpDirectorySync.lookupUserGroups(effectiveIdpConfig, email);
-      if (lookup.groups.length > 0) {
-        groups = lookup.groups;
-      }
-    }
-
     const mappings = await services.repo.listIdpGroupMappings();
     const sourcesWithSameProvider = allSources.filter((s) => s.provider === stateData.provider);
     const isSoleOrPrimaryForProvider =
@@ -737,12 +732,42 @@ export function registerOidcSsoRoutes(app: FastifyInstance, services: AppService
       }
       return m.idpProvider === stateData.provider && isSoleOrPrimaryForProvider;
     });
-    const matchedMapping = services.idpAdapter.resolveMappingForGroups(
-      stateData.provider,
-      groups,
-      sourceMappings,
-      persistedSourceId,
-    );
+    const effectiveRoleManagementMode = resolveEffectiveRoleManagementMode({
+      configuredMode:
+        effectiveSource.roleManagementMode ??
+        effectiveIdpConfig.roleManagementMode ??
+        idpConfig.roleManagementMode ??
+        'platform_managed',
+      sourceMappingsCount: sourceMappings.length,
+      unmappedUserPolicy: effectiveIdpConfig.unmappedUserPolicy,
+      explicitlyPlatformManaged: isExplicitPlatformManagedMode(
+        services.repo,
+        effectiveSource.sourceId,
+      ),
+    });
+
+    // Fallback 2: Google Cloud Identity live group lookup (only used in idp_group_mapped mode)
+    if (
+      effectiveRoleManagementMode !== 'platform_managed' &&
+      groups.length === 0 &&
+      stateData.provider === 'gcp_cloud_identity'
+    ) {
+      const lookup = await services.idpDirectorySync.lookupUserGroups(effectiveIdpConfig, email);
+      if (lookup.groups.length > 0) {
+        groups = lookup.groups;
+      }
+    }
+
+    // In platform_managed mode, never derive or overwrite role/team from IdP group mappings
+    const matchedMapping =
+      effectiveRoleManagementMode === 'platform_managed'
+        ? null
+        : services.idpAdapter.resolveMappingForGroups(
+            stateData.provider,
+            groups,
+            sourceMappings,
+            persistedSourceId,
+          );
 
     const displayName =
       (typeof verifiedPayload.name === 'string' && verifiedPayload.name.trim()) ||

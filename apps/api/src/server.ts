@@ -30,6 +30,7 @@ import {
 } from './services/budgetEngine.js';
 import { CloudTraceClient } from './services/cloudTraceClient.js';
 import { IdpAdapter, type VerifiedOidcClaims } from './services/idpAdapter.js';
+import { startIdpAutoSyncScheduler } from './services/idpAutoSyncScheduler.js';
 import { IdpDirectorySyncService } from './services/idpDirectorySync.js';
 import { LiteLlmClient, LiteLlmUpstreamError, type FetchImpl } from './services/litellmClient.js';
 import {
@@ -499,13 +500,15 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   if (m === 'GET' && pathname.startsWith('/api/v1/logs/admin')) {
     return ['org_admin', 'bu_admin'];
   }
-  // Executive Overview, full Org Hierarchy, FinOps Ledger, Traces & Org Alerts require Ops/Manager/FinOps roles
+  // Executive Overview, full Org Hierarchy, FinOps Ledger, Traces, Usage Export, Roles Matrix & Org Alerts require Ops/Manager/FinOps roles
   if (
     (m === 'GET' || m === 'HEAD') &&
     (pathname === '/api/v1/overview' ||
       pathname === '/api/v1/hierarchy' ||
       pathname === '/api/v1/users' ||
       pathname === '/api/v1/users/export.csv' ||
+      pathname === '/api/v1/roles/matrix' ||
+      pathname === '/api/v1/analytics/usage/export.csv' ||
       pathname === '/api/v1/analytics/efficiency' ||
       pathname === '/api/v1/analytics/chargeback' ||
       pathname === '/api/v1/analytics/focus/export.csv' ||
@@ -523,6 +526,10 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
   }
   if (m === 'GET' || m === 'HEAD') {
     return null; // Any active authenticated user (e.g. /portal/me, /models, /ops/mdm-config, self-scoped /topups)
+  }
+  // Authenticated user self-service local password change (any active role, never unauthenticated)
+  if (m === 'POST' && pathname === '/api/v1/auth/change-password') {
+    return ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer', 'developer'];
   }
   // Platform-wide Identity provider config/sources/policies/live-tests/mappings/sync,
   // multi-IdP identity unlink/conflict resolution, Partner Federation writes/tests, Model Catalog writes,
@@ -555,6 +562,9 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     pathname.startsWith('/api/v1/hierarchy/bus')
   ) {
     return ['org_admin'];
+  }
+  if (m === 'POST' && /^\/api\/v1\/hierarchy\/users\/[^/]+\/password$/.test(pathname)) {
+    return ['org_admin', 'bu_admin'];
   }
   if (
     pathname.startsWith('/api/v1/hierarchy') ||
@@ -985,6 +995,10 @@ export async function buildApp(
   // Identity Extraction Hook:
   // 1) Google Cloud IAP headers when TRUST_IAP_HEADERS=true
   // 2) Signed HTTP-only `agy_session` cookie (attached in ALL modes including OIDC_ENFORCE=true)
+  // Inactive (suspended/offboarded) session cookies are tracked separately so protected routes
+  // immediately return 403 USER_INACTIVE while public endpoints (e.g. /portal/whoami) never treat
+  // an offboarded account as authenticated.
+  const inactiveSessionUsers = new WeakMap<FastifyRequest, User>();
   app.addHook('onRequest', async (req) => {
     if (config.trustIapHeaders) {
       const iapIdentity = extractIapIdentity(req);
@@ -999,8 +1013,12 @@ export async function buildApp(
       const claims = await verifySessionToken(rawSession, services.sessionSecret);
       if (claims) {
         const user = await services.repo.getUser(claims.userId);
-        if (user && user.status === 'active') {
-          setAuthenticatedUser(req, user, 'session');
+        if (user) {
+          if (user.status === 'active') {
+            setAuthenticatedUser(req, user, 'session');
+          } else {
+            inactiveSessionUsers.set(req, user);
+          }
         }
       }
     }
@@ -1172,6 +1190,12 @@ export async function buildApp(
               });
             }
             authUser = sessionUser;
+          } else if (inactiveSessionUsers.has(req)) {
+            const inactiveUser = inactiveSessionUsers.get(req)!;
+            return reply.code(403).send({
+              error: `Access denied: enterprise account is '${inactiveUser.status}'`,
+              code: 'USER_INACTIVE',
+            });
           } else if (config.trustIapHeaders) {
             const iapIdentity = getIapIdentity(req);
             if (iapIdentity) {
@@ -1224,6 +1248,13 @@ export async function buildApp(
         }
 
         if (!authUser) {
+          const inactiveUser = inactiveSessionUsers.get(req);
+          if (inactiveUser) {
+            return reply.code(403).send({
+              error: `Access denied: enterprise account is '${inactiveUser.status}'`,
+              code: 'USER_INACTIVE',
+            });
+          }
           return reply.code(401).send({
             error: 'Authentication required. Please sign in to continue.',
             code: 'UNAUTHENTICATED',
@@ -1276,6 +1307,23 @@ export async function buildApp(
 
         const denied = checkRouteRbac(req, reply, pathname, authUser, config);
         if (denied) return denied;
+      }
+    });
+  } else {
+    // Even in dev_open mode, explicitly reject a presented session cookie belonging to a
+    // suspended/offboarded account on protected API routes with 403 USER_INACTIVE.
+    app.addHook('onRequest', async (req, reply) => {
+      if (req.method === 'OPTIONS') return;
+      const pathname = (req.url || '').split('?')[0];
+      if (!pathname.startsWith('/api/v1/') || isPublicApiPath(pathname)) {
+        return;
+      }
+      const inactiveUser = inactiveSessionUsers.get(req);
+      if (inactiveUser && !getAuthenticatedUser(req)) {
+        return reply.code(403).send({
+          error: `Access denied: enterprise account is '${inactiveUser.status}'`,
+          code: 'USER_INACTIVE',
+        });
       }
     });
   }
@@ -1454,7 +1502,10 @@ export async function buildApp(
     });
   }
 
+  const idpAutoSync = startIdpAutoSyncScheduler(services);
+
   app.addHook('onClose', async () => {
+    idpAutoSync.stop();
     await rateLimiter.close();
     await budgetEngine.close();
     await repo.close();

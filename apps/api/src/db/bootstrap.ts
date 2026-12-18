@@ -184,8 +184,19 @@ export async function bootstrapProductionData(
   return repo.withBootstrapLock(() =>
     repo.withTransaction(async () => {
       const starter = loadStarterBootstrapConfig(config);
+      const explicitBootstrapEmail = config.bootstrapAdminEmail.trim().toLowerCase();
+      const hasConfiguredAdmin =
+        Boolean(explicitBootstrapEmail) || starter.initialAdmins.length > 0;
+      const defaultLocalAdminEmail =
+        !hasConfiguredAdmin && isLocalAuthMode(config.authMode) ? 'admin@local.dev' : '';
+      const effectiveBootstrapAdminEmail = explicitBootstrapEmail || defaultLocalAdminEmail;
+      const effectiveBootstrapAdminPassword =
+        config.bootstrapAdminPassword.trim() ||
+        (isLocalAuthMode(config.authMode) && config.nodeEnv !== 'production'
+          ? 'local-admin-password-change-me'
+          : '');
       const primaryAdminEmail =
-        config.bootstrapAdminEmail || starter.initialAdmins[0]?.email || '';
+        effectiveBootstrapAdminEmail || starter.initialAdmins[0]?.email || '';
 
       // 1a. Automatically prune deprecated legacy model IDs (preserving any custom admin-created models)
       let modelsPruned = 0;
@@ -344,6 +355,7 @@ export async function bootstrapProductionData(
             '',
           oidcGroupsClaim: starter.idp?.oidcGroupsClaim || 'groups',
           unmappedUserPolicy: starter.idp?.unmappedUserPolicy ?? 'deny',
+          roleManagementMode: 'platform_managed',
           defaultTeamId: starter.idp?.defaultTeamId ?? null,
           allowLocalSelfRegistration: starter.idp?.allowLocalSelfRegistration ?? false,
           bootstrapAdminRetired: false,
@@ -449,11 +461,13 @@ export async function bootstrapProductionData(
         });
       }
 
-      if (config.bootstrapAdminEmail) {
-        const envAdminEmail = config.bootstrapAdminEmail.trim().toLowerCase();
-        if (!adminSpecs.has(envAdminEmail)) {
-          adminSpecs.set(envAdminEmail, {
-            email: envAdminEmail,
+      if (effectiveBootstrapAdminEmail) {
+        if (!adminSpecs.has(effectiveBootstrapAdminEmail)) {
+          adminSpecs.set(effectiveBootstrapAdminEmail, {
+            email: effectiveBootstrapAdminEmail,
+            ...(effectiveBootstrapAdminEmail === 'admin@local.dev'
+              ? { displayName: 'Platform Admin' }
+              : {}),
             role: 'org_admin',
             monthlyUsdLimit: 200,
             dailyUsdLimit: starter.defaultUserPolicy.dailyUsdLimit ?? 25,
@@ -533,14 +547,14 @@ export async function bootstrapProductionData(
           }
 
           if (
-            config.bootstrapAdminPassword &&
-            (!config.bootstrapAdminEmail || admin.email === config.bootstrapAdminEmail)
+            effectiveBootstrapAdminPassword &&
+            (!effectiveBootstrapAdminEmail || admin.email === effectiveBootstrapAdminEmail)
           ) {
             const existingHash = await repo.getUserPasswordHashByEmail(admin.email);
             if (!existingHash) {
               await repo.setUserPasswordHash(
                 user.userId,
-                hashPassword(config.bootstrapAdminPassword),
+                hashPassword(effectiveBootstrapAdminPassword),
               );
             }
           }
@@ -549,15 +563,33 @@ export async function bootstrapProductionData(
         }
       }
 
-      // 6. Initialize onboarding_state row if absent (completed: false in bootstrap mode)
+      // 6. Initialize onboarding_state row if absent (completed: false unless BOOTSTRAP_SKIP_WIZARD=true)
       let onboardingState = await repo.getOnboardingState();
-      if (!(await repo.hasOnboardingState())) {
+      const hasOnboardingRow = await repo.hasOnboardingState();
+      if (!hasOnboardingRow) {
+        const skipWizard = config.bootstrapSkipWizard === true;
+        const nowIso = new Date().toISOString();
         onboardingState = await repo.upsertOnboardingState({
-          completed: false,
-          currentStep: 1,
-          stepsCompleted: {},
-          completedBy: null,
-          completedAt: null,
+          completed: skipWizard,
+          currentStep: skipWizard ? 4 : 1,
+          stepsCompleted: skipWizard ? { '1': true, '2': true, '3': true, '4': true } : {},
+          completedBy: skipWizard ? primaryAdminEmail || 'system-bootstrap' : null,
+          completedAt: skipWizard ? nowIso : null,
+        });
+      } else if (config.bootstrapSkipWizard === true && !onboardingState.completed) {
+        const nowIso = new Date().toISOString();
+        onboardingState = await repo.upsertOnboardingState({
+          completed: true,
+          currentStep: 4,
+          stepsCompleted: {
+            ...onboardingState.stepsCompleted,
+            '1': true,
+            '2': true,
+            '3': true,
+            '4': true,
+          },
+          completedBy: primaryAdminEmail || 'system-bootstrap',
+          completedAt: nowIso,
         });
       }
 

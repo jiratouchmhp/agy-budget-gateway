@@ -35,6 +35,7 @@ import {
   type IdpGroupMapping,
   type IdpLiveTestStatus,
   type IdpProvider,
+  type IdpRoleManagementMode,
   type IdpSourceConfig,
   type IssuedKey,
   type ModelArmorVerdict,
@@ -849,6 +850,7 @@ export function makeDefaultIdpConfig(nowIso: string): IdpConfig {
     oidcAcrValues: '',
     oidcCitizenIdClaim: '',
     unmappedUserPolicy: 'deny',
+    roleManagementMode: 'platform_managed',
     defaultTeamId: null,
     allowLocalSelfRegistration: false,
     bootstrapAdminRetired: false,
@@ -973,6 +975,7 @@ function mapUserRow(r: SqlRow): User {
     authoritativeSourceId: toNullStr(r.authoritative_source_id),
     identityConflict: toBool(r.identity_conflict),
     identityConflictDetail: toNullStr(r.identity_conflict_detail),
+    hasLocalPassword: Boolean(r.password_hash),
     lastIdpSyncAt: toStr(r.last_idp_sync_at),
     createdAt: toStr(r.created_at),
     updatedAt: toStr(r.updated_at),
@@ -1351,6 +1354,10 @@ function toCrossSourceOffboardPolicy(raw: unknown): CrossSourceOffboardPolicy {
   return toStr(raw) === 'all_sources_absent' ? 'all_sources_absent' : 'primary_authoritative';
 }
 
+function toIdpRoleManagementMode(raw: unknown): IdpRoleManagementMode {
+  return toStr(raw) === 'idp_group_mapped' ? 'idp_group_mapped' : 'platform_managed';
+}
+
 function toUserIdentityLinkStatus(raw: unknown): UserIdentityLinkStatus {
   const s = toStr(raw);
   if (s === 'unlinked' || s === 'disabled_in_idp') {
@@ -1394,6 +1401,7 @@ function mapIdpConfigRow(r: SqlRow): IdpConfig {
     oidcAcrValues: toStr(r.oidc_acr_values, ''),
     oidcCitizenIdClaim: toStr(r.oidc_citizen_id_claim, ''),
     unmappedUserPolicy,
+    roleManagementMode: toIdpRoleManagementMode(r.role_management_mode),
     defaultTeamId: toNullStr(r.default_team_id),
     allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
     bootstrapAdminRetired: toBool(r.bootstrap_admin_retired),
@@ -1444,6 +1452,7 @@ function mapIdpSourceRow(r: SqlRow): IdpSourceConfig {
     oidcCitizenIdClaim: toStr(r.oidc_citizen_id_claim),
     allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
     unmappedUserPolicy,
+    roleManagementMode: toIdpRoleManagementMode(r.role_management_mode),
     defaultTeamId: toNullStr(r.default_team_id),
     syncIntervalMinutes: Math.round(toNum(r.sync_interval_minutes, 15)),
     autoOffboardEnabled: toBool(r.auto_offboard_enabled),
@@ -1870,6 +1879,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         oidc_acr_values                TEXT NOT NULL DEFAULT '',
         oidc_citizen_id_claim          TEXT NOT NULL DEFAULT '',
         unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
+        role_management_mode           TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
         default_team_id                TEXT,
         allow_local_self_registration  INTEGER NOT NULL DEFAULT 0,
         bootstrap_admin_retired        INTEGER NOT NULL DEFAULT 0,
@@ -1912,6 +1922,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         oidc_citizen_id_claim         TEXT NOT NULL DEFAULT '',
         allow_local_self_registration INTEGER NOT NULL DEFAULT 0,
         unmapped_user_policy          TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
+        role_management_mode          TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
         default_team_id               TEXT,
         sync_interval_minutes         INTEGER NOT NULL DEFAULT 15,
         auto_offboard_enabled         INTEGER NOT NULL DEFAULT 0,
@@ -2554,11 +2565,21 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         'cross_source_offboard_policy',
         "ALTER TABLE idp_config ADD COLUMN cross_source_offboard_policy TEXT NOT NULL DEFAULT 'primary_authoritative';",
       ],
+      [
+        'role_management_mode',
+        "ALTER TABLE idp_config ADD COLUMN role_management_mode TEXT NOT NULL DEFAULT 'platform_managed';",
+      ],
     ];
     for (const [colName, alterSql] of idpMigrations) {
       if (!idpColNames.has(colName)) {
         this.db.exec(alterSql);
       }
+    }
+    const idpSourceCols = this.db.prepare('PRAGMA table_info(idp_sources)').all() as SqlRow[];
+    if (!idpSourceCols.some((c) => toStr(c.name) === 'role_management_mode')) {
+      this.db.exec(
+        "ALTER TABLE idp_sources ADD COLUMN role_management_mode TEXT NOT NULL DEFAULT 'platform_managed';",
+      );
     }
     const mappingCols = this.db.prepare('PRAGMA table_info(idp_group_mappings)').all() as SqlRow[];
     if (!mappingCols.some((c) => toStr(c.name) === 'source_id')) {
@@ -4289,7 +4310,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            account_linking_policy, multi_idp_conflict_policy, cross_source_offboard_policy,
-           auto_offboard_enabled, updated_at
+           role_management_mode, auto_offboard_enabled, updated_at
          ) VALUES (
            'default', ?, ?, ?, ?,
            ?, ?, ?, ?, ?,
@@ -4301,7 +4322,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
-           ?, ?
+           ?, ?, ?
          )
          ON CONFLICT(id) DO UPDATE SET
            active_provider = excluded.active_provider,
@@ -4334,6 +4355,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            account_linking_policy = excluded.account_linking_policy,
            multi_idp_conflict_policy = excluded.multi_idp_conflict_policy,
            cross_source_offboard_policy = excluded.cross_source_offboard_policy,
+           role_management_mode = excluded.role_management_mode,
            auto_offboard_enabled = excluded.auto_offboard_enabled,
            updated_at = excluded.updated_at`,
       )
@@ -4368,6 +4390,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         next.accountLinkingPolicy ?? 'verified_email',
         next.multiIdpConflictPolicy ?? 'source_priority',
         next.crossSourceOffboardPolicy ?? 'primary_authoritative',
+        next.roleManagementMode ?? 'platform_managed',
         next.autoOffboardEnabled ? 1 : 0,
         next.updatedAt,
       );
@@ -4401,7 +4424,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            gcp_client_id, gcp_domain, gcp_customer_id,
            oidc_issuer_url, oidc_client_id, oidc_groups_claim,
            oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
-           allow_local_self_registration, unmapped_user_policy, default_team_id,
+           allow_local_self_registration, unmapped_user_policy, role_management_mode, default_team_id,
            sync_interval_minutes, auto_offboard_enabled,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
@@ -4412,7 +4435,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
-           ?, ?, ?,
+           ?, ?, ?, ?,
            ?, ?,
            ?, ?, ?,
            ?, ?, ?, ?,
@@ -4440,6 +4463,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         cfg.oidcCitizenIdClaim ?? '',
         cfg.allowLocalSelfRegistration ? 1 : 0,
         cfg.unmappedUserPolicy,
+        cfg.roleManagementMode ?? 'platform_managed',
         cfg.defaultTeamId,
         cfg.syncIntervalMinutes,
         cfg.autoOffboardEnabled ? 1 : 0,
@@ -4470,7 +4494,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            gcp_client_id = ?, gcp_domain = ?, gcp_customer_id = ?,
            oidc_issuer_url = ?, oidc_client_id = ?, oidc_groups_claim = ?,
            oidc_scopes = ?, oidc_acr_values = ?, oidc_citizen_id_claim = ?,
-           allow_local_self_registration = ?, unmapped_user_policy = ?, default_team_id = ?,
+           allow_local_self_registration = ?, unmapped_user_policy = ?, role_management_mode = ?, default_team_id = ?,
            sync_interval_minutes = ?, auto_offboard_enabled = ?,
            last_live_test_at = ?, last_live_test_status = ?, last_live_test_summary = ?,
            last_sync_at = ?, last_sync_mode = ?, last_sync_groups_discovered = ?,
@@ -4493,6 +4517,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       cfg.oidcCitizenIdClaim ?? '',
       cfg.allowLocalSelfRegistration ? 1 : 0,
       cfg.unmappedUserPolicy,
+      cfg.roleManagementMode ?? 'platform_managed',
       cfg.defaultTeamId,
       cfg.syncIntervalMinutes,
       cfg.autoOffboardEnabled ? 1 : 0,
@@ -4529,6 +4554,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       oidcAcrValues: source.oidcAcrValues,
       oidcCitizenIdClaim: source.oidcCitizenIdClaim,
       unmappedUserPolicy: source.unmappedUserPolicy,
+      roleManagementMode:
+        source.roleManagementMode ?? current.roleManagementMode ?? 'platform_managed',
       defaultTeamId: source.defaultTeamId,
       allowLocalSelfRegistration: source.allowLocalSelfRegistration,
       bootstrapAdminRetired: current.bootstrapAdminRetired,
@@ -4598,6 +4625,8 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         oidcAcrValues: input.oidcAcrValues ?? current.oidcAcrValues ?? '',
         oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? current.oidcCitizenIdClaim ?? '',
         unmappedUserPolicy: input.unmappedUserPolicy ?? current.unmappedUserPolicy,
+        roleManagementMode:
+          input.roleManagementMode ?? current.roleManagementMode ?? 'platform_managed',
         defaultTeamId:
           input.defaultTeamId !== undefined ? input.defaultTeamId : current.defaultTeamId,
         allowLocalSelfRegistration:
@@ -4731,6 +4760,17 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       const existingCount = toNum(countRow?.cnt, 0);
       const isPrimary = input.isPrimary ?? existingCount === 0;
       const allowedDomains = normalizeAllowedDomains(input.allowedDomains);
+      let roleManagementMode: IdpRoleManagementMode;
+      if (input.roleManagementMode) {
+        roleManagementMode = input.roleManagementMode;
+      } else {
+        const cfgRow = db
+          .prepare("SELECT role_management_mode FROM idp_config WHERE id = 'default'")
+          .get() as SqlRow | undefined;
+        roleManagementMode = cfgRow
+          ? toIdpRoleManagementMode(cfgRow.role_management_mode)
+          : 'platform_managed';
+      }
 
       if (isPrimary) {
         db.prepare('UPDATE idp_sources SET is_primary = 0, updated_at = ? WHERE is_primary = 1').run(
@@ -4745,7 +4785,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            gcp_client_id, gcp_domain, gcp_customer_id,
            oidc_issuer_url, oidc_client_id, oidc_groups_claim,
            oidc_scopes, oidc_acr_values, oidc_citizen_id_claim,
-           allow_local_self_registration, unmapped_user_policy, default_team_id,
+           allow_local_self_registration, unmapped_user_policy, role_management_mode, default_team_id,
            sync_interval_minutes, auto_offboard_enabled,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
@@ -4756,7 +4796,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
            ?, ?, ?,
            ?, ?, ?,
            ?, ?, ?,
-           ?, ?, ?,
+           ?, ?, ?, ?,
            ?, ?,
            ?, ?, ?,
            ?, ?, ?, ?,
@@ -4784,6 +4824,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         input.oidcCitizenIdClaim ?? '',
         (input.allowLocalSelfRegistration ?? false) ? 1 : 0,
         input.unmappedUserPolicy ?? 'deny',
+        roleManagementMode,
         input.defaultTeamId ?? null,
         input.syncIntervalMinutes ?? 15,
         (input.autoOffboardEnabled ?? false) ? 1 : 0,
@@ -4867,7 +4908,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
              gcp_client_id = ?, gcp_domain = ?, gcp_customer_id = ?,
              oidc_issuer_url = ?, oidc_client_id = ?, oidc_groups_claim = ?,
              oidc_scopes = ?, oidc_acr_values = ?, oidc_citizen_id_claim = ?,
-             allow_local_self_registration = ?, unmapped_user_policy = ?, default_team_id = ?,
+             allow_local_self_registration = ?, unmapped_user_policy = ?, role_management_mode = ?, default_team_id = ?,
              sync_interval_minutes = ?, auto_offboard_enabled = ?,
              last_live_test_at = ?, last_live_test_status = ?, last_live_test_summary = ?,
              last_sync_at = ?, last_sync_mode = ?, last_sync_groups_discovered = ?,
@@ -4896,6 +4937,7 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         patch.oidcCitizenIdClaim ?? existing.oidcCitizenIdClaim,
         (patch.allowLocalSelfRegistration ?? existing.allowLocalSelfRegistration) ? 1 : 0,
         patch.unmappedUserPolicy ?? existing.unmappedUserPolicy,
+        patch.roleManagementMode ?? existing.roleManagementMode ?? 'platform_managed',
         patch.defaultTeamId !== undefined ? patch.defaultTeamId : existing.defaultTeamId,
         patch.syncIntervalMinutes ?? existing.syncIntervalMinutes,
         (patch.autoOffboardEnabled ?? existing.autoOffboardEnabled) ? 1 : 0,

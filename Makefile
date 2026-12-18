@@ -1,4 +1,4 @@
-.PHONY: help doctor init deploy verify verify-prod destroy setup dev demo-local build typecheck test test-py test-vsix test-go test-all docker-up docker-down clean
+.PHONY: help doctor init deploy verify verify-prod destroy setup dev start-local demo-local build typecheck test test-py test-vsix test-go test-all docker-up docker-down clean
 
 SHELL := /usr/bin/env bash
 ENV ?= pilot
@@ -19,6 +19,7 @@ help:
 	@echo "Local Development, Demo & Testing:"
 	@echo "  make setup             Install pnpm workspace dependencies and build @agy/shared"
 	@echo "  make dev               Run Control Plane API (:8080) + Admin Web UI (:5173) locally"
+	@echo "  make start-local       Launch clean local starter (zero mock data, ready admin login)"
 	@echo "  make demo-local        Launch 2-minute zero-GCP local demo with seeded Acme Global Financial data"
 	@echo "  make build             Typecheck and build all TypeScript workspaces"
 	@echo "  make typecheck         Run TypeScript typecheck across all workspaces"
@@ -75,6 +76,24 @@ setup:
 
 dev:
 	pnpm dev
+
+start-local:
+	@if [ ! -d node_modules ]; then \
+		echo "Installing workspace dependencies..."; \
+		COREPACK_ENABLE_AUTO_PIN=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm install; \
+	fi
+	@echo ""
+	@echo "=================================================================="
+	@echo "  Antigravity Enterprise Budget Gateway - Clean Local Starter"
+	@echo "  Admin Console: http://localhost:5173"
+	@echo "  My Workspace:  http://localhost:5173/?mode=portal"
+	@echo "  API Health:    http://localhost:8080/healthz"
+	@echo "  Admin Login:   admin@local.dev / local-admin-password-change-me"
+	@echo "  Seed Mode:     bootstrap (zero mock data, direct admin console)"
+	@echo "  Tip: Run 'make clean' to reset the local SQLite database."
+	@echo "=================================================================="
+	@echo ""
+	AUTH_MODE=local_pilot SEED_MODE=bootstrap BOOTSTRAP_SKIP_WIZARD=true BOOTSTRAP_ADMIN_EMAIL=admin@local.dev BOOTSTRAP_ADMIN_PASSWORD=local-admin-password-change-me COREPACK_ENABLE_AUTO_PIN=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm dev
 
 demo-local:
 	@if [ ! -d node_modules ]; then \

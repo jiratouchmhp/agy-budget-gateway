@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  BudgetStatus,
-  BulkApplyDailyCapMode,
-  HierarchyTreeResponse,
-  ModelCatalogEntry,
-  PaginatedUsersResponse,
-  ScopeType,
-  UserRole,
-  UserStatus,
+import {
+  getRoleCapabilities,
+  type BudgetStatus,
+  type BulkApplyDailyCapMode,
+  type HierarchyTreeResponse,
+  type IdpProvider,
+  type ModelCatalogEntry,
+  type OpsCapabilities,
+  type PaginatedUsersResponse,
+  type ScopeType,
+  type UserRole,
+  type UserStatus,
 } from '@agy/shared';
 import {
   AlertTriangle,
@@ -58,6 +61,7 @@ import { cn } from '../utils/cn';
 import {
   formatCurrency,
   formatDisplayCurrency,
+  formatIdpProviderLabel,
   formatPercent,
   formatRoleLabel,
   formatShortDate,
@@ -73,12 +77,39 @@ interface BudgetsWorkspaceProps {
   initialTab?: BudgetsTab;
   onTabChange?: (tab: BudgetsTab) => void;
   initialStatusFilter?: 'all' | BudgetStatus;
+  initialRoleFilter?: UserRole | '';
+  onRoleFilterChange?: (role: UserRole | '') => void;
   userRole?: UserRole | null;
+  isOrgAdmin?: boolean;
+  currentUserId?: string | null;
+  currentBuId?: string | null;
   userTeamId?: string | null;
+  capabilities?: OpsCapabilities | null;
   operatorEmail?: string | null;
   pendingTopupsCount: number;
   onPendingCountChange?: (count: number) => void;
   onInspectUsage?: (scopeType: ScopeType, scopeId: string) => void;
+  openAddUserNonce?: number;
+}
+
+function isLocalProvider(provider: IdpProvider | undefined): boolean {
+  return provider === 'standalone_local' || provider === 'self_serve';
+}
+
+function formatCompactAuthSource(provider: IdpProvider | undefined): string {
+  switch (provider) {
+    case 'standalone_local':
+    case 'self_serve':
+      return 'Local';
+    case 'gcp_cloud_identity':
+      return 'Cloud Identity';
+    case 'entra_id':
+      return 'Entra ID';
+    case 'generic_oidc':
+      return 'OIDC';
+    default:
+      return provider ?? 'Local';
+  }
 }
 
 function getInitials(displayName: string, email: string): string {
@@ -130,18 +161,40 @@ export function BudgetsWorkspace({
   initialTab = 'structure',
   onTabChange,
   initialStatusFilter = 'all',
+  initialRoleFilter = '',
+  onRoleFilterChange,
   userRole = null,
+  isOrgAdmin: isOrgAdminProp,
+  currentUserId = null,
+  currentBuId = null,
   userTeamId = null,
+  capabilities = null,
   operatorEmail = null,
   pendingTopupsCount,
   onPendingCountChange,
   onInspectUsage,
+  openAddUserNonce = 0,
 }: BudgetsWorkspaceProps) {
   const { pushToast } = useToast();
-  const isAdmin = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
-  const isTeamManager = userRole === 'team_manager';
-  const canEditTeamOrMember = (teamId: string) =>
-    isAdmin || (isTeamManager && Boolean(userTeamId) && teamId === userTeamId);
+  const effectiveRole: UserRole | null =
+    userRole ?? (capabilities?.authMode === 'dev_open' ? 'org_admin' : null);
+  const roleCaps = getRoleCapabilities(effectiveRole);
+  const isOrgAdmin = isOrgAdminProp ?? effectiveRole === 'org_admin';
+  const isBuAdmin = effectiveRole === 'bu_admin';
+  const isTeamManager = effectiveRole === 'team_manager';
+  const isFinopsViewer = effectiveRole === 'finops_viewer';
+
+  const canManageOrgAndBus = isOrgAdmin && roleCaps.canManageOrgAndBus;
+  const canManageTeams = roleCaps.canManageTeams;
+  const canManageUsers = roleCaps.canManageUsers;
+  const canBulkApplyCaps = roleCaps.canEditMemberCaps;
+  const canManageTeamInBu = (buId: string) =>
+    isOrgAdmin || (isBuAdmin && (!currentBuId || buId === currentBuId));
+  const canInspectTeamUsage = (tm: { buId: string; teamId: string }) =>
+    isOrgAdmin ||
+    isFinopsViewer ||
+    (isBuAdmin && (!currentBuId || tm.buId === currentBuId)) ||
+    (isTeamManager && Boolean(userTeamId) && tm.teamId === userTeamId);
 
   const [activeTab, setActiveTab] = useState<BudgetsTab>(initialTab);
   const [tree, setTree] = useState<HierarchyTreeResponse | null>(null);
@@ -158,6 +211,7 @@ export function BudgetsWorkspace({
   const [debouncedPeopleQ, setDebouncedPeopleQ] = useState('');
   const [filterBuId, setFilterBuId] = useState('');
   const [filterTeamId, setFilterTeamId] = useState(isTeamManager && userTeamId ? userTeamId : '');
+  const [roleFilter, setRoleFilter] = useState<UserRole | ''>(initialRoleFilter);
   const [accountStatusFilter, setAccountStatusFilter] = useState<'all' | UserStatus>('active');
   const [budgetFilter, setBudgetFilter] = useState<'all' | BudgetStatus>(initialStatusFilter);
   const [sortBy, setSortBy] = useState<
@@ -208,6 +262,11 @@ export function BudgetsWorkspace({
   }, [initialStatusFilter]);
 
   useEffect(() => {
+    setRoleFilter(initialRoleFilter);
+    setPage(1);
+  }, [initialRoleFilter]);
+
+  useEffect(() => {
     const t = window.setTimeout(() => {
       setDebouncedPeopleQ(peopleSearch.trim());
       setPage(1);
@@ -223,7 +282,9 @@ export function BudgetsWorkspace({
       const [h, m, ops] = await Promise.all([
         getHierarchy({ includeUsers: false }),
         getModels().catch(() => []),
-        getOpsSettings().catch(() => null),
+        roleCaps.canViewSettingsReadOnly
+          ? getOpsSettings().catch(() => null)
+          : Promise.resolve(null),
       ]);
       setTree(h);
       setModels(m);
@@ -234,7 +295,7 @@ export function BudgetsWorkspace({
       setLoadingTree(false);
       setRefreshingTree(false);
     }
-  }, []);
+  }, [roleCaps.canViewSettingsReadOnly]);
 
   const loadPeople = useCallback(async () => {
     peopleAbortRef.current?.abort();
@@ -247,6 +308,7 @@ export function BudgetsWorkspace({
           q: debouncedPeopleQ || undefined,
           buId: filterBuId || undefined,
           teamId: filterTeamId || undefined,
+          role: roleFilter || undefined,
           userStatus: accountStatusFilter === 'all' ? undefined : accountStatusFilter,
           budgetStatus: budgetFilter === 'all' ? undefined : budgetFilter,
           sortBy,
@@ -271,6 +333,7 @@ export function BudgetsWorkspace({
     debouncedPeopleQ,
     filterBuId,
     filterTeamId,
+    roleFilter,
     accountStatusFilter,
     budgetFilter,
     sortBy,
@@ -294,14 +357,67 @@ export function BudgetsWorkspace({
 
   const primaryOrg = tree?.organizations[0] ?? null;
   const businessUnits = useMemo(() => primaryOrg?.businessUnits ?? [], [primaryOrg]);
+  const manageableBusinessUnits = useMemo(
+    () =>
+      isBuAdmin && currentBuId
+        ? businessUnits.filter((bu) => bu.buId === currentBuId)
+        : businessUnits,
+    [businessUnits, isBuAdmin, currentBuId],
+  );
   const allTeams = useMemo(
     () => businessUnits.flatMap((bu) => bu.teams.map((t) => ({ ...t, buName: bu.name }))),
     [businessUnits],
   );
+  const manageableTeams = useMemo(
+    () =>
+      isBuAdmin && currentBuId
+        ? allTeams.filter((t) => t.buId === currentBuId)
+        : allTeams,
+    [allTeams, isBuAdmin, currentBuId],
+  );
+  const drawerOrganizations = useMemo(() => {
+    const orgs = tree?.organizations ?? [];
+    if (!isBuAdmin || !currentBuId) return orgs;
+    return orgs.map((org) => ({
+      ...org,
+      businessUnits: org.businessUnits.filter((bu) => bu.buId === currentBuId),
+    }));
+  }, [tree, isBuAdmin, currentBuId]);
   const filteredTeamOptions = useMemo(
     () => (filterBuId ? allTeams.filter((t) => t.buId === filterBuId) : allTeams),
     [allTeams, filterBuId],
   );
+
+  // Open Add Local User drawer automatically when triggered from App Quick Start strip
+  const lastAddUserNonceRef = useRef(0);
+  useEffect(() => {
+    if (
+      openAddUserNonce > lastAddUserNonceRef.current &&
+      canManageUsers &&
+      primaryOrg &&
+      manageableTeams.length > 0
+    ) {
+      lastAddUserNonceRef.current = openAddUserNonce;
+      setActiveTab('people');
+      setEntityDrawer({
+        kind: 'user',
+        defaultOrgId: primaryOrg.orgId,
+        defaultBuId:
+          (isBuAdmin && currentBuId) || filterBuId || manageableBusinessUnits[0]?.buId,
+        defaultTeamId: filterTeamId || manageableTeams[0]?.teamId,
+      });
+    }
+  }, [
+    openAddUserNonce,
+    canManageUsers,
+    primaryOrg,
+    manageableBusinessUnits,
+    manageableTeams,
+    isBuAdmin,
+    currentBuId,
+    filterBuId,
+    filterTeamId,
+  ]);
 
   // Derived People KPI summary counts (backed by live facets + hierarchy totals)
   const kpiActiveCount = peopleRes?.facets.active ?? tree?.totals.activeUsers ?? 0;
@@ -317,6 +433,7 @@ export function BudgetsWorkspace({
     Boolean(debouncedPeopleQ) ||
     Boolean(filterBuId) ||
     (!isTeamManager && Boolean(filterTeamId)) ||
+    Boolean(roleFilter) ||
     accountStatusFilter !== 'active' ||
     budgetFilter !== 'all';
 
@@ -379,18 +496,18 @@ export function BudgetsWorkspace({
     if (isTeamManager && userTeamId) {
       setBulkTargetType('users_in_team');
       setBulkParentId(userTeamId);
-    } else if (filterTeamId) {
+    } else if (filterTeamId && manageableTeams.some((t) => t.teamId === filterTeamId)) {
       setBulkTargetType('users_in_team');
       setBulkParentId(filterTeamId);
-    } else if (filterBuId) {
+    } else if (filterBuId && manageableBusinessUnits.some((b) => b.buId === filterBuId)) {
       setBulkTargetType('users_in_bu');
       setBulkParentId(filterBuId);
-    } else if (allTeams[0]) {
+    } else if (manageableTeams[0]) {
       setBulkTargetType('users_in_team');
-      setBulkParentId(allTeams[0].teamId);
-    } else if (businessUnits[0]) {
+      setBulkParentId(manageableTeams[0].teamId);
+    } else if (manageableBusinessUnits[0]) {
       setBulkTargetType('users_in_bu');
-      setBulkParentId(businessUnits[0].buId);
+      setBulkParentId(manageableBusinessUnits[0].buId);
     }
     setBulkOpen(true);
   }
@@ -518,7 +635,7 @@ export function BudgetsWorkspace({
               >
                 <RefreshCwIcon size={14} spinning={refreshingTree} />
               </button>
-              {isAdmin || isTeamManager ? (
+              {canBulkApplyCaps ? (
                 <button
                   type="button"
                   id="btn-bulk-apply-cap"
@@ -529,36 +646,40 @@ export function BudgetsWorkspace({
                   Bulk Apply Cap
                 </button>
               ) : null}
-              {isAdmin ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEntityDrawer({ kind: 'bu', defaultOrgId: primaryOrg.orgId })
-                    }
-                    className="ledger-btn-secondary h-9 text-[12.5px]"
-                  >
-                    <Plus className="size-3.5" strokeWidth={2} />
-                    Business Unit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEntityDrawer({
-                        kind: 'team',
-                        defaultOrgId: primaryOrg.orgId,
-                        defaultBuId: businessUnits[0]?.buId,
-                      })
-                    }
-                    className="ledger-btn-primary h-9 text-[12.5px]"
-                  >
-                    <Plus className="size-3.5" strokeWidth={2} />
-                    New Team
-                  </button>
-                </>
+              {canManageOrgAndBus ? (
+                <button
+                  type="button"
+                  id="btn-new-bu"
+                  data-testid="btn-new-bu"
+                  onClick={() =>
+                    setEntityDrawer({ kind: 'bu', defaultOrgId: primaryOrg.orgId })
+                  }
+                  className="ledger-btn-secondary h-9 text-[12.5px]"
+                >
+                  <Plus className="size-3.5" strokeWidth={2} />
+                  Business Unit
+                </button>
+              ) : null}
+              {canManageTeams && manageableBusinessUnits.length > 0 ? (
+                <button
+                  type="button"
+                  id="btn-new-team"
+                  data-testid="btn-new-team"
+                  onClick={() =>
+                    setEntityDrawer({
+                      kind: 'team',
+                      defaultOrgId: primaryOrg.orgId,
+                      defaultBuId: (isBuAdmin && currentBuId) || manageableBusinessUnits[0]?.buId,
+                    })
+                  }
+                  className="ledger-btn-primary h-9 text-[12.5px]"
+                >
+                  <Plus className="size-3.5" strokeWidth={2} />
+                  New Team
+                </button>
               ) : null}
             </div>
-          ) : activeTab === 'people' && (isAdmin || isTeamManager) && primaryOrg ? (
+          ) : activeTab === 'people' && canBulkApplyCaps && primaryOrg ? (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -711,9 +832,11 @@ export function BudgetsWorkspace({
                       </div>
                     </div>
 
-                    {isAdmin ? (
+                    {canManageOrgAndBus ? (
                       <button
                         type="button"
+                        id="btn-edit-org-cap"
+                        data-testid="btn-edit-org-cap"
                         onClick={() =>
                           setPolicyTarget({
                             scopeType: 'org',
@@ -900,7 +1023,7 @@ export function BudgetsWorkspace({
                             Usage
                           </button>
                         ) : null}
-                        {isAdmin ? (
+                        {canManageOrgAndBus ? (
                           <>
                             <button
                               type="button"
@@ -1060,7 +1183,7 @@ export function BudgetsWorkspace({
                                     >
                                       People ({tm.userCount.toLocaleString('en-US')})
                                     </button>
-                                    {onInspectUsage && canEditTeamOrMember(tm.teamId) ? (
+                                    {onInspectUsage && canInspectTeamUsage(tm) ? (
                                       <button
                                         type="button"
                                         onClick={() => onInspectUsage('team', tm.teamId)}
@@ -1069,19 +1192,17 @@ export function BudgetsWorkspace({
                                         Usage
                                       </button>
                                     ) : null}
-                                    {canEditTeamOrMember(tm.teamId) ? (
+                                    {canManageTeamInBu(tm.buId) ? (
                                       <>
-                                        {isAdmin ? (
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              setEntityDrawer({ kind: 'edit-team', team: tm })
-                                            }
-                                            className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
-                                          >
-                                            Edit
-                                          </button>
-                                        ) : null}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setEntityDrawer({ kind: 'edit-team', team: tm })
+                                          }
+                                          className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
+                                        >
+                                          Edit
+                                        </button>
                                         <button
                                           type="button"
                                           onClick={() =>
@@ -1105,7 +1226,7 @@ export function BudgetsWorkspace({
                                           type="button"
                                           onClick={() =>
                                             setTopUpTarget({
-                                              mode: isAdmin ? 'emergency' : 'request',
+                                              mode: 'emergency',
                                               scopeType: 'team',
                                               scopeId: tm.teamId,
                                               scopeName: tm.name,
@@ -1125,6 +1246,28 @@ export function BudgetsWorkspace({
                                           Top-up
                                         </button>
                                       </>
+                                    ) : isTeamManager && userTeamId === tm.teamId ? (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setTopUpTarget({
+                                            mode: 'request',
+                                            scopeType: 'team',
+                                            scopeId: tm.teamId,
+                                            scopeName: tm.name,
+                                            requesterUserId: currentUserId ?? undefined,
+                                            monthlySpendUsd: tm.monthlySpendUsd,
+                                            effectiveLimitUsd: tm.effectiveLimitUsd,
+                                            monthlyUncapped: tm.policy.monthlyUncapped,
+                                            activeTopupUsd: tm.activeTopupUsd,
+                                            status: tm.status,
+                                          })
+                                        }
+                                        className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
+                                      >
+                                        <Zap className="size-3 text-plot" strokeWidth={1.75} />
+                                        Request Top-Up
+                                      </button>
                                     ) : null}
                                   </div>
                                 </div>
@@ -1495,6 +1638,27 @@ export function BudgetsWorkspace({
                 ) : null}
 
                 <select
+                  id="people-role-filter"
+                  data-testid="people-role-filter"
+                  aria-label="Filter role"
+                  value={roleFilter}
+                  onChange={(e) => {
+                    const next = e.target.value as UserRole | '';
+                    setRoleFilter(next);
+                    onRoleFilterChange?.(next);
+                    setPage(1);
+                  }}
+                  className="h-9 rounded-lg border border-line bg-card px-2.5 text-[12.5px] text-ink focus:border-plot focus:outline-none"
+                >
+                  <option value="">All roles</option>
+                  <option value="org_admin">Org Admin</option>
+                  <option value="bu_admin">BU Admin</option>
+                  <option value="team_manager">Team Manager</option>
+                  <option value="finops_viewer">FinOps Viewer</option>
+                  <option value="developer">Developer</option>
+                </select>
+
+                <select
                   aria-label="Sort people"
                   value={sortBy}
                   onChange={(e) => {
@@ -1514,6 +1678,7 @@ export function BudgetsWorkspace({
                     q: debouncedPeopleQ || undefined,
                     buId: filterBuId || undefined,
                     teamId: filterTeamId || undefined,
+                    role: roleFilter || undefined,
                     userStatus: accountStatusFilter === 'all' ? undefined : accountStatusFilter,
                     budgetStatus: budgetFilter === 'all' ? undefined : budgetFilter,
                     sortBy,
@@ -1537,21 +1702,26 @@ export function BudgetsWorkspace({
                   <RefreshCwIcon size={14} spinning={loadingPeople} />
                 </button>
 
-                {isAdmin && allTeams.length > 0 && primaryOrg ? (
+                {canManageUsers && manageableTeams.length > 0 && primaryOrg ? (
                   <button
                     type="button"
+                    id="btn-provision-user"
+                    data-testid="btn-provision-user"
                     onClick={() =>
                       setEntityDrawer({
                         kind: 'user',
                         defaultOrgId: primaryOrg.orgId,
-                        defaultBuId: filterBuId || businessUnits[0]?.buId,
-                        defaultTeamId: filterTeamId || allTeams[0]?.teamId,
+                        defaultBuId:
+                          (isBuAdmin && currentBuId) ||
+                          filterBuId ||
+                          manageableBusinessUnits[0]?.buId,
+                        defaultTeamId: filterTeamId || manageableTeams[0]?.teamId,
                       })
                     }
                     className="ledger-btn-primary h-9 px-3 text-[12.5px]"
                   >
                     <UserPlus className="size-3.5" strokeWidth={2} />
-                    Add Person
+                    Provision User
                   </button>
                 ) : null}
               </div>
@@ -1573,6 +1743,8 @@ export function BudgetsWorkspace({
                         setDebouncedPeopleQ('');
                         setFilterBuId('');
                         if (!isTeamManager) setFilterTeamId('');
+                        setRoleFilter('');
+                        onRoleFilterChange?.('');
                         setAccountStatusFilter('active');
                         setBudgetFilter('all');
                         setPage(1);
@@ -1597,7 +1769,39 @@ export function BudgetsWorkspace({
                     </thead>
                     <tbody className="divide-y divide-line">
                       {peopleRes.items.map((u) => {
-                        const canEdit = canEditTeamOrMember(u.teamId);
+                        const isSelf = Boolean(
+                          (currentUserId && u.userId === currentUserId) ||
+                            (operatorEmail &&
+                              u.email.trim().toLowerCase() === operatorEmail.trim().toLowerCase()),
+                        );
+                        const inActorScope =
+                          isOrgAdmin ||
+                          (isBuAdmin && (!currentBuId || u.buId === currentBuId)) ||
+                          (isTeamManager && Boolean(userTeamId) && u.teamId === userTeamId);
+                        const isProtectedHigherRole = isBuAdmin && u.role === 'org_admin';
+
+                        const canEditUserCap =
+                          roleCaps.canEditMemberCaps &&
+                          inActorScope &&
+                          !isProtectedHigherRole &&
+                          (!isSelf || isOrgAdmin);
+                        const canManageThisUser =
+                          roleCaps.canManageUsers &&
+                          inActorScope &&
+                          !isSelf &&
+                          !isProtectedHigherRole;
+                        const canEmergencyTopUpUser =
+                          roleCaps.canIssueEmergencyTopUp &&
+                          inActorScope &&
+                          !isProtectedHigherRole &&
+                          (!isSelf || isOrgAdmin);
+                        const canRequestTopUpUser =
+                          !isFinopsViewer &&
+                          !canEmergencyTopUpUser &&
+                          isTeamManager &&
+                          inActorScope;
+                        const userIsLocal = isLocalProvider(u.idpProvider);
+
                         return (
                           <tr
                             key={u.userId}
@@ -1639,7 +1843,37 @@ export function BudgetsWorkspace({
                               </p>
                             </td>
                             <td className="whitespace-nowrap px-2.5 py-3 text-[12px] text-mid">
-                              {formatRoleLabel(u.role)}
+                              <p className="font-medium text-ink">{formatRoleLabel(u.role)}</p>
+                              <div className="mt-1 flex items-center gap-1.5">
+                                <span
+                                  title={formatIdpProviderLabel(u.idpProvider)}
+                                  className="inline-flex items-center rounded border border-line bg-paper px-1.5 py-0.5 text-[10px] font-medium text-muted"
+                                >
+                                  {formatCompactAuthSource(u.idpProvider)}
+                                </span>
+                                {userIsLocal ? (
+                                  <span
+                                    title={
+                                      u.hasLocalPassword
+                                        ? 'Local sign-in password configured'
+                                        : 'No local password set yet'
+                                    }
+                                    className={cn(
+                                      'inline-flex items-center gap-1 text-[10px] font-medium',
+                                      u.hasLocalPassword ? 'text-positive' : 'text-status-alert',
+                                    )}
+                                  >
+                                    <span
+                                      aria-hidden="true"
+                                      className={cn(
+                                        'size-1.5 rounded-full',
+                                        u.hasLocalPassword ? 'bg-positive' : 'bg-status-alert',
+                                      )}
+                                    />
+                                    {u.hasLocalPassword ? 'Password set' : 'No password'}
+                                  </span>
+                                ) : null}
+                              </div>
                             </td>
                             <td className="whitespace-nowrap px-2.5 py-3 text-right font-mono-tabular">
                               <p
@@ -1721,83 +1955,85 @@ export function BudgetsWorkspace({
                                     Usage
                                   </button>
                                 ) : null}
-                                {canEdit ? (
-                                  <>
-                                    {isAdmin ? (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setEntityDrawer({ kind: 'edit-user', user: u })
-                                        }
-                                        className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
-                                      >
-                                        Edit
-                                      </button>
-                                    ) : null}
+                                {canManageThisUser ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEntityDrawer({ kind: 'edit-user', user: u })
+                                    }
+                                    className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                                  >
+                                    Edit
+                                  </button>
+                                ) : null}
+                                {canEditUserCap ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const parentTeam = allTeams.find(
+                                        (t) => t.teamId === u.teamId,
+                                      );
+                                      setPolicyTarget({
+                                        scopeType: 'user',
+                                        scopeId: u.userId,
+                                        scopeName: u.displayName,
+                                        policy: u.policy,
+                                        monthlySpendUsd: u.monthlySpendUsd,
+                                        activeTopupUsd: u.activeTopupUsd,
+                                        parentLimitUsd: parentTeam?.policy.monthlyUncapped
+                                          ? null
+                                          : (parentTeam?.effectiveLimitUsd ?? null),
+                                      });
+                                    }}
+                                    className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                                  >
+                                    Cap
+                                  </button>
+                                ) : null}
+                                {canEmergencyTopUpUser || canRequestTopUpUser ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setTopUpTarget({
+                                        mode: canEmergencyTopUpUser ? 'emergency' : 'request',
+                                        scopeType: 'user',
+                                        scopeId: u.userId,
+                                        scopeName: u.displayName,
+                                        targetUserRole: u.role,
+                                        requesterUserId: currentUserId ?? undefined,
+                                        monthlySpendUsd: u.monthlySpendUsd,
+                                        effectiveLimitUsd: u.effectiveLimitUsd,
+                                        monthlyUncapped:
+                                          u.monthlyUncapped || u.policy.monthlyUncapped,
+                                        activeTopupUsd: u.activeTopupUsd,
+                                        status: u.effectiveStatus ?? u.status,
+                                      })
+                                    }
+                                    className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                                  >
+                                    Top-up
+                                  </button>
+                                ) : null}
+                                {canManageThisUser ? (
+                                  u.userStatus === 'active' ? (
                                     <button
                                       type="button"
-                                      onClick={() => {
-                                        const parentTeam = allTeams.find(
-                                          (t) => t.teamId === u.teamId,
-                                        );
-                                        setPolicyTarget({
-                                          scopeType: 'user',
-                                          scopeId: u.userId,
-                                          scopeName: u.displayName,
-                                          policy: u.policy,
-                                          monthlySpendUsd: u.monthlySpendUsd,
-                                          activeTopupUsd: u.activeTopupUsd,
-                                          parentLimitUsd: parentTeam?.policy.monthlyUncapped
-                                            ? null
-                                            : (parentTeam?.effectiveLimitUsd ?? null),
-                                        });
-                                      }}
-                                      className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                                      disabled={busyUserId === u.userId}
+                                      onClick={() => setConfirmOffboardUser(u)}
+                                      className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-status-blocked transition-colors hover:bg-status-blocked-bg disabled:opacity-45"
                                     >
-                                      Cap
+                                      Offboard
                                     </button>
+                                  ) : (
                                     <button
                                       type="button"
-                                      onClick={() =>
-                                        setTopUpTarget({
-                                          mode: isAdmin ? 'emergency' : 'request',
-                                          scopeType: 'user',
-                                          scopeId: u.userId,
-                                          scopeName: u.displayName,
-                                          monthlySpendUsd: u.monthlySpendUsd,
-                                          effectiveLimitUsd: u.effectiveLimitUsd,
-                                          monthlyUncapped:
-                                            u.monthlyUncapped || u.policy.monthlyUncapped,
-                                          activeTopupUsd: u.activeTopupUsd,
-                                          status: u.effectiveStatus ?? u.status,
-                                        })
-                                      }
-                                      className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                                      disabled={busyUserId === u.userId}
+                                      onClick={() => void handleReactivateUser(u)}
+                                      className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-positive transition-colors hover:bg-positive-soft disabled:opacity-45"
                                     >
-                                      Top-up
+                                      Reactivate
                                     </button>
-                                    {isAdmin ? (
-                                      u.userStatus === 'active' ? (
-                                        <button
-                                          type="button"
-                                          disabled={busyUserId === u.userId}
-                                          onClick={() => setConfirmOffboardUser(u)}
-                                          className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-status-blocked transition-colors hover:bg-status-blocked-bg disabled:opacity-45"
-                                        >
-                                          Offboard
-                                        </button>
-                                      ) : (
-                                        <button
-                                          type="button"
-                                          disabled={busyUserId === u.userId}
-                                          onClick={() => void handleReactivateUser(u)}
-                                          className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-positive transition-colors hover:bg-positive-soft disabled:opacity-45"
-                                        >
-                                          Reactivate
-                                        </button>
-                                      )
-                                    ) : null}
-                                  </>
+                                  )
                                 ) : null}
                               </div>
                             </td>
@@ -1885,7 +2121,10 @@ export function BudgetsWorkspace({
         /* TAB 3: Top-Up Approvals Queue */
         <TopUpsPage
           operatorEmail={operatorEmail}
-          userRole={userRole}
+          userRole={effectiveRole}
+          isOrgAdmin={isOrgAdmin}
+          currentUserId={currentUserId}
+          currentBuId={currentBuId}
           userTeamId={userTeamId}
           onPendingCountChange={onPendingCountChange}
           onDecided={() => {
@@ -1910,8 +2149,10 @@ export function BudgetsWorkspace({
 
       <CreateEntityDrawer
         state={entityDrawer}
-        organizations={tree?.organizations ?? []}
-        actorRole={userRole}
+        organizations={drawerOrganizations}
+        actorRole={effectiveRole}
+        capabilities={capabilities}
+        isOrgAdmin={isOrgAdmin}
         onClose={() => setEntityDrawer(null)}
         onSaved={() => {
           void loadStructure(true);
@@ -1921,6 +2162,9 @@ export function BudgetsWorkspace({
 
       <TopUpDrawer
         target={topUpTarget}
+        userRole={effectiveRole}
+        currentUserId={currentUserId}
+        currentBuId={currentBuId}
         onClose={() => setTopUpTarget(null)}
         onCompleted={() => {
           void loadStructure(true);
@@ -2042,10 +2286,12 @@ export function BudgetsWorkspace({
                 setBulkPreview(null);
                 if (next === 'users_in_team') {
                   setBulkParentId(
-                    isTeamManager && userTeamId ? userTeamId : (allTeams[0]?.teamId ?? ''),
+                    isTeamManager && userTeamId
+                      ? userTeamId
+                      : (manageableTeams[0]?.teamId ?? ''),
                   );
                 } else {
-                  setBulkParentId(businessUnits[0]?.buId ?? '');
+                  setBulkParentId(manageableBusinessUnits[0]?.buId ?? '');
                 }
               }}
               className="ledger-input"
@@ -2077,14 +2323,14 @@ export function BudgetsWorkspace({
               className="ledger-input"
             >
               {bulkTargetType === 'users_in_team'
-                ? allTeams
+                ? manageableTeams
                     .filter((t) => !isTeamManager || t.teamId === userTeamId)
                     .map((t) => (
                       <option key={t.teamId} value={t.teamId}>
                         {t.name} ({t.buName} · {pluralize(t.userCount, 'member')})
                       </option>
                     ))
-                : businessUnits.map((b) => (
+                : manageableBusinessUnits.map((b) => (
                     <option key={b.buId} value={b.buId}>
                       {b.name} ({pluralize(b.teamCount, 'team')} · {pluralize(b.userCount, 'user')})
                     </option>

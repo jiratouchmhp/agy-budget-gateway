@@ -4,6 +4,8 @@
  * Enterprise Admin Console / Developer Portal (`@agy/web`).
  */
 
+import type { RolePermissionMatrixEntry } from './rbac.js';
+
 // ---------------------------------------------------------------------------
 // Core Enumerations & Primitives
 // ---------------------------------------------------------------------------
@@ -23,6 +25,8 @@ export type AuthMode =
   | 'dev_open';
 
 export type UnmappedUserPolicy = 'deny' | 'jit_default_team';
+
+export type IdpRoleManagementMode = 'platform_managed' | 'idp_group_mapped';
 
 export type IdpSyncMode = 'directory_api_live' | 'jit_claims_only' | 'standalone_local';
 
@@ -220,6 +224,7 @@ export interface User {
   authoritativeSourceId?: string | null;
   identityConflict?: boolean;
   identityConflictDetail?: string | null;
+  hasLocalPassword?: boolean;
   lastIdpSyncAt: string;
   createdAt: string;
   updatedAt: string;
@@ -291,6 +296,7 @@ export interface CreateUserInput {
   identityConflictDetail?: string | null;
   monthlyUsdLimit?: number;
   dailyUsdLimit?: number | null;
+  password?: string;
 }
 
 export interface UpdateUserInput {
@@ -1043,6 +1049,7 @@ export interface IdpConfig {
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
   unmappedUserPolicy: UnmappedUserPolicy;
+  roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId: string | null;
   allowLocalSelfRegistration: boolean;
   bootstrapAdminRetired: boolean;
@@ -1078,6 +1085,7 @@ export interface UpdateIdpConfigInput {
   oidcAcrValues?: string;
   oidcCitizenIdClaim?: string;
   unmappedUserPolicy?: UnmappedUserPolicy;
+  roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId?: string | null;
   allowLocalSelfRegistration?: boolean;
   bootstrapAdminRetired?: boolean;
@@ -1120,6 +1128,7 @@ export interface IdpSourceConfig {
   oidcCitizenIdClaim: string;
   allowLocalSelfRegistration: boolean;
   unmappedUserPolicy: UnmappedUserPolicy;
+  roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId: string | null;
   syncIntervalMinutes: number;
   autoOffboardEnabled: boolean;
@@ -1156,6 +1165,7 @@ export interface CreateIdpSourceInput {
   oidcCitizenIdClaim?: string;
   allowLocalSelfRegistration?: boolean;
   unmappedUserPolicy?: UnmappedUserPolicy;
+  roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId?: string | null;
   syncIntervalMinutes?: number;
   autoOffboardEnabled?: boolean;
@@ -1182,6 +1192,7 @@ export interface UpdateIdpSourceInput {
   oidcCitizenIdClaim?: string;
   allowLocalSelfRegistration?: boolean;
   unmappedUserPolicy?: UnmappedUserPolicy;
+  roleManagementMode?: IdpRoleManagementMode;
   defaultTeamId?: string | null;
   syncIntervalMinutes?: number;
   autoOffboardEnabled?: boolean;
@@ -1504,6 +1515,11 @@ export interface IdpStatusSummary {
     totalCount: number;
     enabledCount: number;
   };
+  roleManagementMode?: IdpRoleManagementMode;
+  autoOffboardEnabled?: boolean;
+  syncIntervalMinutes?: number;
+  nextScheduledSyncAt?: string | null;
+  offboardedByIdpCount?: number;
 }
 
 export interface StagedIdpGroupMappingInput {
@@ -2137,6 +2153,7 @@ export interface OpsCapabilities {
   oidcSsoReady: boolean;
   oidcProviderLabel: string;
   unmappedUserPolicy: UnmappedUserPolicy;
+  roleManagementMode?: IdpRoleManagementMode;
   allowLocalSelfRegistration: boolean;
   bootstrapAdminRetired: boolean;
   controlPlaneServiceAccountEmail: string | null;
@@ -2247,6 +2264,20 @@ export interface RolePermissionEntry {
     viewSocAuditLogs: boolean;
     useDeveloperPortal: boolean;
   };
+}
+
+export type AuthPosture = 'standalone_local' | 'hybrid' | 'idp_enforced';
+
+export interface RolesMatrixResponse {
+  authPosture: AuthPosture;
+  roleManagementMode: IdpRoleManagementMode;
+  activeProvider: IdpProvider;
+  autoOffboardEnabled: boolean;
+  syncIntervalMinutes: number;
+  currentUserRole: UserRole;
+  scopeLabel: string;
+  roles: Array<RolePermissionMatrixEntry & { activeUserCount: number; mappedGroupCount: number }>;
+  segregationOfDuties: Array<{ id: string; title: string; description: string }>;
 }
 
 export interface OnboardingHierarchySummary {

@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
+  AdminSetUserPasswordInputSchema,
   BulkApplyBudgetInputSchema,
   CreateBUInputSchema,
   CreateOrgInputSchema,
@@ -17,6 +18,7 @@ import {
   type BudgetStatus,
   type BulkApplyBudgetResponse,
   type EnforcementScope,
+  type IdpConfig,
   type IdpProvider,
   type IdpSourceConfig,
   type PaginatedUsersFacets,
@@ -28,6 +30,7 @@ import {
   type UserRole,
   type UserStatus,
 } from '@agy/shared';
+import { isStandaloneIdpProvider } from '../config.js';
 import type { ScopeAggregate, ScopeSpendRollup } from '../db/repository.js';
 import {
   getBillingMonthInTz,
@@ -35,6 +38,7 @@ import {
   getMonthStartIsoInTz,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
+import { hashPassword } from '../services/sessionAuth.js';
 import {
   buildHierarchyTree,
   buildMetrics,
@@ -498,6 +502,27 @@ async function queryUsersWithMultiIdp(
   };
 }
 
+function hasConfiguredExternalIdp(idpConfig: IdpConfig): boolean {
+  if (idpConfig.activeProvider === 'gcp_cloud_identity') {
+    return Boolean(
+      idpConfig.gcpClientId.trim() ||
+        idpConfig.gcpDomain.trim() ||
+        idpConfig.gcpCustomerId.trim(),
+    );
+  }
+  if (idpConfig.activeProvider === 'entra_id') {
+    return Boolean(
+      idpConfig.entraTenantId.trim() ||
+        idpConfig.entraClientId.trim() ||
+        idpConfig.entraIssuerUrl.trim(),
+    );
+  }
+  if (idpConfig.activeProvider === 'generic_oidc') {
+    return Boolean(idpConfig.oidcIssuerUrl.trim() || idpConfig.oidcClientId.trim());
+  }
+  return false;
+}
+
 export function registerHierarchyRoutes(app: FastifyInstance, services: AppServices): void {
   // Live Org -> BU -> Team (-> optional User) hierarchy.
   // Pass ?includeUsers=false for O(1)-size structure loads on 1,000+ user deployments.
@@ -817,6 +842,13 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
 
   // User CRUD
   app.post('/api/v1/hierarchy/users', async (req, reply) => {
+    const rawBody =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : null;
+    const explicitIdpProvider =
+      typeof rawBody?.idpProvider === 'string' && rawBody.idpProvider.trim().length > 0;
+
     const input = parseOrReply(CreateUserInputSchema, req.body, reply);
     if (!input) return;
     const team = await services.repo.getTeam(input.teamId);
@@ -843,13 +875,41 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       return reply.code(409).send({ error: `User with email '${input.email}' already exists`, code: 'EMAIL_EXISTS' });
     }
 
+    const [opsSettings, idpConfig] = await Promise.all([
+      services.repo.getOpsSettings(),
+      services.repo.getIdpConfig(),
+    ]);
+
+    const resolvedIdpProvider: IdpProvider = explicitIdpProvider
+      ? input.idpProvider
+      : isStandaloneIdpProvider(idpConfig.activeProvider) ||
+          (services.config.authMode === 'local_pilot' && !hasConfiguredExternalIdp(idpConfig))
+        ? 'standalone_local'
+        : idpConfig.activeProvider;
+
+    const { password, ...createUserInput } = input;
+    if (password !== undefined && !isStandaloneIdpProvider(resolvedIdpProvider)) {
+      return reply.code(400).send({
+        error:
+          'Local passwords are only permitted for standalone_local or self_serve accounts. External IdP users authenticate via SSO.',
+        code: 'PASSWORD_NOT_ALLOWED_FOR_IDP_USER',
+      });
+    }
+
     const actorEmail = resolveActorEmail(req, 'ops-admin');
-    const opsSettings = await services.repo.getOpsSettings();
-    const user = await services.repo.createUser({
-      ...input,
+    const created = await services.repo.createUser({
+      ...createUserInput,
+      idpProvider: resolvedIdpProvider,
       orgId: team.orgId,
       buId: team.buId,
     });
+
+    let user: User = created;
+    if (password !== undefined) {
+      await services.repo.setUserPasswordHash(created.userId, hashPassword(password));
+      user = { ...created, hasLocalPassword: true };
+    }
+
     const policy = await services.repo.upsertBudgetPolicy('user', user.userId, {
       monthlyUsdLimit:
         input.monthlyUsdLimit ?? opsSettings.defaultUserMonthlyUsdLimit ?? 500,
@@ -869,10 +929,86 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       targetType: 'user',
       targetId: user.userId,
       summary: `Created user '${user.email}' (${user.role}) in team '${team.name}'`,
-      after: { email: user.email, role: user.role, teamId: user.teamId, monthlyUsdLimit: policy.monthlyUsdLimit },
+      after: {
+        email: user.email,
+        role: user.role,
+        teamId: user.teamId,
+        idpProvider: user.idpProvider,
+        hasLocalPassword: Boolean(password),
+        monthlyUsdLimit: policy.monthlyUsdLimit,
+      },
     });
     return reply.code(201).send({ user, policy });
   });
+
+  // Admin password reset / set for local accounts (org_admin all local users + non-retired bootstrap admin; bu_admin own BU non-org_admin local users)
+  app.post<{ Params: { userId: string } }>(
+    '/api/v1/hierarchy/users/:userId/password',
+    async (req, reply) => {
+      const input = parseOrReply(AdminSetUserPasswordInputSchema, req.body, reply);
+      if (!input) return;
+
+      const target = await services.repo.getUser(req.params.userId);
+      if (!target) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+        return reply.code(403).send({
+          error: 'Only organization or business unit administrators can reset user passwords',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+      if (authUser?.role === 'bu_admin') {
+        if (target.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only reset passwords for users within their own business unit',
+            code: 'BU_SCOPE_FORBIDDEN',
+          });
+        }
+        if (target.role === 'org_admin') {
+          return reply.code(403).send({
+            error: 'BU admins cannot reset passwords for organization administrators',
+            code: 'FORBIDDEN_ROLE',
+          });
+        }
+      }
+
+      const idpConfig = await services.repo.getIdpConfig();
+      const isLocalUser = isStandaloneIdpProvider(target.idpProvider);
+      const isBootstrapAdmin =
+        target.role === 'org_admin' &&
+        (target.idpSubject.includes(':bootstrap:') ||
+          (Boolean(services.config.bootstrapAdminEmail) &&
+            target.email.toLowerCase() === services.config.bootstrapAdminEmail.toLowerCase()));
+      const isNonRetiredBootstrapAdmin = isBootstrapAdmin && !idpConfig.bootstrapAdminRetired;
+
+      if (!isLocalUser && !isNonRetiredBootstrapAdmin) {
+        return reply.code(400).send({
+          error:
+            'Local passwords cannot be set on external IdP-managed accounts. Manage credentials in your enterprise identity provider.',
+          code: 'PASSWORD_NOT_ALLOWED_FOR_IDP_USER',
+        });
+      }
+
+      await services.repo.setUserPasswordHash(target.userId, hashPassword(input.password));
+
+      await recordAdminAudit(services, req, {
+        action: 'user.password_reset',
+        targetType: 'user',
+        targetId: target.userId,
+        summary: `Reset local password for user '${target.email}'`,
+        after: {
+          userId: target.userId,
+          email: target.email,
+          hasLocalPassword: true,
+        },
+      });
+
+      return reply.code(200).send({ updated: true, userId: target.userId });
+    },
+  );
 
   app.patch<{ Params: { userId: string } }>('/api/v1/hierarchy/users/:userId', async (req, reply) => {
     const input = parseOrReply(UpdateUserInputSchema, req.body, reply);

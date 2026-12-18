@@ -10,7 +10,8 @@ Pay-As-You-Go Vertex AI avoids fixed Antigravity seat licenses, but teams still 
 - **No static API keys on laptops:** Authenticate workstations using short-lived `agy-connect` tokens or corporate mTLS certificates instead of storing static keys on disk.
 - **Live personal usage in IDE and terminal:** Show every user their daily spend, pool balance, and downgrade status in the VS Code sidebar and `agy-connect` CLI.
 - **One gateway for all models:** Route Gemini 4, Model Garden partner and open-weight models, and custom-key external providers without redeploying the gateway.
-- **Enterprise and public-sector SSO:** Connect Google Workspace, Microsoft Entra ID, Okta, Ping, ThaID, or partner portals with group sync and automatic offboarding.
+- **Enterprise and public-sector SSO:** Start with ready-to-use local accounts or connect Google Workspace, Microsoft Entra ID, Okta, Ping, ThaID, or partner portals with periodic directory sync, platform-managed or group-mapped roles, and automatic offboarding.
+- **Role-based access control and Segregation of Duties:** Five aligned roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `developer`) enforce strict Business Unit and team boundaries, prevent self-cap edits and self-approvals, and display live access rules under **Access -> Roles & Permissions**.
 - **Inline PII protection and split analytics:** Redact sensitive prompts with Model Armor and separate metadata-only FinOps usage from encrypted SOC prompt audits in BigQuery.
 
 ## Product Tour
@@ -46,39 +47,57 @@ flowchart LR
 
 ## Quick start
 
-Run the full UI and API locally in two minutes, or deploy straight to Google Cloud with Terraform.
+Run a clean starter workspace locally, explore a seeded local demo, or deploy directly to Google Cloud with Terraform.
 
-### Try it locally (2 minutes, no GCP required)
+### Option 1: Start locally with ready admin (zero mock data)
 
-Launch the Control Plane API on `:8080` and web UI on `:5173` against a seeded SQLite database (`Acme Global Financial`). No GCP account or Docker is needed:
+Launch the Control Plane API on `:8080` and web UI on `:5173` against a clean SQLite database (`SEED_MODE=bootstrap`, zero fake spend or sample users) and land directly in the Admin Console:
 
 ```bash
 git clone https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway.git
 cd antigravity-enterprise-budget-gateway
-make demo-local
+make start-local
 ```
 
 - **Admin Console:** `http://localhost:5173`
+- **Admin Login:** `admin@local.dev` / `local-admin-password-change-me`
 - **My Workspace:** `http://localhost:5173/?mode=portal`
 - **API Health:** `http://localhost:8080/healthz`
 
-Run `make clean` to reset `.data/control-plane.db`. To run the full local stack with PostgreSQL, Redis, LiteLLM Gateway, and Control Plane, run `make docker-up`. Then sign in at `http://localhost:8080` with `admin@local.dev` and `local-admin-password-change-me`, or see [Local Development](docs/local-development.md) for dev overrides and tests.
+From the Admin Console, add local users with generated passwords under **Budgets -> People**, review the 5-role matrix under **Access -> Roles & Permissions**, or connect a corporate IdP anytime under **Access -> Identity & SSO**.
+
+### Option 2: Try the 2-minute seeded local demo (no GCP required)
+
+Want pre-populated charts and sample teams first? Launch with the seeded `Acme Global Financial` dataset:
+
+```bash
+make demo-local
+```
+
+Run `make clean` to reset `.data/control-plane.db`. To run the full local stack with PostgreSQL, Redis, LiteLLM Gateway, and Control Plane, run `make docker-up` and sign in at `http://localhost:8080` with `admin@local.dev` and `local-admin-password-change-me`. See [Local Development](docs/local-development.md) for dev overrides and tests.
 
 ### Deploy to Google Cloud
 
-Container images and client packages build remotely in Cloud Build, so you do not need Docker or Go locally. Install `gcloud`, `terraform >= 1.7`, `python3 >= 3.10`, and `openssl`, then run:
+Container images and client packages build remotely in Cloud Build, so you do not need Docker or Go locally. Install `gcloud`, `terraform >= 1.7`, `python3 >= 3.10`, and `openssl`.
 
-```bash
-make doctor
-./setup.sh
-make deploy ENV=pilot
-make verify ENV=pilot
-```
+Choose either deployment path:
+
+1. **Quick Starter (Ready Admin, Zero Mock Data):** Asks only for GCP Project ID, Region, and Admin Email (`AUTH_MODE=local_pilot`, `SEED_MODE=bootstrap`, `BOOTSTRAP_SKIP_WIZARD=true`, `MODE=multi_device`), with no Google Workspace Admin Console setup required up front:
+
+   ```bash
+   make doctor
+   ./setup.sh --starter
+   make deploy ENV=pilot
+   make verify ENV=pilot
+   ```
+
+2. **Connect Corporate IdP on Day 0 (Google Cloud Identity / Entra ID / Okta / OIDC):** Run `./setup.sh` interactively and choose your IdP mode (or pass `--gcp-identity` / `--oidc`), or start with `--starter` and connect your corporate IdP later in the UI under **Access -> Identity & SSO**.
 
 `./setup.sh` creates gitignored settings under `environments/pilot/`, and `make deploy` applies Terraform in an isolated environment workspace. See [Getting Started](docs/getting-started.md) for non-interactive and GitOps deployments.
 
 | Target | Purpose |
 | :--- | :--- |
+| `make start-local` | Launch a clean local starter with zero mock data and a ready admin login |
 | `make demo-local` | Launch the 2-minute local demo with seeded Acme Global Financial data |
 | `make dev` | Run the local SQLite Control Plane API (`:8080`) and React UI (`:5173`) |
 | `make test` | Run TypeScript (Vitest) and Python (`unittest`) test suites |
@@ -99,7 +118,8 @@ Pick the ingress, sizing, identity, and rollout profile that fits your organizat
 | :--- | :--- | :--- |
 | **Ingress** | `multi_device` (public Cloud Run HTTPS with optional IAP) or `internal_vpc` (private Internal HTTPS ALB over VPN/Interconnect) | [Infrastructure & Security](docs/infrastructure.md) |
 | **Sizing** | `pilot` (zonal SQL, 1 GiB Redis, 30-day SOC retention) or `ha_prod` (regional HA SQL, 4 GiB HA Redis, 90-day SOC retention) | [Infrastructure & Security](docs/infrastructure.md) |
-| **Identity Providers** | Google Cloud Identity/IAP, Entra ID, Okta/Ping/OIDC, local pilot; plus ThaID and Partner Portal handoffs | [Corporate Onboarding](docs/onboarding.md), [Citizen Programs](docs/citizen-programs.md) |
+| **Identity & Offboarding** | Start standalone (`--starter`) or connect Google Cloud Identity/IAP, Entra ID, Okta/Ping/OIDC, ThaID, and Partner Portals; choose Platform-Managed or IdP Group-Mapped roles with automatic periodic offboarding | [Corporate Onboarding](docs/onboarding.md), [Citizen Programs](docs/citizen-programs.md) |
+| **RBAC & Governance** | 5 aligned roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `developer`) with Segregation of Duties and a live **Access -> Roles & Permissions** matrix | [Corporate Onboarding](docs/onboarding.md) |
 | **Client Rollout** | VS Code extension (`agy-connect.vsix`), signed macOS/Windows/Linux installers, Jamf/Intune/Linux MDM, corporate mTLS, or hosted browser IDE | [Corporate Onboarding](docs/onboarding.md), [Citizen Programs](docs/citizen-programs.md) |
 | **Shell-Script Safety** | Hosted `curl \| bash` and `irm \| iex` endpoints return HTTP 403 by default to prevent phishing; admins can opt in for internal pilots | [Citizen Programs](docs/citizen-programs.md), [Day-2 Operations](docs/operations.md) |
 

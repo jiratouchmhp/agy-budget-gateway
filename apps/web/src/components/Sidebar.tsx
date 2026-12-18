@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import type { OpsCapabilities, PortalWhoAmIResponse } from '@agy/shared';
+import {
+  getRoleCapabilities,
+  type OpsCapabilities,
+  type PortalWhoAmIResponse,
+  type UserRole,
+} from '@agy/shared';
 import {
   ArrowRight,
   Building2,
@@ -141,11 +146,23 @@ export function Sidebar({
     };
   }, [switcherOpen]);
 
-  const userRole = whoAmI?.user?.role ?? null;
+  const rawRole = whoAmI?.user?.role ?? null;
+  const effectiveRole: UserRole | null =
+    !whoAmI?.authenticated && capabilities?.authMode === 'dev_open' ? 'org_admin' : rawRole;
+  const roleCaps = getRoleCapabilities(effectiveRole);
+
+  const showOpsConsole = canAccessOpsConsole && roleCaps.canViewOrgAndFinops;
+  const showIdentity =
+    canViewIdentity && (roleCaps.canManageIdentityAndSync || roleCaps.canViewIdentityReadOnly);
+  const showRoles = roleCaps.canViewRolesMatrix;
+  const showKeys = canViewKeys && roleCaps.canManageDevicesAndKeys;
+  const showConsole = canUseConsole && roleCaps.canUseGatewaySimulator;
+  const showHealth = canViewHealth && roleCaps.canViewSystemHealth;
+  const showSettings =
+    canViewOps && (roleCaps.canManageSettingsAndGuardrails || roleCaps.canViewSettingsReadOnly);
   const canOpenWizard =
     Boolean(onOpenOnboarding) &&
-    (userRole === 'org_admin' || capabilities?.authMode === 'dev_open');
-  const hasAccessAccordion = canViewIdentity || canViewKeys;
+    (roleCaps.canManageIdentityAndSync || capabilities?.authMode === 'dev_open');
 
   const budgetsItems: Array<{ id: BudgetsTab; label: string; count?: number }> = [
     { id: 'structure', label: 'Org & BU Structure' },
@@ -158,17 +175,19 @@ export function Sidebar({
   ];
 
   const gatewayItems: Array<{ id: GatewayTab; label: string }> = [
-    { id: 'models', label: 'Models & Vault' },
-    ...(canUseConsole ? [{ id: 'console' as const, label: 'Test Console' }] : []),
-    ...(canViewHealth ? [{ id: 'health' as const, label: 'System Health' }] : []),
-    ...(canViewOps ? [{ id: 'ops' as const, label: 'Guardrails & Settings' }] : []),
+    { id: 'models', label: roleCaps.canManageModelsAndVault ? 'Models & Vault' : 'Models' },
+    ...(showConsole ? [{ id: 'console' as const, label: 'Test Console' }] : []),
+    ...(showHealth ? [{ id: 'health' as const, label: 'System Health' }] : []),
+    ...(showSettings ? [{ id: 'ops' as const, label: 'Guardrails & Settings' }] : []),
   ];
 
   const accessItems: Array<{ id: AccessTab; label: string }> = [
-    ...(canViewIdentity ? [{ id: 'identity' as const, label: 'Identity & SSO' }] : []),
-    ...(canViewKeys ? [{ id: 'keys' as const, label: 'Devices & Keys' }] : []),
+    ...(showIdentity ? [{ id: 'identity' as const, label: 'Identity & SSO' }] : []),
+    ...(showRoles ? [{ id: 'roles' as const, label: 'Roles & Permissions' }] : []),
+    ...(showKeys ? [{ id: 'keys' as const, label: 'Devices & Keys' }] : []),
     { id: 'audit', label: 'Audit & Traces' },
   ];
+  const hasAccessAccordion = accessItems.length > 1;
 
   const quotaTone: 'primary' | 'alert' | 'blocked' =
     !orgQuota || orgQuota.monthlyUncapped
@@ -201,7 +220,7 @@ export function Sidebar({
             type="button"
             id={isMobile ? undefined : 'brand-home-btn'}
             onClick={() => {
-              if (canAccessOpsConsole) {
+              if (showOpsConsole) {
                 onSwitchMode('admin');
                 onSelectSection('dashboard');
               } else {
@@ -493,7 +512,7 @@ export function Sidebar({
                 <User className="size-4 shrink-0 text-ink" strokeWidth={1.75} aria-hidden="true" />
                 <span className="truncate">My Workspace</span>
               </div>
-              {canAccessOpsConsole ? (
+              {showOpsConsole ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -611,7 +630,7 @@ export function Sidebar({
                 }}
                 className="mt-2.5 inline-flex items-center gap-1 text-[11.5px] font-semibold text-plot transition-colors hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 rounded"
               >
-                <span>Manage caps</span>
+                <span>{roleCaps.canEditMemberCaps ? 'Manage caps' : 'View budgets'}</span>
                 <ArrowRight className="size-3" strokeWidth={2} aria-hidden="true" />
               </button>
             </div>
@@ -623,7 +642,7 @@ export function Sidebar({
           ref={isMobile ? mobileSwitcherRef : desktopSwitcherRef}
           className="relative flex h-[61px] shrink-0 items-center border-t border-line px-3"
         >
-          {canAccessOpsConsole ? (
+          {showOpsConsole ? (
             <>
               <button
                 type="button"

@@ -3,8 +3,10 @@ import type {
   CrossSourceOffboardPolicy,
   IdpConfig,
   IdpProvider,
+  IdpRoleManagementMode,
   IdpSourceConfig,
   MultiIdpConflictPolicy,
+  UnmappedUserPolicy,
   User,
   UserIdentityLink,
   UserRole,
@@ -46,6 +48,8 @@ export function idpSourceToConfig(source: IdpSourceConfig, baseConfig: IdpConfig
     oidcAcrValues: source.oidcAcrValues,
     oidcCitizenIdClaim: source.oidcCitizenIdClaim,
     unmappedUserPolicy: source.unmappedUserPolicy,
+    roleManagementMode:
+      source.roleManagementMode ?? baseConfig.roleManagementMode ?? 'platform_managed',
     defaultTeamId: source.defaultTeamId,
     allowLocalSelfRegistration: source.allowLocalSelfRegistration,
     bootstrapAdminRetired: baseConfig.bootstrapAdminRetired,
@@ -65,6 +69,69 @@ export function idpSourceToConfig(source: IdpSourceConfig, baseConfig: IdpConfig
     autoOffboardEnabled: source.autoOffboardEnabled,
     updatedAt: source.updatedAt,
   };
+}
+
+const explicitPlatformManagedByRepo = new WeakMap<ControlPlaneRepository, Set<string>>();
+
+/**
+ * Records when an administrator explicitly selected `roleManagementMode` via API
+ * routes so `platform_managed` is always honored even when legacy group mappings exist.
+ */
+export function markExplicitRoleManagementMode(
+  repo: ControlPlaneRepository,
+  mode: IdpRoleManagementMode | undefined,
+  sourceId?: string | null,
+): void {
+  if (!mode) return;
+  let bucket = explicitPlatformManagedByRepo.get(repo);
+  if (!bucket) {
+    bucket = new Set<string>();
+    explicitPlatformManagedByRepo.set(repo, bucket);
+  }
+  const key = sourceId?.trim() || '__global__';
+  if (mode === 'platform_managed') {
+    bucket.add(key);
+  } else {
+    bucket.delete(key);
+    if (!sourceId) {
+      bucket.clear();
+    }
+  }
+}
+
+export function isExplicitPlatformManagedMode(
+  repo: ControlPlaneRepository,
+  sourceId?: string | null,
+): boolean {
+  const bucket = explicitPlatformManagedByRepo.get(repo);
+  if (!bucket) return false;
+  return bucket.has('__global__') || (Boolean(sourceId) && bucket.has(sourceId!));
+}
+
+/**
+ * Resolves the effective role management mode (`platform_managed` vs `idp_group_mapped`)
+ * while preserving 100% compatibility with existing group-mapped configurations that have
+ * explicit group mappings + `unmappedUserPolicy='deny'` and never explicitly opted into
+ * `platform_managed`.
+ */
+export function resolveEffectiveRoleManagementMode(params: {
+  configuredMode: IdpRoleManagementMode | undefined;
+  sourceMappingsCount: number;
+  unmappedUserPolicy: UnmappedUserPolicy;
+  explicitlyPlatformManaged?: boolean;
+}): IdpRoleManagementMode {
+  const mode = params.configuredMode ?? 'platform_managed';
+  if (mode === 'idp_group_mapped') {
+    return 'idp_group_mapped';
+  }
+  if (
+    !params.explicitlyPlatformManaged &&
+    params.sourceMappingsCount > 0 &&
+    params.unmappedUserPolicy === 'deny'
+  ) {
+    return 'idp_group_mapped';
+  }
+  return 'platform_managed';
 }
 
 /**

@@ -6,13 +6,16 @@ Use this guide after deploying to GCP to configure your identity provider, budge
 
 ## Part 1: Admin Setup
 
-### 1. Identity Provider Prerequisites
+### 1. Choose Your Identity Mode (Standalone Local vs. Corporate IdP)
 
-Prepare your identity provider before running the Setup Wizard. All OIDC providers (Entra ID, Okta, Ping, Keycloak) use Auth Code with PKCE (`S256`) and this exact Web Redirect URI: `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`.
+You do not need an external identity provider to start operating the platform. Choose either path below and switch anytime without redeploying:
+
+- **Path 1: Start with Ready Admin (Standalone Local, Zero Mock Data):** Deploy with `./setup.sh --starter` (or run `make start-local` locally). Admins land directly in the Admin Console with zero forced wizard lockout and zero synthetic spend. Add local users under **Budgets -> People -> Provision User** with an initial password (min 10 characters, with built-in secure generator and copy button), or reset a local user's password anytime in **Edit User**. A dismissible Quick Start strip stays at the top until you finish setup or connect an IdP.
+- **Path 2: Connect Corporate IdP (Google Cloud Identity / Entra ID / Okta / OIDC):** Configure during `./setup.sh` or add later from **Access -> Identity & SSO** (or **Setup Wizard** in the sidebar). All OIDC providers (Entra ID, Okta, Ping, Keycloak) use Auth Code with PKCE (`S256`) and this exact Web Redirect URI: `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`.
 
 #### Google Cloud Identity (`gcp_cloud_identity`)
 
-The Control Plane reads Google Groups through `https://cloudidentity.googleapis.com/v1` using GCE Metadata Server tokens scoped to `cloud-identity.groups.readonly` — no static service account keys needed.
+The Control Plane reads Google Groups through `https://cloudidentity.googleapis.com/v1` using GCE Metadata Server tokens scoped to `cloud-identity.groups.readonly`, with no static service account keys needed.
 
 1. Look up your directory customer ID (`C0xxxxxxx`) and Control Plane service account email:
    ```bash
@@ -37,7 +40,7 @@ Browser SSO uses OIDC Auth Code + PKCE (`S256`), and directory sync reads Micros
    ```
 4. Record your **Directory (tenant) ID**, **Application (client) ID**, and **Group Object IDs (GUIDs)** for Step 3.
 
-#### Generic OIDC — Okta, Ping Identity, Keycloak (`generic_oidc`)
+#### Generic OIDC: Okta, Ping Identity, Keycloak (`generic_oidc`)
 
 1. Register an OIDC Auth Code + PKCE (`S256`) web app using Redirect URI `https://<ADMIN_CONSOLE_HOST>/api/v1/auth/oidc/callback`.
 2. Expose group memberships in the ID token or `/userinfo` claim matching `oidcGroupsClaim` (default `groups`). Sign-in requests `openid email profile groups` (override via `oidcScopes`).
@@ -47,7 +50,15 @@ Because generic OIDC has no standard directory listing API, sync runs in `jit_cl
 
 #### Standalone Local (`standalone_local` / `local_pilot`)
 
-No external IdP setup is required. `infra/scripts/bootstrap_gcp.sh` already seeded the session secret, initial admin password, and optional invite code in Secret Manager.
+No external IdP setup is required. `infra/scripts/bootstrap_gcp.sh` seeds the session secret, initial admin password, and optional invite code in Secret Manager. Admins can provision local accounts with initial passwords (10+ characters) and rotate/reset local passwords directly in **Budgets -> People**.
+
+#### Role Management Modes & Automatic Periodic Offboarding
+
+When a corporate IdP is connected, choose how roles are governed under **Access -> Identity & SSO**:
+
+- **Platform-Managed Roles (`platform_managed`, IdP Syncs Users & Offboarding Only):** Your corporate IdP handles SSO sign-in, periodic directory sync, and employee departures, while admins assign and change RBAC roles (`org_admin`, `bu_admin`, `team_manager`, `finops_viewer`, `developer`) inside the Admin Console (**Budgets -> People**). Scheduled IdP syncs preserve platform-assigned roles and never overwrite them.
+- **IdP Group-Mapped Roles (`idp_group_mapped`):** Corporate IdP groups map directly to teams and RBAC roles using priority rules (lowest integer priority wins when a user belongs to multiple groups).
+- **Automatic Periodic Directory Sync & Automatic Offboarding:** The scheduled sync job runs periodically (default every 15 minutes, configurable) when `autoOffboardEnabled` is on. If an employee leaves the company or is disabled/removed in the corporate IdP, the platform automatically marks the user `offboarded`, revokes all active virtual keys and enrolled DPoP devices, clears Redis budget and auth caches immediately, and writes a `user.idp_offboarded` admin audit event.
 
 ### 2. First Sign-In and Bootstrap Admin Handoff
 
@@ -58,13 +69,13 @@ terraform -chdir=infra/terraform output -raw admin_console_url
 gcloud secrets versions access latest --secret="agy-bootstrap-admin-password-<ENV>" --project="my-gcp-project"
 ```
 
-- **`gcp_identity`:** Open the URL in Chrome signed in as `ADMIN_USER_EMAIL` (listed in `iap_access_members`). Cloud Run IAP signs you in directly to Step 1 with no password prompt.
-- **`oidc_sso`:** Sign in with `ADMIN_USER_EMAIL` and the bootstrap password (`POST /api/v1/auth/login`). Finish Steps 1–4, then check **Retire temporary bootstrap password upon activation** (`retireBootstrapAdmin: true`). Local password login is then blocked (`HTTP 403 BOOTSTRAP_ADMIN_RETIRED`) and all users sign in through SSO.
-- **`local_pilot`:** Sign in with the bootstrap password and rotate to a permanent local admin password (`>= 10` characters) on Step 4. If `SELF_SERVE_REQUIRE_INVITE_CODE="true"`, also fetch `agy-self-serve-invite-code-<ENV>` for pilot developers.
+- **`local_pilot` / Quick Starter (`--starter`):** Sign in with `ADMIN_USER_EMAIL` and the bootstrap password. You land directly in the Admin Console (no forced full-screen wizard lockout). Use the Quick Start strip to add local users, connect a corporate IdP, or open the Setup Wizard anytime. If `SELF_SERVE_REQUIRE_INVITE_CODE="true"`, also fetch `agy-self-serve-invite-code-<ENV>` for pilot self-registration.
+- **`gcp_identity`:** Open the URL in Chrome signed in as `ADMIN_USER_EMAIL` (listed in `iap_access_members`). Cloud Run IAP signs you in directly to the Admin Console with no password prompt.
+- **`oidc_sso`:** Sign in with `ADMIN_USER_EMAIL` and the bootstrap password (`POST /api/v1/auth/login`). Finish connecting your IdP, verify SSO login, and check **Retire temporary bootstrap password upon activation** (`retireBootstrapAdmin: true`). Local password login is then blocked (`HTTP 403 BOOTSTRAP_ADMIN_RETIRED`) and all users sign in through SSO.
 
-### 3. Walking Through the 4-Step Setup Wizard
+### 3. Optional 4-Step Setup Wizard
 
-Until onboarding completes, `org_admin` users land in the 4-Step Setup Wizard (`/api/v1/onboarding/*`). Non-admins receive `HTTP 403` on onboarding writes.
+Admins land directly in the Admin Console on first sign-in. Open **Setup Wizard** anytime from the sidebar, the Quick Start strip, or **Gateway -> Guardrails & Settings** (`/api/v1/onboarding/*`). Non-org-admins receive `HTTP 403` on onboarding writes.
 
 | Step | Endpoints | What You Configure |
 | :--- | :--- | :--- |
@@ -75,18 +86,24 @@ Until onboarding completes, `org_admin` users land in the 4-Step Setup Wizard (`
 
 After activation, open **Gateway → Models & Vault**, click **Test Live** on `gemini-4-hydrogen`, and confirm a live Vertex AI reply (`executionMode: "live_gateway"`) before inviting developers.
 
-#### RBAC Role Permissions
+#### 5-Role Permissions Matrix (`Access -> Roles & Permissions`)
 
-| Role | Dashboard | Hierarchy CRUD | Budgets | Top-Ups | Models & Settings | Onboarding Wizard | FinOps Logs | SOC Audit | My Workspace |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `org_admin` | All scopes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| `bu_admin` | Own BU | Own BU\* | Own BU | Own BU | Models only\* | No | Own BU | Own BU | Yes |
-| `team_manager` | Own team† | No | Own team† | Own team† | Read-only Models | No | Own team† | No | Yes |
-| `finops_viewer` | All scopes (CSV) | No | Read-only | Read-only | Read-only Models | No | Yes (CSV) | No | Yes |
-| `developer` | Self (Portal) | No | No | No | No | No | No | No | Yes |
+Every backend API route and frontend control uses the same canonical 5-role capability matrix (`packages/shared/src/rbac.ts`). Open **Access -> Roles & Permissions** in the Admin Console to inspect active user counts per role, auth posture, role management mode, and Segregation of Duties rules, or click any role card to open **Budgets -> People** pre-filtered to that role.
 
-\* `bu_admin` manages teams, users, budgets, top-ups, and models inside their own Business Unit. Org-wide IdP config, partner federations, group mappings, Guardrails & Settings, and `/api/v1/onboarding/*` require `org_admin`.
-† Both UI and API enforce isolation: `team_manager` actions stay scoped to their own team (cross-team requests return `HTTP 403`), `finops_viewer` gets read-only views plus CSV exports and alert acknowledgement, and `developer` accesses only **My Workspace** (`/api/v1/portal/me`), own devices, and own usage.
+| Role | Scope | Org/BU Structure & Caps | Teams, Users & Member Caps | Top-Ups & Emergency Overrides | Models & Credential Vault | Simulator & System Health | Guardrails & Settings | Identity, Roles & Devices | Audit & Activity |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `org_admin` | Full Organization | Full CRUD & Caps | Full CRUD & Caps | Approve all + Emergency (all scopes) | Full CRUD + Vault | Simulator + Health | Full Read/Write + Setup Wizard | Full IdP Sync + Roles + Devices/Keys | FinOps, Tools, SOC Prompt, Admin Audit |
+| `bu_admin` | Own Business Unit | View only | Own BU teams/users/caps (no self cap, no `org_admin` edits) | Approve own BU (non-self) + Emergency (own BU teams & non-self/non-`org_admin` users only) | Read-only Models (no Vault) | Simulator + Health | Read-only Settings (can download BU MDM kits) | Read-only IdP + Roles + Own BU Devices/Keys | Own BU FinOps, Tools, SOC Prompt, Admin Audit |
+| `team_manager` | Own Team | View only | Edit own team member caps (no own team cap or personal cap) | Approve own team user requests (non-self); request team top-ups | Read-only Models | Simulator only (no System Health) | No | Roles + Own Team Devices/Keys (no IdP) | Own Team FinOps & Tools (no SOC, no Admin Audit) |
+| `finops_viewer` | Full Organization (Read-Only) | View only | View only (+ CSV export) | View only (no Approve, Reject, Request, or Emergency) | Read-only Models | System Health only (no Simulator) | No | Roles only (no IdP, no Devices/Keys) | Org-wide FinOps, Tools, Alerts (+ CSV/FOCUS; no SOC, no Admin Audit) |
+| `developer` | Own Account | None | None | Request own top-ups in **My Workspace** | View available models in Portal | None | None | Own Devices/Keys in **My Workspace** | Own usage in **My Workspace** |
+
+**Segregation of Duties (enforced in both API and UI):**
+
+- **No self-cap editing:** `bu_admin` cannot edit their own Business Unit cap or personal user cap; `team_manager` cannot edit their own team cap or personal user cap.
+- **No self-approval or self-emergency top-ups:** No user can approve a top-up they requested or targeting their own user account, and `bu_admin` cannot issue emergency top-ups to Org, own BU, self, or `org_admin` accounts.
+- **Last Org Admin protection:** The final active `org_admin` cannot be demoted, suspended, or offboarded.
+- **Anti-escalation & BU boundary:** `bu_admin` cannot create, edit, reset passwords for, or offboard `org_admin` users or users outside their own Business Unit.
 
 #### Day-2 Multi-IdP Setup Wizard (`Access → Identity & SSO`)
 
@@ -163,7 +180,7 @@ external_provider_secret_ids = [
 
 Register `projects/my-gcp-project/secrets/agy-ext-openai-prod/versions/latest` under **Provider Credentials → + Add External Credential** and click **Test Connectivity**. Optionally set `allowManagedVaultApiKeys: false` in **Guardrails & Models** to enforce Secret Manager references only.
 
-> **Critical Warning — Never rotate `LITELLM_SALT_KEY` (`agy-litellm-salt-key-<env>`) after DB-backed models exist.**
+> **Critical Warning: Never rotate `LITELLM_SALT_KEY` (`agy-litellm-salt-key-<env>`) after DB-backed models exist.**
 > LiteLLM encrypts vault credentials (`storageMode: "litellm_encrypted_vault"`) with `LITELLM_SALT_KEY`. Rotating it permanently breaks decryption for all existing DB-backed routes. See [Day-2 Operations](operations.md) before rotating gateway secrets.
 
 ---
@@ -178,9 +195,9 @@ Once `~/.gemini/config/config.json` or MDM `admin_settings.json` points to the g
 
 | Deployment Pattern | Billing Model | Sign-In Inside Antigravity | Per-Dev GCP IAM? | Real-Time USD Caps, 90% Downgrade & Model Armor | Supported Surfaces |
 | :--- | :--- | :--- | :---: | :---: | :--- |
-| **Governed PAYG via Gateway (Recommended)** | Vertex AI PAYG (`agy-gateway-sa`) | **None** — skips Google Cloud / WIF / Billing screens | **No** | **Yes** | App, CLI, VS Code, Visual Studio, JetBrains, Zed |
-| **Direct GCP PAYG — Standard** | Vertex AI PAYG (user Google identity) | **Continue with Google Cloud** → **Pay As You Go** | Yes (`roles/aiplatform.user`) | **No** (Cloud Billing alerts only) | App, CLI, IDE extensions, **Web** |
-| **Direct GCP PAYG — BYOID / WIF** | Vertex AI PAYG (federated WIF principal) | **Use Advanced SSO Config** → **WIF Config** → **Pay As You Go** | Yes (`roles/aiplatform.user` on WIF) | **No** (Cloud Billing alerts only) | App, CLI, IDE extensions, **Web** |
+| **Governed PAYG via Gateway (Recommended)** | Vertex AI PAYG (`agy-gateway-sa`) | **None** (skips Google Cloud / WIF / Billing screens) | **No** | **Yes** | App, CLI, VS Code, Visual Studio, JetBrains, Zed |
+| **Direct GCP PAYG (Standard)** | Vertex AI PAYG (user Google identity) | **Continue with Google Cloud** → **Pay As You Go** | Yes (`roles/aiplatform.user`) | **No** (Cloud Billing alerts only) | App, CLI, IDE extensions, **Web** |
+| **Direct GCP PAYG (BYOID / WIF)** | Vertex AI PAYG (federated WIF principal) | **Use Advanced SSO Config** → **WIF Config** → **Pay As You Go** | Yes (`roles/aiplatform.user` on WIF) | **No** (Cloud Billing alerts only) | App, CLI, IDE extensions, **Web** |
 
 ```mermaid
 flowchart LR
@@ -197,11 +214,11 @@ flowchart LR
 
 Use **Manual Self-Serve** for BYOD laptops and fast pilots (no admin elevation). Use **Enterprise MDM** for corporate fleets where IT manages `admin_settings.json` system-wide and blocks consumer login.
 
-| Dimension | Manual Self-Serve (`agy-connect`) | Enterprise MDM — Broker Mode | Enterprise MDM — Corporate mTLS | Manual Pilot — Phase 1 Static Key |
+| Dimension | Manual Self-Serve (`agy-connect`) | Enterprise MDM (Broker Mode) | Enterprise MDM (Corporate mTLS) | Manual Pilot (Phase 1 Static Key) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Target fleet** | Unmanaged BYOD, fast self-serve onboarding | Managed laptops with Entra / Okta / Workspace SSO | Managed laptops with ADCS / SCEP / Vault X.509 certs | 2–5 laptop Day-0 POC only |
-| **Admin / `sudo`?** | **No** (IDE extension / Windows per-user `.msi`; `.pkg`/`.deb`/`.rpm` use standard OS prompt) | **Yes — IT pushes via MDM**; user login is non-admin | **Yes — IT pushes via MDM**; zero user steps | **No** (optional `sudo` only for `--mode mdm`) |
-| **Developer action** | Install IDE extension or OS package, click deep link, confirm broker host | One-time `agy-connect login --gateway-url <URL>` | **None** — open Antigravity and start coding | Mint `sk-...` key, run `setup_laptop_* --api-key` |
+| **Admin / `sudo`?** | **No** (IDE extension / Windows per-user `.msi`; `.pkg`/`.deb`/`.rpm` use standard OS prompt) | **Yes (IT pushes via MDM)**; user login is non-admin | **Yes (IT pushes via MDM)**; zero user steps | **No** (optional `sudo` only for `--mode mdm`) |
+| **Developer action** | Install IDE extension or OS package, click deep link, confirm broker host | One-time `agy-connect login --gateway-url <URL>` | **None** (open Antigravity and start coding) | Mint `sk-...` key, run `setup_laptop_* --api-key` |
 | **Static keys on disk?** | **No** (P-256 key + refresh token in OS Keychain / `SecretStorage`; 15m `agy_bt_` in RAM) | **No** | **No** (mTLS cert + `"mtls-workstation-managed"`) | Yes (expiring `sk-...` in `0600` config) |
 | **OTLP telemetry** | `http://127.0.0.1:8787/agy-otel` | `http://127.0.0.1:8787/agy-otel` | Direct `<GATEWAY_URL>/agy-otel` (mTLS) | Direct `<GATEWAY_URL>/agy-otel` (`sk-...`) |
 | **Backup & revert** | Auto backup; 1-click IDE revert, OS uninstall, or `agy-connect revert --yes` | IT removes MDM pkg; user runs `agy-connect revert --yes` | IT removes MDM pkg and SCEP profile | Auto backup; `setup_laptop_* --reset` / `-Reset` |
@@ -222,7 +239,7 @@ Use **Manual Self-Serve** for BYOD laptops and fast pilots (no admin elevation).
 
 Determine `<SETUP_BASE>` from your deployment: `https://<OFFICIAL_DOWNLOAD_DOMAIN>/agy-broker/setup` (or `/api/v1/setup` without IAP) when `officialDownloadDomain` is set, `https://<GATEWAY_HOST>/agy-broker/setup` when Cloud Run IAP is enabled, or `https://<CONTROL_PLANE_HOST>/api/v1/setup` when IAP is disabled.
 
-#### Option A: Antigravity IDE Extension (`gov-agy.agy-connect` — Default)
+#### Option A: Antigravity IDE Extension (`gov-agy.agy-connect`, Default)
 
 Best for Antigravity IDE or VS Code users who want zero terminal commands and no separate binary. See [client/agy-connect-vscode/README.md](../client/agy-connect-vscode/README.md) for settings.
 
@@ -249,13 +266,13 @@ Best for developers using the `agy` CLI, Antigravity Desktop App, or multiple ID
 Hosted shell scripts return `HTTP 403 PIPE_TO_SHELL_DISABLED` unless `allowPipeToShellInstallers` is enabled in **Distribution & MDM**. Local scripts from `https://github.com/cloud-gtm/antigravity-enterprise-budget-gateway` work regardless:
 
 ```bash
-# macOS / Linux — hosted (requires allowPipeToShellInstallers = true) or local git clone (no sudo):
+# macOS / Linux: hosted (requires allowPipeToShellInstallers = true) or local git clone (no sudo):
 curl -fsSL "<SETUP_BASE>/install.sh" | bash                                       # optional ?code=<BOOTSTRAP_CODE>
 bash client/setup/setup_laptop_unix.sh --mode broker --gateway-url "https://agy-gateway.company.com" [--code "<BOOTSTRAP_CODE>"] [--profile ~/.zshrc]
 ```
 
 ```powershell
-# Windows PowerShell — hosted (requires allowPipeToShellInstallers = true) or local git clone (no Admin):
+# Windows PowerShell: hosted (requires allowPipeToShellInstallers = true) or local git clone (no Admin):
 irm "<SETUP_BASE>/install.ps1" | iex                                              # optional ?code=<BOOTSTRAP_CODE>
 .\client\setup\setup_laptop_windows.ps1 -Mode broker -GatewayUrl "https://agy-gateway.company.com" [-Code "<BOOTSTRAP_CODE>"]
 ```

@@ -33,6 +33,7 @@ import {
   type IdpGroupMapping,
   type IdpLiveTestStatus,
   type IdpProvider,
+  type IdpRoleManagementMode,
   type IdpSourceConfig,
   type IssuedKey,
   type ModelArmorVerdict,
@@ -225,6 +226,7 @@ function mapUserRow(r: PgRow): User {
     authoritativeSourceId: toNullStr(r.authoritative_source_id),
     identityConflict: toBool(r.identity_conflict),
     identityConflictDetail: toNullStr(r.identity_conflict_detail),
+    hasLocalPassword: Boolean(r.password_hash),
     lastIdpSyncAt: toIso(r.last_idp_sync_at),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at),
@@ -624,6 +626,10 @@ function toUserIdentityLinkStatus(raw: unknown): UserIdentityLinkStatus {
   return 'active';
 }
 
+function toIdpRoleManagementMode(raw: unknown): IdpRoleManagementMode {
+  return String(raw ?? '') === 'idp_group_mapped' ? 'idp_group_mapped' : 'platform_managed';
+}
+
 function normalizeAllowedDomains(domains?: string[] | null): string[] {
   if (!Array.isArray(domains)) return [];
   const normalized: string[] = [];
@@ -660,6 +666,7 @@ function mapIdpConfigRow(r: PgRow): IdpConfig {
     oidcAcrValues: String(r.oidc_acr_values ?? ''),
     oidcCitizenIdClaim: String(r.oidc_citizen_id_claim ?? ''),
     unmappedUserPolicy,
+    roleManagementMode: toIdpRoleManagementMode(r.role_management_mode),
     defaultTeamId: toNullStr(r.default_team_id),
     allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
     bootstrapAdminRetired: toBool(r.bootstrap_admin_retired),
@@ -710,6 +717,7 @@ function mapIdpSourceRow(r: PgRow): IdpSourceConfig {
     oidcCitizenIdClaim: String(r.oidc_citizen_id_claim ?? ''),
     allowLocalSelfRegistration: toBool(r.allow_local_self_registration),
     unmappedUserPolicy,
+    roleManagementMode: toIdpRoleManagementMode(r.role_management_mode),
     defaultTeamId: toNullStr(r.default_team_id),
     syncIntervalMinutes: Math.round(toNum(r.sync_interval_minutes, 15)),
     autoOffboardEnabled: toBool(r.auto_offboard_enabled),
@@ -1292,6 +1300,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         oidc_acr_values                TEXT NOT NULL DEFAULT '',
         oidc_citizen_id_claim          TEXT NOT NULL DEFAULT '',
         unmapped_user_policy           TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
+        role_management_mode           TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
         default_team_id                TEXT,
         allow_local_self_registration  BOOLEAN NOT NULL DEFAULT FALSE,
         bootstrap_admin_retired        BOOLEAN NOT NULL DEFAULT FALSE,
@@ -1333,6 +1342,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS account_linking_policy TEXT NOT NULL DEFAULT 'verified_email';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS multi_idp_conflict_policy TEXT NOT NULL DEFAULT 'source_priority';
       ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS cross_source_offboard_policy TEXT NOT NULL DEFAULT 'primary_authoritative';
+      ALTER TABLE idp_config ADD COLUMN IF NOT EXISTS role_management_mode TEXT NOT NULL DEFAULT 'platform_managed';
       DO $$
       DECLARE c_name TEXT;
       BEGIN
@@ -1347,6 +1357,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
               OR pg_get_constraintdef(oid) LIKE '%account_linking_policy%'
               OR pg_get_constraintdef(oid) LIKE '%multi_idp_conflict_policy%'
               OR pg_get_constraintdef(oid) LIKE '%cross_source_offboard_policy%'
+              OR pg_get_constraintdef(oid) LIKE '%role_management_mode%'
             )
         LOOP
           EXECUTE format('ALTER TABLE idp_config DROP CONSTRAINT IF EXISTS %I', c_name);
@@ -1364,6 +1375,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         CHECK (multi_idp_conflict_policy IN ('source_priority', 'highest_privilege', 'manual_review'));
       ALTER TABLE idp_config ADD CONSTRAINT idp_config_cross_source_offboard_policy_check
         CHECK (cross_source_offboard_policy IN ('primary_authoritative', 'all_sources_absent'));
+      ALTER TABLE idp_config ADD CONSTRAINT idp_config_role_management_mode_check
+        CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped'));
 
       CREATE TABLE IF NOT EXISTS idp_sources (
         source_id                     TEXT PRIMARY KEY,
@@ -1387,6 +1400,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         oidc_citizen_id_claim         TEXT NOT NULL DEFAULT '',
         allow_local_self_registration BOOLEAN NOT NULL DEFAULT FALSE,
         unmapped_user_policy          TEXT NOT NULL DEFAULT 'deny' CHECK (unmapped_user_policy IN ('deny', 'jit_default_team')),
+        role_management_mode          TEXT NOT NULL DEFAULT 'platform_managed' CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped')),
         default_team_id               TEXT,
         sync_interval_minutes         INT NOT NULL DEFAULT 15,
         auto_offboard_enabled         BOOLEAN NOT NULL DEFAULT FALSE,
@@ -1400,6 +1414,21 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         created_at                    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at                    TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE idp_sources ADD COLUMN IF NOT EXISTS role_management_mode TEXT NOT NULL DEFAULT 'platform_managed';
+      DO $$
+      DECLARE c_name TEXT;
+      BEGIN
+        FOR c_name IN
+          SELECT conname FROM pg_constraint
+          WHERE conrelid = 'idp_sources'::regclass
+            AND contype = 'c'
+            AND pg_get_constraintdef(oid) LIKE '%role_management_mode%'
+        LOOP
+          EXECUTE format('ALTER TABLE idp_sources DROP CONSTRAINT IF EXISTS %I', c_name);
+        END LOOP;
+      END $$;
+      ALTER TABLE idp_sources ADD CONSTRAINT idp_sources_role_management_mode_check
+        CHECK (role_management_mode IN ('platform_managed', 'idp_group_mapped'));
 
       CREATE TABLE IF NOT EXISTS idp_group_mappings (
         mapping_id      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -3395,7 +3424,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
          last_live_test_at, last_live_test_status, last_live_test_summary,
          account_linking_policy, multi_idp_conflict_policy, cross_source_offboard_policy,
-         auto_offboard_enabled, updated_at
+         role_management_mode, auto_offboard_enabled, updated_at
        ) VALUES (
          'default', $1, $2, $3, $4,
          $5, $6, $7, $8, $9,
@@ -3407,7 +3436,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          $22, $23, $24,
          $25::timestamptz, $26, $27,
          $28, $29, $30,
-         $31, $32::timestamptz
+         $31, $32, $33::timestamptz
        )
        ON CONFLICT (id) DO UPDATE SET
          active_provider = EXCLUDED.active_provider,
@@ -3440,6 +3469,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
          account_linking_policy = EXCLUDED.account_linking_policy,
          multi_idp_conflict_policy = EXCLUDED.multi_idp_conflict_policy,
          cross_source_offboard_policy = EXCLUDED.cross_source_offboard_policy,
+         role_management_mode = EXCLUDED.role_management_mode,
          auto_offboard_enabled = EXCLUDED.auto_offboard_enabled,
          updated_at = EXCLUDED.updated_at
        RETURNING *`,
@@ -3474,6 +3504,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         next.accountLinkingPolicy ?? 'verified_email',
         next.multiIdpConflictPolicy ?? 'source_priority',
         next.crossSourceOffboardPolicy ?? 'primary_authoritative',
+        next.roleManagementMode ?? 'platform_managed',
         next.autoOffboardEnabled,
         next.updatedAt,
       ],
@@ -3511,7 +3542,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            sync_interval_minutes, auto_offboard_enabled,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
-           created_at, updated_at
+           role_management_mode, created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5, $6,
            $7::jsonb, $8, $9, $10,
@@ -3522,7 +3553,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            $23, $24,
            $25::timestamptz, $26, $27,
            $28::timestamptz, $29, $30, $31,
-           $32::timestamptz, $33::timestamptz
+           $32, $33::timestamptz, $34::timestamptz
          )
          ON CONFLICT (source_id) DO NOTHING`,
         [
@@ -3557,6 +3588,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           cfg.lastSyncMode ?? null,
           cfg.lastSyncGroupsDiscovered ?? null,
           cfg.lastOffboardSkippedReason ?? null,
+          cfg.roleManagementMode ?? 'platform_managed',
           now,
           now,
         ],
@@ -3582,8 +3614,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            sync_interval_minutes = $18, auto_offboard_enabled = $19,
            last_live_test_at = $20::timestamptz, last_live_test_status = $21, last_live_test_summary = $22,
            last_sync_at = $23::timestamptz, last_sync_mode = $24, last_sync_groups_discovered = $25,
-           last_offboard_skipped_reason = $26, updated_at = $27::timestamptz
-       WHERE source_id = $28`,
+           last_offboard_skipped_reason = $26, role_management_mode = $27, updated_at = $28::timestamptz
+       WHERE source_id = $29`,
       [
         nextName,
         cfg.activeProvider,
@@ -3611,6 +3643,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         cfg.lastSyncMode ?? null,
         cfg.lastSyncGroupsDiscovered ?? null,
         cfg.lastOffboardSkippedReason ?? null,
+        cfg.roleManagementMode ?? 'platform_managed',
         now,
         existing.sourceId,
       ],
@@ -3636,6 +3669,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       oidcAcrValues: source.oidcAcrValues,
       oidcCitizenIdClaim: source.oidcCitizenIdClaim,
       unmappedUserPolicy: source.unmappedUserPolicy,
+      roleManagementMode:
+        source.roleManagementMode ?? current.roleManagementMode ?? 'platform_managed',
       defaultTeamId: source.defaultTeamId,
       allowLocalSelfRegistration: source.allowLocalSelfRegistration,
       bootstrapAdminRetired: current.bootstrapAdminRetired,
@@ -3698,6 +3733,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
         oidcAcrValues: input.oidcAcrValues ?? current.oidcAcrValues ?? '',
         oidcCitizenIdClaim: input.oidcCitizenIdClaim ?? current.oidcCitizenIdClaim ?? '',
         unmappedUserPolicy: input.unmappedUserPolicy ?? current.unmappedUserPolicy,
+        roleManagementMode:
+          input.roleManagementMode ?? current.roleManagementMode ?? 'platform_managed',
         defaultTeamId:
           input.defaultTeamId !== undefined ? input.defaultTeamId : current.defaultTeamId,
         allowLocalSelfRegistration:
@@ -3823,6 +3860,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       const existingCount = toNum(countRes.rows[0]?.cnt, 0);
       const isPrimary = input.isPrimary ?? existingCount === 0;
       const allowedDomains = normalizeAllowedDomains(input.allowedDomains);
+      let roleManagementMode: IdpRoleManagementMode;
+      if (input.roleManagementMode) {
+        roleManagementMode = input.roleManagementMode;
+      } else {
+        const cfgRes = await this.query(
+          "SELECT role_management_mode FROM idp_config WHERE id = 'default'",
+        );
+        roleManagementMode = cfgRes.rows[0]
+          ? toIdpRoleManagementMode(cfgRes.rows[0].role_management_mode)
+          : 'platform_managed';
+      }
 
       if (isPrimary) {
         await this.query(
@@ -3842,7 +3890,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            sync_interval_minutes, auto_offboard_enabled,
            last_live_test_at, last_live_test_status, last_live_test_summary,
            last_sync_at, last_sync_mode, last_sync_groups_discovered, last_offboard_skipped_reason,
-           created_at, updated_at
+           role_management_mode, created_at, updated_at
          ) VALUES (
            $1, $2, $3, $4, $5, $6,
            $7::jsonb, $8, $9, $10,
@@ -3853,7 +3901,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
            $23, $24,
            $25::timestamptz, $26, $27,
            $28::timestamptz, $29, $30, $31,
-           $32::timestamptz, $33::timestamptz
+           $32, $33::timestamptz, $34::timestamptz
          ) RETURNING *`,
         [
           sourceId,
@@ -3887,6 +3935,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           null,
           null,
           null,
+          roleManagementMode,
           now,
           now,
         ],
@@ -3966,8 +4015,8 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
              sync_interval_minutes = $22, auto_offboard_enabled = $23,
              last_live_test_at = $24::timestamptz, last_live_test_status = $25, last_live_test_summary = $26,
              last_sync_at = $27::timestamptz, last_sync_mode = $28, last_sync_groups_discovered = $29,
-             last_offboard_skipped_reason = $30, updated_at = $31::timestamptz
-         WHERE source_id = $32 RETURNING *`,
+             last_offboard_skipped_reason = $30, role_management_mode = $31, updated_at = $32::timestamptz
+         WHERE source_id = $33 RETURNING *`,
         [
           patch.name ?? existing.name,
           patch.provider ?? existing.provider,
@@ -4009,6 +4058,7 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
           patch.lastOffboardSkippedReason !== undefined
             ? patch.lastOffboardSkippedReason
             : existing.lastOffboardSkippedReason,
+          patch.roleManagementMode ?? existing.roleManagementMode ?? 'platform_managed',
           now,
           sourceId,
         ],

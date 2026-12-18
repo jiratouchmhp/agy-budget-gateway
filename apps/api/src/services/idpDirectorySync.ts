@@ -98,6 +98,8 @@ interface CloudIdentitySearchGroupDoc {
 }
 
 interface AdminDirectoryUserDoc {
+  id?: string;
+  name?: { fullName?: string; givenName?: string; familyName?: string };
   primaryEmail?: string;
   suspended?: boolean;
   archived?: boolean;
@@ -692,6 +694,316 @@ export class IdpDirectorySyncService {
       warning: null,
       actionRequired: null,
       serviceAccountEmail: null,
+    };
+  }
+
+  /**
+   * Fetches all directory users & their active/disabled employment status for
+   * `platform_managed` mode (where IdP syncs user roster + offboarding lifecycle
+   * while roles and team assignments are managed inside the platform — zero
+   * group mappings required).
+   */
+  public async fetchAllDirectoryUsers(
+    idpConfig: IdpConfig,
+    mappings?: IdpGroupMapping[],
+  ): Promise<IdpMappedMembershipsResult> {
+    const provider = idpConfig.activeProvider;
+    const saEmail =
+      provider === 'gcp_cloud_identity'
+        ? await this.getControlPlaneServiceAccountEmail()
+        : null;
+
+    if (provider === 'standalone_local' || provider === 'self_serve') {
+      return {
+        syncMode: 'standalone_local',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: true,
+        truncated: false,
+        warning: null,
+        actionRequired: null,
+        serviceAccountEmail: null,
+      };
+    }
+
+    if (provider === 'generic_oidc') {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
+        warning:
+          'Generic OIDC does not expose a standard directory user-listing API; users are provisioned live (JIT) on OIDC SSO sign-in while roles and team assignments remain platform-managed.',
+        actionRequired: null,
+        serviceAccountEmail: null,
+      };
+    }
+
+    if (provider === 'entra_id') {
+      return this.fetchAllEntraDirectoryUsers(idpConfig);
+    }
+
+    return this.fetchAllGoogleDirectoryUsers(idpConfig, mappings ?? [], saEmail);
+  }
+
+  private async fetchAllEntraDirectoryUsers(
+    idpConfig: IdpConfig,
+  ): Promise<IdpMappedMembershipsResult> {
+    const tokenResult = await this.getEntraGraphToken(idpConfig);
+    if (!tokenResult.ok) {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
+        warning: tokenResult.warning,
+        actionRequired: tokenResult.actionRequired,
+        serviceAccountEmail: null,
+      };
+    }
+
+    const memberByEmail = new Map<string, IdpDirectoryMember>();
+    let nextUrl = `${GRAPH_BASE_URL}/users?$select=id,displayName,mail,userPrincipalName,accountEnabled&$top=100`;
+
+    try {
+      for (let page = 0; page < MAX_MEMBERSHIP_PAGES && nextUrl; page += 1) {
+        if (!nextUrl.startsWith(`${GRAPH_BASE_URL}/`)) {
+          break;
+        }
+        const res = await this.fetchImpl(nextUrl, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${tokenResult.token}` },
+          signal: AbortSignal.timeout(API_TIMEOUT_MS),
+        });
+        if (res.status === 401 || res.status === 403) {
+          return {
+            syncMode: 'jit_claims_only',
+            groupsDiscovered: 0,
+            members: [],
+            allMappedGroupsSucceeded: false,
+            truncated: false,
+            warning: `Microsoft Graph /users returned HTTP ${res.status} (missing Application permission User.Read.All).`,
+            actionRequired: buildEntraActionRequired(),
+            serviceAccountEmail: null,
+          };
+        }
+        if (!res.ok) {
+          return {
+            syncMode: 'jit_claims_only',
+            groupsDiscovered: 0,
+            members: [],
+            allMappedGroupsSucceeded: false,
+            truncated: false,
+            warning: `Microsoft Graph /users returned HTTP ${res.status}.`,
+            actionRequired: buildEntraActionRequired(),
+            serviceAccountEmail: null,
+          };
+        }
+
+        const body = (await res.json()) as {
+          value?: GraphUserDoc[];
+          '@odata.nextLink'?: string;
+        };
+        for (const u of body.value ?? []) {
+          const email = (u.mail || u.userPrincipalName || '').trim().toLowerCase();
+          if (!email || !email.includes('@')) continue;
+          const enabled = u.accountEnabled !== false;
+          const existing = memberByEmail.get(email);
+          if (existing) {
+            existing.accountEnabled = existing.accountEnabled && enabled;
+          } else {
+            memberByEmail.set(email, {
+              email,
+              displayName: u.displayName?.trim() || deriveDisplayNameFromEmail(email),
+              idpSubject: u.id?.trim() || `entra:${email}`,
+              accountEnabled: enabled,
+              groupIds: [],
+            });
+          }
+        }
+
+        nextUrl = body['@odata.nextLink']?.trim() || '';
+      }
+    } catch (err) {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
+        warning: `Microsoft Graph /users directory sync failed: ${err instanceof Error ? err.message : 'network error'}.`,
+        actionRequired: buildEntraActionRequired(),
+        serviceAccountEmail: null,
+      };
+    }
+
+    const truncated = Boolean(nextUrl);
+    return {
+      syncMode: 'directory_api_live',
+      groupsDiscovered: 0,
+      members: Array.from(memberByEmail.values()),
+      allMappedGroupsSucceeded: true,
+      truncated,
+      warning: truncated
+        ? `Microsoft Entra ID /users exceeded the ${MAX_MEMBERSHIP_PAGES * 100}-user pagination cap; auto-offboarding paused for safety.`
+        : null,
+      actionRequired: null,
+      serviceAccountEmail: null,
+    };
+  }
+
+  private async fetchAllGoogleDirectoryUsers(
+    idpConfig: IdpConfig,
+    mappings: IdpGroupMapping[],
+    saEmail: string | null,
+  ): Promise<IdpMappedMembershipsResult> {
+    const customerId = this.resolveGcpCustomerId(idpConfig);
+    if (!customerId) {
+      return {
+        syncMode: 'jit_claims_only',
+        groupsDiscovered: 0,
+        members: [],
+        allMappedGroupsSucceeded: false,
+        truncated: false,
+        warning:
+          'Google Cloud Identity Customer ID (e.g. C0xxxxxxx) is not configured. Directory user sync is inactive.',
+        actionRequired: buildCloudIdentityActionRequired(saEmail),
+        serviceAccountEmail: saEmail,
+      };
+    }
+
+    // Primary path: Google Workspace Admin SDK Directory API (returns ALL active, suspended & archived users)
+    let adminFallbackReason: string | null = null;
+    try {
+      const adminToken = await this.getGoogleAdminDirectoryToken();
+      const memberByEmail = new Map<string, IdpDirectoryMember>();
+      let pageToken = '';
+      let adminSucceeded = true;
+
+      for (let page = 0; page < MAX_MEMBERSHIP_PAGES; page += 1) {
+        const url = new URL(`${ADMIN_DIRECTORY_BASE_URL}/users`);
+        url.searchParams.set('customer', customerId);
+        url.searchParams.set('projection', 'basic');
+        url.searchParams.set('maxResults', '500');
+        if (pageToken) {
+          url.searchParams.set('pageToken', pageToken);
+        }
+
+        const res = await this.fetchImpl(url.toString(), {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${adminToken}` },
+          signal: AbortSignal.timeout(API_TIMEOUT_MS),
+        });
+
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          adminSucceeded = false;
+          adminFallbackReason = `HTTP ${res.status}`;
+          break;
+        }
+        if (!res.ok) {
+          adminSucceeded = false;
+          adminFallbackReason = `HTTP ${res.status}`;
+          break;
+        }
+
+        const body = (await res.json()) as {
+          users?: AdminDirectoryUserDoc[];
+          nextPageToken?: string;
+        };
+        for (const u of body.users ?? []) {
+          const email = u.primaryEmail?.trim().toLowerCase() ?? '';
+          if (!email || !email.includes('@')) continue;
+          const accountEnabled = !(u.suspended === true || u.archived === true);
+          const displayName =
+            u.name?.fullName?.trim() ||
+            [u.name?.givenName, u.name?.familyName].filter(Boolean).join(' ').trim() ||
+            deriveDisplayNameFromEmail(email);
+          const idpSubject = u.id?.trim() || `gcp:${email}`;
+          const existing = memberByEmail.get(email);
+          if (existing) {
+            existing.accountEnabled = existing.accountEnabled && accountEnabled;
+          } else {
+            memberByEmail.set(email, {
+              email,
+              displayName,
+              idpSubject,
+              accountEnabled,
+              groupIds: [],
+            });
+          }
+        }
+
+        pageToken = body.nextPageToken?.trim() || '';
+        if (!pageToken) break;
+      }
+
+      if (adminSucceeded) {
+        const truncated = Boolean(pageToken);
+        return {
+          syncMode: 'directory_api_live',
+          groupsDiscovered: 0,
+          members: Array.from(memberByEmail.values()),
+          allMappedGroupsSucceeded: true,
+          truncated,
+          warning: truncated
+            ? `Google Workspace Admin SDK /users exceeded the ${MAX_MEMBERSHIP_PAGES * 500}-user pagination cap; auto-offboarding paused for safety.`
+            : null,
+          actionRequired: null,
+          serviceAccountEmail: saEmail,
+        };
+      }
+    } catch (err) {
+      adminFallbackReason = err instanceof Error ? err.message : 'token/network error';
+    }
+
+    // Graceful Fallback: Cloud Identity Groups API (using configured mappings or all discovered groups)
+    const adminGuidanceNote =
+      `Google Admin SDK Directory API (admin.directory.user.readonly) was unavailable (${adminFallbackReason ?? 'forbidden'}); ` +
+      `fell back to Cloud Identity Groups API. Granting User Management Reader / admin.directory.user.readonly enables direct all-user sync without groups.`;
+
+    const providerMappings = mappings.filter((m) => m.idpProvider === 'gcp_cloud_identity');
+    let fallbackMappings: IdpGroupMapping[] = providerMappings;
+
+    if (fallbackMappings.length === 0) {
+      const discovered = await this.discoverGroups(idpConfig);
+      if (discovered.syncMode !== 'directory_api_live' || discovered.groups.length === 0) {
+        return {
+          syncMode: 'jit_claims_only',
+          groupsDiscovered: 0,
+          members: [],
+          allMappedGroupsSucceeded: false,
+          truncated: false,
+          warning: [adminGuidanceNote, discovered.warning].filter(Boolean).join(' '),
+          actionRequired: discovered.actionRequired ?? buildCloudIdentityActionRequired(saEmail),
+          serviceAccountEmail: saEmail,
+        };
+      }
+      fallbackMappings = discovered.groups.map((g, idx) => ({
+        mappingId: `discovered-user-sync-${idx + 1}`,
+        idpProvider: 'gcp_cloud_identity',
+        idpGroupId: g.resourceName || g.groupId,
+        idpGroupName: g.displayName || g.groupId,
+        orgId: '',
+        buId: '',
+        teamId: '',
+        assignedRole: 'developer',
+        priority: 100,
+      }));
+    }
+
+    const groupResult = await this.fetchGoogleCloudIdentityMemberships(
+      idpConfig,
+      fallbackMappings,
+      saEmail,
+    );
+    const combinedWarning = [adminGuidanceNote, groupResult.warning]
+      .filter((w): w is string => Boolean(w && w.trim().length > 0))
+      .join(' ');
+    return {
+      ...groupResult,
+      warning: combinedWarning || null,
     };
   }
 

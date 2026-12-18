@@ -393,6 +393,7 @@ export async function seedIfEmpty(
             : '948102938471-acme-agy-portal.apps.googleusercontent.com',
         gcpDomain: config.oidcGcpDomain || 'acme-fin.internal',
         unmappedUserPolicy: 'jit_default_team',
+        roleManagementMode: 'idp_group_mapped',
         syncIntervalMinutes: 15,
         autoOffboardEnabled: true,
         lastSyncAt: new Date(now.getTime() - 8 * 60_000).toISOString(),

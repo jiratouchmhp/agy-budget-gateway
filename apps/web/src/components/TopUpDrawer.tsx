@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { BudgetStatus, ScopeType, TopUpScopeType } from '@agy/shared';
-import { DollarSign, Flame, Layers, PlusCircle, ShieldCheck, Zap } from 'lucide-react';
+import {
+  getRoleCapabilities,
+  type BudgetStatus,
+  type ScopeType,
+  type TopUpScopeType,
+  type UserRole,
+} from '@agy/shared';
+import { DollarSign, Flame, Layers, Lock, PlusCircle, ShieldCheck, Zap } from 'lucide-react';
 import { applyEmergencyTopUp, createTopUp, getPortalMe } from '../api/client';
 import { cn } from '../utils/cn';
 import { formatCurrency, formatScopeLabel, formatSpendPrecise } from '../utils/format';
@@ -25,6 +31,7 @@ export interface TopUpDrawerTarget {
   scopeType: ScopeType;
   scopeId: string;
   scopeName: string;
+  targetUserRole?: UserRole;
   requesterUserId?: string;
   availableScopes?: TopUpScopeOption[];
   monthlySpendUsd?: number;
@@ -36,6 +43,9 @@ export interface TopUpDrawerTarget {
 
 interface TopUpDrawerProps {
   target: TopUpDrawerTarget | null;
+  userRole?: UserRole | null;
+  currentUserId?: string | null;
+  currentBuId?: string | null;
   onClose: () => void;
   onCompleted: () => void;
 }
@@ -54,8 +64,45 @@ const SCOPE_SELECTOR_META: Record<TopUpScopeType, { label: string; hint: string 
   bu: { label: 'My BU budget', hint: 'Business unit envelope' },
 };
 
-export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) {
+export function TopUpDrawer({
+  target,
+  userRole = null,
+  currentUserId = null,
+  currentBuId = null,
+  onClose,
+  onCompleted,
+}: TopUpDrawerProps) {
   const { pushToast } = useToast();
+  const roleCaps = userRole ? getRoleCapabilities(userRole) : null;
+  const isFinopsViewer = userRole === 'finops_viewer';
+  const isBuAdmin = userRole === 'bu_admin';
+
+  const sodBlockReason = useMemo<string | null>(() => {
+    if (!target) return null;
+    if (isFinopsViewer) {
+      return 'FinOps Viewers have read-only access and cannot submit or apply top-ups.';
+    }
+    if (target.mode === 'emergency') {
+      if (roleCaps && !roleCaps.canIssueEmergencyTopUp) {
+        return 'Your role cannot apply emergency overrides. Submit a top-up request for approval instead.';
+      }
+      if (isBuAdmin) {
+        if (target.scopeType === 'org' || target.scopeType === 'bu') {
+          return currentBuId && target.scopeType === 'bu' && target.scopeId === currentBuId
+            ? 'Segregation of duties: BU Admins cannot issue emergency top-ups to their own Business Unit.'
+            : 'Segregation of duties: BU Admins cannot issue emergency top-ups to Org or Business Unit scopes.';
+        }
+        if (
+          target.scopeType === 'user' &&
+          ((currentUserId && target.scopeId === currentUserId) ||
+            target.targetUserRole === 'org_admin')
+        ) {
+          return 'Segregation of duties: BU Admins cannot issue emergency top-ups to themselves or Org Admins.';
+        }
+      }
+    }
+    return null;
+  }, [target, isFinopsViewer, isBuAdmin, roleCaps, currentUserId, currentBuId]);
   const [selectedScopeType, setSelectedScopeType] = useState<TopUpScopeType>('user');
   const [fetchedScopes, setFetchedScopes] = useState<TopUpScopeOption[]>([]);
   const [amountUsd, setAmountUsd] = useState('150');
@@ -218,6 +265,10 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!target) return;
+    if (sodBlockReason) {
+      setError(sodBlockReason);
+      return;
+    }
     setError(null);
 
     const parsedAmt = Number(amountUsd);
@@ -300,25 +351,27 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
           >
             Cancel
           </button>
-          <button
-            type="submit"
-            form="topup-drawer-form"
-            id="topup-drawer-submit"
-            data-testid="topup-drawer-submit"
-            className="ledger-btn-primary"
-            disabled={saving}
-          >
-            {target?.mode === 'emergency' ? (
-              <Zap className="size-3.5" strokeWidth={2} />
-            ) : (
-              <PlusCircle className="size-3.5" strokeWidth={1.75} />
-            )}
-            {saving
-              ? 'Applying…'
-              : target?.mode === 'emergency'
-                ? 'Apply Emergency Top-Up Now'
-                : 'Submit Approval Request'}
-          </button>
+          {!isFinopsViewer ? (
+            <button
+              type="submit"
+              form="topup-drawer-form"
+              id="topup-drawer-submit"
+              data-testid="topup-drawer-submit"
+              className="ledger-btn-primary"
+              disabled={saving || Boolean(sodBlockReason)}
+            >
+              {target?.mode === 'emergency' ? (
+                <Zap className="size-3.5" strokeWidth={2} />
+              ) : (
+                <PlusCircle className="size-3.5" strokeWidth={1.75} />
+              )}
+              {saving
+                ? 'Applying…'
+                : target?.mode === 'emergency'
+                  ? 'Apply Emergency Top-Up Now'
+                  : 'Submit Approval Request'}
+            </button>
+          ) : null}
         </>
       }
     >
@@ -384,6 +437,17 @@ export function TopUpDrawer({ target, onClose, onCompleted }: TopUpDrawerProps) 
               </div>
             </PropertyGridRow>
           </div>
+
+          {sodBlockReason ? (
+            <div
+              role="alert"
+              data-testid="topup-drawer-sod-block"
+              className="flex items-start gap-2 rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-3.5 py-2.5 text-xs text-status-alert"
+            >
+              <Lock className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.8} />
+              <span>{sodBlockReason}</span>
+            </div>
+          ) : null}
 
           {error ? (
             <div

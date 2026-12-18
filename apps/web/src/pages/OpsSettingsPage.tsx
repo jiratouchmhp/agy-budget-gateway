@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import type {
-  ConcreteTelemetrySourceId,
-  DisplayCurrency,
-  ModelArmorMode,
-  OpsCapabilities,
-  OpsSettings,
-  TenantConfigExport,
-  TestTelemetrySourceResponse,
+import {
+  getRoleCapabilities,
+  type ConcreteTelemetrySourceId,
+  type DisplayCurrency,
+  type ModelArmorMode,
+  type OpsCapabilities,
+  type OpsSettings,
+  type TenantConfigExport,
+  type TestTelemetrySourceResponse,
+  type UserRole,
 } from '@agy/shared';
 import {
   AlertTriangle,
@@ -79,6 +81,7 @@ export interface EmbeddedWorkstationState {
 
 interface OpsSettingsPageProps {
   capabilities?: OpsCapabilities | null;
+  userRole?: UserRole | null;
   isOrgAdmin?: boolean;
   readOnly?: boolean;
   onboardingCompleted?: boolean;
@@ -111,8 +114,9 @@ function triggerJsonDownload(filename: string, payload: unknown) {
 
 export function OpsSettingsPage({
   capabilities,
+  userRole = null,
   isOrgAdmin = false,
-  readOnly = false,
+  readOnly: readOnlyProp = false,
   onboardingCompleted = true,
   opsSettings: externalSettings,
   activeSubTab = 'guardrails',
@@ -126,6 +130,14 @@ export function OpsSettingsPage({
   onRefreshCapabilities,
 }: OpsSettingsPageProps) {
   const { pushToast } = useToast();
+  const effectiveRole: UserRole | null =
+    userRole ?? (capabilities?.authMode === 'dev_open' ? 'org_admin' : null);
+  const roleCaps = effectiveRole ? getRoleCapabilities(effectiveRole) : null;
+  const readOnly =
+    readOnlyProp ||
+    (roleCaps !== null
+      ? !roleCaps.canManageSettingsAndGuardrails
+      : !isOrgAdmin && capabilities?.authMode !== 'dev_open');
   const isControlled = externalSettings !== undefined;
   const [internalSettings, setInternalSettings] = useState<OpsSettings | null>(null);
   const settings = isControlled ? externalSettings : internalSettings;
@@ -482,6 +494,7 @@ export function OpsSettingsPage({
   }
 
   async function handleTestWebhook(channel: 'slack' | 'teams') {
+    if (readOnly) return;
     const rawUrl = (channel === 'slack' ? slackWebhookUrl : teamsWebhookUrl).trim();
     if (!rawUrl) {
       pushToast({
@@ -543,6 +556,7 @@ export function OpsSettingsPage({
     src: ConcreteTelemetrySourceId,
     tableFqn?: string,
   ) {
+    if (readOnly) return;
     setTestingSource(src);
     try {
       const res = await testTelemetrySource({
@@ -1520,16 +1534,18 @@ export function OpsSettingsPage({
                       onChange={(e) => setSlackWebhookUrl(e.target.value)}
                       className="ledger-input font-mono-tabular"
                     />
-                    <button
-                      type="button"
-                      id="btn-test-slack-webhook"
-                      aria-label="Send test Slack webhook notification"
-                      disabled={readOnly || testingWebhook !== null || !slackWebhookUrl.trim()}
-                      onClick={() => void handleTestWebhook('slack')}
-                      className="ledger-btn-secondary shrink-0 px-3 text-xs"
-                    >
-                      {testingWebhook === 'slack' ? 'Sending…' : 'Send Test'}
-                    </button>
+                    {!readOnly ? (
+                      <button
+                        type="button"
+                        id="btn-test-slack-webhook"
+                        aria-label="Send test Slack webhook notification"
+                        disabled={testingWebhook !== null || !slackWebhookUrl.trim()}
+                        onClick={() => void handleTestWebhook('slack')}
+                        className="ledger-btn-secondary shrink-0 px-3 text-xs"
+                      >
+                        {testingWebhook === 'slack' ? 'Sending…' : 'Send Test'}
+                      </button>
+                    ) : null}
                   </div>
                   {webhookTestMsg.slack ? (
                     <p
@@ -1558,16 +1574,18 @@ export function OpsSettingsPage({
                       onChange={(e) => setTeamsWebhookUrl(e.target.value)}
                       className="ledger-input font-mono-tabular"
                     />
-                    <button
-                      type="button"
-                      id="btn-test-teams-webhook"
-                      aria-label="Send test Microsoft Teams webhook notification"
-                      disabled={readOnly || testingWebhook !== null || !teamsWebhookUrl.trim()}
-                      onClick={() => void handleTestWebhook('teams')}
-                      className="ledger-btn-secondary shrink-0 px-3 text-xs"
-                    >
-                      {testingWebhook === 'teams' ? 'Sending…' : 'Send Test'}
-                    </button>
+                    {!readOnly ? (
+                      <button
+                        type="button"
+                        id="btn-test-teams-webhook"
+                        aria-label="Send test Microsoft Teams webhook notification"
+                        disabled={testingWebhook !== null || !teamsWebhookUrl.trim()}
+                        onClick={() => void handleTestWebhook('teams')}
+                        className="ledger-btn-secondary shrink-0 px-3 text-xs"
+                      >
+                        {testingWebhook === 'teams' ? 'Sending…' : 'Send Test'}
+                      </button>
+                    ) : null}
                   </div>
                   {webhookTestMsg.teams ? (
                     <p
@@ -1750,24 +1768,26 @@ export function OpsSettingsPage({
                       </p>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={testingSource !== null}
-                      onClick={() => void handleTestTelemetrySource('custom_logs')}
-                      className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
-                    >
-                      {testingSource === 'custom_logs' ? 'Testing…' : 'Test Custom Logs'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={testingSource !== null}
-                      onClick={() => void handleTestTelemetrySource('litellm')}
-                      className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
-                    >
-                      {testingSource === 'litellm' ? 'Testing…' : 'Test LiteLLM'}
-                    </button>
-                  </div>
+                  {!readOnly ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={testingSource !== null}
+                        onClick={() => void handleTestTelemetrySource('custom_logs')}
+                        className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
+                      >
+                        {testingSource === 'custom_logs' ? 'Testing…' : 'Test Custom Logs'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={testingSource !== null}
+                        onClick={() => void handleTestTelemetrySource('litellm')}
+                        className="ledger-btn-secondary h-7 px-2.5 text-[11.5px]"
+                      >
+                        {testingSource === 'litellm' ? 'Testing…' : 'Test LiteLLM'}
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
 
                 {(['custom_logs', 'litellm', 'antigravity_direct'] as const).some(
@@ -1809,19 +1829,21 @@ export function OpsSettingsPage({
                         onChange={(e) => setBqAgyVertexDirectTable(e.target.value)}
                         className="ledger-input font-mono-tabular"
                       />
-                      <button
-                        type="button"
-                        disabled={testingSource !== null || !bqAgyVertexDirectTable.trim()}
-                        onClick={() =>
-                          void handleTestTelemetrySource(
-                            'antigravity_direct',
-                            bqAgyVertexDirectTable,
-                          )
-                        }
-                        className="ledger-btn-secondary shrink-0 px-3 text-xs"
-                      >
-                        {testingSource === 'antigravity_direct' ? 'Testing…' : 'Test'}
-                      </button>
+                      {!readOnly ? (
+                        <button
+                          type="button"
+                          disabled={testingSource !== null || !bqAgyVertexDirectTable.trim()}
+                          onClick={() =>
+                            void handleTestTelemetrySource(
+                              'antigravity_direct',
+                              bqAgyVertexDirectTable,
+                            )
+                          }
+                          className="ledger-btn-secondary shrink-0 px-3 text-xs"
+                        >
+                          {testingSource === 'antigravity_direct' ? 'Testing…' : 'Test'}
+                        </button>
+                      ) : null}
                     </div>
                     <p className="ledger-hint">
                       Captures exact 4-way token usageMetadata for direct Cloud Identity / WIF
@@ -1844,19 +1866,21 @@ export function OpsSettingsPage({
                         onChange={(e) => setBqAgyVertexAuditTable(e.target.value)}
                         className="ledger-input font-mono-tabular"
                       />
-                      <button
-                        type="button"
-                        disabled={testingSource !== null || !bqAgyVertexAuditTable.trim()}
-                        onClick={() =>
-                          void handleTestTelemetrySource(
-                            'antigravity_direct',
-                            bqAgyVertexAuditTable,
-                          )
-                        }
-                        className="ledger-btn-secondary shrink-0 px-3 text-xs"
-                      >
-                        Test
-                      </button>
+                      {!readOnly ? (
+                        <button
+                          type="button"
+                          disabled={testingSource !== null || !bqAgyVertexAuditTable.trim()}
+                          onClick={() =>
+                            void handleTestTelemetrySource(
+                              'antigravity_direct',
+                              bqAgyVertexAuditTable,
+                            )
+                          }
+                          className="ledger-btn-secondary shrink-0 px-3 text-xs"
+                        >
+                          Test
+                        </button>
+                      ) : null}
                     </div>
                     <p className="ledger-hint">
                       Reads aiplatform.googleapis.com audit logs to attribute Cloud Identity &amp;

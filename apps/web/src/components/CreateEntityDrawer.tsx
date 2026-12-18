@@ -1,18 +1,26 @@
 import { useEffect, useMemo, useState } from 'react';
-import type {
-  BusinessUnitNode,
-  IdpProvider,
-  OrgNode,
-  TeamNode,
-  UserNode,
-  UserRole,
-  UserStatus,
+import {
+  ROLE_DESCRIPTIONS,
+  type BusinessUnitNode,
+  type IdpProvider,
+  type OpsCapabilities,
+  type OrgNode,
+  type TeamNode,
+  type UserNode,
+  type UserRole,
+  type UserStatus,
 } from '@agy/shared';
 import {
   Building2,
+  Check,
+  Copy,
   DollarSign,
+  Eye,
+  EyeOff,
   Flame,
+  KeyRound,
   Layers,
+  RefreshCw,
   Save,
   ShieldCheck,
   UserPlus,
@@ -22,6 +30,7 @@ import {
   createBusinessUnit,
   createTeam,
   createUser,
+  setUserPassword,
   updateBusinessUnit,
   updateTeam,
   updateUser,
@@ -45,19 +54,61 @@ interface CreateEntityDrawerProps {
   state: EntityDrawerState;
   organizations: OrgNode[];
   actorRole?: UserRole | null;
+  capabilities?: OpsCapabilities | null;
+  isOrgAdmin?: boolean;
   onClose: () => void;
   onSaved: () => void;
+}
+
+const UPPER_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const LOWER_CHARS = 'abcdefghijkmnopqrstuvwxyz';
+const DIGIT_CHARS = '23456789';
+const SYMBOL_CHARS = '!@#$%^&*-_=+';
+const ALL_PASSWORD_CHARS = `${UPPER_CHARS}${LOWER_CHARS}${DIGIT_CHARS}${SYMBOL_CHARS}`;
+
+function generateStrongPassword(length = 16): string {
+  const targetLen = Math.max(12, length);
+  const bytes = new Uint32Array(targetLen * 2);
+  window.crypto.getRandomValues(bytes);
+  const chars: string[] = [
+    UPPER_CHARS[bytes[0] % UPPER_CHARS.length],
+    LOWER_CHARS[bytes[1] % LOWER_CHARS.length],
+    DIGIT_CHARS[bytes[2] % DIGIT_CHARS.length],
+    SYMBOL_CHARS[bytes[3] % SYMBOL_CHARS.length],
+  ];
+  for (let i = chars.length; i < targetLen; i += 1) {
+    chars.push(ALL_PASSWORD_CHARS[bytes[i] % ALL_PASSWORD_CHARS.length]);
+  }
+  // Fisher-Yates shuffle using CSPRNG
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = bytes[targetLen + i] % (i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
+}
+
+function isLocalIdpProvider(provider: IdpProvider | undefined): boolean {
+  return provider === 'standalone_local' || provider === 'self_serve';
 }
 
 export function CreateEntityDrawer({
   state,
   organizations,
   actorRole = null,
+  capabilities = null,
+  isOrgAdmin,
   onClose,
   onSaved,
 }: CreateEntityDrawerProps) {
   const { pushToast } = useToast();
-  const isBuAdminOnly = actorRole === 'bu_admin';
+  const canAssignOrgAdmin =
+    actorRole === 'bu_admin'
+      ? false
+      : isOrgAdmin !== undefined
+        ? isOrgAdmin
+        : !actorRole || actorRole === 'org_admin';
 
   // Shared fields
   const [orgId, setOrgId] = useState('');
@@ -70,7 +121,20 @@ export function CreateEntityDrawer({
   const [role, setRole] = useState<UserRole>('developer');
   const [status, setStatus] = useState<UserStatus>('active');
   const [entityStatus, setEntityStatus] = useState<'active' | 'inactive'>('active');
-  const [idpProvider, setIdpProvider] = useState<IdpProvider>('gcp_cloud_identity');
+  const [idpProvider, setIdpProvider] = useState<IdpProvider>('standalone_local');
+  const [initialPassword, setInitialPassword] = useState('');
+  const [showInitialPassword, setShowInitialPassword] = useState(false);
+  const [copiedInitialPassword, setCopiedInitialPassword] = useState(false);
+
+  // Edit-user local password reset state
+  const [resetPanelOpen, setResetPanelOpen] = useState(false);
+  const [resetPassword, setResetPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [copiedResetPassword, setCopiedResetPassword] = useState(false);
+  const [savingPassword, setSavingPassword] = useState(false);
+  const [resetPasswordError, setResetPasswordError] = useState<string | null>(null);
+  const [userHasLocalPassword, setUserHasLocalPassword] = useState(false);
+
   const [monthlyUsdLimit, setMonthlyUsdLimit] = useState('');
   const [dailyUsdLimit, setDailyUsdLimit] = useState('');
   const [expiresAtDate, setExpiresAtDate] = useState('');
@@ -95,6 +159,15 @@ export function CreateEntityDrawer({
     setCostCenter('');
     setDailyUsdLimit('');
     setExpiresAtDate('');
+    setInitialPassword('');
+    setShowInitialPassword(false);
+    setCopiedInitialPassword(false);
+    setResetPanelOpen(false);
+    setResetPassword('');
+    setShowResetPassword(false);
+    setCopiedResetPassword(false);
+    setResetPasswordError(null);
+    setUserHasLocalPassword(false);
 
     if (state.kind === 'bu') {
       setOrgId(state.defaultOrgId || organizations[0]?.orgId || '');
@@ -139,7 +212,11 @@ export function CreateEntityDrawer({
       setEmail('');
       setRole('developer');
       setStatus('active');
-      setIdpProvider('gcp_cloud_identity');
+      const defaultProvider: IdpProvider =
+        !capabilities?.activeIdpProvider || isLocalIdpProvider(capabilities.activeIdpProvider)
+          ? 'standalone_local'
+          : capabilities.activeIdpProvider;
+      setIdpProvider(defaultProvider);
       setMonthlyUsdLimit('250');
       setDailyUsdLimit('35');
     } else if (state.kind === 'edit-user') {
@@ -150,8 +227,10 @@ export function CreateEntityDrawer({
       setEmail(state.user.email);
       setRole(state.user.role);
       setStatus(state.user.userStatus);
+      setIdpProvider(state.user.idpProvider);
+      setUserHasLocalPassword(Boolean(state.user.hasLocalPassword));
     }
-  }, [state, organizations]);
+  }, [state, organizations, capabilities?.activeIdpProvider]);
 
   // Keep teamId valid when switching BU
   useEffect(() => {
@@ -221,6 +300,12 @@ export function CreateEntityDrawer({
           title: `Team "${name.trim()}" updated`,
         });
       } else if (state.kind === 'user') {
+        const trimmedPassword = initialPassword.trim();
+        if (isLocalIdpProvider(idpProvider) && trimmedPassword.length > 0 && trimmedPassword.length < 10) {
+          setError('Initial password must be at least 10 characters.');
+          setSaving(false);
+          return;
+        }
         await createUser({
           orgId,
           buId,
@@ -230,13 +315,17 @@ export function CreateEntityDrawer({
           role,
           status,
           idpProvider,
+          ...(isLocalIdpProvider(idpProvider) && trimmedPassword ? { password: trimmedPassword } : {}),
           monthlyUsdLimit: monthlyUsdLimit ? Number(monthlyUsdLimit) : undefined,
           dailyUsdLimit: dailyUsdLimit.trim() !== '' ? Number(dailyUsdLimit) : null,
         });
         pushToast({
           variant: 'success',
           title: `Provisioned ${name.trim()}`,
-          description: 'User account and budget ceilings are immediately active.',
+          description:
+            isLocalIdpProvider(idpProvider) && trimmedPassword
+              ? 'Local account, initial password, and budget ceilings are active.'
+              : 'User account and budget ceilings are immediately active.',
         });
       } else if (state.kind === 'edit-user') {
         await updateUser(state.user.userId, {
@@ -261,6 +350,53 @@ export function CreateEntityDrawer({
     }
   }
 
+  async function handleSaveResetPassword() {
+    if (state?.kind !== 'edit-user') return;
+    const trimmed = resetPassword.trim();
+    if (trimmed.length < 10) {
+      setResetPasswordError('Password must be at least 10 characters.');
+      return;
+    }
+    setResetPasswordError(null);
+    setSavingPassword(true);
+    try {
+      await setUserPassword(state.user.userId, trimmed);
+      setUserHasLocalPassword(true);
+      setResetPassword('');
+      setResetPanelOpen(false);
+      pushToast({
+        variant: 'success',
+        title: `Password updated for ${state.user.displayName}`,
+        description: 'New local sign-in password is active immediately.',
+      });
+      onSaved();
+    } catch (err) {
+      setResetPasswordError(err instanceof Error ? err.message : 'Failed to update password');
+    } finally {
+      setSavingPassword(false);
+    }
+  }
+
+  async function copyToClipboard(text: string, target: 'initial' | 'reset') {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      if (target === 'initial') {
+        setCopiedInitialPassword(true);
+        window.setTimeout(() => setCopiedInitialPassword(false), 1800);
+      } else {
+        setCopiedResetPassword(true);
+        window.setTimeout(() => setCopiedResetPassword(false), 1800);
+      }
+    } catch {
+      pushToast({
+        variant: 'warning',
+        title: 'Clipboard unavailable',
+        description: 'Copy the password manually from the input field.',
+      });
+    }
+  }
+
   const titleMap = {
     bu: 'New Business Unit',
     'edit-bu': 'Edit Business Unit',
@@ -282,9 +418,12 @@ export function CreateEntityDrawer({
   const isEditMode =
     state?.kind === 'edit-bu' || state?.kind === 'edit-team' || state?.kind === 'edit-user';
   const isEditingIdpManagedUser =
+    state?.kind === 'edit-user' && !isLocalIdpProvider(state.user.idpProvider);
+  const isRoleIdpManaged =
+    isEditingIdpManagedUser && capabilities?.roleManagementMode !== 'platform_managed';
+  const canResetLocalPassword =
     state?.kind === 'edit-user' &&
-    state.user.idpProvider !== 'standalone_local' &&
-    state.user.idpProvider !== 'self_serve';
+    (isLocalIdpProvider(state.user.idpProvider) || userHasLocalPassword);
 
   const summaryScopeBadge =
     state?.kind === 'bu' || state?.kind === 'edit-bu'
@@ -715,66 +854,281 @@ export function CreateEntityDrawer({
             ) : null}
 
             {state.kind === 'user' || state.kind === 'edit-user' ? (
-              <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <label htmlFor="entity-role" className="ledger-label">
-                      Role
-                    </label>
-                    {isEditingIdpManagedUser ? (
-                      <span className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
-                        IdP-managed
-                      </span>
-                    ) : null}
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="entity-role" className="ledger-label">
+                        Role
+                      </label>
+                      {isRoleIdpManaged ? (
+                        <span className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
+                          IdP-managed
+                        </span>
+                      ) : null}
+                    </div>
+                    <select
+                      id="entity-role"
+                      data-testid="entity-role-select"
+                      value={role}
+                      onChange={(e) => setRole(e.target.value as UserRole)}
+                      className="ledger-input"
+                    >
+                      <option value="developer">Developer</option>
+                      <option value="team_manager">Team Manager</option>
+                      <option value="bu_admin">BU Admin</option>
+                      {canAssignOrgAdmin ? <option value="org_admin">Org Admin</option> : null}
+                      <option value="finops_viewer">FinOps Viewer</option>
+                    </select>
                   </div>
-                  <select
-                    id="entity-role"
-                    value={role}
-                    onChange={(e) => setRole(e.target.value as UserRole)}
-                    className="ledger-input"
-                  >
-                    <option value="developer">Developer</option>
-                    <option value="team_manager">Team Manager</option>
-                    <option value="bu_admin">BU Admin</option>
-                    {!isBuAdminOnly ? <option value="org_admin">Org Admin</option> : null}
-                    <option value="finops_viewer">FinOps Viewer</option>
-                  </select>
+
+                  {state.kind === 'user' ? (
+                    <div>
+                      <label htmlFor="entity-idp" className="ledger-label">
+                        Identity Provider
+                      </label>
+                      <select
+                        id="entity-idp"
+                        data-testid="entity-idp-select"
+                        value={idpProvider}
+                        onChange={(e) => setIdpProvider(e.target.value as IdpProvider)}
+                        className="ledger-input"
+                      >
+                        <option value="standalone_local">Standalone Local (No IdP)</option>
+                        <option value="gcp_cloud_identity">Google Cloud Identity</option>
+                        <option value="entra_id">Microsoft Entra ID</option>
+                        <option value="generic_oidc">Generic OIDC SSO</option>
+                      </select>
+                    </div>
+                  ) : (
+                    <div>
+                      <label htmlFor="entity-status" className="ledger-label">
+                        Account Status
+                      </label>
+                      <select
+                        id="entity-status"
+                        value={status}
+                        onChange={(e) => setStatus(e.target.value as UserStatus)}
+                        className="ledger-input"
+                      >
+                        <option value="active">Active</option>
+                        <option value="suspended">Suspended</option>
+                        <option value="offboarded">Offboarded</option>
+                      </select>
+                    </div>
+                  )}
                 </div>
 
-                {state.kind === 'user' ? (
-                  <div>
-                    <label htmlFor="entity-idp" className="ledger-label">
-                      Identity Provider
-                    </label>
-                    <select
-                      id="entity-idp"
-                      value={idpProvider}
-                      onChange={(e) => setIdpProvider(e.target.value as IdpProvider)}
-                      className="ledger-input"
-                    >
-                      <option value="gcp_cloud_identity">Google Cloud Identity</option>
-                      <option value="entra_id">Microsoft Entra ID</option>
-                      <option value="generic_oidc">Generic OIDC SSO</option>
-                      <option value="standalone_local">Standalone Local (No IdP)</option>
-                    </select>
+                <p
+                  data-testid="entity-role-description"
+                  className="rounded-lg border border-line bg-paper/60 px-3 py-2 text-[11.5px] leading-relaxed text-mid"
+                >
+                  {ROLE_DESCRIPTIONS[role]}
+                </p>
+
+                {/* Initial Local Password (Create mode for standalone_local / self_serve) */}
+                {state.kind === 'user' && isLocalIdpProvider(idpProvider) ? (
+                  <div
+                    data-testid="entity-initial-password-section"
+                    className="space-y-2 rounded-xl border border-line bg-paper/60 p-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor="entity-initial-password"
+                        className="flex items-center gap-1.5 text-xs font-medium text-ink"
+                      >
+                        <KeyRound className="size-3.5 text-plot" strokeWidth={1.75} />
+                        Initial Password
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          id="btn-generate-initial-password"
+                          data-testid="btn-generate-initial-password"
+                          onClick={() => {
+                            const pwd = generateStrongPassword(16);
+                            setInitialPassword(pwd);
+                            setShowInitialPassword(true);
+                            setCopiedInitialPassword(false);
+                          }}
+                          className="ledger-btn-secondary h-7 px-2 text-[11px]"
+                        >
+                          <RefreshCw className="size-3" strokeWidth={1.8} />
+                          Generate
+                        </button>
+                        <button
+                          type="button"
+                          id="btn-copy-initial-password"
+                          data-testid="btn-copy-initial-password"
+                          disabled={!initialPassword}
+                          onClick={() => void copyToClipboard(initialPassword, 'initial')}
+                          className="ledger-btn-secondary h-7 px-2 text-[11px] disabled:opacity-45"
+                        >
+                          {copiedInitialPassword ? (
+                            <Check className="size-3 text-positive" strokeWidth={2} />
+                          ) : (
+                            <Copy className="size-3" strokeWidth={1.8} />
+                          )}
+                          {copiedInitialPassword ? 'Copied' : 'Copy'}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="relative">
+                      <input
+                        id="entity-initial-password"
+                        data-testid="entity-initial-password-input"
+                        type={showInitialPassword ? 'text' : 'password'}
+                        minLength={initialPassword ? 10 : undefined}
+                        autoComplete="new-password"
+                        placeholder="Minimum 10 characters (optional)"
+                        value={initialPassword}
+                        onChange={(e) => setInitialPassword(e.target.value)}
+                        className="ledger-input pr-9 font-mono-tabular text-xs"
+                      />
+                      <button
+                        type="button"
+                        aria-label={showInitialPassword ? 'Hide password' : 'Show password'}
+                        onClick={() => setShowInitialPassword((v) => !v)}
+                        className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted transition-colors hover:text-ink"
+                      >
+                        {showInitialPassword ? (
+                          <EyeOff className="size-3.5" strokeWidth={1.8} />
+                        ) : (
+                          <Eye className="size-3.5" strokeWidth={1.8} />
+                        )}
+                      </button>
+                    </div>
+                    <p className="ledger-hint">
+                      Set an initial local sign-in password (10+ characters) so this user can sign
+                      in immediately without an external IdP.
+                    </p>
                   </div>
-                ) : (
-                  <div>
-                    <label htmlFor="entity-status" className="ledger-label">
-                      Account Status
-                    </label>
-                    <select
-                      id="entity-status"
-                      value={status}
-                      onChange={(e) => setStatus(e.target.value as UserStatus)}
-                      className="ledger-input"
-                    >
-                      <option value="active">Active</option>
-                      <option value="suspended">Suspended</option>
-                      <option value="offboarded">Offboarded</option>
-                    </select>
+                ) : null}
+
+                {/* Reset Local Password (Edit mode for local users or users with local password) */}
+                {canResetLocalPassword ? (
+                  <div
+                    data-testid="entity-reset-password-section"
+                    className="space-y-3 rounded-xl border border-line bg-paper/60 p-3.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <KeyRound className="size-3.5 text-plot" strokeWidth={1.75} />
+                        <span className="text-xs font-semibold text-ink">Local Password</span>
+                        <StatusTag
+                          label={userHasLocalPassword ? 'Password set' : 'No password'}
+                          tone={userHasLocalPassword ? 'healthy' : 'neutral'}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        id="btn-toggle-reset-password"
+                        data-testid="btn-toggle-reset-password"
+                        onClick={() => {
+                          setResetPanelOpen((v) => !v);
+                          setResetPasswordError(null);
+                        }}
+                        className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
+                      >
+                        {resetPanelOpen ? 'Close' : 'Reset Local Password'}
+                      </button>
+                    </div>
+
+                    {resetPanelOpen ? (
+                      <div className="space-y-2.5 border-t border-line pt-3">
+                        {resetPasswordError ? (
+                          <p
+                            role="alert"
+                            className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-2.5 py-1.5 text-[11.5px] text-status-blocked"
+                          >
+                            {resetPasswordError}
+                          </p>
+                        ) : null}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label htmlFor="entity-reset-password" className="text-xs font-medium text-mid">
+                            New Password (min 10 characters)
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              id="btn-generate-reset-password"
+                              data-testid="btn-generate-reset-password"
+                              onClick={() => {
+                                const pwd = generateStrongPassword(16);
+                                setResetPassword(pwd);
+                                setShowResetPassword(true);
+                                setCopiedResetPassword(false);
+                                setResetPasswordError(null);
+                              }}
+                              className="ledger-btn-secondary h-7 px-2 text-[11px]"
+                            >
+                              <RefreshCw className="size-3" strokeWidth={1.8} />
+                              Generate
+                            </button>
+                            <button
+                              type="button"
+                              id="btn-copy-reset-password"
+                              data-testid="btn-copy-reset-password"
+                              disabled={!resetPassword}
+                              onClick={() => void copyToClipboard(resetPassword, 'reset')}
+                              className="ledger-btn-secondary h-7 px-2 text-[11px] disabled:opacity-45"
+                            >
+                              {copiedResetPassword ? (
+                                <Check className="size-3 text-positive" strokeWidth={2} />
+                              ) : (
+                                <Copy className="size-3" strokeWidth={1.8} />
+                              )}
+                              {copiedResetPassword ? 'Copied' : 'Copy'}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="relative">
+                          <input
+                            id="entity-reset-password"
+                            data-testid="entity-reset-password-input"
+                            type={showResetPassword ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            placeholder="Enter or generate a 10+ character password"
+                            value={resetPassword}
+                            onChange={(e) => {
+                              setResetPassword(e.target.value);
+                              setResetPasswordError(null);
+                            }}
+                            className="ledger-input pr-9 font-mono-tabular text-xs"
+                          />
+                          <button
+                            type="button"
+                            aria-label={showResetPassword ? 'Hide new password' : 'Show new password'}
+                            onClick={() => setShowResetPassword((v) => !v)}
+                            className="absolute top-1/2 right-2.5 -translate-y-1/2 text-muted transition-colors hover:text-ink"
+                          >
+                            {showResetPassword ? (
+                              <EyeOff className="size-3.5" strokeWidth={1.8} />
+                            ) : (
+                              <Eye className="size-3.5" strokeWidth={1.8} />
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-end">
+                          <button
+                            type="button"
+                            id="btn-save-reset-password"
+                            data-testid="btn-save-reset-password"
+                            disabled={savingPassword || resetPassword.trim().length < 10}
+                            onClick={() => void handleSaveResetPassword()}
+                            className="ledger-btn-primary h-8 px-3 text-xs disabled:opacity-50"
+                          >
+                            <KeyRound className="size-3.5" strokeWidth={1.8} />
+                            {savingPassword ? 'Saving…' : 'Save New Password'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
-                )}
+                ) : null}
               </div>
             ) : null}
           </section>

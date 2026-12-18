@@ -487,17 +487,30 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
     if (!input) return;
 
     const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+      return reply.code(403).send({
+        error: 'Only organization or business unit administrators can apply emergency top-ups',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
     if (authUser && authUser.role === 'bu_admin') {
       if (input.scopeType === 'org') {
         return reply.code(403).send({
           error: 'BU admins cannot apply emergency top-ups at the organization level',
-          code: 'FORBIDDEN_BU_SCOPE',
+          code: 'BU_SCOPE_FORBIDDEN',
         });
       }
-      if (input.scopeType === 'bu' && input.scopeId !== authUser.buId) {
+      if (input.scopeType === 'bu') {
+        if (input.scopeId === authUser.buId) {
+          return reply.code(403).send({
+            error:
+              'Segregation of duties violation: BU admins cannot apply emergency top-ups to their own business unit envelope. Escalate to an organization administrator.',
+            code: 'SELF_CAP_EDIT_FORBIDDEN',
+          });
+        }
         return reply.code(403).send({
-          error: 'BU admins can only apply emergency top-ups to their own business unit',
-          code: 'FORBIDDEN_BU_SCOPE',
+          error: 'BU admins cannot apply emergency top-ups to another business unit',
+          code: 'BU_SCOPE_FORBIDDEN',
         });
       }
       if (input.scopeType === 'team') {
@@ -505,16 +518,29 @@ export function registerTopUpRoutes(app: FastifyInstance, services: AppServices)
         if (!targetTeam || targetTeam.buId !== authUser.buId) {
           return reply.code(403).send({
             error: 'BU admins can only apply emergency top-ups to teams in their own business unit',
-            code: 'FORBIDDEN_BU_SCOPE',
+            code: 'BU_SCOPE_FORBIDDEN',
           });
         }
       }
       if (input.scopeType === 'user') {
+        if (input.scopeId === authUser.userId) {
+          return reply.code(403).send({
+            error:
+              'Segregation of duties violation: BU admins cannot apply emergency top-ups to their own personal account.',
+            code: 'SELF_CAP_EDIT_FORBIDDEN',
+          });
+        }
         const targetUser = await services.repo.getUser(input.scopeId);
         if (!targetUser || targetUser.buId !== authUser.buId) {
           return reply.code(403).send({
             error: 'BU admins can only apply emergency top-ups to users in their own business unit',
-            code: 'FORBIDDEN_BU_SCOPE',
+            code: 'BU_SCOPE_FORBIDDEN',
+          });
+        }
+        if (targetUser.role === 'org_admin') {
+          return reply.code(403).send({
+            error: 'BU admins cannot apply emergency top-ups to organization administrators',
+            code: 'FORBIDDEN_ROLE',
           });
         }
       }

@@ -8,6 +8,7 @@ import type {
   IdpGroupMapping,
   IdpLiveTestResponse,
   IdpProvider,
+  IdpRoleManagementMode,
   IdpSourceConfig,
   IdpStatusSummary,
   IdpSyncPlannedAction,
@@ -23,20 +24,29 @@ import type {
 } from '@agy/shared';
 import {
   AlertTriangle,
+  ArrowRight,
   ArrowUpRight,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  Clock,
   KeyRound,
   Link2,
+  Lock,
   Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldCheck,
   ShieldOff,
+  SlidersHorizontal,
   Trash2,
+  Users,
 } from 'lucide-react';
 import {
   createIdpMapping,
+  createIdpSource,
   deleteIdpMapping,
   deleteIdpSource,
   discoverIdentityGroups,
@@ -52,6 +62,7 @@ import {
   runIdpSync,
   syncIdpSource,
   testIdpConnection,
+  updateIdpConfig,
   updateIdpMapping,
   updateIdpSource,
   updateMultiIdpPolicies,
@@ -192,6 +203,37 @@ export function IdentityPage({
   const [savingPolicies, setSavingPolicies] = useState(false);
   const [policiesError, setPoliciesError] = useState<string | null>(null);
 
+  // Role & Lifecycle Management Mode + Auto-Sync / Auth Transition state
+  const [savingRoleMode, setSavingRoleMode] = useState(false);
+  const [syncIntervalInput, setSyncIntervalInput] = useState('15');
+  const [autoOffboardInput, setAutoOffboardInput] = useState(true);
+  const [savingAutoSync, setSavingAutoSync] = useState(false);
+  const [confirmRetireLocalOpen, setConfirmRetireLocalOpen] = useState(false);
+  const [updatingAuthTransition, setUpdatingAuthTransition] = useState(false);
+
+  // Quick Add / Edit IdP Source Drawer (unblocked in local_pilot/self_serve + roleManagementMode)
+  const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
+  const [editingSource, setEditingSource] = useState<IdpSourceConfig | null>(null);
+  const [srcName, setSrcName] = useState('');
+  const [srcProvider, setSrcProvider] = useState<IdpProvider>('entra_id');
+  const [srcRoleMode, setSrcRoleMode] = useState<IdpRoleManagementMode>('platform_managed');
+  const [srcIsPrimary, setSrcIsPrimary] = useState(true);
+  const [srcPriority, setSrcPriority] = useState('10');
+  const [srcAllowedDomains, setSrcAllowedDomains] = useState('');
+  const [srcEntraTenantId, setSrcEntraTenantId] = useState('');
+  const [srcEntraClientId, setSrcEntraClientId] = useState('');
+  const [srcEntraIssuerUrl, setSrcEntraIssuerUrl] = useState('');
+  const [srcGcpDomain, setSrcGcpDomain] = useState('');
+  const [srcGcpCustomerId, setSrcGcpCustomerId] = useState('');
+  const [srcGcpClientId, setSrcGcpClientId] = useState('');
+  const [srcOidcIssuerUrl, setSrcOidcIssuerUrl] = useState('');
+  const [srcOidcClientId, setSrcOidcClientId] = useState('');
+  const [srcOidcGroupsClaim, setSrcOidcGroupsClaim] = useState('groups');
+  const [srcSyncInterval, setSrcSyncInterval] = useState('15');
+  const [srcAutoOffboard, setSrcAutoOffboard] = useState(true);
+  const [savingSourceDrawer, setSavingSourceDrawer] = useState(false);
+  const [sourceDrawerError, setSourceDrawerError] = useState<string | null>(null);
+
   // Sub-tab 1: Group Mappings, Discovery & Dry-Run Sync state
   const [mappingSourceFilter, setMappingSourceFilter] = useState<string>('all');
   const [discovering, setDiscovering] = useState(false);
@@ -281,6 +323,19 @@ export function IdentityPage({
         setMappings(maps);
         setHierarchy(h);
         setPartners(partnerList);
+        setSyncIntervalInput(
+          String(
+            statusRes.syncIntervalMinutes ??
+              statusRes.directorySync.syncIntervalMinutes ??
+              cfg.syncIntervalMinutes ??
+              15,
+          ),
+        );
+        setAutoOffboardInput(
+          statusRes.autoOffboardEnabled ??
+            statusRes.directorySync.autoOffboardEnabled ??
+            cfg.autoOffboardEnabled,
+        );
         onIdpStatusChange?.(statusRes);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load Identity & Access settings');
@@ -565,6 +620,304 @@ export function IdentityPage({
     }
   }
 
+  // Role & Lifecycle Management Mode + Auto-Sync / Auth Transition Handlers
+  const activeRoleManagementMode: IdpRoleManagementMode =
+    status?.roleManagementMode ??
+    config?.roleManagementMode ??
+    primarySource?.roleManagementMode ??
+    'platform_managed';
+
+  async function handleChangeRoleManagementMode(nextMode: IdpRoleManagementMode) {
+    if (!canManageIdentity || savingRoleMode || nextMode === activeRoleManagementMode) return;
+    setSavingRoleMode(true);
+    try {
+      await updateIdpConfig({ roleManagementMode: nextMode });
+      if (primarySource) {
+        await updateIdpSource(primarySource.sourceId, { roleManagementMode: nextMode }).catch(
+          () => {},
+        );
+      }
+      pushToast({
+        variant: 'success',
+        title:
+          nextMode === 'platform_managed'
+            ? 'Switched to Platform-Managed Roles'
+            : 'Switched to IdP Group-Mapped Roles',
+        description:
+          nextMode === 'platform_managed'
+            ? 'IdP now syncs user directory & automatic offboarding while admins manage roles in this platform.'
+            : 'IdP security group mapping rules now govern role and team assignment on sync and login.',
+      });
+      await loadData(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Failed to update role management mode',
+        description: err instanceof Error ? err.message : 'Unable to save role management mode',
+      });
+    } finally {
+      setSavingRoleMode(false);
+    }
+  }
+
+  async function handleSaveAutoSyncSettings(
+    nextIntervalRaw?: string,
+    nextAutoOffboard?: boolean,
+  ) {
+    if (!canManageIdentity || savingAutoSync) return;
+    const intervalVal = Math.max(
+      5,
+      Math.min(1440, Math.round(Number(nextIntervalRaw ?? syncIntervalInput) || 15)),
+    );
+    const offboardVal = nextAutoOffboard ?? autoOffboardInput;
+    setSavingAutoSync(true);
+    try {
+      await updateIdpConfig({
+        syncIntervalMinutes: intervalVal,
+        autoOffboardEnabled: offboardVal,
+      });
+      if (primarySource) {
+        await updateIdpSource(primarySource.sourceId, {
+          syncIntervalMinutes: intervalVal,
+          autoOffboardEnabled: offboardVal,
+        }).catch(() => {});
+      }
+      setSyncIntervalInput(String(intervalVal));
+      setAutoOffboardInput(offboardVal);
+      pushToast({
+        variant: 'success',
+        title: 'Automatic sync & offboarding updated',
+        description: `Directory sync every ${intervalVal}m · Automatic offboarding ${offboardVal ? 'enabled' : 'paused'}.`,
+      });
+      await loadData(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Failed to update sync schedule',
+        description: err instanceof Error ? err.message : 'Unable to save auto-sync settings',
+      });
+    } finally {
+      setSavingAutoSync(false);
+    }
+  }
+
+  async function handleUpdateBootstrapRetired(retire: boolean) {
+    if (!canManageIdentity || updatingAuthTransition) return;
+    setUpdatingAuthTransition(true);
+    try {
+      await updateIdpConfig({ bootstrapAdminRetired: retire });
+      setConfirmRetireLocalOpen(false);
+      pushToast({
+        variant: 'success',
+        title: retire ? 'Local password login retired (IdP-Enforced)' : 'Hybrid login re-enabled',
+        description: retire
+          ? 'Sign-in now requires enterprise SSO exclusively.'
+          : 'Both SSO and local password authentication are active during transition.',
+      });
+      await loadData(true);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: retire ? 'Unable to retire local password' : 'Unable to re-enable hybrid mode',
+        description: err instanceof Error ? err.message : 'Auth transition update failed',
+      });
+    } finally {
+      setUpdatingAuthTransition(false);
+    }
+  }
+
+  function openSourceConfigDrawer(source?: IdpSourceConfig) {
+    if (!canManageIdentity) return;
+    setSourceDrawerError(null);
+    if (source) {
+      setEditingSource(source);
+      setSrcName(source.name);
+      setSrcProvider(
+        isStandaloneProvider(source.provider) ? 'standalone_local' : source.provider,
+      );
+      setSrcRoleMode(source.roleManagementMode ?? activeRoleManagementMode);
+      setSrcIsPrimary(source.isPrimary);
+      setSrcPriority(String(source.priority));
+      setSrcAllowedDomains((source.allowedDomains ?? []).join(', '));
+      setSrcEntraTenantId(source.entraTenantId ?? '');
+      setSrcEntraClientId(source.entraClientId ?? '');
+      setSrcEntraIssuerUrl(source.entraIssuerUrl ?? '');
+      setSrcGcpDomain(source.gcpDomain ?? '');
+      setSrcGcpCustomerId(source.gcpCustomerId ?? '');
+      setSrcGcpClientId(source.gcpClientId ?? '');
+      setSrcOidcIssuerUrl(source.oidcIssuerUrl ?? '');
+      setSrcOidcClientId(source.oidcClientId ?? '');
+      setSrcOidcGroupsClaim(source.oidcGroupsClaim || 'groups');
+      setSrcSyncInterval(String(source.syncIntervalMinutes ?? 15));
+      setSrcAutoOffboard(Boolean(source.autoOffboardEnabled));
+    } else {
+      const onlyLocalExists =
+        sources.length === 0 || sources.every((s) => isStandaloneProvider(s.provider));
+      setEditingSource(null);
+      setSrcProvider('entra_id');
+      setSrcName('Microsoft Entra ID');
+      setSrcRoleMode('platform_managed');
+      setSrcIsPrimary(onlyLocalExists);
+      const maxPrio = sources.reduce((acc, s) => Math.max(acc, s.priority), 10);
+      setSrcPriority(onlyLocalExists ? '10' : String(Math.min(1000, maxPrio + 10)));
+      setSrcAllowedDomains('');
+      setSrcEntraTenantId('');
+      setSrcEntraClientId('');
+      setSrcEntraIssuerUrl('');
+      setSrcGcpDomain('');
+      setSrcGcpCustomerId('');
+      setSrcGcpClientId('');
+      setSrcOidcIssuerUrl('');
+      setSrcOidcClientId('');
+      setSrcOidcGroupsClaim('groups');
+      setSrcSyncInterval('15');
+      setSrcAutoOffboard(true);
+    }
+    setSourceDrawerOpen(true);
+  }
+
+  async function handleSaveSourceDrawer(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canManageIdentity) return;
+    setSourceDrawerError(null);
+    const trimmedName = srcName.trim();
+    if (trimmedName.length < 2) {
+      setSourceDrawerError('Enter a source display name (min 2 characters).');
+      return;
+    }
+    const domains = srcAllowedDomains
+      .split(/[,\s]+/)
+      .map((d) => d.trim().toLowerCase().replace(/^@+/, ''))
+      .filter(Boolean);
+    const numericPriority = Math.max(1, Math.min(1000, Math.round(Number(srcPriority) || 10)));
+    const numericInterval = Math.max(5, Math.min(1440, Math.round(Number(srcSyncInterval) || 15)));
+    const entraIssuer =
+      srcEntraIssuerUrl.trim() ||
+      (srcEntraTenantId.trim()
+        ? `https://login.microsoftonline.com/${encodeURIComponent(srcEntraTenantId.trim())}/v2.0`
+        : '');
+
+    const sharedFields = {
+      name: trimmedName,
+      provider: srcProvider,
+      isPrimary: srcIsPrimary,
+      priority: numericPriority,
+      allowedDomains: domains,
+      roleManagementMode: srcRoleMode,
+      syncIntervalMinutes: numericInterval,
+      autoOffboardEnabled: srcAutoOffboard,
+      ...(srcProvider === 'entra_id'
+        ? {
+            entraTenantId: srcEntraTenantId.trim(),
+            entraClientId: srcEntraClientId.trim(),
+            entraIssuerUrl: entraIssuer,
+          }
+        : {}),
+      ...(srcProvider === 'gcp_cloud_identity'
+        ? {
+            gcpDomain: srcGcpDomain.trim(),
+            gcpCustomerId: srcGcpCustomerId.trim(),
+            gcpClientId: srcGcpClientId.trim(),
+          }
+        : {}),
+      ...(srcProvider === 'generic_oidc'
+        ? {
+            oidcIssuerUrl: srcOidcIssuerUrl.trim(),
+            oidcClientId: srcOidcClientId.trim(),
+            oidcGroupsClaim: srcOidcGroupsClaim.trim() || 'groups',
+          }
+        : {}),
+    };
+
+    setSavingSourceDrawer(true);
+    try {
+      if (editingSource) {
+        await updateIdpSource(editingSource.sourceId, sharedFields);
+        if (srcIsPrimary) {
+          await updateIdpConfig({
+            activeProvider: srcProvider,
+            roleManagementMode: srcRoleMode,
+            syncIntervalMinutes: numericInterval,
+            autoOffboardEnabled: srcAutoOffboard,
+            ...(srcProvider === 'entra_id'
+              ? {
+                  entraTenantId: srcEntraTenantId.trim(),
+                  entraClientId: srcEntraClientId.trim(),
+                  entraIssuerUrl: entraIssuer,
+                }
+              : {}),
+            ...(srcProvider === 'gcp_cloud_identity'
+              ? {
+                  gcpDomain: srcGcpDomain.trim(),
+                  gcpCustomerId: srcGcpCustomerId.trim(),
+                  gcpClientId: srcGcpClientId.trim(),
+                }
+              : {}),
+            ...(srcProvider === 'generic_oidc'
+              ? {
+                  oidcIssuerUrl: srcOidcIssuerUrl.trim(),
+                  oidcClientId: srcOidcClientId.trim(),
+                  oidcGroupsClaim: srcOidcGroupsClaim.trim() || 'groups',
+                }
+              : {}),
+          });
+        }
+        pushToast({
+          variant: 'success',
+          title: `Updated "${trimmedName}"`,
+          description: `${formatIdpProviderLabel(srcProvider)} saved with ${srcRoleMode === 'platform_managed' ? 'Platform-Managed' : 'IdP Group-Mapped'} roles.`,
+        });
+      } else {
+        await createIdpSource({
+          ...sharedFields,
+          enabled: true,
+        });
+        if (srcIsPrimary) {
+          await updateIdpConfig({
+            activeProvider: srcProvider,
+            roleManagementMode: srcRoleMode,
+            syncIntervalMinutes: numericInterval,
+            autoOffboardEnabled: srcAutoOffboard,
+            ...(srcProvider === 'entra_id'
+              ? {
+                  entraTenantId: srcEntraTenantId.trim(),
+                  entraClientId: srcEntraClientId.trim(),
+                  entraIssuerUrl: entraIssuer,
+                }
+              : {}),
+            ...(srcProvider === 'gcp_cloud_identity'
+              ? {
+                  gcpDomain: srcGcpDomain.trim(),
+                  gcpCustomerId: srcGcpCustomerId.trim(),
+                  gcpClientId: srcGcpClientId.trim(),
+                }
+              : {}),
+            ...(srcProvider === 'generic_oidc'
+              ? {
+                  oidcIssuerUrl: srcOidcIssuerUrl.trim(),
+                  oidcClientId: srcOidcClientId.trim(),
+                  oidcGroupsClaim: srcOidcGroupsClaim.trim() || 'groups',
+                }
+              : {}),
+          });
+        }
+        pushToast({
+          variant: 'success',
+          title: `Connected "${trimmedName}"`,
+          description: `${formatIdpProviderLabel(srcProvider)} added without redeployment.`,
+        });
+      }
+      setSourceDrawerOpen(false);
+      await loadData(true);
+    } catch (err) {
+      setSourceDrawerError(
+        err instanceof Error ? err.message : 'Unable to save identity provider source',
+      );
+    } finally {
+      setSavingSourceDrawer(false);
+    }
+  }
+
   // Group Discovery & Mapping CRUD Handlers
   async function handleDiscoverGroups() {
     if (!canManageIdentity) return;
@@ -770,6 +1123,26 @@ export function IdentityPage({
   const totalUsersBadge = usersRes?.facets.active ?? status.directorySync.activeUsersCount;
   const activeSyncTargetSourceId =
     mappingSourceFilter !== 'all' ? mappingSourceFilter : undefined;
+  const isPlatformManagedMode = activeRoleManagementMode === 'platform_managed';
+  const hasExternalIdpSource =
+    sources.some((s) => s.enabled && !isStandaloneProvider(s.provider)) ||
+    !isStandaloneProvider(status.activeProvider);
+  const offboardedByIdpCount =
+    status.offboardedByIdpCount ?? status.directorySync.offboardedUsersCount;
+  const circuitBreakerWarning =
+    status.directorySync.lastOffboardSkippedReason ??
+    lastSyncResult?.offboardSkippedReason ??
+    null;
+  const isIdpEnforcedStage =
+    status.bootstrapAdminRetired || status.authMode === 'gcp_identity';
+  const isHybridStage = !isIdpEnforcedStage && (status.ssoReady || hasExternalIdpSource);
+  const isStandaloneStage = !isIdpEnforcedStage && !isHybridStage;
+  const autoSyncIntervalDirty =
+    Number(syncIntervalInput) !==
+    (status.syncIntervalMinutes ??
+      status.directorySync.syncIntervalMinutes ??
+      config?.syncIntervalMinutes ??
+      15);
 
   return (
     <div className="space-y-6" data-testid="identity-page">
@@ -796,10 +1169,538 @@ export function IdentityPage({
           className="rounded-lg border border-line bg-paper px-4 py-2.5 text-xs text-mid"
         >
           <strong className="font-semibold text-ink">Read-only view:</strong> Platform-wide
-          Identity Provider configuration, directory sync, and group mappings are managed by org
-          admins. You can still inspect user identity links or offboard users in your Business Unit.
+          Identity Provider configuration, role assignment mode, directory sync, and group mappings
+          are managed by Org Admins. Manage users in your Business Unit from{' '}
+          <strong className="font-semibold text-ink">Budgets → People</strong>.
         </div>
       ) : null}
+
+      {/* 1B. Role & Lifecycle Management Mode Selector */}
+      <section
+        data-testid="identity-role-management-card"
+        className="preline-card overflow-hidden"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <SlidersHorizontal className="h-4 w-4 text-plot" strokeWidth={1.8} aria-hidden="true" />
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-[14.5px] font-semibold text-ink">
+                  Role &amp; Lifecycle Management Mode
+                </h2>
+                <StatusTag
+                  label={
+                    isPlatformManagedMode
+                      ? 'Platform-Managed Roles'
+                      : 'IdP Group-Mapped Roles'
+                  }
+                  tone={isPlatformManagedMode ? 'cobalt' : 'neutral'}
+                />
+              </div>
+              <p className="mt-0.5 text-xs text-muted">
+                Choose whether your IdP only syncs user directory &amp; offboarding or also drives
+                RBAC roles from security groups.
+              </p>
+            </div>
+          </div>
+
+          {canManageIdentity ? (
+            <button
+              type="button"
+              id="btn-identity-quick-source"
+              data-testid="btn-identity-quick-source"
+              onClick={() => openSourceConfigDrawer()}
+              className="ledger-btn-secondary h-8 px-3 text-xs"
+            >
+              <Plus className="h-3.5 w-3.5 text-plot" strokeWidth={1.8} aria-hidden="true" />
+              Add Identity Source
+            </button>
+          ) : (
+            <StatusTag label="READ-ONLY" tone="neutral" mono />
+          )}
+        </div>
+
+        <div className="space-y-4 p-5">
+          <div
+            role="radiogroup"
+            aria-label="Role and lifecycle management mode"
+            className="grid grid-cols-1 gap-3.5 md:grid-cols-2"
+          >
+            <button
+              type="button"
+              id="role-mode-platform-managed"
+              data-testid="role-mode-platform-managed"
+              role="radio"
+              aria-checked={isPlatformManagedMode}
+              disabled={!canManageIdentity || savingRoleMode}
+              onClick={() => void handleChangeRoleManagementMode('platform_managed')}
+              className={cn(
+                'rounded-xl border p-4 text-left transition-colors',
+                isPlatformManagedMode
+                  ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/25'
+                  : 'border-line bg-card hover:bg-surface-hover',
+                !canManageIdentity && 'cursor-default opacity-85 hover:bg-card',
+              )}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold text-ink">
+                  <Users className="h-4 w-4 text-plot" strokeWidth={1.8} aria-hidden="true" />
+                  Platform-Managed Roles
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <StatusTag label="Recommended" tone="cobalt" />
+                  {isPlatformManagedMode ? <StatusTag label="Active" tone="healthy" /> : null}
+                </div>
+              </div>
+              <p className="mt-1.5 text-[11.5px] font-medium text-ink">
+                IdP syncs user directory &amp; employment status automatically
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-mid">
+                Admins manage RBAC roles and team assignments directly inside this platform. When
+                users leave or are disabled in your IdP, they are automatically offboarded and all
+                keys and enrolled devices are revoked.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              id="role-mode-idp-group-mapped"
+              data-testid="role-mode-idp-group-mapped"
+              role="radio"
+              aria-checked={!isPlatformManagedMode}
+              disabled={!canManageIdentity || savingRoleMode}
+              onClick={() => void handleChangeRoleManagementMode('idp_group_mapped')}
+              className={cn(
+                'rounded-xl border p-4 text-left transition-colors',
+                !isPlatformManagedMode
+                  ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/25'
+                  : 'border-line bg-card hover:bg-surface-hover',
+                !canManageIdentity && 'cursor-default opacity-85 hover:bg-card',
+              )}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold text-ink">
+                  <ShieldCheck className="h-4 w-4 text-plot" strokeWidth={1.8} aria-hidden="true" />
+                  IdP Group-Mapped Roles
+                </span>
+                {!isPlatformManagedMode ? <StatusTag label="Active" tone="healthy" /> : null}
+              </div>
+              <p className="mt-1.5 text-[11.5px] font-medium text-ink">
+                IdP security groups assign roles &amp; teams on sync/login
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-mid">
+                Priority-ordered Google Groups, Microsoft Entra Security Groups, or OIDC claims
+                automatically resolve Business Units, Teams, and RBAC roles on every login and sync.
+              </p>
+            </button>
+          </div>
+
+          {sources.length > 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper/65 px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-muted">Per-Source Mode:</span>
+                {sources.map((src) => {
+                  const srcMode = src.roleManagementMode ?? activeRoleManagementMode;
+                  return (
+                    <span
+                      key={src.sourceId}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-line bg-card px-2 py-0.5 text-[11px]"
+                    >
+                      <span className="font-medium text-ink">{src.name}</span>
+                      <span className="text-muted">·</span>
+                      <span className="font-mono-tabular text-mid">
+                        {srcMode === 'platform_managed' ? 'Platform-Managed' : 'Group-Mapped'}
+                      </span>
+                      {canManageIdentity ? (
+                        <button
+                          type="button"
+                          data-testid={`btn-edit-source-quick-${src.sourceId}`}
+                          onClick={() => openSourceConfigDrawer(src)}
+                          aria-label={`Configure ${src.name} role mode and settings`}
+                          className="ml-0.5 rounded p-0.5 text-muted hover:bg-well hover:text-plot"
+                        >
+                          <Pencil className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                        </button>
+                      ) : null}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {/* 1C. Automatic Sync & Offboarding Status Card (Featured in Platform-Managed Mode) */}
+      {isPlatformManagedMode ? (
+        <section
+          data-testid="identity-auto-sync-card"
+          className="preline-card overflow-hidden"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
+            <div className="flex items-center gap-2.5">
+              <Clock className="h-4 w-4 text-plot" strokeWidth={1.8} aria-hidden="true" />
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-[14.5px] font-semibold text-ink">
+                    Automatic Sync &amp; Offboarding Status
+                  </h2>
+                  <StatusTag
+                    label={
+                      autoOffboardInput && hasExternalIdpSource
+                        ? `Active · Every ${syncIntervalInput}m`
+                        : 'Manual'
+                    }
+                    tone={autoOffboardInput && hasExternalIdpSource ? 'healthy' : 'neutral'}
+                    mono
+                  />
+                </div>
+                <p className="mt-0.5 text-xs text-muted">
+                  Background directory reconciliation keeps employment status synchronized and
+                  immediately revokes keys/devices when users depart your IdP.
+                </p>
+              </div>
+            </div>
+
+            {canManageIdentity ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  id="btn-autosync-dryrun"
+                  data-testid="btn-autosync-dryrun"
+                  disabled={Boolean(syncingSourceId)}
+                  onClick={() => void handleRunSync(true)}
+                  className="ledger-btn-secondary h-8 px-3 text-xs"
+                >
+                  Dry-Run Preview
+                </button>
+                <button
+                  type="button"
+                  id="btn-autosync-now"
+                  data-testid="btn-autosync-now"
+                  disabled={Boolean(syncingSourceId)}
+                  onClick={() => void handleRunSync(false)}
+                  className="ledger-btn-primary h-8 px-3 text-xs"
+                >
+                  <RefreshCw
+                    className={cn('h-3.5 w-3.5', syncingSourceId && 'animate-spin')}
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                  {syncingSourceId ? 'Syncing…' : 'Sync Directory Now'}
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-1 divide-y divide-line bg-paper/60 sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
+            {/* Metric 1: Sync Interval */}
+            <div className="px-5 py-4">
+              <p className="text-[11px] font-medium tracking-wider text-muted uppercase">
+                Sync Interval
+              </p>
+              {canManageIdentity ? (
+                <div className="mt-1.5 flex items-center gap-2">
+                  <input
+                    id="identity-sync-interval-input"
+                    data-testid="identity-sync-interval-input"
+                    type="number"
+                    min={5}
+                    max={1440}
+                    aria-label="Sync interval in minutes"
+                    value={syncIntervalInput}
+                    onChange={(e) => setSyncIntervalInput(e.target.value)}
+                    className="ledger-input h-8 w-20 py-1 font-mono-tabular text-xs"
+                  />
+                  <span className="text-xs text-muted">min</span>
+                  {autoSyncIntervalDirty ? (
+                    <button
+                      type="button"
+                      data-testid="btn-save-sync-interval"
+                      disabled={savingAutoSync}
+                      onClick={() => void handleSaveAutoSyncSettings()}
+                      className="ledger-btn-primary h-7 px-2.5 text-[11px]"
+                    >
+                      {savingAutoSync ? 'Saving…' : 'Save'}
+                    </button>
+                  ) : null}
+                </div>
+              ) : (
+                <p className="mt-1.5 font-mono-tabular text-[14px] font-semibold text-ink">
+                  Every {syncIntervalInput}m
+                </p>
+              )}
+              <p className="mt-1 text-[11px] text-muted">Allowed range: 5–1,440 min</p>
+            </div>
+
+            {/* Metric 2: Automatic Offboarding Toggle */}
+            <div className="border-t border-line px-5 py-4 sm:border-t-0 sm:border-l lg:border-l-0">
+              <p className="text-[11px] font-medium tracking-wider text-muted uppercase">
+                Automatic Offboarding
+              </p>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <span className="text-[13px] font-semibold text-ink">
+                  {autoOffboardInput ? 'Enabled' : 'Disabled'}
+                </span>
+                {canManageIdentity ? (
+                  <button
+                    type="button"
+                    role="switch"
+                    id="toggle-auto-offboard"
+                    data-testid="toggle-auto-offboard"
+                    aria-checked={autoOffboardInput}
+                    aria-label="Toggle automatic offboarding"
+                    disabled={savingAutoSync}
+                    onClick={() => {
+                      const next = !autoOffboardInput;
+                      setAutoOffboardInput(next);
+                      void handleSaveAutoSyncSettings(syncIntervalInput, next);
+                    }}
+                    className={cn(
+                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                      autoOffboardInput
+                        ? 'border-plot bg-plot'
+                        : 'border-line-strong bg-well',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform',
+                        autoOffboardInput ? 'translate-x-4.5' : 'translate-x-0.5',
+                      )}
+                    />
+                  </button>
+                ) : (
+                  <StatusTag
+                    label={autoOffboardInput ? 'ON' : 'OFF'}
+                    tone={autoOffboardInput ? 'healthy' : 'neutral'}
+                    mono
+                  />
+                )}
+              </div>
+              <p className="mt-1 text-[11px] text-muted">
+                Revokes virtual keys &amp; DPoP devices automatically
+              </p>
+            </div>
+
+            {/* Metric 3: Last Sync & Next Scheduled Sync */}
+            <div className="border-t border-line px-5 py-4 lg:border-t-0">
+              <p className="text-[11px] font-medium tracking-wider text-muted uppercase">
+                Sync Schedule
+              </p>
+              <p
+                className="mt-1.5 font-mono-tabular text-[13px] font-semibold text-ink"
+                title={formatDateTime(status.directorySync.lastSyncAt)}
+              >
+                Last: {formatRelativeTime(status.directorySync.lastSyncAt)}
+              </p>
+              <p
+                data-testid="identity-next-scheduled-sync"
+                className="mt-0.5 font-mono-tabular text-[11.5px] text-mid"
+                title={formatDateTime(status.nextScheduledSyncAt)}
+              >
+                Next:{' '}
+                {status.nextScheduledSyncAt
+                  ? formatRelativeTime(status.nextScheduledSyncAt)
+                  : hasExternalIdpSource
+                    ? `in ${syncIntervalInput}m`
+                    : 'Manual'}
+              </p>
+            </div>
+
+            {/* Metric 4: Offboarded by IdP Count */}
+            <div className="border-t border-line px-5 py-4 sm:border-l lg:border-t-0 lg:border-l-0">
+              <p className="text-[11px] font-medium tracking-wider text-muted uppercase">
+                Offboarded by IdP
+              </p>
+              <p
+                data-testid="identity-offboarded-idp-count"
+                className="mt-1.5 font-mono-tabular text-[20px] leading-tight font-semibold text-ink"
+              >
+                {offboardedByIdpCount.toLocaleString('en-US')}
+              </p>
+              <p className="mt-0.5 text-[11px] text-muted">
+                {offboardedByIdpCount === 1 ? 'user revoked via IdP' : 'users revoked via IdP'}
+              </p>
+            </div>
+          </div>
+
+          {circuitBreakerWarning ? (
+            <div
+              role="alert"
+              data-testid="identity-circuit-breaker-warning"
+              className="flex items-start gap-2.5 border-t border-status-alert-border bg-status-alert-bg/55 px-5 py-3 text-xs"
+            >
+              <AlertTriangle
+                className="mt-0.5 h-4 w-4 shrink-0 text-status-alert"
+                strokeWidth={1.8}
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <span className="font-semibold text-status-alert">
+                  Offboarding Circuit Breaker Triggered:
+                </span>{' '}
+                <span className="text-ink">{circuitBreakerWarning}</span>
+              </div>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
+      {/* 1D. Auth Transition Controls Card (Standalone -> Hybrid -> IdP-Enforced) */}
+      <section
+        data-testid="identity-auth-transition-card"
+        className="preline-card overflow-hidden"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <Lock className="h-4 w-4 text-plot" strokeWidth={1.8} aria-hidden="true" />
+            <div>
+              <h2 className="text-[14px] font-semibold text-ink">
+                Authentication Transition Posture
+              </h2>
+              <p className="text-xs text-muted">
+                Zero-downtime progression from Standalone Local to Hybrid SSO and IdP-Enforced sign-in.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {canManageIdentity && isStandaloneStage ? (
+              <button
+                type="button"
+                id="btn-transition-connect-idp"
+                data-testid="btn-transition-connect-idp"
+                onClick={() => openSourceConfigDrawer()}
+                className="ledger-btn-primary h-8 px-3 text-xs"
+              >
+                Connect External IdP
+                <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />
+              </button>
+            ) : null}
+
+            {canManageIdentity && isHybridStage ? (
+              <button
+                type="button"
+                id="btn-retire-local-password"
+                data-testid="btn-retire-local-password"
+                disabled={!status.adminSsoVerified || updatingAuthTransition}
+                title={
+                  status.adminSsoVerified
+                    ? 'Retire local password login and enforce enterprise SSO'
+                    : 'Complete one verified SSO sign-in as an Org Admin first'
+                }
+                onClick={() => setConfirmRetireLocalOpen(true)}
+                className="ledger-btn-primary h-8 px-3 text-xs disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                <Lock className="h-3.5 w-3.5" strokeWidth={1.8} aria-hidden="true" />
+                Retire Local Password
+              </button>
+            ) : null}
+
+            {canManageIdentity &&
+            isIdpEnforcedStage &&
+            status.authMode !== 'gcp_identity' ? (
+              <button
+                type="button"
+                id="btn-reenable-hybrid"
+                data-testid="btn-reenable-hybrid"
+                disabled={updatingAuthTransition}
+                onClick={() => void handleUpdateBootstrapRetired(false)}
+                className="ledger-btn-secondary h-8 px-3 text-xs"
+              >
+                {updatingAuthTransition ? 'Updating…' : 'Re-enable Hybrid Fallback'}
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-3">
+          {/* Stage 1 */}
+          <div
+            className={cn(
+              'rounded-lg border px-3.5 py-3 text-xs',
+              isStandaloneStage
+                ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/20'
+                : 'border-line bg-paper/60',
+            )}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-ink">1. Standalone Local</span>
+              {isStandaloneStage ? (
+                <StatusTag label="Current" tone="cobalt" />
+              ) : (
+                <Check className="h-3.5 w-3.5 text-positive" strokeWidth={2.2} aria-hidden="true" />
+              )}
+            </div>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
+              Direct email + password sign-in. Connect Entra ID, Google Cloud Identity, or OIDC
+              anytime without redeploying.
+            </p>
+          </div>
+
+          {/* Stage 2 */}
+          <div
+            className={cn(
+              'rounded-lg border px-3.5 py-3 text-xs',
+              isHybridStage
+                ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/20'
+                : 'border-line bg-paper/60',
+            )}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-ink">2. Hybrid Transition</span>
+              {isHybridStage ? (
+                <StatusTag label="Current" tone="cobalt" />
+              ) : isIdpEnforcedStage ? (
+                <Check className="h-3.5 w-3.5 text-positive" strokeWidth={2.2} aria-hidden="true" />
+              ) : (
+                <span className="font-mono-tabular text-[10.5px] text-muted">Next</span>
+              )}
+            </div>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
+              SSO and local passwords both work cleanly while admins verify enterprise SSO login
+              with zero lockout risk.
+            </p>
+            {isHybridStage ? (
+              <p className="mt-1.5 font-mono-tabular text-[11px] font-medium">
+                {status.adminSsoVerified ? (
+                  <span className="text-positive">
+                    SSO verified by {status.lastVerifiedAdminSsoEmail || 'Org Admin'}
+                  </span>
+                ) : (
+                  <span className="text-status-alert">
+                    Verify 1 Org Admin SSO sign-in to unlock password retirement
+                  </span>
+                )}
+              </p>
+            ) : null}
+          </div>
+
+          {/* Stage 3 */}
+          <div
+            className={cn(
+              'rounded-lg border px-3.5 py-3 text-xs',
+              isIdpEnforcedStage
+                ? 'border-status-healthy-border bg-positive-soft/50 ring-1 ring-positive/20'
+                : 'border-line bg-paper/60',
+            )}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-ink">3. IdP Enforced</span>
+              {isIdpEnforcedStage ? (
+                <StatusTag label="Enforced" tone="healthy" />
+              ) : (
+                <span className="font-mono-tabular text-[10.5px] text-muted">Target</span>
+              )}
+            </div>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
+              Local password login retired. All sign-ins flow exclusively through your enterprise
+              identity provider.
+            </p>
+          </div>
+        </div>
+      </section>
 
       {/* 2. Clean 3-Tab Preline Underline Sub-Switcher */}
       <div className="border-b border-line">
@@ -1055,6 +1956,124 @@ export function IdentityPage({
             </div>
           ) : null}
 
+          {isPlatformManagedMode ? (
+            <div
+              data-testid="platform-managed-mappings-note"
+              className="preline-card flex flex-wrap items-center justify-between gap-3 px-5 py-4 text-xs"
+            >
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-ink">
+                    Group mappings are optional in Platform-Managed Roles mode
+                  </span>
+                  <StatusTag label="PLATFORM-MANAGED" tone="cobalt" mono />
+                </div>
+                <p className="max-w-2xl leading-relaxed text-mid">
+                  Your IdP automatically syncs user directory membership and offboarding status,
+                  while admins manage roles and team assignments directly inside{' '}
+                  <strong className="font-medium text-ink">Budgets → People</strong>. You can switch
+                  to group-driven role assignment anytime.
+                </p>
+              </div>
+
+              {canManageIdentity ? (
+                <button
+                  type="button"
+                  data-testid="btn-switch-to-group-mapped"
+                  disabled={savingRoleMode}
+                  onClick={() => void handleChangeRoleManagementMode('idp_group_mapped')}
+                  className="ledger-btn-secondary h-8 shrink-0 px-3 text-xs"
+                >
+                  Switch to IdP Group-Mapped Roles
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {isPlatformManagedMode ? (
+            <details
+              data-testid="optional-group-mappings-disclosure"
+              className="ledger-surface group overflow-hidden"
+            >
+              <summary className="flex cursor-pointer list-none items-center justify-between px-5 py-3.5 text-xs font-semibold text-ink transition-colors hover:bg-surface-hover">
+                <span className="flex items-center gap-2">
+                  <span>Optional IdP Group Mapping Rules ({filteredMappings.length})</span>
+                  <span className="font-normal text-muted">
+                    — Not required while Platform-Managed Roles is active
+                  </span>
+                </span>
+                <ChevronDown
+                  className="h-4 w-4 text-muted transition-transform group-open:rotate-180"
+                  aria-hidden="true"
+                />
+              </summary>
+              <div className="border-t border-line">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3">
+                  <p className="text-xs text-muted">
+                    Existing group rules remain saved if you switch back to IdP Group-Mapped Roles.
+                  </p>
+                  {canManageIdentity ? (
+                    <button
+                      type="button"
+                      id="btn-add-mapping"
+                      data-testid="btn-add-mapping"
+                      onClick={() => openMappingDrawerWithGroup()}
+                      className="ledger-btn-secondary h-8 px-3 text-xs"
+                    >
+                      <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      Add Optional Rule
+                    </button>
+                  ) : null}
+                </div>
+                {filteredMappings.length === 0 ? (
+                  <div className="px-5 py-6 text-center text-xs text-muted">
+                    No optional IdP group mapping rules configured.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[720px] border-collapse text-left text-xs">
+                      <thead>
+                        <tr>
+                          <th className="ledger-th">Provider</th>
+                          <th className="ledger-th">IdP Group</th>
+                          <th className="ledger-th">Target BU / Team</th>
+                          <th className="ledger-th">Role</th>
+                          <th className="ledger-th text-right">Priority</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-line">
+                        {filteredMappings.map((m) => (
+                          <tr key={m.mappingId} className="hover:bg-surface-hover">
+                            <td className="px-3.5 py-2.5">
+                              <StatusTag
+                                label={formatIdpProviderLabel(m.idpProvider)}
+                                tone={providerTagTone(m.idpProvider)}
+                              />
+                            </td>
+                            <td className="px-3.5 py-2.5">
+                              <p className="font-medium text-ink">{m.idpGroupName}</p>
+                              <p className="font-mono-tabular text-[11px] text-muted">
+                                {m.idpGroupId}
+                              </p>
+                            </td>
+                            <td className="px-3.5 py-2.5 text-mid">
+                              {m.buName ?? m.buId} / {m.teamName ?? m.teamId}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-mid">
+                              {formatRoleLabel(m.assignedRole)}
+                            </td>
+                            <td className="px-3.5 py-2.5 text-right font-mono-tabular text-mid">
+                              {m.priority}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </details>
+          ) : (
           <section className="ledger-surface overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
               <div>
@@ -1278,6 +2297,7 @@ export function IdentityPage({
               </div>
             )}
           </section>
+          )}
         </div>
       ) : null}
 
@@ -1543,31 +2563,33 @@ export function IdentityPage({
                               Identities ({linkedCount})
                             </button>
 
-                            {user.userStatus === 'offboarded' || user.userStatus === 'suspended' ? (
-                              <button
-                                type="button"
-                                id={`btn-reactivate-user-${user.userId}`}
-                                data-testid={`btn-reactivate-user-${user.userId}`}
-                                disabled={busyUserId === user.userId}
-                                onClick={() => void handleReactivateUser(user)}
-                                className="inline-flex h-7 items-center gap-1 rounded-md border border-status-healthy-border bg-positive-soft/75 px-2.5 text-[11.5px] font-medium text-positive transition-colors hover:bg-positive-soft disabled:opacity-50"
-                              >
-                                <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
-                                {busyUserId === user.userId ? 'Reactivating…' : 'Reactivate'}
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                id={`btn-revoke-user-${user.userId}`}
-                                data-testid={`btn-revoke-user-${user.userId}`}
-                                disabled={busyUserId === user.userId}
-                                onClick={() => setConfirmOffboardUser(user)}
-                                className="ledger-btn-danger h-7 px-2.5 text-[11.5px]"
-                              >
-                                <ShieldOff className="h-3.5 w-3.5" strokeWidth={1.75} />
-                                Offboard
-                              </button>
-                            )}
+                            {canManageIdentity ? (
+                              user.userStatus === 'offboarded' || user.userStatus === 'suspended' ? (
+                                <button
+                                  type="button"
+                                  id={`btn-reactivate-user-${user.userId}`}
+                                  data-testid={`btn-reactivate-user-${user.userId}`}
+                                  disabled={busyUserId === user.userId}
+                                  onClick={() => void handleReactivateUser(user)}
+                                  className="inline-flex h-7 items-center gap-1 rounded-md border border-status-healthy-border bg-positive-soft/75 px-2.5 text-[11.5px] font-medium text-positive transition-colors hover:bg-positive-soft disabled:opacity-50"
+                                >
+                                  <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                                  {busyUserId === user.userId ? 'Reactivating…' : 'Reactivate'}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  id={`btn-revoke-user-${user.userId}`}
+                                  data-testid={`btn-revoke-user-${user.userId}`}
+                                  disabled={busyUserId === user.userId}
+                                  onClick={() => setConfirmOffboardUser(user)}
+                                  className="ledger-btn-danger h-7 px-2.5 text-[11.5px]"
+                                >
+                                  <ShieldOff className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                  Offboard
+                                </button>
+                              )
+                            ) : null}
                           </div>
                         </td>
                       </tr>
@@ -2181,6 +3203,404 @@ export function IdentityPage({
           </div>
         ) : null}
       </SlideOverDrawer>
+
+      {/* Add / Edit Identity Source Drawer (Zero local_pilot block + Role Management Mode) */}
+      <SlideOverDrawer
+        open={sourceDrawerOpen}
+        onClose={() => setSourceDrawerOpen(false)}
+        title={
+          editingSource
+            ? `Configure Identity Source — ${editingSource.name}`
+            : 'Connect Identity Provider Source'
+        }
+        subtitle="Connect Microsoft Entra ID, Google Cloud Identity, or Generic OIDC directly without redeploying."
+        testId="identity-source-config-drawer"
+        widthClass="max-w-xl"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => setSourceDrawerOpen(false)}
+              className="ledger-btn-secondary"
+              disabled={savingSourceDrawer}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              form="identity-source-config-form"
+              data-testid="btn-save-source-config"
+              className="ledger-btn-primary"
+              disabled={savingSourceDrawer}
+            >
+              {savingSourceDrawer
+                ? 'Saving…'
+                : editingSource
+                  ? 'Save Source Changes'
+                  : 'Connect Identity Source'}
+            </button>
+          </>
+        }
+      >
+        <form
+          id="identity-source-config-form"
+          onSubmit={handleSaveSourceDrawer}
+          className="space-y-4"
+        >
+          {sourceDrawerError ? (
+            <div
+              role="alert"
+              className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked"
+            >
+              {sourceDrawerError}
+            </div>
+          ) : null}
+
+          <div>
+            <label htmlFor="src-provider" className="ledger-label">
+              Identity Provider
+            </label>
+            <select
+              id="src-provider"
+              data-testid="src-provider"
+              value={srcProvider}
+              onChange={(e) => {
+                const next = e.target.value as IdpProvider;
+                setSrcProvider(next);
+                if (!editingSource) {
+                  setSrcName(formatIdpProviderLabel(next));
+                }
+              }}
+              className="ledger-input"
+            >
+              <option value="entra_id">Microsoft Entra ID (OIDC + Graph Sync)</option>
+              <option value="gcp_cloud_identity">Google Cloud Identity / Workspace</option>
+              <option value="generic_oidc">Generic OIDC (Okta / Ping / ThaID)</option>
+              <option value="standalone_local">Standalone Local (No External IdP)</option>
+            </select>
+            <p className="ledger-hint">
+              All enterprise identity providers can be connected directly from Standalone Local mode
+              with zero redeployment.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="src-name" className="ledger-label">
+                Display Name
+              </label>
+              <input
+                id="src-name"
+                data-testid="src-name"
+                type="text"
+                required
+                value={srcName}
+                onChange={(e) => setSrcName(e.target.value)}
+                placeholder="e.g. Corporate Entra ID"
+                className="ledger-input"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="src-priority" className="ledger-label">
+                Source Priority (1–1000)
+              </label>
+              <input
+                id="src-priority"
+                type="number"
+                min={1}
+                max={1000}
+                value={srcPriority}
+                onChange={(e) => setSrcPriority(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+            </div>
+          </div>
+
+          {/* Role & Lifecycle Management Mode Selector for Source */}
+          <div className="space-y-2">
+            <label className="ledger-label">Role &amp; Lifecycle Management Mode</label>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <button
+                type="button"
+                data-testid="src-role-mode-platform-managed"
+                onClick={() => setSrcRoleMode('platform_managed')}
+                className={cn(
+                  'rounded-lg border p-3 text-left text-xs transition-colors',
+                  srcRoleMode === 'platform_managed'
+                    ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/25'
+                    : 'border-line bg-card hover:bg-surface-hover',
+                )}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="font-semibold text-ink">Platform-Managed</span>
+                  <StatusTag label="Recommended" tone="cobalt" />
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-mid">
+                  IdP syncs user directory &amp; offboarding only; roles managed inside this platform.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                data-testid="src-role-mode-idp-group-mapped"
+                onClick={() => setSrcRoleMode('idp_group_mapped')}
+                className={cn(
+                  'rounded-lg border p-3 text-left text-xs transition-colors',
+                  srcRoleMode === 'idp_group_mapped'
+                    ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/25'
+                    : 'border-line bg-card hover:bg-surface-hover',
+                )}
+              >
+                <span className="font-semibold text-ink">IdP Group-Mapped</span>
+                <p className="mt-1 text-[11px] leading-relaxed text-mid">
+                  IdP security groups automatically assign roles &amp; teams on sync/login.
+                </p>
+              </button>
+            </div>
+          </div>
+
+          {/* Provider-Specific Fields */}
+          {srcProvider === 'entra_id' ? (
+            <div className="space-y-3 rounded-lg border border-line bg-paper/60 p-3.5">
+              <div>
+                <label htmlFor="src-entra-tenant" className="ledger-label">
+                  Entra Tenant ID
+                </label>
+                <input
+                  id="src-entra-tenant"
+                  data-testid="src-entra-tenant"
+                  type="text"
+                  placeholder="00000000-0000-0000-0000-000000000000"
+                  value={srcEntraTenantId}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setSrcEntraTenantId(next);
+                    if (!srcEntraIssuerUrl.trim() && next.trim()) {
+                      setSrcEntraIssuerUrl(
+                        `https://login.microsoftonline.com/${encodeURIComponent(next.trim())}/v2.0`,
+                      );
+                    }
+                  }}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label htmlFor="src-entra-client" className="ledger-label">
+                  Application Client ID
+                </label>
+                <input
+                  id="src-entra-client"
+                  data-testid="src-entra-client"
+                  type="text"
+                  placeholder="11111111-1111-1111-1111-111111111111"
+                  value={srcEntraClientId}
+                  onChange={(e) => setSrcEntraClientId(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label htmlFor="src-entra-issuer" className="ledger-label">
+                  OIDC Issuer URL
+                </label>
+                <input
+                  id="src-entra-issuer"
+                  type="url"
+                  placeholder="https://login.microsoftonline.com/<tenant-id>/v2.0"
+                  value={srcEntraIssuerUrl}
+                  onChange={(e) => setSrcEntraIssuerUrl(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+            </div>
+          ) : srcProvider === 'gcp_cloud_identity' ? (
+            <div className="space-y-3 rounded-lg border border-line bg-paper/60 p-3.5">
+              <div>
+                <label htmlFor="src-gcp-domain" className="ledger-label">
+                  Workspace / Cloud Identity Domain
+                </label>
+                <input
+                  id="src-gcp-domain"
+                  data-testid="src-gcp-domain"
+                  type="text"
+                  placeholder="company.example.com"
+                  value={srcGcpDomain}
+                  onChange={(e) => setSrcGcpDomain(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label htmlFor="src-gcp-customer" className="ledger-label">
+                  Directory Customer ID
+                </label>
+                <input
+                  id="src-gcp-customer"
+                  type="text"
+                  placeholder="C01234567"
+                  value={srcGcpCustomerId}
+                  onChange={(e) => setSrcGcpCustomerId(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div>
+                <label htmlFor="src-gcp-client" className="ledger-label">
+                  OAuth 2.0 Client ID (Optional for IAP)
+                </label>
+                <input
+                  id="src-gcp-client"
+                  type="text"
+                  placeholder="123456789012-abc.apps.googleusercontent.com"
+                  value={srcGcpClientId}
+                  onChange={(e) => setSrcGcpClientId(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+            </div>
+          ) : srcProvider === 'generic_oidc' ? (
+            <div className="space-y-3 rounded-lg border border-line bg-paper/60 p-3.5">
+              <div>
+                <label htmlFor="src-oidc-issuer" className="ledger-label">
+                  OIDC Issuer URL
+                </label>
+                <input
+                  id="src-oidc-issuer"
+                  data-testid="src-oidc-issuer"
+                  type="url"
+                  placeholder="https://idp.company.example.com/oauth2/default"
+                  value={srcOidcIssuerUrl}
+                  onChange={(e) => setSrcOidcIssuerUrl(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="src-oidc-client" className="ledger-label">
+                    OIDC Client ID
+                  </label>
+                  <input
+                    id="src-oidc-client"
+                    type="text"
+                    value={srcOidcClientId}
+                    onChange={(e) => setSrcOidcClientId(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="src-oidc-groups" className="ledger-label">
+                    Groups Claim Name
+                  </label>
+                  <input
+                    id="src-oidc-groups"
+                    type="text"
+                    value={srcOidcGroupsClaim}
+                    onChange={(e) => setSrcOidcGroupsClaim(e.target.value)}
+                    className="ledger-input font-mono-tabular"
+                  />
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="src-allowed-domains" className="ledger-label">
+                Allowed Email Domains (Optional)
+              </label>
+              <input
+                id="src-allowed-domains"
+                type="text"
+                placeholder="company.com, corp.example.com"
+                value={srcAllowedDomains}
+                onChange={(e) => setSrcAllowedDomains(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="src-sync-interval" className="ledger-label">
+                Sync Interval (Minutes)
+              </label>
+              <input
+                id="src-sync-interval"
+                type="number"
+                min={5}
+                max={1440}
+                value={srcSyncInterval}
+                onChange={(e) => setSrcSyncInterval(e.target.value)}
+                className="ledger-input font-mono-tabular"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-2.5 border-t border-line pt-3 text-xs">
+            <label className="flex items-center gap-2.5 font-medium text-ink">
+              <input
+                type="checkbox"
+                checked={srcIsPrimary}
+                onChange={(e) => setSrcIsPrimary(e.target.checked)}
+                className="h-4 w-4 accent-plot"
+              />
+              Set as Primary Identity Provider
+            </label>
+
+            {!isStandaloneProvider(srcProvider) ? (
+              <label className="flex items-center gap-2.5 font-medium text-ink">
+                <input
+                  type="checkbox"
+                  checked={srcAutoOffboard}
+                  onChange={(e) => setSrcAutoOffboard(e.target.checked)}
+                  className="h-4 w-4 accent-plot"
+                />
+                Automatically offboard users &amp; revoke keys when removed or disabled in IdP
+              </label>
+            ) : null}
+          </div>
+        </form>
+      </SlideOverDrawer>
+
+      {/* Confirm Retire Local Password Modal */}
+      {confirmRetireLocalOpen ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm retire local password login"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px] dark:bg-black/70"
+          onClick={() => !updatingAuthTransition && setConfirmRetireLocalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-xl border border-line bg-card p-5 shadow-[var(--shadow-floating)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-[15.5px] font-semibold text-ink">
+              Retire Local Password Login?
+            </h3>
+            <p className="mt-1.5 text-[13px] leading-relaxed text-mid">
+              This switches the platform to <strong>IdP-Enforced</strong> mode. Local email +
+              password sign-in will be disabled for all users, and authentication will require your
+              verified enterprise SSO provider.
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmRetireLocalOpen(false)}
+                className="ledger-btn-secondary"
+                disabled={updatingAuthTransition}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="btn-confirm-retire-local-password"
+                onClick={() => void handleUpdateBootstrapRetired(true)}
+                className="ledger-btn-primary"
+                disabled={updatingAuthTransition}
+              >
+                {updatingAuthTransition ? 'Retiring…' : 'Enforce SSO Only'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Explicit Offboard & Key Revocation Confirmation Modal */}
       {confirmOffboardUser ? (

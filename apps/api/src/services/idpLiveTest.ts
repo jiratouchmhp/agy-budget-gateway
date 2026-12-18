@@ -466,6 +466,7 @@ export async function runIdpLiveConnectionTest(
     allowLocalSelfRegistration:
       input.allowLocalSelfRegistration ?? baseConfig.allowLocalSelfRegistration,
     unmappedUserPolicy: input.unmappedUserPolicy ?? baseConfig.unmappedUserPolicy,
+    roleManagementMode: baseConfig.roleManagementMode ?? 'platform_managed',
     defaultTeamId:
       input.defaultTeamId !== undefined ? input.defaultTeamId : baseConfig.defaultTeamId,
     syncIntervalMinutes: input.syncIntervalMinutes ?? baseConfig.syncIntervalMinutes,
@@ -1052,7 +1053,12 @@ export async function runIdpLiveConnectionTest(
 
   // Admin lockout safety check
   const lockoutWarnings: string[] = [];
-  if (probeConfig.unmappedUserPolicy === 'deny' && effectiveMappings.length === 0) {
+  const probeRoleMode = probeConfig.roleManagementMode ?? 'platform_managed';
+  if (
+    probeRoleMode !== 'platform_managed' &&
+    probeConfig.unmappedUserPolicy === 'deny' &&
+    effectiveMappings.length === 0
+  ) {
     lockoutWarnings.push(
       `unmappedUserPolicy is 'deny' with 0 configured group mappings for '${provider}' — new SSO logins will be rejected until at least one group mapping is added.`,
     );
@@ -1454,6 +1460,7 @@ function synthesizeFallbackPrimarySource(idpConfig: IdpConfig): IdpSourceConfig 
     oidcCitizenIdClaim: idpConfig.oidcCitizenIdClaim ?? '',
     allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
     unmappedUserPolicy: idpConfig.unmappedUserPolicy,
+    roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
     defaultTeamId: idpConfig.defaultTeamId,
     syncIntervalMinutes: idpConfig.syncIntervalMinutes,
     autoOffboardEnabled: idpConfig.autoOffboardEnabled,
@@ -1584,7 +1591,14 @@ function evaluateSourceStatus(params: {
     };
   }
 
-  if (source.unmappedUserPolicy === 'deny' && mappedGroupsCount === 0) {
+  const effectiveRoleMode =
+    source.roleManagementMode ?? idpConfig.roleManagementMode ?? 'platform_managed';
+
+  if (
+    effectiveRoleMode !== 'platform_managed' &&
+    source.unmappedUserPolicy === 'deny' &&
+    mappedGroupsCount === 0
+  ) {
     return {
       overallStatus: 'action_required',
       statusHeadline: 'Unmapped users denied with 0 group mappings',
@@ -1597,7 +1611,10 @@ function evaluateSourceStatus(params: {
   if (source.lastSyncMode === 'directory_api_live') {
     return {
       overallStatus: 'connected',
-      statusHeadline: `Connected — live directory sync (${source.lastSyncGroupsDiscovered ?? 0} group(s))`,
+      statusHeadline:
+        effectiveRoleMode === 'platform_managed' && !(source.lastSyncGroupsDiscovered ?? 0)
+          ? 'Connected — live IdP user directory sync (platform-managed roles)'
+          : `Connected — live directory sync (${source.lastSyncGroupsDiscovered ?? 0} group(s))`,
       remediation: null,
       ssoReady,
     };
@@ -1759,7 +1776,35 @@ export async function buildIdpStatusSummary(
   const enabledSources = sourceItems.filter((s) => s.enabled);
   const activeUsersCount = users.filter((u) => u.status === 'active').length;
   const offboardedUsersCount = users.filter((u) => u.status === 'offboarded').length;
+  const offboardedByIdpCount = users.filter(
+    (u) => u.status === 'offboarded' && u.statusSource === 'idp',
+  ).length;
   const identityConflictCount = users.filter((u) => Boolean(u.identityConflict)).length;
+  const roleManagementMode =
+    primarySource.roleManagementMode ?? idpConfig.roleManagementMode ?? 'platform_managed';
+  const autoOffboardEnabled =
+    primarySource.autoOffboardEnabled ?? idpConfig.autoOffboardEnabled;
+  const syncIntervalMinutes = Math.max(
+    1,
+    Math.min(
+      1440,
+      Math.round(primarySource.syncIntervalMinutes || idpConfig.syncIntervalMinutes || 15),
+    ),
+  );
+  const effectiveLastSyncAt = primarySource.lastSyncAt ?? idpConfig.lastSyncAt ?? null;
+  const hasActiveSyncableExternalSource = enabledSources.some(
+    (s) =>
+      (s.provider === 'gcp_cloud_identity' || s.provider === 'entra_id') &&
+      s.overallStatus !== 'not_configured',
+  );
+  let nextScheduledSyncAt: string | null = null;
+  if (hasActiveSyncableExternalSource) {
+    const baseMs = effectiveLastSyncAt ? Date.parse(effectiveLastSyncAt) : Number.NaN;
+    const nextMs = Number.isFinite(baseMs)
+      ? baseMs + syncIntervalMinutes * 60_000
+      : Date.now() + syncIntervalMinutes * 60_000;
+    nextScheduledSyncAt = new Date(nextMs).toISOString();
+  }
 
   const primaryStatus = primaryEval?.overallStatus ?? 'not_configured';
   const enabledActionRequired = enabledSources.find(
@@ -1807,7 +1852,10 @@ export async function buildIdpStatusSummary(
       enabledSources.length > 1
         ? `Connected across ${enabledSources.length} identity sources`
         : (primaryEval?.statusHeadline ?? 'Identity provider connected');
-    statusDetail = `${activeUsersCount} active user(s), ${mappings.length} group mapping(s)${multiSourceUsersCount > 0 ? `, ${multiSourceUsersCount} multi-source linked user(s)` : ''}.`;
+    statusDetail =
+      roleManagementMode === 'platform_managed' && mappings.length === 0
+        ? `${activeUsersCount} active user(s), platform-managed roles & teams${multiSourceUsersCount > 0 ? `, ${multiSourceUsersCount} multi-source linked user(s)` : ''}.`
+        : `${activeUsersCount} active user(s), ${mappings.length} group mapping(s)${multiSourceUsersCount > 0 ? `, ${multiSourceUsersCount} multi-source linked user(s)` : ''}.`;
     remediation = null;
   }
 
@@ -1847,15 +1895,15 @@ export async function buildIdpStatusSummary(
     },
     directorySync: {
       mode: primarySource.lastSyncMode ?? idpConfig.lastSyncMode ?? null,
-      lastSyncAt: primarySource.lastSyncAt ?? idpConfig.lastSyncAt ?? null,
+      lastSyncAt: effectiveLastSyncAt,
       groupsDiscovered,
       mappedGroupsCount: mappings.length,
       activeUsersCount,
       offboardedUsersCount,
       multiSourceUsersCount,
       identityConflictCount,
-      autoOffboardEnabled: idpConfig.autoOffboardEnabled,
-      syncIntervalMinutes: idpConfig.syncIntervalMinutes,
+      autoOffboardEnabled,
+      syncIntervalMinutes,
       lastOffboardSkippedReason:
         primarySource.lastOffboardSkippedReason ?? idpConfig.lastOffboardSkippedReason ?? null,
     },
@@ -1868,5 +1916,10 @@ export async function buildIdpStatusSummary(
       totalCount: partners.length,
       enabledCount: partners.filter((p) => p.enabled).length,
     },
+    roleManagementMode,
+    autoOffboardEnabled,
+    syncIntervalMinutes,
+    nextScheduledSyncAt,
+    offboardedByIdpCount,
   };
 }

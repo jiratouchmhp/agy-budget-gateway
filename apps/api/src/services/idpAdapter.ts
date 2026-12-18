@@ -17,7 +17,7 @@ import {
   type User,
   type UserIdentityLink,
 } from '@agy/shared';
-import type { AppConfig } from '../config.js';
+import { isStandaloneIdpProvider, type AppConfig } from '../config.js';
 import { loadStarterBootstrapConfig } from '../db/bootstrap.js';
 import type { ControlPlaneRepository } from '../db/repository.js';
 import type { BudgetEngine } from './budgetEngine.js';
@@ -26,7 +26,10 @@ import type { LiteLlmClient } from './litellmClient.js';
 import {
   evaluateCrossSourceOffboarding,
   idpSourceToConfig,
+  isEmailDomainAllowedForSource,
+  isExplicitPlatformManagedMode,
   resolveCanonicalUserForSource,
+  resolveEffectiveRoleManagementMode,
   resolveMultiSourceMembershipChange,
 } from './multiIdpUserResolver.js';
 
@@ -112,6 +115,7 @@ function synthesizeFallbackPrimarySource(idpConfig: IdpConfig): IdpSourceConfig 
     oidcCitizenIdClaim: idpConfig.oidcCitizenIdClaim ?? '',
     allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
     unmappedUserPolicy: idpConfig.unmappedUserPolicy,
+    roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
     defaultTeamId: idpConfig.defaultTeamId,
     syncIntervalMinutes: idpConfig.syncIntervalMinutes,
     autoOffboardEnabled: idpConfig.autoOffboardEnabled,
@@ -182,6 +186,11 @@ function applyCandidateConfigToSourceAndPolicy(
     allowLocalSelfRegistration:
       candidate.allowLocalSelfRegistration ?? baseSource.allowLocalSelfRegistration,
     unmappedUserPolicy: candidate.unmappedUserPolicy ?? baseSource.unmappedUserPolicy,
+    roleManagementMode:
+      candidate.roleManagementMode ??
+      baseSource.roleManagementMode ??
+      baseConfig.roleManagementMode ??
+      'platform_managed',
     defaultTeamId:
       candidate.defaultTeamId !== undefined ? candidate.defaultTeamId : baseSource.defaultTeamId,
     syncIntervalMinutes: candidate.syncIntervalMinutes ?? baseSource.syncIntervalMinutes,
@@ -189,6 +198,8 @@ function applyCandidateConfigToSourceAndPolicy(
   };
   const idpConfig: IdpConfig = {
     ...baseConfig,
+    roleManagementMode:
+      candidate.roleManagementMode ?? baseConfig.roleManagementMode ?? 'platform_managed',
     accountLinkingPolicy: candidate.accountLinkingPolicy ?? baseConfig.accountLinkingPolicy,
     multiIdpConflictPolicy: candidate.multiIdpConflictPolicy ?? baseConfig.multiIdpConflictPolicy,
     crossSourceOffboardPolicy:
@@ -503,6 +514,45 @@ export class IdpAdapter {
     return revokedDevices.length;
   }
 
+  private async recordSystemAuditEvent(
+    repo: ControlPlaneRepository,
+    entry: {
+      action: string;
+      targetType: string;
+      targetId: string;
+      summary: string;
+      before?: unknown;
+      after?: unknown;
+    },
+  ): Promise<void> {
+    try {
+      const serialize = (val: unknown): string | null => {
+        if (val === undefined || val === null) return null;
+        try {
+          const s = JSON.stringify(val);
+          return s.length > 8192 ? `${s.slice(0, 8192)}...` : s;
+        } catch {
+          return null;
+        }
+      };
+      await repo.recordAdminAuditEvent({
+        actorEmail: 'idp-directory-sync@system',
+        actorRole: 'org_admin',
+        action: entry.action,
+        targetType: entry.targetType,
+        targetId: entry.targetId,
+        summary: entry.summary,
+        beforeJson: serialize(entry.before),
+        afterJson: serialize(entry.after),
+      });
+    } catch (err) {
+      console.warn(
+        '[IdpAdapter] Non-fatal audit write error:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
   /**
    * Reconciles a single `IdpSourceConfig` against the canonical `users` and `user_identities`
    * tables using deterministic Multi-IdP account linking, conflict resolution, and cross-source
@@ -613,7 +663,36 @@ export class IdpAdapter {
     const crossSourceOffboardPolicy =
       effectivePolicyConfig.crossSourceOffboardPolicy ?? 'primary_authoritative';
 
-    const liveResult = await dirSync.fetchMappedMemberships(sourceIdpConfig, sourceMappings);
+    const configuredRoleMode =
+      effectiveSource.roleManagementMode ??
+      effectivePolicyConfig.roleManagementMode ??
+      'platform_managed';
+    const explicitlyPlatformManaged =
+      effectiveCandidateConfig?.roleManagementMode === 'platform_managed' ||
+      isExplicitPlatformManagedMode(repo, effectiveSource.sourceId);
+    const roleManagementMode = resolveEffectiveRoleManagementMode({
+      configuredMode: configuredRoleMode,
+      sourceMappingsCount: sourceMappings.length,
+      unmappedUserPolicy: effectiveSource.unmappedUserPolicy,
+      explicitlyPlatformManaged,
+    });
+
+    const defaultTeam =
+      (effectiveSource.defaultTeamId && teamById.get(effectiveSource.defaultTeamId)?.active
+        ? teamById.get(effectiveSource.defaultTeamId)
+        : undefined) ??
+      (effectivePolicyConfig.defaultTeamId &&
+      teamById.get(effectivePolicyConfig.defaultTeamId)?.active
+        ? teamById.get(effectivePolicyConfig.defaultTeamId)
+        : undefined) ??
+      teams.find((t) => t.active) ??
+      teams[0] ??
+      null;
+
+    const liveResult =
+      roleManagementMode === 'platform_managed'
+        ? await dirSync.fetchAllDirectoryUsers(sourceIdpConfig, sourceMappings)
+        : await dirSync.fetchMappedMemberships(sourceIdpConfig, sourceMappings);
 
     let usersCreated = 0;
     let usersUpdated = 0;
@@ -676,13 +755,24 @@ export class IdpAdapter {
     };
 
     if (liveResult.syncMode === 'directory_api_live') {
+      const hasDomainFilter =
+        roleManagementMode === 'platform_managed' &&
+        ((effectiveSource.allowedDomains?.length ?? 0) > 0 ||
+          (activeProvider === 'gcp_cloud_identity' &&
+            Boolean(effectiveSource.gcpDomain?.trim())));
+      const effectiveMembers = hasDomainFilter
+        ? liveResult.members.filter((m) =>
+            isEmailDomainAllowedForSource(m.email, effectiveSource),
+          )
+        : liveResult.members;
+
       const discoveredByEmail = new Map<string, (typeof liveResult.members)[number]>();
-      for (const member of liveResult.members) {
+      for (const member of effectiveMembers) {
         discoveredByEmail.set(member.email.toLowerCase(), member);
       }
 
       // 1. Reconcile all members returned by the live IdP directory
-      for (const member of liveResult.members) {
+      for (const member of effectiveMembers) {
         const emailLower = member.email.toLowerCase();
         const resolution = await resolveCanonicalUserForSource({
           repo,
@@ -778,7 +868,7 @@ export class IdpAdapter {
                   })) ?? { ...existing, status: 'offboarded', statusSource: 'idp' as const };
                 await markSourceIdentitiesStatus(existing.userId, 'disabled_in_idp');
                 activeOrgAdminIds.delete(existing.userId);
-                keysRevoked += await this.revokeUserVirtualKeys(
+                const userKeysRevoked = await this.revokeUserVirtualKeys(
                   repo,
                   litellmClient,
                   existing.userId,
@@ -786,13 +876,32 @@ export class IdpAdapter {
                   'idp_sync_account_disabled',
                   syncedAt,
                 );
-                await this.revokeUserDevicesAndRedis(
+                keysRevoked += userKeysRevoked;
+                const devicesRevoked = await this.revokeUserDevicesAndRedis(
                   repo,
                   budgetEngine,
                   updated,
                   'idp_sync_account_disabled',
                   syncedAt,
                 );
+                await this.recordSystemAuditEvent(repo, {
+                  action: 'user.idp_offboarded',
+                  targetType: 'user',
+                  targetId: existing.userId,
+                  summary: `Auto-offboarded '${existing.email}' (IdP account disabled in '${effectiveSource.name}'; revoked ${userKeysRevoked} key(s) & ${devicesRevoked} device(s))`,
+                  before: {
+                    status: existing.status,
+                    statusSource: existing.statusSource ?? 'idp',
+                  },
+                  after: {
+                    email: existing.email,
+                    reason: 'idp_account_disabled',
+                    sourceId: effectiveSource.sourceId,
+                    sourceName: effectiveSource.name,
+                    keysRevoked: userKeysRevoked,
+                    devicesRevoked,
+                  },
+                });
                 usersOffboarded += 1;
                 usersUpdated += 1;
               }
@@ -818,6 +927,272 @@ export class IdpAdapter {
               }
             }
           }
+          continue;
+        }
+
+        if (roleManagementMode === 'platform_managed') {
+          if (resolution.outcome === 'conflict') {
+            conflictsFlagged += 1;
+            const conflictDetail =
+              `Source "${effectiveSource.name}" could not link "${emailLower}" (${resolution.reason})`;
+            pushPlannedAction({
+              email: emailLower,
+              action: 'conflict_flagged',
+              fromTeam: resolution.existingUser?.teamId ?? null,
+              toTeam: resolution.existingUser?.teamId ?? defaultTeam?.teamId ?? null,
+              fromRole: resolution.existingUser?.role ?? null,
+              toRole: resolution.existingUser?.role ?? 'developer',
+              reason: resolution.reason,
+            });
+            if (!dryRun && resolution.existingUser) {
+              await repo.updateUser(resolution.existingUser.userId, {
+                identityConflict: true,
+                identityConflictDetail: conflictDetail.slice(0, 500),
+                lastIdpSyncAt: syncedAt,
+              });
+            }
+            continue;
+          }
+
+          if (resolution.outcome === 'create_new') {
+            if (!defaultTeam) {
+              continue;
+            }
+            plannedCreates += 1;
+            pushPlannedAction({
+              email: emailLower,
+              action: 'create',
+              fromTeam: null,
+              toTeam: defaultTeam.teamId,
+              fromRole: null,
+              toRole: 'developer',
+              reason: 'idp_directory_user_sync',
+            });
+            if (!dryRun) {
+              const created = await repo.createUser({
+                email: emailLower,
+                displayName: member.displayName,
+                orgId: defaultTeam.orgId,
+                buId: defaultTeam.buId,
+                teamId: defaultTeam.teamId,
+                role: 'developer',
+                status: 'active',
+                statusSource: 'idp',
+                idpProvider: activeProvider,
+                idpSubject: member.idpSubject,
+                authoritativeSourceId: effectiveSource.sourceId,
+                identityConflict: false,
+                identityConflictDetail: null,
+                lastIdpSyncAt: syncedAt,
+              });
+              const savedIdentity = await repo.upsertUserIdentity({
+                userId: created.userId,
+                sourceId: effectiveSource.sourceId,
+                idpProvider: activeProvider,
+                idpSubject: member.idpSubject,
+                externalEmail: emailLower,
+                emailVerified: true,
+                isAuthoritative: true,
+                status: 'active',
+                lastGroups: member.groupIds,
+                lastSeenAt: syncedAt,
+              });
+              upsertIdentityInCache(identitiesByUserId, savedIdentity);
+              const policy = await repo.upsertBudgetPolicy('user', created.userId, {
+                monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
+                dailyUsdLimit: defaultPolicy.dailyUsdLimit,
+                alertPct1: defaultPolicy.alertPct1,
+                alertPct2: defaultPolicy.alertPct2,
+                downgradePct: defaultPolicy.downgradePct,
+                hardStopPct: defaultPolicy.hardStopPct,
+                downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+                updatedBy: 'idp-directory-sync',
+              });
+              if (budgetEngine) {
+                await budgetEngine.syncPolicyToRedis(policy);
+                await budgetEngine.syncUserIdentityToRedis(created);
+              }
+              usersCreated += 1;
+              processedUserIds.add(created.userId);
+            }
+            continue;
+          }
+
+          // Existing canonical user in platform_managed mode:
+          // NEVER overwrite existing.role, existing.buId, or existing.teamId!
+          const existing = resolution.user!;
+          const isNewIdentityLink =
+            resolution.outcome === 'linked_by_email' ||
+            !resolution.identity ||
+            resolution.identity.status !== 'active';
+
+          const authoritativeSource = existing.authoritativeSourceId
+            ? (sourceById.get(existing.authoritativeSourceId) ?? null)
+            : null;
+          const incomingIsAuthoritative =
+            !existing.authoritativeSourceId ||
+            authoritativeSource === null ||
+            effectiveSource.sourceId === existing.authoritativeSourceId ||
+            effectiveSource.priority <= authoritativeSource.priority;
+          const nextAuthoritativeSourceId = incomingIsAuthoritative
+            ? effectiveSource.sourceId
+            : (existing.authoritativeSourceId ?? effectiveSource.sourceId);
+
+          const isAdminSuspended =
+            existing.status === 'suspended' && existing.statusSource === 'admin';
+          const isAdminOffboarded =
+            existing.status === 'offboarded' && existing.statusSource === 'admin';
+          const disabledInOtherSource = (identitiesByUserId.get(existing.userId) ?? []).some(
+            (id) =>
+              id.status === 'disabled_in_idp' &&
+              id.sourceId !== null &&
+              id.sourceId !== effectiveSource.sourceId,
+          );
+          const canReactivate =
+            incomingIsAuthoritative &&
+            !disabledInOtherSource &&
+            (existing.status === 'offboarded' || existing.status === 'suspended') &&
+            (existing.statusSource ?? 'idp') === 'idp';
+          const nextStatus: User['status'] = canReactivate ? 'active' : existing.status;
+          const nextStatusSource =
+            isAdminSuspended || isAdminOffboarded
+              ? ('admin' as const)
+              : canReactivate
+                ? ('idp' as const)
+                : existing.statusSource;
+          const statusReactivated = canReactivate && nextStatus === 'active';
+
+          const nextDisplayName =
+            incomingIsAuthoritative && member.displayName
+              ? member.displayName
+              : existing.displayName;
+          const hasFieldChange =
+            nextDisplayName !== existing.displayName || nextStatus !== existing.status;
+
+          if (isNewIdentityLink) {
+            identitiesLinked += 1;
+          }
+
+          if (isAdminSuspended || isAdminOffboarded) {
+            pushPlannedAction({
+              email: existing.email,
+              action: 'skip_admin_suspended',
+              fromTeam: existing.teamId,
+              toTeam: existing.teamId,
+              fromRole: existing.role,
+              toRole: existing.role,
+              reason: 'admin_suspension_preserved',
+            });
+          } else if (statusReactivated) {
+            pushPlannedAction({
+              email: existing.email,
+              action: 'reactivate',
+              fromTeam: existing.teamId,
+              toTeam: existing.teamId,
+              fromRole: existing.role,
+              toRole: existing.role,
+              reason: 'idp_member_reactivated',
+            });
+          } else if (isNewIdentityLink && !hasFieldChange) {
+            pushPlannedAction({
+              email: existing.email,
+              action: 'link_identity',
+              fromTeam: existing.teamId,
+              toTeam: existing.teamId,
+              fromRole: existing.role,
+              toRole: existing.role,
+              reason: resolution.reason,
+            });
+          } else if (hasFieldChange) {
+            pushPlannedAction({
+              email: existing.email,
+              action: 'update',
+              fromTeam: existing.teamId,
+              toTeam: existing.teamId,
+              fromRole: existing.role,
+              toRole: existing.role,
+              reason: 'idp_directory_user_sync',
+            });
+          }
+
+          if (hasFieldChange) {
+            plannedUpdates += 1;
+          }
+
+          if (!dryRun) {
+            const updated =
+              (await repo.updateUser(existing.userId, {
+                displayName: nextDisplayName,
+                status: nextStatus,
+                ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
+                authoritativeSourceId: nextAuthoritativeSourceId,
+                lastIdpSyncAt: syncedAt,
+              })) ?? {
+                ...existing,
+                displayName: nextDisplayName,
+                status: nextStatus,
+                ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
+                authoritativeSourceId: nextAuthoritativeSourceId,
+              };
+            const savedIdentity = await repo.upsertUserIdentity({
+              userId: existing.userId,
+              sourceId: effectiveSource.sourceId,
+              idpProvider: activeProvider,
+              idpSubject: member.idpSubject,
+              externalEmail: emailLower,
+              emailVerified: true,
+              isAuthoritative: incomingIsAuthoritative,
+              status: 'active',
+              lastGroups: member.groupIds,
+              lastSeenAt: syncedAt,
+            });
+            upsertIdentityInCache(identitiesByUserId, savedIdentity);
+
+            if (existing.role === 'org_admin' && nextStatus === 'active') {
+              activeOrgAdminIds.add(existing.userId);
+            }
+            if (!(await repo.getBudgetPolicy('user', existing.userId))) {
+              const policy = await repo.upsertBudgetPolicy('user', existing.userId, {
+                monthlyUsdLimit: defaultPolicy.monthlyUsdLimit,
+                dailyUsdLimit: defaultPolicy.dailyUsdLimit,
+                alertPct1: defaultPolicy.alertPct1,
+                alertPct2: defaultPolicy.alertPct2,
+                downgradePct: defaultPolicy.downgradePct,
+                hardStopPct: defaultPolicy.hardStopPct,
+                downgradeMap: { ...DEFAULT_DOWNGRADE_MAP },
+                updatedBy: 'idp-directory-sync',
+              });
+              if (budgetEngine) {
+                await budgetEngine.syncPolicyToRedis(policy);
+              }
+            }
+            if (statusReactivated) {
+              if (budgetEngine) {
+                await budgetEngine.syncUserIdentityToRedis(updated);
+              }
+              await this.recordSystemAuditEvent(repo, {
+                action: 'user.idp_reactivated',
+                targetType: 'user',
+                targetId: existing.userId,
+                summary: `Reactivated '${existing.email}' from '${existing.status}' via IdP directory sync ('${effectiveSource.name}')`,
+                before: {
+                  status: existing.status,
+                  statusSource: existing.statusSource ?? 'idp',
+                },
+                after: {
+                  email: existing.email,
+                  status: 'active',
+                  statusSource: 'idp',
+                  sourceId: effectiveSource.sourceId,
+                  sourceName: effectiveSource.name,
+                },
+              });
+            }
+            if (hasFieldChange) {
+              usersUpdated += 1;
+            }
+          }
+          processedUserIds.add(existing.userId);
           continue;
         }
 
@@ -916,6 +1291,7 @@ export class IdpAdapter {
             });
             if (budgetEngine) {
               await budgetEngine.syncPolicyToRedis(policy);
+              await budgetEngine.syncUserIdentityToRedis(created);
             }
             usersCreated += 1;
             processedUserIds.add(created.userId);
@@ -951,21 +1327,31 @@ export class IdpAdapter {
           isLastOrgAdmin,
         });
 
-        // ACC-01: Preserve admin-initiated suspensions durably — IdP sync MUST NEVER reactivate them
+        // ACC-01: Preserve admin-initiated suspensions durably — IdP sync MUST NEVER reactivate them.
+        // Also never allow a non-authoritative secondary source to reactivate an offboarded user
+        // whose primary/authoritative identity is disabled or offboarded.
         const isAdminSuspended =
           existing.status === 'suspended' && existing.statusSource === 'admin';
         const isAdminOffboarded =
           existing.status === 'offboarded' && existing.statusSource === 'admin';
-        const nextStatus: User['status'] =
-          isAdminSuspended || isAdminOffboarded
-            ? existing.status
-            : existing.status === 'suspended'
-              ? 'active'
-              : existing.status;
+        const disabledInOtherSource = (identitiesByUserId.get(existing.userId) ?? []).some(
+          (id) =>
+            id.status === 'disabled_in_idp' &&
+            id.sourceId !== null &&
+            id.sourceId !== effectiveSource.sourceId,
+        );
+        const canReactivate =
+          !isAdminSuspended &&
+          !isAdminOffboarded &&
+          (existing.status === 'suspended' ||
+            (existing.status === 'offboarded' &&
+              membershipRes.incomingIsAuthoritative &&
+              !disabledInOtherSource));
+        const nextStatus: User['status'] = canReactivate ? 'active' : existing.status;
         const nextStatusSource =
           isAdminSuspended || isAdminOffboarded
             ? ('admin' as const)
-            : existing.status === 'suspended' && nextStatus === 'active'
+            : canReactivate
               ? ('idp' as const)
               : existing.statusSource;
 
@@ -975,7 +1361,7 @@ export class IdpAdapter {
         const nextBuId = membershipRes.nextBuId;
         const nextTeamId = membershipRes.nextTeamId;
         const nextRole = membershipRes.nextRole;
-        const statusReactivated = existing.status === 'suspended' && nextStatus === 'active';
+        const statusReactivated = canReactivate && nextStatus === 'active';
 
         const nextConflict = membershipRes.flagConflict
           ? true
@@ -1054,18 +1440,27 @@ export class IdpAdapter {
         }
 
         if (!dryRun) {
-          await repo.updateUser(existing.userId, {
-            displayName: nextDisplayName,
-            buId: nextBuId,
-            teamId: nextTeamId,
-            role: nextRole,
-            status: nextStatus,
-            ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
-            authoritativeSourceId: membershipRes.nextAuthoritativeSourceId,
-            identityConflict: nextConflict,
-            identityConflictDetail: nextConflictDetail ? nextConflictDetail.slice(0, 500) : null,
-            lastIdpSyncAt: syncedAt,
-          });
+          const updatedUser =
+            (await repo.updateUser(existing.userId, {
+              displayName: nextDisplayName,
+              buId: nextBuId,
+              teamId: nextTeamId,
+              role: nextRole,
+              status: nextStatus,
+              ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
+              authoritativeSourceId: membershipRes.nextAuthoritativeSourceId,
+              identityConflict: nextConflict,
+              identityConflictDetail: nextConflictDetail ? nextConflictDetail.slice(0, 500) : null,
+              lastIdpSyncAt: syncedAt,
+            })) ?? {
+              ...existing,
+              displayName: nextDisplayName,
+              buId: nextBuId,
+              teamId: nextTeamId,
+              role: nextRole,
+              status: nextStatus,
+              ...(nextStatusSource ? { statusSource: nextStatusSource } : {}),
+            };
           const savedIdentity = await repo.upsertUserIdentity({
             userId: existing.userId,
             sourceId: effectiveSource.sourceId,
@@ -1100,6 +1495,28 @@ export class IdpAdapter {
               await budgetEngine.syncPolicyToRedis(policy);
             }
           }
+          if (statusReactivated) {
+            if (budgetEngine) {
+              await budgetEngine.syncUserIdentityToRedis(updatedUser);
+            }
+            await this.recordSystemAuditEvent(repo, {
+              action: 'user.idp_reactivated',
+              targetType: 'user',
+              targetId: existing.userId,
+              summary: `Reactivated '${existing.email}' from '${existing.status}' via IdP directory sync ('${effectiveSource.name}')`,
+              before: {
+                status: existing.status,
+                statusSource: existing.statusSource ?? 'idp',
+              },
+              after: {
+                email: existing.email,
+                status: 'active',
+                statusSource: 'idp',
+                sourceId: effectiveSource.sourceId,
+                sourceName: effectiveSource.name,
+              },
+            });
+          }
           if (hasFieldChange || conflictStateChanged) {
             usersUpdated += 1;
           }
@@ -1107,16 +1524,27 @@ export class IdpAdapter {
         processedUserIds.add(existing.userId);
       }
 
-      // 2. Auto-offboard / unlink active users managed by THIS source who are absent from ALL mapped groups.
-      // Safety gates: NEVER auto-offboard when any mapped group failed, pagination truncated,
-      // or >25% of active users in this source would be offboarded at once (circuit breaker).
-      if (sourceIdpConfig.autoOffboardEnabled && liveResult.groupsDiscovered > 0) {
+      // 2. Auto-offboard / unlink active users managed by THIS source who are absent from the live directory.
+      // Safety gates: NEVER auto-offboard when any group/directory API call failed, pagination truncated,
+      // directory returned empty while active synced users exist, or >25% of active users would be offboarded at once.
+      const shouldEvaluateOffboarding =
+        sourceIdpConfig.autoOffboardEnabled &&
+        !isStandaloneIdpProvider(activeProvider) &&
+        (roleManagementMode === 'platform_managed'
+          ? true
+          : liveResult.groupsDiscovered > 0);
+
+      if (shouldEvaluateOffboarding) {
         if (!liveResult.allMappedGroupsSucceeded) {
           offboardSkippedReason =
-            'Auto-offboarding skipped because one or more mapped IdP groups returned an API error during sync.';
+            roleManagementMode === 'platform_managed'
+              ? 'Auto-offboarding skipped because the IdP directory API returned an API error during sync.'
+              : 'Auto-offboarding skipped because one or more mapped IdP groups returned an API error during sync.';
         } else if (liveResult.truncated) {
           offboardSkippedReason =
-            'Auto-offboarding skipped because IdP group membership pagination hit the safety cap (truncated result).';
+            roleManagementMode === 'platform_managed'
+              ? 'Auto-offboarding skipped because IdP directory pagination hit the safety cap (truncated result).'
+              : 'Auto-offboarding skipped because IdP group membership pagination hit the safety cap (truncated result).';
         } else {
           const activeSourceUsers = users.filter((u) => {
             if (u.status !== 'active') return false;
@@ -1130,133 +1558,174 @@ export class IdpAdapter {
                     (ui.sourceId === null && isSoleOrPrimaryForProvider)),
               );
             }
+            if (isStandaloneIdpProvider(u.idpProvider)) return false;
             return u.idpProvider === activeProvider && isSoleOrPrimaryForProvider;
           });
 
-          const absentUsers = activeSourceUsers.filter((user) => {
-            if (processedUserIds.has(user.userId)) return false;
-            const emailLower = user.email.toLowerCase();
-            if (emailLower === bootstrapAdminEmail) return false;
-            if (discoveredByEmail.has(emailLower)) return false;
-            return true;
-          });
-
-          const toOffboard: Array<{ user: User; reason: string }> = [];
-          const toUnlinkOnly: Array<{
-            user: User;
-            promotedAuthoritativeSourceId: string | null;
-            promotedAuthoritativeIdentityId: string | null;
-            reason: string;
-          }> = [];
-
-          for (const user of absentUsers) {
-            const evalRes = evaluateCrossSourceOffboarding({
-              user,
-              absentSource: effectiveSource,
-              allUserIdentities: identitiesByUserId.get(user.userId) ?? [],
-              allSources: effectiveAllSources,
-              crossSourceOffboardPolicy,
-              explicitlyDisabledInIdp: false,
-            });
-            if (evalRes.decision === 'preserve_admin_status') {
-              continue;
-            }
-            if (evalRes.decision === 'unlink_secondary_only') {
-              toUnlinkOnly.push({
-                user,
-                promotedAuthoritativeSourceId: evalRes.promotedAuthoritativeSourceId,
-                promotedAuthoritativeIdentityId: evalRes.promotedAuthoritativeIdentityId,
-                reason: evalRes.reason,
-              });
-            } else if (canSafelyOffboardUser(user.userId)) {
-              toOffboard.push({ user, reason: evalRes.reason });
-            }
-          }
-
-          const offboardRatio =
-            activeSourceUsers.length > 0 ? toOffboard.length / activeSourceUsers.length : 0;
-          if (!forceOffboard && activeSourceUsers.length >= 5 && offboardRatio > 0.25) {
+          if (
+            roleManagementMode === 'platform_managed' &&
+            effectiveMembers.length === 0 &&
+            activeSourceUsers.length > 0 &&
+            !forceOffboard
+          ) {
             offboardSkippedReason =
-              `Safety circuit breaker paused auto-offboarding: ${toOffboard.length} of ` +
-              `${activeSourceUsers.length} active IdP users (${Math.round(offboardRatio * 100)}%) were absent ` +
-              `from mapped groups (>25% threshold). Inspect group mappings or pass forceOffboard=true.`;
+              `Safety empty-directory guard paused auto-offboarding: IdP directory returned 0 users ` +
+              `while ${activeSourceUsers.length} active synced user(s) exist. Verify directory API permissions or pass forceOffboard=true.`;
           } else {
-            for (const item of toUnlinkOnly) {
-              const { user } = item;
-              secondaryIdentitiesUnlinked += 1;
-              pushPlannedAction({
-                email: user.email,
-                action: 'unlink_secondary_identity',
-                fromTeam: user.teamId,
-                toTeam: user.teamId,
-                fromRole: user.role,
-                toRole: user.role,
-                reason: item.reason,
+            const absentUsers = activeSourceUsers.filter((user) => {
+              if (processedUserIds.has(user.userId)) return false;
+              const emailLower = user.email.toLowerCase();
+              if (emailLower === bootstrapAdminEmail) return false;
+              if (discoveredByEmail.has(emailLower)) return false;
+              return true;
+            });
+
+            const toOffboard: Array<{ user: User; reason: string }> = [];
+            const toUnlinkOnly: Array<{
+              user: User;
+              promotedAuthoritativeSourceId: string | null;
+              promotedAuthoritativeIdentityId: string | null;
+              reason: string;
+            }> = [];
+
+            for (const user of absentUsers) {
+              const evalRes = evaluateCrossSourceOffboarding({
+                user,
+                absentSource: effectiveSource,
+                allUserIdentities: identitiesByUserId.get(user.userId) ?? [],
+                allSources: effectiveAllSources,
+                crossSourceOffboardPolicy,
+                explicitlyDisabledInIdp: false,
               });
-              if (!dryRun) {
-                await markSourceIdentitiesStatus(user.userId, 'unlinked');
-                const promotePatch =
-                  item.promotedAuthoritativeSourceId &&
-                  item.promotedAuthoritativeSourceId !== user.authoritativeSourceId
-                    ? { authoritativeSourceId: item.promotedAuthoritativeSourceId }
-                    : {};
-                if (item.promotedAuthoritativeIdentityId) {
-                  const promotedId = await repo.updateUserIdentityStatus(
-                    item.promotedAuthoritativeIdentityId,
-                    { isAuthoritative: true },
-                  );
-                  if (promotedId) upsertIdentityInCache(identitiesByUserId, promotedId);
-                }
-                await repo.updateUser(user.userId, {
-                  ...promotePatch,
-                  lastIdpSyncAt: syncedAt,
-                });
+              if (evalRes.decision === 'preserve_admin_status') {
+                continue;
               }
-              processedUserIds.add(user.userId);
+              if (evalRes.decision === 'unlink_secondary_only') {
+                toUnlinkOnly.push({
+                  user,
+                  promotedAuthoritativeSourceId: evalRes.promotedAuthoritativeSourceId,
+                  promotedAuthoritativeIdentityId: evalRes.promotedAuthoritativeIdentityId,
+                  reason: evalRes.reason,
+                });
+              } else if (canSafelyOffboardUser(user.userId)) {
+                toOffboard.push({ user, reason: evalRes.reason });
+              }
             }
 
-            for (const item of toOffboard) {
-              const { user } = item;
-              if (!canSafelyOffboardUser(user.userId)) continue;
-              plannedOffboards += 1;
-              plannedUpdates += 1;
-              pushPlannedAction({
-                email: user.email,
-                action: 'offboard',
-                fromTeam: user.teamId,
-                toTeam: null,
-                fromRole: user.role,
-                toRole: null,
-                reason: 'removed_from_mapped_groups',
-              });
-              if (!dryRun) {
-                const updated =
-                  (await repo.updateUser(user.userId, {
-                    status: 'offboarded',
-                    statusSource: 'idp',
+            const offboardRatio =
+              activeSourceUsers.length > 0 ? toOffboard.length / activeSourceUsers.length : 0;
+            if (!forceOffboard && activeSourceUsers.length >= 5 && offboardRatio > 0.25) {
+              offboardSkippedReason =
+                `Safety circuit breaker paused auto-offboarding: ${toOffboard.length} of ` +
+                `${activeSourceUsers.length} active IdP users (${Math.round(offboardRatio * 100)}%) were absent ` +
+                `from ${roleManagementMode === 'platform_managed' ? 'the IdP directory' : 'mapped groups'} (>25% threshold). ` +
+                `Inspect directory configuration or pass forceOffboard=true.`;
+            } else {
+              for (const item of toUnlinkOnly) {
+                const { user } = item;
+                secondaryIdentitiesUnlinked += 1;
+                pushPlannedAction({
+                  email: user.email,
+                  action: 'unlink_secondary_identity',
+                  fromTeam: user.teamId,
+                  toTeam: user.teamId,
+                  fromRole: user.role,
+                  toRole: user.role,
+                  reason: item.reason,
+                });
+                if (!dryRun) {
+                  await markSourceIdentitiesStatus(user.userId, 'unlinked');
+                  const promotePatch =
+                    item.promotedAuthoritativeSourceId &&
+                    item.promotedAuthoritativeSourceId !== user.authoritativeSourceId
+                      ? { authoritativeSourceId: item.promotedAuthoritativeSourceId }
+                      : {};
+                  if (item.promotedAuthoritativeIdentityId) {
+                    const promotedId = await repo.updateUserIdentityStatus(
+                      item.promotedAuthoritativeIdentityId,
+                      { isAuthoritative: true },
+                    );
+                    if (promotedId) upsertIdentityInCache(identitiesByUserId, promotedId);
+                  }
+                  await repo.updateUser(user.userId, {
+                    ...promotePatch,
                     lastIdpSyncAt: syncedAt,
-                  })) ?? { ...user, status: 'offboarded', statusSource: 'idp' as const };
-                await markSourceIdentitiesStatus(user.userId, 'unlinked');
-                activeOrgAdminIds.delete(user.userId);
-                keysRevoked += await this.revokeUserVirtualKeys(
-                  repo,
-                  litellmClient,
-                  user.userId,
-                  user.email,
-                  'idp_sync_removed_from_mapped_groups',
-                  syncedAt,
-                );
-                await this.revokeUserDevicesAndRedis(
-                  repo,
-                  budgetEngine,
-                  updated,
-                  'idp_sync_removed_from_mapped_groups',
-                  syncedAt,
-                );
-                usersOffboarded += 1;
-                usersUpdated += 1;
+                  });
+                }
+                processedUserIds.add(user.userId);
               }
-              processedUserIds.add(user.userId);
+
+              const plannedOffboardReason =
+                roleManagementMode === 'platform_managed'
+                  ? 'removed_from_idp_directory'
+                  : 'removed_from_mapped_groups';
+              const revokeOffboardReason =
+                roleManagementMode === 'platform_managed'
+                  ? 'idp_user_removed_from_directory'
+                  : 'idp_sync_removed_from_mapped_groups';
+
+              for (const item of toOffboard) {
+                const { user } = item;
+                if (!canSafelyOffboardUser(user.userId)) continue;
+                plannedOffboards += 1;
+                plannedUpdates += 1;
+                pushPlannedAction({
+                  email: user.email,
+                  action: 'offboard',
+                  fromTeam: user.teamId,
+                  toTeam: null,
+                  fromRole: user.role,
+                  toRole: null,
+                  reason: plannedOffboardReason,
+                });
+                if (!dryRun) {
+                  const updated =
+                    (await repo.updateUser(user.userId, {
+                      status: 'offboarded',
+                      statusSource: 'idp',
+                      lastIdpSyncAt: syncedAt,
+                    })) ?? { ...user, status: 'offboarded', statusSource: 'idp' as const };
+                  await markSourceIdentitiesStatus(user.userId, 'unlinked');
+                  activeOrgAdminIds.delete(user.userId);
+                  const userKeysRevoked = await this.revokeUserVirtualKeys(
+                    repo,
+                    litellmClient,
+                    user.userId,
+                    user.email,
+                    revokeOffboardReason,
+                    syncedAt,
+                  );
+                  keysRevoked += userKeysRevoked;
+                  const devicesRevoked = await this.revokeUserDevicesAndRedis(
+                    repo,
+                    budgetEngine,
+                    updated,
+                    revokeOffboardReason,
+                    syncedAt,
+                  );
+                  await this.recordSystemAuditEvent(repo, {
+                    action: 'user.idp_offboarded',
+                    targetType: 'user',
+                    targetId: user.userId,
+                    summary: `Auto-offboarded '${user.email}' (${revokeOffboardReason} in '${effectiveSource.name}'; revoked ${userKeysRevoked} key(s) & ${devicesRevoked} device(s))`,
+                    before: {
+                      status: user.status,
+                      statusSource: user.statusSource ?? 'idp',
+                    },
+                    after: {
+                      email: user.email,
+                      reason: revokeOffboardReason,
+                      sourceId: effectiveSource.sourceId,
+                      sourceName: effectiveSource.name,
+                      keysRevoked: userKeysRevoked,
+                      devicesRevoked,
+                    },
+                  });
+                  usersOffboarded += 1;
+                  usersUpdated += 1;
+                }
+                processedUserIds.add(user.userId);
+              }
             }
           }
         }
@@ -1293,9 +1762,10 @@ export class IdpAdapter {
 
       const isUserOwnedByThisSource =
         !user.authoritativeSourceId || user.authoritativeSourceId === effectiveSource.sourceId;
-      const teamMapping = isUserOwnedByThisSource
-        ? sourceMappings.find((m) => m.teamId === user.teamId)
-        : undefined;
+      const teamMapping =
+        roleManagementMode !== 'platform_managed' && isUserOwnedByThisSource
+          ? sourceMappings.find((m) => m.teamId === user.teamId)
+          : undefined;
       if (teamMapping && teamMapping.buId !== user.buId) {
         plannedUpdates += 1;
         pushPlannedAction({

@@ -7,6 +7,7 @@ import type {
 } from './types.js';
 
 export * from './types.js';
+export * from './rbac.js';
 export {
   MICRO_USD,
   DEFAULT_BUDGET_THRESHOLDS,

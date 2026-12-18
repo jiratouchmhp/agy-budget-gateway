@@ -29,6 +29,8 @@ export const AuthModeSchema = z.enum([
 
 export const UnmappedUserPolicySchema = z.enum(['deny', 'jit_default_team']);
 
+export const IdpRoleManagementModeSchema = z.enum(['platform_managed', 'idp_group_mapped']);
+
 export const IdpSyncModeSchema = z.enum([
   'directory_api_live',
   'jit_claims_only',
@@ -700,6 +702,7 @@ export const UserSchema = z.object({
   authoritativeSourceId: z.string().nullable().optional(),
   identityConflict: z.boolean().optional(),
   identityConflictDetail: z.string().nullable().optional(),
+  hasLocalPassword: z.boolean().optional(),
   lastIdpSyncAt: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -771,6 +774,7 @@ export const CreateUserInputSchema = z.object({
   identityConflictDetail: z.string().trim().max(500).nullable().optional(),
   monthlyUsdLimit: z.number().min(0).max(500_000).optional(),
   dailyUsdLimit: z.number().min(0).max(100_000).nullable().optional(),
+  password: z.string().min(10).max(128).optional(),
 });
 
 export const UpdateUserInputSchema = z.object({
@@ -785,6 +789,19 @@ export const UpdateUserInputSchema = z.object({
   identityConflict: z.boolean().optional(),
   identityConflictDetail: z.string().trim().max(500).nullable().optional(),
 });
+
+export const AdminSetUserPasswordInputSchema = z.object({
+  password: z.string().min(10).max(128),
+});
+
+export type AdminSetUserPasswordInput = z.infer<typeof AdminSetUserPasswordInputSchema>;
+
+export const ChangeOwnPasswordInputSchema = z.object({
+  currentPassword: z.string().min(1).max(128),
+  newPassword: z.string().min(10).max(128),
+});
+
+export type ChangeOwnPasswordInput = z.infer<typeof ChangeOwnPasswordInputSchema>;
 
 // ---------------------------------------------------------------------------
 // (b) Budget Policy CRUD Schemas
@@ -1633,6 +1650,7 @@ export const IdpConfigSchema = z.object({
   oidcAcrValues: z.string().optional().default(''),
   oidcCitizenIdClaim: z.string().optional().default(''),
   unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
+  roleManagementMode: IdpRoleManagementModeSchema.optional().default('platform_managed'),
   defaultTeamId: z.string().nullable().default(null),
   allowLocalSelfRegistration: z.boolean().default(false),
   bootstrapAdminRetired: z.boolean().default(false),
@@ -1668,6 +1686,7 @@ export const UpdateIdpConfigInputSchema = z.object({
   oidcAcrValues: z.string().trim().max(256).optional(),
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  roleManagementMode: IdpRoleManagementModeSchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
   bootstrapAdminRetired: z.boolean().optional(),
@@ -1709,6 +1728,7 @@ export const IdpSourceConfigSchema = z.object({
   oidcCitizenIdClaim: z.string().default(''),
   allowLocalSelfRegistration: z.boolean().default(false),
   unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
+  roleManagementMode: IdpRoleManagementModeSchema.optional().default('platform_managed'),
   defaultTeamId: z.string().nullable().default(null),
   syncIntervalMinutes: z.number().int().min(1).max(1440).default(15),
   autoOffboardEnabled: z.boolean().default(false),
@@ -1749,6 +1769,7 @@ export const CreateIdpSourceInputSchema = z.object({
   oidcCitizenIdClaim: z.string().trim().max(64).default(''),
   allowLocalSelfRegistration: z.boolean().default(false),
   unmappedUserPolicy: UnmappedUserPolicySchema.default('deny'),
+  roleManagementMode: IdpRoleManagementModeSchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional().default(null),
   syncIntervalMinutes: z.number().int().min(5).max(1440).default(15),
   autoOffboardEnabled: z.boolean().default(false),
@@ -1779,6 +1800,7 @@ export const UpdateIdpSourceInputSchema = z.object({
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  roleManagementMode: IdpRoleManagementModeSchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
   syncIntervalMinutes: z.number().int().min(5).max(1440).optional(),
   autoOffboardEnabled: z.boolean().optional(),
@@ -2042,6 +2064,11 @@ export const IdpStatusSummarySchema = z.object({
     totalCount: z.number().int().min(0),
     enabledCount: z.number().int().min(0),
   }),
+  roleManagementMode: IdpRoleManagementModeSchema.optional(),
+  autoOffboardEnabled: z.boolean().optional(),
+  syncIntervalMinutes: z.number().int().min(1).max(1440).optional(),
+  nextScheduledSyncAt: z.string().nullable().optional(),
+  offboardedByIdpCount: z.number().int().min(0).optional(),
 });
 
 export const IdpTestConnectionInputSchema = z.object({
@@ -2581,6 +2608,7 @@ export const OpsCapabilitiesSchema = z.object({
   oidcSsoReady: z.boolean(),
   oidcProviderLabel: z.string(),
   unmappedUserPolicy: UnmappedUserPolicySchema,
+  roleManagementMode: IdpRoleManagementModeSchema.optional(),
   allowLocalSelfRegistration: z.boolean(),
   bootstrapAdminRetired: z.boolean(),
   controlPlaneServiceAccountEmail: z.string().nullable(),
@@ -2727,6 +2755,7 @@ export const OnboardingSaveIdpInputSchema = z.object({
   oidcCitizenIdClaim: z.string().trim().max(64).optional(),
   allowLocalSelfRegistration: z.boolean().optional(),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  roleManagementMode: IdpRoleManagementModeSchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
   syncIntervalMinutes: z.number().int().min(5).max(1440).optional(),
   autoOffboardEnabled: z.boolean().optional(),
@@ -2747,7 +2776,82 @@ export const OnboardingSaveRoleMappingsInputSchema = z.object({
   replaceExisting: z.boolean().default(false),
   mappings: z.array(OnboardingRoleMappingRuleSchema).max(100),
   unmappedUserPolicy: UnmappedUserPolicySchema.optional(),
+  roleManagementMode: IdpRoleManagementModeSchema.optional(),
   defaultTeamId: OptionalNullableTeamIdSchema.optional(),
+});
+
+export const OnboardingRoleMappingsInputSchema = OnboardingSaveRoleMappingsInputSchema;
+
+export const AuthPostureSchema = z.enum(['standalone_local', 'hybrid', 'idp_enforced']);
+
+export const SegregationOfDutiesRuleSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  description: z.string().min(1),
+});
+
+export const RolePermissionMatrixEntrySchema = z.object({
+  role: UserRoleSchema,
+  label: z.string().min(1),
+  scope: z.string().min(1),
+  summary: z.string().min(1),
+  description: z.string().optional(),
+  canViewOrgAndFinops: z.boolean(),
+  canManageOrgAndBus: z.boolean(),
+  canManageTeams: z.boolean(),
+  canManageUsers: z.boolean(),
+  canEditMemberCaps: z.boolean(),
+  canApproveTopUps: z.boolean(),
+  canIssueEmergencyTopUp: z.boolean(),
+  canManageModelsAndVault: z.boolean(),
+  canViewModels: z.boolean(),
+  canUseGatewaySimulator: z.boolean(),
+  canViewSystemHealth: z.boolean(),
+  canManageSettingsAndGuardrails: z.boolean(),
+  canViewSettingsReadOnly: z.boolean(),
+  canManageIdentityAndSync: z.boolean(),
+  canViewIdentityReadOnly: z.boolean(),
+  canViewRolesMatrix: z.boolean(),
+  canManageDevicesAndKeys: z.boolean(),
+  canViewFinopsAndToolAudit: z.boolean(),
+  canViewSocPromptAudit: z.boolean(),
+  canViewAdminAudit: z.boolean(),
+  canApprove: z.boolean(),
+  viewSoc: z.boolean(),
+  manageModelsAndOps: z.boolean(),
+  manageBudgets: z.boolean(),
+  developerPortal: z.boolean(),
+  canEditOrgStructure: z.boolean(),
+  permissions: z
+    .object({
+      viewOverview: z.boolean(),
+      manageHierarchy: z.boolean(),
+      manageBudgets: z.boolean(),
+      approveTopups: z.boolean(),
+      manageModelsAndOps: z.boolean(),
+      manageIdentityAndOnboarding: z.boolean(),
+      viewFinopsLogs: z.boolean(),
+      viewSocAuditLogs: z.boolean(),
+      useDeveloperPortal: z.boolean(),
+    })
+    .optional(),
+});
+
+export const RolesMatrixResponseSchema = z.object({
+  authPosture: AuthPostureSchema,
+  roleManagementMode: IdpRoleManagementModeSchema,
+  activeProvider: IdpProviderSchema,
+  autoOffboardEnabled: z.boolean(),
+  syncIntervalMinutes: z.number().int().min(1).max(1440),
+  currentUserRole: UserRoleSchema,
+  scopeLabel: z.string().min(1),
+  roles: z.array(
+    RolePermissionMatrixEntrySchema.extend({
+      activeUserCount: z.number().int().min(0),
+      mappedGroupCount: z.number().int().min(0),
+    }),
+  ),
+  segregationOfDuties: z.array(SegregationOfDutiesRuleSchema),
 });
 
 export const OnboardingTestBillingInputSchema = z.object({

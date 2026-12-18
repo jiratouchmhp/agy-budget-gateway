@@ -13,8 +13,9 @@ import { formatIdpProviderLabel } from '../utils/format';
 import { ActiveKeysPage } from './ActiveKeysPage';
 import { AuditLogsPage } from './AuditLogsPage';
 import { IdentityPage } from './IdentityPage';
+import { RolesPermissionsPage } from './RolesPermissionsPage';
 
-export type AccessTab = 'identity' | 'keys' | 'audit';
+export type AccessTab = 'identity' | 'roles' | 'keys' | 'audit';
 type KeysSubView = 'devices' | 'keys';
 
 function resolveDefaultKeysSubView(capabilities?: OpsCapabilities | null): KeysSubView {
@@ -46,6 +47,7 @@ interface AccessWorkspaceProps {
   userRole?: UserRole | null;
   canViewIdentity: boolean;
   onOpenPeople?: () => void;
+  onOpenPeopleWithRole?: (role?: UserRole) => void;
 }
 
 function resolveIdpDotClass(overallStatus: IdpOverallStatus | undefined): string {
@@ -112,21 +114,30 @@ export function AccessWorkspace({
   userRole = null,
   canViewIdentity,
   onOpenPeople,
+  onOpenPeopleWithRole,
 }: AccessWorkspaceProps) {
+  const canViewRoles = userRole !== 'developer';
   const canViewKeys =
     !userRole || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'team_manager';
+  const canManageIdentity = !userRole || userRole === 'org_admin';
 
-  const resolveValidTab = (tab: AccessTab): AccessTab => {
-    if (tab === 'identity' && !canViewIdentity) {
-      return canViewKeys ? 'keys' : 'audit';
-    }
-    if (tab === 'keys' && !canViewKeys) {
-      return 'audit';
-    }
-    return tab;
-  };
+  const resolveValidTab = useCallback(
+    (tab: AccessTab): AccessTab => {
+      if (tab === 'identity' && !canViewIdentity) {
+        return canViewRoles ? 'roles' : 'audit';
+      }
+      if (tab === 'roles' && !canViewRoles) {
+        return canViewIdentity ? 'identity' : canViewKeys ? 'keys' : 'audit';
+      }
+      if (tab === 'keys' && !canViewKeys) {
+        return canViewRoles ? 'roles' : 'audit';
+      }
+      return tab;
+    },
+    [canViewIdentity, canViewRoles, canViewKeys],
+  );
 
-  const [activeTab, setActiveTab] = useState<AccessTab>(resolveValidTab(initialTab));
+  const [activeTab, setActiveTab] = useState<AccessTab>(() => resolveValidTab(initialTab));
   const userSelectedKeysSubViewRef = useRef(false);
   const [keysSubView, setKeysSubView] = useState<KeysSubView>(() =>
     resolveDefaultKeysSubView(capabilities),
@@ -136,7 +147,7 @@ export function AccessWorkspace({
 
   useEffect(() => {
     setActiveTab(resolveValidTab(initialTab));
-  }, [initialTab, canViewIdentity, canViewKeys]);
+  }, [initialTab, resolveValidTab]);
 
   useEffect(() => {
     if (!userSelectedKeysSubViewRef.current && capabilities) {
@@ -170,8 +181,19 @@ export function AccessWorkspace({
     }
   }
 
-  const showTabBar = canViewIdentity || canViewKeys;
+  const showTabBar = canViewIdentity || canViewRoles || canViewKeys;
   const pillMeta = idpStatus ? buildIdpPillMeta(idpStatus) : null;
+
+  const handleOpenPeopleWithRole = useCallback(
+    (role?: UserRole) => {
+      if (onOpenPeopleWithRole) {
+        onOpenPeopleWithRole(role);
+      } else {
+        onOpenPeople?.();
+      }
+    },
+    [onOpenPeopleWithRole, onOpenPeople],
+  );
 
   return (
     <div className="space-y-5" data-testid="access-workspace">
@@ -220,6 +242,7 @@ export function AccessWorkspace({
                 <button
                   type="button"
                   id="access-tab-identity"
+                  data-testid="access-tab-identity"
                   role="tab"
                   aria-selected={activeTab === 'identity'}
                   onClick={() => setActiveTab('identity')}
@@ -243,6 +266,24 @@ export function AccessWorkspace({
                   Identity &amp; SSO
                 </button>
               ) : null}
+              {canViewRoles ? (
+                <button
+                  type="button"
+                  id="access-tab-roles"
+                  data-testid="access-tab-roles"
+                  role="tab"
+                  aria-selected={activeTab === 'roles'}
+                  onClick={() => setActiveTab('roles')}
+                  className={cn(
+                    'shrink-0 border-b-2 pb-2.5 pt-0.5 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                    activeTab === 'roles'
+                      ? 'border-plot font-semibold text-plot'
+                      : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
+                  )}
+                >
+                  Roles &amp; Permissions
+                </button>
+              ) : null}
               {canViewKeys ? (
                 <button
                   type="button"
@@ -258,12 +299,13 @@ export function AccessWorkspace({
                       : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
                   )}
                 >
-                  Keys &amp; Devices
+                  Devices &amp; Keys
                 </button>
               ) : null}
               <button
                 type="button"
                 id="access-tab-audit"
+                data-testid="access-tab-audit"
                 role="tab"
                 aria-selected={activeTab === 'audit'}
                 onClick={() => setActiveTab('audit')}
@@ -288,6 +330,13 @@ export function AccessWorkspace({
           capabilities={capabilities}
           onIdpStatusChange={handleIdpStatusChange}
           openWizardNonce={openWizardNonce}
+        />
+      ) : activeTab === 'roles' && canViewRoles ? (
+        <RolesPermissionsPage
+          userRole={userRole}
+          canManageIdentity={canManageIdentity}
+          onOpenPeopleWithRole={onOpenPeople || onOpenPeopleWithRole ? handleOpenPeopleWithRole : undefined}
+          onOpenIdentity={canViewIdentity ? () => setActiveTab('identity') : undefined}
         />
       ) : activeTab === 'keys' && canViewKeys ? (
         <div className="space-y-4">

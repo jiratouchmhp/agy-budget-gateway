@@ -262,8 +262,13 @@ export async function buildOpsCapabilities(services: AppServices): Promise<OpsCa
     onboardingCompleted: onboardingState.completed,
     activeIdpProvider: idpConfig.activeProvider,
     oidcSsoReady,
-    oidcProviderLabel: getOidcProviderLabel(idpConfig.activeProvider),
+    oidcProviderLabel: primaryOidcSsoReady
+      ? getOidcProviderLabel(idpConfig.activeProvider)
+      : enabledOidcSources.length > 0
+        ? getOidcProviderLabel(enabledOidcSources[0].provider)
+        : getOidcProviderLabel(idpConfig.activeProvider),
     unmappedUserPolicy: idpConfig.unmappedUserPolicy,
+    roleManagementMode: idpConfig.roleManagementMode ?? 'platform_managed',
     allowLocalSelfRegistration: idpConfig.allowLocalSelfRegistration,
     bootstrapAdminRetired: idpConfig.bootstrapAdminRetired,
     controlPlaneServiceAccountEmail,
@@ -378,8 +383,9 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
   // Model Garden Catalog, Onboarding Pre-Flight Gate & Pricing CRUD
   // -------------------------------------------------------------------------
 
-  app.get('/api/v1/models', async () => {
-    const [models, detailedModels, servedSet] = await Promise.all([
+  app.get('/api/v1/models', async (req) => {
+    const authUser = getAuthenticatedUser(req);
+    const [allModels, detailedModels, servedSet] = await Promise.all([
       services.repo.listModels(),
       services.litellmClient.isRemote
         ? services.litellmClient.listDetailedModels().catch(() => null)
@@ -388,6 +394,36 @@ export function registerModelAndOpsRoutes(app: FastifyInstance, services: AppSer
         ? services.litellmClient.listServedModels().catch(() => null)
         : Promise.resolve(null),
     ]);
+
+    let models = allModels;
+    if (authUser?.role === 'developer') {
+      const [orgPolicy, buPolicy, teamPolicy, userPolicy] = await Promise.all([
+        services.repo.getBudgetPolicy('org', authUser.orgId),
+        services.repo.getBudgetPolicy('bu', authUser.buId),
+        services.repo.getBudgetPolicy('team', authUser.teamId),
+        services.repo.getBudgetPolicy('user', authUser.userId),
+      ]);
+      const effectiveAllowed = computeEffectiveAllowedModelSet([
+        orgPolicy?.allowedModelIds,
+        buPolicy?.allowedModelIds,
+        teamPolicy?.allowedModelIds,
+        userPolicy?.allowedModelIds,
+      ]);
+      models = allModels.filter((m) => {
+        const lifecycle: ModelLifecycleStatus = m.lifecycleStatus ?? 'active';
+        if (!m.enabled || lifecycle === 'draft') return false;
+        if (lifecycle === 'pilot') {
+          const pilotTeams = m.pilotTeamIds ?? [];
+          if (pilotTeams.length > 0 && !pilotTeams.includes(authUser.teamId)) {
+            return false;
+          }
+        }
+        if (effectiveAllowed !== null && !effectiveAllowed.has(resolveModelAlias(m.modelId))) {
+          return false;
+        }
+        return true;
+      });
+    }
 
     const gatewayReachable =
       services.litellmClient.isRemote && (detailedModels !== null || servedSet !== null);

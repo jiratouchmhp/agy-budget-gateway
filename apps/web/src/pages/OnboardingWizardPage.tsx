@@ -1,20 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AntigravityLogo } from '../components/icons/BrandIcons';
-import type {
-  AuthMode,
-  DeploymentProfile,
-  DiscoveredIdpGroup,
-  IdpLiveTestResponse,
-  IdpProvider,
-  IdpSyncResult,
-  OnboardingCompleteInput,
-  OnboardingStatusResponse,
-  OnboardingTestBillingResponse,
-  OnboardingTestIdpResponse,
-  PrimaryDistributionChannel,
-  RolePermissionEntry,
-  UnmappedUserPolicy,
-  UserRole,
+import {
+  ROLE_PERMISSIONS_MATRIX,
+  type AuthMode,
+  type DeploymentProfile,
+  type DiscoveredIdpGroup,
+  type IdpLiveTestResponse,
+  type IdpProvider,
+  type IdpRoleManagementMode,
+  type IdpSyncResult,
+  type OnboardingCompleteInput,
+  type OnboardingStatusResponse,
+  type OnboardingTestBillingResponse,
+  type OnboardingTestIdpResponse,
+  type PrimaryDistributionChannel,
+  type UnmappedUserPolicy,
+  type UserRole,
 } from '@agy/shared';
 import {
   AlertCircle,
@@ -159,7 +160,14 @@ function getIdpIncompatibilityReason(
   authMode: AuthMode | undefined,
   providerId: IdpProvider,
 ): string | null {
-  if (!authMode || authMode === 'dev_open') return null;
+  if (
+    !authMode ||
+    authMode === 'dev_open' ||
+    authMode === 'local_pilot' ||
+    authMode === 'self_serve'
+  ) {
+    return null;
+  }
   if (authMode === 'gcp_identity') {
     if (providerId === 'gcp_cloud_identity') return null;
     if (providerId === 'standalone_local') {
@@ -172,10 +180,6 @@ function getIdpIncompatibilityReason(
       return 'Disabled under AUTH_MODE=oidc_sso — redeploy with AUTH_MODE=local_pilot for local password accounts.';
     }
     return null;
-  }
-  if (authMode === 'local_pilot' || authMode === 'self_serve') {
-    if (providerId === 'standalone_local') return null;
-    return `Disabled under AUTH_MODE=${authMode} — redeploy with AUTH_MODE=oidc_sso or gcp_identity to enforce SSO.`;
   }
   return null;
 }
@@ -219,10 +223,10 @@ const STEP_META: Array<{ step: WizardStep; title: string; shortLabel: string; su
   },
   {
     step: 3,
-    title: 'Role Authentication & IdP Group Mapping',
-    shortLabel: 'Role Mapping',
+    title: 'Roles & Access Governance',
+    shortLabel: 'Roles & Access',
     subtitle:
-      'Review the 5-role RBAC matrix, map live IdP groups to your Step 2 teams, and set the unmapped user access policy.',
+      'Review the canonical 5-role RBAC matrix and choose Platform-Managed Roles (Recommended) or IdP Group-Mapped Roles.',
   },
   {
     step: 4,
@@ -230,93 +234,6 @@ const STEP_META: Array<{ step: WizardStep; title: string; shortLabel: string; su
     shortLabel: 'Sync & Activate',
     subtitle:
       'Reconcile real directory users, configure bootstrap admin handoff, share setup commands, and activate the platform.',
-  },
-];
-
-const FALLBACK_RBAC_MATRIX: RolePermissionEntry[] = [
-  {
-    role: 'org_admin',
-    label: 'Org Admin',
-    description:
-      'Full platform governance, onboarding wizard, IdP config, budgets, and SOC prompt audit.',
-    permissions: {
-      viewOverview: true,
-      manageHierarchy: true,
-      manageBudgets: true,
-      approveTopups: true,
-      manageModelsAndOps: true,
-      manageIdentityAndOnboarding: true,
-      viewFinopsLogs: true,
-      viewSocAuditLogs: true,
-      useDeveloperPortal: true,
-    },
-  },
-  {
-    role: 'bu_admin',
-    label: 'BU Admin',
-    description:
-      'Manages Business Units, Teams, budgets, top-ups, models, identity sync, and SOC audit.',
-    permissions: {
-      viewOverview: true,
-      manageHierarchy: true,
-      manageBudgets: true,
-      approveTopups: true,
-      manageModelsAndOps: true,
-      manageIdentityAndOnboarding: false,
-      viewFinopsLogs: true,
-      viewSocAuditLogs: true,
-      useDeveloperPortal: true,
-    },
-  },
-  {
-    role: 'team_manager',
-    label: 'Team Manager',
-    description: 'Approves team/developer top-ups, tunes budget policies, and monitors FinOps spend.',
-    permissions: {
-      viewOverview: true,
-      manageHierarchy: false,
-      manageBudgets: true,
-      approveTopups: true,
-      manageModelsAndOps: false,
-      manageIdentityAndOnboarding: false,
-      viewFinopsLogs: true,
-      viewSocAuditLogs: false,
-      useDeveloperPortal: true,
-    },
-  },
-  {
-    role: 'finops_viewer',
-    label: 'FinOps Viewer',
-    description:
-      'Read-only access to Overview KPIs, FinOps ledger, and alert acknowledgements (zero prompt bodies).',
-    permissions: {
-      viewOverview: true,
-      manageHierarchy: false,
-      manageBudgets: false,
-      approveTopups: false,
-      manageModelsAndOps: false,
-      manageIdentityAndOnboarding: false,
-      viewFinopsLogs: true,
-      viewSocAuditLogs: false,
-      useDeveloperPortal: true,
-    },
-  },
-  {
-    role: 'developer',
-    label: 'Developer',
-    description:
-      'Self-serve Developer Portal access for personal virtual keys, quota tracking, and top-up requests.',
-    permissions: {
-      viewOverview: false,
-      manageHierarchy: false,
-      manageBudgets: false,
-      approveTopups: false,
-      manageModelsAndOps: false,
-      manageIdentityAndOnboarding: false,
-      viewFinopsLogs: false,
-      viewSocAuditLogs: false,
-      useDeveloperPortal: true,
-    },
   },
 ];
 
@@ -406,6 +323,8 @@ export function OnboardingWizardPage({
   const [savingStep2, setSavingStep2] = useState(false);
 
   // Step 3: Role Authentication & IdP Group Authorization Mapping
+  const [roleManagementMode, setRoleManagementMode] =
+    useState<IdpRoleManagementMode>('platform_managed');
   const [mappingRows, setMappingRows] = useState<EditableMappingRow[]>([]);
   const [selectedDiscoveredGroupId, setSelectedDiscoveredGroupId] = useState('');
   const [discoveringInStep3, setDiscoveringInStep3] = useState(false);
@@ -528,6 +447,7 @@ export function OnboardingWizardPage({
       setOidcAcrValues(res.idpConfig.oidcAcrValues ?? '');
       setOidcCitizenIdClaim(res.idpConfig.oidcCitizenIdClaim ?? '');
       setAllowLocalSelfRegistration(Boolean(res.idpConfig.allowLocalSelfRegistration));
+      setRoleManagementMode(res.idpConfig.roleManagementMode ?? 'platform_managed');
       setUnmappedUserPolicy(res.idpConfig.unmappedUserPolicy ?? 'deny');
       setDefaultTeamId(res.idpConfig.defaultTeamId ?? '');
       setSyncIntervalMinutes(String(res.idpConfig.syncIntervalMinutes ?? 15));
@@ -637,7 +557,7 @@ export function OnboardingWizardPage({
     [availableTeams],
   );
 
-  const rbacMatrix = status?.rolePermissionsMatrix ?? FALLBACK_RBAC_MATRIX;
+  const rbacMatrix = ROLE_PERMISSIONS_MATRIX;
   const existingUsers = status?.hierarchySummary?.users ?? [];
   const isStandalone = isStandaloneProvider(activeProvider);
   const currentAuthMode = status?.capabilities?.authMode;
@@ -782,6 +702,7 @@ export function OnboardingWizardPage({
         oidcAcrValues: oidcAcrValues.trim(),
         oidcCitizenIdClaim: oidcCitizenIdClaim.trim(),
         allowLocalSelfRegistration,
+        roleManagementMode,
         syncIntervalMinutes: Math.max(
           5,
           Math.min(1440, Math.round(Number(syncIntervalMinutes) || 15)),
@@ -1112,7 +1033,8 @@ export function OnboardingWizardPage({
     e.preventDefault();
     setStepError(null);
 
-    const prepared = isStandalone
+    const isGroupMapped = !isStandalone && roleManagementMode === 'idp_group_mapped';
+    const prepared = !isGroupMapped
       ? []
       : mappingRows
           .filter((r) => r.idpGroupId.trim() !== '' || r.idpGroupName.trim() !== '')
@@ -1141,17 +1063,28 @@ export function OnboardingWizardPage({
     const effectiveDefaultTeamId =
       defaultTeamId || availableTeams[0]?.teamId || null;
 
-    if (!isStandalone && unmappedUserPolicy === 'jit_default_team' && !effectiveDefaultTeamId) {
-      setStepError('Select a Default Pilot Team for JIT auto-enrollment.');
+    if (
+      !isStandalone &&
+      (roleManagementMode === 'platform_managed' || unmappedUserPolicy === 'jit_default_team') &&
+      !effectiveDefaultTeamId
+    ) {
+      setStepError('Select a Default Team for newly synced or enrolled users.');
       return;
     }
 
     setSavingStep3(true);
     try {
+      const effectiveRoleMode: IdpRoleManagementMode = isStandalone
+        ? 'platform_managed'
+        : roleManagementMode;
       const res = await saveOnboardingRoleMappings({
-        replaceExisting: !isStandalone,
+        replaceExisting: isGroupMapped,
         mappings: prepared,
-        unmappedUserPolicy: isStandalone ? 'jit_default_team' : unmappedUserPolicy,
+        roleManagementMode: effectiveRoleMode,
+        unmappedUserPolicy:
+          isStandalone || effectiveRoleMode === 'platform_managed'
+            ? 'jit_default_team'
+            : unmappedUserPolicy,
         defaultTeamId: effectiveDefaultTeamId,
       });
       setStepsCompleted(res.onboardingState.stepsCompleted);
@@ -1171,9 +1104,11 @@ export function OnboardingWizardPage({
         title: 'Step 3 saved',
         description: isStandalone
           ? 'Local role settings and default self-registration team saved.'
-          : prepared.length > 0
-            ? `Saved ${prepared.length} IdP group mapping rule(s) and access policy.`
-            : 'Access policy saved (no IdP group mappings added yet).',
+          : effectiveRoleMode === 'platform_managed'
+            ? 'Platform-Managed Roles enabled — IdP syncs user directory & offboarding while roles stay managed in platform.'
+            : prepared.length > 0
+              ? `Saved ${prepared.length} IdP group mapping rule(s) and access policy.`
+              : 'Group-mapped access policy saved (no IdP group mappings added yet).',
       });
       goToStep(4);
     } catch (err) {
@@ -3059,17 +2994,128 @@ export function OnboardingWizardPage({
 
                 {!isStandalone ? (
                   <>
-                    {/* Shared datalist for discovered live groups autocomplete */}
-                    <datalist id="onboarding-discovered-groups-datalist">
-                      {discoveredGroups.map((g) => (
-                        <option key={g.groupId} value={g.groupId}>
-                          {g.displayName}
-                        </option>
-                      ))}
-                    </datalist>
+                    {/* Role Assignment Mode Selector (Default: Platform-Managed Roles) */}
+                    <section
+                      data-testid="onboarding-role-mode-section"
+                      className="ledger-surface space-y-4 p-5"
+                    >
+                      <div className="border-b border-border pb-3">
+                        <h3 className="text-[14px] font-semibold text-ink-primary">
+                          Role &amp; Lifecycle Assignment Mode
+                        </h3>
+                        <p className="text-xs text-ink-muted">
+                          Choose whether to manage roles inside this platform (Recommended) or
+                          derive roles automatically from IdP security groups.
+                        </p>
+                      </div>
 
-                    {/* Interactive IdP Group -> BU / Team / Role Mapping Builder */}
-                    <section className="ledger-surface overflow-hidden">
+                      <div
+                        role="radiogroup"
+                        aria-label="Role management mode"
+                        className="grid grid-cols-1 gap-3 md:grid-cols-2"
+                      >
+                        <button
+                          type="button"
+                          id="onboarding-role-mode-platform"
+                          data-testid="onboarding-role-mode-platform"
+                          role="radio"
+                          aria-checked={roleManagementMode === 'platform_managed'}
+                          onClick={() => setRoleManagementMode('platform_managed')}
+                          className={`rounded-lg border p-4 text-left transition-colors ${
+                            roleManagementMode === 'platform_managed'
+                              ? 'border-accent bg-accent-subtle/60 ring-1 ring-accent/30'
+                              : 'border-border bg-surface hover:bg-surface-hover'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-ink-primary">
+                              Manage Roles in Platform (Recommended)
+                            </span>
+                            <StatusTag
+                              label="RECOMMENDED"
+                              tone={roleManagementMode === 'platform_managed' ? 'healthy' : 'neutral'}
+                              mono
+                            />
+                          </div>
+                          <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                            IdP syncs users &amp; offboarding only — no IdP group mappings required.
+                            Admins assign roles &amp; teams in this platform, and departing employees
+                            are automatically offboarded &amp; revoked.
+                          </p>
+                        </button>
+
+                        <button
+                          type="button"
+                          id="onboarding-role-mode-groups"
+                          data-testid="onboarding-role-mode-groups"
+                          role="radio"
+                          aria-checked={roleManagementMode === 'idp_group_mapped'}
+                          onClick={() => setRoleManagementMode('idp_group_mapped')}
+                          className={`rounded-lg border p-4 text-left transition-colors ${
+                            roleManagementMode === 'idp_group_mapped'
+                              ? 'border-accent bg-accent-subtle/60 ring-1 ring-accent/30'
+                              : 'border-border bg-surface hover:bg-surface-hover'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-ink-primary">
+                              Map IdP Groups to Roles
+                            </span>
+                            <StatusTag
+                              label="GROUP-MAPPED"
+                              tone={roleManagementMode === 'idp_group_mapped' ? 'cobalt' : 'neutral'}
+                              mono
+                            />
+                          </div>
+                          <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+                            Map live Google Groups, Entra Security Groups, or OIDC claims directly to
+                            Teams and RBAC roles on every sign-in and directory sync.
+                          </p>
+                        </button>
+                      </div>
+
+                      {roleManagementMode === 'platform_managed' ? (
+                        <div className="max-w-md pt-1">
+                          <label
+                            htmlFor="onboarding-platform-default-team"
+                            className="mb-1.5 block text-xs font-medium text-ink-secondary"
+                          >
+                            Default Team for Newly Synced IdP Users
+                          </label>
+                          <select
+                            id="onboarding-platform-default-team"
+                            data-testid="onboarding-platform-default-team"
+                            value={defaultTeamId || availableTeams[0]?.teamId || ''}
+                            onChange={(e) => setDefaultTeamId(e.target.value)}
+                            className="ledger-input text-xs"
+                          >
+                            {availableTeams.map((t) => (
+                              <option key={t.teamId} value={t.teamId}>
+                                {t.name} ({t.buName})
+                              </option>
+                            ))}
+                          </select>
+                          <p className="ledger-hint">
+                            New users imported from your IdP start as Developer in this team; admins
+                            can promote or move users anytime under Budgets → People.
+                          </p>
+                        </div>
+                      ) : null}
+                    </section>
+
+                    {roleManagementMode === 'idp_group_mapped' ? (
+                      <>
+                        {/* Shared datalist for discovered live groups autocomplete */}
+                        <datalist id="onboarding-discovered-groups-datalist">
+                          {discoveredGroups.map((g) => (
+                            <option key={g.groupId} value={g.groupId}>
+                              {g.displayName}
+                            </option>
+                          ))}
+                        </datalist>
+
+                        {/* Interactive IdP Group -> BU / Team / Role Mapping Builder */}
+                        <section className="ledger-surface overflow-hidden">
                       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
                         <div>
                           <div className="flex flex-wrap items-center gap-2">
@@ -3398,6 +3444,8 @@ export function OnboardingWizardPage({
                         </div>
                       ) : null}
                     </section>
+                      </>
+                    ) : null}
                   </>
                 ) : (
                   /* Standalone Local (No IdP) Role Summary + Default Self-Registration Team */
@@ -3494,14 +3542,19 @@ export function OnboardingWizardPage({
                               Sync Real Users from {formatIdpProviderLabel(activeProvider)}
                             </h3>
                             <StatusTag
-                              label={`${mappingRows.length} MAPPED GROUP${mappingRows.length === 1 ? '' : 'S'}`}
+                              label={
+                                roleManagementMode === 'platform_managed'
+                                  ? 'PLATFORM-MANAGED ROLES'
+                                  : `${mappingRows.length} MAPPED GROUP${mappingRows.length === 1 ? '' : 'S'}`
+                              }
                               tone="cobalt"
                               mono
                             />
                           </div>
                           <p className="mt-0.5 text-xs text-ink-secondary">
-                            Pulls real members from your mapped IdP groups, creates or updates
-                            their Team/Role assignments, and syncs default personal caps to the live gateway.
+                            {roleManagementMode === 'platform_managed'
+                              ? 'Imports directory users and keeps employment/offboarding status in sync automatically while roles stay managed in this platform.'
+                              : 'Pulls real members from your mapped IdP groups, creates or updates their Team/Role assignments, and syncs default personal caps to the live gateway.'}
                           </p>
                         </div>
                       </div>

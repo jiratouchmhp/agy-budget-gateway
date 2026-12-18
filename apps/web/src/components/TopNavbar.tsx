@@ -1,19 +1,29 @@
-import { useEffect, useRef, useState } from 'react';
-import type { OpsCapabilities, PortalWhoAmIResponse, TopUpRequest } from '@agy/shared';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  getRoleCapabilities,
+  type OpsCapabilities,
+  type PortalWhoAmIResponse,
+  type TopUpRequest,
+} from '@agy/shared';
 import {
   Activity,
+  AlertCircle,
   ArrowRight,
   ArrowLeftRight,
   Bell,
   CheckCircle2,
+  Eye,
+  EyeOff,
   HeartPulse,
   HelpCircle,
+  KeyRound,
   LogOut,
   Menu,
   Search,
   Sparkles,
+  X,
 } from 'lucide-react';
-import { getTopUpsPage, type HealthResponse } from '../api/client';
+import { changeOwnPassword, getTopUpsPage, type HealthResponse } from '../api/client';
 import { cn } from '../utils/cn';
 import {
   formatAuthModeLabel,
@@ -58,6 +68,25 @@ function getInitials(nameOrEmail?: string | null): string {
   return clean.slice(0, 2).toUpperCase() || 'AG';
 }
 
+function formatAuthSourceLabel(
+  authSource: string | null | undefined,
+  authMode: string | null | undefined,
+): string {
+  switch (authSource) {
+    case 'iap':
+      return 'Google Cloud IAP';
+    case 'oidc':
+      return 'Enterprise OIDC SSO';
+    case 'local_session':
+    case 'session':
+      return 'Local Session';
+    case 'none':
+      return authMode === 'dev_open' ? 'Dev Open' : 'Guest';
+    default:
+      return authSource || 'Session';
+  }
+}
+
 /**
  * Preline Admin fixed 59px utility top navbar.
  * Sits cleanly to the right of the 260px desktop sidebar on `lg+` and full width below `lg`.
@@ -85,7 +114,28 @@ export function TopNavbar({
   const [openPopover, setOpenPopover] = useState<OpenPopover>(null);
   const [pendingPreview, setPendingPreview] = useState<TopUpRequest[]>([]);
   const [loadingPending, setLoadingPending] = useState(false);
+  const [changePwOpen, setChangePwOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showCurrentPw, setShowCurrentPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [showConfirmPw, setShowConfirmPw] = useState(false);
+  const [changingPw, setChangingPw] = useState(false);
+  const [changePwError, setChangePwError] = useState<string | null>(null);
+  const [changePwSuccess, setChangePwSuccess] = useState<string | null>(null);
   const clusterRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!changePwOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !changingPw) {
+        setChangePwOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [changePwOpen, changingPw]);
 
   useEffect(() => {
     if (!openPopover) return;
@@ -137,6 +187,72 @@ export function TopNavbar({
     whoAmI?.user?.displayName ?? whoAmI?.user?.email ?? whoAmI?.email ?? 'Operator';
   const identityEmail = whoAmI?.user?.email ?? whoAmI?.email ?? '';
   const roleLabel = whoAmI?.user ? formatRoleLabel(whoAmI.user.role) : 'Operator';
+  const roleScopeLabel = whoAmI?.user
+    ? getRoleCapabilities(whoAmI.user.role).scope
+    : 'Full Organization';
+  const rawAuthSource = whoAmI?.authSource as string | undefined;
+  const authSourceLabel = formatAuthSourceLabel(rawAuthSource, capabilities?.authMode);
+  const isLocalAuthMode =
+    capabilities?.authMode === 'local_pilot' || capabilities?.authMode === 'self_serve';
+  const canChangePassword = Boolean(
+    whoAmI?.authenticated &&
+      !capabilities?.bootstrapAdminRetired &&
+      (whoAmI?.user?.hasLocalPassword === true ||
+        (whoAmI?.user?.hasLocalPassword !== false &&
+          (rawAuthSource === 'local_session' || rawAuthSource === 'session') &&
+          isLocalAuthMode)),
+  );
+
+  function openChangePasswordModal() {
+    setOpenPopover(null);
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmNewPassword('');
+    setShowCurrentPw(false);
+    setShowNewPw(false);
+    setShowConfirmPw(false);
+    setChangePwError(null);
+    setChangePwSuccess(null);
+    setChangePwOpen(true);
+  }
+
+  async function handleChangePasswordSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setChangePwError(null);
+    setChangePwSuccess(null);
+
+    if (!currentPassword) {
+      setChangePwError('Enter your current password.');
+      return;
+    }
+    if (newPassword.length < 10) {
+      setChangePwError('New password must be at least 10 characters.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setChangePwError('New password and confirmation do not match.');
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setChangePwError('New password must be different from your current password.');
+      return;
+    }
+
+    setChangingPw(true);
+    try {
+      await changeOwnPassword(currentPassword, newPassword);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmNewPassword('');
+      setChangePwSuccess('Your password has been updated.');
+    } catch (err) {
+      setChangePwError(
+        err instanceof Error ? err.message : 'Unable to update password. Please verify your current password.',
+      );
+    } finally {
+      setChangingPw(false);
+    }
+  }
 
   const authPostureLabel = capabilities?.mtlsEnabled
     ? capabilities.allowPhase1StaticKeys
@@ -151,6 +267,7 @@ export function TopNavbar({
   };
 
   return (
+    <>
     <header
       data-testid="top-navbar"
       className="sticky top-0 z-30 flex h-[59px] shrink-0 items-center justify-between gap-3 border-b border-line bg-card px-4 sm:px-6"
@@ -520,6 +637,26 @@ export function TopNavbar({
                     </span>
                   ) : null}
                 </div>
+                <div className="mt-2 space-y-1 text-[11px] text-mid">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted">Scope</span>
+                    <span
+                      data-testid="account-user-scope"
+                      className="truncate font-medium text-ink"
+                    >
+                      {roleScopeLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted">Auth Source</span>
+                    <span
+                      data-testid="account-auth-source"
+                      className="truncate font-mono-tabular font-medium text-ink"
+                    >
+                      {authSourceLabel}
+                    </span>
+                  </div>
+                </div>
               </div>
 
               {/* Preline 3-way Theme Toggle */}
@@ -603,7 +740,20 @@ export function TopNavbar({
                   </button>
                 ) : null}
 
-                {whoAmI?.authSource === 'session' && onSignOut ? (
+                {canChangePassword ? (
+                  <button
+                    type="button"
+                    id="btn-account-change-password"
+                    data-testid="btn-account-change-password"
+                    onClick={openChangePasswordModal}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                  >
+                    <KeyRound className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+                    <span>Change Password</span>
+                  </button>
+                ) : null}
+
+                {(rawAuthSource === 'session' || rawAuthSource === 'local_session') && onSignOut ? (
                   <button
                     type="button"
                     id="btn-sidebar-signout"
@@ -625,5 +775,181 @@ export function TopNavbar({
         </div>
       </div>
     </header>
+
+    {/* Lightweight Change Own Password Modal (Local Auth Users) */}
+    {changePwOpen ? (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="change-password-modal-title"
+        data-testid="change-password-modal"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px] dark:bg-black/70"
+        onClick={() => !changingPw && setChangePwOpen(false)}
+      >
+        <div
+          className="w-full max-w-md overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-floating)]"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between border-b border-line px-5 py-4">
+            <div className="flex items-center gap-2">
+              <KeyRound className="h-4 w-4 text-plot" strokeWidth={1.8} aria-hidden="true" />
+              <h2
+                id="change-password-modal-title"
+                className="text-[15px] font-semibold text-ink"
+              >
+                Change Password
+              </h2>
+            </div>
+            <button
+              type="button"
+              aria-label="Close change password dialog"
+              disabled={changingPw}
+              onClick={() => setChangePwOpen(false)}
+              className="rounded-md p-1 text-muted transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
+            >
+              <X className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+            </button>
+          </div>
+
+          <form onSubmit={handleChangePasswordSubmit} className="space-y-4 p-5">
+            {changePwError ? (
+              <div
+                role="alert"
+                data-testid="change-pw-error"
+                className="flex items-start gap-2 rounded-lg border border-status-blocked-border bg-status-blocked-bg/70 px-3 py-2.5 text-xs text-status-blocked"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{changePwError}</span>
+              </div>
+            ) : null}
+
+            {changePwSuccess ? (
+              <div
+                role="status"
+                data-testid="change-pw-success"
+                className="flex items-start gap-2 rounded-lg border border-status-healthy-border bg-positive-soft/75 px-3 py-2.5 text-xs text-positive"
+              >
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="font-medium">{changePwSuccess}</span>
+              </div>
+            ) : null}
+
+            <div>
+              <label htmlFor="change-pw-current" className="ledger-label">
+                Current Password
+              </label>
+              <div className="relative">
+                <input
+                  id="change-pw-current"
+                  data-testid="change-pw-current"
+                  type={showCurrentPw ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  required
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  placeholder="Enter current password"
+                  className="ledger-input pr-10"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCurrentPw((v) => !v)}
+                  aria-label={showCurrentPw ? 'Hide current password' : 'Show current password'}
+                  className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-muted hover:bg-well hover:text-ink"
+                >
+                  {showCurrentPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label htmlFor="change-pw-new" className="ledger-label mb-0">
+                  New Password (min 10 chars)
+                </label>
+                <span
+                  className={cn(
+                    'font-mono-tabular text-[11px]',
+                    newPassword.length >= 10 ? 'text-positive' : 'text-muted',
+                  )}
+                >
+                  {newPassword.length}/10+
+                </span>
+              </div>
+              <div className="relative">
+                <input
+                  id="change-pw-new"
+                  data-testid="change-pw-new"
+                  type={showNewPw ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  required
+                  minLength={10}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Minimum 10 characters"
+                  className="ledger-input pr-10"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowNewPw((v) => !v)}
+                  aria-label={showNewPw ? 'Hide new password' : 'Show new password'}
+                  className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-muted hover:bg-well hover:text-ink"
+                >
+                  {showNewPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="change-pw-confirm" className="ledger-label">
+                Confirm New Password
+              </label>
+              <div className="relative">
+                <input
+                  id="change-pw-confirm"
+                  data-testid="change-pw-confirm"
+                  type={showConfirmPw ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  required
+                  minLength={10}
+                  value={confirmNewPassword}
+                  onChange={(e) => setConfirmNewPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                  className="ledger-input pr-10"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPw((v) => !v)}
+                  aria-label={showConfirmPw ? 'Hide confirm password' : 'Show confirm password'}
+                  className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-muted hover:bg-well hover:text-ink"
+                >
+                  {showConfirmPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+              <button
+                type="button"
+                onClick={() => setChangePwOpen(false)}
+                disabled={changingPw}
+                className="ledger-btn-secondary"
+              >
+                {changePwSuccess ? 'Done' : 'Cancel'}
+              </button>
+              <button
+                type="submit"
+                id="btn-submit-change-password"
+                data-testid="btn-submit-change-password"
+                disabled={changingPw}
+                className="ledger-btn-primary"
+              >
+                {changingPw ? 'Updating…' : 'Update Password'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    ) : null}
+    </>
   );
 }

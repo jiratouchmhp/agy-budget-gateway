@@ -5,22 +5,31 @@ import {
   CreateIdpSourceInputSchema,
   IdpSyncCandidateBodySchema,
   IdpTestConnectionInputSchema,
+  ROLE_PERMISSIONS_MATRIX,
   ResolveIdentityConflictInputSchema,
   RevokeUserInputSchema,
+  SEGREGATION_OF_DUTIES_RULES,
   UpdateIdpConfigInputSchema,
   UpdateIdpGroupMappingInputSchema,
   UpdateIdpSourceInputSchema,
   UpdateMultiIdpPoliciesInputSchema,
   type AdminKeyRecord,
+  type AuthPosture,
   type IdpSourceConfig,
   type PaginatedKeysResponse,
   type RevokeUserResponse,
+  type RolesMatrixResponse,
+  type UserRole,
 } from '@agy/shared';
+import { isStandaloneIdpProvider } from '../config.js';
 import {
   buildIdpStatusSummary,
   runIdpLiveConnectionTest,
 } from '../services/idpLiveTest.js';
-import { idpSourceToConfig } from '../services/multiIdpUserResolver.js';
+import {
+  idpSourceToConfig,
+  markExplicitRoleManagementMode,
+} from '../services/multiIdpUserResolver.js';
 import {
   getAuthenticatedUser,
   parseOrReply,
@@ -120,11 +129,14 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     }
 
     const created = await services.repo.createIdpSource(input);
+    if (input.roleManagementMode !== undefined) {
+      markExplicitRoleManagementMode(services.repo, input.roleManagementMode, created.sourceId);
+    }
     await recordAdminAudit(services, req, {
       action: 'idp.source_create',
       targetType: 'idp_source',
       targetId: created.sourceId,
-      summary: `Created identity source '${created.name}' (provider=${created.provider}, priority=${created.priority}, primary=${created.isPrimary})`,
+      summary: `Created identity source '${created.name}' (provider=${created.provider}, roleMode=${created.roleManagementMode ?? 'platform_managed'}, priority=${created.priority}, primary=${created.isPrimary})`,
       after: {
         sourceId: created.sourceId,
         name: created.name,
@@ -133,6 +145,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         isPrimary: created.isPrimary,
         priority: created.priority,
         allowedDomains: created.allowedDomains,
+        roleManagementMode: created.roleManagementMode ?? 'platform_managed',
       },
     });
     return reply.code(201).send(created);
@@ -165,11 +178,14 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
       if (!updated) {
         return reply.code(404).send({ error: 'Identity provider source not found', code: 'NOT_FOUND' });
       }
+      if (input.roleManagementMode !== undefined) {
+        markExplicitRoleManagementMode(services.repo, input.roleManagementMode, updated.sourceId);
+      }
       await recordAdminAudit(services, req, {
         action: 'idp.source_update',
         targetType: 'idp_source',
         targetId: updated.sourceId,
-        summary: `Updated identity source '${updated.name}' (provider=${updated.provider}, enabled=${updated.enabled}, primary=${updated.isPrimary}, priority=${updated.priority})`,
+        summary: `Updated identity source '${updated.name}' (provider=${updated.provider}, roleMode=${updated.roleManagementMode ?? 'platform_managed'}, enabled=${updated.enabled}, primary=${updated.isPrimary}, priority=${updated.priority})`,
         before: {
           name: existing.name,
           provider: existing.provider,
@@ -179,6 +195,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
           allowedDomains: existing.allowedDomains,
           autoOffboardEnabled: existing.autoOffboardEnabled,
           unmappedUserPolicy: existing.unmappedUserPolicy,
+          roleManagementMode: existing.roleManagementMode ?? 'platform_managed',
         },
         after: {
           name: updated.name,
@@ -189,6 +206,7 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
           allowedDomains: updated.allowedDomains,
           autoOffboardEnabled: updated.autoOffboardEnabled,
           unmappedUserPolicy: updated.unmappedUserPolicy,
+          roleManagementMode: updated.roleManagementMode ?? 'platform_managed',
         },
       });
       return updated;
@@ -352,17 +370,21 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
     if (!input) return;
     const before = await services.repo.getIdpConfig();
     const updated = await services.repo.upsertIdpConfig(input);
+    if (input.roleManagementMode !== undefined) {
+      markExplicitRoleManagementMode(services.repo, input.roleManagementMode);
+    }
     await recordAdminAudit(services, req, {
       action: 'idp.config_update',
       targetType: 'idp_config',
       targetId: updated.activeProvider,
-      summary: `Updated IdP configuration (provider=${updated.activeProvider}, autoOffboard=${updated.autoOffboardEnabled})`,
+      summary: `Updated IdP configuration (provider=${updated.activeProvider}, roleMode=${updated.roleManagementMode ?? 'platform_managed'}, autoOffboard=${updated.autoOffboardEnabled})`,
       before: {
         activeProvider: before.activeProvider,
         gcpDomain: before.gcpDomain,
         gcpCustomerId: before.gcpCustomerId,
         autoOffboardEnabled: before.autoOffboardEnabled,
         unmappedUserPolicy: before.unmappedUserPolicy,
+        roleManagementMode: before.roleManagementMode ?? 'platform_managed',
       },
       after: {
         activeProvider: updated.activeProvider,
@@ -370,9 +392,95 @@ export function registerIdentityRoutes(app: FastifyInstance, services: AppServic
         gcpCustomerId: updated.gcpCustomerId,
         autoOffboardEnabled: updated.autoOffboardEnabled,
         unmappedUserPolicy: updated.unmappedUserPolicy,
+        roleManagementMode: updated.roleManagementMode ?? 'platform_managed',
       },
     });
     return updated;
+  });
+
+  // Canonical 5-role RBAC Capability Matrix, Segregation of Duties & Live Scoped Counts
+  app.get('/api/v1/roles/matrix', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    const allowedRoles: UserRole[] = ['org_admin', 'bu_admin', 'team_manager', 'finops_viewer'];
+    if (authUser && !allowedRoles.includes(authUser.role)) {
+      return reply.code(403).send({
+        error: `Insufficient role '${authUser.role}' for GET /api/v1/roles/matrix`,
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    const [idpConfig, idpSources, mappings, activeUsers, bus, teams] = await Promise.all([
+      services.repo.getIdpConfig(),
+      services.repo.listIdpSources(),
+      services.repo.listIdpGroupMappings(),
+      services.repo.listUsers({ status: 'active' }),
+      services.repo.listBusinessUnits(),
+      services.repo.listTeams(),
+    ]);
+
+    const currentUserRole: UserRole = authUser?.role ?? 'org_admin';
+    let scopedActiveUsers = activeUsers;
+    let scopeLabel = 'Full Organization';
+    if (authUser?.role === 'bu_admin') {
+      scopedActiveUsers = activeUsers.filter((u) => u.buId === authUser.buId);
+      const buName = bus.find((b) => b.buId === authUser.buId)?.name ?? authUser.buId;
+      scopeLabel = `Business Unit: ${buName}`;
+    } else if (authUser?.role === 'team_manager') {
+      scopedActiveUsers = activeUsers.filter((u) => u.teamId === authUser.teamId);
+      const teamName = teams.find((t) => t.teamId === authUser.teamId)?.name ?? authUser.teamId;
+      scopeLabel = `Team: ${teamName}`;
+    }
+
+    const hasEnabledExternalSource =
+      idpSources.some((s) => s.enabled && !isStandaloneIdpProvider(s.provider)) ||
+      (idpSources.length === 0 && !isStandaloneIdpProvider(idpConfig.activeProvider));
+
+    const authPosture: AuthPosture =
+      idpConfig.bootstrapAdminRetired || services.config.authMode === 'gcp_identity'
+        ? 'idp_enforced'
+        : hasEnabledExternalSource
+          ? 'hybrid'
+          : 'standalone_local';
+
+    const activeCountByRole = new Map<UserRole, number>();
+    for (const u of scopedActiveUsers) {
+      activeCountByRole.set(u.role, (activeCountByRole.get(u.role) ?? 0) + 1);
+    }
+    const mappedGroupCountByRole = new Map<UserRole, number>();
+    for (const m of mappings) {
+      mappedGroupCountByRole.set(
+        m.assignedRole,
+        (mappedGroupCountByRole.get(m.assignedRole) ?? 0) + 1,
+      );
+    }
+
+    const primarySource = idpSources.find((s) => s.isPrimary) ?? idpSources[0] ?? null;
+    const syncIntervalMinutes = Math.max(
+      1,
+      Math.min(
+        1440,
+        Math.round(primarySource?.syncIntervalMinutes || idpConfig.syncIntervalMinutes || 15),
+      ),
+    );
+
+    const response: RolesMatrixResponse = {
+      authPosture,
+      roleManagementMode:
+        primarySource?.roleManagementMode ?? idpConfig.roleManagementMode ?? 'platform_managed',
+      activeProvider: idpConfig.activeProvider,
+      autoOffboardEnabled:
+        primarySource?.autoOffboardEnabled ?? idpConfig.autoOffboardEnabled,
+      syncIntervalMinutes,
+      currentUserRole,
+      scopeLabel,
+      roles: ROLE_PERMISSIONS_MATRIX.map((entry) => ({
+        ...entry,
+        activeUserCount: activeCountByRole.get(entry.role) ?? 0,
+        mappedGroupCount: mappedGroupCountByRole.get(entry.role) ?? 0,
+      })),
+      segregationOfDuties: SEGREGATION_OF_DUTIES_RULES,
+    };
+    return response;
   });
 
   // Group -> BU / Team / Role Mapping CRUD
