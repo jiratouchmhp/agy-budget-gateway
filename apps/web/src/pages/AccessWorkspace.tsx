@@ -175,17 +175,46 @@ export function AccessWorkspace({
 
   return (
     <div className="space-y-5" data-testid="access-workspace">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-4">
-          <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.02em] text-ink">
-            {showTabBar ? 'Access' : 'Audit'}
-          </h1>
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-[20px] leading-7 font-semibold tracking-[-0.02em] text-ink">
+              {showTabBar ? 'Access' : 'Audit'}
+            </h1>
+          </div>
 
-          {showTabBar ? (
+          {/* Calm IdP Status Pill visible across all 3 Access tabs */}
+          {canViewIdentity && pillMeta ? (
+            <button
+              type="button"
+              id="access-idp-status-pill"
+              data-testid="access-idp-status-pill"
+              onClick={handleIdpPillClick}
+              title={
+                idpStatus?.statusHeadline
+                  ? formatHeadlineTooltip(idpStatus.statusHeadline)
+                  : 'Open Identity & SSO'
+              }
+              className={cn(
+                'inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium shadow-2xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                pillMeta.pillClass,
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn('h-2 w-2 shrink-0 rounded-full', pillMeta.dotClass)}
+              />
+              <span className="max-w-[240px] truncate">{pillMeta.label}</span>
+            </button>
+          ) : null}
+        </div>
+
+        {showTabBar ? (
+          <div className="border-b border-line">
             <div
               role="tablist"
               aria-label="Access section"
-              className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg bg-well p-0.5 text-[13px]"
+              className="-mb-px flex max-w-full items-center gap-5 overflow-x-auto whitespace-nowrap no-scrollbar text-[13px]"
             >
               {canViewIdentity ? (
                 <button
@@ -195,10 +224,10 @@ export function AccessWorkspace({
                   aria-selected={activeTab === 'identity'}
                   onClick={() => setActiveTab('identity')}
                   className={cn(
-                    'inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
+                    'inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-0.5 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
                     activeTab === 'identity'
-                      ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                      : 'text-mid hover:text-ink',
+                      ? 'border-plot font-semibold text-plot'
+                      : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
                   )}
                 >
                   {idpStatus ? (
@@ -223,10 +252,10 @@ export function AccessWorkspace({
                   aria-selected={activeTab === 'keys'}
                   onClick={() => setActiveTab('keys')}
                   className={cn(
-                    'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
+                    'shrink-0 border-b-2 pb-2.5 pt-0.5 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
                     activeTab === 'keys'
-                      ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                      : 'text-mid hover:text-ink',
+                      ? 'border-plot font-semibold text-plot'
+                      : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
                   )}
                 >
                   Keys &amp; Devices
@@ -239,41 +268,16 @@ export function AccessWorkspace({
                 aria-selected={activeTab === 'audit'}
                 onClick={() => setActiveTab('audit')}
                 className={cn(
-                  'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
+                  'shrink-0 border-b-2 pb-2.5 pt-0.5 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
                   activeTab === 'audit'
-                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                    : 'text-mid hover:text-ink',
+                    ? 'border-plot font-semibold text-plot'
+                    : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
                 )}
               >
                 Audit &amp; Traces
               </button>
             </div>
-          ) : null}
-        </div>
-
-        {/* Calm IdP Status Pill visible across all 3 Access tabs */}
-        {canViewIdentity && pillMeta ? (
-          <button
-            type="button"
-            id="access-idp-status-pill"
-            data-testid="access-idp-status-pill"
-            onClick={handleIdpPillClick}
-            title={
-              idpStatus?.statusHeadline
-                ? formatHeadlineTooltip(idpStatus.statusHeadline)
-                : 'Open Identity & SSO'
-            }
-            className={cn(
-              'inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
-              pillMeta.pillClass,
-            )}
-          >
-            <span
-              aria-hidden="true"
-              className={cn('h-2 w-2 shrink-0 rounded-full', pillMeta.dotClass)}
-            />
-            <span className="truncate max-w-[240px]">{pillMeta.label}</span>
-          </button>
+          </div>
         ) : null}
       </div>
 
@@ -306,7 +310,7 @@ export function AccessWorkspace({
                 className={cn(
                   'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
                   keysSubView === 'devices'
-                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                    ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
                     : 'text-mid hover:text-ink',
                 )}
               >
@@ -325,7 +329,7 @@ export function AccessWorkspace({
                 className={cn(
                   'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
                   keysSubView === 'keys'
-                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                    ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
                     : 'text-mid hover:text-ink',
                 )}
               >

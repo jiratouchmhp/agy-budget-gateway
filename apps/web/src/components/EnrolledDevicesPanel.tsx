@@ -1,15 +1,28 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { EnrolledDevice, PaginatedDevicesResponse, UserRole } from '@agy/shared';
-import { Laptop, RefreshCw, Search, ShieldOff } from 'lucide-react';
+import {
+  Clock,
+  KeyRound,
+  Laptop,
+  LayoutGrid,
+  List,
+  Monitor,
+  RefreshCw,
+  Search,
+  ShieldOff,
+  Terminal,
+} from 'lucide-react';
 import { getBrokerDevices, revokeBrokerDevice } from '../api/client';
 import { usePortalLocale } from '../i18n/portalCopy';
-import { EmptyState, ErrorBanner, LoadingLedger } from './PageState';
+import { ErrorBanner, LoadingLedger } from './PageState';
 import { PaginationBar } from './PaginationBar';
+import { PrelineEmptyState } from './preline/PrelinePrimitives';
 import { StatusTag } from './StatusTag';
 import { useToast } from './ToastProvider';
 import { formatDateTime, formatRelativeTime } from '../utils/format';
 
 type DeviceStatusFilter = 'active' | 'revoked' | 'all';
+type DeviceViewMode = 'cards' | 'table';
 
 export interface EnrolledDevicesPanelProps {
   mode: 'self' | 'admin';
@@ -31,6 +44,17 @@ function formatOsLabel(os: string, arch: string): string {
           ? 'Linux'
           : os;
   return arch ? `${osPretty} / ${arch}` : osPretty;
+}
+
+function renderOsIcon(os: string, className = 'h-4 w-4') {
+  const lower = os.toLowerCase();
+  if (lower === 'windows') {
+    return <Monitor className={className} strokeWidth={1.75} aria-hidden="true" />;
+  }
+  if (lower === 'linux') {
+    return <Terminal className={className} strokeWidth={1.75} aria-hidden="true" />;
+  }
+  return <Laptop className={className} strokeWidth={1.75} aria-hidden="true" />;
 }
 
 function truncateThumbprint(jkt: string): string {
@@ -70,6 +94,7 @@ export function EnrolledDevicesPanel({
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
+  const [viewModeOverride, setViewModeOverride] = useState<DeviceViewMode | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
 
@@ -136,7 +161,10 @@ export function EnrolledDevicesPanel({
       setConfirmRevokeId(null);
       pushToast({
         variant: 'success',
-        title: mode === 'self' ? `${td.toastRevokedTitle} ${device.deviceName}` : `Revoked ${device.deviceName}`,
+        title:
+          mode === 'self'
+            ? `${td.toastRevokedTitle} ${device.deviceName}`
+            : `Revoked ${device.deviceName}`,
         description:
           mode === 'self'
             ? td.toastRevokedDesc
@@ -157,18 +185,20 @@ export function EnrolledDevicesPanel({
 
   const items = data?.items ?? [];
   const activeSelfCount = items.filter((d) => d.status === 'active').length;
+  const resolvedViewMode: DeviceViewMode =
+    viewModeOverride ?? ((data?.total ?? 0) <= 12 ? 'cards' : 'table');
 
-  // Compact embedded layout for Developer Portal ("My Workspace")
+  // Preline Admin account-profile Sessions Cards layout for Developer Portal ("My Workspace")
   if (mode === 'self') {
     return (
       <div data-testid="enrolled-devices-self-panel" className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <Laptop className="h-3.5 w-3.5 text-mid" strokeWidth={1.75} />
-            <h3 className="text-xs font-semibold text-ink">{td.title}</h3>
+            <Laptop className="h-4 w-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+            <h3 className="text-[13px] font-semibold text-ink">{td.title}</h3>
             <span
               data-testid="enrolled-devices-quota"
-              className="rounded-md border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-ink"
+              className="rounded-full border border-line bg-well px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-ink"
             >
               {activeSelfCount} / {maxDevicesPerUser} {td.quotaUnit}
             </span>
@@ -178,9 +208,13 @@ export function EnrolledDevicesPanel({
             id="btn-refresh-my-devices"
             onClick={() => void loadDevices()}
             disabled={loading}
-            className="ledger-btn-secondary h-7 px-2 text-[11px]"
+            className="ledger-btn-secondary h-7 px-2.5 text-[11px]"
           >
-            <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+            <RefreshCw
+              className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`}
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
             {copy.common.refresh}
           </button>
         </div>
@@ -188,78 +222,104 @@ export function EnrolledDevicesPanel({
         {error ? (
           <ErrorBanner message={error} onRetry={() => void loadDevices()} />
         ) : items.length === 0 ? (
-          <div className="rounded-lg border border-line bg-paper px-4 py-4 text-xs text-muted">
+          <div className="rounded-xl border border-line bg-paper px-4 py-5 text-center text-xs text-muted">
             {td.empty}
           </div>
         ) : (
-          <div className="divide-y divide-line rounded-lg border border-line bg-card text-xs">
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {items.map((dev) => {
               const isActive = dev.status === 'active';
               const isConfirming = confirmRevokeId === dev.deviceId;
               return (
-                <div
+                <article
                   key={dev.deviceId}
                   data-testid={`self-device-row-${dev.deviceId}`}
-                  className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+                  className="flex flex-col justify-between gap-3 rounded-xl border border-line bg-card p-4 shadow-2xs transition-colors hover:border-line-strong"
                 >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-ink">{dev.deviceName}</span>
-                      <StatusTag
-                        label={isActive ? copy.common.active : copy.common.revoked}
-                        tone={isActive ? 'healthy' : 'blocked'}
-                        mono
-                      />
-                      <span className="font-mono-tabular text-[11px] text-mid">
-                        {formatOsLabel(dev.os, dev.arch)}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-start gap-3">
+                      <span
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+                          isActive
+                            ? 'border-accent-border bg-accent-subtle text-plot'
+                            : 'border-line bg-well text-muted'
+                        }`}
+                      >
+                        {renderOsIcon(dev.os, 'h-4 w-4')}
                       </span>
-                      {dev.clientVersion && dev.clientVersion !== 'unknown' ? (
-                        <span className="font-mono-tabular text-[10.5px] text-muted">
-                          v{dev.clientVersion}
-                        </span>
-                      ) : null}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="truncate text-[13px] font-semibold text-ink">
+                            {dev.deviceName}
+                          </span>
+                          <StatusTag
+                            label={isActive ? copy.common.active : copy.common.revoked}
+                            tone={isActive ? 'healthy' : 'blocked'}
+                            mono
+                          />
+                        </div>
+                        <p className="mt-0.5 font-mono-tabular text-[11px] text-mid">
+                          {formatOsLabel(dev.os, dev.arch)}
+                          {dev.clientVersion && dev.clientVersion !== 'unknown'
+                            ? ` · v${dev.clientVersion}`
+                            : ''}
+                        </p>
+                      </div>
                     </div>
-                    <p className="font-mono-tabular text-[11px] text-muted">
-                      {td.keyPrefix} {truncateThumbprint(dev.jwkThumbprint)} ·{' '}
-                      {isActive
-                        ? `${td.lastSeenPrefix} ${formatRelativeTime(dev.lastSeenAt)}`
-                        : `${td.revokedPrefix} ${formatDateTime(dev.revokedAt)}${dev.revokeReason ? ` (${dev.revokeReason})` : ''}`}
-                    </p>
+                  </div>
+
+                  <div className="space-y-1 rounded-lg border border-line/80 bg-paper px-3 py-2 font-mono-tabular text-[11px] text-muted">
+                    <div className="flex items-center gap-1.5 truncate" title={dev.jwkThumbprint}>
+                      <KeyRound className="h-3 w-3 shrink-0 text-muted" aria-hidden="true" />
+                      <span className="truncate">
+                        {td.keyPrefix} {truncateThumbprint(dev.jwkThumbprint)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Clock className="h-3 w-3 shrink-0 text-muted" aria-hidden="true" />
+                      <span className="truncate">
+                        {isActive
+                          ? `${td.lastSeenPrefix} ${formatRelativeTime(dev.lastSeenAt)}`
+                          : `${td.revokedPrefix} ${formatDateTime(dev.revokedAt)}${dev.revokeReason ? ` (${dev.revokeReason})` : ''}`}
+                      </span>
+                    </div>
                   </div>
 
                   {isActive && canRevokeRole ? (
-                    isConfirming ? (
-                      <div className="flex items-center gap-1.5">
+                    <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                      {isConfirming ? (
+                        <>
+                          <button
+                            type="button"
+                            data-testid={`confirm-revoke-device-${dev.deviceId}`}
+                            disabled={revokingId === dev.deviceId}
+                            onClick={() => void handleRevoke(dev)}
+                            className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50 dark:bg-red-600 dark:hover:bg-red-500"
+                          >
+                            {revokingId === dev.deviceId ? td.btnRevoking : td.btnConfirmRevoke}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRevokeId(null)}
+                            className="ledger-btn-secondary px-2 py-1 text-[11px]"
+                          >
+                            {copy.common.cancel}
+                          </button>
+                        </>
+                      ) : (
                         <button
                           type="button"
-                          data-testid={`confirm-revoke-device-${dev.deviceId}`}
-                          disabled={revokingId === dev.deviceId}
-                          onClick={() => void handleRevoke(dev)}
-                          className="rounded-md bg-status-blocked px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                          data-testid={`revoke-device-${dev.deviceId}`}
+                          onClick={() => setConfirmRevokeId(dev.deviceId)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-line bg-card px-2.5 py-1 text-[11px] font-medium text-status-blocked transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg"
                         >
-                          {revokingId === dev.deviceId ? td.btnRevoking : td.btnConfirmRevoke}
+                          <ShieldOff className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                          {td.btnRevoke}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmRevokeId(null)}
-                          className="ledger-btn-secondary px-2 py-1 text-[11px]"
-                        >
-                          {copy.common.cancel}
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        data-testid={`revoke-device-${dev.deviceId}`}
-                        onClick={() => setConfirmRevokeId(dev.deviceId)}
-                        className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2.5 py-1 text-[11px] font-medium text-status-blocked transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg"
-                      >
-                        <ShieldOff className="h-3 w-3" strokeWidth={1.75} />
-                        {td.btnRevoke}
-                      </button>
-                    )
+                      )}
+                    </div>
                   ) : null}
-                </div>
+                </article>
               );
             })}
           </div>
@@ -268,16 +328,17 @@ export function EnrolledDevicesPanel({
     );
   }
 
-  // Admin inventory table layout (scales cleanly to 10,000+ citizens via server pagination)
+  // Admin inventory layout: Preline Active Sessions Cards (default when <= 12) + Server-Paginated Table (1,000+ fleets)
   return (
     <div className="space-y-4" data-testid="enrolled-devices-admin-panel">
-      {/* Filter & Search Bar */}
+      {/* Filter, Search & Cards/Table Switcher Bar */}
       <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-full sm:w-72">
             <Search
               className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted"
               strokeWidth={1.75}
+              aria-hidden="true"
             />
             <input
               id="devices-search-input"
@@ -287,7 +348,7 @@ export function EnrolledDevicesPanel({
               placeholder="Search user email, device name, OS, JKT…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="ledger-input h-9 pl-8.5 text-xs"
+              className="preline-search-soft h-9 pl-8.5 text-xs"
             />
           </div>
 
@@ -308,22 +369,68 @@ export function EnrolledDevicesPanel({
           </select>
 
           {data ? (
-            <span className="font-mono-tabular text-xs text-muted">
+            <span className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11.5px] font-medium text-mid">
               {data.total.toLocaleString('en-US')} total
             </span>
           ) : null}
         </div>
 
-        <button
-          type="button"
-          id="devices-refresh-btn"
-          onClick={() => void loadDevices()}
-          disabled={loading}
-          className="ledger-btn-secondary h-9"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          {/* Preline Cards / Table View Switcher */}
+          <div
+            role="group"
+            aria-label="Device layout view"
+            className="inline-flex h-9 items-center rounded-lg border border-line bg-well p-0.5"
+          >
+            <button
+              type="button"
+              id="devices-view-cards"
+              data-testid="devices-view-cards"
+              aria-label="Card view"
+              aria-pressed={resolvedViewMode === 'cards'}
+              onClick={() => setViewModeOverride('cards')}
+              className={`inline-flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                resolvedViewMode === 'cards'
+                  ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                  : 'text-mid hover:text-ink'
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>Cards</span>
+            </button>
+            <button
+              type="button"
+              id="devices-view-table"
+              data-testid="devices-view-table"
+              aria-label="Table view"
+              aria-pressed={resolvedViewMode === 'table'}
+              onClick={() => setViewModeOverride('table')}
+              className={`inline-flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                resolvedViewMode === 'table'
+                  ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                  : 'text-mid hover:text-ink'
+              }`}
+            >
+              <List className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+              <span>Table</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            id="devices-refresh-btn"
+            onClick={() => void loadDevices()}
+            disabled={loading}
+            className="ledger-btn-secondary h-9"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`}
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {/* Server-Paginated Device Inventory */}
@@ -332,16 +439,184 @@ export function EnrolledDevicesPanel({
       ) : loading && !data ? (
         <LoadingLedger rows={6} />
       ) : !data || data.items.length === 0 ? (
-        <div className="ledger-surface">
-          <EmptyState
+        <div className="preline-card">
+          <PrelineEmptyState
             title="No enrolled DPoP devices match the current filters"
             description="Workstations appear here automatically once users enroll via agy-connect login or seamless Partner Portal handoff."
           />
         </div>
+      ) : resolvedViewMode === 'cards' ? (
+        /* Preline Admin account-profile Active Sessions Cards View */
+        <div className="space-y-4">
+          <div
+            data-testid="devices-cards-grid"
+            className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
+          >
+            {data.items.map((dev) => {
+              const isActive = dev.status === 'active';
+              const isConfirming = confirmRevokeId === dev.deviceId;
+
+              return (
+                <article
+                  key={dev.deviceId}
+                  data-testid={`device-row-${dev.deviceId}`}
+                  className="preline-card flex flex-col justify-between gap-4 p-4 transition-colors hover:border-line-strong"
+                >
+                  <div className="space-y-3">
+                    {/* Card Header: OS Icon + Hostname + Status Pill */}
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex min-w-0 items-start gap-3">
+                        <span
+                          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+                            isActive
+                              ? 'border-accent-border bg-accent-subtle text-plot'
+                              : 'border-line bg-well text-muted'
+                          }`}
+                        >
+                          {renderOsIcon(dev.os, 'h-4.5 w-4.5')}
+                        </span>
+                        <div className="min-w-0">
+                          <h3
+                            className="truncate text-[13.5px] font-semibold text-ink"
+                            title={dev.deviceName}
+                          >
+                            {dev.deviceName}
+                          </h3>
+                          <p
+                            className="truncate text-xs text-mid"
+                            title={dev.userDisplayName || dev.userEmail}
+                          >
+                            {dev.userDisplayName || dev.userEmail}
+                          </p>
+                          <p
+                            className="truncate font-mono-tabular text-[11px] text-muted"
+                            title={dev.userEmail}
+                          >
+                            {dev.userEmail}
+                          </p>
+                        </div>
+                      </div>
+                      <StatusTag
+                        label={isActive ? 'ACTIVE' : 'REVOKED'}
+                        tone={isActive ? 'healthy' : 'blocked'}
+                        mono
+                      />
+                    </div>
+
+                    {/* Session Metadata Well */}
+                    <div className="space-y-1.5 rounded-lg border border-line/80 bg-paper px-3 py-2.5 text-[11.5px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-muted">Platform</span>
+                        <span className="truncate font-mono-tabular font-medium text-ink">
+                          {formatOsLabel(dev.os, dev.arch)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-muted">Client</span>
+                        <span className="truncate font-mono-tabular text-mid">
+                          {dev.clientVersion && dev.clientVersion !== 'unknown'
+                            ? `agy-connect v${dev.clientVersion}`
+                            : 'agy-connect'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-muted">JKT Thumbprint</span>
+                        <span
+                          title={dev.jwkThumbprint}
+                          className="truncate font-mono-tabular text-[11px] text-ink"
+                        >
+                          {truncateThumbprint(dev.jwkThumbprint)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-muted">{isActive ? 'Last Seen' : 'Revoked'}</span>
+                        {isActive ? (
+                          <span
+                            title={`Enrolled ${formatDateTime(dev.createdAt)}`}
+                            className="truncate font-mono-tabular text-ink"
+                          >
+                            {formatRelativeTime(dev.lastSeenAt)}
+                          </span>
+                        ) : (
+                          <span
+                            title={dev.revokeReason ?? undefined}
+                            className="truncate font-mono-tabular text-status-blocked"
+                          >
+                            {formatDateTime(dev.revokedAt)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Card Footer: Enrolled Date + Revoke Action */}
+                  <div className="flex items-center justify-between gap-2 border-t border-line pt-3">
+                    <span className="truncate font-mono-tabular text-[10.5px] text-muted">
+                      {isActive
+                        ? `Enrolled ${formatDateTime(dev.createdAt)}`
+                        : dev.revokeReason || 'Revoked'}
+                    </span>
+
+                    {isActive && canRevokeRole ? (
+                      isConfirming ? (
+                        <div className="inline-flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid={`admin-confirm-revoke-device-${dev.deviceId}`}
+                            disabled={revokingId === dev.deviceId}
+                            onClick={() => void handleRevoke(dev)}
+                            className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50 dark:bg-red-600 dark:hover:bg-red-500"
+                          >
+                            {revokingId === dev.deviceId ? 'Revoking…' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRevokeId(null)}
+                            className="rounded-lg border border-line bg-card px-2 py-1 text-[11px] text-mid hover:bg-well"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid={`admin-revoke-device-${dev.deviceId}`}
+                          onClick={() => setConfirmRevokeId(dev.deviceId)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-line bg-card px-2.5 py-1 text-[11px] font-medium text-status-blocked transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg"
+                        >
+                          <ShieldOff className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                          Revoke Device
+                        </button>
+                      )
+                    ) : null}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+
+          {data.total > pageSize || page > 1 ? (
+            <div className="preline-card overflow-hidden">
+              <PaginationBar
+                page={data.page}
+                pageSize={data.pageSize}
+                total={data.total}
+                totalPages={data.totalPages}
+                itemLabel="devices"
+                onPageChange={setPage}
+                onPageSizeChange={(sz) => {
+                  setPageSize(sz);
+                  setPage(1);
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
       ) : (
-        <section className="ledger-surface overflow-hidden">
+        /* Server-Paginated Table View (scales cleanly to 1,000+ fleets) */
+        <section className="preline-card overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+            <table className="w-full min-w-[820px] border-collapse text-left text-xs">
               <thead>
                 <tr>
                   <th className="ledger-th">User / Citizen</th>
@@ -363,20 +638,24 @@ export function EnrolledDevicesPanel({
                       data-testid={`device-row-${dev.deviceId}`}
                       className="transition-colors hover:bg-surface-hover"
                     >
-                      <td className="px-3.5 py-2.5">
-                        <p className="font-medium text-ink">
+                      <td className="max-w-[210px] px-3.5 py-2.5">
+                        <p className="truncate font-medium text-ink">
                           {dev.userDisplayName || dev.userEmail}
                         </p>
-                        <p className="font-mono-tabular text-[11px] text-muted">{dev.userEmail}</p>
+                        <p className="truncate font-mono-tabular text-[11px] text-muted">
+                          {dev.userEmail}
+                        </p>
                       </td>
-                      <td className="px-3.5 py-2.5">
+                      <td className="max-w-[210px] px-3.5 py-2.5">
                         <p className="flex items-center gap-1.5 font-medium text-ink">
-                          <Laptop className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} />
-                          <span>{dev.deviceName}</span>
+                          <span className="shrink-0 text-muted">
+                            {renderOsIcon(dev.os, 'h-3.5 w-3.5')}
+                          </span>
+                          <span className="truncate">{dev.deviceName}</span>
                         </p>
                         <p
                           title={dev.jwkThumbprint}
-                          className="font-mono-tabular text-[10.5px] text-muted"
+                          className="truncate font-mono-tabular text-[10.5px] text-muted"
                         >
                           JKT {truncateThumbprint(dev.jwkThumbprint)}
                         </p>
@@ -422,14 +701,14 @@ export function EnrolledDevicesPanel({
                                 data-testid={`admin-confirm-revoke-device-${dev.deviceId}`}
                                 disabled={revokingId === dev.deviceId}
                                 onClick={() => void handleRevoke(dev)}
-                                className="rounded-md bg-status-blocked px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                                className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50 dark:bg-red-600 dark:hover:bg-red-500"
                               >
                                 {revokingId === dev.deviceId ? 'Revoking…' : 'Confirm'}
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmRevokeId(null)}
-                                className="rounded-md border border-line bg-card px-2 py-1 text-[11px] text-mid hover:bg-well"
+                                className="rounded-lg border border-line bg-card px-2 py-1 text-[11px] text-mid hover:bg-well"
                               >
                                 Cancel
                               </button>
@@ -439,9 +718,9 @@ export function EnrolledDevicesPanel({
                               type="button"
                               data-testid={`admin-revoke-device-${dev.deviceId}`}
                               onClick={() => setConfirmRevokeId(dev.deviceId)}
-                              className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2.5 py-1 text-[11px] font-medium text-status-blocked transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg"
+                              className="inline-flex items-center gap-1 rounded-lg border border-line bg-card px-2.5 py-1 text-[11px] font-medium text-status-blocked transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg"
                             >
-                              <ShieldOff className="h-3 w-3" strokeWidth={1.75} />
+                              <ShieldOff className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
                               Revoke Device
                             </button>
                           )

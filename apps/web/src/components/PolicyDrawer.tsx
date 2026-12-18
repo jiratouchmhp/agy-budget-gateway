@@ -1,11 +1,23 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { BudgetPolicy, ModelCatalogEntry, ScopeType } from '@agy/shared';
+import type { BudgetPolicy, BudgetStatus, ModelCatalogEntry, ScopeType } from '@agy/shared';
 import { DEFAULT_DOWNGRADE_MAP } from '@agy/shared';
-import { ArrowRight, ChevronDown, ChevronRight, Gauge, Save, ShieldCheck } from 'lucide-react';
+import {
+  ArrowRight,
+  ChevronDown,
+  ChevronRight,
+  DollarSign,
+  Flame,
+  Gauge,
+  Layers,
+  Save,
+  ShieldCheck,
+} from 'lucide-react';
 import { upsertBudgetPolicy } from '../api/client';
-import { formatCurrency, formatScopeLabel } from '../utils/format';
+import { formatCurrency, formatScopeLabel, formatSpendPrecise } from '../utils/format';
 import { BudgetBar } from './BudgetBar';
+import { PropertyGridRow } from './preline/PrelinePrimitives';
 import { SlideOverDrawer } from './SlideOverDrawer';
+import { BudgetStatusTag, StatusTag } from './StatusTag';
 import { useToast } from './ToastProvider';
 
 export interface PolicyTarget {
@@ -132,6 +144,18 @@ export function PolicyDrawer({
     : previewEffectiveLimit > 0
       ? Number((((target?.monthlySpendUsd ?? 0) / previewEffectiveLimit) * 100).toFixed(1))
       : 100;
+
+  const projectedStatus: BudgetStatus = useMemo(() => {
+    if (monthlyUncapped) return 'healthy';
+    const hs = Number(hardStopPct) || 100;
+    const dg = Number(downgradePct) || 90;
+    const a1 = Number(alertPct1) || 70;
+    if (previewEffectiveLimit === 0 || previewPct >= hs) return 'blocked';
+    if (previewPct >= dg) return 'downgraded';
+    if (previewPct >= a1) return 'alert';
+    return 'healthy';
+  }, [monthlyUncapped, previewEffectiveLimit, previewPct, alertPct1, downgradePct, hardStopPct]);
+
   const exceedsParent =
     !monthlyUncapped &&
     target?.parentLimitUsd !== null &&
@@ -153,8 +177,10 @@ export function PolicyDrawer({
     const dg = Number(downgradePct);
     const hs = Number(hardStopPct);
     const supportsVelocity = target.scopeType === 'team' || target.scopeType === 'user';
-    const parsedTpm = supportsVelocity && tpmLimit.trim() !== '' ? Math.round(Number(tpmLimit)) : null;
-    const parsedRpm = supportsVelocity && rpmLimit.trim() !== '' ? Math.round(Number(rpmLimit)) : null;
+    const parsedTpm =
+      supportsVelocity && tpmLimit.trim() !== '' ? Math.round(Number(tpmLimit)) : null;
+    const parsedRpm =
+      supportsVelocity && rpmLimit.trim() !== '' ? Math.round(Number(rpmLimit)) : null;
     const parsedParallel =
       supportsVelocity && maxParallelRequests.trim() !== ''
         ? Math.round(Number(maxParallelRequests))
@@ -260,7 +286,7 @@ export function PolicyDrawer({
             className="ledger-btn-primary"
             disabled={saving}
           >
-            <Save className="h-3.5 w-3.5" />
+            <Save className="size-3.5" strokeWidth={1.75} />
             {saving ? 'Saving Policy…' : 'Save & Sync Policy'}
           </button>
         </>
@@ -268,13 +294,68 @@ export function PolicyDrawer({
     >
       {target ? (
         <form id="policy-editor-form" onSubmit={handleSubmit} className="space-y-6">
-          {/* Live Projected Impact Strip */}
-          <div className="rounded-lg border border-border bg-surface-subtle/60 p-4">
+          {/* Preline CRM Notion-Style PropertyGridRow Summary Header */}
+          <div className="rounded-xl border border-line bg-paper/60 px-4 py-1.5">
+            <PropertyGridRow icon={<Layers className="size-3.5" />} label="Scope">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid uppercase">
+                  {formatScopeLabel(target.scopeType)}
+                </span>
+                <span className="truncate font-medium text-ink">{target.scopeName}</span>
+                <code className="font-mono-tabular text-[11px] text-muted">{target.scopeId}</code>
+              </div>
+            </PropertyGridRow>
+            <PropertyGridRow icon={<Flame className="size-3.5" />} label="Current Burn">
+              <div className="flex flex-wrap items-center gap-2 font-mono-tabular">
+                <span className="font-semibold text-ink">
+                  {formatSpendPrecise(target.monthlySpendUsd)}
+                </span>
+                <span className="text-[11.5px] text-muted">MTD</span>
+                {target.activeTopupUsd > 0 ? (
+                  <span className="rounded-full border border-status-healthy-border bg-positive-soft px-2 py-0.5 text-[10.5px] font-medium text-positive">
+                    +{formatCurrency(target.activeTopupUsd, 2)} top-up
+                  </span>
+                ) : null}
+              </div>
+            </PropertyGridRow>
+            <PropertyGridRow icon={<DollarSign className="size-3.5" />} label="Monthly Cap">
+              <div className="flex flex-wrap items-center gap-2 font-mono-tabular">
+                <span className="font-semibold text-ink">
+                  {monthlyUncapped
+                    ? 'Uncapped'
+                    : previewEffectiveLimit === 0
+                      ? '$0.00 (Hard-stop freeze)'
+                      : formatCurrency(previewEffectiveLimit, 2)}
+                </span>
+                {!monthlyUncapped && previewEffectiveLimit > 0 ? (
+                  <span className="rounded-full bg-well px-2 py-0.5 text-[11px] font-medium text-mid">
+                    {previewPct.toFixed(1)}% projected
+                  </span>
+                ) : null}
+              </div>
+            </PropertyGridRow>
+            <PropertyGridRow
+              icon={<ShieldCheck className="size-3.5" />}
+              label="Guardrail Status"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                {monthlyUncapped ? (
+                  <StatusTag label="Uncapped" tone="neutral" />
+                ) : (
+                  <BudgetStatusTag status={projectedStatus} />
+                )}
+                <span className="font-mono-tabular text-[11px] text-muted">
+                  {alertPct1 || 70}/{alertPct2 || 85}/{downgradePct || 90}/{hardStopPct || 100}%
+                </span>
+              </div>
+            </PropertyGridRow>
+          </div>
+
+          {/* Live Projected Impact Bar */}
+          <div className="rounded-xl border border-line bg-card p-4">
             <div className="flex items-baseline justify-between gap-2">
-              <span className="text-xs font-medium text-ink-secondary">
-                Projected Monthly Utilization
-              </span>
-              <span className="font-mono-tabular text-xs font-semibold text-ink-primary">
+              <span className="text-xs font-medium text-mid">Projected Monthly Utilization</span>
+              <span className="font-mono-tabular text-xs font-semibold text-ink">
                 {monthlyUncapped
                   ? `${formatCurrency(target.monthlySpendUsd, 2)} · Uncapped at this scope`
                   : previewEffectiveLimit === 0
@@ -286,11 +367,12 @@ export function PolicyDrawer({
               {monthlyUncapped ? (
                 <div
                   aria-label="Uncapped monthly budget"
-                  className="h-2.5 w-full rounded-full bg-well"
+                  className="h-2 w-full rounded-full bg-well"
                 />
               ) : (
                 <BudgetBar
                   utilizationPct={previewPct}
+                  status={projectedStatus}
                   alertPct1={Number(alertPct1) || 70}
                   alertPct2={Number(alertPct2) || 85}
                   downgradePct={Number(downgradePct) || 90}
@@ -301,7 +383,7 @@ export function PolicyDrawer({
               )}
             </div>
             {target.activeTopupUsd > 0 ? (
-              <p className="mt-2 font-mono-tabular text-[11px] text-status-healthy">
+              <p className="mt-2 font-mono-tabular text-[11px] text-positive">
                 Includes active temporary top-up: +{formatCurrency(target.activeTopupUsd, 2)}
               </p>
             ) : null}
@@ -310,16 +392,16 @@ export function PolicyDrawer({
           {formError ? (
             <div
               role="alert"
-              className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked"
+              className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked"
             >
               {formError}
             </div>
           ) : null}
 
           {/* Dollar Ceilings */}
-          <section className="space-y-4">
+          <section className="space-y-4 border-t border-line pt-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
+              <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
                 Financial Spend Ceilings (USD · Redis Lua)
               </h3>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -331,7 +413,7 @@ export function PolicyDrawer({
                     setDowngradePct('90');
                     setHardStopPct('100');
                   }}
-                  className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                  className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
                 >
                   Enterprise Strict
                 </button>
@@ -343,7 +425,7 @@ export function PolicyDrawer({
                     setDowngradePct('80');
                     setHardStopPct('100');
                   }}
-                  className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                  className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
                 >
                   Early Downgrade
                 </button>
@@ -355,7 +437,7 @@ export function PolicyDrawer({
                     setDowngradePct('100');
                     setHardStopPct('100');
                   }}
-                  className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                  className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
                 >
                   Alerts + Hard Cap
                 </button>
@@ -398,8 +480,9 @@ export function PolicyDrawer({
                     : 'Set $0 to freeze this scope immediately (100% hard stop). Check Uncapped to inherit parent caps only.'}
                 </p>
                 {exceedsParent ? (
-                  <p className="mt-1.5 rounded-md border border-status-alert-border bg-status-alert-bg/60 px-2.5 py-1.5 text-[11px] text-status-alert">
-                    Child cap exceeds parent ceiling ({formatCurrency(target.parentLimitUsd ?? 0, 0)}) — requests will still stop at the parent cap.
+                  <p className="mt-1.5 rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-2.5 py-1.5 text-[11px] text-status-alert">
+                    Child cap exceeds parent ceiling ({formatCurrency(target.parentLimitUsd ?? 0, 0)}
+                    ) — requests will still stop at the parent cap.
                   </p>
                 ) : null}
               </div>
@@ -425,8 +508,8 @@ export function PolicyDrawer({
                   </p>
                 </div>
               ) : (
-                <div className="rounded-md border border-border bg-surface-subtle/50 p-3 text-[11.5px] leading-relaxed text-ink-secondary">
-                  <strong className="font-semibold text-ink-primary">Scope Rule:</strong>{' '}
+                <div className="rounded-lg border border-line bg-paper/60 p-3 text-[11.5px] leading-relaxed text-mid">
+                  <strong className="font-semibold text-ink">Scope Rule:</strong>{' '}
                   {target.scopeType === 'org'
                     ? 'Organization monthly USD is the CFO hard ceiling across all BUs.'
                     : target.scopeType === 'bu'
@@ -439,11 +522,14 @@ export function PolicyDrawer({
 
           {/* LiteLLM Native Velocity Guardrails (Team & User scopes only) */}
           {target.scopeType === 'team' || target.scopeType === 'user' ? (
-            <section className="space-y-3 border-t border-border pt-5" data-testid="policy-litellm-velocity">
+            <section
+              className="space-y-3 border-t border-line pt-5"
+              data-testid="policy-litellm-velocity"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
-                  <Gauge className="h-3.5 w-3.5 text-accent" />
-                  <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
+                  <Gauge className="size-3.5 text-plot" strokeWidth={1.75} />
+                  <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
                     Token &amp; Request Velocity (Native LiteLLM OSS)
                   </h3>
                 </div>
@@ -461,9 +547,11 @@ export function PolicyDrawer({
                         setMaxParallelRequests('5');
                       }
                     }}
-                    className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                    className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
                   >
-                    {target.scopeType === 'team' ? 'Team Preset (4M TPM)' : 'Dev Preset (500K TPM)'}
+                    {target.scopeType === 'team'
+                      ? 'Team Preset (4M TPM)'
+                      : 'Dev Preset (500K TPM)'}
                   </button>
                   <button
                     type="button"
@@ -472,15 +560,15 @@ export function PolicyDrawer({
                       setRpmLimit('');
                       setMaxParallelRequests('');
                     }}
-                    className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-muted hover:text-ink-primary"
+                    className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:text-ink"
                   >
                     Unlimited
                   </button>
                 </div>
               </div>
-              <p className="text-[11.5px] text-ink-muted">
+              <p className="text-[11.5px] text-muted">
                 Synced directly to LiteLLM{' '}
-                <code className="font-mono-tabular">
+                <code className="font-mono-tabular text-mid">
                   {target.scopeType === 'team' ? '/team/update' : '/key/update'}
                 </code>{' '}
                 (Redis-backed). Leave blank for unlimited burst throughput.
@@ -543,23 +631,27 @@ export function PolicyDrawer({
           ) : null}
 
           {/* Per-Scope Model Allowlist (Strict Intersection: Org ∩ BU ∩ Team ∩ User) */}
-          <section className="space-y-3 border-t border-border pt-5" data-testid="policy-model-allowlist">
+          <section
+            className="space-y-3 border-t border-line pt-5"
+            data-testid="policy-model-allowlist"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
-                <ShieldCheck className="h-3.5 w-3.5 text-accent" />
-                <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
+                <ShieldCheck className="size-3.5 text-plot" strokeWidth={1.75} />
+                <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
                   Allowed Models (Compliance Allowlist)
                 </h3>
               </div>
-              <div className="inline-flex rounded-md border border-border bg-surface-subtle p-0.5 text-[11px]">
+              <div className="inline-flex rounded-lg border border-line bg-well p-0.5 text-[11px]">
                 <button
                   type="button"
                   id="policy-allowlist-inherit"
+                  aria-pressed={!restrictModels}
                   onClick={() => setRestrictModels(false)}
-                  className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
                     !restrictModels
-                      ? 'bg-surface text-ink-primary shadow-xs'
-                      : 'text-ink-muted hover:text-ink-primary'
+                      ? 'bg-card text-ink shadow-xs'
+                      : 'text-muted hover:text-ink'
                   }`}
                 >
                   Inherit All
@@ -567,16 +659,17 @@ export function PolicyDrawer({
                 <button
                   type="button"
                   id="policy-allowlist-restrict"
+                  aria-pressed={restrictModels}
                   onClick={() => {
                     setRestrictModels(true);
                     if (allowedModelIds.length === 0) {
                       setAllowedModelIds(enabledCatalogModels.map((m) => m.modelId));
                     }
                   }}
-                  className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                  className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
                     restrictModels
-                      ? 'bg-surface text-ink-primary shadow-xs'
-                      : 'text-ink-muted hover:text-ink-primary'
+                      ? 'bg-card text-ink shadow-xs'
+                      : 'text-muted hover:text-ink'
                   }`}
                 >
                   Restrict
@@ -585,15 +678,17 @@ export function PolicyDrawer({
             </div>
 
             {!restrictModels ? (
-              <p className="text-[11.5px] text-ink-muted">
+              <p className="text-[11.5px] text-muted">
                 Inherits all org-enabled models permitted by parent scopes (Org → BU → Team → User).
-                Switch to <strong>Restrict</strong> to confine this scope to specific 1P or 3P models.
+                Switch to <strong className="text-ink">Restrict</strong> to confine this scope to
+                specific 1P or 3P models.
               </p>
             ) : (
               <div className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-[11px] text-ink-muted">
-                    Strict intersection enforced at Gateway (HTTP 403 outside intersection) and MDM profiles.
+                  <p className="text-[11px] text-muted">
+                    Strict intersection enforced at Gateway (HTTP 403 outside intersection) and MDM
+                    profiles.
                   </p>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
@@ -605,7 +700,7 @@ export function PolicyDrawer({
                             .map((m) => m.modelId),
                         )
                       }
-                      className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                      className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
                     >
                       1P Gemini 4 Only
                     </button>
@@ -618,21 +713,21 @@ export function PolicyDrawer({
                             .map((m) => m.modelId),
                         )
                       }
-                      className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-secondary hover:border-accent hover:text-accent"
+                      className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-plot hover:text-plot"
                     >
                       Economy Floor Only
                     </button>
                     <button
                       type="button"
                       onClick={() => setAllowedModelIds(enabledCatalogModels.map((m) => m.modelId))}
-                      className="rounded border border-border bg-surface-subtle px-2 py-0.5 text-[10.5px] font-medium text-ink-muted hover:text-ink-primary"
+                      className="rounded-md border border-line bg-card px-2 py-0.5 text-[10.5px] font-medium text-muted transition-colors hover:text-ink"
                     >
                       Select All
                     </button>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-1.5 rounded-lg border border-border bg-surface p-2.5 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-1.5 rounded-xl border border-line bg-card p-2.5 sm:grid-cols-2">
                   {enabledCatalogModels.map((m) => {
                     const checked = allowedModelIds.includes(m.modelId);
                     return (
@@ -644,12 +739,12 @@ export function PolicyDrawer({
                           type="checkbox"
                           checked={checked}
                           onChange={() => toggleAllowedModel(m.modelId)}
-                          className="rounded border-border accent-plot"
+                          className="rounded border-line accent-plot"
                         />
-                        <span className="min-w-0 flex-1 truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary">
+                        <span className="min-w-0 flex-1 truncate font-mono-tabular text-[11.5px] font-medium text-ink">
                           {m.modelId}
                         </span>
-                        <span className="text-[10px] text-ink-muted uppercase">{m.provider}</span>
+                        <span className="text-[10px] text-muted uppercase">{m.provider}</span>
                       </label>
                     );
                   })}
@@ -659,8 +754,8 @@ export function PolicyDrawer({
           </section>
 
           {/* Threshold Enforcement Tiers */}
-          <section className="space-y-3 border-t border-border pt-5">
-            <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
+          <section className="space-y-3 border-t border-line pt-5">
+            <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
               Graduated Enforcement Thresholds (%)
             </h3>
             <div className="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
@@ -713,10 +808,7 @@ export function PolicyDrawer({
                 <p className="ledger-hint">Routes Pro/Frontier models to economy floor.</p>
               </div>
               <div>
-                <label
-                  htmlFor="policy-hardstop"
-                  className="ledger-label text-status-blocked"
-                >
+                <label htmlFor="policy-hardstop" className="ledger-label text-status-blocked">
                   Hard Stop (%)
                 </label>
                 <input
@@ -734,39 +826,41 @@ export function PolicyDrawer({
           </section>
 
           {/* Collapsible 90% Auto-Downgrade Model Rewrite Map */}
-          <section className="space-y-3 border-t border-border pt-5">
+          <section className="space-y-3 border-t border-line pt-5">
             <button
               type="button"
+              aria-expanded={showAdvancedMap}
               onClick={() => setShowAdvancedMap((prev) => !prev)}
               className="flex w-full items-center justify-between text-left"
             >
               <div>
-                <h3 className="text-xs font-semibold tracking-[0.05em] text-ink-muted uppercase">
+                <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
                   {downgradePct || 90}% Auto-Downgrade Routing Map ({frontierModels.length} models)
                 </h3>
-                <p className="mt-0.5 text-xs text-ink-muted">
+                <p className="mt-0.5 text-xs text-muted">
                   Defaults to routing Frontier/Pro models to{' '}
-                  <code className="font-mono-tabular">gemini-4-hydrogen</code>. Click to customize.
+                  <code className="font-mono-tabular text-mid">gemini-4-hydrogen</code>. Click to
+                  customize.
                 </p>
               </div>
               {showAdvancedMap ? (
-                <ChevronDown className="h-4 w-4 text-ink-muted" />
+                <ChevronDown className="size-4 text-muted" />
               ) : (
-                <ChevronRight className="h-4 w-4 text-ink-muted" />
+                <ChevronRight className="size-4 text-muted" />
               )}
             </button>
             {showAdvancedMap ? (
-              <div className="divide-y divide-border rounded-lg border border-border bg-surface">
+              <div className="divide-y divide-line rounded-xl border border-line bg-card">
                 {frontierModels.map((sourceModel) => (
                   <div
                     key={sourceModel}
                     className="flex items-center justify-between gap-3 px-3 py-2.5"
                   >
-                    <span className="font-mono-tabular truncate text-xs font-medium text-ink-primary">
+                    <span className="truncate font-mono-tabular text-xs font-medium text-ink">
                       {sourceModel}
                     </span>
                     <div className="flex items-center gap-2">
-                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                      <ArrowRight className="size-3.5 shrink-0 text-muted" />
                       <select
                         aria-label={`Downgrade target for ${sourceModel}`}
                         value={downgradeMap[sourceModel] ?? 'gemini-4-hydrogen'}
@@ -776,7 +870,7 @@ export function PolicyDrawer({
                             [sourceModel]: e.target.value,
                           }))
                         }
-                        className="ledger-input w-44 py-1 text-xs font-mono-tabular"
+                        className="ledger-input w-44 py-1 font-mono-tabular text-xs"
                       >
                         {fallbackOptions.map((fb) => (
                           <option key={fb} value={fb}>
@@ -792,17 +886,17 @@ export function PolicyDrawer({
           </section>
 
           {/* Org-Wide Billing Reset Timezone (Read-Only Alignment) */}
-          <section className="rounded-lg border border-border bg-surface-subtle/50 px-3.5 py-2.5 text-xs text-ink-secondary">
+          <section className="rounded-xl border border-line bg-paper/60 px-4 py-3 text-xs text-mid">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-medium text-ink-primary">Billing Cycle Reset</span>
-              <code className="font-mono-tabular text-[11.5px] text-ink-primary">
+              <span className="font-medium text-ink">Billing Cycle Reset</span>
+              <code className="rounded border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11.5px] text-ink">
                 00:00 {orgTimezone}
               </code>
             </div>
-            <p className="mt-1 text-[11px] text-ink-muted">
+            <p className="mt-1 text-[11px] text-muted">
               Daily and monthly budget counters reset consistently across the organization in{' '}
-              <code className="font-mono-tabular">{orgTimezone}</code>. Change org-wide under{' '}
-              <strong>Gateway → Guardrails &amp; Settings</strong>.
+              <code className="font-mono-tabular text-mid">{orgTimezone}</code>. Change org-wide
+              under <strong className="text-ink">Gateway → Guardrails &amp; Settings</strong>.
             </p>
           </section>
         </form>

@@ -36,6 +36,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Search,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -66,6 +67,7 @@ import {
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
 import { StatusTag, UserStatusTag } from '../components/StatusTag';
+import { ThemeSegmentedToggle } from '../components/ThemeProvider';
 import { IdpLiveTestChecklist } from '../components/identity/IdpLiveTestChecklist';
 import { useToast } from '../components/ToastProvider';
 import {
@@ -1379,25 +1381,25 @@ export function OnboardingWizardPage({
   return (
     <div
       data-testid="onboarding-wizard-page"
-      className="min-h-screen bg-canvas text-ink-primary"
+      className="min-h-screen bg-canvas text-ink"
     >
-      {/* Top Sticky Editorial Header */}
-      <header className="sticky top-0 z-20 border-b border-border bg-surface/95 backdrop-blur-xs">
+      {/* Top Sticky Preline Header */}
+      <header className="sticky top-0 z-20 border-b border-line bg-card/95 backdrop-blur-xs">
         <div className="mx-auto flex max-w-[1160px] flex-wrap items-center justify-between gap-3 px-5 py-3.5 lg:px-8">
           <div className="flex items-center gap-3">
-            <span className="flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-card shadow-2xs">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-line bg-card shadow-2xs">
               <AntigravityLogo size={22} />
             </span>
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h1 className="text-[15.5px] font-semibold tracking-tight text-ink-primary">
+                <h1 className="text-[15.5px] font-semibold tracking-tight text-ink">
                   First-Time Platform Setup
                 </h1>
-                <span className="font-mono-tabular rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[10.5px] font-semibold text-ink-secondary">
+                <span className="rounded-full border border-line bg-well px-2 py-0.5 font-mono-tabular text-[10.5px] font-semibold text-mid">
                   STEP {step} OF 4
                 </span>
               </div>
-              <p className="text-[11.5px] text-ink-muted">
+              <p className="text-[11.5px] text-muted">
                 {adminEmail
                   ? `Signed in as ${adminEmail} (Org Admin)`
                   : 'Antigravity Org Admin Onboarding'}
@@ -1405,20 +1407,23 @@ export function OnboardingWizardPage({
             </div>
           </div>
 
-          <button
-            type="button"
-            id="btn-onboarding-skip"
-            data-testid="btn-onboarding-skip"
-            onClick={onSkip}
-            className="ledger-btn-secondary text-xs"
-          >
-            Skip for now / Go to Ops Console
-            <ExternalLink className="h-3.5 w-3.5 text-ink-muted" />
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <ThemeSegmentedToggle size="sm" />
+            <button
+              type="button"
+              id="btn-onboarding-skip"
+              data-testid="btn-onboarding-skip"
+              onClick={onSkip}
+              className="ledger-btn-secondary text-xs"
+            >
+              Skip for now / Go to Ops Console
+              <ExternalLink className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
         {/* 4-Step Horizontal Stepper Bar */}
-        <div className="border-t border-border bg-canvas/80">
+        <div className="border-t border-line bg-paper/90">
           <nav
             aria-label="Onboarding progress"
             className="mx-auto grid max-w-[1160px] grid-cols-2 gap-2 px-5 py-2.5 sm:grid-cols-4 lg:px-8"
@@ -1457,30 +1462,30 @@ export function OnboardingWizardPage({
                   id={`onboarding-stepper-${item.step}`}
                   data-testid={`onboarding-stepper-${item.step}`}
                   onClick={() => goToStep(item.step)}
-                  className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors ${
+                  className={`flex items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
                     isCurrent
-                      ? 'border-accent bg-surface shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
+                      ? 'border-plot bg-card shadow-2xs ring-1 ring-plot/20'
                       : isDone
-                        ? 'border-status-healthy-border bg-status-healthy-bg/45 hover:bg-status-healthy-bg/75'
-                        : 'border-border bg-surface/60 hover:bg-surface'
+                        ? 'border-status-healthy-border bg-positive-soft/45 hover:bg-positive-soft/75'
+                        : 'border-line bg-card/70 hover:bg-card'
                   }`}
                 >
                   <span
                     className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-mono-tabular text-[11px] font-semibold ${
                       isCurrent
-                        ? 'bg-accent text-white'
+                        ? 'bg-plot text-white'
                         : isDone
-                          ? 'bg-status-healthy text-white'
-                          : 'border border-border-strong bg-surface-subtle text-ink-secondary'
+                          ? 'bg-positive text-white'
+                          : 'border border-line-strong bg-well text-mid'
                     }`}
                   >
-                    {isDone && !isCurrent ? <Check className="h-3.5 w-3.5" /> : item.step}
+                    {isDone && !isCurrent ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : item.step}
                   </span>
                   <div className="min-w-0">
-                    <span className="block truncate text-xs font-semibold text-ink-primary">
+                    <span className="block truncate text-xs font-semibold text-ink">
                       {item.shortLabel}
                     </span>
-                    <span className="block truncate text-[10.5px] text-ink-muted">
+                    <span className="block truncate text-[10.5px] text-muted">
                       {isDone ? 'Saved' : isCurrent ? 'In progress' : 'Pending'}
                     </span>
                   </div>
@@ -3507,10 +3512,11 @@ export function OnboardingWizardPage({
                         data-testid="btn-onboarding-sync-idp-users"
                         disabled={syncingUsers}
                         onClick={() => void handleSyncIdpUsersNow()}
-                        className="inline-flex items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-blue-5 hover:border-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
+                        className="ledger-btn-primary px-4 py-2.5 text-xs"
                       >
                         <RefreshCw
                           className={`h-3.5 w-3.5 ${syncingUsers ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
                         />
                         {syncingUsers ? 'Syncing Users from IdP…' : 'Sync Users from IdP Now'}
                       </button>
@@ -3738,17 +3744,23 @@ export function OnboardingWizardPage({
                                 : `Show offboarded (${nonActiveUsersCount})`}
                             </button>
                           ) : null}
-                          <input
-                            type="text"
-                            aria-label="Search synced users by name or email"
-                            value={step4UserSearch}
-                            onChange={(e) => {
-                              setStep4UserSearch(e.target.value);
-                              setStep4UserPage(1);
-                            }}
-                            placeholder="Search users by name or email…"
-                            className="ledger-input h-8 w-56 text-xs"
-                          />
+                          <div className="relative w-full sm:w-56">
+                            <Search
+                              className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+                              aria-hidden="true"
+                            />
+                            <input
+                              type="text"
+                              aria-label="Search synced users by name or email"
+                              value={step4UserSearch}
+                              onChange={(e) => {
+                                setStep4UserSearch(e.target.value);
+                                setStep4UserPage(1);
+                              }}
+                              placeholder="Search users by name or email…"
+                              className="preline-search-soft h-8 min-h-8 pl-8.5 text-xs"
+                            />
+                          </div>
                         </div>
                       </div>
                       <div className="overflow-x-auto">
@@ -4313,8 +4325,8 @@ export function OnboardingWizardPage({
                         onClick={() => setDistributionChannel('ide_extension')}
                         className={`rounded-xl border p-3.5 text-left transition-colors ${
                           distributionChannel === 'ide_extension'
-                            ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
-                            : 'border-border bg-surface hover:bg-surface-hover'
+                            ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/25'
+                            : 'border-line bg-card hover:bg-surface-hover'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -4341,8 +4353,8 @@ export function OnboardingWizardPage({
                         onClick={() => setDistributionChannel('desktop_installer')}
                         className={`rounded-xl border p-3.5 text-left transition-colors ${
                           distributionChannel === 'desktop_installer'
-                            ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
-                            : 'border-border bg-surface hover:bg-surface-hover'
+                            ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/25'
+                            : 'border-line bg-card hover:bg-surface-hover'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -4379,8 +4391,8 @@ export function OnboardingWizardPage({
                         onClick={() => setWorkstationAuthMode('zero_exposure')}
                         className={`rounded-xl border p-4 text-left transition-colors ${
                           workstationAuthMode === 'zero_exposure'
-                            ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
-                            : 'border-border bg-surface hover:bg-surface-hover'
+                            ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/25'
+                            : 'border-line bg-card hover:bg-surface-hover'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -4405,10 +4417,10 @@ export function OnboardingWizardPage({
                         onClick={() => setWorkstationAuthMode('mtls')}
                         className={`rounded-xl border p-4 text-left transition-colors ${
                           deploymentProfile === 'government_citizen'
-                            ? 'cursor-not-allowed border-border bg-surface-subtle/50 opacity-55'
+                            ? 'cursor-not-allowed border-line bg-well/50 opacity-55'
                             : workstationAuthMode === 'mtls'
-                              ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
-                              : 'border-border bg-surface hover:bg-surface-hover'
+                              ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/25'
+                              : 'border-line bg-card hover:bg-surface-hover'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -4433,10 +4445,10 @@ export function OnboardingWizardPage({
                         onClick={() => setWorkstationAuthMode('phase1')}
                         className={`rounded-xl border p-4 text-left transition-colors ${
                           deploymentProfile === 'government_citizen'
-                            ? 'cursor-not-allowed border-border bg-surface-subtle/50 opacity-55'
+                            ? 'cursor-not-allowed border-line bg-well/50 opacity-55'
                             : workstationAuthMode === 'phase1'
-                              ? 'border-blue-4 bg-blue-1/35 ring-1 ring-blue-3'
-                              : 'border-border bg-surface hover:bg-surface-hover'
+                              ? 'border-plot bg-accent-subtle/60 ring-1 ring-plot/25'
+                              : 'border-line bg-card hover:bg-surface-hover'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -4507,13 +4519,19 @@ export function OnboardingWizardPage({
                                   ? '1-Command mTLS Workstation Setup'
                                   : '1-Command Pilot Testing Setup'}
                             </span>
-                            <div className="inline-flex rounded-md border border-border bg-surface p-0.5">
+                            <div
+                              role="tablist"
+                              aria-label="Workstation operating system"
+                              className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-card p-0.5"
+                            >
                               {(['macos', 'linux', 'windows'] as const).map((os) => (
                                 <button
                                   key={os}
                                   type="button"
+                                  role="tab"
+                                  aria-selected={installOs === os}
                                   onClick={() => setInstallOs(os)}
-                                  className={`rounded px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                  className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium whitespace-nowrap transition-colors ${
                                     installOs === os
                                       ? 'bg-well text-ink'
                                       : 'text-mid hover:text-ink'

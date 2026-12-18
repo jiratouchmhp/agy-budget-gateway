@@ -58,8 +58,9 @@ import {
   updateUser,
   type DiscoverIdentityGroupsResponse,
 } from '../api/client';
-import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
+import { PrelineEmptyState } from '../components/preline/PrelinePrimitives';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import { StatusTag, UserStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
@@ -800,12 +801,12 @@ export function IdentityPage({
         </div>
       ) : null}
 
-      {/* 2. Clean 3-Tab Sub-Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3">
+      {/* 2. Clean 3-Tab Preline Underline Sub-Switcher */}
+      <div className="border-b border-line">
         <div
           role="tablist"
           aria-label="Identity workspace sections"
-          className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well p-0.5 text-[12.5px]"
+          className="-mb-px flex max-w-full items-center gap-5 overflow-x-auto whitespace-nowrap no-scrollbar text-[13px]"
         >
           <button
             type="button"
@@ -815,14 +816,21 @@ export function IdentityPage({
             aria-selected={activeSubTab === 'mappings'}
             onClick={() => setActiveSubTab('mappings')}
             className={cn(
-              'inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors',
+              'inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
               activeSubTab === 'mappings'
-                ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                : 'text-mid hover:text-ink',
+                ? 'border-plot font-semibold text-plot'
+                : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
             )}
           >
             Group Mappings &amp; Sync
-            <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-mid">
+            <span
+              className={cn(
+                'rounded-full px-1.5 py-0.5 font-mono-tabular text-[10.5px]',
+                activeSubTab === 'mappings'
+                  ? 'bg-accent-subtle text-plot'
+                  : 'bg-well text-mid',
+              )}
+            >
               {mappings.length}
             </span>
           </button>
@@ -835,20 +843,27 @@ export function IdentityPage({
             aria-selected={activeSubTab === 'users'}
             onClick={() => setActiveSubTab('users')}
             className={cn(
-              'inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors',
+              'inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
               activeSubTab === 'users'
-                ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                : 'text-mid hover:text-ink',
+                ? 'border-plot font-semibold text-plot'
+                : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
             )}
           >
             Users &amp; Multi-IdP Links
-            <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-mid">
+            <span
+              className={cn(
+                'rounded-full px-1.5 py-0.5 font-mono-tabular text-[10.5px]',
+                activeSubTab === 'users'
+                  ? 'bg-accent-subtle text-plot'
+                  : 'bg-well text-mid',
+              )}
+            >
               {totalUsersBadge.toLocaleString('en-US')}
             </span>
             {conflictCount > 0 ? (
               <span
                 data-testid="identity-users-conflict-badge"
-                className="rounded border border-status-alert-border bg-status-alert-bg px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold text-status-alert"
+                className="rounded-full border border-status-alert-border bg-status-alert-bg px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold text-status-alert"
               >
                 {pluralize(conflictCount, 'conflict')}
               </span>
@@ -863,14 +878,21 @@ export function IdentityPage({
             aria-selected={activeSubTab === 'partners'}
             onClick={() => setActiveSubTab('partners')}
             className={cn(
-              'inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors',
+              'inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
               activeSubTab === 'partners'
-                ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                : 'text-mid hover:text-ink',
+                ? 'border-plot font-semibold text-plot'
+                : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
             )}
           >
             Partner Portals (ThaID)
-            <span className="rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-mid">
+            <span
+              className={cn(
+                'rounded-full px-1.5 py-0.5 font-mono-tabular text-[10.5px]',
+                activeSubTab === 'partners'
+                  ? 'bg-accent-subtle text-plot'
+                  : 'bg-well text-mid',
+              )}
+            >
               {partners.length}
             </span>
           </button>
@@ -1121,25 +1143,15 @@ export function IdentityPage({
             </div>
 
             {filteredMappings.length === 0 ? (
-              <EmptyState
+              <PrelineEmptyState
                 title="No IdP group mappings configured"
                 description="Discover live groups or create a rule binding a Google Group, Microsoft Entra Security Group, or OIDC claim to a Business Unit and Team."
-                action={
-                  canManageIdentity ? (
-                    <button
-                      type="button"
-                      onClick={() => openMappingDrawerWithGroup()}
-                      className="ledger-btn-primary"
-                    >
-                      <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
-                      Add Mapping
-                    </button>
-                  ) : undefined
-                }
+                actionLabel={canManageIdentity ? 'Add Mapping' : undefined}
+                onAction={canManageIdentity ? () => openMappingDrawerWithGroup() : undefined}
               />
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[800px] border-collapse text-left text-xs">
                   <thead>
                     <tr>
                       <th className="ledger-th">Source &amp; Provider</th>
@@ -1217,7 +1229,7 @@ export function IdentityPage({
                                     data-testid={`confirm-delete-mapping-${m.mappingId}`}
                                     disabled={deletingMappingId === m.mappingId}
                                     onClick={() => void handleDeleteMapping(m)}
-                                    className="rounded-md bg-status-blocked px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                                    className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50 dark:bg-red-600 dark:hover:bg-red-500"
                                   >
                                     {deletingMappingId === m.mappingId ? 'Deleting…' : 'Confirm'}
                                   </button>
@@ -1344,8 +1356,8 @@ export function IdentityPage({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
-                  <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-muted" />
+                <div className="relative w-full sm:w-56">
+                  <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
                   <input
                     type="text"
                     aria-label="Search users by name or email"
@@ -1353,7 +1365,7 @@ export function IdentityPage({
                     value={userSearch}
                     onChange={(e) => setUserSearch(e.target.value)}
                     placeholder="Search name or email…"
-                    className="h-8 w-52 rounded-lg border border-line bg-paper pr-2.5 pl-8 text-xs text-ink placeholder:text-muted focus:border-plot focus:bg-card focus:outline-none"
+                    className="preline-search-soft h-8 min-h-8 pl-8.5 text-xs"
                   />
                 </div>
 
@@ -1405,7 +1417,7 @@ export function IdentityPage({
           </div>
 
           {usersRes && usersRes.items.length === 0 ? (
-            <EmptyState
+            <PrelineEmptyState
               title={
                 conflictsOnly
                   ? 'No unresolved multi-IdP identity conflicts'
@@ -1416,27 +1428,26 @@ export function IdentityPage({
                   ? 'All linked user accounts have a clear authoritative identity source.'
                   : 'Try switching the account status filter or clearing the search query.'
               }
-              action={
-                userSearch || userSourceFilter || conflictsOnly || userStatusFilter !== 'all' ? (
-                  <button
-                    type="button"
-                    onClick={() => {
+              actionLabel={
+                userSearch || userSourceFilter || conflictsOnly || userStatusFilter !== 'all'
+                  ? 'Show All Users'
+                  : undefined
+              }
+              onAction={
+                userSearch || userSourceFilter || conflictsOnly || userStatusFilter !== 'all'
+                  ? () => {
                       setUserSearch('');
                       setUserSourceFilter('');
                       setUserStatusFilter('all');
                       setConflictsOnly(false);
                       setUserPage(1);
-                    }}
-                    className="ledger-btn-secondary"
-                  >
-                    Show All Users
-                  </button>
-                ) : undefined
+                    }
+                  : undefined
               }
             />
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+              <table className="w-full min-w-[840px] border-collapse text-left text-xs">
                 <thead>
                   <tr>
                     <th className="ledger-th">User</th>
@@ -2177,11 +2188,11 @@ export function IdentityPage({
           role="dialog"
           aria-modal="true"
           aria-label="Confirm offboard user"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[1px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px] dark:bg-black/70"
           onClick={() => setConfirmOffboardUser(null)}
         >
           <div
-            className="w-full max-w-md rounded-xl border border-line bg-card p-5 shadow-xl"
+            className="w-full max-w-md rounded-xl border border-line bg-card p-5 shadow-[var(--shadow-floating)]"
             onClick={(e) => e.stopPropagation()}
           >
             <h3 className="text-[15.5px] font-semibold text-ink">

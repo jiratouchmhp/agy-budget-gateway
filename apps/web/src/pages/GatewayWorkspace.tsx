@@ -659,85 +659,91 @@ export function GatewayWorkspace({
 
   return (
     <div className="space-y-5" data-testid="gateway-workspace">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-4">
-          <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.02em] text-ink">
+      {/* Page Header + Preline Admin Account Settings Underline Tabs */}
+      <div className="space-y-3 border-b border-line">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-[20px] leading-7 font-semibold tracking-[-0.02em] text-ink">
             Gateway
           </h1>
+          <StatusTag
+            label={isLiveGateway ? 'LIVE VERTEX AI GATEWAY' : 'LOCAL DEV GATEWAY'}
+            tone={isLiveGateway ? 'healthy' : 'neutral'}
+            mono
+          />
+        </div>
 
-          <div
-            role="tablist"
-            aria-label="Gateway section"
-            className="inline-flex max-w-full items-center overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg bg-well p-0.5 text-[13px]"
+        <div
+          role="tablist"
+          aria-label="Gateway section"
+          className="-mb-px flex max-w-full flex-nowrap items-center gap-6 overflow-x-auto whitespace-nowrap no-scrollbar text-[13px]"
+        >
+          <button
+            type="button"
+            id="gateway-tab-models"
+            role="tab"
+            aria-selected={activeTab === 'models'}
+            onClick={() => selectGatewayTab('models')}
+            className={cn(
+              'shrink-0 whitespace-nowrap border-b-2 pb-2.5 pt-0.5 font-medium transition-colors focus:outline-none focus-visible:text-plot',
+              activeTab === 'models'
+                ? 'border-plot font-semibold text-plot'
+                : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
+            )}
           >
+            Models
+          </button>
+          {canUseConsole ? (
             <button
               type="button"
-              id="gateway-tab-models"
+              id="gateway-tab-console"
               role="tab"
-              aria-selected={activeTab === 'models'}
-              onClick={() => selectGatewayTab('models')}
+              aria-selected={activeTab === 'console'}
+              onClick={() => selectGatewayTab('console')}
               className={cn(
-                'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
-                activeTab === 'models'
-                  ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                  : 'text-mid hover:text-ink',
+                'shrink-0 whitespace-nowrap border-b-2 pb-2.5 pt-0.5 font-medium transition-colors focus:outline-none focus-visible:text-plot',
+                activeTab === 'console'
+                  ? 'border-plot font-semibold text-plot'
+                  : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
               )}
             >
-              Models
+              {isLiveGateway ? 'Test Console' : 'Simulator'}
             </button>
-            {canUseConsole ? (
-              <button
-                type="button"
-                id="gateway-tab-console"
-                role="tab"
-                aria-selected={activeTab === 'console'}
-                onClick={() => selectGatewayTab('console')}
-                className={cn(
-                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
-                  activeTab === 'console'
-                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                    : 'text-mid hover:text-ink',
-                )}
-              >
-                {isLiveGateway ? 'Test Console' : 'Simulator'}
-              </button>
-            ) : null}
-            {canViewHealth ? (
-              <button
-                type="button"
-                id="gateway-tab-health"
-                data-testid="gateway-tab-health"
-                role="tab"
-                aria-selected={activeTab === 'health'}
-                onClick={() => selectGatewayTab('health')}
-                className={cn(
-                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
-                  activeTab === 'health'
-                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                    : 'text-mid hover:text-ink',
-                )}
-              >
-                System Health
-              </button>
-            ) : null}
-            {canViewOps ? (
-              <button
-                type="button"
-                id="gateway-tab-ops"
-                role="tab"
-                aria-selected={activeTab === 'ops'}
-                onClick={() => selectGatewayTab('ops')}
-                className={cn(
-                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
-                  activeTab === 'ops'
-                    ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                    : 'text-mid hover:text-ink',
-                )}
-              >
-                Guardrails &amp; Settings
-              </button>
-            ) : null}
-          </div>
+          ) : null}
+          {canViewHealth ? (
+            <button
+              type="button"
+              id="gateway-tab-health"
+              data-testid="gateway-tab-health"
+              role="tab"
+              aria-selected={activeTab === 'health'}
+              onClick={() => selectGatewayTab('health')}
+              className={cn(
+                'shrink-0 whitespace-nowrap border-b-2 pb-2.5 pt-0.5 font-medium transition-colors focus:outline-none focus-visible:text-plot',
+                activeTab === 'health'
+                  ? 'border-plot font-semibold text-plot'
+                  : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
+              )}
+            >
+              System Health
+            </button>
+          ) : null}
+          {canViewOps ? (
+            <button
+              type="button"
+              id="gateway-tab-ops"
+              role="tab"
+              aria-selected={activeTab === 'ops'}
+              onClick={() => selectGatewayTab('ops')}
+              className={cn(
+                'shrink-0 whitespace-nowrap border-b-2 pb-2.5 pt-0.5 font-medium transition-colors focus:outline-none focus-visible:text-plot',
+                activeTab === 'ops'
+                  ? 'border-plot font-semibold text-plot'
+                  : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
+              )}
+            >
+              Guardrails &amp; Settings
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -757,12 +763,12 @@ export function GatewayWorkspace({
         />
       ) : activeTab === 'ops' && canViewOps ? (
         <div className="space-y-5" data-testid="gateway-ops-settings-unified">
-          {/* Clean 4-Tab Settings Sub-Navigation */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* Preline Admin Account Settings Underline Sub-Navigation */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line">
             <div
               role="tablist"
               aria-label="Guardrails and settings sections"
-              className="inline-flex max-w-full items-center overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well/80 p-0.5 text-[12.5px]"
+              className="-mb-px flex max-w-full flex-nowrap items-center gap-5 overflow-x-auto whitespace-nowrap no-scrollbar text-[13px]"
             >
               {settingsSubTabs.map((t) => (
                 <button
@@ -774,10 +780,10 @@ export function GatewayWorkspace({
                   aria-selected={settingsSubTab === t.id}
                   onClick={() => setSettingsSubTab(t.id)}
                   className={cn(
-                    'shrink-0 whitespace-nowrap rounded-md px-3 py-1.5 font-medium transition-colors',
+                    'shrink-0 whitespace-nowrap border-b-2 pb-2.5 pt-1 font-medium transition-colors focus:outline-none focus-visible:text-plot',
                     settingsSubTab === t.id
-                      ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                      : 'text-mid hover:text-ink',
+                      ? 'border-plot font-semibold text-plot'
+                      : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
                   )}
                 >
                   {t.label}
@@ -785,7 +791,7 @@ export function GatewayWorkspace({
               ))}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 pb-2">
               {!canEditOpsSettings ? (
                 <StatusTag label="READ-ONLY" tone="neutral" mono />
               ) : null}
@@ -1378,74 +1384,79 @@ export function GatewayWorkspace({
                             </div>
                           </div>
 
-                          {/* 4 Channel Toggle Cards */}
+                          {/* Preline Admin account-integrations Channel Cards */}
                           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                             {/* Channel 1: Antigravity IDE Extension */}
                             <div
                               data-testid="dist-card-ide-extension"
                               className={cn(
-                                'flex flex-col justify-between space-y-4 rounded-xl border p-4 transition-colors',
+                                'flex flex-col justify-between space-y-4 rounded-xl border p-4 shadow-[var(--shadow-ledger)] transition-colors',
                                 distIdeExtensionEnabled
                                   ? 'border-line bg-card'
-                                  : 'border-line bg-paper/75 opacity-80',
+                                  : 'border-line bg-paper/75 opacity-85',
                               )}
                             >
-                              <div className="space-y-3">
-                                <div className="flex items-start justify-between gap-3">
-                                  <div className="flex items-start gap-2.5">
-                                    <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-accent-border bg-accent-subtle text-plot">
-                                      <Puzzle className="h-4 w-4" strokeWidth={1.75} />
-                                    </span>
-                                    <div>
-                                      <div className="flex flex-wrap items-center gap-1.5">
-                                        <h3 className="text-[13px] font-semibold text-ink">
-                                          1. Antigravity IDE Extension (Open VSX / .vsix)
-                                        </h3>
-                                        {primaryDistributionChannel === 'ide_extension' &&
-                                        distIdeExtensionEnabled ? (
-                                          <StatusTag label="PRIMARY" tone="cobalt" mono />
-                                        ) : null}
-                                      </div>
-                                      <p className="mt-0.5 text-[11.5px] leading-relaxed text-mid">
-                                        Zero-terminal 1-click install &amp; enroll via{' '}
-                                        <code className="font-mono-tabular text-ink">
-                                          antigravity://
-                                        </code>{' '}
-                                        deep link with status-bar AI Grant switcher.
-                                      </p>
-                                    </div>
-                                  </div>
-
-                                  <button
-                                    type="button"
-                                    id="toggle-dist-ide-extension"
-                                    data-testid="toggle-dist-ide-extension"
-                                    role="switch"
-                                    aria-checked={distIdeExtensionEnabled}
-                                    aria-label="Enable Antigravity IDE Extension distribution channel"
-                                    disabled={!canEditOpsSettings}
-                                    onClick={() =>
-                                      handleTogglePortalChannel(
-                                        'ide_extension',
-                                        !distIdeExtensionEnabled,
-                                      )
-                                    }
-                                    className={cn(
-                                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
-                                      distIdeExtensionEnabled
-                                        ? 'border-plot bg-plot'
-                                        : 'border-border-strong bg-well',
-                                    )}
-                                  >
-                                    <span
-                                      className={cn(
-                                        'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
-                                        distIdeExtensionEnabled
-                                          ? 'translate-x-4.5'
-                                          : 'translate-x-0.5',
-                                      )}
+                              <div className="space-y-3.5">
+                                <div className="flex items-center justify-between gap-3">
+                                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent-border bg-accent-subtle text-plot">
+                                    <Puzzle className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <StatusTag
+                                      label={distIdeExtensionEnabled ? 'Enabled' : 'Off'}
+                                      tone={distIdeExtensionEnabled ? 'healthy' : 'neutral'}
                                     />
-                                  </button>
+                                    <button
+                                      type="button"
+                                      id="toggle-dist-ide-extension"
+                                      data-testid="toggle-dist-ide-extension"
+                                      role="switch"
+                                      aria-checked={distIdeExtensionEnabled}
+                                      aria-label="Enable Antigravity IDE Extension distribution channel"
+                                      disabled={!canEditOpsSettings}
+                                      onClick={() =>
+                                        handleTogglePortalChannel(
+                                          'ide_extension',
+                                          !distIdeExtensionEnabled,
+                                        )
+                                      }
+                                      className={cn(
+                                        'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
+                                        distIdeExtensionEnabled
+                                          ? 'border-plot bg-plot'
+                                          : 'border-line-strong bg-well',
+                                      )}
+                                    >
+                                      <span
+                                        aria-hidden="true"
+                                        className={cn(
+                                          'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                                          distIdeExtensionEnabled
+                                            ? 'translate-x-4.5'
+                                            : 'translate-x-0.5',
+                                        )}
+                                      />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <h3 className="text-[13.5px] font-semibold text-ink">
+                                      1. Antigravity IDE Extension (Open VSX / .vsix)
+                                    </h3>
+                                    {primaryDistributionChannel === 'ide_extension' &&
+                                    distIdeExtensionEnabled ? (
+                                      <StatusTag label="PRIMARY" tone="cobalt" mono />
+                                    ) : null}
+                                  </div>
+                                  <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
+                                    Zero-terminal 1-click install &amp; enroll via{' '}
+                                    <code className="font-mono-tabular text-ink">
+                                      antigravity://
+                                    </code>{' '}
+                                    deep link with status-bar AI Grant switcher.
+                                  </p>
                                 </div>
 
                                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3 py-2 text-[11px]">
@@ -1472,6 +1483,7 @@ export function GatewayWorkspace({
                                   {vsixArtifact?.sha256 ? (
                                     <button
                                       type="button"
+                                      aria-label="Copy VSIX SHA-256 checksum"
                                       onClick={() => {
                                         const sha = vsixArtifact?.sha256;
                                         if (!sha) return;
@@ -1485,16 +1497,17 @@ export function GatewayWorkspace({
                                         <Check
                                           className="h-3 w-3 text-positive"
                                           strokeWidth={1.75}
+                                          aria-hidden="true"
                                         />
                                       ) : (
-                                        <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                        <Copy className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
                                       )}
                                       {copiedVsixSha ? 'Copied' : 'Copy SHA'}
                                     </button>
                                   ) : null}
                                 </div>
 
-                                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                                <div className="grid grid-cols-1 gap-3 border-t border-line pt-3 sm:grid-cols-2">
                                   <div>
                                     <label htmlFor="ops-ext-publisher-id" className="ledger-label">
                                       Extension Publisher ID
@@ -1536,68 +1549,73 @@ export function GatewayWorkspace({
                             <div
                               data-testid="dist-card-desktop-installer"
                               className={cn(
-                                'flex flex-col justify-between space-y-4 rounded-xl border p-4 transition-colors',
+                                'flex flex-col justify-between space-y-4 rounded-xl border p-4 shadow-[var(--shadow-ledger)] transition-colors',
                                 distDesktopInstallerEnabled
                                   ? 'border-line bg-card'
-                                  : 'border-line bg-paper/75 opacity-80',
+                                  : 'border-line bg-paper/75 opacity-85',
                               )}
                             >
-                              <div className="space-y-3">
-                                <div className="flex items-start justify-between gap-3">
-                                  <div className="flex items-start gap-2.5">
-                                    <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-accent-border bg-accent-subtle text-plot">
-                                      <Download className="h-4 w-4" strokeWidth={1.75} />
-                                    </span>
-                                    <div>
-                                      <div className="flex flex-wrap items-center gap-1.5">
-                                        <h3 className="text-[13px] font-semibold text-ink">
-                                          2. Signed Desktop Installers (.pkg / .msi / .deb / .rpm)
-                                        </h3>
-                                        {primaryDistributionChannel === 'desktop_installer' &&
-                                        distDesktopInstallerEnabled ? (
-                                          <StatusTag label="PRIMARY" tone="cobalt" mono />
-                                        ) : null}
-                                      </div>
-                                      <p className="mt-0.5 text-[11.5px] leading-relaxed text-mid">
-                                        Native OS packages registering{' '}
-                                        <code className="font-mono-tabular text-ink">
-                                          agy-connect://
-                                        </code>{' '}
-                                        + winget / Homebrew support for IDE &amp; CLI.
-                                      </p>
-                                    </div>
-                                  </div>
-
-                                  <button
-                                    type="button"
-                                    id="toggle-dist-desktop-installer"
-                                    data-testid="toggle-dist-desktop-installer"
-                                    role="switch"
-                                    aria-checked={distDesktopInstallerEnabled}
-                                    aria-label="Enable Signed Desktop Installers distribution channel"
-                                    disabled={!canEditOpsSettings}
-                                    onClick={() =>
-                                      handleTogglePortalChannel(
-                                        'desktop_installer',
-                                        !distDesktopInstallerEnabled,
-                                      )
-                                    }
-                                    className={cn(
-                                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
-                                      distDesktopInstallerEnabled
-                                        ? 'border-plot bg-plot'
-                                        : 'border-border-strong bg-well',
-                                    )}
-                                  >
-                                    <span
-                                      className={cn(
-                                        'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
-                                        distDesktopInstallerEnabled
-                                          ? 'translate-x-4.5'
-                                          : 'translate-x-0.5',
-                                      )}
+                              <div className="space-y-3.5">
+                                <div className="flex items-center justify-between gap-3">
+                                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent-border bg-accent-subtle text-plot">
+                                    <Download className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <StatusTag
+                                      label={distDesktopInstallerEnabled ? 'Enabled' : 'Off'}
+                                      tone={distDesktopInstallerEnabled ? 'healthy' : 'neutral'}
                                     />
-                                  </button>
+                                    <button
+                                      type="button"
+                                      id="toggle-dist-desktop-installer"
+                                      data-testid="toggle-dist-desktop-installer"
+                                      role="switch"
+                                      aria-checked={distDesktopInstallerEnabled}
+                                      aria-label="Enable Signed Desktop Installers distribution channel"
+                                      disabled={!canEditOpsSettings}
+                                      onClick={() =>
+                                        handleTogglePortalChannel(
+                                          'desktop_installer',
+                                          !distDesktopInstallerEnabled,
+                                        )
+                                      }
+                                      className={cn(
+                                        'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
+                                        distDesktopInstallerEnabled
+                                          ? 'border-plot bg-plot'
+                                          : 'border-line-strong bg-well',
+                                      )}
+                                    >
+                                      <span
+                                        aria-hidden="true"
+                                        className={cn(
+                                          'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                                          distDesktopInstallerEnabled
+                                            ? 'translate-x-4.5'
+                                            : 'translate-x-0.5',
+                                        )}
+                                      />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <h3 className="text-[13.5px] font-semibold text-ink">
+                                      2. Signed Desktop Installers (.pkg / .msi / .deb / .rpm)
+                                    </h3>
+                                    {primaryDistributionChannel === 'desktop_installer' &&
+                                    distDesktopInstallerEnabled ? (
+                                      <StatusTag label="PRIMARY" tone="cobalt" mono />
+                                    ) : null}
+                                  </div>
+                                  <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
+                                    Native OS packages registering{' '}
+                                    <code className="font-mono-tabular text-ink">
+                                      agy-connect://
+                                    </code>{' '}
+                                    + winget / Homebrew support for IDE &amp; CLI.
+                                  </p>
                                 </div>
 
                                 <div className="space-y-2 rounded-lg border border-line bg-paper px-3 py-2.5">
@@ -1618,7 +1636,7 @@ export function GatewayWorkspace({
                                         )}
                                       >
                                         {pkg.available ? (
-                                          <Check className="h-2.5 w-2.5" strokeWidth={2.25} />
+                                          <Check className="h-2.5 w-2.5" strokeWidth={2.25} aria-hidden="true" />
                                         ) : null}
                                         <span>{pkg.label}</span>
                                         {pkg.sizeLabel ? <span>· {pkg.sizeLabel}</span> : null}
@@ -1631,7 +1649,7 @@ export function GatewayWorkspace({
                                   </p>
                                 </div>
 
-                                <div>
+                                <div className="border-t border-line pt-3">
                                   <label
                                     htmlFor="ops-official-download-domain"
                                     className="ledger-label"
@@ -1660,61 +1678,68 @@ export function GatewayWorkspace({
                             <div
                               data-testid="dist-card-mdm-kits"
                               className={cn(
-                                'flex flex-col justify-between space-y-3 rounded-xl border p-4 transition-colors',
+                                'flex flex-col justify-between space-y-3.5 rounded-xl border p-4 shadow-[var(--shadow-ledger)] transition-colors',
                                 distMdmKitsEnabled
                                   ? 'border-line bg-card'
-                                  : 'border-line bg-paper/75 opacity-80',
+                                  : 'border-line bg-paper/75 opacity-85',
                               )}
                             >
-                              <div className="flex items-start justify-between gap-3">
-                                <div className="flex items-start gap-2.5">
-                                  <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-paper text-ink">
-                                    <Laptop className="h-4 w-4 text-plot" strokeWidth={1.75} />
+                              <div className="space-y-3.5">
+                                <div className="flex items-center justify-between gap-3">
+                                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-line bg-paper text-plot">
+                                    <Laptop className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                                   </span>
-                                  <div>
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <h3 className="text-[13px] font-semibold text-ink">
-                                        3. Enterprise MDM Kits (Jamf / Intune / Linux)
-                                      </h3>
-                                      <StatusTag
-                                        label={distMdmKitsEnabled ? 'IT FLEET ON' : 'OFF'}
-                                        tone={distMdmKitsEnabled ? 'healthy' : 'neutral'}
-                                        mono
+                                  <div className="flex items-center gap-2">
+                                    <StatusTag
+                                      label={distMdmKitsEnabled ? 'Enabled' : 'Off'}
+                                      tone={distMdmKitsEnabled ? 'healthy' : 'neutral'}
+                                    />
+                                    <button
+                                      type="button"
+                                      id="toggle-dist-mdm-kits"
+                                      data-testid="toggle-dist-mdm-kits"
+                                      role="switch"
+                                      aria-checked={distMdmKitsEnabled}
+                                      aria-label="Enable Enterprise MDM Kits distribution channel"
+                                      disabled={!canEditOpsSettings}
+                                      onClick={() => setDistMdmKitsEnabled((v) => !v)}
+                                      className={cn(
+                                        'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
+                                        distMdmKitsEnabled
+                                          ? 'border-plot bg-plot'
+                                          : 'border-line-strong bg-well',
+                                      )}
+                                    >
+                                      <span
+                                        aria-hidden="true"
+                                        className={cn(
+                                          'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                                          distMdmKitsEnabled ? 'translate-x-4.5' : 'translate-x-0.5',
+                                        )}
                                       />
-                                    </div>
-                                    <p className="mt-0.5 text-[11.5px] leading-relaxed text-mid">
-                                      Zero-touch fleet deployment bundles (root-owned{' '}
-                                      <code className="font-mono-tabular text-ink">
-                                        admin_settings.json
-                                      </code>
-                                      , LaunchAgent, Intune detection &amp; systemd units).
-                                    </p>
+                                    </button>
                                   </div>
                                 </div>
 
-                                <button
-                                  type="button"
-                                  id="toggle-dist-mdm-kits"
-                                  data-testid="toggle-dist-mdm-kits"
-                                  role="switch"
-                                  aria-checked={distMdmKitsEnabled}
-                                  aria-label="Enable Enterprise MDM Kits distribution channel"
-                                  disabled={!canEditOpsSettings}
-                                  onClick={() => setDistMdmKitsEnabled((v) => !v)}
-                                  className={cn(
-                                    'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
-                                    distMdmKitsEnabled
-                                      ? 'border-plot bg-plot'
-                                      : 'border-border-strong bg-well',
-                                  )}
-                                >
-                                  <span
-                                    className={cn(
-                                      'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
-                                      distMdmKitsEnabled ? 'translate-x-4.5' : 'translate-x-0.5',
-                                    )}
-                                  />
-                                </button>
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <h3 className="text-[13.5px] font-semibold text-ink">
+                                      3. Enterprise MDM Kits (Jamf / Intune / Linux)
+                                    </h3>
+                                    <StatusTag
+                                      label={distMdmKitsEnabled ? 'IT FLEET ON' : 'OFF'}
+                                      tone={distMdmKitsEnabled ? 'healthy' : 'neutral'}
+                                      mono
+                                    />
+                                  </div>
+                                  <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
+                                    Zero-touch fleet deployment bundles (root-owned{' '}
+                                    <code className="font-mono-tabular text-ink">
+                                      admin_settings.json
+                                    </code>
+                                    , LaunchAgent, Intune detection &amp; systemd units).
+                                  </p>
+                                </div>
                               </div>
 
                               <p className="rounded-lg border border-line bg-paper px-3 py-2 text-[11.5px] text-mid">
@@ -1728,68 +1753,73 @@ export function GatewayWorkspace({
                             <div
                               data-testid="dist-card-browser-workspace"
                               className={cn(
-                                'flex flex-col justify-between space-y-3 rounded-xl border p-4 transition-colors',
+                                'flex flex-col justify-between space-y-3.5 rounded-xl border p-4 shadow-[var(--shadow-ledger)] transition-colors',
                                 distBrowserWorkspaceEnabled
                                   ? 'border-line bg-card'
-                                  : 'border-line bg-paper/75 opacity-80',
+                                  : 'border-line bg-paper/75 opacity-85',
                               )}
                             >
-                              <div className="space-y-3">
-                                <div className="flex items-start justify-between gap-3">
-                                  <div className="flex items-start gap-2.5">
-                                    <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-paper text-ink">
-                                      <Cloud className="h-4 w-4 text-plot" strokeWidth={1.75} />
-                                    </span>
-                                    <div>
-                                      <div className="flex flex-wrap items-center gap-1.5">
-                                        <h3 className="text-[13px] font-semibold text-ink">
-                                          4. Browser Cloud Workspace (Zero Local Install)
-                                        </h3>
-                                        {primaryDistributionChannel === 'browser_workspace' &&
-                                        distBrowserWorkspaceEnabled ? (
-                                          <StatusTag label="PRIMARY" tone="cobalt" mono />
-                                        ) : null}
-                                      </div>
-                                      <p className="mt-0.5 text-[11.5px] leading-relaxed text-mid">
-                                        Launch Cloud Workstations or a hosted Antigravity Hub
-                                        directly in the browser with zero local install.
-                                      </p>
-                                    </div>
-                                  </div>
-
-                                  <button
-                                    type="button"
-                                    id="toggle-dist-browser-workspace"
-                                    data-testid="toggle-dist-browser-workspace"
-                                    role="switch"
-                                    aria-checked={distBrowserWorkspaceEnabled}
-                                    aria-label="Enable Browser Cloud Workspace distribution channel"
-                                    disabled={!canEditOpsSettings}
-                                    onClick={() =>
-                                      handleTogglePortalChannel(
-                                        'browser_workspace',
-                                        !distBrowserWorkspaceEnabled,
-                                      )
-                                    }
-                                    className={cn(
-                                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
-                                      distBrowserWorkspaceEnabled
-                                        ? 'border-plot bg-plot'
-                                        : 'border-border-strong bg-well',
-                                    )}
-                                  >
-                                    <span
-                                      className={cn(
-                                        'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
-                                        distBrowserWorkspaceEnabled
-                                          ? 'translate-x-4.5'
-                                          : 'translate-x-0.5',
-                                      )}
+                              <div className="space-y-3.5">
+                                <div className="flex items-center justify-between gap-3">
+                                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-line bg-paper text-plot">
+                                    <Cloud className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <StatusTag
+                                      label={distBrowserWorkspaceEnabled ? 'Enabled' : 'Off'}
+                                      tone={distBrowserWorkspaceEnabled ? 'healthy' : 'neutral'}
                                     />
-                                  </button>
+                                    <button
+                                      type="button"
+                                      id="toggle-dist-browser-workspace"
+                                      data-testid="toggle-dist-browser-workspace"
+                                      role="switch"
+                                      aria-checked={distBrowserWorkspaceEnabled}
+                                      aria-label="Enable Browser Cloud Workspace distribution channel"
+                                      disabled={!canEditOpsSettings}
+                                      onClick={() =>
+                                        handleTogglePortalChannel(
+                                          'browser_workspace',
+                                          !distBrowserWorkspaceEnabled,
+                                        )
+                                      }
+                                      className={cn(
+                                        'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
+                                        distBrowserWorkspaceEnabled
+                                          ? 'border-plot bg-plot'
+                                          : 'border-line-strong bg-well',
+                                      )}
+                                    >
+                                      <span
+                                        aria-hidden="true"
+                                        className={cn(
+                                          'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                                          distBrowserWorkspaceEnabled
+                                            ? 'translate-x-4.5'
+                                            : 'translate-x-0.5',
+                                        )}
+                                      />
+                                    </button>
+                                  </div>
                                 </div>
 
                                 <div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <h3 className="text-[13.5px] font-semibold text-ink">
+                                      4. Browser Cloud Workspace (Zero Local Install)
+                                    </h3>
+                                    {primaryDistributionChannel === 'browser_workspace' &&
+                                    distBrowserWorkspaceEnabled ? (
+                                      <StatusTag label="PRIMARY" tone="cobalt" mono />
+                                    ) : null}
+                                  </div>
+                                  <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
+                                    Launch Cloud Workstations or a hosted Antigravity Hub
+                                    directly in the browser with zero local install.
+                                  </p>
+                                </div>
+
+                                <div className="border-t border-line pt-3">
                                   <label
                                     htmlFor="ops-hosted-cloud-ide-url"
                                     className="ledger-label"
@@ -1826,31 +1856,31 @@ export function GatewayWorkspace({
                           <div
                             data-testid="dist-card-pipe-to-shell"
                             className={cn(
-                              'rounded-xl border p-4 transition-colors',
+                              'rounded-xl border p-4 shadow-[var(--shadow-ledger)] transition-colors',
                               allowPipeToShellInstallers
                                 ? 'border-status-alert-border bg-status-alert-bg/35'
                                 : 'border-line bg-paper/75',
                             )}
                           >
                             <div className="flex flex-wrap items-start justify-between gap-3">
-                              <div className="flex items-start gap-2.5">
+                              <div className="flex items-start gap-3">
                                 <span
                                   className={cn(
-                                    'mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border',
+                                    'mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border',
                                     allowPipeToShellInstallers
                                       ? 'border-status-alert-border bg-status-alert-bg text-status-alert'
                                       : 'border-status-healthy-border bg-positive-soft text-positive',
                                   )}
                                 >
                                   {allowPipeToShellInstallers ? (
-                                    <ShieldAlert className="h-4 w-4" strokeWidth={1.75} />
+                                    <ShieldAlert className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                                   ) : (
-                                    <Terminal className="h-4 w-4" strokeWidth={1.75} />
+                                    <Terminal className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                                   )}
                                 </span>
                                 <div>
                                   <div className="flex flex-wrap items-center gap-2">
-                                    <h3 className="text-[13px] font-semibold text-ink">
+                                    <h3 className="text-[13.5px] font-semibold text-ink">
                                       5. Pipe-to-Shell Scripts (
                                       <code className="font-mono-tabular">curl | bash</code> /{' '}
                                       <code className="font-mono-tabular">irm | iex</code>)
@@ -1865,7 +1895,7 @@ export function GatewayWorkspace({
                                       />
                                     )}
                                   </div>
-                                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-mid">
+                                  <p className="mt-1 text-[11.5px] leading-relaxed text-mid">
                                     {allowPipeToShellInstallers
                                       ? 'Shell installer endpoints (/api/v1/setup/install.sh and install.ps1) are active and visible under a Dev Lab tab in My Workspace.'
                                       : 'Off by default. /api/v1/setup/install.sh, install.ps1, and uninstall scripts return HTTP 403 and are hidden from users and ThaID handoffs.'}
@@ -1873,36 +1903,43 @@ export function GatewayWorkspace({
                                 </div>
                               </div>
 
-                              <button
-                                type="button"
-                                id="toggle-dist-pipe-to-shell"
-                                data-testid="toggle-dist-pipe-to-shell"
-                                role="switch"
-                                aria-checked={allowPipeToShellInstallers}
-                                aria-label="Enable Pipe-to-Shell installer scripts"
-                                disabled={!canEditOpsSettings}
-                                onClick={() =>
-                                  handleTogglePortalChannel(
-                                    'pipe_to_shell',
-                                    !allowPipeToShellInstallers,
-                                  )
-                                }
-                                className={cn(
-                                  'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
-                                  allowPipeToShellInstallers
-                                    ? 'border-status-alert bg-status-alert'
-                                    : 'border-border-strong bg-well',
-                                )}
-                              >
-                                <span
-                                  className={cn(
-                                    'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
-                                    allowPipeToShellInstallers
-                                      ? 'translate-x-4.5'
-                                      : 'translate-x-0.5',
-                                  )}
+                              <div className="flex items-center gap-2">
+                                <StatusTag
+                                  label={allowPipeToShellInstallers ? 'Enabled' : 'Off'}
+                                  tone={allowPipeToShellInstallers ? 'alert' : 'neutral'}
                                 />
-                              </button>
+                                <button
+                                  type="button"
+                                  id="toggle-dist-pipe-to-shell"
+                                  data-testid="toggle-dist-pipe-to-shell"
+                                  role="switch"
+                                  aria-checked={allowPipeToShellInstallers}
+                                  aria-label="Enable Pipe-to-Shell installer scripts"
+                                  disabled={!canEditOpsSettings}
+                                  onClick={() =>
+                                    handleTogglePortalChannel(
+                                      'pipe_to_shell',
+                                      !allowPipeToShellInstallers,
+                                    )
+                                  }
+                                  className={cn(
+                                    'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 focus-visible:ring-offset-1 disabled:opacity-50',
+                                    allowPipeToShellInstallers
+                                      ? 'border-status-alert bg-status-alert'
+                                      : 'border-line-strong bg-well',
+                                  )}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={cn(
+                                      'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                                      allowPipeToShellInstallers
+                                        ? 'translate-x-4.5'
+                                        : 'translate-x-0.5',
+                                    )}
+                                  />
+                                </button>
+                              </div>
                             </div>
 
                             {allowPipeToShellInstallers ? (
@@ -2279,9 +2316,9 @@ export function GatewayWorkspace({
           role="dialog"
           aria-modal="true"
           aria-labelledby="impact-confirm-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/25 px-4 backdrop-blur-[1px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 px-4 backdrop-blur-[2px] dark:bg-black/65"
         >
-          <div className="ledger-surface w-full max-w-md space-y-4 p-5">
+          <div className="preline-card w-full max-w-md space-y-4 bg-card p-5 shadow-xl">
             <div className="flex items-start gap-3">
               <span
                 className={cn(

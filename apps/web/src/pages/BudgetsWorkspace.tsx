@@ -10,13 +10,20 @@ import type {
   UserStatus,
 } from '@agy/shared';
 import {
+  AlertTriangle,
   Building2,
+  ChevronLeft,
+  ChevronRight,
+  DollarSign,
   Edit3,
   Layers,
+  PauseCircle,
   PieChart,
   Plus,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
+  UserMinus,
   UserPlus,
   Users,
   Zap,
@@ -35,9 +42,14 @@ import {
 import { BudgetBar } from '../components/BudgetBar';
 import { CreateEntityDrawer, type EntityDrawerState } from '../components/CreateEntityDrawer';
 import { DownloadIcon, RefreshCwIcon } from '../components/icons/ShadcnIcons';
-import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
-import { PaginationBar } from '../components/PaginationBar';
+import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PolicyDrawer, type PolicyTarget } from '../components/PolicyDrawer';
+import {
+  PrelineEmptyState,
+  PropertyGridRow,
+  QuotaDonutRing,
+  SegmentedMicroMeter,
+} from '../components/preline/PrelinePrimitives';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import { BudgetStatusTag, StatusTag, UserStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
@@ -67,6 +79,45 @@ interface BudgetsWorkspaceProps {
   pendingTopupsCount: number;
   onPendingCountChange?: (count: number) => void;
   onInspectUsage?: (scopeType: ScopeType, scopeId: string) => void;
+}
+
+function getInitials(displayName: string, email: string): string {
+  const cleaned = displayName.trim();
+  if (cleaned) {
+    const parts = cleaned.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0][0] ?? ''}${parts[parts.length - 1][0] ?? ''}`.toUpperCase();
+    }
+    return cleaned.slice(0, 2).toUpperCase();
+  }
+  const local = email.split('@')[0] ?? 'U';
+  return local.slice(0, 2).toUpperCase();
+}
+
+function statusToMeterTone(status: BudgetStatus): 'primary' | 'healthy' | 'alert' | 'blocked' {
+  if (status === 'blocked') return 'blocked';
+  if (status === 'downgraded' || status === 'alert') return 'alert';
+  return 'primary';
+}
+
+function statusToDonutTone(status: BudgetStatus): 'primary' | 'alert' | 'blocked' {
+  if (status === 'blocked') return 'blocked';
+  if (status === 'downgraded' || status === 'alert') return 'alert';
+  return 'primary';
+}
+
+function statusToHealthText(status: BudgetStatus, uncapped?: boolean): string {
+  if (uncapped) return 'Uncapped';
+  switch (status) {
+    case 'healthy':
+      return 'Within budget';
+    case 'alert':
+      return 'Approaching limit';
+    case 'downgraded':
+      return 'Auto-downgraded';
+    case 'blocked':
+      return 'Over limit';
+  }
 }
 
 /**
@@ -109,7 +160,9 @@ export function BudgetsWorkspace({
   const [filterTeamId, setFilterTeamId] = useState(isTeamManager && userTeamId ? userTeamId : '');
   const [accountStatusFilter, setAccountStatusFilter] = useState<'all' | UserStatus>('active');
   const [budgetFilter, setBudgetFilter] = useState<'all' | BudgetStatus>(initialStatusFilter);
-  const [sortBy, setSortBy] = useState<'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc'>('spend_desc');
+  const [sortBy, setSortBy] = useState<
+    'spend_desc' | 'utilization_desc' | 'requests_desc' | 'name_asc'
+  >('spend_desc');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
@@ -242,19 +295,40 @@ export function BudgetsWorkspace({
   const primaryOrg = tree?.organizations[0] ?? null;
   const businessUnits = useMemo(() => primaryOrg?.businessUnits ?? [], [primaryOrg]);
   const allTeams = useMemo(
-    () =>
-      businessUnits.flatMap((bu) =>
-        bu.teams.map((t) => ({ ...t, buName: bu.name })),
-      ),
+    () => businessUnits.flatMap((bu) => bu.teams.map((t) => ({ ...t, buName: bu.name }))),
     [businessUnits],
   );
   const filteredTeamOptions = useMemo(
-    () =>
-      filterBuId
-        ? allTeams.filter((t) => t.buId === filterBuId)
-        : allTeams,
+    () => (filterBuId ? allTeams.filter((t) => t.buId === filterBuId) : allTeams),
     [allTeams, filterBuId],
   );
+
+  // Derived People KPI summary counts (backed by live facets + hierarchy totals)
+  const kpiActiveCount = peopleRes?.facets.active ?? tree?.totals.activeUsers ?? 0;
+  const kpiTotalCount = peopleRes?.facets.total ?? tree?.totals.totalUsers ?? 0;
+  const kpiSuspendedCount = peopleRes?.facets.suspended ?? tree?.totals.suspendedUsers ?? 0;
+  const kpiOffboardedCount = peopleRes?.facets.offboarded ?? tree?.totals.offboardedUsers ?? 0;
+  const kpiAlertCount = peopleRes?.facets.alert ?? tree?.totals.alertCount ?? 0;
+  const kpiDowngradedCount = peopleRes?.facets.downgraded ?? tree?.totals.downgradedCount ?? 0;
+  const kpiBlockedCount = peopleRes?.facets.blocked ?? tree?.totals.blockedCount ?? 0;
+  const kpiNearOrOverCapCount = kpiAlertCount + kpiDowngradedCount + kpiBlockedCount;
+
+  const hasActivePeopleFilters =
+    Boolean(debouncedPeopleQ) ||
+    Boolean(filterBuId) ||
+    (!isTeamManager && Boolean(filterTeamId)) ||
+    accountStatusFilter !== 'active' ||
+    budgetFilter !== 'all';
+
+  const bulkTargetLabel = useMemo(() => {
+    if (!bulkParentId) return 'Not selected';
+    if (bulkTargetType === 'users_in_team') {
+      const tm = allTeams.find((t) => t.teamId === bulkParentId);
+      return tm ? `${tm.name} (${tm.buName})` : bulkParentId;
+    }
+    const bu = businessUnits.find((b) => b.buId === bulkParentId);
+    return bu ? bu.name : bulkParentId;
+  }, [bulkTargetType, bulkParentId, allTeams, businessUnits]);
 
   async function handleConfirmOffboard(user: PaginatedUsersResponse['items'][number]) {
     setBusyUserId(user.userId);
@@ -414,19 +488,97 @@ export function BudgetsWorkspace({
     }
   }
 
+  const peopleFrom =
+    !peopleRes || peopleRes.total === 0 ? 0 : (peopleRes.page - 1) * peopleRes.pageSize + 1;
+  const peopleTo = peopleRes ? Math.min(peopleRes.page * peopleRes.pageSize, peopleRes.total) : 0;
+
   return (
     <div className="space-y-5" data-testid="budgets-workspace">
-      {/* Pocket Studio Page Header + Clean Sub-Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-4">
-          <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.02em] text-ink">
-            Budgets
-          </h1>
+      {/* Preline Page Header + Underline Tabs */}
+      <header className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-[20px] leading-7 font-semibold tracking-tight text-ink">
+              Budgets
+            </h1>
+            <p className="mt-0.5 text-xs text-muted">
+              Organization ceilings, business unit pacing, engineer caps, and top-up approvals.
+            </p>
+          </div>
 
+          {/* Contextual Preline Outline & Primary CTAs */}
+          {activeTab === 'structure' && primaryOrg ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadStructure(true)}
+                disabled={refreshingTree}
+                aria-label="Refresh structure"
+                className="grid size-9 place-items-center rounded-lg border border-line bg-card text-mid shadow-[var(--shadow-ledger)] transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
+              >
+                <RefreshCwIcon size={14} spinning={refreshingTree} />
+              </button>
+              {isAdmin || isTeamManager ? (
+                <button
+                  type="button"
+                  id="btn-bulk-apply-cap"
+                  onClick={openBulkApply}
+                  className="ledger-btn-secondary h-9 text-[12.5px]"
+                >
+                  <Layers className="size-3.5" strokeWidth={1.75} />
+                  Bulk Apply Cap
+                </button>
+              ) : null}
+              {isAdmin ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEntityDrawer({ kind: 'bu', defaultOrgId: primaryOrg.orgId })
+                    }
+                    className="ledger-btn-secondary h-9 text-[12.5px]"
+                  >
+                    <Plus className="size-3.5" strokeWidth={2} />
+                    Business Unit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEntityDrawer({
+                        kind: 'team',
+                        defaultOrgId: primaryOrg.orgId,
+                        defaultBuId: businessUnits[0]?.buId,
+                      })
+                    }
+                    className="ledger-btn-primary h-9 text-[12.5px]"
+                  >
+                    <Plus className="size-3.5" strokeWidth={2} />
+                    New Team
+                  </button>
+                </>
+              ) : null}
+            </div>
+          ) : activeTab === 'people' && (isAdmin || isTeamManager) && primaryOrg ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                id="btn-bulk-apply-cap"
+                onClick={openBulkApply}
+                className="ledger-btn-secondary h-9 text-[12.5px]"
+              >
+                <Layers className="size-3.5" strokeWidth={1.75} />
+                Bulk Apply Cap
+              </button>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Preline Underline Tab Strip */}
+        <nav className="border-b border-line" aria-label="Budgets navigation">
           <div
             role="tablist"
             aria-label="Budgets section"
-            className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg bg-well p-0.5 text-[13px]"
+            className="flex max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap no-scrollbar"
           >
             <button
               type="button"
@@ -435,13 +587,18 @@ export function BudgetsWorkspace({
               aria-selected={activeTab === 'structure'}
               onClick={() => selectBudgetsTab('structure')}
               className={cn(
-                'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
+                'relative -mb-px inline-flex shrink-0 items-center gap-2 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
                 activeTab === 'structure'
-                  ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                  : 'text-mid hover:text-ink',
+                  ? 'border-plot text-plot'
+                  : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
               )}
             >
-              Structure
+              <span>Structure</span>
+              {primaryOrg ? (
+                <span className="rounded-full bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                  {primaryOrg.teamCount}
+                </span>
+              ) : null}
             </button>
             <button
               type="button"
@@ -450,17 +607,17 @@ export function BudgetsWorkspace({
               aria-selected={activeTab === 'people'}
               onClick={() => selectBudgetsTab('people')}
               className={cn(
-                'flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
+                'relative -mb-px inline-flex shrink-0 items-center gap-2 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
                 activeTab === 'people'
-                  ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                  : 'text-mid hover:text-ink',
+                  ? 'border-plot text-plot'
+                  : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
               )}
             >
               <span>People</span>
               {tree ? (
                 <span
                   title={`${tree.totals.activeUsers.toLocaleString('en-US')} active · ${tree.totals.totalUsers.toLocaleString('en-US')} total`}
-                  className="font-mono-tabular text-[11.5px] text-muted"
+                  className="rounded-full bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid"
                 >
                   {tree.totals.activeUsers.toLocaleString('en-US')}
                 </span>
@@ -473,104 +630,22 @@ export function BudgetsWorkspace({
               aria-selected={activeTab === 'approvals'}
               onClick={() => selectBudgetsTab('approvals')}
               className={cn(
-                'flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
+                'relative -mb-px inline-flex shrink-0 items-center gap-2 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
                 activeTab === 'approvals'
-                  ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                  : 'text-mid hover:text-ink',
+                  ? 'border-plot text-plot'
+                  : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
               )}
             >
               <span>Approvals</span>
               {pendingTopupsCount > 0 ? (
-                <span className="font-mono-tabular text-[11.5px] text-status-alert">
+                <span className="inline-flex min-w-5 items-center justify-center rounded-full border border-status-alert-border bg-status-alert-bg px-1.5 py-0.5 font-mono-tabular text-[11px] font-semibold leading-none text-status-alert">
                   {pendingTopupsCount}
                 </span>
               ) : null}
             </button>
           </div>
-        </div>
-
-        {/* Contextual Primary Actions */}
-        {activeTab === 'structure' && primaryOrg ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void loadStructure(true)}
-              disabled={refreshingTree}
-              aria-label="Refresh structure"
-              className="grid size-9 place-items-center rounded-lg border border-line bg-card text-mid hover:bg-well hover:text-ink disabled:opacity-50"
-            >
-              <RefreshCwIcon size={14} spinning={refreshingTree} />
-            </button>
-            {isAdmin || isTeamManager ? (
-              <button
-                type="button"
-                id="btn-bulk-apply-cap"
-                onClick={openBulkApply}
-                className="ledger-btn-secondary h-9 text-[13px]"
-              >
-                <Layers className="size-3.5" strokeWidth={1.75} />
-                Bulk Apply Cap
-              </button>
-            ) : null}
-            {isAdmin ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setEntityDrawer({ kind: 'bu', defaultOrgId: primaryOrg.orgId })
-                  }
-                  className="ledger-btn-secondary h-9 text-[13px]"
-                >
-                  <Plus className="size-3.5" strokeWidth={2} />
-                  Business Unit
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setEntityDrawer({
-                      kind: 'team',
-                      defaultOrgId: primaryOrg.orgId,
-                      defaultBuId: businessUnits[0]?.buId,
-                    })
-                  }
-                  className="ledger-btn-primary h-9 text-[13px]"
-                >
-                  <Plus className="size-3.5" strokeWidth={2} />
-                  New Team
-                </button>
-              </>
-            ) : null}
-          </div>
-        ) : activeTab === 'people' && (isAdmin || isTeamManager) && primaryOrg ? (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={openBulkApply}
-              className="ledger-btn-secondary h-9 text-[13px]"
-            >
-              <Layers className="size-3.5" strokeWidth={1.75} />
-              Bulk Apply Cap
-            </button>
-            {isAdmin && allTeams.length > 0 ? (
-              <button
-                type="button"
-                onClick={() =>
-                  setEntityDrawer({
-                    kind: 'user',
-                    defaultOrgId: primaryOrg.orgId,
-                    defaultBuId: filterBuId || businessUnits[0]?.buId,
-                    defaultTeamId: filterTeamId || allTeams[0]?.teamId,
-                  })
-                }
-                className="ledger-btn-primary h-9 text-[13px]"
-              >
-                <UserPlus className="size-3.5" strokeWidth={2} />
-                Add Person
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
+        </nav>
+      </header>
 
       {/* TAB 1: Organization -> Business Units -> Teams Structure (O(1) at 50,000+ users) */}
       {activeTab === 'structure' ? (
@@ -580,193 +655,246 @@ export function BudgetsWorkspace({
           <ErrorBanner message={treeError} onRetry={() => void loadStructure(false)} />
         ) : primaryOrg ? (
           <div className="space-y-5" data-testid="hierarchy-page">
-            {/* Organization Ceiling Hero Card */}
-            <section className="ledger-surface p-6">
-              <div className="flex flex-wrap items-start justify-between gap-4">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <Building2 className="size-4 text-plot" strokeWidth={1.75} />
-                    <h2 className="text-[17px] font-semibold text-ink">{primaryOrg.name}</h2>
-                    <BudgetStatusTag status={primaryOrg.status} />
-                  </div>
-                  <p className="mt-1 text-[13px] text-mid">
-                    {pluralize(primaryOrg.buCount, 'business unit')} ·{' '}
-                    {pluralize(primaryOrg.teamCount, 'team')} ·{' '}
-                    {tree && tree.totals.activeUsers !== primaryOrg.userCount
-                      ? `${tree.totals.activeUsers.toLocaleString('en-US')} active · ${primaryOrg.userCount.toLocaleString('en-US')} total`
-                      : pluralize(primaryOrg.userCount, 'provisioned person', 'provisioned people')}
-                  </p>
-                  {(() => {
-                    const allocatedBuUsd = businessUnits.reduce(
-                      (acc, b) => acc + (b.policy.monthlyUncapped ? 0 : b.effectiveLimitUsd),
-                      0,
-                    );
-                    const hasUncappedBu = businessUnits.some((b) => b.policy.monthlyUncapped);
-                    const overAllocated =
-                      !primaryOrg.policy.monthlyUncapped &&
-                      primaryOrg.effectiveLimitUsd > 0 &&
-                      allocatedBuUsd > primaryOrg.effectiveLimitUsd;
-                    return (
-                      <p className="mt-1.5 flex flex-wrap items-center gap-2 font-mono-tabular text-[11.5px] text-muted">
-                        <span>
-                          Allocated across BUs: {formatCurrency(allocatedBuUsd, 0)}
-                          {!primaryOrg.policy.monthlyUncapped
-                            ? ` / ${formatCurrency(primaryOrg.effectiveLimitUsd, 0)}`
-                            : ''}
-                          {hasUncappedBu ? ' (+ uncapped BU)' : ''}
-                        </span>
-                        {overAllocated ? (
-                          <span className="rounded bg-status-alert-bg px-1.5 py-0.5 text-[10.5px] font-semibold text-status-alert">
-                            Over-allocated by{' '}
-                            {formatCurrency(allocatedBuUsd - primaryOrg.effectiveLimitUsd, 0)}
-                          </span>
-                        ) : null}
-                      </p>
-                    );
-                  })()}
-                </div>
+            {/* Preline Analytics Survey Budget Burn Hero Card */}
+            {(() => {
+              const allocatedBuUsd = businessUnits.reduce(
+                (acc, b) => acc + (b.policy.monthlyUncapped ? 0 : b.effectiveLimitUsd),
+                0,
+              );
+              const hasUncappedBu = businessUnits.some((b) => b.policy.monthlyUncapped);
+              const overAllocated =
+                !primaryOrg.policy.monthlyUncapped &&
+                primaryOrg.effectiveLimitUsd > 0 &&
+                allocatedBuUsd > primaryOrg.effectiveLimitUsd;
+              const buAllocationPct =
+                !primaryOrg.policy.monthlyUncapped && primaryOrg.effectiveLimitUsd > 0
+                  ? Math.min(100, (allocatedBuUsd / primaryOrg.effectiveLimitUsd) * 100)
+                  : allocatedBuUsd > 0
+                    ? 100
+                    : 0;
+              const activeUsers = tree?.totals.activeUsers ?? primaryOrg.userCount;
+              const totalUsers = tree?.totals.totalUsers ?? primaryOrg.userCount;
+              const activeCoveragePct =
+                totalUsers > 0 ? (activeUsers / totalUsers) * 100 : 0;
 
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="text-right font-mono-tabular">
-                    <p
-                      title={formatUsdSubtitle(primaryOrg.monthlySpendUsd, 2) ?? undefined}
-                      className="text-[24px] leading-7 font-bold text-ink"
-                    >
-                      {formatDisplayCurrency(primaryOrg.monthlySpendUsd)}
-                    </p>
-                    <p className="text-[12px] text-muted">
-                      {primaryOrg.policy.monthlyUncapped ? (
-                        <span className="font-medium text-mid">Uncapped monthly ceiling</span>
-                      ) : (
-                        <>
-                          of {formatDisplayCurrency(primaryOrg.effectiveLimitUsd, { decimals: 0 })}{' '}
-                          monthly cap ({formatPercent(primaryOrg.utilizationPct)})
-                        </>
-                      )}
-                    </p>
-                  </div>
-                  {isAdmin ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPolicyTarget({
-                          scopeType: 'org',
-                          scopeId: primaryOrg.orgId,
-                          scopeName: primaryOrg.name,
-                          policy: primaryOrg.policy,
-                          monthlySpendUsd: primaryOrg.monthlySpendUsd,
-                          activeTopupUsd: primaryOrg.activeTopupUsd,
-                        })
-                      }
-                      className="ledger-btn-secondary h-9 text-[12.5px]"
-                    >
-                      <SlidersHorizontal className="size-3.5" strokeWidth={1.75} />
-                      Edit cap
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-              <div className="mt-4">
-                {primaryOrg.policy.monthlyUncapped ? (
-                  <div
-                    aria-label="Uncapped monthly budget"
-                    className="h-2.5 w-full rounded-full bg-well"
-                  />
-                ) : (
-                  <BudgetBar
-                    utilizationPct={primaryOrg.utilizationPct}
-                    status={primaryOrg.status}
-                    alertPct1={primaryOrg.policy.alertPct1}
-                    alertPct2={primaryOrg.policy.alertPct2}
-                    downgradePct={primaryOrg.policy.downgradePct}
-                    hardStopPct={primaryOrg.policy.hardStopPct}
-                    showTickLabels
-                  />
-                )}
-              </div>
-            </section>
-
-            {/* Business Units & Teams Visual Grid */}
-            <div className="space-y-4">
-              {businessUnits.map((bu) => (
-                <section key={bu.buId} className="ledger-surface overflow-hidden">
-                  <div className="flex flex-wrap items-center justify-between gap-4 border-b border-line px-6 py-4">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="text-[15.5px] font-semibold text-ink">{bu.name}</h3>
-                        <BudgetStatusTag status={bu.status} />
-                        {bu.costCenter ? (
-                          <span className="font-mono-tabular text-[11.5px] text-muted">
-                            {bu.costCenter}
-                          </span>
-                        ) : null}
+              return (
+                <section className="preline-card p-5 sm:p-6">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div className="flex min-w-0 items-start gap-3">
+                      <span className="grid size-10 shrink-0 place-items-center rounded-xl border border-accent-border bg-accent-subtle text-plot">
+                        <Building2 className="size-4" strokeWidth={1.75} />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="truncate text-[16px] font-semibold text-ink">
+                            {primaryOrg.name}
+                          </h2>
+                          <BudgetStatusTag status={primaryOrg.status} />
+                          {overAllocated ? (
+                            <span className="inline-flex items-center rounded-full border border-status-alert-border bg-status-alert-bg px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-status-alert">
+                              Over-allocated by{' '}
+                              {formatCurrency(allocatedBuUsd - primaryOrg.effectiveLimitUsd, 0)}
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="mt-0.5 text-[12.5px] text-muted">
+                          {pluralize(primaryOrg.buCount, 'business unit')} ·{' '}
+                          {pluralize(primaryOrg.teamCount, 'team')} ·{' '}
+                          {tree && tree.totals.activeUsers !== primaryOrg.userCount
+                            ? `${tree.totals.activeUsers.toLocaleString('en-US')} active · ${primaryOrg.userCount.toLocaleString('en-US')} total`
+                            : pluralize(
+                                primaryOrg.userCount,
+                                'provisioned person',
+                                'provisioned people',
+                              )}
+                        </p>
                       </div>
-                      <p className="mt-0.5 flex flex-wrap items-center gap-2 text-[12.5px] text-mid">
-                        <span>
-                          {pluralize(bu.teamCount, 'team')} ·{' '}
-                          {pluralize(bu.userCount, 'person', 'people')}
-                        </span>
-                        {(() => {
-                          const teamCapSum = bu.teams.reduce(
-                            (acc, t) => acc + (t.policy.monthlyUncapped ? 0 : t.effectiveLimitUsd),
-                            0,
-                          );
-                          const overBu =
-                            !bu.policy.monthlyUncapped &&
-                            bu.effectiveLimitUsd > 0 &&
-                            teamCapSum > bu.effectiveLimitUsd;
-                          return (
-                            <>
-                              <span className="font-mono-tabular text-[11.5px] text-muted">
-                                · Team caps {formatCurrency(teamCapSum, 0)}
-                              </span>
-                              {overBu ? (
-                                <span className="rounded bg-status-alert-bg px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold text-status-alert">
-                                  +{formatCurrency(teamCapSum - bu.effectiveLimitUsd, 0)} over BU cap
-                                </span>
-                              ) : null}
-                            </>
-                          );
-                        })()}
-                      </p>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-4">
-                      <div className="w-44">
-                        <div className="flex justify-between font-mono-tabular text-[12px]">
-                          <span
-                            title={formatUsdSubtitle(bu.monthlySpendUsd, 2) ?? undefined}
-                            className="font-semibold text-ink"
-                          >
-                            {formatSpendPrecise(bu.monthlySpendUsd)}
+                    {isAdmin ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPolicyTarget({
+                            scopeType: 'org',
+                            scopeId: primaryOrg.orgId,
+                            scopeName: primaryOrg.name,
+                            policy: primaryOrg.policy,
+                            monthlySpendUsd: primaryOrg.monthlySpendUsd,
+                            activeTopupUsd: primaryOrg.activeTopupUsd,
+                          })
+                        }
+                        className="ledger-btn-secondary h-9 text-[12.5px]"
+                      >
+                        <SlidersHorizontal className="size-3.5" strokeWidth={1.75} />
+                        Edit cap
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {/* Survey Burn Hero Headline + Full-Width 8px Progress Bar */}
+                  <div className="mt-5 rounded-xl border border-line bg-paper/60 p-4 sm:p-5">
+                    <div className="flex flex-wrap items-baseline justify-between gap-3">
+                      <div className="flex flex-wrap items-baseline gap-2 font-mono-tabular">
+                        <span
+                          title={formatUsdSubtitle(primaryOrg.monthlySpendUsd, 2) ?? undefined}
+                          className="text-[28px] leading-8 font-semibold tracking-tight text-ink"
+                        >
+                          {formatSpendPrecise(primaryOrg.monthlySpendUsd)}
+                        </span>
+                        <span className="text-[15px] font-medium text-muted">
+                          {primaryOrg.policy.monthlyUncapped
+                            ? '/ Uncapped ceiling'
+                            : `/ ${formatDisplayCurrency(primaryOrg.effectiveLimitUsd, { decimals: 0 })}`}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 font-mono-tabular text-xs">
+                        {primaryOrg.activeTopupUsd > 0 ? (
+                          <span className="rounded-full border border-status-healthy-border bg-positive-soft px-2 py-0.5 text-[11px] font-medium text-positive">
+                            +{formatCurrency(primaryOrg.activeTopupUsd, 0)} top-up
                           </span>
-                          <span className="text-muted">
-                            {bu.policy.monthlyUncapped
-                              ? 'Uncapped'
-                              : `/ ${formatDisplayCurrency(bu.effectiveLimitUsd, { decimals: 0 })}`}
-                          </span>
-                        </div>
-                        {bu.policy.monthlyUncapped ? (
-                          <div
-                            aria-label="Uncapped monthly budget"
-                            className="mt-1 h-2 w-full rounded-full bg-well"
-                          />
-                        ) : (
-                          <BudgetBar
-                            utilizationPct={bu.utilizationPct}
-                            status={bu.status}
-                            compact
-                            className="mt-1"
-                          />
-                        )}
+                        ) : null}
+                        <span className="rounded-full border border-line bg-card px-2.5 py-0.5 font-semibold text-ink">
+                          {primaryOrg.policy.monthlyUncapped
+                            ? 'Uncapped'
+                            : `${formatPercent(primaryOrg.utilizationPct)} used`}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="mt-3.5">
+                      {primaryOrg.policy.monthlyUncapped ? (
+                        <div
+                          aria-label="Uncapped monthly budget"
+                          className="h-2 w-full rounded-full bg-well"
+                        />
+                      ) : (
+                        <BudgetBar
+                          utilizationPct={primaryOrg.utilizationPct}
+                          status={primaryOrg.status}
+                          alertPct1={primaryOrg.policy.alertPct1}
+                          alertPct2={primaryOrg.policy.alertPct2}
+                          downgradePct={primaryOrg.policy.downgradePct}
+                          hardStopPct={primaryOrg.policy.hardStopPct}
+                          compact
+                          showTicks
+                          showTickLabels
+                        />
+                      )}
+                    </div>
+
+                    {/* 3-Column 10-Block SegmentedMicroMeter Strip */}
+                    <div className="mt-5 grid grid-cols-1 gap-4 border-t border-line pt-4 sm:grid-cols-3">
+                      <div>
+                        <SegmentedMicroMeter
+                          valuePct={buAllocationPct}
+                          segments={10}
+                          tone={overAllocated ? 'alert' : 'primary'}
+                          label="BU Allocation"
+                          valueText={
+                            primaryOrg.policy.monthlyUncapped
+                              ? formatCurrency(allocatedBuUsd, 0)
+                              : `${formatCurrency(allocatedBuUsd, 0)} / ${formatCurrency(primaryOrg.effectiveLimitUsd, 0)}`
+                          }
+                        />
+                        <p className="mt-1.5 text-[11px] text-muted">
+                          {overAllocated
+                            ? `Exceeds org ceiling by ${formatCurrency(allocatedBuUsd - primaryOrg.effectiveLimitUsd, 0)}`
+                            : hasUncappedBu
+                              ? 'Includes uncapped business unit'
+                              : `${Math.round(buAllocationPct)}% of org ceiling assigned`}
+                        </p>
                       </div>
 
-                      <div className="flex items-center gap-1.5">
+                      <div>
+                        <SegmentedMicroMeter
+                          valuePct={
+                            primaryOrg.policy.monthlyUncapped ? 0 : primaryOrg.utilizationPct
+                          }
+                          segments={10}
+                          tone={statusToMeterTone(primaryOrg.status)}
+                          label="MTD Utilization"
+                          valueText={
+                            primaryOrg.policy.monthlyUncapped
+                              ? 'Uncapped'
+                              : formatPercent(primaryOrg.utilizationPct)
+                          }
+                        />
+                        <p className="mt-1.5 font-mono-tabular text-[11px] text-muted">
+                          Tiers {primaryOrg.policy.alertPct1}% · {primaryOrg.policy.alertPct2}% ·{' '}
+                          {primaryOrg.policy.downgradePct}% · {primaryOrg.policy.hardStopPct}%
+                        </p>
+                      </div>
+
+                      <div>
+                        <SegmentedMicroMeter
+                          valuePct={activeCoveragePct}
+                          segments={10}
+                          tone="healthy"
+                          label="Active Coverage"
+                          valueText={`${activeUsers.toLocaleString('en-US')} / ${totalUsers.toLocaleString('en-US')}`}
+                        />
+                        <p className="mt-1.5 text-[11px] text-muted">
+                          {Math.round(activeCoveragePct)}% of provisioned users active
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+              );
+            })()}
+
+            {/* Business Units & Teams — Preline CRM Projects Health Scorecards */}
+            <div className="space-y-4">
+              {businessUnits.map((bu) => {
+                const teamCapSum = bu.teams.reduce(
+                  (acc, t) => acc + (t.policy.monthlyUncapped ? 0 : t.effectiveLimitUsd),
+                  0,
+                );
+                const overBu =
+                  !bu.policy.monthlyUncapped &&
+                  bu.effectiveLimitUsd > 0 &&
+                  teamCapSum > bu.effectiveLimitUsd;
+
+                return (
+                  <section
+                    key={bu.buId}
+                    className="overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-ledger)]"
+                  >
+                    {/* BU Header Scorecard */}
+                    <div className="flex flex-wrap items-start justify-between gap-4 px-5 py-4">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <QuotaDonutRing
+                          pct={bu.policy.monthlyUncapped ? 0 : bu.utilizationPct}
+                          size={38}
+                          strokeWidth={4}
+                          tone={statusToDonutTone(bu.status)}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="truncate text-[15px] font-semibold text-ink">
+                              {bu.name}
+                            </h3>
+                            <BudgetStatusTag status={bu.status} />
+                            {bu.costCenter ? (
+                              <span className="rounded-md border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                                {bu.costCenter}
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="mt-0.5 text-[12px] text-muted">
+                            {pluralize(bu.teamCount, 'team')} ·{' '}
+                            {pluralize(bu.userCount, 'person', 'people')}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
                         {onInspectUsage && !isTeamManager ? (
                           <button
                             type="button"
                             onClick={() => onInspectUsage('bu', bu.buId)}
-                            className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                            className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
                           >
                             <PieChart className="size-3.5 text-plot" strokeWidth={1.75} />
                             Usage
@@ -777,7 +905,7 @@ export function BudgetsWorkspace({
                             <button
                               type="button"
                               onClick={() => setEntityDrawer({ kind: 'edit-bu', bu })}
-                              className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                              className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
                             >
                               Edit
                             </button>
@@ -796,7 +924,7 @@ export function BudgetsWorkspace({
                                     : primaryOrg.effectiveLimitUsd,
                                 })
                               }
-                              className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                              className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
                             >
                               <Edit3 className="size-3.5" strokeWidth={1.75} />
                               Cap
@@ -805,257 +933,582 @@ export function BudgetsWorkspace({
                         ) : null}
                       </div>
                     </div>
-                  </div>
 
-                  {/* Teams inside BU */}
-                  {bu.teams.length === 0 ? (
-                    <p className="px-6 py-5 text-[13px] text-muted">No teams in this business unit.</p>
-                  ) : (
-                    <div className="divide-y divide-line">
-                      {bu.teams.map((tm) => {
-                        const isExpiredCohort = Boolean(
-                          tm.expiresAt && Date.parse(tm.expiresAt) <= Date.now(),
-                        );
-                        return (
-                        <div
-                          key={tm.teamId}
-                          className="flex flex-wrap items-center justify-between gap-4 px-6 py-3.5 transition-colors hover:bg-surface-hover"
-                        >
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <Users className="size-3.5 text-muted" strokeWidth={1.75} />
-                              <span className="text-[14px] font-medium text-ink">{tm.name}</span>
-                              <BudgetStatusTag status={tm.status} />
-                              {tm.expiresAt ? (
-                                <StatusTag
-                                  label={
-                                    isExpiredCohort
-                                      ? `Expired ${formatShortDate(tm.expiresAt)}`
-                                      : `Expires ${formatShortDate(tm.expiresAt)}`
-                                  }
-                                  tone={isExpiredCohort ? 'blocked' : 'neutral'}
-                                  mono
-                                />
-                              ) : null}
-                            </div>
-                            <p className="mt-0.5 text-[12px] text-muted">
-                              {pluralize(tm.userCount, 'person', 'people')} · Lead {tm.managerEmail}
-                            </p>
-                          </div>
+                    {/* BU CRM Health Strip */}
+                    <div className="grid grid-cols-1 gap-4 border-t border-line/80 bg-paper/50 px-5 py-3.5 sm:grid-cols-3">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                          MTD Spend vs Cap
+                        </p>
+                        <div className="mt-1 flex items-baseline gap-1.5 font-mono-tabular">
+                          <span
+                            title={formatUsdSubtitle(bu.monthlySpendUsd, 2) ?? undefined}
+                            className="text-[15px] font-semibold text-ink"
+                          >
+                            {formatSpendPrecise(bu.monthlySpendUsd)}
+                          </span>
+                          <span className="text-xs text-muted">
+                            {bu.policy.monthlyUncapped
+                              ? '/ Uncapped'
+                              : `/ ${formatDisplayCurrency(bu.effectiveLimitUsd, { decimals: 0 })}`}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-muted">
+                          {statusToHealthText(bu.status, bu.policy.monthlyUncapped)}
+                        </p>
+                      </div>
 
-                          <div className="flex flex-wrap items-center gap-4">
-                            <div className="w-40">
-                              <div className="flex justify-between font-mono-tabular text-[11.5px]">
-                                <span
-                                  title={formatUsdSubtitle(tm.monthlySpendUsd, 2) ?? undefined}
-                                  className="font-medium text-ink"
-                                >
-                                  {formatSpendPrecise(tm.monthlySpendUsd)}
-                                </span>
-                                <span className="text-muted">
-                                  {tm.policy.monthlyUncapped
-                                    ? 'Uncapped'
-                                    : `/ ${formatDisplayCurrency(tm.effectiveLimitUsd, { decimals: 0 })}`}
-                                </span>
-                              </div>
-                              {tm.policy.monthlyUncapped ? (
-                                <div
-                                  aria-label="Uncapped monthly budget"
-                                  className="mt-1 h-2 w-full rounded-full bg-well"
-                                />
-                              ) : (
-                                <BudgetBar
-                                  utilizationPct={tm.utilizationPct}
-                                  status={tm.status}
-                                  compact
-                                  className="mt-1"
-                                />
-                              )}
-                            </div>
+                      <div className="min-w-0">
+                        <SegmentedMicroMeter
+                          valuePct={bu.policy.monthlyUncapped ? 0 : bu.utilizationPct}
+                          segments={5}
+                          tone={statusToMeterTone(bu.status)}
+                          label="Threshold Pacing"
+                          valueText={
+                            bu.policy.monthlyUncapped
+                              ? 'Uncapped'
+                              : formatPercent(bu.utilizationPct)
+                          }
+                        />
+                        <p className="mt-1 font-mono-tabular text-[11px] text-muted">
+                          {bu.policy.alertPct1}/{bu.policy.alertPct2}/{bu.policy.downgradePct}/
+                          {bu.policy.hardStopPct}% tiers
+                        </p>
+                      </div>
 
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setFilterBuId(bu.buId);
-                                  setFilterTeamId(tm.teamId);
-                                  setPage(1);
-                                  selectBudgetsTab('people');
-                                }}
-                                className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
+                          Team Cap Allocation
+                        </p>
+                        <div className="mt-1 flex flex-wrap items-center gap-2 font-mono-tabular">
+                          <span className="text-[14px] font-semibold text-ink">
+                            {formatCurrency(teamCapSum, 0)}
+                          </span>
+                          {overBu ? (
+                            <span className="rounded-full border border-status-alert-border bg-status-alert-bg px-2 py-0.5 text-[10.5px] font-semibold text-status-alert">
+                              +{formatCurrency(teamCapSum - bu.effectiveLimitUsd, 0)} over BU
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-muted">
+                              across {pluralize(bu.teamCount, 'team')}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Teams inside BU — Preline CRM Projects Health Scorecards */}
+                    <div className="border-t border-line bg-paper/30 p-4 sm:p-5">
+                      {bu.teams.length === 0 ? (
+                        <p className="py-2 text-[13px] text-muted">
+                          No teams in this business unit.
+                        </p>
+                      ) : (
+                        <div className="space-y-3">
+                          {bu.teams.map((tm) => {
+                            const isExpiredCohort = Boolean(
+                              tm.expiresAt && Date.parse(tm.expiresAt) <= Date.now(),
+                            );
+                            return (
+                              <article
+                                key={tm.teamId}
+                                className="rounded-xl border border-line bg-card p-4 transition-colors hover:border-line-strong"
                               >
-                                People ({tm.userCount.toLocaleString('en-US')})
-                              </button>
-                              {onInspectUsage && canEditTeamOrMember(tm.teamId) ? (
-                                <button
-                                  type="button"
-                                  onClick={() => onInspectUsage('team', tm.teamId)}
-                                  className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
-                                >
-                                  Usage
-                                </button>
-                              ) : null}
-                              {canEditTeamOrMember(tm.teamId) ? (
-                                <>
-                                  {isAdmin ? (
+                                <div className="flex flex-wrap items-start justify-between gap-3">
+                                  <div className="flex min-w-0 items-center gap-3">
+                                    <QuotaDonutRing
+                                      pct={tm.policy.monthlyUncapped ? 0 : tm.utilizationPct}
+                                      size={34}
+                                      strokeWidth={3.5}
+                                      tone={statusToDonutTone(tm.status)}
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="truncate text-[14px] font-semibold text-ink">
+                                          {tm.name}
+                                        </span>
+                                        <BudgetStatusTag status={tm.status} />
+                                        {tm.expiresAt ? (
+                                          <StatusTag
+                                            label={
+                                              isExpiredCohort
+                                                ? `Expired ${formatShortDate(tm.expiresAt)}`
+                                                : `Expires ${formatShortDate(tm.expiresAt)}`
+                                            }
+                                            tone={isExpiredCohort ? 'blocked' : 'neutral'}
+                                            mono
+                                          />
+                                        ) : null}
+                                      </div>
+                                      <p className="mt-0.5 truncate text-[12px] text-muted">
+                                        {pluralize(tm.userCount, 'person', 'people')} · Lead{' '}
+                                        {tm.managerEmail}
+                                      </p>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-1.5">
                                     <button
                                       type="button"
-                                      onClick={() =>
-                                        setEntityDrawer({ kind: 'edit-team', team: tm })
-                                      }
-                                      className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                                      onClick={() => {
+                                        setFilterBuId(bu.buId);
+                                        setFilterTeamId(tm.teamId);
+                                        setPage(1);
+                                        selectBudgetsTab('people');
+                                      }}
+                                      className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
                                     >
-                                      Edit
+                                      People ({tm.userCount.toLocaleString('en-US')})
                                     </button>
-                                  ) : null}
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setPolicyTarget({
-                                        scopeType: 'team',
-                                        scopeId: tm.teamId,
-                                        scopeName: tm.name,
-                                        policy: tm.policy,
-                                        monthlySpendUsd: tm.monthlySpendUsd,
-                                        activeTopupUsd: tm.activeTopupUsd,
-                                        parentLimitUsd: bu.policy.monthlyUncapped
-                                          ? null
-                                          : bu.effectiveLimitUsd,
-                                      })
-                                    }
-                                    className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
-                                  >
-                                    Cap
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setTopUpTarget({
-                                        mode: isAdmin ? 'emergency' : 'request',
-                                        scopeType: 'team',
-                                        scopeId: tm.teamId,
-                                        scopeName: tm.name,
-                                      })
-                                    }
-                                    className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
-                                  >
-                                    <Zap className="size-3 text-plot" strokeWidth={1.75} />
-                                    Top-up
-                                  </button>
-                                </>
-                              ) : null}
-                            </div>
-                          </div>
+                                    {onInspectUsage && canEditTeamOrMember(tm.teamId) ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => onInspectUsage('team', tm.teamId)}
+                                        className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
+                                      >
+                                        Usage
+                                      </button>
+                                    ) : null}
+                                    {canEditTeamOrMember(tm.teamId) ? (
+                                      <>
+                                        {isAdmin ? (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setEntityDrawer({ kind: 'edit-team', team: tm })
+                                            }
+                                            className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
+                                          >
+                                            Edit
+                                          </button>
+                                        ) : null}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setPolicyTarget({
+                                              scopeType: 'team',
+                                              scopeId: tm.teamId,
+                                              scopeName: tm.name,
+                                              policy: tm.policy,
+                                              monthlySpendUsd: tm.monthlySpendUsd,
+                                              activeTopupUsd: tm.activeTopupUsd,
+                                              parentLimitUsd: bu.policy.monthlyUncapped
+                                                ? null
+                                                : bu.effectiveLimitUsd,
+                                            })
+                                          }
+                                          className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
+                                        >
+                                          Cap
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setTopUpTarget({
+                                              mode: isAdmin ? 'emergency' : 'request',
+                                              scopeType: 'team',
+                                              scopeId: tm.teamId,
+                                              scopeName: tm.name,
+                                              monthlySpendUsd: tm.monthlySpendUsd,
+                                              effectiveLimitUsd: tm.effectiveLimitUsd,
+                                              monthlyUncapped: tm.policy.monthlyUncapped,
+                                              activeTopupUsd: tm.activeTopupUsd,
+                                              status: tm.status,
+                                            })
+                                          }
+                                          className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
+                                        >
+                                          <Zap
+                                            className="size-3 text-plot"
+                                            strokeWidth={1.75}
+                                          />
+                                          Top-up
+                                        </button>
+                                      </>
+                                    ) : null}
+                                  </div>
+                                </div>
+
+                                {/* Team CRM 3-Column Health Scorecard Metrics */}
+                                <div className="mt-3.5 grid grid-cols-1 gap-3.5 border-t border-line/70 pt-3 sm:grid-cols-3">
+                                  <div className="min-w-0">
+                                    <span className="text-[11px] font-medium text-muted">
+                                      Pacing Status
+                                    </span>
+                                    <p className="mt-0.5 text-[13px] font-semibold text-ink">
+                                      {statusToHealthText(tm.status, tm.policy.monthlyUncapped)}
+                                    </p>
+                                    <p className="font-mono-tabular text-[11px] text-muted">
+                                      {pluralize(tm.requestCount, 'request')} MTD
+                                    </p>
+                                  </div>
+
+                                  <div className="min-w-0">
+                                    <SegmentedMicroMeter
+                                      valuePct={tm.policy.monthlyUncapped ? 0 : tm.utilizationPct}
+                                      segments={5}
+                                      tone={statusToMeterTone(tm.status)}
+                                      label="Thresholds (70/85/90/100%)"
+                                      valueText={
+                                        tm.policy.monthlyUncapped
+                                          ? 'Uncapped'
+                                          : formatPercent(tm.utilizationPct)
+                                      }
+                                    />
+                                  </div>
+
+                                  <div className="min-w-0 sm:text-right">
+                                    <span className="text-[11px] font-medium text-muted">
+                                      MTD Spend
+                                    </span>
+                                    <div className="mt-0.5 flex items-baseline gap-1 font-mono-tabular sm:justify-end">
+                                      <span
+                                        title={
+                                          formatUsdSubtitle(tm.monthlySpendUsd, 2) ?? undefined
+                                        }
+                                        className="text-[14px] font-semibold text-ink"
+                                      >
+                                        {formatSpendPrecise(tm.monthlySpendUsd)}
+                                      </span>
+                                      <span className="text-xs text-muted">
+                                        {tm.policy.monthlyUncapped
+                                          ? '/ Uncapped'
+                                          : `/ ${formatDisplayCurrency(tm.effectiveLimitUsd, { decimals: 0 })}`}
+                                      </span>
+                                    </div>
+                                    {tm.activeTopupUsd > 0 ? (
+                                      <p className="font-mono-tabular text-[11px] text-positive">
+                                        +{formatCurrency(tm.activeTopupUsd, 0)} active top-up
+                                      </p>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              </article>
+                            );
+                          })}
                         </div>
-                        );
-                      })}
+                      )}
                     </div>
-                  )}
-                </section>
-              ))}
+                  </section>
+                );
+              })}
             </div>
           </div>
         ) : null
       ) : activeTab === 'people' ? (
-        /* TAB 2: Server-Paginated 1,000–50,000+ People Directory */
-        <section className="ledger-surface overflow-hidden" data-testid="people-directory">
-          {/* Facet Status Chips & Search Toolbar */}
-          <div className="space-y-3 border-b border-line px-6 py-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
-                {/* Account Status Segmented Filter (defaults to Active) */}
-                <div
-                  role="group"
-                  aria-label="Filter by account status"
-                  data-testid="people-account-status-filter"
-                  className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg bg-well p-0.5 text-[12.5px]"
-                >
-                  {(
-                    [
-                      ['active', 'Active', peopleRes?.facets.active ?? tree?.totals.activeUsers],
-                      [
-                        'suspended',
-                        'Suspended',
-                        peopleRes?.facets.suspended ?? tree?.totals.suspendedUsers,
-                      ],
-                      [
-                        'offboarded',
-                        'Offboarded',
-                        peopleRes?.facets.offboarded ?? tree?.totals.offboardedUsers,
-                      ],
-                      ['all', 'All', peopleRes?.facets.total ?? tree?.totals.totalUsers],
-                    ] as const
-                  ).map(([id, label, count]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      data-testid={`people-account-status-${id}`}
-                      aria-pressed={accountStatusFilter === id}
-                      onClick={() => {
-                        setAccountStatusFilter(id);
-                        setPage(1);
-                      }}
-                      className={cn(
-                        'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition-colors',
-                        accountStatusFilter === id
-                          ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                          : 'text-mid hover:text-ink',
-                      )}
-                    >
-                      <span>{label}</span>
-                      {count !== undefined ? (
-                        <span className="font-mono-tabular text-[11px] text-muted">
-                          {count.toLocaleString('en-US')}
-                        </span>
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
+        /* TAB 2: Server-Paginated 1,000–50,000+ People Directory (Preline Admin Users Pattern) */
+        <div className="space-y-4" data-testid="people-directory">
+          {/* 4-Up Preline Admin KPI Summary Strip */}
+          <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+            <button
+              type="button"
+              aria-pressed={accountStatusFilter === 'active' && budgetFilter === 'all'}
+              onClick={() => {
+                setAccountStatusFilter('active');
+                setBudgetFilter('all');
+                setPage(1);
+              }}
+              className={cn(
+                'preline-card flex flex-col justify-between p-4 text-left transition-colors hover:border-line-strong focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                accountStatusFilter === 'active' &&
+                  budgetFilter === 'all' &&
+                  'border-plot ring-1 ring-plot/30',
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="grid size-8 place-items-center rounded-lg border border-accent-border bg-accent-subtle text-plot">
+                  <Users className="size-4" strokeWidth={1.75} />
+                </span>
+                <span className="rounded-full bg-well px-2 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid">
+                  {kpiTotalCount > 0
+                    ? `${Math.round((kpiActiveCount / kpiTotalCount) * 100)}%`
+                    : '0%'}
+                </span>
+              </div>
+              <div className="mt-3">
+                <p className="text-xs font-medium text-muted">Active Engineers</p>
+                <p className="mt-0.5 font-mono-tabular text-[22px] leading-7 font-semibold tracking-tight text-ink">
+                  {kpiActiveCount.toLocaleString('en-US')}
+                </p>
+                <p className="mt-0.5 truncate text-[11px] text-muted">
+                  of {kpiTotalCount.toLocaleString('en-US')} provisioned
+                </p>
+              </div>
+            </button>
 
-                <span aria-hidden="true" className="hidden h-4 w-px bg-line sm:inline-block" />
+            <button
+              type="button"
+              aria-pressed={
+                budgetFilter === 'alert' ||
+                budgetFilter === 'downgraded' ||
+                budgetFilter === 'blocked'
+              }
+              onClick={() => {
+                setAccountStatusFilter('active');
+                setBudgetFilter(
+                  kpiBlockedCount > 0
+                    ? 'blocked'
+                    : kpiDowngradedCount > 0
+                      ? 'downgraded'
+                      : 'alert',
+                );
+                setPage(1);
+              }}
+              className={cn(
+                'preline-card flex flex-col justify-between p-4 text-left transition-colors hover:border-line-strong focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                (budgetFilter === 'alert' ||
+                  budgetFilter === 'downgraded' ||
+                  budgetFilter === 'blocked') &&
+                  'border-plot ring-1 ring-plot/30',
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="grid size-8 place-items-center rounded-lg border border-status-alert-border bg-status-alert-bg text-status-alert">
+                  <AlertTriangle className="size-4" strokeWidth={1.75} />
+                </span>
+                {kpiBlockedCount > 0 ? (
+                  <span className="rounded-full border border-status-blocked-border bg-status-blocked-bg px-2 py-0.5 font-mono-tabular text-[10.5px] font-semibold text-status-blocked">
+                    {kpiBlockedCount} blocked
+                  </span>
+                ) : null}
+              </div>
+              <div className="mt-3">
+                <p className="text-xs font-medium text-muted">Near / Over Cap</p>
+                <p className="mt-0.5 font-mono-tabular text-[22px] leading-7 font-semibold tracking-tight text-ink">
+                  {kpiNearOrOverCapCount.toLocaleString('en-US')}
+                </p>
+                <p className="mt-0.5 truncate font-mono-tabular text-[11px] text-muted">
+                  {kpiAlertCount} alert · {kpiDowngradedCount} downgraded
+                </p>
+              </div>
+            </button>
 
-                {/* Budget Guardrail Status Filter */}
-                <div
-                  role="group"
-                  aria-label="Filter by budget status"
-                  className="inline-flex max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap no-scrollbar"
-                >
-                  {(
+            <button
+              type="button"
+              aria-pressed={accountStatusFilter === 'suspended'}
+              onClick={() => {
+                setAccountStatusFilter('suspended');
+                setBudgetFilter('all');
+                setPage(1);
+              }}
+              className={cn(
+                'preline-card flex flex-col justify-between p-4 text-left transition-colors hover:border-line-strong focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                accountStatusFilter === 'suspended' && 'border-plot ring-1 ring-plot/30',
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="grid size-8 place-items-center rounded-lg border border-status-downgraded-border bg-status-downgraded-bg text-status-downgraded">
+                  <PauseCircle className="size-4" strokeWidth={1.75} />
+                </span>
+              </div>
+              <div className="mt-3">
+                <p className="text-xs font-medium text-muted">Suspended</p>
+                <p className="mt-0.5 font-mono-tabular text-[22px] leading-7 font-semibold tracking-tight text-ink">
+                  {kpiSuspendedCount.toLocaleString('en-US')}
+                </p>
+                <p className="mt-0.5 truncate text-[11px] text-muted">
+                  Temporarily paused access
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              aria-pressed={accountStatusFilter === 'offboarded'}
+              onClick={() => {
+                setAccountStatusFilter('offboarded');
+                setBudgetFilter('all');
+                setPage(1);
+              }}
+              className={cn(
+                'preline-card flex flex-col justify-between p-4 text-left transition-colors hover:border-line-strong focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                accountStatusFilter === 'offboarded' && 'border-plot ring-1 ring-plot/30',
+              )}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="grid size-8 place-items-center rounded-lg border border-status-blocked-border bg-status-blocked-bg text-status-blocked">
+                  <UserMinus className="size-4" strokeWidth={1.75} />
+                </span>
+              </div>
+              <div className="mt-3">
+                <p className="text-xs font-medium text-muted">Offboarded</p>
+                <p className="mt-0.5 font-mono-tabular text-[22px] leading-7 font-semibold tracking-tight text-ink">
+                  {kpiOffboardedCount.toLocaleString('en-US')}
+                </p>
+                <p className="mt-0.5 truncate text-[11px] text-muted">
+                  Revoked &amp; archived seats
+                </p>
+              </div>
+            </button>
+          </div>
+
+          {/* People Directory Card (Preline Admin Users DataTable) */}
+          <section className="preline-card overflow-hidden">
+            {/* Row 1: Preline Underline Account Status Tabs + Guardrail Filter Pills */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5">
+              <div
+                role="tablist"
+                aria-label="Filter by account status"
+                data-testid="people-account-status-filter"
+                className="flex max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap no-scrollbar"
+              >
+                {(
+                  [
+                    ['active', 'Active', peopleRes?.facets.active ?? tree?.totals.activeUsers],
                     [
-                      ['all', 'All caps', undefined],
-                      ['healthy', 'Healthy', peopleRes?.facets.healthy],
-                      ['alert', 'Alert', peopleRes?.facets.alert],
-                      ['downgraded', 'Downgraded', peopleRes?.facets.downgraded],
-                      ['blocked', 'Blocked', peopleRes?.facets.blocked],
-                    ] as const
-                  ).map(([id, label, count]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      aria-pressed={budgetFilter === id}
-                      onClick={() => {
-                        setBudgetFilter(id);
-                        setPage(1);
-                      }}
-                      className={cn(
-                        'inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12.5px] font-medium transition-colors',
-                        budgetFilter === id
-                          ? 'bg-well text-ink'
-                          : 'text-mid hover:bg-well/50 hover:text-ink',
-                      )}
-                    >
-                      <span>{label}</span>
-                      {count !== undefined ? (
-                        <span className="font-mono-tabular text-[11.5px] text-muted">
-                          {count.toLocaleString('en-US')}
-                        </span>
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
+                      'suspended',
+                      'Suspended',
+                      peopleRes?.facets.suspended ?? tree?.totals.suspendedUsers,
+                    ],
+                    [
+                      'offboarded',
+                      'Offboarded',
+                      peopleRes?.facets.offboarded ?? tree?.totals.offboardedUsers,
+                    ],
+                    ['all', 'All', peopleRes?.facets.total ?? tree?.totals.totalUsers],
+                  ] as const
+                ).map(([id, label, count]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    data-testid={`people-account-status-${id}`}
+                    aria-selected={accountStatusFilter === id}
+                    onClick={() => {
+                      setAccountStatusFilter(id);
+                      setPage(1);
+                    }}
+                    className={cn(
+                      'relative -mb-px inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-3 text-[13px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                      accountStatusFilter === id
+                        ? 'border-plot text-plot'
+                        : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
+                    )}
+                  >
+                    <span>{label}</span>
+                    {count !== undefined ? (
+                      <span className="rounded-full bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] text-mid">
+                        {count.toLocaleString('en-US')}
+                      </span>
+                    ) : null}
+                  </button>
+                ))}
               </div>
 
-              <div className="flex items-center gap-1.5">
+              {/* Budget Guardrail Status Filter */}
+              <div
+                role="group"
+                aria-label="Filter by budget status"
+                className="flex max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap py-2 no-scrollbar"
+              >
+                {(
+                  [
+                    ['all', 'All caps', undefined],
+                    ['healthy', 'Healthy', peopleRes?.facets.healthy],
+                    ['alert', 'Alert', peopleRes?.facets.alert],
+                    ['downgraded', 'Downgraded', peopleRes?.facets.downgraded],
+                    ['blocked', 'Blocked', peopleRes?.facets.blocked],
+                  ] as const
+                ).map(([id, label, count]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    aria-pressed={budgetFilter === id}
+                    onClick={() => {
+                      setBudgetFilter(id);
+                      setPage(1);
+                    }}
+                    className={cn(
+                      'inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[12px] font-medium transition-colors',
+                      budgetFilter === id
+                        ? 'border-accent-border bg-accent-subtle text-plot'
+                        : 'border-transparent text-muted hover:bg-well hover:text-ink',
+                    )}
+                  >
+                    <span>{label}</span>
+                    {count !== undefined ? (
+                      <span className="font-mono-tabular text-[11px] opacity-80">
+                        {count.toLocaleString('en-US')}
+                      </span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Row 2: Soft Search Input, Bordered Dropdown Filters, CSV Export & + Add Person */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-line px-5 py-3.5">
+              <div className="relative min-w-[220px] flex-1 sm:max-w-sm">
+                <Search
+                  className="pointer-events-none absolute top-2.5 left-3 size-3.5 text-muted"
+                  strokeWidth={1.75}
+                />
+                <input
+                  type="text"
+                  id="people-search-input"
+                  aria-label="Search people by name, email, or team"
+                  value={peopleSearch}
+                  onChange={(e) => setPeopleSearch(e.target.value)}
+                  placeholder="Search by name, email, or team…"
+                  className="preline-search-soft pl-9"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {!isTeamManager ? (
+                  <select
+                    aria-label="Filter business unit"
+                    value={filterBuId}
+                    onChange={(e) => {
+                      setFilterBuId(e.target.value);
+                      setFilterTeamId('');
+                      setPage(1);
+                    }}
+                    className="h-9 rounded-lg border border-line bg-card px-2.5 text-[12.5px] text-ink focus:border-plot focus:outline-none"
+                  >
+                    <option value="">All units</option>
+                    {businessUnits.map((b) => (
+                      <option key={b.buId} value={b.buId}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+
+                {!isTeamManager ? (
+                  <select
+                    aria-label="Filter team"
+                    value={filterTeamId}
+                    onChange={(e) => {
+                      setFilterTeamId(e.target.value);
+                      setPage(1);
+                    }}
+                    className="h-9 rounded-lg border border-line bg-card px-2.5 text-[12.5px] text-ink focus:border-plot focus:outline-none"
+                  >
+                    <option value="">All teams</option>
+                    {filteredTeamOptions.map((t) => (
+                      <option key={t.teamId} value={t.teamId}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+
+                <select
+                  aria-label="Sort people"
+                  value={sortBy}
+                  onChange={(e) => {
+                    setSortBy(e.target.value as typeof sortBy);
+                    setPage(1);
+                  }}
+                  className="h-9 rounded-lg border border-line bg-card px-2.5 text-[12.5px] text-ink focus:border-plot focus:outline-none"
+                >
+                  <option value="spend_desc">Highest spend</option>
+                  <option value="utilization_desc">Highest utilization</option>
+                  <option value="requests_desc">Most requests</option>
+                  <option value="name_asc">Name A–Z</option>
+                </select>
+
                 <a
                   href={buildUsersExportCsvUrl({
                     q: debouncedPeopleQ || undefined,
@@ -1068,311 +1521,366 @@ export function BudgetsWorkspace({
                   download
                   id="people-export-csv-btn"
                   data-testid="people-export-csv-btn"
-                  className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                  className="ledger-btn-secondary h-9 px-3 text-[12.5px]"
                 >
                   <DownloadIcon size={13} />
                   CSV
                 </a>
+
                 <button
                   type="button"
                   onClick={() => void loadPeople()}
                   disabled={loadingPeople}
                   aria-label="Refresh people"
-                  className="grid size-8 place-items-center rounded-lg border border-line bg-card text-mid hover:bg-well hover:text-ink"
+                  className="grid size-9 place-items-center rounded-lg border border-line bg-card text-mid shadow-[var(--shadow-ledger)] transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
                 >
                   <RefreshCwIcon size={14} spinning={loadingPeople} />
                 </button>
+
+                {isAdmin && allTeams.length > 0 && primaryOrg ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEntityDrawer({
+                        kind: 'user',
+                        defaultOrgId: primaryOrg.orgId,
+                        defaultBuId: filterBuId || businessUnits[0]?.buId,
+                        defaultTeamId: filterTeamId || allTeams[0]?.teamId,
+                      })
+                    }
+                    className="ledger-btn-primary h-9 px-3 text-[12.5px]"
+                  >
+                    <UserPlus className="size-3.5" strokeWidth={2} />
+                    Add Person
+                  </button>
+                ) : null}
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5">
-              <div className="relative min-w-[240px] flex-1">
-                <Search
-                  className="pointer-events-none absolute top-2.5 left-3 size-3.5 text-muted"
-                  strokeWidth={1.75}
-                />
-                <input
-                  type="text"
-                  id="people-search-input"
-                  aria-label="Search people by name, email, or team"
-                  value={peopleSearch}
-                  onChange={(e) => setPeopleSearch(e.target.value)}
-                  placeholder="Search across all users by name, email, or team…"
-                  className="h-9 w-full rounded-lg border border-line bg-paper pr-3 pl-9 text-[13px] text-ink placeholder:text-muted focus:border-plot focus:bg-card focus:outline-none"
-                />
+            {loadingPeople && !peopleRes ? (
+              <div className="p-6">
+                <LoadingLedger rows={6} />
               </div>
-
-              {!isTeamManager ? (
-                <select
-                  aria-label="Filter business unit"
-                  value={filterBuId}
-                  onChange={(e) => {
-                    setFilterBuId(e.target.value);
-                    setFilterTeamId('');
-                    setPage(1);
-                  }}
-                  className="h-9 rounded-lg border border-line bg-card px-3 text-[13px] text-ink focus:border-plot focus:outline-none"
-                >
-                  <option value="">All units</option>
-                  {businessUnits.map((b) => (
-                    <option key={b.buId} value={b.buId}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
-              ) : null}
-
-              {!isTeamManager ? (
-                <select
-                  aria-label="Filter team"
-                  value={filterTeamId}
-                  onChange={(e) => {
-                    setFilterTeamId(e.target.value);
-                    setPage(1);
-                  }}
-                  className="h-9 rounded-lg border border-line bg-card px-3 text-[13px] text-ink focus:border-plot focus:outline-none"
-                >
-                  <option value="">All teams</option>
-                  {filteredTeamOptions.map((t) => (
-                    <option key={t.teamId} value={t.teamId}>
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-              ) : null}
-
-              <select
-                aria-label="Sort people"
-                value={sortBy}
-                onChange={(e) => {
-                  setSortBy(e.target.value as typeof sortBy);
-                  setPage(1);
-                }}
-                className="h-9 rounded-lg border border-line bg-card px-3 text-[13px] text-ink focus:border-plot focus:outline-none"
-              >
-                <option value="spend_desc">Highest spend</option>
-                <option value="utilization_desc">Highest utilization</option>
-                <option value="requests_desc">Most requests</option>
-                <option value="name_asc">Name A–Z</option>
-              </select>
-            </div>
-          </div>
-
-          {loadingPeople && !peopleRes ? (
-            <div className="p-6">
-              <LoadingLedger rows={6} />
-            </div>
-          ) : !peopleRes || peopleRes.items.length === 0 ? (
-            <EmptyState
-              title="No matching users"
-              description="Try clearing your search or status filter."
-            />
-          ) : (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[960px] border-collapse text-left text-[12.5px]">
-                  <thead>
-                    <tr>
-                      <th className="ledger-th">Person</th>
-                      <th className="ledger-th">Team / Unit</th>
-                      <th className="ledger-th">Role</th>
-                      <th className="ledger-th text-right">MTD Spend</th>
-                      <th className="ledger-th w-40">Monthly Cap</th>
-                      <th className="ledger-th">Status</th>
-                      <th className="ledger-th text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line">
-                    {peopleRes.items.map((u) => {
-                      const canEdit = canEditTeamOrMember(u.teamId);
-                      return (
-                        <tr key={u.userId} className="transition-colors hover:bg-surface-hover">
-                          <td className="px-3.5 py-3">
-                            <p className="font-medium text-ink">{u.displayName}</p>
-                            <p
-                              title={u.email}
-                              className="max-w-[230px] truncate font-mono-tabular text-[11px] text-muted"
-                            >
-                              {u.email}
-                            </p>
-                          </td>
-                          <td className="px-3.5 py-3">
-                            <p className="text-ink">{u.teamName}</p>
-                            <p className="text-[11px] text-muted">{u.buName}</p>
-                          </td>
-                          <td className="whitespace-nowrap px-3.5 py-3 text-mid">
-                            {formatRoleLabel(u.role)}
-                          </td>
-                          <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
-                            <p
-                              title={formatUsdSubtitle(u.monthlySpendUsd, 2) ?? undefined}
-                              className="font-semibold text-ink"
-                            >
-                              {formatDisplayCurrency(u.monthlySpendUsd)}
-                            </p>
-                            <p className="text-[11px] text-muted">
-                              {u.requestCount.toLocaleString('en-US')} reqs
-                            </p>
-                          </td>
-                          <td className="px-3.5 py-3">
-                            {u.monthlyUncapped || u.policy.monthlyUncapped ? (
-                              <>
-                                <div className="flex justify-between font-mono-tabular text-[11px]">
-                                  <span className="font-medium text-mid">Uncapped</span>
-                                  <span className="text-muted">No cap</span>
+            ) : !peopleRes || peopleRes.items.length === 0 ? (
+              <PrelineEmptyState
+                title="No matching users"
+                description="No engineers matched your current account status, unit, or search criteria."
+                actionLabel={hasActivePeopleFilters ? 'Reset filters' : undefined}
+                onAction={
+                  hasActivePeopleFilters
+                    ? () => {
+                        setPeopleSearch('');
+                        setDebouncedPeopleQ('');
+                        setFilterBuId('');
+                        if (!isTeamManager) setFilterTeamId('');
+                        setAccountStatusFilter('active');
+                        setBudgetFilter('all');
+                        setPage(1);
+                      }
+                    : undefined
+                }
+              />
+            ) : (
+              <>
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-[12.5px]">
+                    <thead>
+                      <tr>
+                        <th className="ledger-th pl-4 pr-2.5">Person</th>
+                        <th className="ledger-th px-2.5">Team / Unit</th>
+                        <th className="ledger-th px-2.5">Role</th>
+                        <th className="ledger-th px-2.5 text-right">MTD Spend</th>
+                        <th className="ledger-th w-[116px] px-2.5">Monthly Cap</th>
+                        <th className="ledger-th px-2.5">Status</th>
+                        <th className="ledger-th pl-2.5 pr-4 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {peopleRes.items.map((u) => {
+                        const canEdit = canEditTeamOrMember(u.teamId);
+                        return (
+                          <tr
+                            key={u.userId}
+                            className="transition-colors hover:bg-surface-hover"
+                          >
+                            <td className="pl-4 pr-2.5 py-3">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span
+                                  aria-hidden="true"
+                                  className="grid size-7 shrink-0 place-items-center rounded-full border border-line bg-well text-[11px] font-semibold text-ink"
+                                >
+                                  {getInitials(u.displayName, u.email)}
+                                </span>
+                                <div className="min-w-0">
+                                  <p className="max-w-[144px] truncate font-medium text-ink">
+                                    {u.displayName}
+                                  </p>
+                                  <p
+                                    title={u.email}
+                                    className="max-w-[144px] truncate font-mono-tabular text-[11px] text-muted"
+                                  >
+                                    {u.email}
+                                  </p>
                                 </div>
-                                <div
-                                  aria-label="Uncapped monthly budget"
-                                  className="mt-1 h-2 w-full rounded-full bg-well"
-                                />
-                              </>
-                            ) : (
-                              <>
-                                <div className="flex justify-between font-mono-tabular text-[11px]">
-                                  <span className="text-muted">
-                                    {formatDisplayCurrency(u.effectiveLimitUsd, { decimals: 0 })}
-                                  </span>
-                                  <span className="font-medium text-ink">
-                                    {formatPercent(u.utilizationPct)}
-                                  </span>
-                                </div>
-                                <BudgetBar
-                                  utilizationPct={u.utilizationPct}
-                                  status={u.status}
-                                  compact
-                                  className="mt-1"
-                                />
-                              </>
-                            )}
-                          </td>
-                          <td className="px-3.5 py-3">
-                            <div className="flex flex-wrap items-center gap-1">
-                              {u.userStatus === 'active' ? (
+                              </div>
+                            </td>
+                            <td className="px-2.5 py-3">
+                              <span
+                                title={u.teamName}
+                                className="inline-block max-w-[132px] truncate rounded-md border border-line bg-paper px-2 py-0.5 text-[11.5px] font-medium text-ink"
+                              >
+                                {u.teamName}
+                              </span>
+                              <p
+                                title={u.buName}
+                                className="mt-0.5 max-w-[132px] truncate text-[11px] text-muted"
+                              >
+                                {u.buName}
+                              </p>
+                            </td>
+                            <td className="whitespace-nowrap px-2.5 py-3 text-[12px] text-mid">
+                              {formatRoleLabel(u.role)}
+                            </td>
+                            <td className="whitespace-nowrap px-2.5 py-3 text-right font-mono-tabular">
+                              <p
+                                title={formatUsdSubtitle(u.monthlySpendUsd, 2) ?? undefined}
+                                className="font-semibold text-ink"
+                              >
+                                {formatSpendPrecise(u.monthlySpendUsd)}
+                              </p>
+                              <p className="text-[11px] text-muted">
+                                {u.requestCount.toLocaleString('en-US')} reqs
+                              </p>
+                            </td>
+                            <td className="w-[116px] px-2.5 py-3">
+                              {u.monthlyUncapped || u.policy.monthlyUncapped ? (
                                 <>
-                                  <BudgetStatusTag status={u.effectiveStatus ?? u.status} />
-                                  {u.limitingScope &&
-                                  u.limitingScope !== 'user_monthly' &&
-                                  u.limitingScope !== 'user_daily' &&
-                                  (u.effectiveStatus === 'blocked' ||
-                                    u.effectiveStatus === 'downgraded') ? (
-                                    <StatusTag
-                                      label={`${u.effectiveStatus === 'blocked' ? 'Blocked' : 'Downgraded'} by ${u.limitingScope.toUpperCase()} cap`}
-                                      tone={
-                                        u.effectiveStatus === 'blocked' ? 'blocked' : 'downgraded'
-                                      }
-                                    />
-                                  ) : null}
+                                  <div className="flex justify-between font-mono-tabular text-[11px]">
+                                    <span className="font-medium text-mid">Uncapped</span>
+                                    <span className="text-muted">No cap</span>
+                                  </div>
+                                  <div
+                                    aria-label="Uncapped monthly budget"
+                                    className="mt-1 h-2 w-full rounded-full bg-well"
+                                  />
                                 </>
                               ) : (
-                                <UserStatusTag status={u.userStatus} />
-                              )}
-                            </div>
-                          </td>
-                          <td className="whitespace-nowrap px-3.5 py-3 text-right">
-                            <div className="inline-flex items-center gap-1 whitespace-nowrap">
-                              {onInspectUsage ? (
-                                <button
-                                  type="button"
-                                  onClick={() => onInspectUsage('user', u.userId)}
-                                  className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-plot hover:bg-accent-subtle"
-                                >
-                                  Usage
-                                </button>
-                              ) : null}
-                              {canEdit ? (
                                 <>
-                                  {isAdmin ? (
+                                  <div className="flex justify-between font-mono-tabular text-[11px]">
+                                    <span className="text-muted">
+                                      {formatDisplayCurrency(u.effectiveLimitUsd, {
+                                        decimals: 0,
+                                      })}
+                                    </span>
+                                    <span className="font-medium text-ink">
+                                      {formatPercent(u.utilizationPct)}
+                                    </span>
+                                  </div>
+                                  <BudgetBar
+                                    utilizationPct={u.utilizationPct}
+                                    status={u.status}
+                                    compact
+                                    className="mt-1"
+                                  />
+                                </>
+                              )}
+                            </td>
+                            <td className="px-2.5 py-3">
+                              <div className="flex flex-col items-start gap-1">
+                                {u.userStatus === 'active' ? (
+                                  <>
+                                    <BudgetStatusTag status={u.effectiveStatus ?? u.status} />
+                                    {u.limitingScope &&
+                                    u.limitingScope !== 'user_monthly' &&
+                                    u.limitingScope !== 'user_daily' &&
+                                    (u.effectiveStatus === 'blocked' ||
+                                      u.effectiveStatus === 'downgraded') ? (
+                                      <StatusTag
+                                        label={`${u.effectiveStatus === 'blocked' ? 'Blocked' : 'Downgraded'} by ${u.limitingScope.toUpperCase()} cap`}
+                                        tone={
+                                          u.effectiveStatus === 'blocked'
+                                            ? 'blocked'
+                                            : 'downgraded'
+                                        }
+                                      />
+                                    ) : null}
+                                  </>
+                                ) : (
+                                  <UserStatusTag status={u.userStatus} />
+                                )}
+                              </div>
+                            </td>
+                            <td className="whitespace-nowrap pl-2.5 pr-4 py-3 text-right">
+                              <div className="inline-flex items-center gap-0.5 whitespace-nowrap">
+                                {onInspectUsage ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => onInspectUsage('user', u.userId)}
+                                    className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-plot transition-colors hover:bg-accent-subtle"
+                                  >
+                                    Usage
+                                  </button>
+                                ) : null}
+                                {canEdit ? (
+                                  <>
+                                    {isAdmin ? (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setEntityDrawer({ kind: 'edit-user', user: u })
+                                        }
+                                        className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                                      >
+                                        Edit
+                                      </button>
+                                    ) : null}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const parentTeam = allTeams.find(
+                                          (t) => t.teamId === u.teamId,
+                                        );
+                                        setPolicyTarget({
+                                          scopeType: 'user',
+                                          scopeId: u.userId,
+                                          scopeName: u.displayName,
+                                          policy: u.policy,
+                                          monthlySpendUsd: u.monthlySpendUsd,
+                                          activeTopupUsd: u.activeTopupUsd,
+                                          parentLimitUsd: parentTeam?.policy.monthlyUncapped
+                                            ? null
+                                            : (parentTeam?.effectiveLimitUsd ?? null),
+                                        });
+                                      }}
+                                      className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                                    >
+                                      Cap
+                                    </button>
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        setEntityDrawer({ kind: 'edit-user', user: u })
+                                        setTopUpTarget({
+                                          mode: isAdmin ? 'emergency' : 'request',
+                                          scopeType: 'user',
+                                          scopeId: u.userId,
+                                          scopeName: u.displayName,
+                                          monthlySpendUsd: u.monthlySpendUsd,
+                                          effectiveLimitUsd: u.effectiveLimitUsd,
+                                          monthlyUncapped:
+                                            u.monthlyUncapped || u.policy.monthlyUncapped,
+                                          activeTopupUsd: u.activeTopupUsd,
+                                          status: u.effectiveStatus ?? u.status,
+                                        })
                                       }
-                                      className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid hover:bg-well hover:text-ink"
+                                      className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
                                     >
-                                      Edit
+                                      Top-up
                                     </button>
-                                  ) : null}
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      const parentTeam = allTeams.find((t) => t.teamId === u.teamId);
-                                      setPolicyTarget({
-                                        scopeType: 'user',
-                                        scopeId: u.userId,
-                                        scopeName: u.displayName,
-                                        policy: u.policy,
-                                        monthlySpendUsd: u.monthlySpendUsd,
-                                        activeTopupUsd: u.activeTopupUsd,
-                                        parentLimitUsd: parentTeam?.policy.monthlyUncapped
-                                          ? null
-                                          : (parentTeam?.effectiveLimitUsd ?? null),
-                                      });
-                                    }}
-                                    className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid hover:bg-well hover:text-ink"
-                                  >
-                                    Cap
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setTopUpTarget({
-                                        mode: isAdmin ? 'emergency' : 'request',
-                                        scopeType: 'user',
-                                        scopeId: u.userId,
-                                        scopeName: u.displayName,
-                                      })
-                                    }
-                                    className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-mid hover:bg-well hover:text-ink"
-                                  >
-                                    Top-up
-                                  </button>
-                                  {isAdmin ? (
-                                    u.userStatus === 'active' ? (
-                                      <button
-                                        type="button"
-                                        disabled={busyUserId === u.userId}
-                                        onClick={() => setConfirmOffboardUser(u)}
-                                        className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-status-blocked hover:bg-status-blocked-bg disabled:opacity-45"
-                                      >
-                                        Offboard
-                                      </button>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        disabled={busyUserId === u.userId}
-                                        onClick={() => void handleReactivateUser(u)}
-                                        className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-positive hover:bg-positive-soft disabled:opacity-45"
-                                      >
-                                        Reactivate
-                                      </button>
-                                    )
-                                  ) : null}
-                                </>
-                              ) : null}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                                    {isAdmin ? (
+                                      u.userStatus === 'active' ? (
+                                        <button
+                                          type="button"
+                                          disabled={busyUserId === u.userId}
+                                          onClick={() => setConfirmOffboardUser(u)}
+                                          className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-status-blocked transition-colors hover:bg-status-blocked-bg disabled:opacity-45"
+                                        >
+                                          Offboard
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={busyUserId === u.userId}
+                                          onClick={() => void handleReactivateUser(u)}
+                                          className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-positive transition-colors hover:bg-positive-soft disabled:opacity-45"
+                                        >
+                                          Reactivate
+                                        </button>
+                                      )
+                                    ) : null}
+                                  </>
+                                ) : null}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
 
-              <PaginationBar
-                page={peopleRes.page}
-                pageSize={peopleRes.pageSize}
-                total={peopleRes.total}
-                totalPages={peopleRes.totalPages}
-                itemLabel="people"
-                onPageChange={setPage}
-                onPageSizeChange={(sz) => {
-                  setPageSize(sz);
-                  setPage(1);
-                }}
-              />
-            </>
-          )}
-        </section>
+                {/* Preline Admin < 1 of N > Pagination Footer */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-card px-5 py-3 text-[12.5px] text-mid">
+                  <span className="font-mono-tabular">
+                    Showing{' '}
+                    <strong className="font-semibold text-ink">
+                      {peopleFrom.toLocaleString('en-US')}
+                    </strong>
+                    –
+                    <strong className="font-semibold text-ink">
+                      {peopleTo.toLocaleString('en-US')}
+                    </strong>{' '}
+                    of{' '}
+                    <strong className="font-semibold text-ink">
+                      {peopleRes.total.toLocaleString('en-US')}
+                    </strong>{' '}
+                    people
+                  </span>
+
+                  <div className="flex items-center gap-3">
+                    <label className="flex items-center gap-1.5 text-[12px] text-muted">
+                      <span>Rows</span>
+                      <select
+                        aria-label="Rows per page"
+                        value={peopleRes.pageSize}
+                        onChange={(e) => {
+                          setPageSize(Number(e.target.value));
+                          setPage(1);
+                        }}
+                        className="h-8 rounded-lg border border-line bg-card px-2 font-mono-tabular text-[12px] text-ink focus:border-plot focus:outline-none"
+                      >
+                        <option value={25}>25</option>
+                        <option value={50}>50</option>
+                        <option value={100}>100</option>
+                      </select>
+                    </label>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={peopleRes.page <= 1}
+                        onClick={() => setPage(Math.max(1, peopleRes.page - 1))}
+                        aria-label="Previous page"
+                        className="grid size-8 place-items-center rounded-lg border border-line bg-card text-ink transition-colors hover:bg-well disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <ChevronLeft className="size-3.5" strokeWidth={1.75} />
+                      </button>
+                      <span className="inline-flex h-8 min-w-8 items-center justify-center rounded-lg border border-line bg-paper px-2.5 font-mono-tabular text-[12px] font-semibold text-ink">
+                        {peopleRes.page}
+                      </span>
+                      <span className="text-[12px] text-muted">
+                        of{' '}
+                        <span className="font-mono-tabular text-mid">
+                          {Math.max(1, peopleRes.totalPages)}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={peopleRes.page >= peopleRes.totalPages}
+                        onClick={() =>
+                          setPage(Math.min(peopleRes.totalPages, peopleRes.page + 1))
+                        }
+                        aria-label="Next page"
+                        className="grid size-8 place-items-center rounded-lg border border-line bg-card text-ink transition-colors hover:bg-well disabled:cursor-not-allowed disabled:opacity-45"
+                      >
+                        <ChevronRight className="size-3.5" strokeWidth={1.75} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+          </section>
+        </div>
       ) : (
         /* TAB 3: Top-Up Approvals Queue */
         <TopUpsPage
@@ -1476,9 +1984,46 @@ export function BudgetsWorkspace({
           </>
         }
       >
-        <form id="bulk-apply-form" onSubmit={handleBulkApplySubmit} className="space-y-4">
+        <form id="bulk-apply-form" onSubmit={handleBulkApplySubmit} className="space-y-5">
+          {/* Notion-Style PropertyGridRow Summary Header */}
+          <div className="rounded-xl border border-line bg-paper/60 px-4 py-1.5">
+            <PropertyGridRow icon={<Layers className="size-3.5" />} label="Scope">
+              <span className="font-medium text-ink">{bulkTargetLabel}</span>
+            </PropertyGridRow>
+            <PropertyGridRow icon={<DollarSign className="size-3.5" />} label="Monthly Cap">
+              <span className="font-mono-tabular font-semibold text-ink">
+                {bulkMonthlyUncapped
+                  ? 'Uncapped (inherit parent)'
+                  : formatCurrency(Number(bulkMonthlyUsd) || 0, 0)}
+              </span>
+            </PropertyGridRow>
+            <PropertyGridRow icon={<SlidersHorizontal className="size-3.5" />} label="Daily Cap">
+              <span className="font-mono-tabular text-mid">
+                {bulkDailyCapMode === 'keep'
+                  ? 'Keep existing per user'
+                  : bulkDailyCapMode === 'remove'
+                    ? 'Remove daily cap'
+                    : `${formatCurrency(Number(bulkDailyUsd) || 0, 0)} / day`}
+              </span>
+            </PropertyGridRow>
+            <PropertyGridRow
+              icon={<ShieldCheck className="size-3.5" />}
+              label="Guardrail Status"
+            >
+              {bulkPreview ? (
+                <StatusTag
+                  label={`Dry-run ready · ${pluralize(bulkPreview.affectedCount ?? bulkPreview.affectedUserCount ?? 0, 'user')}`}
+                  tone="cobalt"
+                  mono
+                />
+              ) : (
+                <StatusTag label="Preview required" tone="neutral" />
+              )}
+            </PropertyGridRow>
+          </div>
+
           {bulkError ? (
-            <div className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked">
+            <div className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked">
               {bulkError}
             </div>
           ) : null}
@@ -1519,7 +2064,9 @@ export function BudgetsWorkspace({
             <select
               id="bulk-parent-id"
               aria-label={
-                bulkTargetType === 'users_in_team' ? 'Select target team' : 'Select target business unit'
+                bulkTargetType === 'users_in_team'
+                  ? 'Select target team'
+                  : 'Select target business unit'
               }
               value={bulkParentId}
               onChange={(e) => {
@@ -1550,7 +2097,7 @@ export function BudgetsWorkspace({
               <label htmlFor="bulk-monthly" className="ledger-label">
                 Monthly Ceiling (USD)
               </label>
-              <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-mid">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-mid">
                 <input
                   type="checkbox"
                   aria-label="Uncapped monthly ceiling"
@@ -1583,7 +2130,7 @@ export function BudgetsWorkspace({
           </div>
 
           {/* 3-State Daily Limit Control (BUD-06) */}
-          <div className="space-y-2.5 rounded-lg border border-line bg-paper p-3.5">
+          <div className="space-y-2.5 rounded-xl border border-line bg-paper/60 p-3.5">
             <span className="ledger-label">Daily Loop Cap Action</span>
             <div
               role="radiogroup"
@@ -1626,8 +2173,8 @@ export function BudgetsWorkspace({
                     className={cn(
                       'rounded-lg border px-2.5 py-2 text-left transition-colors',
                       selected
-                        ? 'border-plot bg-card shadow-xs'
-                        : 'border-line bg-card/60 hover:bg-card',
+                        ? 'border-plot bg-accent-subtle/60 shadow-xs'
+                        : 'border-line bg-card hover:bg-surface-hover',
                     )}
                   >
                     <p className="text-xs font-semibold text-ink">{opt.label}</p>
@@ -1669,10 +2216,8 @@ export function BudgetsWorkspace({
               className="space-y-3 rounded-xl border border-accent-border bg-accent-subtle/40 p-4 text-xs"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-ink">
-                  Dry-Run Impact Preview
-                </span>
-                <span className="rounded-md bg-card px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-plot">
+                <span className="font-semibold text-ink">Dry-Run Impact Preview</span>
+                <span className="rounded-full border border-accent-border bg-card px-2.5 py-0.5 font-mono-tabular text-[11px] font-semibold text-plot">
                   {pluralize(
                     bulkPreview.affectedCount ?? bulkPreview.affectedUserCount ?? 0,
                     'active user',
@@ -1682,13 +2227,15 @@ export function BudgetsWorkspace({
 
               {(bulkPreview.customCapsOverriddenCount ?? 0) > 0 ? (
                 <p className="rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-3 py-2 text-[11.5px] text-status-alert">
-                  <strong>{pluralize(bulkPreview.customCapsOverriddenCount ?? 0, 'user')}</strong>{' '}
+                  <strong>
+                    {pluralize(bulkPreview.customCapsOverriddenCount ?? 0, 'user')}
+                  </strong>{' '}
                   currently have custom caps that will be overwritten by this change.
                 </p>
               ) : null}
 
               {bulkPreview.sampleUsers && bulkPreview.sampleUsers.length > 0 ? (
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   <span className="text-[10.5px] font-semibold tracking-wider text-muted uppercase">
                     Sample Changes (up to 10 users)
                   </span>
@@ -1696,7 +2243,7 @@ export function BudgetsWorkspace({
                     {bulkPreview.sampleUsers.slice(0, 6).map((su) => (
                       <li
                         key={su.userId}
-                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 font-mono-tabular text-[11px]"
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-mono-tabular text-[11px]"
                       >
                         <span className="truncate font-sans font-medium text-ink">
                           {su.displayName}
@@ -1727,9 +2274,7 @@ export function BudgetsWorkspace({
                   </ul>
                 </div>
               ) : (
-                <p className="text-[11.5px] text-mid">
-                  No active users match this scope.
-                </p>
+                <p className="text-[11.5px] text-mid">No active users match this scope.</p>
               )}
             </div>
           ) : null}
@@ -1742,9 +2287,9 @@ export function BudgetsWorkspace({
           role="dialog"
           aria-modal="true"
           aria-labelledby="offboard-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/35 p-4 backdrop-blur-[1px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/35 p-4 backdrop-blur-[2px] dark:bg-black/65"
         >
-          <div className="ledger-surface w-full max-w-md space-y-4 p-6">
+          <div className="preline-card w-full max-w-md space-y-4 p-6">
             <div>
               <h2 id="offboard-modal-title" className="text-[16px] font-semibold text-ink">
                 Offboard {confirmOffboardUser.displayName}?
@@ -1756,7 +2301,7 @@ export function BudgetsWorkspace({
                 Redis identity bindings. Historical FinOps records remain intact.
               </p>
             </div>
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex justify-end gap-2 border-t border-line pt-3">
               <button
                 type="button"
                 onClick={() => setConfirmOffboardUser(null)}

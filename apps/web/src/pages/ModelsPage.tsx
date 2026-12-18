@@ -19,11 +19,9 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
-  ChevronDown,
   Clock,
   Cloud,
   Edit3,
-  Globe,
   KeyRound,
   Lock,
   MinusCircle,
@@ -31,10 +29,11 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Search,
   Shield,
-  ShieldAlert,
   ShieldCheck,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -55,8 +54,14 @@ import {
   type ModelWizardTeamOption,
 } from '../components/models/ModelOnboardingWizard';
 import { ProviderCredentialsTab } from '../components/models/ProviderCredentialsTab';
-import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { ModelVendorIcon } from '../components/icons/BrandIcons';
+import {
+  PrelineEmptyState,
+  ProportionalSegmentBar,
+  SignalStrengthBars,
+  type ProportionalSegmentItem,
+} from '../components/preline/PrelinePrimitives';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import {
   BudgetDecisionTag,
@@ -178,12 +183,12 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [providerFilter, setProviderFilter] = useState<ProviderFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
 
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [syncingModelId, setSyncingModelId] = useState<string | null>(null);
   const [syncingAllDrift, setSyncingAllDrift] = useState(false);
   const [promotingModelId, setPromotingModelId] = useState<string | null>(null);
-  const [showReadinessDetails, setShowReadinessDetails] = useState(false);
 
   // Guided Model Onboarding Wizard modal state
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -317,9 +322,19 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
   }, [providerFilter, availableProviderFilters]);
 
   const filteredModels = useMemo(() => {
-    if (providerFilter === 'all') return models;
-    return models.filter((m) => m.provider === providerFilter);
-  }, [models, providerFilter]);
+    const q = searchQuery.trim().toLowerCase();
+    return models.filter((m) => {
+      if (providerFilter !== 'all' && m.provider !== providerFilter) return false;
+      if (!q) return true;
+      return (
+        m.displayName.toLowerCase().includes(q) ||
+        m.modelId.toLowerCase().includes(q) ||
+        formatProviderLabel(m.provider).toLowerCase().includes(q) ||
+        (m.upstreamModelId ?? '').toLowerCase().includes(q) ||
+        (m.downgradeTargetModelId ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [models, providerFilter, searchQuery]);
 
   const driftedActiveModels = useMemo(
     () =>
@@ -724,16 +739,37 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
     return <ErrorBanner message={error} onRetry={() => void loadCatalogWorkspace(false)} />;
   }
 
-  // Derive Column 3 Gateway Router & Pre-Flight readiness status
-  const failingOrWarnCheck = readiness?.checks.find(
-    (c) => c.status === 'fail' || c.status === 'warn',
-  );
+  // Derive Gateway Router & Pre-Flight readiness status
   const routerReadinessState: 'drift' | 'ready' | 'degraded' =
     driftedActiveModels.length > 0
       ? 'drift'
       : readiness && readiness.overallStatus !== 'completed'
         ? 'degraded'
         : 'ready';
+
+  const passedReadinessCount = readiness
+    ? readiness.checks.filter((c) => c.status === 'pass').length
+    : 0;
+
+  const egressSegments: ProportionalSegmentItem[] = [
+    {
+      id: 'in-perimeter',
+      label: 'In-Perimeter Vertex',
+      count: inPerimeterVertexCount,
+      pct: models.length > 0 ? Math.round((inPerimeterVertexCount / models.length) * 100) : 100,
+      colorClass: 'bg-plot',
+      signalLevel: 'healthy',
+    },
+    {
+      id: 'external-key',
+      label: 'External Key',
+      count: externalKeyModelCount,
+      pct: models.length > 0 ? Math.round((externalKeyModelCount / models.length) * 100) : 0,
+      colorClass: 'bg-amber-500 dark:bg-amber-400',
+      hatched: externalKeyModelCount === 0,
+      signalLevel: externalKeyModelCount > 0 ? 'medium' : 'info',
+    },
+  ];
 
   const draftPreFlightCompleted = Boolean(
     promoteTestResult &&
@@ -755,291 +791,12 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
 
   return (
     <div className="space-y-5" data-testid="models-page">
-      {/* Executive Readiness & Model Catalog Status Strip (3 calm columns) */}
-      <section
-        aria-label="Model catalog and readiness summary"
-        data-testid="models-executive-readiness-strip"
-        className="ledger-surface grid grid-cols-1 divide-y divide-line md:grid-cols-3 md:divide-x md:divide-y-0"
-      >
-        {/* Column 1: Model Catalog & Egress Split */}
-        <div className="flex flex-col justify-between p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
-              Model Catalog &amp; Egress Split
-            </span>
-            <StatusTag
-              label={externalKeyModelCount > 0 ? 'HYBRID EGRESS' : 'IN-PERIMETER GCP'}
-              tone={externalKeyModelCount > 0 ? 'cobalt' : 'healthy'}
-              mono
-            />
-          </div>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
-              {activeRoutedCount}
-            </span>
-            <span className="font-mono-tabular text-xs text-muted">
-              active routed / {models.length} catalog
-            </span>
-          </div>
-          <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-mid">
-            <span className="inline-flex items-center gap-1">
-              <Cloud className="h-3.5 w-3.5 text-positive" strokeWidth={1.75} />
-              <strong className="font-mono-tabular font-medium text-ink">
-                {inPerimeterVertexCount}
-              </strong>{' '}
-              In-Perimeter Vertex
-            </span>
-            <span className="text-border-strong">·</span>
-            <span className="inline-flex items-center gap-1">
-              <Globe
-                className={cn(
-                  'h-3.5 w-3.5',
-                  externalKeyModelCount > 0 ? 'text-status-alert' : 'text-muted',
-                )}
-                strokeWidth={1.75}
-              />
-              <strong className="font-mono-tabular font-medium text-ink">
-                {externalKeyModelCount}
-              </strong>{' '}
-              External Key
-            </span>
-          </p>
-        </div>
-
-        {/* Column 2: Provider Credential Vault */}
-        <div className="flex flex-col justify-between p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
-              Provider Credential Vault
-            </span>
-            <StatusTag
-              label={allowManagedVaultApiKeys ? 'SM + VAULT' : 'SECRET MANAGER ONLY'}
-              tone={allowManagedVaultApiKeys ? 'cobalt' : 'healthy'}
-              mono
-            />
-          </div>
-          <div className="mt-2 flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 shrink-0 text-positive" strokeWidth={1.75} />
-            <span className="text-sm font-semibold text-ink">GCP ADC (Keyless)</span>
-            <span className="text-border-strong">·</span>
-            <span className="font-mono-tabular text-xs font-medium text-mid">
-              {canViewCredentials
-                ? pluralize(externalCredentials.length, 'external credential')
-                : 'Org Admin vault'}
-            </span>
-          </div>
-          <div className="mt-1.5 flex items-center justify-between gap-2 text-[11.5px] text-muted">
-            <span className="truncate">
-              Zero plaintext keys in Control Plane DB
-            </span>
-            {activeSubTab === 'catalog' ? (
-              <button
-                type="button"
-                id="btn-quick-switch-credentials"
-                data-testid="btn-quick-switch-credentials"
-                onClick={() => setActiveSubTab('credentials')}
-                className="inline-flex shrink-0 items-center gap-1 font-medium text-plot hover:text-blue-5"
-              >
-                Provider Credentials
-                <ArrowRight className="h-3 w-3" strokeWidth={2} />
-              </button>
-            ) : (
-              <span className="font-mono-tabular text-[11px] font-medium text-plot">
-                Viewing vault
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* Column 3: Gateway Router & Pre-Flight Status */}
-        <div className="flex flex-col justify-between p-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
-              Gateway Router &amp; Pre-Flight Status
-            </span>
-            {routerReadinessState === 'drift' ? (
-              <StatusTag label="DRIFT DETECTED" tone="alert" mono />
-            ) : routerReadinessState === 'degraded' ? (
-              <StatusTag
-                label={readiness?.overallStatus === 'blocked' ? 'DEGRADED · BLOCKED' : 'DEGRADED'}
-                tone={readiness?.overallStatus === 'blocked' ? 'blocked' : 'alert'}
-                mono
-              />
-            ) : (
-              <StatusTag label="READY" tone="healthy" mono />
-            )}
-          </div>
-
-          <div className="mt-2 flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              {routerReadinessState === 'drift' ? (
-                <AlertTriangle className="h-4 w-4 shrink-0 text-status-alert" strokeWidth={1.75} />
-              ) : routerReadinessState === 'degraded' ? (
-                <ShieldAlert className="h-4 w-4 shrink-0 text-status-alert" strokeWidth={1.75} />
-              ) : (
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-positive" strokeWidth={1.75} />
-              )}
-              <span className="truncate text-sm font-semibold text-ink">
-                {routerReadinessState === 'drift'
-                  ? `${pluralize(driftedActiveModels.length, 'route')} missing in Gateway`
-                  : routerReadinessState === 'degraded'
-                    ? failingOrWarnCheck?.label ?? 'Pre-flight check degraded'
-                    : readiness?.gatewayStoreModelInDb
-                      ? 'Dynamic DB Routing Ready'
-                      : 'Synced live to Gateway Redis'}
-              </span>
-            </div>
-
-            {routerReadinessState === 'drift' && canManageModels ? (
-              <button
-                type="button"
-                id="btn-sync-all-drifted"
-                data-testid="btn-sync-all-drifted"
-                disabled={syncingAllDrift}
-                onClick={() => void handleSyncAllDrifted()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-status-alert-border bg-status-alert-bg/60 px-2 py-0.5 text-[11px] font-semibold text-status-alert transition-colors hover:bg-status-alert-bg disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={cn('h-3 w-3', syncingAllDrift && 'animate-spin')}
-                  strokeWidth={2}
-                />
-                {syncingAllDrift ? 'Syncing…' : 'Sync Drift'}
-              </button>
-            ) : null}
-          </div>
-
-          <div className="mt-1.5 flex items-center justify-between gap-2 text-[11.5px] text-muted">
-            <span className="truncate">
-              {routerReadinessState === 'drift'
-                ? 'Use Sync Route on drifted rows (or Sync Drift above) to re-register without redeploy.'
-                : routerReadinessState === 'degraded'
-                  ? failingOrWarnCheck?.detail ??
-                    'One or more gateway or ADC readiness checks reported a warning.'
-                  : readiness
-                    ? `Model Armor: ${readiness.activeModelArmorMode} · Redis agy:model:* (15s TTL)`
-                    : 'Pricing, toggles & 90% fallbacks propagate via agy:model:* (15s TTL)'}
-            </span>
-            {readiness && readiness.checks.length > 0 ? (
-              <button
-                type="button"
-                id="btn-toggle-readiness-checks"
-                data-testid="btn-toggle-readiness-checks"
-                aria-expanded={showReadinessDetails}
-                aria-controls="models-readiness-checks-panel"
-                onClick={() => setShowReadinessDetails((prev) => !prev)}
-                className="inline-flex shrink-0 items-center gap-1 font-medium text-plot hover:text-blue-5"
-              >
-                <span>
-                  {showReadinessDetails
-                    ? 'Hide checks'
-                    : `View ${pluralize(readiness.checks.length, 'check')}`}
-                </span>
-                <ChevronDown
-                  className={cn(
-                    'h-3 w-3 transition-transform',
-                    showReadinessDetails && 'rotate-180',
-                  )}
-                  strokeWidth={2}
-                />
-              </button>
-            ) : null}
-          </div>
-        </div>
-      </section>
-
-      {/* Expandable 5-Check Live Prerequisite Readiness Strip */}
-      {showReadinessDetails && readiness && readiness.checks.length > 0 ? (
-        <section
-          id="models-readiness-checks-panel"
-          data-testid="models-readiness-checks-panel"
-          aria-label="Live prerequisite readiness checks"
-          className="ledger-surface p-4"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
-                Live Prerequisite Readiness
-              </span>
-              <StatusTag
-                label={`${readiness.checks.filter((c) => c.status === 'pass').length}/${readiness.checks.length} PASSED`}
-                tone={
-                  readiness.overallStatus === 'blocked'
-                    ? 'blocked'
-                    : readiness.overallStatus === 'degraded'
-                      ? 'alert'
-                      : 'healthy'
-                }
-                mono
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                aria-label="Re-check prerequisite readiness"
-                disabled={refreshing}
-                onClick={() => void loadCatalogWorkspace(true)}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-mid transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
-              >
-                <RefreshCw className={cn('h-3 w-3', refreshing && 'animate-spin')} strokeWidth={1.75} />
-                Re-check
-              </button>
-              <button
-                type="button"
-                aria-label="Hide prerequisite readiness checks"
-                onClick={() => setShowReadinessDetails(false)}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
-              >
-                Hide
-              </button>
-            </div>
-          </div>
-
-          <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
-            {readiness.checks.map((chk) => (
-              <div
-                key={chk.id}
-                data-testid={`models-readiness-check-${chk.id}`}
-                title={chk.remediation ? `${chk.detail} — ${chk.remediation}` : chk.detail}
-                className={cn(
-                  'rounded-lg border px-3 py-2.5 text-xs',
-                  chk.status === 'fail'
-                    ? 'border-status-blocked-border bg-status-blocked-bg/35'
-                    : chk.status === 'warn'
-                      ? 'border-status-alert-border bg-status-alert-bg/35'
-                      : 'border-line bg-paper/75',
-                )}
-              >
-                <div className="flex items-start justify-between gap-1.5">
-                  <div className="flex min-w-0 items-start gap-1.5">
-                    {renderCheckIcon(chk.status)}
-                    <span className="truncate font-semibold text-ink">{chk.label}</span>
-                  </div>
-                  {typeof chk.latencyMs === 'number' ? (
-                    <span className="shrink-0 font-mono-tabular text-[10.5px] text-muted">
-                      {formatLatency(chk.latencyMs)}
-                    </span>
-                  ) : null}
-                </div>
-                <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-mid">
-                  {chk.detail}
-                </p>
-                {chk.remediation && chk.status !== 'pass' ? (
-                  <p className="mt-1 line-clamp-2 text-[10.5px] font-medium text-status-alert">
-                    {chk.remediation}
-                  </p>
-                ) : null}
-              </div>
-            ))}
-          </div>
-        </section>
-      ) : null}
-
-      {/* Clean 2-Tab Sub-Switcher: Model Catalog | Provider Credentials */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      {/* Preline CMS Underline Sub-Tabs + Primary CTA */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line">
         <div
           role="tablist"
           aria-label="Models workspace views"
-          className="inline-flex max-w-full flex-nowrap overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well/80 p-0.5 text-[12.5px]"
+          className="-mb-px flex max-w-full flex-nowrap items-center gap-5 overflow-x-auto whitespace-nowrap no-scrollbar text-[13px]"
         >
           <button
             type="button"
@@ -1049,17 +806,19 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
             aria-selected={activeSubTab === 'catalog'}
             onClick={() => setActiveSubTab('catalog')}
             className={cn(
-              'inline-flex items-center gap-2 rounded-md px-3 py-1.5 font-medium transition-colors',
+              'inline-flex shrink-0 items-center gap-2 border-b-2 pb-2.5 pt-1 font-medium transition-colors focus:outline-none focus-visible:text-plot',
               activeSubTab === 'catalog'
-                ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                : 'text-mid hover:text-ink',
+                ? 'border-plot font-semibold text-plot'
+                : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
             )}
           >
             <span>Model Catalog</span>
             <span
               className={cn(
-                'rounded-full px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold',
-                activeSubTab === 'catalog' ? 'bg-well text-ink' : 'bg-card/70 text-muted',
+                'rounded-full px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold leading-none',
+                activeSubTab === 'catalog'
+                  ? 'bg-accent-subtle text-plot'
+                  : 'bg-well text-muted',
               )}
             >
               {models.length}
@@ -1074,18 +833,20 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
             aria-selected={activeSubTab === 'credentials'}
             onClick={() => setActiveSubTab('credentials')}
             className={cn(
-              'inline-flex items-center gap-2 rounded-md px-3 py-1.5 font-medium transition-colors',
+              'inline-flex shrink-0 items-center gap-2 border-b-2 pb-2.5 pt-1 font-medium transition-colors focus:outline-none focus-visible:text-plot',
               activeSubTab === 'credentials'
-                ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                : 'text-mid hover:text-ink',
+                ? 'border-plot font-semibold text-plot'
+                : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
             )}
           >
-            <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
             <span>Provider Credentials</span>
             <span
               className={cn(
-                'rounded-full px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold',
-                activeSubTab === 'credentials' ? 'bg-well text-ink' : 'bg-card/70 text-muted',
+                'rounded-full px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold leading-none',
+                activeSubTab === 'credentials'
+                  ? 'bg-accent-subtle text-plot'
+                  : 'bg-well text-muted',
               )}
             >
               {canViewCredentials ? externalCredentials.length : '—'}
@@ -1094,20 +855,24 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         </div>
 
         {activeSubTab === 'catalog' ? (
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 pb-2">
             {!canManageModels ? (
               <span data-testid="models-readonly-notice">
-                <StatusTag label="Read-only · Org Admin required to edit" tone="neutral" />
+                <StatusTag label="Read-only · Org Admin required" tone="neutral" />
               </span>
             ) : null}
             <button
               type="button"
               id="models-refresh-btn"
+              aria-label="Refresh model catalog and readiness"
               onClick={() => void loadCatalogWorkspace(true)}
               disabled={refreshing}
-              className="ledger-btn-secondary"
+              className="ledger-btn-secondary h-8 px-2.5 text-xs"
             >
-              <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')}
+                aria-hidden="true"
+              />
               Refresh
             </button>
             {canManageModels ? (
@@ -1115,10 +880,11 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                 type="button"
                 id="btn-onboard-model"
                 data-testid="btn-onboard-model"
+                aria-label="Onboard AI model"
                 onClick={() => setWizardOpen(true)}
-                className="ledger-btn-primary"
+                className="ledger-btn-primary h-8 px-3 text-xs"
               >
-                <Plus className="h-3.5 w-3.5" />
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                 Onboard Model
               </button>
             ) : null}
@@ -1126,7 +892,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         ) : null}
       </div>
 
-      {/* TAB 2: PROVIDER CREDENTIALS */}
+      {/* TAB 2: PROVIDER CREDENTIALS (Full-width, zero duplicate KPI stack) */}
       {activeSubTab === 'credentials' ? (
         canViewCredentials ? (
           <ProviderCredentialsTab
@@ -1139,9 +905,9 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
         ) : (
           <section
             data-testid="credentials-restricted-notice"
-            className="ledger-surface flex items-start gap-3 p-5 text-xs"
+            className="preline-card flex items-start gap-3 p-5 text-xs"
           >
-            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-muted" strokeWidth={1.75} />
+            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
             <div>
               <p className="font-semibold text-ink">Org Admin role required</p>
               <p className="mt-1 leading-relaxed text-mid">
@@ -1153,45 +919,18 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
           </section>
         )
       ) : (
-        /* TAB 1: MODEL CATALOG */
+        /* TAB 1: MODEL CATALOG — Preline CMS Posts Layout + Right 290px Governance Rail */
         <div className="space-y-4">
-          {/* Dynamic Provider Filter Bar */}
-          <div className="flex items-center justify-between gap-3">
-            <div
-              role="group"
-              aria-label="Filter by provider"
-              className="inline-flex max-w-full flex-nowrap items-center overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well/70 p-0.5"
-            >
-              {availableProviderFilters.map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  id={`models-filter-${p}`}
-                  aria-pressed={providerFilter === p}
-                  onClick={() => setProviderFilter(p)}
-                  className={cn(
-                    'shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
-                    providerFilter === p
-                      ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                      : 'text-mid hover:text-ink',
-                  )}
-                >
-                  {p === 'all' ? `All Providers (${models.length})` : formatProviderLabel(p)}
-                </button>
-              ))}
-            </div>
-          </div>
-
           {/* Downgrade Target Conflict Guard Banner */}
           {forceDisableConflict ? (
             <section
               role="alertdialog"
               aria-label="Downgrade target in use"
               data-testid="downgrade-target-conflict-banner"
-              className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-status-alert-border bg-status-alert-bg/60 p-4"
+              className="preline-card flex flex-wrap items-center justify-between gap-4 border-status-alert-border bg-status-alert-bg/60 p-4"
             >
               <div className="flex items-start gap-3">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" />
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" aria-hidden="true" />
                 <div className="text-xs">
                   <p className="font-semibold text-status-alert">
                     {forceDisableConflict.model.displayName} is an active 90% auto-downgrade target
@@ -1225,10 +964,10 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
               role="alertdialog"
               aria-label="Confirm model deletion"
               data-testid="delete-model-confirm-banner"
-              className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-status-blocked-border bg-status-blocked-bg/55 p-4"
+              className="preline-card flex flex-wrap items-center justify-between gap-4 border-status-blocked-border bg-status-blocked-bg/55 p-4"
             >
               <div className="flex items-start gap-3">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-blocked" />
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-blocked" aria-hidden="true" />
                 <div className="text-xs">
                   <p className="font-semibold text-status-blocked">
                     Delete {deleteTarget.displayName} (
@@ -1259,357 +998,631 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                   onClick={() => void handleConfirmDelete()}
                   className="ledger-btn-danger text-xs"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   {deleting ? 'Deleting…' : 'Confirm Delete'}
                 </button>
               </div>
             </section>
           ) : null}
 
-          {/* Pricing & Routing Ledger Table */}
-          <section className="ledger-surface overflow-hidden">
-            {filteredModels.length === 0 ? (
-              <EmptyState
-                title="No models for selected provider"
-                description="Onboard a Vertex AI Model Garden endpoint or external provider model, or switch the provider filter."
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full min-w-[860px] border-collapse text-left text-xs">
-                  <thead>
-                    <tr>
-                      <th className="ledger-th px-3">Model &amp; Routing Status</th>
-                      <th className="ledger-th px-3">Provider / Boundary</th>
-                      <th className="ledger-th px-3 text-center">Enabled</th>
-                      <th
-                        className="ledger-th px-3 text-right"
-                        title="Input / Output (and Cached) USD per 1M tokens"
+          <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[minmax(0,1fr)_290px]">
+            {/* LEFT MAIN CARD: Soft Search + Provider Filter Pills + 5-Column Hairline Table */}
+            <section className="preline-card min-w-0 overflow-hidden bg-card">
+              {/* Toolbar: Soft Search + Scrollable Provider Filter Pills */}
+              <div className="space-y-3 border-b border-line px-4 py-3.5">
+                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="relative flex-1 sm:max-w-sm">
+                    <Search
+                      className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+                      aria-hidden="true"
+                    />
+                    <input
+                      id="models-search-input"
+                      data-testid="models-search-input"
+                      type="search"
+                      aria-label="Search models by name, route ID, or provider"
+                      placeholder="Search models, route IDs, or providers…"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      className="preline-search-soft pl-8 pr-8"
+                    />
+                    {searchQuery ? (
+                      <button
+                        type="button"
+                        aria-label="Clear model search"
+                        onClick={() => setSearchQuery('')}
+                        className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-0.5 text-muted transition-colors hover:bg-card hover:text-ink"
                       >
-                        Pricing (/1M)
-                      </th>
-                      <th className="ledger-th px-3 text-right">Long Ctx</th>
-                      <th className="ledger-th px-3">90% Downgrade</th>
-                      {canManageModels ? (
-                        <th className="ledger-th px-3 text-right">Actions</th>
-                      ) : null}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-line">
-                    {filteredModels.map((m) => {
-                      const lifecycle = resolveLifecycleStatus(m);
-                      const egress = resolveEgressBoundary(m);
-                      const isRouted =
-                        m.routeSyncStatus === 'synced' ||
-                        m.routeSyncStatus === 'config_yaml' ||
-                        m.servedByGateway === true;
-                      const isMissingInGateway =
-                        lifecycle !== 'draft' &&
-                        (m.routeSyncStatus === 'drift_missing_in_gateway' ||
-                          m.servedByGateway === false);
-                      const needsRouteSync =
-                        m.enabled &&
-                        lifecycle !== 'draft' &&
-                        !isRouted &&
-                        m.routeSyncStatus !== 'synced' &&
-                        m.routeSyncStatus !== 'config_yaml' &&
-                        (isMissingInGateway || m.routeSyncStatus === 'draft_not_routed');
-                      const isTrueDrift = m.enabled && isMissingInGateway;
-                      const canPromote =
-                        canManageModels && (lifecycle === 'draft' || lifecycle === 'pilot');
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2 text-xs text-muted">
+                    <span className="font-mono-tabular">
+                      <strong className="font-semibold text-ink">{activeRoutedCount}</strong> /{' '}
+                      {models.length} active routed
+                    </span>
+                  </div>
+                </div>
 
-                      return (
-                        <tr
-                          key={m.modelId}
-                          data-testid={`model-row-${m.modelId}`}
-                          className={cn(
-                            'transition-colors hover:bg-surface-hover',
-                            !m.enabled && 'opacity-70',
-                          )}
+                <div
+                  role="group"
+                  aria-label="Filter by provider"
+                  className="flex max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto whitespace-nowrap no-scrollbar"
+                >
+                  {availableProviderFilters.map((p) => {
+                    const active = providerFilter === p;
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        id={`models-filter-${p}`}
+                        aria-pressed={active}
+                        onClick={() => setProviderFilter(p)}
+                        className={cn(
+                          'shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
+                          active
+                            ? 'border-accent-border bg-accent-subtle text-plot'
+                            : 'border-line bg-card text-mid hover:bg-well hover:text-ink',
+                        )}
+                      >
+                        {p === 'all' ? `All (${models.length})` : formatProviderLabel(p)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 5-Column Preline Hairline Catalog Table (fits cleanly in ~820px left pane) */}
+              {filteredModels.length === 0 ? (
+                <PrelineEmptyState
+                  title={
+                    searchQuery.trim()
+                      ? 'No models match your search'
+                      : 'No models for selected provider'
+                  }
+                  description="Try clearing your search or provider filter, or onboard a Vertex AI Model Garden endpoint or external provider model."
+                  actionLabel={
+                    searchQuery.trim() || providerFilter !== 'all' ? 'Reset filters' : undefined
+                  }
+                  onAction={
+                    searchQuery.trim() || providerFilter !== 'all'
+                      ? () => {
+                          setSearchQuery('');
+                          setProviderFilter('all');
+                        }
+                      : undefined
+                  }
+                />
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr>
+                        <th className="ledger-th px-3.5">Model &amp; Route</th>
+                        <th className="ledger-th px-2.5">Provider &amp; Boundary</th>
+                        <th
+                          className="ledger-th px-2.5 text-right"
+                          title="Input / Output, Cached rate, and 90% auto-downgrade fallback per 1M tokens"
                         >
-                          <td className="px-3 py-3">
-                            <div className="flex items-start gap-2">
-                              <div className="mt-0.5 shrink-0">
-                                <ModelVendorIcon
-                                  modelId={m.modelId}
-                                  provider={m.provider}
-                                  size={15}
-                                  withChip
-                                />
-                              </div>
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <p className="font-semibold text-ink">{m.displayName}</p>
+                          Pricing (/1M)
+                        </th>
+                        <th className="ledger-th px-2 text-center">Enabled</th>
+                        {canManageModels ? (
+                          <th className="ledger-th px-3.5 text-right">Actions</th>
+                        ) : null}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {filteredModels.map((m) => {
+                        const lifecycle = resolveLifecycleStatus(m);
+                        const egress = resolveEgressBoundary(m);
+                        const isRouted =
+                          m.routeSyncStatus === 'synced' ||
+                          m.routeSyncStatus === 'config_yaml' ||
+                          m.servedByGateway === true;
+                        const isMissingInGateway =
+                          lifecycle !== 'draft' &&
+                          (m.routeSyncStatus === 'drift_missing_in_gateway' ||
+                            m.servedByGateway === false);
+                        const needsRouteSync =
+                          m.enabled &&
+                          lifecycle !== 'draft' &&
+                          !isRouted &&
+                          m.routeSyncStatus !== 'synced' &&
+                          m.routeSyncStatus !== 'config_yaml' &&
+                          (isMissingInGateway || m.routeSyncStatus === 'draft_not_routed');
+                        const isTrueDrift = m.enabled && isMissingInGateway;
+                        const canPromote =
+                          canManageModels && (lifecycle === 'draft' || lifecycle === 'pilot');
+                        const downgradeShort = m.downgradeTargetModelId
+                          ? m.downgradeTargetModelId.replace(/^gemini-4-/, '')
+                          : null;
 
-                                  {/* Lifecycle Status Tag */}
-                                  {lifecycle === 'pilot' ? (
-                                    <span
-                                      title={
-                                        m.pilotTeamIds && m.pilotTeamIds.length > 0
-                                          ? `Pilot restricted to ${pluralize(m.pilotTeamIds.length, 'team')}`
-                                          : 'Pilot rollout stage'
-                                      }
-                                    >
-                                      <StatusTag label="PILOT" tone="cobalt" mono />
-                                    </span>
-                                  ) : lifecycle === 'draft' ? (
-                                    <StatusTag label="DRAFT" tone="neutral" mono />
-                                  ) : lifecycle === 'deprecated' ? (
-                                    <span
-                                      title={
-                                        m.deprecationNotice ||
-                                        (m.replacementModelId
-                                          ? `Replacement: ${m.replacementModelId}`
-                                          : 'Deprecated model')
-                                      }
-                                    >
-                                      <StatusTag label="DEPRECATED" tone="alert" mono />
-                                    </span>
-                                  ) : null}
-
-                                  {/* Routing Sync Status Tag */}
-                                  {lifecycle !== 'draft' && !m.enabled ? (
-                                    <span title="Model is disabled in the catalog and not routed to developers.">
-                                      <StatusTag label="Disabled" tone="neutral" />
-                                    </span>
-                                  ) : isRouted ? (
-                                    <span
-                                      title={
-                                        m.routeSyncStatus === 'synced'
-                                          ? 'Registered live in LiteLLM DB (store_model_in_db)'
-                                          : 'Served via baseline LiteLLM config.yaml'
-                                      }
-                                    >
-                                      <StatusTag label="ROUTED" tone="healthy" mono />
-                                    </span>
-                                  ) : isTrueDrift ? (
-                                    <span
-                                      title="Enabled in Control Plane, but missing from live LiteLLM /v1/models. Click Sync Route to re-register without redeploying."
-                                    >
-                                      <StatusTag label="DRIFT — SYNC" tone="alert" mono />
-                                    </span>
-                                  ) : needsRouteSync ? (
-                                    <span title="Enabled model not yet synced to LiteLLM /v1/models. Click Sync Route to publish dynamically.">
-                                      <StatusTag label="PENDING SYNC" tone="alert" mono />
-                                    </span>
-                                  ) : null}
-
-                                  {/* 1-Click Sync Route Button ONLY for enabled models not yet synced */}
-                                  {canManageModels && needsRouteSync ? (
-                                    <button
-                                      type="button"
-                                      id={`sync-model-${m.modelId}`}
-                                      data-testid={`sync-model-${m.modelId}`}
-                                      aria-label={`Sync route for ${m.displayName}`}
-                                      disabled={syncingModelId === m.modelId}
-                                      onClick={() => void handleSyncRoute(m)}
-                                      className="inline-flex items-center gap-1 rounded-md border border-status-alert-border bg-status-alert-bg/60 px-1.5 py-0.5 text-[10.5px] font-semibold text-status-alert transition-colors hover:bg-status-alert-bg disabled:opacity-50"
-                                    >
-                                      <RefreshCw
-                                        className={cn(
-                                          'h-2.5 w-2.5',
-                                          syncingModelId === m.modelId && 'animate-spin',
-                                        )}
-                                        strokeWidth={2}
-                                      />
-                                      {syncingModelId === m.modelId ? 'Syncing…' : 'Sync Route'}
-                                    </button>
-                                  ) : null}
-                                </div>
-
-                                <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono-tabular text-[11px] text-muted">
-                                  <span>{m.modelId}</span>
-                                  {m.deprecationNotice ? (
-                                    <span className="truncate text-status-alert">
-                                      · {m.deprecationNotice}
-                                    </span>
-                                  ) : null}
-                                </div>
-                              </div>
-                            </div>
-                          </td>
-
-                          <td className="px-3 py-3 whitespace-nowrap">
-                            <div className="space-y-1">
-                              <div className="flex items-center gap-1.5">
-                                <span className="font-medium text-ink">
-                                  {formatProviderLabel(m.provider)}
-                                </span>
-                                <span className="text-border-strong">·</span>
-                                <span className="text-muted">{formatTierLabel(m.tier)}</span>
-                              </div>
-                              <div className="flex items-center gap-1.5">
-                                {egress === 'external_egress' ? (
-                                  <span
-                                    title="External provider API key — inference traffic exits GCP VPC perimeter"
-                                    className="inline-flex items-center gap-1 rounded border border-status-alert-border bg-status-alert-bg/45 px-1.5 py-0.5 text-[10.5px] font-medium text-status-alert"
-                                  >
-                                    <KeyRound className="h-2.5 w-2.5" strokeWidth={2} />
-                                    External Key
-                                  </span>
-                                ) : (
-                                  <span
-                                    title="In-perimeter GCP Vertex AI keyless ADC authentication"
-                                    className="inline-flex items-center gap-1 rounded border border-line bg-paper px-1.5 py-0.5 text-[10.5px] font-medium text-mid"
-                                  >
-                                    <Cloud className="h-2.5 w-2.5 text-positive" strokeWidth={2} />
-                                    Vertex ADC
-                                  </span>
-                                )}
-                                <span className="font-mono-tabular text-[10.5px] text-muted">
-                                  {formatWireProtocolLabel(m.wireProtocol)}
-                                </span>
-                              </div>
-                            </div>
-                          </td>
-
-                          <td className="px-3 py-3 text-center">
-                            {canManageModels ? (
-                              <button
-                                type="button"
-                                id={`toggle-model-${m.modelId}`}
-                                data-testid={`toggle-model-${m.modelId}`}
-                                role="switch"
-                                aria-checked={m.enabled}
-                                aria-label={`Enable or disable ${m.displayName}`}
-                                disabled={busyModelId === m.modelId || lifecycle === 'draft'}
-                                title={
-                                  lifecycle === 'draft'
-                                    ? 'Draft models require Pre-Flight Verification via Promote to GA before enabling'
-                                    : `${m.enabled ? 'Disable' : 'Enable'} ${m.displayName}`
-                                }
-                                onClick={() => void handleToggleEnabled(m)}
-                                className={cn(
-                                  'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-45',
-                                  m.enabled
-                                    ? 'border-plot bg-plot'
-                                    : 'border-border-strong bg-well',
-                                )}
-                              >
-                                <span
-                                  className={cn(
-                                    'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
-                                    m.enabled ? 'translate-x-4.5' : 'translate-x-0.5',
-                                  )}
-                                />
-                              </button>
-                            ) : (
-                              <StatusTag
-                                label={m.enabled ? 'Enabled' : 'Disabled'}
-                                tone={m.enabled ? 'healthy' : 'neutral'}
-                              />
+                        return (
+                          <tr
+                            key={m.modelId}
+                            data-testid={`model-row-${m.modelId}`}
+                            className={cn(
+                              'transition-colors hover:bg-surface-hover',
+                              !m.enabled && 'opacity-70',
                             )}
-                          </td>
-
-                          <td
-                            className="px-3 py-3 text-right whitespace-nowrap"
-                            title={`Input ${formatModelRate(m.inputUsdPer1m)} / Output ${formatModelRate(m.outputUsdPer1m)} / Cached ${formatModelRate(m.cachedInputUsdPer1m)} per 1M tokens`}
                           >
-                            <div className="font-mono-tabular text-xs font-semibold text-ink">
-                              {formatModelRate(m.inputUsdPer1m)}{' '}
-                              <span className="font-normal text-muted">/</span>{' '}
-                              {formatModelRate(m.outputUsdPer1m)}
-                            </div>
-                            <div className="mt-0.5 font-mono-tabular text-[11px] text-muted">
-                              Cache{' '}
-                              <span className="font-medium text-positive">
-                                {formatModelRate(m.cachedInputUsdPer1m)}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="px-3 py-3 text-right font-mono-tabular text-[11.5px] text-mid whitespace-nowrap">
-                            {m.longContextMultiplier > 1
-                              ? `>${Math.round(m.longContextThreshold / 1000)}K ×${m.longContextMultiplier.toFixed(1)}`
-                              : m.longContextThreshold >= 1_000_000
-                                ? '1M · 1.0×'
-                                : '1.0×'}
-                          </td>
-                          <td className="px-3 py-3 font-mono-tabular text-[11.5px] whitespace-nowrap">
-                            {m.downgradeTargetModelId ? (
-                              <span
-                                title={m.downgradeTargetModelId}
-                                className="inline-flex max-w-[155px] items-center gap-1 text-status-downgraded"
-                              >
-                                <ArrowRight className="h-3 w-3 shrink-0" />
-                                <span className="truncate">{m.downgradeTargetModelId}</span>
-                              </span>
-                            ) : (
-                              <span className="text-muted">Economy floor</span>
-                            )}
-                          </td>
+                            {/* Col 1: Model & Route */}
+                            <td className="max-w-[235px] px-3.5 py-3">
+                              <div className="flex items-start gap-2.5">
+                                <div className="mt-0.5 shrink-0">
+                                  <ModelVendorIcon
+                                    modelId={m.modelId}
+                                    provider={m.provider}
+                                    size={15}
+                                    withChip
+                                  />
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <p
+                                      title={m.displayName}
+                                      className="truncate font-semibold text-ink"
+                                    >
+                                      {m.displayName}
+                                    </p>
 
-                          {canManageModels ? (
-                            <td className="px-3 py-3 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center justify-end gap-1">
-                                {canPromote ? (
-                                  <button
-                                    type="button"
-                                    id={`promote-model-${m.modelId}`}
-                                    data-testid={`promote-model-${m.modelId}`}
-                                    aria-label={`Promote ${m.displayName} to GA`}
-                                    disabled={promotingModelId === m.modelId}
-                                    onClick={() => void handlePromoteModel(m)}
-                                    className="ledger-btn-secondary h-7 border-accent-border bg-accent-subtle/50 px-2 py-0 text-[11px] text-plot hover:bg-accent-subtle"
-                                  >
-                                    <ShieldCheck className="h-3 w-3" strokeWidth={1.75} />
-                                    {promotingModelId === m.modelId
-                                      ? 'Promoting…'
-                                      : 'Promote to GA'}
-                                  </button>
-                                ) : null}
+                                    {/* Lifecycle Status Tag */}
+                                    {lifecycle === 'pilot' ? (
+                                      <span
+                                        title={
+                                          m.pilotTeamIds && m.pilotTeamIds.length > 0
+                                            ? `Pilot restricted to ${pluralize(m.pilotTeamIds.length, 'team')}`
+                                            : 'Pilot rollout stage'
+                                        }
+                                      >
+                                        <StatusTag label="PILOT" tone="cobalt" mono />
+                                      </span>
+                                    ) : lifecycle === 'draft' ? (
+                                      <StatusTag label="DRAFT" tone="neutral" mono />
+                                    ) : lifecycle === 'deprecated' ? (
+                                      <span
+                                        title={
+                                          m.deprecationNotice ||
+                                          (m.replacementModelId
+                                            ? `Replacement: ${m.replacementModelId}`
+                                            : 'Deprecated model')
+                                        }
+                                      >
+                                        <StatusTag label="DEPRECATED" tone="alert" mono />
+                                      </span>
+                                    ) : null}
 
-                                <button
-                                  type="button"
-                                  id={`test-model-${m.modelId}`}
-                                  data-testid={`test-model-${m.modelId}`}
-                                  aria-label={`Test ${m.displayName} live`}
-                                  disabled={!m.enabled}
-                                  title={
-                                    m.enabled
-                                      ? `Run live gateway probe for ${m.displayName} (${formatWireProtocolLabel(m.wireProtocol)})`
-                                      : 'Enable model to run a live probe'
-                                  }
-                                  onClick={() => openLiveTestDrawer(m)}
-                                  className="ledger-btn-secondary h-7 px-2 py-0 text-[11px] text-plot"
-                                >
-                                  <Play className="h-3 w-3" />
-                                  Test Live
-                                </button>
+                                    {/* Routing Sync Status Tag */}
+                                    {lifecycle !== 'draft' && !m.enabled ? (
+                                      <span title="Model is disabled in the catalog and not routed to developers.">
+                                        <StatusTag label="Disabled" tone="neutral" />
+                                      </span>
+                                    ) : isRouted ? (
+                                      <span
+                                        title={
+                                          m.routeSyncStatus === 'synced'
+                                            ? 'Registered live in LiteLLM DB (store_model_in_db)'
+                                            : 'Served via baseline LiteLLM config.yaml'
+                                        }
+                                      >
+                                        <StatusTag label="Routed" tone="healthy" />
+                                      </span>
+                                    ) : isTrueDrift ? (
+                                      <span title="Enabled in Control Plane, but missing from live LiteLLM /v1/models. Click Sync to re-register without redeploying.">
+                                        <StatusTag label="Drift" tone="alert" />
+                                      </span>
+                                    ) : needsRouteSync ? (
+                                      <span title="Enabled model not yet synced to LiteLLM /v1/models. Click Sync to publish dynamically.">
+                                        <StatusTag label="Pending" tone="alert" />
+                                      </span>
+                                    ) : null}
+                                  </div>
 
-                                <button
-                                  type="button"
-                                  id={`edit-model-${m.modelId}`}
-                                  data-testid={`edit-model-${m.modelId}`}
-                                  aria-label={`Edit ${m.displayName}`}
-                                  title={`Edit ${m.displayName}`}
-                                  onClick={() => openEditDrawer(m)}
-                                  className="ledger-btn-secondary h-7 px-2 py-0 text-[11px]"
-                                >
-                                  <Edit3 className="h-3 w-3" />
-                                  Edit
-                                </button>
+                                  <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+                                    <span
+                                      title={m.modelId}
+                                      className="truncate font-mono-tabular text-[11px] text-muted"
+                                    >
+                                      {m.modelId}
+                                    </span>
+                                    {canManageModels && needsRouteSync ? (
+                                      <button
+                                        type="button"
+                                        id={`sync-model-${m.modelId}`}
+                                        data-testid={`sync-model-${m.modelId}`}
+                                        aria-label={`Sync route for ${m.displayName}`}
+                                        disabled={syncingModelId === m.modelId}
+                                        onClick={() => void handleSyncRoute(m)}
+                                        className="inline-flex items-center gap-1 rounded border border-status-alert-border bg-status-alert-bg/60 px-1.5 py-0.5 text-[10.5px] font-semibold text-status-alert transition-colors hover:bg-status-alert-bg disabled:opacity-50"
+                                      >
+                                        <RefreshCw
+                                          className={cn(
+                                            'h-2.5 w-2.5',
+                                            syncingModelId === m.modelId && 'animate-spin',
+                                          )}
+                                          strokeWidth={2}
+                                          aria-hidden="true"
+                                        />
+                                        {syncingModelId === m.modelId ? 'Syncing…' : 'Sync'}
+                                      </button>
+                                    ) : null}
+                                  </div>
 
-                                <button
-                                  type="button"
-                                  id={`delete-model-${m.modelId}`}
-                                  data-testid={`delete-model-${m.modelId}`}
-                                  aria-label={`Delete ${m.displayName}`}
-                                  title={`Delete ${m.displayName}`}
-                                  onClick={() => setDeleteTarget(m)}
-                                  className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-line bg-card text-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
+                                  {m.deprecationNotice ? (
+                                    <p
+                                      title={m.deprecationNotice}
+                                      className="mt-0.5 truncate text-[10.5px] text-status-alert"
+                                    >
+                                      {m.deprecationNotice}
+                                    </p>
+                                  ) : null}
+                                </div>
                               </div>
                             </td>
+
+                            {/* Col 2: Provider & Boundary */}
+                            <td className="whitespace-nowrap px-2.5 py-3">
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-medium text-ink">
+                                    {formatProviderLabel(m.provider)}
+                                  </span>
+                                  <span className="text-line-strong">·</span>
+                                  <span className="text-muted">{formatTierLabel(m.tier)}</span>
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                  {egress === 'external_egress' ? (
+                                    <span
+                                      title="External provider API key — inference traffic exits GCP VPC perimeter"
+                                      className="inline-flex items-center gap-1 rounded border border-status-alert-border bg-status-alert-bg/45 px-1.5 py-0.5 text-[10.5px] font-medium text-status-alert"
+                                    >
+                                      <KeyRound className="h-2.5 w-2.5" strokeWidth={2} aria-hidden="true" />
+                                      External Key
+                                    </span>
+                                  ) : (
+                                    <span
+                                      title="In-perimeter GCP Vertex AI keyless ADC authentication"
+                                      className="inline-flex items-center gap-1 rounded border border-line bg-paper px-1.5 py-0.5 text-[10.5px] font-medium text-mid"
+                                    >
+                                      <Cloud className="h-2.5 w-2.5 text-positive" strokeWidth={2} aria-hidden="true" />
+                                      Vertex ADC
+                                    </span>
+                                  )}
+                                  <span className="font-mono-tabular text-[10.5px] text-muted">
+                                    · {formatWireProtocolLabel(m.wireProtocol)}
+                                  </span>
+                                </div>
+                              </div>
+                            </td>
+
+                            {/* Col 3: Pricing (/1M) + Cache + 90% Downgrade subline */}
+                            <td
+                              className="whitespace-nowrap px-2.5 py-3 text-right"
+                              title={`Input ${formatModelRate(m.inputUsdPer1m)} / Output ${formatModelRate(m.outputUsdPer1m)} / Cached ${formatModelRate(m.cachedInputUsdPer1m)} per 1M tokens${m.downgradeTargetModelId ? ` · 90% fallback: ${m.downgradeTargetModelId}` : ' · Economy floor'}`}
+                            >
+                              <div className="font-mono-tabular text-xs font-semibold text-ink">
+                                {formatModelRate(m.inputUsdPer1m)}{' '}
+                                <span className="font-normal text-muted">/</span>{' '}
+                                {formatModelRate(m.outputUsdPer1m)}
+                              </div>
+                              <div className="mt-0.5 font-mono-tabular text-[11px] text-muted">
+                                Cache{' '}
+                                <span className="font-medium text-positive">
+                                  {formatModelRate(m.cachedInputUsdPer1m)}
+                                </span>
+                                {m.longContextMultiplier > 1 ? (
+                                  <span className="ml-1 text-[10.5px] text-mid">
+                                    · ×{m.longContextMultiplier.toFixed(1)}
+                                  </span>
+                                ) : null}
+                              </div>
+                              {m.downgradeTargetModelId ? (
+                                <div
+                                  title={`At ≥90% utilization, auto-downgrades to ${m.downgradeTargetModelId}`}
+                                  className="mt-0.5 font-mono-tabular text-[10.5px] text-status-downgraded"
+                                >
+                                  90% → {downgradeShort}
+                                </div>
+                              ) : null}
+                            </td>
+
+                            {/* Col 4: Enabled Toggle */}
+                            <td className="px-2 py-3 text-center">
+                              {canManageModels ? (
+                                <button
+                                  type="button"
+                                  id={`toggle-model-${m.modelId}`}
+                                  data-testid={`toggle-model-${m.modelId}`}
+                                  role="switch"
+                                  aria-checked={m.enabled}
+                                  aria-label={`Enable or disable ${m.displayName}`}
+                                  disabled={busyModelId === m.modelId || lifecycle === 'draft'}
+                                  title={
+                                    lifecycle === 'draft'
+                                      ? 'Draft models require Pre-Flight Verification via Promote to GA before enabling'
+                                      : `${m.enabled ? 'Disable' : 'Enable'} ${m.displayName}`
+                                  }
+                                  onClick={() => void handleToggleEnabled(m)}
+                                  className={cn(
+                                    'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 disabled:opacity-45',
+                                    m.enabled
+                                      ? 'border-plot bg-plot'
+                                      : 'border-line-strong bg-well',
+                                  )}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={cn(
+                                      'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform',
+                                      m.enabled ? 'translate-x-4.5' : 'translate-x-0.5',
+                                    )}
+                                  />
+                                </button>
+                              ) : (
+                                <StatusTag
+                                  label={m.enabled ? 'On' : 'Off'}
+                                  tone={m.enabled ? 'healthy' : 'neutral'}
+                                />
+                              )}
+                            </td>
+
+                            {/* Col 5: Compact Actions */}
+                            {canManageModels ? (
+                              <td className="whitespace-nowrap px-3.5 py-3 text-right">
+                                <div className="inline-flex items-center justify-end gap-1">
+                                  {canPromote ? (
+                                    <button
+                                      type="button"
+                                      id={`promote-model-${m.modelId}`}
+                                      data-testid={`promote-model-${m.modelId}`}
+                                      aria-label={`Promote ${m.displayName} to GA`}
+                                      title={`Promote ${m.displayName} to GA`}
+                                      disabled={promotingModelId === m.modelId}
+                                      onClick={() => void handlePromoteModel(m)}
+                                      className="ledger-btn-secondary h-7 border-accent-border bg-accent-subtle/50 px-2 py-0 text-[11px] text-plot hover:bg-accent-subtle"
+                                    >
+                                      <ShieldCheck className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                                      {promotingModelId === m.modelId ? '…' : 'Promote'}
+                                    </button>
+                                  ) : null}
+
+                                  <button
+                                    type="button"
+                                    id={`test-model-${m.modelId}`}
+                                    data-testid={`test-model-${m.modelId}`}
+                                    aria-label={`Test ${m.displayName} live`}
+                                    disabled={!m.enabled}
+                                    title={
+                                      m.enabled
+                                        ? `Run live gateway probe for ${m.displayName} (${formatWireProtocolLabel(m.wireProtocol)})`
+                                        : 'Enable model to run a live probe'
+                                    }
+                                    onClick={() => openLiveTestDrawer(m)}
+                                    className="ledger-btn-secondary h-7 px-2 py-0 text-[11px] text-plot"
+                                  >
+                                    <Play className="h-3 w-3" aria-hidden="true" />
+                                    Test
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    id={`edit-model-${m.modelId}`}
+                                    data-testid={`edit-model-${m.modelId}`}
+                                    aria-label={`Edit ${m.displayName}`}
+                                    title={`Edit ${m.displayName}`}
+                                    onClick={() => openEditDrawer(m)}
+                                    className="ledger-btn-secondary h-7 px-2 py-0 text-[11px]"
+                                  >
+                                    <Edit3 className="h-3 w-3" aria-hidden="true" />
+                                    Edit
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    id={`delete-model-${m.modelId}`}
+                                    data-testid={`delete-model-${m.modelId}`}
+                                    aria-label={`Delete ${m.displayName}`}
+                                    title={`Delete ${m.displayName}`}
+                                    onClick={() => setDeleteTarget(m)}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-line bg-card text-muted transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </td>
+                            ) : null}
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* RIGHT 290PX GOVERNANCE & READINESS RAIL (Preline CMS Signature) */}
+            <aside aria-label="Governance and readiness rail" className="min-w-0 space-y-4">
+              {/* Card 1: Pre-Flight Readiness (5 Checks) */}
+              <section
+                id="models-readiness-checks-panel"
+                data-testid="models-readiness-checks-panel"
+                aria-label="Pre-flight readiness checks"
+                className="preline-card overflow-hidden bg-card"
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <h2 className="truncate text-xs font-semibold text-ink">Pre-Flight Readiness</h2>
+                    {readiness ? (
+                      <StatusTag
+                        label={`${passedReadinessCount}/${readiness.checks.length}`}
+                        tone={
+                          readiness.overallStatus === 'blocked'
+                            ? 'blocked'
+                            : readiness.overallStatus === 'degraded'
+                              ? 'alert'
+                              : 'healthy'
+                        }
+                        mono
+                      />
+                    ) : null}
+                  </div>
+                  <button
+                    type="button"
+                    id="btn-recheck-readiness"
+                    aria-label="Re-check prerequisite readiness"
+                    disabled={refreshing}
+                    onClick={() => void loadCatalogWorkspace(true)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-mid transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={cn('h-3 w-3', refreshing && 'animate-spin')}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    Re-check
+                  </button>
+                </div>
+
+                {routerReadinessState === 'drift' && canManageModels ? (
+                  <div className="flex items-center justify-between gap-2 border-b border-status-alert-border bg-status-alert-bg/40 px-4 py-2.5 text-[11.5px]">
+                    <span className="font-medium text-status-alert">
+                      {pluralize(driftedActiveModels.length, 'route')} missing in Gateway
+                    </span>
+                    <button
+                      type="button"
+                      id="btn-sync-all-drifted"
+                      data-testid="btn-sync-all-drifted"
+                      aria-label="Sync all drifted model routes"
+                      disabled={syncingAllDrift}
+                      onClick={() => void handleSyncAllDrifted()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-status-alert-border bg-card px-2 py-0.5 text-[11px] font-semibold text-status-alert transition-colors hover:bg-status-alert-bg disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={cn('h-3 w-3', syncingAllDrift && 'animate-spin')}
+                        strokeWidth={2}
+                        aria-hidden="true"
+                      />
+                      {syncingAllDrift ? 'Syncing…' : 'Sync Drift'}
+                    </button>
+                  </div>
+                ) : null}
+
+                {readiness && readiness.checks.length > 0 ? (
+                  <ul className="divide-y divide-line">
+                    {readiness.checks.map((chk) => {
+                      const signalLevel =
+                        chk.status === 'pass'
+                          ? 'healthy'
+                          : chk.status === 'warn'
+                            ? 'medium'
+                            : 'high';
+                      return (
+                        <li
+                          key={chk.id}
+                          data-testid={`models-readiness-check-${chk.id}`}
+                          title={chk.remediation ? `${chk.detail} — ${chk.remediation}` : chk.detail}
+                          className="px-4 py-2.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <SignalStrengthBars level={signalLevel} />
+                              <span className="truncate text-xs font-medium text-ink">
+                                {chk.label}
+                              </span>
+                            </div>
+                            <span className="shrink-0 font-mono-tabular text-[11px] text-muted">
+                              {typeof chk.latencyMs === 'number'
+                                ? formatLatency(chk.latencyMs)
+                                : chk.status.toUpperCase()}
+                            </span>
+                          </div>
+                          <p className="mt-1 line-clamp-2 pl-5 text-[11px] leading-snug text-muted">
+                            {chk.detail}
+                          </p>
+                          {chk.remediation && chk.status !== 'pass' ? (
+                            <p className="mt-1 line-clamp-2 pl-5 text-[10.5px] font-medium text-status-alert">
+                              {chk.remediation}
+                            </p>
                           ) : null}
-                        </tr>
+                        </li>
                       );
                     })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </section>
+                  </ul>
+                ) : (
+                  <div className="space-y-2 p-4 text-xs text-mid">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-positive" strokeWidth={1.75} aria-hidden="true" />
+                      <span className="font-medium text-ink">
+                        {activeRoutedCount} / {models.length} routes active
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-muted">
+                      Pricing, toggles, and 90% auto-downgrades sync live to Gateway Redis (15s TTL).
+                    </p>
+                  </div>
+                )}
+              </section>
+
+              {/* Card 2: Egress & Vault Summary */}
+              <section
+                aria-label="Egress and credential vault summary"
+                data-testid="models-executive-readiness-strip"
+                className="preline-card space-y-3.5 bg-card p-4"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-xs font-semibold text-ink">Egress &amp; Vault</h2>
+                  <StatusTag
+                    label={externalKeyModelCount > 0 ? 'HYBRID EGRESS' : 'IN-PERIMETER GCP'}
+                    tone={externalKeyModelCount > 0 ? 'cobalt' : 'healthy'}
+                    mono
+                  />
+                </div>
+
+                <ProportionalSegmentBar segments={egressSegments} />
+
+                <div className="space-y-2 rounded-lg border border-line bg-paper p-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold text-ink">
+                      <ShieldCheck
+                        className="h-3.5 w-3.5 shrink-0 text-positive"
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">GCP ADC (Keyless)</span>
+                    </span>
+                    <StatusTag
+                      label={allowManagedVaultApiKeys ? 'SM + VAULT' : 'SM ONLY'}
+                      tone={allowManagedVaultApiKeys ? 'cobalt' : 'healthy'}
+                      mono
+                    />
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-muted">
+                    {canViewCredentials
+                      ? `${pluralize(externalCredentials.length, 'external credential')} configured · `
+                      : 'Org Admin vault · '}
+                    Zero plaintext keys stored in Control Plane DB.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  id="btn-quick-switch-credentials"
+                  data-testid="btn-quick-switch-credentials"
+                  aria-label="Manage Provider Credentials Vault"
+                  onClick={() => setActiveSubTab('credentials')}
+                  className="flex w-full items-center justify-between rounded-lg border border-line bg-paper px-3 py-2 text-xs font-medium text-plot transition-colors hover:border-line-strong hover:bg-well"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    Manage Vault
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5" strokeWidth={2} aria-hidden="true" />
+                </button>
+              </section>
+            </aside>
+          </div>
         </div>
       )}
 

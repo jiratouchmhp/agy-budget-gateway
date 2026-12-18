@@ -38,6 +38,7 @@ import {
 import { AsyncScopePicker } from '../components/AsyncScopePicker';
 import { BudgetBar } from '../components/BudgetBar';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
+import { PrelineEmptyState } from '../components/preline/PrelinePrimitives';
 import {
   BudgetDecisionTag,
   ModelArmorVerdictTag,
@@ -573,16 +574,16 @@ export function SimulatorPage({
   });
 
   return (
-    <div className="grid grid-cols-1 gap-6 xl:grid-cols-12" data-testid="simulator-page">
-      {/* LEFT PANEL: Request Builder + Live 5-Scope Budget Monitor */}
+    <div className="grid grid-cols-1 gap-5 xl:grid-cols-12" data-testid="simulator-page">
+      {/* LEFT PANEL: Preline CMS Split Request Builder + Live 5-Scope Budget Monitor */}
       <div className="space-y-5 xl:col-span-5">
-        <section className="ledger-surface space-y-4 p-5">
-          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-3">
+        <section className="preline-card space-y-4 bg-card p-5">
+          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-line pb-3.5">
             <div className="min-w-0">
-              <h2 className="text-[14.5px] font-semibold text-ink-primary">
+              <h2 className="text-[14.5px] font-semibold text-ink">
                 {isLiveGateway ? 'Live Vertex AI Request Builder' : 'Gateway Request Parameters'}
               </h2>
-              <p className="mt-0.5 truncate font-mono-tabular text-[11px] text-ink-muted">
+              <p className="mt-0.5 truncate font-mono-tabular text-[11px] text-muted">
                 {isLiveGateway
                   ? `POST /api/v1/gateway/simulate → ${selectedModelId}`
                   : `POST /gateway/v1beta/models/${selectedModelId}:streamGenerateContent?alt=sse`}
@@ -600,7 +601,7 @@ export function SimulatorPage({
             <div className="mb-1.5 flex items-center justify-between gap-2">
               <label
                 htmlFor="scope-picker-trigger"
-                className="text-xs font-medium text-ink-secondary"
+                className="text-xs font-medium text-mid"
               >
                 {isLiveGateway ? 'Execute As Engineer' : 'Simulate As Engineer'}
               </label>
@@ -611,10 +612,11 @@ export function SimulatorPage({
                   type="button"
                   id="sim-run-as-me-btn"
                   data-testid="sim-run-as-me-btn"
+                  aria-label="Switch test user to yourself"
                   onClick={() => setSelectedUser(selfUser)}
-                  className="inline-flex items-center gap-1 rounded border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-accent transition-colors hover:border-accent hover:bg-accent-subtle"
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-0.5 text-[11px] font-medium text-plot transition-colors hover:border-plot hover:bg-accent-subtle"
                 >
-                  <UserCheck className="h-3 w-3" />
+                  <UserCheck className="h-3 w-3" aria-hidden="true" />
                   Run as me
                 </button>
               ) : null}
@@ -640,16 +642,16 @@ export function SimulatorPage({
               <div
                 role="alert"
                 data-testid="simulator-impersonation-notice"
-                className="mt-2.5 flex items-start gap-2 rounded-lg border border-status-alert-border bg-status-alert-bg/65 px-3 py-2 text-[11.5px] leading-relaxed text-ink-primary"
+                className="mt-2.5 flex items-start gap-2 rounded-lg border border-status-alert-border bg-status-alert-bg/65 px-3 py-2 text-[11.5px] leading-relaxed text-ink"
               >
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-alert" />
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-alert" aria-hidden="true" />
                 <div className="min-w-0 flex-1">
                   <p className="font-semibold text-status-alert">
                     Testing as another user — live spend &amp; audit apply
                   </p>
-                  <p className="mt-0.5 text-ink-secondary">
+                  <p className="mt-0.5 text-mid">
                     Requests executed here charge real spend against{' '}
-                    <strong className="text-ink-primary">{currentCtx.user.displayName}</strong>
+                    <strong className="text-ink">{currentCtx.user.displayName}</strong>
                     &apos;s personal, team, and BU caps, and are recorded in the Admin Audit Trail (
                     <code className="font-mono-tabular">gateway.simulate_as_user</code>).
                   </p>
@@ -657,7 +659,7 @@ export function SimulatorPage({
                     <button
                       type="button"
                       onClick={() => setSelectedUser(selfUser)}
-                      className="mt-1.5 font-medium text-accent hover:underline"
+                      className="mt-1.5 font-medium text-plot hover:underline"
                     >
                       Switch back to {selfUser.displayName} (Run as me)
                     </button>
@@ -670,11 +672,11 @@ export function SimulatorPage({
           {/* Model Selector */}
           <div>
             <div className="mb-1.5 flex items-center justify-between gap-2">
-              <label htmlFor="sim-model-select" className="text-xs font-medium text-ink-secondary">
+              <label htmlFor="sim-model-select" className="text-xs font-medium text-mid">
                 Requested Vertex AI Model
               </label>
               {selectedModel ? (
-                <span className="font-mono-tabular text-[11px] text-ink-muted">
+                <span className="font-mono-tabular text-[11px] text-muted">
                   {formatModelRate(selectedModel.inputUsdPer1m)} /{' '}
                   {formatModelRate(selectedModel.outputUsdPer1m)} per 1M
                 </span>
@@ -720,10 +722,10 @@ export function SimulatorPage({
                       id={`sim-preset-${preset.id}`}
                       data-testid={`sim-preset-${preset.id}`}
                       onClick={() => applyLivePreset(preset)}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/75 px-3 py-2 text-left text-[11.5px] font-medium text-ink-primary transition-colors hover:border-border-strong hover:bg-surface"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3 py-2 text-left text-[11.5px] font-medium text-ink transition-colors hover:border-line-strong hover:bg-well"
                     >
                       <span className="min-w-0 leading-snug">{preset.label}</span>
-                      <span className="shrink-0 rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-ink-muted">
+                      <span className="shrink-0 rounded-full border border-line bg-card px-2 py-0.5 font-mono-tabular text-[10px] font-medium text-muted">
                         {preset.badge}
                       </span>
                     </button>
@@ -735,10 +737,10 @@ export function SimulatorPage({
                       id={`sim-preset-${preset.id}`}
                       data-testid={`sim-preset-${preset.id}`}
                       onClick={() => applyLocalPreset(preset)}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/75 px-3 py-2 text-left text-[11.5px] font-medium text-ink-primary transition-colors hover:border-border-strong hover:bg-surface"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3 py-2 text-left text-[11.5px] font-medium text-ink transition-colors hover:border-line-strong hover:bg-well"
                     >
                       <span className="min-w-0 leading-snug">{preset.label}</span>
-                      <span className="shrink-0 rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-ink-muted">
+                      <span className="shrink-0 rounded-full border border-line bg-card px-2 py-0.5 font-mono-tabular text-[10px] font-medium text-muted">
                         {preset.badge}
                       </span>
                     </button>
@@ -764,28 +766,29 @@ export function SimulatorPage({
 
           {/* Local Dev Token Load Override (HIDDEN when connected to live Vertex AI Gateway) */}
           {!isLiveGateway ? (
-            <div className="rounded-lg border border-border bg-surface-subtle/50">
+            <div className="rounded-lg border border-line bg-paper">
               <button
                 type="button"
                 id="sim-toggle-tokens"
+                aria-expanded={showAdvancedTokens}
                 onClick={() => setShowAdvancedTokens((v) => !v)}
-                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-ink-secondary hover:text-ink-primary"
+                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-mid hover:text-ink"
               >
                 <span>
                   Simulated Token Load:{' '}
-                  <strong className="font-mono-tabular text-ink-primary">
+                  <strong className="font-mono-tabular text-ink">
                     {formatTokens(inputTokens)} in · {formatTokens(cachedTokens)} cached ·{' '}
                     {formatTokens(outputTokens)} out
                   </strong>
                 </span>
                 {showAdvancedTokens ? (
-                  <ChevronUp className="h-3.5 w-3.5" />
+                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
                 ) : (
-                  <ChevronDown className="h-3.5 w-3.5" />
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
               </button>
               {showAdvancedTokens ? (
-                <div className="grid grid-cols-2 items-start gap-3 border-t border-border p-3">
+                <div className="grid grid-cols-2 items-start gap-3 border-t border-line p-3">
                   <div>
                     <label htmlFor="sim-input-tokens" className="ledger-label">
                       Input Tokens
@@ -858,9 +861,9 @@ export function SimulatorPage({
               className="ledger-btn-primary flex-1 py-2"
             >
               {running ? (
-                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
               ) : (
-                <Play className="h-3.5 w-3.5" />
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
               )}
               {running && !burstStep
                 ? isLiveGateway
@@ -879,7 +882,7 @@ export function SimulatorPage({
                 onClick={() => void handleSimulateBurst()}
                 className="ledger-btn-secondary py-2"
               >
-                <Zap className="h-3.5 w-3.5 text-status-downgraded" />
+                <Zap className="h-3.5 w-3.5 text-status-downgraded" aria-hidden="true" />
                 {burstStep ? burstStep : 'Simulate Burst ×3'}
               </button>
             ) : null}
@@ -887,13 +890,13 @@ export function SimulatorPage({
         </section>
 
         {/* LIVE 5-SCOPE BUDGET MONITOR */}
-        <section className="ledger-surface p-5" data-testid="sim-five-scopes">
-          <div className="mb-3.5 flex items-center justify-between border-b border-border pb-3">
+        <section className="preline-card bg-card p-5" data-testid="sim-five-scopes">
+          <div className="mb-3.5 flex items-center justify-between border-b border-line pb-3">
             <div>
-              <h2 className="text-[14px] font-semibold text-ink-primary">
+              <h2 className="text-[14px] font-semibold text-ink">
                 Live 5-Scope Enforcement Stack
               </h2>
-              <p className="text-[11.5px] text-ink-muted">
+              <p className="text-[11.5px] text-muted">
                 Strictest scope governs every request (atomic Redis micro-USD settlement)
               </p>
             </div>
@@ -908,14 +911,14 @@ export function SimulatorPage({
             {scopeBars.map((bar) => (
               <div key={bar.key} className="space-y-1">
                 <div className="flex items-baseline justify-between gap-2 text-xs">
-                  <span className="truncate font-medium text-ink-secondary">{bar.label}</span>
+                  <span className="truncate font-medium text-mid">{bar.label}</span>
                   <span className="shrink-0 font-mono-tabular text-[11.5px]">
-                    <strong className="text-ink-primary">{formatCurrency(bar.spend, 2)}</strong>
-                    <span className="text-ink-muted">
+                    <strong className="text-ink">{formatCurrency(bar.spend, 2)}</strong>
+                    <span className="text-muted">
                       {' '}
                       / {bar.limit !== null ? formatCurrency(bar.limit, 0) : '∞'}
                     </span>
-                    <span className="ml-1.5 font-semibold text-ink-secondary">
+                    <span className="ml-1.5 font-semibold text-mid">
                       ({formatPercent(bar.pct)})
                     </span>
                   </span>
@@ -927,18 +930,18 @@ export function SimulatorPage({
         </section>
       </div>
 
-      {/* RIGHT PANEL: Live Vertex AI Console, Enforcement Verdicts & Trace Inspection */}
+      {/* RIGHT PANEL: Preline CMS Live Vertex AI Console, Enforcement Verdicts & Trace Inspection */}
       <div className="space-y-5 xl:col-span-7">
         {/* Outcome Banner */}
         {lastOutcome ? (
           lastOutcome.budgetAction === 'BLOCK' || lastOutcome.httpStatus === 429 ? (
             <section
               data-testid="sim-block-banner"
-              className="ledger-surface border-status-blocked-border bg-status-blocked-bg/70 p-5"
+              className="preline-card border-status-blocked-border bg-status-blocked-bg/70 p-5"
             >
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div className="flex items-start gap-3">
-                  <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-status-blocked" />
+                  <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-status-blocked" aria-hidden="true" />
                   <div>
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono-tabular text-xs font-bold text-status-blocked">
@@ -956,7 +959,7 @@ export function SimulatorPage({
                         />
                       ) : null}
                     </div>
-                    <p className="mt-1.5 text-xs leading-relaxed text-ink-primary">
+                    <p className="mt-1.5 text-xs leading-relaxed text-ink">
                       {lastOutcome.errorMessage}
                     </p>
                   </div>
@@ -991,7 +994,7 @@ export function SimulatorPage({
                     }
                     className="ledger-btn-primary"
                   >
-                    <Zap className="h-3.5 w-3.5" />
+                    <Zap className="h-3.5 w-3.5" aria-hidden="true" />
                     Emergency Top-Up
                   </button>
                   <button
@@ -1002,7 +1005,7 @@ export function SimulatorPage({
                     className="ledger-btn-secondary"
                   >
                     Jump to Top-Up Approval
-                    <ArrowRight className="h-3.5 w-3.5" />
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                 </div>
               </div>
@@ -1010,27 +1013,27 @@ export function SimulatorPage({
           ) : lastOutcome.wasDowngraded ? (
             <section
               data-testid="sim-downgrade-banner"
-              className="ledger-surface border-status-downgraded-border bg-status-downgraded-bg/75 p-4"
+              className="preline-card border-status-downgraded-border bg-status-downgraded-bg/75 p-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-start gap-2.5">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-downgraded" />
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-status-downgraded" aria-hidden="true" />
                   <div className="text-xs">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-semibold text-status-downgraded">
                         X-AGY-Budget-Action: downgraded
                       </span>
-                      <span className="font-mono-tabular font-semibold text-ink-primary">
+                      <span className="font-mono-tabular font-semibold text-ink">
                         {lastOutcome.requestedModel} → {lastOutcome.servedModel}
                       </span>
                     </div>
-                    <p className="mt-0.5 text-ink-secondary">
+                    <p className="mt-0.5 text-mid">
                       Utilization ≥90%
                       {lastOutcome.triggeredScope
                         ? ` on ${formatScopeLabel(lastOutcome.triggeredScope)}`
                         : ''}
                       . Transparently served by economy tier at{' '}
-                      <strong className="font-mono-tabular text-ink-primary">
+                      <strong className="font-mono-tabular text-ink">
                         {formatCurrency(lastOutcome.usage.estimatedUsd, 4)}
                       </strong>{' '}
                       ({lastOutcome.usage.costMicroUsd.toLocaleString()} µUSD).
@@ -1049,7 +1052,7 @@ export function SimulatorPage({
                     }
                     className="ledger-btn-secondary shrink-0 text-xs"
                   >
-                    <Activity className="h-3.5 w-3.5 text-accent" />
+                    <Activity className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
                     Inspect OTel Trace
                   </button>
                 ) : null}
@@ -1058,17 +1061,17 @@ export function SimulatorPage({
           ) : lastOutcome.httpStatus >= 400 ? (
             <section
               data-testid="sim-error-banner"
-              className="ledger-surface border-status-blocked-border bg-status-blocked-bg/65 p-4"
+              className="preline-card border-status-blocked-border bg-status-blocked-bg/65 p-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-start gap-2.5 text-xs">
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-status-blocked" />
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-status-blocked" aria-hidden="true" />
                   <div>
                     <span className="font-mono-tabular font-semibold text-status-blocked">
                       HTTP {lastOutcome.httpStatus} · {lastOutcome.servedModel}
                     </span>
                     {lastOutcome.errorMessage ? (
-                      <p className="mt-0.5 text-ink-primary">{lastOutcome.errorMessage}</p>
+                      <p className="mt-0.5 text-ink">{lastOutcome.errorMessage}</p>
                     ) : null}
                   </div>
                 </div>
@@ -1084,7 +1087,7 @@ export function SimulatorPage({
                     }
                     className="ledger-btn-secondary shrink-0 text-xs"
                   >
-                    <Activity className="h-3.5 w-3.5 text-accent" />
+                    <Activity className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
                     Inspect OTel Trace
                   </button>
                 ) : null}
@@ -1093,19 +1096,19 @@ export function SimulatorPage({
           ) : (
             <section
               data-testid="sim-allow-banner"
-              className="ledger-surface border-status-healthy-border bg-status-healthy-bg/65 p-4"
+              className="preline-card border-status-healthy-border bg-positive-soft/65 p-4"
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-status-healthy" />
-                  <span className="font-mono-tabular font-semibold text-status-healthy">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-positive" aria-hidden="true" />
+                  <span className="font-mono-tabular font-semibold text-positive">
                     HTTP {lastOutcome.httpStatus} · ALLOW
                   </span>
-                  <span className="font-mono-tabular font-medium text-ink-primary">
+                  <span className="font-mono-tabular font-medium text-ink">
                     {lastOutcome.servedModel}
                   </span>
-                  <span className="text-border-strong">·</span>
-                  <span className="font-mono-tabular text-ink-secondary">
+                  <span className="text-line-strong">·</span>
+                  <span className="font-mono-tabular text-mid">
                     {formatCurrency(lastOutcome.usage.estimatedUsd, 4)} (
                     {lastOutcome.usage.costMicroUsd.toLocaleString()} µUSD) ·{' '}
                     {formatLatency(lastOutcome.latencyMs)}
@@ -1124,7 +1127,7 @@ export function SimulatorPage({
                     }
                     className="ledger-btn-secondary shrink-0 text-xs"
                   >
-                    <Activity className="h-3.5 w-3.5 text-accent" />
+                    <Activity className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
                     Inspect OTel Trace
                   </button>
                 ) : null}
@@ -1134,11 +1137,11 @@ export function SimulatorPage({
         ) : null}
 
         {/* Live Output Console */}
-        <section className="ledger-surface overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle/60 px-4 py-3">
+        <section className="preline-card overflow-hidden bg-card">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-paper/75 px-4 py-3">
             <div className="flex flex-wrap items-center gap-2">
-              <Sparkles className="h-4 w-4 text-accent" />
-              <h2 className="text-[13.5px] font-semibold text-ink-primary">
+              <Sparkles className="h-4 w-4 text-plot" aria-hidden="true" />
+              <h2 className="text-[13.5px] font-semibold text-ink">
                 {isLiveGateway ? 'Vertex AI Gateway Response Console' : 'Live SSE Stream Console'}
               </h2>
               {running ? (
@@ -1166,8 +1169,9 @@ export function SimulatorPage({
                 <button
                   type="button"
                   id="sim-toggle-headers"
+                  aria-expanded={showHeaders}
                   onClick={() => setShowHeaders((v) => !v)}
-                  className="text-xs font-medium text-ink-secondary hover:text-ink-primary"
+                  className="text-xs font-medium text-mid hover:text-ink"
                 >
                   {showHeaders ? 'Hide' : 'Show'} X-AGY Headers ({normalizedHeaders.length})
                 </button>
@@ -1177,19 +1181,19 @@ export function SimulatorPage({
 
           {/* Model Armor SDP + Real Token / Cost Telemetry Strip */}
           {lastOutcome ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-card px-4 py-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-2">
-                <Shield className="h-3.5 w-3.5 text-ink-muted" />
-                <span className="font-medium text-ink-secondary">Model Armor SDP:</span>
+                <Shield className="h-3.5 w-3.5 text-muted" aria-hidden="true" />
+                <span className="font-medium text-mid">Model Armor SDP:</span>
                 <ModelArmorVerdictTag verdict={lastOutcome.modelArmorVerdict} />
                 {lastOutcome.detectedFindings.map((finding) => (
                   <StatusTag key={finding} label={finding} tone="alert" mono />
                 ))}
               </div>
-              <div className="flex flex-wrap items-center gap-3 font-mono-tabular text-[11px] text-ink-muted">
+              <div className="flex flex-wrap items-center gap-3 font-mono-tabular text-[11px] text-muted">
                 <span>In {formatTokens(lastOutcome.usage.inputTokens)}</span>
                 {lastOutcome.usage.cachedInputTokens > 0 ? (
-                  <span className="text-status-healthy">
+                  <span className="text-positive">
                     Cache {formatTokens(lastOutcome.usage.cachedInputTokens)}
                   </span>
                 ) : null}
@@ -1198,7 +1202,7 @@ export function SimulatorPage({
                   <span>Think {formatTokens(lastOutcome.usage.thinkingTokens)}</span>
                 ) : null}
                 <span>{formatLatency(lastOutcome.latencyMs)}</span>
-                <span className="font-semibold text-ink-primary">
+                <span className="font-semibold text-ink">
                   {formatCurrency(lastOutcome.usage.estimatedUsd, 4)} (
                   {lastOutcome.usage.costMicroUsd.toLocaleString()} µUSD)
                 </span>
@@ -1208,12 +1212,12 @@ export function SimulatorPage({
 
           {/* Collapsible X-AGY Response Headers */}
           {showHeaders && normalizedHeaders.length > 0 ? (
-            <div className="border-b border-border bg-surface-subtle/50 px-4 py-3 font-mono-tabular text-[11px]">
+            <div className="border-b border-line bg-well/45 px-4 py-3 font-mono-tabular text-[11px]">
               <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                 {normalizedHeaders.map(([k, v]) => (
                   <div key={k} className="flex items-baseline gap-2 truncate">
-                    <span className="font-semibold text-ink-secondary">{k}:</span>
-                    <span className="truncate text-ink-primary">{v}</span>
+                    <span className="font-semibold text-mid">{k}:</span>
+                    <span className="truncate text-ink">{v}</span>
                   </div>
                 ))}
               </div>
@@ -1223,24 +1227,24 @@ export function SimulatorPage({
           {/* Response Output Body */}
           <div
             data-testid="sim-stream-output"
-            className="min-h-[220px] max-h-[360px] overflow-y-auto bg-paper p-4 font-mono-tabular text-xs leading-relaxed text-ink-primary whitespace-pre-wrap"
+            className="min-h-[220px] max-h-[360px] overflow-y-auto bg-paper p-4 font-mono-tabular text-xs leading-relaxed text-ink whitespace-pre-wrap"
           >
             {running && isLiveGateway && !liveStreamText ? (
-              <span className="inline-flex items-center gap-2 text-ink-secondary">
-                <RefreshCw className="h-3.5 w-3.5 animate-spin text-accent" />
+              <span className="inline-flex items-center gap-2 text-mid">
+                <RefreshCw className="h-3.5 w-3.5 animate-spin text-plot" aria-hidden="true" />
                 Sending live inference request through LiteLLM Enterprise Gateway → Vertex AI…
               </span>
             ) : liveStreamText ? (
               <>
                 {liveStreamText}
                 {running && !isLiveGateway ? (
-                  <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-accent align-middle" />
+                  <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-plot align-middle" />
                 ) : null}
               </>
             ) : lastOutcome?.errorMessage ? (
               <span className="text-status-blocked">{lastOutcome.errorMessage}</span>
             ) : (
-              <span className="text-ink-muted">
+              <span className="text-muted">
                 {isLiveGateway
                   ? 'Select an engineer and Gemini 4 / Model Garden endpoint on the left, then click "Send Live LLM Request" to execute real inference through the LiteLLM Enterprise Gateway, Redis 5-scope budgets, and Google Cloud Model Armor.'
                   : 'Select an engineer and model on the left, then click "Send Live Request" or "Simulate Burst ×3" to execute local Server-Sent Events traffic through the atomic 5-scope budget engine.'}
@@ -1254,7 +1258,7 @@ export function SimulatorPage({
               <p className="font-semibold text-status-alert">
                 Redacted Prompt Stored in CMEK SOC Audit Plane
               </p>
-              <p className="mt-1 font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary">
+              <p className="mt-1 font-mono-tabular text-[11.5px] leading-relaxed text-ink">
                 {lastOutcome.redactedPrompt}
               </p>
             </div>
@@ -1262,20 +1266,21 @@ export function SimulatorPage({
         </section>
 
         {/* Session Run History */}
-        <section className="ledger-surface overflow-hidden">
-          <div className="flex items-center justify-between border-b border-border px-4 py-3">
-            <h2 className="text-[13.5px] font-semibold text-ink-primary">
+        <section className="preline-card overflow-hidden bg-card">
+          <div className="flex items-center justify-between border-b border-line px-4 py-3">
+            <h2 className="text-[13.5px] font-semibold text-ink">
               Live Session Execution Ledger
             </h2>
-            <span className="font-mono-tabular text-[11px] text-ink-muted">
+            <span className="rounded-full bg-well px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-muted">
               {pluralize(history.length, 'request')}
             </span>
           </div>
           {history.length === 0 ? (
-            <p className="px-4 py-6 text-center text-xs text-ink-muted">
-              Executed gateway requests in this session appear here with served model, real cost,
-              and OTel trace links.
-            </p>
+            <PrelineEmptyState
+              title="No requests executed in this session"
+              description="Executed gateway requests appear here with served model, real settled cost, latency, and OTel trace waterfall links."
+              className="py-7"
+            />
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full border-collapse text-left text-xs">
@@ -1289,13 +1294,13 @@ export function SimulatorPage({
                     <th className="ledger-th text-right">Trace</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-border">
+                <tbody className="divide-y divide-line">
                   {history.map((item) => (
-                    <tr key={item.id} className="hover:bg-surface-hover">
-                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
+                    <tr key={item.id} className="transition-colors hover:bg-surface-hover">
+                      <td className="whitespace-nowrap px-3.5 py-2.5 font-mono-tabular text-[11px] text-muted">
                         {item.timestamp}
                       </td>
-                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11.5px] text-ink-primary whitespace-nowrap">
+                      <td className="whitespace-nowrap px-3.5 py-2.5 font-mono-tabular text-[11.5px] text-ink">
                         {item.outcome.wasDowngraded ? (
                           <span>
                             {item.outcome.requestedModel}{' '}
@@ -1306,34 +1311,35 @@ export function SimulatorPage({
                           item.outcome.servedModel
                         )}
                       </td>
-                      <td className="px-3.5 py-2.5 whitespace-nowrap">
+                      <td className="whitespace-nowrap px-3.5 py-2.5">
                         <BudgetDecisionTag
                           decision={item.outcome.budgetAction}
                           httpStatus={item.outcome.httpStatus}
                         />
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
+                      <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono-tabular text-mid">
                         {formatLatency(item.outcome.latencyMs)}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right font-mono-tabular text-ink-primary whitespace-nowrap">
+                      <td className="whitespace-nowrap px-3.5 py-2.5 text-right font-mono-tabular text-ink">
                         {formatCurrency(item.outcome.usage.estimatedUsd, 4)}
                       </td>
-                      <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
+                      <td className="whitespace-nowrap px-3.5 py-2.5 text-right">
                         {item.outcome.traceId ? (
                           <button
                             type="button"
+                            aria-label={`Inspect OTel trace waterfall for ${item.outcome.servedModel}`}
                             onClick={() =>
                               setTraceDrawer({
                                 traceId: item.outcome.traceId,
                                 spans: item.outcome.spans,
                               })
                             }
-                            className="font-mono-tabular text-[11px] font-medium text-accent hover:underline"
+                            className="font-mono-tabular text-[11px] font-medium text-plot hover:underline"
                           >
                             Waterfall
                           </button>
                         ) : (
-                          <span className="text-ink-muted">—</span>
+                          <span className="text-muted">—</span>
                         )}
                       </td>
                     </tr>

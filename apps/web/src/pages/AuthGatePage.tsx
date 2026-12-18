@@ -26,6 +26,7 @@ import {
   registerUser,
 } from '../api/client';
 import { StatusTag } from '../components/StatusTag';
+import { ThemeSegmentedToggle } from '../components/ThemeProvider';
 import { AntigravityLogo } from '../components/icons/BrandIcons';
 import {
   PortalLocaleToggle,
@@ -349,20 +350,20 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
   return (
     <div
       data-testid="auth-gate-page"
-      className="flex min-h-screen flex-col justify-between bg-canvas text-ink-primary"
+      className="flex min-h-screen flex-col justify-between bg-canvas text-ink"
     >
-      {/* Top Minimal Editorial Masthead */}
-      <header className="border-b border-border bg-surface/85">
+      {/* Top Minimal Preline Masthead */}
+      <header className="border-b border-line bg-card/90 backdrop-blur-xs">
         <div className="mx-auto flex h-14 max-w-[960px] items-center justify-between gap-3 px-5 lg:px-8">
           <div className="flex items-center gap-2.5">
             <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-line bg-card shadow-2xs">
               <AntigravityLogo size={20} />
             </span>
             <div className="leading-tight">
-              <span className="block text-[13.5px] font-semibold tracking-tight text-ink-primary">
+              <span className="block text-[13.5px] font-semibold tracking-tight text-ink">
                 Antigravity
               </span>
-              <span className="block text-[10.5px] font-medium text-ink-muted">
+              <span className="block text-[10.5px] font-medium text-muted">
                 {t.brandSubtitle}
               </span>
             </div>
@@ -370,6 +371,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
 
           <div className="flex items-center gap-2">
             <StatusTag label={headerBadgeLabel} tone="cobalt" mono />
+            <ThemeSegmentedToggle size="sm" />
             <PortalLocaleToggle locale={locale} onChange={setLocale} />
           </div>
         </div>
@@ -431,19 +433,19 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
         {isDay0Setup ? (
           <section
             data-testid="auth-state-day0"
-            className="ledger-surface overflow-hidden"
+            className="preline-card overflow-hidden"
           >
-            <div className="border-b border-border bg-surface-subtle/60 px-6 py-5">
+            <div className="border-b border-line bg-paper/70 px-6 py-5">
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-blue-5 uppercase">
-                  <Clock className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-plot uppercase">
+                  <Clock className="h-3.5 w-3.5" strokeWidth={1.75} aria-hidden="true" />
                   {t.badgeInitialSetup}
                 </span>
               </div>
-              <h1 className="mt-2.5 text-[19px] font-semibold tracking-tight text-ink-primary">
+              <h1 className="mt-2.5 text-[19px] font-semibold tracking-tight text-ink">
                 {t.day0Title}
               </h1>
-              <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+              <p className="mt-1.5 text-xs leading-relaxed text-mid">
                 {t.day0Subtitle}
               </p>
             </div>
@@ -540,10 +542,10 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                       id="btn-auth-login"
                       data-testid="btn-auth-login"
                       disabled={submitting}
-                      className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
+                      className="ledger-btn-primary w-full py-2.5 text-[13px] font-semibold"
                     >
                       {submitting ? t.day0SubmitBusy : t.day0SubmitIdle}
-                      <ArrowRight className="h-3.5 w-3.5" />
+                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
                   </form>
                 </div>
@@ -558,12 +560,12 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
         {isEnterpriseSsoState ? (
           <section
             data-testid="auth-state-sso"
-            className="ledger-surface overflow-hidden"
+            className="preline-card overflow-hidden"
           >
-            <div className="border-b border-border bg-surface-subtle/60 px-6 py-5">
+            <div className="border-b border-line bg-paper/70 px-6 py-5">
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-blue-5 uppercase">
-                  <ShieldCheck className="h-3.5 w-3.5" />
+                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-plot uppercase">
+                  <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
                   {t.ssoTag}
                 </span>
                 <StatusTag
@@ -575,10 +577,10 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                   tone="healthy"
                 />
               </div>
-              <h1 className="mt-2.5 text-[20px] font-semibold tracking-tight text-ink-primary">
+              <h1 className="mt-2.5 text-[20px] font-semibold tracking-tight text-ink">
                 {t.ssoTitle}
               </h1>
-              <p className="mt-1 text-xs leading-relaxed text-ink-secondary">{t.ssoSubtitle}</p>
+              <p className="mt-1 text-xs leading-relaxed text-mid">{t.ssoSubtitle}</p>
             </div>
 
             <div className="space-y-5 p-6">
@@ -605,7 +607,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                         data-testid={`btn-oidc-sso-source-${src.sourceId}`}
                         className={
                           isPrimaryBtn
-                            ? 'flex w-full items-center justify-between gap-3 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5'
+                            ? 'flex w-full items-center justify-between gap-3 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:border-accent-hover hover:bg-accent-hover'
                             : 'flex w-full items-center justify-between gap-3 rounded-lg border border-line bg-card px-4 py-2.5 text-[13px] font-semibold text-ink transition-colors hover:border-plot hover:bg-paper'
                         }
                       >
@@ -646,11 +648,11 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                   href={oidcLoginUrl}
                   id="btn-oidc-sso-login"
                   data-testid="btn-oidc-sso-login"
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-3 text-[13.5px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5"
+                  className="ledger-btn-primary w-full py-3 text-[13.5px] font-semibold"
                 >
-                  <Lock className="h-4 w-4" />
+                  <Lock className="h-4 w-4" aria-hidden="true" />
                   {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
-                  <ArrowRight className="h-4 w-4" />
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </a>
               )}
 
@@ -770,14 +772,14 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
         {isStandaloneLocalState ? (
           <section
             data-testid="auth-state-local"
-            className="ledger-surface overflow-hidden"
+            className="preline-card overflow-hidden"
           >
             {canShowSelfRegistration ? (
-              <div className="border-b border-border bg-surface-subtle/60 p-3">
+              <div className="border-b border-line bg-paper/70 p-3">
                 <div
                   role="tablist"
                   aria-label="Authentication mode"
-                  className="grid grid-cols-2 rounded-lg border border-border bg-canvas p-0.5"
+                  className="grid grid-cols-2 rounded-lg border border-line bg-well p-0.5"
                 >
                   <button
                     type="button"
@@ -788,8 +790,8 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     onClick={() => switchTab('login')}
                     className={`rounded-md px-3 py-2 text-xs font-semibold transition-colors ${
                       tab === 'login'
-                        ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)] ring-1 ring-border'
-                        : 'text-ink-secondary hover:text-ink-primary'
+                        ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                        : 'text-mid hover:text-ink'
                     }`}
                   >
                     {t.tabSignIn}
@@ -803,8 +805,8 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     onClick={() => switchTab('register')}
                     className={`rounded-md px-3 py-2 text-xs font-semibold transition-colors ${
                       tab === 'register'
-                        ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)] ring-1 ring-border'
-                        : 'text-ink-secondary hover:text-ink-primary'
+                        ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                        : 'text-mid hover:text-ink'
                     }`}
                   >
                     {t.tabRegister}
@@ -891,14 +893,14 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     id="btn-auth-login"
                     data-testid="btn-auth-login"
                     disabled={submitting}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
+                    className="ledger-btn-primary w-full py-2.5 text-[13px] font-semibold"
                   >
                     {submitting ? t.signInBusy : t.signInIdle}
-                    <ArrowRight className="h-3.5 w-3.5" />
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
 
                   {isExternalIdp(capabilities.activeIdpProvider) && capabilities.oidcSsoReady ? (
-                    <div className="space-y-2 border-t border-border pt-4">
+                    <div className="space-y-2 border-t border-line pt-4">
                       {hasMultiOidcSources ? (
                         enabledOidcSources.map((src) => (
                           <a
@@ -907,7 +909,7 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                             data-testid={`btn-oidc-sso-source-${src.sourceId}`}
                             className="ledger-btn-secondary w-full justify-center py-2 text-xs"
                           >
-                            <Lock className="h-3.5 w-3.5 text-blue-5" />
+                            <Lock className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
                             {t.ssoButtonPrefix} {src.name}
                           </a>
                         ))
@@ -917,21 +919,21 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                           data-testid="btn-oidc-sso-login"
                           className="ledger-btn-secondary w-full justify-center py-2 text-xs"
                         >
-                          <Lock className="h-3.5 w-3.5 text-blue-5" />
+                          <Lock className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
                           {t.ssoButtonPrefix} {capabilities.oidcProviderLabel}
                         </a>
                       )}
                     </div>
                   ) : null}
 
-                  <div className="border-t border-border pt-4 text-center text-xs text-ink-muted">
+                  <div className="border-t border-line pt-4 text-center text-xs text-muted">
                     {canShowSelfRegistration ? (
                       <>
                         {t.needAccessPrompt}{' '}
                         <button
                           type="button"
                           onClick={() => switchTab('register')}
-                          className="font-semibold text-blue-5 hover:underline"
+                          className="font-semibold text-plot hover:underline"
                         >
                           {t.createAccountLink}
                         </button>
@@ -1115,18 +1117,18 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
                     id="btn-auth-register"
                     data-testid="btn-auth-register"
                     disabled={submitting || loadingTeams || teams.length === 0}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-plot bg-plot px-4 py-2.5 text-[13px] font-semibold text-white transition-colors hover:border-blue-5 hover:bg-blue-5 disabled:cursor-not-allowed disabled:opacity-55"
+                    className="ledger-btn-primary w-full py-2.5 text-[13px] font-semibold"
                   >
-                    <UserPlus className="h-3.5 w-3.5" />
+                    <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
                     {submitting ? t.registerSubmitBusy : t.registerSubmitIdle}
                   </button>
 
-                  <div className="border-t border-border pt-4 text-center text-xs text-ink-muted">
+                  <div className="border-t border-line pt-4 text-center text-xs text-muted">
                     {t.alreadyHaveAccount}{' '}
                     <button
                       type="button"
                       onClick={() => switchTab('login')}
-                      className="font-semibold text-blue-5 hover:underline"
+                      className="font-semibold text-plot hover:underline"
                     >
                       {t.signInInsteadLink}
                     </button>
@@ -1138,9 +1140,9 @@ export function AuthGatePage({ capabilities, onAuthenticated }: AuthGatePageProp
         ) : null}
       </main>
 
-      {/* Subtle Editorial Footer */}
-      <footer className="border-t border-border bg-surface/50 py-3.5">
-        <div className="mx-auto flex max-w-[960px] flex-wrap items-center justify-between gap-2 px-5 text-[11.5px] text-ink-muted lg:px-8">
+      {/* Subtle Preline Footer */}
+      <footer className="border-t border-line bg-card/70 py-3.5">
+        <div className="mx-auto flex max-w-[960px] flex-wrap items-center justify-between gap-2 px-5 text-[11.5px] text-muted lg:px-8">
           <span>{t.footerSecurity}</span>
           {!isDay0Setup ? (
             <span className="font-mono-tabular">

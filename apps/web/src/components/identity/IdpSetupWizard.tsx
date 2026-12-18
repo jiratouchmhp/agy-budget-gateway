@@ -1074,13 +1074,13 @@ export function IdpSetupWizard({
       aria-modal="true"
       aria-label={mode === 'edit' ? 'Configure Identity Provider' : 'Connect Identity Provider'}
       data-testid="idp-setup-wizard-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/35 p-3 sm:p-5 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-3 backdrop-blur-[2px] sm:p-5 dark:bg-black/70"
       onClick={() => {
         if (!applying) onClose();
       }}
     >
       <div
-        className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-line bg-card shadow-xl"
+        className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-floating)]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Modal Header */}
@@ -1120,7 +1120,7 @@ export function IdpSetupWizard({
         {/* 5-Step Indicator Bar */}
         <nav
           aria-label="IdP setup wizard steps"
-          className="grid grid-cols-2 gap-1.5 border-b border-line bg-paper px-6 py-3 sm:grid-cols-5"
+          className="grid grid-cols-2 gap-1.5 border-b border-line bg-paper/80 px-6 py-3 sm:grid-cols-5"
         >
           {WIZARD_STEPS.map((item) => {
             const isCurrent = step === item.step;
@@ -1148,12 +1148,12 @@ export function IdpSetupWizard({
                     setStep(item.step);
                   }
                 }}
-                className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors ${
+                className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
                   isCurrent
-                    ? 'border-plot bg-card font-semibold text-ink shadow-2xs'
+                    ? 'border-plot bg-card font-semibold text-ink shadow-2xs ring-1 ring-plot/20'
                     : isComplete
                       ? 'border-status-healthy-border bg-positive-soft/45 font-medium text-ink hover:bg-positive-soft/75'
-                      : 'border-line bg-card/60 text-muted disabled:cursor-not-allowed disabled:opacity-65'
+                      : 'border-line bg-card/70 text-muted disabled:cursor-not-allowed disabled:opacity-65'
                 }`}
               >
                 <span
@@ -2068,8 +2068,15 @@ export function IdpSetupWizard({
                           className="grid grid-cols-1 gap-2 rounded-lg border border-line bg-card p-3 sm:grid-cols-12 sm:items-end"
                         >
                           <div className="sm:col-span-3">
-                            <label className="ledger-label">Group ID / Email</label>
+                            <label
+                              htmlFor={`wizard-map-group-id-${row.localId}`}
+                              className="ledger-label"
+                            >
+                              Group ID / Email
+                            </label>
                             <input
+                              id={`wizard-map-group-id-${row.localId}`}
+                              aria-label="Staged group ID or email"
                               type="text"
                               disabled={Boolean(row.existingMappingId)}
                               placeholder="ai-eng@company.com"
@@ -2081,8 +2088,15 @@ export function IdpSetupWizard({
                             />
                           </div>
                           <div className="sm:col-span-3">
-                            <label className="ledger-label">Display Label</label>
+                            <label
+                              htmlFor={`wizard-map-group-name-${row.localId}`}
+                              className="ledger-label"
+                            >
+                              Display Label
+                            </label>
                             <input
+                              id={`wizard-map-group-name-${row.localId}`}
+                              aria-label="Staged group display label"
                               type="text"
                               placeholder="Engineering Platform"
                               value={row.idpGroupName}
@@ -2093,8 +2107,15 @@ export function IdpSetupWizard({
                             />
                           </div>
                           <div className="sm:col-span-3">
-                            <label className="ledger-label">Target Team</label>
+                            <label
+                              htmlFor={`wizard-map-team-${row.localId}`}
+                              className="ledger-label"
+                            >
+                              Target Team
+                            </label>
                             <select
+                              id={`wizard-map-team-${row.localId}`}
+                              aria-label="Staged mapping target team"
                               value={row.teamId}
                               onChange={(e) =>
                                 updateStagedMapping(row.localId, { teamId: e.target.value })
@@ -2109,8 +2130,15 @@ export function IdpSetupWizard({
                             </select>
                           </div>
                           <div className="sm:col-span-2">
-                            <label className="ledger-label">Role</label>
+                            <label
+                              htmlFor={`wizard-map-role-${row.localId}`}
+                              className="ledger-label"
+                            >
+                              Role
+                            </label>
                             <select
+                              id={`wizard-map-role-${row.localId}`}
+                              aria-label="Staged mapping role"
                               value={row.assignedRole}
                               onChange={(e) =>
                                 updateStagedMapping(row.localId, {

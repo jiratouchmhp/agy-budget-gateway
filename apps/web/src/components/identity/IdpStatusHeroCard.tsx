@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { StatusTag } from '../StatusTag';
+import { PrelineEmptyState } from '../preline/PrelinePrimitives';
 import {
   formatAuthModeLabel,
   formatDateTime,
@@ -302,9 +303,9 @@ export function IdpStatusHeroCard({
   return (
     <section
       data-testid="idp-status-hero-card"
-      className="ledger-surface overflow-hidden bg-card"
+      className="overflow-hidden rounded-xl border border-line bg-card shadow-2xs"
     >
-      {/* 1. Header Bar */}
+      {/* 1. Preline Admin Connected Integration Header Bar */}
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-line px-5 py-4">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -315,7 +316,7 @@ export function IdpStatusHeroCard({
               />
               <StatusTag label={overallBadge.label} tone={overallBadge.tone} />
             </span>
-            <h2 className="text-[15.5px] font-semibold tracking-tight text-ink">
+            <h2 className="text-[15px] font-semibold tracking-tight text-ink">
               {formattedHeadline}
             </h2>
           </div>
@@ -358,11 +359,11 @@ export function IdpStatusHeroCard({
         </div>
       </div>
 
-      {/* 2. 4-Column Calm KPI Strip */}
-      <div className="grid grid-cols-1 divide-y divide-line border-b border-line bg-paper/55 sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
+      {/* 2. 4-Column Preline Admin Connected Profile KPI Strip */}
+      <div className="grid grid-cols-1 divide-y divide-line border-b border-line bg-paper/70 sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
         {/* KPI 1: Sign-In & Auth */}
         <div className="px-5 py-3.5">
-          <p className="text-[11px] font-medium uppercase tracking-wide text-muted">
+          <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
             Sign-In &amp; Auth
           </p>
           <p className="mt-1 text-[13.5px] font-semibold text-ink">
@@ -374,12 +375,12 @@ export function IdpStatusHeroCard({
           >
             {status.adminSsoVerified ? (
               <>
-                <CheckCircle2 className="h-3 w-3 shrink-0 text-positive" strokeWidth={2} />
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-positive" strokeWidth={2} />
                 <span>Admin SSO Verified</span>
               </>
             ) : isIapEnforced ? (
               <>
-                <CheckCircle2 className="h-3 w-3 shrink-0 text-positive" strokeWidth={2} />
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-positive" strokeWidth={2} />
                 <span>IAP-Enforced</span>
               </>
             ) : isPendingOidcVerification ? (
@@ -392,7 +393,7 @@ export function IdpStatusHeroCard({
 
         {/* KPI 2: Directory Sync */}
         <div className="border-t border-line px-5 py-3.5 sm:border-t-0 sm:border-l lg:border-l-0">
-          <p className="text-[11px] font-medium uppercase tracking-wide text-muted">
+          <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
             Directory Sync
           </p>
           <p className="mt-1 text-[13.5px] font-semibold text-ink">
@@ -408,7 +409,7 @@ export function IdpStatusHeroCard({
 
         {/* KPI 3: Group Rules */}
         <div className="border-t border-line px-5 py-3.5 lg:border-t-0">
-          <p className="text-[11px] font-medium uppercase tracking-wide text-muted">
+          <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
             Group Rules
           </p>
           <p className="mt-1 font-mono-tabular text-[13.5px] font-semibold text-ink">
@@ -421,7 +422,7 @@ export function IdpStatusHeroCard({
 
         {/* KPI 4: Managed Users */}
         <div className="border-t border-line px-5 py-3.5 sm:border-l lg:border-t-0 lg:border-l-0">
-          <p className="text-[11px] font-medium uppercase tracking-wide text-muted">
+          <p className="text-[11px] font-medium uppercase tracking-wider text-muted">
             Managed Users
           </p>
           <div className="mt-1 flex flex-wrap items-center gap-2">
@@ -449,7 +450,7 @@ export function IdpStatusHeroCard({
       {needsAttention ? (
         <div
           data-testid="idp-hero-action-strip"
-          className="flex flex-wrap items-center justify-between gap-3 border-b border-status-alert-border bg-status-alert-bg/45 px-5 py-3"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-status-alert-border bg-status-alert-bg/50 px-5 py-3"
         >
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
             <AlertTriangle
@@ -473,16 +474,15 @@ export function IdpStatusHeroCard({
         </div>
       ) : null}
 
-      {/* 4. Connected Identity Providers List (Read-Only Rows — Zero Raw Form Wall) */}
+      {/* 4. Connected Identity Providers List (Preline Admin account-integrations rows) */}
       <div className="divide-y divide-line" data-testid="idp-sources-list">
         {sortedSources.length === 0 ? (
-          <div className="px-5 py-8 text-center">
-            <p className="text-xs font-medium text-ink">No identity provider sources registered</p>
-            <p className="mt-1 text-xs text-muted">
-              Connect Google Cloud Identity, Microsoft Entra ID, Generic OIDC, or Standalone Local
-              using the guided setup wizard.
-            </p>
-          </div>
+          <PrelineEmptyState
+            title="No identity provider sources registered"
+            description="Connect Google Cloud Identity, Microsoft Entra ID, Generic OIDC, or Standalone Local using the guided setup wizard."
+            actionLabel={canManageIdentity ? 'Set Up IdP' : undefined}
+            onAction={canManageIdentity ? handlePrimarySetupClick : undefined}
+          />
         ) : (
           sortedSources.map((source) => {
             const item = statusBySourceId.get(source.sourceId);
@@ -526,11 +526,11 @@ export function IdpStatusHeroCard({
               <div
                 key={source.sourceId}
                 data-testid={`idp-source-row-${source.sourceId}`}
-                className="flex flex-col gap-3 px-5 py-4 transition-colors hover:bg-surface-hover/50 lg:flex-row lg:items-center lg:justify-between"
+                className="flex flex-col gap-3 px-5 py-4 transition-colors hover:bg-surface-hover/65 lg:flex-row lg:items-center lg:justify-between"
               >
                 {/* Left: Provider identity, status, tenant/domain, copyable target & timestamps */}
-                <div className="flex min-w-0 flex-1 items-start gap-3">
-                  <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-line bg-paper">
+                <div className="flex min-w-0 flex-1 items-start gap-3.5">
+                  <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-line bg-well/70">
                     {renderProviderIcon(source.provider)}
                   </span>
 
@@ -566,7 +566,7 @@ export function IdpStatusHeroCard({
                           {source.allowedDomains.slice(0, 3).map((dom) => (
                             <span
                               key={dom}
-                              className="rounded border border-line bg-paper px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-mid"
+                              className="rounded-md border border-line bg-well/70 px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-mid"
                             >
                               @{dom}
                             </span>
@@ -585,7 +585,7 @@ export function IdpStatusHeroCard({
                           data-testid={`copy-target-${source.sourceId}`}
                           onClick={() => handleCopy(copyTarget.key, copyTarget.value)}
                           title={`Copy ${copyTarget.label}: ${copyTarget.value}`}
-                          className="inline-flex max-w-[290px] items-center gap-1 rounded-md border border-line bg-paper px-2 py-0.5 font-mono-tabular text-[10.5px] text-mid transition-colors hover:border-plot hover:text-plot"
+                          className="inline-flex max-w-[290px] items-center gap-1 rounded-md border border-line bg-well/60 px-2 py-0.5 font-mono-tabular text-[10.5px] text-mid transition-colors hover:border-plot hover:bg-card hover:text-plot"
                         >
                           {copiedKey === copyTarget.key ? (
                             <Check className="h-3 w-3 shrink-0 text-positive" strokeWidth={2} />
@@ -609,15 +609,15 @@ export function IdpStatusHeroCard({
                           ? ` (${formatRelativeTime(source.lastLiveTestAt)})`
                           : ''}
                       </span>
-                      <span className="text-line">·</span>
+                      <span className="text-line-strong">·</span>
                       <span title={formatDateTime(source.lastSyncAt)}>
                         Last sync: {formatRelativeTime(source.lastSyncAt)}
                       </span>
                       {item ? (
                         <>
-                          <span className="text-line">·</span>
+                          <span className="text-line-strong">·</span>
                           <span>{pluralize(item.mappedGroupsCount, 'rule')}</span>
-                          <span className="text-line">·</span>
+                          <span className="text-line-strong">·</span>
                           <span>{item.linkedUsersCount} linked</span>
                         </>
                       ) : null}
@@ -693,14 +693,14 @@ export function IdpStatusHeroCard({
                               setConfirmRemoveId(null);
                               onDeleteSource(source);
                             }}
-                            className="rounded-md bg-status-blocked px-2.5 py-1.5 text-[11px] font-semibold text-white hover:opacity-90"
+                            className="rounded-lg bg-red-600 px-2.5 py-1.5 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 dark:bg-red-600 dark:hover:bg-red-500"
                           >
                             Remove
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmRemoveId(null)}
-                            className="rounded-md border border-line bg-card px-2 py-1.5 text-[11px] text-mid hover:bg-well"
+                            className="rounded-lg border border-line bg-card px-2 py-1.5 text-[11px] text-mid hover:bg-well"
                           >
                             Cancel
                           </button>

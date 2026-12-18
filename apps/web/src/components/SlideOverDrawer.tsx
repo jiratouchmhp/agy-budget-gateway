@@ -5,7 +5,7 @@ import { X } from 'lucide-react';
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-interface SlideOverDrawerProps {
+export interface SlideOverDrawerProps {
   open: boolean;
   onClose: () => void;
   title: string;
@@ -85,7 +85,7 @@ export function SlideOverDrawer({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.16 }}
             onClick={onClose}
-            className="fixed inset-0 bg-ink/25 backdrop-blur-[1px]"
+            className="fixed inset-0 bg-slate-950/30 backdrop-blur-[2px] dark:bg-black/60"
           />
           <motion.aside
             ref={panelRef}
@@ -94,13 +94,13 @@ export function SlideOverDrawer({
             animate={{ x: 0 }}
             exit={{ x: '100%' }}
             transition={{ type: 'spring', stiffness: 420, damping: 38, mass: 0.9 }}
-            className={`relative z-10 flex h-full w-full ${widthClass} flex-col bg-surface shadow-[var(--shadow-drawer)] focus:outline-none`}
+            className={`relative z-10 flex h-full w-full ${widthClass} flex-col border-l border-line bg-card shadow-[var(--shadow-drawer)] focus:outline-none`}
           >
-            <header className="flex items-start justify-between gap-4 border-b border-border px-6 py-4">
+            <header className="flex items-start justify-between gap-4 border-b border-line px-6 py-4">
               <div className="min-w-0">
-                <h2 className="truncate text-[16px] font-semibold text-ink-primary">{title}</h2>
+                <h2 className="truncate text-[16px] font-semibold text-ink">{title}</h2>
                 {subtitle ? (
-                  <p className="mt-0.5 text-xs text-ink-secondary">{subtitle}</p>
+                  <p className="mt-0.5 text-xs text-muted">{subtitle}</p>
                 ) : null}
               </div>
               <button
@@ -108,7 +108,7 @@ export function SlideOverDrawer({
                 id={testId ? `${testId}-close` : undefined}
                 onClick={onClose}
                 aria-label="Close drawer"
-                className="rounded-md p-1.5 text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
               >
                 <X className="h-4 w-4" strokeWidth={1.75} />
               </button>
@@ -117,7 +117,7 @@ export function SlideOverDrawer({
             <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
 
             {footer ? (
-              <footer className="flex items-center justify-end gap-2.5 border-t border-border bg-surface-subtle/60 px-6 py-3.5">
+              <footer className="flex items-center justify-end gap-2.5 border-t border-line bg-paper/60 px-6 py-3.5">
                 {footer}
               </footer>
             ) : null}

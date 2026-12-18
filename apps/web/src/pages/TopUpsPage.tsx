@@ -6,7 +6,24 @@ import type {
   TopUpScopeType,
   UserRole,
 } from '@agy/shared';
-import { Check, Clock, Lock, Plus, RefreshCw, X, Zap } from 'lucide-react';
+import {
+  Building2,
+  Calendar,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  DollarSign,
+  Layers,
+  Lock,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  User,
+  Users,
+  X,
+  Zap,
+} from 'lucide-react';
 import {
   applyEmergencyTopUp,
   createTopUp,
@@ -15,16 +32,21 @@ import {
   getTopUpsPage,
 } from '../api/client';
 import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
-import { BudgetBar } from '../components/BudgetBar';
-import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
-import { PaginationBar } from '../components/PaginationBar';
+import { ErrorBanner, LoadingLedger } from '../components/PageState';
+import {
+  PrelineEmptyState,
+  PropertyGridRow,
+  SegmentedMicroMeter,
+} from '../components/preline/PrelinePrimitives';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
-import { TopUpStatusTag } from '../components/StatusTag';
+import { StatusTag, TopUpStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
+import { cn } from '../utils/cn';
 import {
   formatCurrency,
   formatDateTime,
   formatScopeLabel,
+  formatSpendPrecise,
 } from '../utils/format';
 
 type TabFilter = 'pending' | 'approved' | 'rejected' | 'expired' | 'all';
@@ -48,6 +70,18 @@ function formatPendingAge(createdAtIso: string): { label: string; isStale: boole
   if (diffHrs < 24) return { label: `Pending ${diffHrs}h`, isStale: diffHrs >= 12 };
   const diffDays = Math.floor(diffHrs / 24);
   return { label: `Pending ${diffDays}d`, isStale: true };
+}
+
+function scopeIcon(scopeType: TopUpScopeType) {
+  switch (scopeType) {
+    case 'bu':
+      return <Building2 className="size-4" strokeWidth={1.75} />;
+    case 'team':
+      return <Users className="size-4" strokeWidth={1.75} />;
+    case 'user':
+    default:
+      return <User className="size-4" strokeWidth={1.75} />;
+  }
 }
 
 export function TopUpsPage({
@@ -263,51 +297,65 @@ export function TopUpsPage({
     { id: 'all', label: 'All History' },
   ];
 
+  const rangeFrom = total === 0 ? 0 : (page - 1) * pageSize + 1;
+  const rangeTo = Math.min(page * pageSize, total);
+
   return (
-    <div className="space-y-5" data-testid="topups-page">
-      {/* Header Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="space-y-4" data-testid="topups-page">
+      {/* Preline CRM Underline Status Tabs + Action Toolbar */}
+      <div className="preline-card flex flex-wrap items-center justify-between gap-3 px-5">
         <div
           role="tablist"
           aria-label="Top-up status tabs"
-          className="inline-flex rounded-lg border border-border bg-surface-subtle p-0.5"
+          className="flex max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap no-scrollbar"
         >
-          {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              id={`topups-tab-${tab.id}`}
-              data-testid={`topups-tab-${tab.id}`}
-              role="tab"
-              aria-selected={activeTab === tab.id}
-              onClick={() => {
-                setActiveTab(tab.id);
-                setPage(1);
-              }}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                activeTab === tab.id
-                  ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                  : 'text-ink-secondary hover:text-ink-primary'
-              }`}
-            >
-              {tab.label}
-              {tab.badge !== undefined ? (
-                <span className="ml-1.5 font-mono-tabular text-[11px] text-ink-muted">
-                  {tab.badge}
-                </span>
-              ) : null}
-            </button>
-          ))}
+          {tabs.map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                id={`topups-tab-${tab.id}`}
+                data-testid={`topups-tab-${tab.id}`}
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => {
+                  setActiveTab(tab.id);
+                  setPage(1);
+                }}
+                className={cn(
+                  'relative -mb-px inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 px-3 py-3 text-[13px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                  isActive
+                    ? 'border-plot text-plot'
+                    : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
+                )}
+              >
+                <span>{tab.label}</span>
+                {tab.badge !== undefined ? (
+                  <span
+                    className={cn(
+                      'inline-flex min-w-5 items-center justify-center rounded-full px-1.5 py-0.5 font-mono-tabular text-[11px] leading-none font-semibold',
+                      tab.badge > 0
+                        ? 'border border-status-alert-border bg-status-alert-bg text-status-alert'
+                        : 'bg-well text-mid',
+                    )}
+                  >
+                    {tab.badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 py-2.5">
           <button
             type="button"
             id="topups-refresh-btn"
             onClick={() => void loadData(true)}
-            className="ledger-btn-secondary"
+            className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw className="size-3.5" strokeWidth={1.75} />
             Refresh
           </button>
           <button
@@ -315,9 +363,9 @@ export function TopUpsPage({
             id="btn-new-topup-request"
             data-testid="btn-new-topup-request"
             onClick={() => openDrawer('request')}
-            className="ledger-btn-secondary"
+            className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="size-3.5" strokeWidth={2} />
             New Request
           </button>
           {isAdmin ? (
@@ -326,84 +374,139 @@ export function TopUpsPage({
               id="btn-emergency-topup"
               data-testid="btn-emergency-topup"
               onClick={() => openDrawer('emergency')}
-              className="ledger-btn-primary"
+              className="ledger-btn-primary h-8 px-3 text-[12px]"
             >
-              <Zap className="h-3.5 w-3.5" />
+              <Zap className="size-3.5" strokeWidth={2} />
               Emergency Top-Up
             </button>
           ) : null}
         </div>
       </div>
 
-      {/* Queue Ledger */}
-      <section className="ledger-surface overflow-hidden">
-        {requests.length === 0 ? (
-          <EmptyState
-            title={`No ${activeTab === 'all' ? '' : activeTab} top-up requests`}
-            description="Submit a new quota request or apply an immediate Ops emergency override when a developer or team hits 100%."
+      {/* Queue Cards (Preline CRM Invoices / Tasks Pattern) */}
+      {requests.length === 0 ? (
+        <section className="preline-card">
+          <PrelineEmptyState
+            title={
+              activeTab === 'pending'
+                ? 'No pending top-up approvals'
+                : activeTab === 'all'
+                  ? 'No top-up history yet'
+                  : `No ${activeTab} top-up requests`
+            }
+            description={
+              activeTab === 'pending'
+                ? 'All budget override requests are clear. Submit a new quota request or apply an emergency Ops override if a scope reaches 100%.'
+                : 'No quota top-up tickets match this lifecycle filter.'
+            }
+            actionLabel={isAdmin ? 'Emergency Top-Up' : 'New Request'}
+            onAction={() => openDrawer(isAdmin ? 'emergency' : 'request')}
           />
-        ) : (
-          <>
-          <div className="divide-y divide-border">
-            {requests.map((req) => {
-              const selfRequest = isSelfAuthoredRequest(req);
-              const canDecide = canDecideRequest(req);
-              const pendingAge = req.status === 'pending' ? formatPendingAge(req.createdAt) : null;
-              return (
+        </section>
+      ) : (
+        <div className="space-y-3">
+          {requests.map((req) => {
+            const selfRequest = isSelfAuthoredRequest(req);
+            const canDecide = canDecideRequest(req);
+            const pendingAge = req.status === 'pending' ? formatPendingAge(req.createdAt) : null;
+            const hasScopeMetrics =
+              req.status === 'pending' &&
+              req.scopeEffectiveLimitUsd !== undefined &&
+              req.scopeMonthlySpendUsd !== undefined &&
+              req.scopeUtilizationPct !== undefined;
+            const meterTone =
+              (req.scopeUtilizationPct ?? 0) >= 100
+                ? 'blocked'
+                : (req.scopeUtilizationPct ?? 0) >= 85
+                  ? 'alert'
+                  : 'primary';
+
+            return (
               <article
                 key={req.requestId}
                 data-testid={`topup-row-${req.requestId}`}
-                className="flex flex-col gap-4 p-5 transition-colors hover:bg-surface-hover lg:flex-row lg:items-center lg:justify-between"
+                className="overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-ledger)] transition-colors hover:border-line-strong"
               >
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[14px] font-semibold text-ink-primary">
-                      {req.scopeName}
+                {/* Card Header Band */}
+                <div className="flex flex-wrap items-start justify-between gap-3 px-5 py-4">
+                  <div className="flex min-w-0 items-start gap-3">
+                    <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-line bg-well text-mid">
+                      {scopeIcon(req.scopeType)}
                     </span>
-                    <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-ink-secondary uppercase">
-                      {formatScopeLabel(req.scopeType)}
-                    </span>
-                    <TopUpStatusTag status={req.status} />
-                    {pendingAge ? (
-                      <span
-                        data-testid={`topup-age-${req.requestId}`}
-                        className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium ${
-                          pendingAge.isStale
-                            ? 'bg-status-alert-bg text-status-alert'
-                            : 'bg-well text-mid'
-                        }`}
-                      >
-                        <Clock className="h-3 w-3" />
-                        {pendingAge.label}
-                      </span>
-                    ) : null}
-                    <span className="font-mono-tabular text-xs font-semibold text-accent">
-                      +{formatCurrency(req.requestedUsd, 2)} · {req.durationDays}d
-                    </span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="truncate text-[14.5px] font-semibold text-ink">
+                          {req.scopeName}
+                        </h3>
+                        <span className="rounded-md border border-line bg-paper px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid uppercase">
+                          {formatScopeLabel(req.scopeType)}
+                        </span>
+                        <TopUpStatusTag status={req.status} />
+                        {pendingAge ? (
+                          <span
+                            data-testid={`topup-age-${req.requestId}`}
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-tabular text-[10.5px] font-medium',
+                              pendingAge.isStale
+                                ? 'border-status-alert-border bg-status-alert-bg text-status-alert'
+                                : 'border-line bg-well text-mid',
+                            )}
+                          >
+                            <Clock className="size-3" strokeWidth={1.75} />
+                            {pendingAge.label}
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="mt-1 text-xs leading-relaxed text-mid">{req.justification}</p>
+                    </div>
                   </div>
 
-                  <p className="text-xs leading-relaxed text-ink-secondary">{req.justification}</p>
+                  <div className="shrink-0 text-left font-mono-tabular sm:text-right">
+                    <p className="text-[16px] leading-5 font-semibold text-plot">
+                      +{formatCurrency(req.requestedUsd, 2)}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-muted">
+                      {req.durationDays}d temporary window
+                    </p>
+                  </div>
+                </div>
 
-                  {req.status === 'pending' &&
-                  req.scopeEffectiveLimitUsd !== undefined &&
-                  req.scopeMonthlySpendUsd !== undefined &&
-                  req.scopeUtilizationPct !== undefined ? (
-                    <div className="max-w-sm rounded-lg border border-border bg-paper px-3 py-2">
-                      <div className="flex items-center justify-between font-mono-tabular text-[11px]">
-                        <span className="text-ink-muted">Current MTD utilization</span>
-                        <span className="font-semibold text-ink-primary">
-                          {formatCurrency(req.scopeMonthlySpendUsd, 2)} /{' '}
-                          {formatCurrency(req.scopeEffectiveLimitUsd, 0)} (
-                          {req.scopeUtilizationPct.toFixed(0)}%)
+                {/* Card Metadata & Scope Impact Band */}
+                <div className="space-y-3 border-t border-line/80 bg-paper/45 px-5 py-3.5">
+                  {hasScopeMetrics ? (
+                    <div className="grid grid-cols-1 items-center gap-3 rounded-lg border border-line bg-card px-3.5 py-2.5 sm:grid-cols-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                          <span className="text-muted">Current MTD utilization</span>
+                          <span className="font-mono-tabular font-semibold text-ink">
+                            {formatSpendPrecise(req.scopeMonthlySpendUsd)} /{' '}
+                            {formatCurrency(req.scopeEffectiveLimitUsd, 0)} (
+                            {(req.scopeUtilizationPct ?? 0).toFixed(0)}%)
+                          </span>
+                        </div>
+                        <SegmentedMicroMeter
+                          valuePct={req.scopeUtilizationPct ?? 0}
+                          segments={5}
+                          tone={meterTone}
+                          className="mt-1.5"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 border-t border-line/70 pt-2 text-[11.5px] sm:justify-end sm:border-t-0 sm:border-l sm:pt-0 sm:pl-3.5">
+                        <span className="text-muted">Post-approval ceiling</span>
+                        <span className="rounded-md border border-accent-border bg-accent-subtle px-2 py-0.5 font-mono-tabular font-semibold text-plot">
+                          {formatCurrency(
+                            (req.scopeEffectiveLimitUsd ?? 0) + req.requestedUsd,
+                            0,
+                          )}
                         </span>
                       </div>
-                      <BudgetBar utilizationPct={req.scopeUtilizationPct} compact className="mt-1.5" />
                     </div>
                   ) : null}
 
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-tabular text-[11px] text-ink-muted">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono-tabular text-[11px] text-muted">
                     <span>
-                      Requested by {req.requesterName} ({req.requesterEmail})
+                      Requested by <strong className="font-medium text-ink">{req.requesterName}</strong> (
+                      {req.requesterEmail})
                     </span>
                     <span>Created {formatDateTime(req.createdAt)}</span>
                     {req.decidedAt ? (
@@ -413,102 +516,162 @@ export function TopUpsPage({
                     ) : null}
                     {req.expiresAt ? <span>Expires {formatDateTime(req.expiresAt)}</span> : null}
                   </div>
+
                   {req.decisionNote ? (
-                    <p className="text-[11.5px] text-ink-secondary">
-                      <span className="font-medium text-ink-muted">Decision note:</span>{' '}
+                    <p className="text-[11.5px] text-mid">
+                      <span className="font-medium text-muted">Decision note:</span>{' '}
                       {req.decisionNote}
                     </p>
                   ) : null}
                 </div>
 
+                {/* Pending Approval Decision / SoD Guardrail Footer */}
                 {req.status === 'pending' ? (
-                  canDecide ? (
-                    <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:items-center">
-                      <input
-                        id={`topup-note-${req.requestId}`}
-                        type="text"
-                        placeholder="Optional audit note…"
-                        value={decisionNotes[req.requestId] ?? ''}
-                        onChange={(e) =>
-                          setDecisionNotes((prev) => ({
-                            ...prev,
-                            [req.requestId]: e.target.value,
-                          }))
-                        }
-                        className="ledger-input w-full py-1.5 text-xs sm:w-48"
-                      />
-                      <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-card px-5 py-3">
+                    {canDecide ? (
+                      <>
+                        <div className="min-w-[200px] flex-1 sm:max-w-sm">
+                          <input
+                            id={`topup-note-${req.requestId}`}
+                            type="text"
+                            aria-label={`Audit decision note for ${req.scopeName}`}
+                            placeholder="Optional audit note…"
+                            value={decisionNotes[req.requestId] ?? ''}
+                            onChange={(e) =>
+                              setDecisionNotes((prev) => ({
+                                ...prev,
+                                [req.requestId]: e.target.value,
+                              }))
+                            }
+                            className="preline-search-soft py-1.5 text-xs"
+                          />
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            id={`topup-reject-${req.requestId}`}
+                            data-testid={`topup-reject-${req.requestId}`}
+                            disabled={busyId === req.requestId}
+                            onClick={() => void handleDecide(req, 'rejected')}
+                            className="ledger-btn-secondary h-8 px-3 text-[12px]"
+                          >
+                            <X className="size-3.5" strokeWidth={1.75} />
+                            Reject
+                          </button>
+                          <button
+                            type="button"
+                            id={`topup-approve-${req.requestId}`}
+                            data-testid={`topup-approve-${req.requestId}`}
+                            disabled={busyId === req.requestId}
+                            onClick={() => void handleDecide(req, 'approved')}
+                            className="ledger-btn-primary h-8 px-3 text-[12px]"
+                          >
+                            <Check className="size-3.5" strokeWidth={2} />
+                            Approve
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <div
+                        data-testid={`topup-sod-disabled-${req.requestId}`}
+                        className="flex w-full flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2 text-xs text-muted">
+                          <Lock className="size-3.5 shrink-0 text-status-alert" strokeWidth={1.75} />
+                          <span>
+                            {selfRequest
+                              ? 'Segregation of duties: requires approval from another manager or admin.'
+                              : 'Segregation of duties: requires approval from a higher-tier administrator.'}
+                          </span>
+                        </div>
                         <button
                           type="button"
-                          id={`topup-approve-${req.requestId}`}
-                          data-testid={`topup-approve-${req.requestId}`}
-                          disabled={busyId === req.requestId}
-                          onClick={() => void handleDecide(req, 'approved')}
-                          className="ledger-btn-primary"
+                          disabled
+                          title={
+                            selfRequest
+                              ? 'Segregation of duties: you cannot approve your own top-up request'
+                              : 'Segregation of duties: higher-tier admin approval required'
+                          }
+                          className="ledger-btn-secondary h-8 cursor-not-allowed px-3 text-[12px] opacity-55"
                         >
-                          <Check className="h-3.5 w-3.5" />
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          id={`topup-reject-${req.requestId}`}
-                          data-testid={`topup-reject-${req.requestId}`}
-                          disabled={busyId === req.requestId}
-                          onClick={() => void handleDecide(req, 'rejected')}
-                          className="ledger-btn-secondary"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                          Reject
+                          <Lock className="size-3.5" strokeWidth={1.75} />
+                          {selfRequest ? 'Self-approval disabled' : 'Approval restricted'}
                         </button>
                       </div>
-                    </div>
-                  ) : (
-                    <div
-                      data-testid={`topup-sod-disabled-${req.requestId}`}
-                      className="flex shrink-0 flex-col items-start gap-1.5 sm:items-end"
-                    >
-                      <button
-                        type="button"
-                        disabled
-                        title={
-                          selfRequest
-                            ? 'Segregation of duties: you cannot approve your own top-up request'
-                            : 'Segregation of duties: higher-tier admin approval required'
-                        }
-                        className="ledger-btn-secondary cursor-not-allowed opacity-55"
-                      >
-                        <Lock className="h-3.5 w-3.5" />
-                        {selfRequest ? 'Self-approval disabled' : 'Approval restricted'}
-                      </button>
-                      <span className="text-[11px] text-ink-muted">
-                        {selfRequest
-                          ? 'Requires approval from another manager or admin'
-                          : 'Requires approval from a higher-tier administrator'}
-                      </span>
-                    </div>
-                  )
+                    )}
+                  </div>
                 ) : null}
               </article>
-              );
-            })}
-          </div>
+            );
+          })}
+
           {total > pageSize || page > 1 ? (
-            <PaginationBar
-              page={page}
-              pageSize={pageSize}
-              total={total}
-              totalPages={totalPages}
-              itemLabel="requests"
-              onPageChange={setPage}
-              onPageSizeChange={(sz) => {
-                setPageSize(sz);
-                setPage(1);
-              }}
-            />
+            <div className="preline-card flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-[12.5px] text-mid">
+              <span className="font-mono-tabular">
+                Showing{' '}
+                <strong className="font-semibold text-ink">
+                  {rangeFrom.toLocaleString('en-US')}
+                </strong>
+                –
+                <strong className="font-semibold text-ink">
+                  {rangeTo.toLocaleString('en-US')}
+                </strong>{' '}
+                of{' '}
+                <strong className="font-semibold text-ink">
+                  {total.toLocaleString('en-US')}
+                </strong>{' '}
+                requests
+              </span>
+
+              <div className="flex items-center gap-3">
+                <label className="flex items-center gap-1.5 text-[12px] text-muted">
+                  <span>Rows</span>
+                  <select
+                    aria-label="Rows per page"
+                    value={pageSize}
+                    onChange={(e) => {
+                      setPageSize(Number(e.target.value));
+                      setPage(1);
+                    }}
+                    className="h-8 rounded-lg border border-line bg-card px-2 font-mono-tabular text-[12px] text-ink focus:border-plot focus:outline-none"
+                  >
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
+                    <option value={100}>100</option>
+                  </select>
+                </label>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={page <= 1}
+                    onClick={() => setPage(Math.max(1, page - 1))}
+                    aria-label="Previous page"
+                    className="grid size-8 place-items-center rounded-lg border border-line bg-card text-ink transition-colors hover:bg-well disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <ChevronLeft className="size-3.5" strokeWidth={1.75} />
+                  </button>
+                  <span className="inline-flex h-8 min-w-8 items-center justify-center rounded-lg border border-line bg-paper px-2.5 font-mono-tabular text-[12px] font-semibold text-ink">
+                    {page}
+                  </span>
+                  <span className="text-[12px] text-muted">
+                    of <span className="font-mono-tabular text-mid">{Math.max(1, totalPages)}</span>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={page >= totalPages}
+                    onClick={() => setPage(Math.min(totalPages, page + 1))}
+                    aria-label="Next page"
+                    className="grid size-8 place-items-center rounded-lg border border-line bg-card text-ink transition-colors hover:bg-well disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <ChevronRight className="size-3.5" strokeWidth={1.75} />
+                  </button>
+                </div>
+              </div>
+            </div>
           ) : null}
-          </>
-        )}
-      </section>
+        </div>
+      )}
 
       {/* New Request / Emergency Override Drawer */}
       <SlideOverDrawer
@@ -552,15 +715,48 @@ export function TopUpsPage({
           </>
         }
       >
-        <form id="topups-create-form" onSubmit={handleCreateSubmit} className="space-y-4">
+        <form id="topups-create-form" onSubmit={handleCreateSubmit} className="space-y-5">
+          {/* Notion-Style PropertyGridRow Summary Header */}
+          <div className="rounded-xl border border-line bg-paper/60 px-4 py-1.5">
+            <PropertyGridRow icon={<Layers className="size-3.5" />} label="Scope">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="rounded border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid uppercase">
+                  {formatScopeLabel(scopeSelection.scopeType)}
+                </span>
+                <span className="truncate font-medium text-ink">
+                  {scopeSelection.scopeId ? scopeSelection.label : 'Select target below'}
+                </span>
+              </div>
+            </PropertyGridRow>
+            <PropertyGridRow icon={<DollarSign className="size-3.5" />} label="Headroom">
+              <span className="font-mono-tabular font-semibold text-plot">
+                +{formatCurrency(Number(amountUsd) || 0, 2)}
+              </span>
+            </PropertyGridRow>
+            <PropertyGridRow icon={<Calendar className="size-3.5" />} label="Auto-Expire">
+              <span className="font-mono-tabular text-mid">
+                {Math.max(1, Math.round(Number(durationDays) || 1))} days from activation
+              </span>
+            </PropertyGridRow>
+            <PropertyGridRow
+              icon={<ShieldCheck className="size-3.5" />}
+              label="Guardrail Mode"
+            >
+              <StatusTag
+                label={drawerMode === 'emergency' ? 'Immediate Override' : 'Manager Approval'}
+                tone={drawerMode === 'emergency' ? 'alert' : 'cobalt'}
+              />
+            </PropertyGridRow>
+          </div>
+
           {formError ? (
-            <div className="rounded-md border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked">
+            <div className="rounded-lg border border-status-blocked-border bg-status-blocked-bg px-3.5 py-2.5 text-xs text-status-blocked">
               {formError}
             </div>
           ) : null}
 
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-ink-secondary">
+            <label className="mb-1.5 block text-xs font-medium text-mid">
               Target Scope or Engineer
             </label>
             <AsyncScopePicker
@@ -616,7 +812,7 @@ export function TopUpsPage({
           </div>
 
           <div>
-            <label htmlFor="tu-justification" className="mb-1.5 block text-xs font-medium text-ink-secondary">
+            <label htmlFor="tu-justification" className="mb-1.5 block text-xs font-medium text-mid">
               Justification
             </label>
             <textarea

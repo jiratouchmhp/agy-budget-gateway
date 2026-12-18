@@ -861,73 +861,90 @@ export function OpsSettingsPage({
           </div>
         ) : null}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface p-3.5 text-xs">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <KeyRound className="h-3.5 w-3.5 text-mid" />
-              <span className="font-medium text-ink-primary">
-                Active Phase 1 Static Keys:{' '}
-                <span className="font-mono-tabular font-semibold">{activePhase1Count}</span>
-              </span>
-            </div>
-            <div className="flex items-center gap-2 text-[11px] text-ink-muted">
-              <ShieldCheck className="h-3.5 w-3.5 text-mid" />
-              <span>
-                mTLS Proxy Posture:{' '}
-                <span className="font-mono-tabular font-medium text-ink-secondary">
-                  {capabilities?.mtlsEnabled
-                    ? 'Enabled (ALB TrustConfig)'
-                    : 'Not Enabled (Use Zero-Exposure Broker)'}
-                </span>
-              </span>
-            </div>
+        {/* Preline Admin Danger Zone Row: Close Phase 1 & Revoke Keys */}
+        <div
+          data-testid="ops-phase1-danger-zone"
+          className="space-y-3 rounded-xl border border-status-blocked-border bg-status-blocked-bg/20 p-4 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-status-blocked-border/60 pb-2.5">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-status-blocked">
+              Danger Zone
+            </span>
+            <span className="font-mono-tabular text-[11px] text-mid">
+              Active Phase 1 Keys:{' '}
+              <strong className="font-semibold text-ink">{activePhase1Count}</strong>
+            </span>
           </div>
 
-          {!readOnly ? (
-            !confirmRevokePhase1 ? (
-              <button
-                type="button"
-                id="btn-revoke-phase1-keys"
-                data-testid="btn-revoke-phase1-keys"
-                disabled={
-                  revokingPhase1 || (!effectiveAllowPhase1StaticKeys && activePhase1Count === 0)
-                }
-                onClick={() => setConfirmRevokePhase1(true)}
-                className="ledger-btn-secondary px-3 py-1.5 text-xs text-status-blocked hover:border-status-blocked-border hover:bg-status-blocked-bg disabled:opacity-50"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Close Phase 1 &amp; Revoke Keys
-              </button>
-            ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={revokingPhase1}
-                  onClick={() => {
-                    setConfirmRevokePhase1(false);
-                    setEffectiveCloseConfirmText('');
-                  }}
-                  className="ledger-btn-secondary px-2.5 py-1.5 text-xs"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  id="btn-confirm-revoke-phase1"
-                  data-testid="btn-confirm-revoke-phase1"
-                  disabled={
-                    revokingPhase1 ||
-                    (needsMtlsCloseGate &&
-                      effectiveCloseConfirmText.trim().toUpperCase() !== 'CLOSE')
-                  }
-                  onClick={() => void handleRevokeAllPhase1Keys()}
-                  className="rounded-lg bg-status-blocked px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
-                >
-                  {revokingPhase1 ? 'Revoking…' : 'Confirm Revoke All'}
-                </button>
+                <KeyRound className="h-3.5 w-3.5 text-status-blocked" aria-hidden="true" />
+                <span className="font-semibold text-ink">
+                  Close Phase 1 &amp; Revoke Static Keys
+                </span>
               </div>
-            )
-          ) : null}
+              <div className="flex items-center gap-2 text-[11px] text-mid">
+                <ShieldCheck className="h-3.5 w-3.5 text-mid" aria-hidden="true" />
+                <span>
+                  mTLS Proxy Posture:{' '}
+                  <span className="font-mono-tabular font-medium text-ink">
+                    {capabilities?.mtlsEnabled
+                      ? 'Enabled (ALB TrustConfig)'
+                      : 'Not Enabled (Use Zero-Exposure Broker)'}
+                  </span>
+                </span>
+              </div>
+            </div>
+
+            {!readOnly ? (
+              !confirmRevokePhase1 ? (
+                <button
+                  type="button"
+                  id="btn-revoke-phase1-keys"
+                  data-testid="btn-revoke-phase1-keys"
+                  aria-label="Close Phase 1 and revoke all active static keys"
+                  disabled={
+                    revokingPhase1 || (!effectiveAllowPhase1StaticKeys && activePhase1Count === 0)
+                  }
+                  onClick={() => setConfirmRevokePhase1(true)}
+                  className="ledger-btn-danger px-3 py-1.5 text-xs"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Close Phase 1 &amp; Revoke Keys
+                </button>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={revokingPhase1}
+                    onClick={() => {
+                      setConfirmRevokePhase1(false);
+                      setEffectiveCloseConfirmText('');
+                    }}
+                    className="ledger-btn-secondary px-2.5 py-1.5 text-xs"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-confirm-revoke-phase1"
+                    data-testid="btn-confirm-revoke-phase1"
+                    aria-label="Confirm revoking all Phase 1 static virtual keys"
+                    disabled={
+                      revokingPhase1 ||
+                      (needsMtlsCloseGate &&
+                        effectiveCloseConfirmText.trim().toUpperCase() !== 'CLOSE')
+                    }
+                    onClick={() => void handleRevokeAllPhase1Keys()}
+                    className="rounded-lg bg-status-blocked px-3 py-1.5 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                  >
+                    {revokingPhase1 ? 'Revoking…' : 'Confirm Revoke All'}
+                  </button>
+                </div>
+              )
+            ) : null}
+          </div>
         </div>
       </div>
     </section>
@@ -947,13 +964,13 @@ export function OpsSettingsPage({
         onboardingCompleted ? (
           <section
             data-testid="ops-setup-wizard-card"
-            className="ledger-surface flex flex-wrap items-center justify-between gap-2 px-4 py-2.5"
+            className="preline-card flex flex-wrap items-center justify-between gap-3 bg-card px-4 py-3"
           >
             <div className="flex flex-wrap items-center gap-2">
-              <Sparkles className="h-3.5 w-3.5 shrink-0 text-plot" strokeWidth={1.75} />
-              <span className="text-xs font-medium text-ink-primary">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-plot" strokeWidth={1.75} aria-hidden="true" />
+              <span className="text-xs font-medium text-ink">
                 First-Time Setup:{' '}
-                <span className="font-semibold text-status-healthy">Completed</span>
+                <span className="font-semibold text-positive">Completed</span>
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -961,6 +978,7 @@ export function OpsSettingsPage({
                 type="button"
                 id="btn-ops-open-wizard"
                 data-testid="btn-ops-open-wizard"
+                aria-label="Open first-time setup wizard"
                 onClick={() => onOpenOnboarding?.()}
                 className="ledger-btn-secondary h-7 px-2.5 text-xs"
               >
@@ -971,12 +989,16 @@ export function OpsSettingsPage({
                   type="button"
                   id="btn-ops-reset-wizard"
                   data-testid="btn-ops-reset-wizard"
+                  aria-label="Reset setup wizard status"
                   disabled={resettingWizard}
                   onClick={() => void handleResetWizardClick()}
-                  className="ledger-btn-secondary h-7 px-2.5 text-xs"
+                  className="ledger-btn-danger h-7 px-2.5 text-xs"
                 >
-                  <RotateCcw className={`h-3 w-3 ${resettingWizard ? 'animate-spin' : ''}`} />
-                  {resettingWizard ? 'Resetting…' : 'Reset'}
+                  <RotateCcw
+                    className={`h-3 w-3 ${resettingWizard ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {resettingWizard ? 'Resetting…' : 'Reset Setup'}
                 </button>
               ) : null}
             </div>
@@ -984,20 +1006,20 @@ export function OpsSettingsPage({
         ) : (
           <section
             data-testid="ops-setup-wizard-card"
-            className="ledger-surface flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/40 p-4"
+            className="preline-card flex flex-wrap items-center justify-between gap-4 border-accent-border bg-accent-subtle/40 p-4"
           >
             <div className="flex items-start gap-3">
-              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-accent-border bg-surface text-accent">
-                <Sparkles className="h-4 w-4" />
+              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-accent-border bg-card text-plot">
+                <Sparkles className="h-4 w-4" aria-hidden="true" />
               </span>
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-[14px] font-semibold text-ink-primary">
+                  <h2 className="text-[14px] font-semibold text-ink">
                     First-Time Setup Wizard
                   </h2>
                   <StatusTag label="INCOMPLETE" tone="alert" mono />
                 </div>
-                <p className="mt-0.5 text-xs text-ink-secondary">
+                <p className="mt-0.5 text-xs text-mid">
                   Re-open the 4-step guided onboarding flow anytime to verify OIDC discovery, edit
                   IdP group role mappings, tune starter budget caps, or link BigQuery Cloud Billing.
                 </p>
@@ -1008,10 +1030,11 @@ export function OpsSettingsPage({
                 type="button"
                 id="btn-ops-open-wizard"
                 data-testid="btn-ops-open-wizard"
+                aria-label="Open first-time setup wizard"
                 onClick={() => onOpenOnboarding?.()}
                 className="ledger-btn-primary text-xs"
               >
-                <Sparkles className="h-3.5 w-3.5" />
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
                 Open Setup Wizard
               </button>
               {onResetOnboarding ? (
@@ -1019,12 +1042,16 @@ export function OpsSettingsPage({
                   type="button"
                   id="btn-ops-reset-wizard"
                   data-testid="btn-ops-reset-wizard"
+                  aria-label="Reset and restart first-time setup wizard"
                   disabled={resettingWizard}
                   onClick={() => void handleResetWizardClick()}
-                  className="ledger-btn-secondary text-xs"
+                  className="ledger-btn-danger text-xs"
                 >
-                  <RotateCcw className={`h-3.5 w-3.5 ${resettingWizard ? 'animate-spin' : ''}`} />
-                  {resettingWizard ? 'Resetting…' : 'Reset & Restart'}
+                  <RotateCcw
+                    className={`h-3.5 w-3.5 ${resettingWizard ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {resettingWizard ? 'Resetting…' : 'Reset Setup'}
                 </button>
               ) : null}
             </div>
@@ -1496,6 +1523,7 @@ export function OpsSettingsPage({
                     <button
                       type="button"
                       id="btn-test-slack-webhook"
+                      aria-label="Send test Slack webhook notification"
                       disabled={readOnly || testingWebhook !== null || !slackWebhookUrl.trim()}
                       onClick={() => void handleTestWebhook('slack')}
                       className="ledger-btn-secondary shrink-0 px-3 text-xs"
@@ -1533,6 +1561,7 @@ export function OpsSettingsPage({
                     <button
                       type="button"
                       id="btn-test-teams-webhook"
+                      aria-label="Send test Microsoft Teams webhook notification"
                       disabled={readOnly || testingWebhook !== null || !teamsWebhookUrl.trim()}
                       onClick={() => void handleTestWebhook('teams')}
                       className="ledger-btn-secondary shrink-0 px-3 text-xs"
@@ -1844,6 +1873,7 @@ export function OpsSettingsPage({
                     </span>
                     <button
                       type="button"
+                      aria-label="Copy Vertex AI Direct PAYG BigQuery sink gcloud command"
                       onClick={() => {
                         void navigator.clipboard.writeText(vertexAuditSinkCommand);
                         setCopiedSinkCmd(true);
@@ -1851,7 +1881,11 @@ export function OpsSettingsPage({
                       }}
                       className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-[11px] font-medium text-ink-secondary hover:bg-surface-hover"
                     >
-                      {copiedSinkCmd ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      {copiedSinkCmd ? (
+                        <Check className="h-3 w-3" aria-hidden="true" />
+                      ) : (
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                      )}
                       {copiedSinkCmd ? 'Copied' : 'Copy gcloud'}
                     </button>
                   </div>

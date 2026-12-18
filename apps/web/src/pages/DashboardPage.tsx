@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type {
   BudgetStatus,
   ChargebackReportResponse,
+  DailyUsagePoint,
   FinOpsDigestPayload,
   FinOpsEfficiencyResponse,
   HierarchyTreeResponse,
   ModelCatalogEntry,
   OpsCapabilities,
+  PreviousPeriodDailyPoint,
   ScopeType,
   ScopeUsageRow,
   TelemetrySourceId,
@@ -21,14 +23,18 @@ import {
   Calendar,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock,
+  Layers,
   Search,
   ShieldAlert,
   SlidersHorizontal,
+  Sparkles,
   TrendingDown,
   TrendingUp,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
@@ -54,7 +60,6 @@ import {
   AdoptionFunnelTile,
   HourlyDemandTile,
   SpendDistributionTile,
-  SpendTrendHeroPanel,
 } from '../components/charts/ExecutiveCharts';
 import {
   ActivityHeatmapPanel,
@@ -68,11 +73,24 @@ import { ToolsUsageTab } from '../components/finops/ToolsUsageTab';
 import { WhatIfSimulatorTab } from '../components/finops/WhatIfSimulatorTab';
 import { ModelVendorIcon } from '../components/icons/BrandIcons';
 import { DownloadIcon, RefreshCwIcon } from '../components/icons/ShadcnIcons';
-import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
-import { PaginationBar } from '../components/PaginationBar';
+import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PolicyDrawer, type PolicyTarget } from '../components/PolicyDrawer';
+import {
+  AttachedKpiTabStrip,
+  BarOverlayLeaderboard,
+  PrelineEmptyState,
+  SegmentedMicroMeter,
+  SemiCircleArcGauge,
+  type AttachedKpiTabItem,
+  type BarOverlayLeaderboardRow,
+} from '../components/preline/PrelinePrimitives';
 import { BudgetDecisionTag, ReconciliationStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
+import {
+  TokenBreakdownChart,
+  TokenMixSegmentBar,
+  type ChartMetricMode,
+} from '../components/TokenBreakdownChart';
 import { cn } from '../utils/cn';
 import {
   formatCurrency,
@@ -81,8 +99,10 @@ import {
   formatPercent,
   formatScopeLabel,
   formatShortDate,
+  formatSpendPrecise,
   formatTokens,
   formatUsdSubtitle,
+  pluralize,
 } from '../utils/format';
 
 type ProviderFilter = 'all' | 'google' | 'anthropic' | 'openai' | 'xai';
@@ -92,6 +112,8 @@ type BreakdownTab = 'scope' | 'model' | 'daily';
 type GovernanceCardTab = 'approvals' | 'alerts';
 type AdoptionCardTab = 'funnel' | 'distribution';
 type DashboardViewTab = 'overview' | 'efficiency' | 'tools' | 'simulator' | 'chargeback';
+type HeroKpiTabId = 'spend' | 'savings' | 'adoption' | 'guardrails';
+type HeroChartMetric = 'spend' | 'burnup' | 'anatomy' | 'savings' | 'tokens' | 'requests';
 
 const DEEP_TELEMETRY_STORAGE_KEY = 'agy.dashboard.deepOpen';
 
@@ -120,6 +142,891 @@ function buildRecentMonthOptions(count = 12): Array<{ value: string; label: stri
   }
   return out;
 }
+
+function getInitials(name: string | null | undefined): string {
+  const cleaned = (name ?? '').trim();
+  if (!cleaned) return '??';
+  const parts = cleaned.split(/\s+/).filter(Boolean);
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0] ?? ''}${parts[parts.length - 1][0] ?? ''}`.toUpperCase();
+}
+
+function buildAreaLinePath(
+  values: number[],
+  width: number,
+  height: number,
+  maxVal: number,
+  padTop = 14,
+  padBottom = 10,
+): string {
+  if (values.length === 0) return '';
+  const usableH = height - padTop - padBottom;
+  const safeMax = Math.max(maxVal, 1e-6);
+  const toY = (v: number) => padTop + usableH - (Math.max(0, v) / safeMax) * usableH;
+
+  if (values.length === 1) {
+    const y = toY(values[0]);
+    return `M0 ${y.toFixed(2)} H${width}`;
+  }
+  const step = width / (values.length - 1);
+  return values.reduce((d, v, i) => {
+    const x = i * step;
+    const y = toY(v);
+    if (i === 0) return `M${x.toFixed(2)} ${y.toFixed(2)}`;
+    const prevX = (i - 1) * step;
+    const prevY = toY(values[i - 1]);
+    const midX = (prevX + x) / 2;
+    return `${d} C${midX.toFixed(2)} ${prevY.toFixed(2)} ${midX.toFixed(2)} ${y.toFixed(2)} ${x.toFixed(2)} ${y.toFixed(2)}`;
+  }, '');
+}
+
+/* ---------------------------------------------------------------------------
+ * Preline Compact Table Pagination Footer (< 1 of N >)
+ * -------------------------------------------------------------------------*/
+
+interface PrelineTablePaginationProps {
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  itemLabel: string;
+  pageSizeOptions?: number[];
+  onPageChange: (nextPage: number) => void;
+  onPageSizeChange?: (nextSize: number) => void;
+}
+
+function PrelineTablePagination({
+  page,
+  pageSize,
+  total,
+  totalPages,
+  itemLabel,
+  pageSizeOptions = [10, 25, 50, 100],
+  onPageChange,
+  onPageSizeChange,
+}: PrelineTablePaginationProps) {
+  const safeTotalPages = Math.max(1, totalPages);
+  const from = total === 0 ? 0 : (page - 1) * pageSize + 1;
+  const to = Math.min(page * pageSize, total);
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-card px-5 py-3 text-xs text-mid">
+      <span className="tabular-nums-strict">
+        Showing <strong className="font-semibold text-ink">{from.toLocaleString('en-US')}</strong>–
+        <strong className="font-semibold text-ink">{to.toLocaleString('en-US')}</strong> of{' '}
+        <strong className="font-semibold text-ink">{total.toLocaleString('en-US')}</strong>{' '}
+        {itemLabel}
+      </span>
+
+      <div className="flex items-center gap-3">
+        {onPageSizeChange ? (
+          <label className="flex items-center gap-1.5 text-xs text-muted">
+            <span>Rows</span>
+            <select
+              aria-label={`Rows per page for ${itemLabel}`}
+              value={pageSize}
+              onChange={(e) => onPageSizeChange(Number(e.target.value))}
+              className="h-7 rounded-lg border border-line bg-card px-2 font-mono-tabular text-xs text-ink focus:border-plot focus:outline-none"
+            >
+              {pageSizeOptions.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+
+        <div className="inline-flex items-center gap-1">
+          <button
+            type="button"
+            disabled={page <= 1}
+            onClick={() => onPageChange(Math.max(1, page - 1))}
+            aria-label={`Previous ${itemLabel} page`}
+            className="grid size-7 place-items-center rounded-lg border border-line bg-card text-mid transition-colors hover:bg-well hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <ChevronLeft className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          <span className="inline-flex h-7 items-center rounded-lg border border-line bg-paper px-2.5 font-mono-tabular text-xs font-medium text-ink">
+            {page}
+          </span>
+          <span className="px-1 text-xs text-muted tabular-nums-strict">
+            of {safeTotalPages}
+          </span>
+          <button
+            type="button"
+            disabled={page >= safeTotalPages}
+            onClick={() => onPageChange(Math.min(safeTotalPages, page + 1))}
+            aria-label={`Next ${itemLabel} page`}
+            className="grid size-7 place-items-center rounded-lg border border-line bg-card text-mid transition-colors hover:bg-well hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <ChevronRight className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * Preline Analytics Dual-Series Telemetry Chart (rendered inside Hero Card)
+ * -------------------------------------------------------------------------*/
+
+interface PrelineHeroTelemetryChartProps {
+  metric: HeroChartMetric;
+  onSelectMetric: (next: HeroChartMetric) => void;
+  dailySeries: DailyUsagePoint[];
+  previousDailySeries?: PreviousPeriodDailyPoint[];
+  previousSpendUsd?: number;
+  previousRequests?: number;
+  previousCacheSavingsUsd?: number;
+  effectiveBudgetUsd?: number | null;
+  downgradePct?: number;
+  hardStopPct?: number;
+  subtitle: string;
+  isScopeUncapped: boolean;
+  isRollingWindow: boolean;
+  kpiPrimarySpendUsd: number;
+  guardrails?: TokenUsageAnalyticsResponse['guardrails'];
+  showSeatBenchmark: boolean;
+  seatBenchmarkUsd?: number;
+  isOrgAdmin: boolean;
+  onNavigateGuardrail: (status: BudgetStatus | 'approvals') => void;
+  onOpenBenchmarkSettings: () => void;
+}
+
+function PrelineHeroTelemetryChart({
+  metric,
+  onSelectMetric,
+  dailySeries,
+  previousDailySeries = [],
+  previousSpendUsd = 0,
+  previousRequests = 0,
+  previousCacheSavingsUsd = 0,
+  effectiveBudgetUsd = null,
+  downgradePct = 90,
+  hardStopPct = 100,
+  subtitle,
+  isScopeUncapped,
+  isRollingWindow,
+  kpiPrimarySpendUsd,
+  guardrails,
+  showSeatBenchmark,
+  seatBenchmarkUsd,
+  isOrgAdmin,
+  onNavigateGuardrail,
+  onOpenBenchmarkSettings,
+}: PrelineHeroTelemetryChartProps) {
+  const gradientId = useId();
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [anatomyMode, setAnatomyMode] = useState<ChartMetricMode>('cost');
+
+  const chartW = 1200;
+  const chartH = 192;
+  const padTop = 14;
+  const padBottom = 10;
+
+  const hasBudgetRunway = effectiveBudgetUsd !== null && effectiveBudgetUsd > 0;
+  const hasAnatomyBreakdown = dailySeries.some(
+    (d) =>
+      d.inputCostUsd > 0 ||
+      d.outputCostUsd > 0 ||
+      d.thinkingCostUsd > 0 ||
+      d.cachedInputCostUsd > 0,
+  );
+
+  const {
+    currentValues,
+    previousValues,
+    budgetRunwayValues,
+    headline,
+    previousLabel,
+    periodVariancePct,
+    isVariancePositive,
+  } = useMemo(() => {
+    const cumulative: number[] = [];
+    let acc = 0;
+    for (const d of dailySeries) {
+      acc += d.totalUsd;
+      cumulative.push(acc);
+    }
+    const runway =
+      hasBudgetRunway && dailySeries.length > 0
+        ? dailySeries.map((_, idx) =>
+            ((idx + 1) / Math.max(1, dailySeries.length)) * (effectiveBudgetUsd ?? 0),
+          )
+        : [];
+
+    const curVals =
+      metric === 'burnup'
+        ? cumulative
+        : dailySeries.map((d) =>
+            metric === 'spend' || metric === 'anatomy'
+              ? d.totalUsd
+              : metric === 'savings'
+                ? d.cacheSavingsUsd + d.downgradeSavingsUsd
+                : metric === 'tokens'
+                  ? d.totalTokens
+                  : d.requestCount,
+          );
+
+    const prevVals = dailySeries.map((_, idx) => {
+      const p = previousDailySeries[idx];
+      if (!p) return 0;
+      if (metric === 'spend') return p.totalUsd;
+      if (metric === 'requests') return p.requestCount;
+      return 0;
+    });
+
+    const sumCur =
+      metric === 'burnup'
+        ? (cumulative[cumulative.length - 1] ?? 0)
+        : curVals.reduce((a, b) => a + b, 0);
+    const sumPrev =
+      metric === 'spend' || metric === 'anatomy'
+        ? previousSpendUsd
+        : metric === 'requests'
+          ? previousRequests
+          : metric === 'savings'
+            ? previousCacheSavingsUsd
+            : 0;
+
+    const fmtVal = (v: number) =>
+      metric === 'requests'
+        ? Math.round(v).toLocaleString('en-US')
+        : metric === 'tokens'
+          ? formatTokens(v)
+          : formatSpendPrecise(v);
+
+    const pctDiff = sumPrev > 0 ? ((sumCur - sumPrev) / sumPrev) * 100 : null;
+    const invertGood = metric === 'spend' || metric === 'anatomy';
+    const good = pctDiff === null ? null : invertGood ? pctDiff <= 0 : pctDiff >= 0;
+
+    return {
+      currentValues: curVals,
+      previousValues: prevVals,
+      budgetRunwayValues: runway,
+      headline: fmtVal(sumCur),
+      previousLabel:
+        metric === 'burnup' && hasBudgetRunway
+          ? `${formatDisplayCurrency(effectiveBudgetUsd ?? 0, { decimals: 0 })} scope cap`
+          : metric === 'tokens'
+            ? `${dailySeries.length}-day token volume`
+            : `${fmtVal(sumPrev)} prior period`,
+      periodVariancePct: pctDiff,
+      isVariancePositive: good,
+    };
+  }, [
+    dailySeries,
+    previousDailySeries,
+    metric,
+    previousSpendUsd,
+    previousRequests,
+    previousCacheSavingsUsd,
+    effectiveBudgetUsd,
+    hasBudgetRunway,
+  ]);
+
+  const budgetCeilingRef =
+    metric === 'burnup' && hasBudgetRunway ? (effectiveBudgetUsd ?? 0) : 0;
+  const maxVal = Math.max(0.01, ...currentValues, ...previousValues, budgetCeilingRef) * 1.14;
+  const currentPath = buildAreaLinePath(currentValues, chartW, chartH, maxVal, padTop, padBottom);
+  const previousPath =
+    (metric === 'spend' || metric === 'requests') && previousValues.some((v) => v > 0)
+      ? buildAreaLinePath(previousValues, chartW, chartH, maxVal, padTop, padBottom)
+      : metric === 'burnup' && budgetRunwayValues.length > 0
+        ? buildAreaLinePath(budgetRunwayValues, chartW, chartH, maxVal, padTop, padBottom)
+        : '';
+
+  const usableH = chartH - padTop - padBottom;
+  const yOf = (v: number) => padTop + usableH - (Math.max(0, v) / maxVal) * usableH;
+
+  const lastVal = currentValues[currentValues.length - 1] ?? 0;
+  const lastY = yOf(lastVal);
+
+  const activePoint = hoverIdx !== null ? dailySeries[hoverIdx] : null;
+  const activePrev = hoverIdx !== null ? previousDailySeries[hoverIdx] : null;
+  const activeX =
+    hoverIdx !== null && dailySeries.length > 1
+      ? (hoverIdx / (dailySeries.length - 1)) * chartW
+      : chartW;
+  const activeY = hoverIdx !== null ? yOf(currentValues[hoverIdx] ?? 0) : lastY;
+  const activePrevVal = hoverIdx !== null ? (previousValues[hoverIdx] ?? 0) : 0;
+  const activePrevY = hoverIdx !== null && previousPath ? yOf(activePrevVal) : null;
+
+  const hoverVariancePct = useMemo(() => {
+    if (hoverIdx === null || !activePoint) return null;
+    if (metric === 'spend' && activePrev && activePrev.totalUsd > 0) {
+      return ((activePoint.totalUsd - activePrev.totalUsd) / activePrev.totalUsd) * 100;
+    }
+    if (metric === 'requests' && activePrev && activePrev.requestCount > 0) {
+      return ((activePoint.requestCount - activePrev.requestCount) / activePrev.requestCount) * 100;
+    }
+    if (metric === 'burnup' && budgetRunwayValues[hoverIdx] > 0) {
+      const cum = currentValues[hoverIdx] ?? 0;
+      return ((cum - budgetRunwayValues[hoverIdx]) / budgetRunwayValues[hoverIdx]) * 100;
+    }
+    return null;
+  }, [hoverIdx, activePoint, activePrev, metric, budgetRunwayValues, currentValues]);
+
+  const axisTicks = useMemo(() => {
+    if (dailySeries.length <= 7) return dailySeries.map((d) => formatShortDate(d.date));
+    const count = 7;
+    const out: string[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const idx = Math.round((i * (dailySeries.length - 1)) / (count - 1));
+      out.push(formatShortDate(dailySeries[idx].date));
+    }
+    return out;
+  }, [dailySeries]);
+
+  const formatYAxis = (v: number) => {
+    if (metric === 'requests') return Math.round(v).toLocaleString('en-US');
+    if (metric === 'tokens') return formatTokens(v);
+    if (v >= 100) return `$${Math.round(v)}`;
+    if (v >= 1) return `$${v.toFixed(1)}`;
+    return `$${v.toFixed(2)}`;
+  };
+
+  const tabOptions: Array<readonly [HeroChartMetric, string]> = [
+    ['spend', 'Spend'],
+    ['burnup', 'Burn-Up'],
+    ...(hasAnatomyBreakdown ? ([['anatomy', 'Anatomy']] as const) : []),
+    ['savings', 'Savings & ROI'],
+    ['tokens', 'Tokens'],
+    ['requests', 'Requests'],
+  ];
+
+  const titles: Record<HeroChartMetric, string> = {
+    spend: 'Inference spend trend',
+    burnup: 'Cumulative burn-up vs. budget',
+    anatomy: 'Daily token cost anatomy',
+    savings: 'Optimization & cache savings',
+    tokens: 'Token consumption volume',
+    requests: 'Gateway request volume',
+  };
+
+  const capLineY =
+    metric === 'burnup' && hasBudgetRunway
+      ? yOf(((effectiveBudgetUsd ?? 0) * hardStopPct) / 100)
+      : null;
+  const dgLineY =
+    metric === 'burnup' && hasBudgetRunway
+      ? yOf(((effectiveBudgetUsd ?? 0) * downgradePct) / 100)
+      : null;
+
+  return (
+    <div className="p-5 sm:p-6">
+      {/* Chart Header + Subtle View Selector Pills */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0 flex-1 space-y-2">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="text-sm font-semibold text-ink">{titles[metric]}</h2>
+
+            <div
+              role="tablist"
+              aria-label="Hero telemetry chart view"
+              className="inline-flex max-w-full items-center overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well p-0.5 text-xs"
+            >
+              {tabOptions.map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={metric === id}
+                  onClick={() => onSelectMetric(id)}
+                  className={cn(
+                    'shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors',
+                    metric === id
+                      ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                      : 'text-mid hover:text-ink',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {metric === 'anatomy' ? (
+              <div
+                role="group"
+                aria-label="Anatomy metric unit"
+                className="inline-flex items-center rounded-lg border border-line bg-well p-0.5 text-[11px]"
+              >
+                <button
+                  type="button"
+                  onClick={() => setAnatomyMode('cost')}
+                  className={cn(
+                    'rounded-md px-2 py-0.5 font-medium transition-colors',
+                    anatomyMode === 'cost' ? 'bg-card text-ink shadow-2xs' : 'text-mid hover:text-ink',
+                  )}
+                >
+                  Cost
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAnatomyMode('tokens')}
+                  className={cn(
+                    'rounded-md px-2 py-0.5 font-medium transition-colors',
+                    anatomyMode === 'tokens' ? 'bg-card text-ink shadow-2xs' : 'text-mid hover:text-ink',
+                  )}
+                >
+                  Tokens
+                </button>
+              </div>
+            ) : null}
+
+            {isScopeUncapped ? (
+              <span
+                data-testid="kpi-uncapped-badge"
+                className="rounded-full border border-line bg-well px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-mid"
+              >
+                Uncapped
+              </span>
+            ) : null}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted">
+            <span className="truncate">{subtitle}</span>
+
+            {metric === 'anatomy' ? (
+              <span className="inline-flex flex-wrap items-center gap-3 text-[11.5px] text-mid">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-plot" aria-hidden="true" />
+                  Uncached In
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-chart-cyan" aria-hidden="true" />
+                  Output
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-blue-3" aria-hidden="true" />
+                  Thinking
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-previous" aria-hidden="true" />
+                  Cached In
+                </span>
+              </span>
+            ) : metric === 'burnup' ? (
+              <span className="inline-flex items-center gap-3 text-[11.5px] text-mid">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-plot" aria-hidden="true" />
+                  Cumulative spend
+                </span>
+                {hasBudgetRunway ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="size-2 rounded-full bg-previous" aria-hidden="true" />
+                    Linear runway
+                  </span>
+                ) : null}
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-3 text-[11.5px] text-mid">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-plot" aria-hidden="true" />
+                  This period
+                </span>
+                {metric === 'spend' || metric === 'requests' ? (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="size-2 rounded-full bg-previous" aria-hidden="true" />
+                    Previous period
+                  </span>
+                ) : null}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Right Metric Summary + Variance Pill */}
+        <div className="flex shrink-0 flex-col items-end text-right">
+          <div className="flex items-center gap-2">
+            <span
+              data-testid={isRollingWindow ? undefined : 'dashboard-total-usd'}
+              title={formatUsdSubtitle(kpiPrimarySpendUsd) ?? undefined}
+              className="text-[22px] leading-tight font-semibold tracking-tight text-ink tabular-nums-strict"
+            >
+              {headline}
+            </span>
+
+            {periodVariancePct !== null ? (
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] font-medium tabular-nums-strict',
+                  isVariancePositive
+                    ? 'bg-positive-soft text-teal'
+                    : 'bg-status-blocked-bg text-status-blocked',
+                )}
+              >
+                {periodVariancePct >= 0 ? (
+                  <TrendingUp className="size-3" aria-hidden="true" />
+                ) : (
+                  <TrendingDown className="size-3" aria-hidden="true" />
+                )}
+                {periodVariancePct >= 0 ? '+' : ''}
+                {periodVariancePct.toFixed(1)}%
+              </span>
+            ) : metric === 'burnup' && hasBudgetRunway ? (
+              <span className="rounded-full bg-blue-1 px-2 py-0.5 font-mono-tabular text-[11.5px] font-semibold text-plot">
+                {Math.round(((currentValues[currentValues.length - 1] ?? 0) / Math.max(effectiveBudgetUsd ?? 1, 0.01)) * 100)}% of cap
+              </span>
+            ) : null}
+          </div>
+          <p className="mt-0.5 text-xs text-muted tabular-nums-strict">{previousLabel}</p>
+        </div>
+      </div>
+
+      {/* Contextual Action Strip for Guardrails & Benchmark Settings */}
+      {metric === 'requests' && guardrails ? (
+        <div
+          data-testid="kpi-guardrails"
+          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3 py-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onNavigateGuardrail('blocked')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-medium transition-colors tabular-nums-strict',
+                guardrails.blockedCount > 0
+                  ? 'border-status-blocked-border bg-status-blocked-bg text-status-blocked'
+                  : 'border-line bg-card text-mid hover:bg-well hover:text-ink',
+              )}
+            >
+              <strong>{guardrails.blockedCount}</strong> Blocked
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateGuardrail('downgraded')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-medium transition-colors tabular-nums-strict',
+                guardrails.downgradedCount > 0
+                  ? 'border-status-downgraded-border bg-status-downgraded-bg text-status-downgraded'
+                  : 'border-line bg-card text-mid hover:bg-well hover:text-ink',
+              )}
+            >
+              <strong>{guardrails.downgradedCount}</strong> Downgraded
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateGuardrail('alert')}
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-medium transition-colors tabular-nums-strict',
+                guardrails.nearCapCount > 0
+                  ? 'border-status-alert-border bg-status-alert-bg text-status-alert'
+                  : 'border-line bg-card text-mid hover:bg-well hover:text-ink',
+              )}
+            >
+              <strong>{guardrails.nearCapCount}</strong> Near-cap
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateGuardrail('approvals')}
+            className="font-medium text-plot hover:underline"
+          >
+            Review {pluralize(guardrails.pendingTopupsCount, 'pending top-up')} →
+          </button>
+        </div>
+      ) : metric === 'savings' && showSeatBenchmark && seatBenchmarkUsd && isOrgAdmin ? (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-paper px-3 py-2 text-xs text-mid">
+          <span>
+            PAYG ROI compares live consumption spend against your{' '}
+            <strong className="font-mono-tabular text-ink">${seatBenchmarkUsd}/user/mo</strong>{' '}
+            fixed-seat benchmark.
+          </span>
+          <button
+            type="button"
+            onClick={onOpenBenchmarkSettings}
+            className="shrink-0 font-medium text-plot hover:underline"
+          >
+            Adjust seat benchmark →
+          </button>
+        </div>
+      ) : null}
+
+      {/* Chart Canvas */}
+      <div className="mt-4" data-testid="spend-area-chart">
+        {metric === 'anatomy' ? (
+          <TokenBreakdownChart data={dailySeries} metricMode={anatomyMode} height={216} />
+        ) : dailySeries.length === 0 ? (
+          <PrelineEmptyState
+            title="No telemetry recorded for this window"
+            description="Traffic routed through the Antigravity Gateway or Direct Vertex PAYG will appear here automatically."
+          />
+        ) : (
+          <div className="flex items-stretch gap-3">
+            {/* Compact Y-Axis Labels */}
+            <div
+              aria-hidden="true"
+              className="hidden w-12 shrink-0 flex-col justify-between py-2 text-right font-mono-tabular text-[11px] text-muted sm:flex"
+            >
+              <span>{formatYAxis(maxVal)}</span>
+              <span>{formatYAxis(maxVal / 2)}</span>
+              <span>{formatYAxis(0)}</span>
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <div
+                className="relative"
+                onMouseLeave={() => setHoverIdx(null)}
+                onMouseMove={(e) => {
+                  if (dailySeries.length === 0) return;
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(
+                    0,
+                    Math.min(1, (e.clientX - rect.left) / Math.max(rect.width, 1)),
+                  );
+                  const idx = Math.round(ratio * (dailySeries.length - 1));
+                  setHoverIdx(idx);
+                }}
+              >
+                <svg
+                  viewBox={`0 0 ${chartW} ${chartH}`}
+                  preserveAspectRatio="none"
+                  className="block h-[192px] w-full overflow-visible"
+                  role="img"
+                  aria-label={`${titles[metric]} chart`}
+                >
+                  <defs>
+                    <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="var(--plot)" stopOpacity="0.18" />
+                      <stop offset="100%" stopColor="var(--plot)" stopOpacity="0" />
+                    </linearGradient>
+                  </defs>
+
+                  {[0.25, 0.5, 0.75, 1].map((f) => (
+                    <line
+                      key={f}
+                      x1="0"
+                      x2={chartW}
+                      y1={padTop + usableH * f}
+                      y2={padTop + usableH * f}
+                      stroke="var(--line)"
+                      strokeDasharray={f === 1 ? undefined : '3 3'}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ))}
+
+                  {dgLineY !== null ? (
+                    <line
+                      x1="0"
+                      x2={chartW}
+                      y1={dgLineY}
+                      y2={dgLineY}
+                      stroke="var(--status-downgraded)"
+                      strokeOpacity="0.55"
+                      strokeWidth="1.25"
+                      strokeDasharray="4 4"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ) : null}
+
+                  {capLineY !== null ? (
+                    <line
+                      x1="0"
+                      x2={chartW}
+                      y1={capLineY}
+                      y2={capLineY}
+                      stroke="var(--status-blocked)"
+                      strokeOpacity="0.6"
+                      strokeWidth="1.25"
+                      strokeDasharray="4 3"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ) : null}
+
+                  {previousPath ? (
+                    <path
+                      d={previousPath}
+                      fill="none"
+                      stroke="var(--previous)"
+                      strokeWidth="1.75"
+                      strokeDasharray="4 4"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ) : null}
+
+                  {currentPath ? (
+                    <>
+                      <path
+                        d={`${currentPath} V${chartH - padBottom} H0 Z`}
+                        fill={`url(#${gradientId})`}
+                      />
+                      <path
+                        d={currentPath}
+                        fill="none"
+                        stroke="var(--plot)"
+                        strokeWidth="2.25"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    </>
+                  ) : null}
+
+                  {hoverIdx !== null ? (
+                    <line
+                      x1={activeX}
+                      x2={activeX}
+                      y1={padTop}
+                      y2={chartH - padBottom}
+                      stroke="var(--line-strong)"
+                      strokeWidth="1"
+                      strokeDasharray="3 3"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ) : null}
+                </svg>
+
+                {/* Primary Curve Active Point Marker */}
+                <span
+                  style={{
+                    left: `${(activeX / chartW) * 100}%`,
+                    top: `${(activeY / chartH) * 192}px`,
+                  }}
+                  className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 size-2.5 rounded-full bg-plot ring-2 ring-card"
+                />
+
+                {/* Previous Curve Active Point Marker */}
+                {activePrevY !== null ? (
+                  <span
+                    style={{
+                      left: `${(activeX / chartW) * 100}%`,
+                      top: `${(activePrevY / chartH) * 192}px`,
+                    }}
+                    className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 size-2 rounded-full bg-previous ring-2 ring-card"
+                  />
+                ) : null}
+
+                {/* Preline Variance-Comparing Tooltip */}
+                {activePoint && hoverIdx !== null ? (
+                  <div
+                    style={{
+                      left: `${Math.min(82, Math.max(18, (activeX / chartW) * 100))}%`,
+                    }}
+                    className="pointer-events-none absolute top-1 z-20 min-w-[210px] -translate-x-1/2 rounded-xl border border-line bg-card px-3.5 py-2.5 text-xs shadow-[var(--shadow-popover)]"
+                  >
+                    <div className="flex items-center justify-between gap-3 border-b border-line pb-1.5">
+                      <span className="font-semibold text-ink">
+                        {formatShortDate(activePoint.date)}
+                      </span>
+                      {hoverVariancePct !== null ? (
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-semibold',
+                            (metric === 'spend' || metric === 'burnup'
+                              ? hoverVariancePct <= 0
+                              : hoverVariancePct >= 0)
+                              ? 'bg-positive-soft text-teal'
+                              : 'bg-status-blocked-bg text-status-blocked',
+                          )}
+                        >
+                          {hoverVariancePct >= 0 ? '+' : ''}
+                          {hoverVariancePct.toFixed(1)}%
+                        </span>
+                      ) : null}
+                    </div>
+
+                    <div className="mt-2 space-y-1 font-mono-tabular text-[11.5px] text-mid">
+                      {metric === 'burnup' ? (
+                        <>
+                          <div className="flex items-center justify-between gap-4">
+                            <span className="flex items-center gap-1.5">
+                              <span className="size-2 rounded-full bg-plot" />
+                              Cumulative
+                            </span>
+                            <strong className="text-ink">
+                              {formatCurrency(currentValues[hoverIdx] ?? 0, 2)}
+                            </strong>
+                          </div>
+                          <div className="flex items-center justify-between gap-4">
+                            <span>Day spend</span>
+                            <span>{formatCurrency(activePoint.totalUsd, 2)}</span>
+                          </div>
+                          {budgetRunwayValues[hoverIdx] !== undefined ? (
+                            <div className="flex items-center justify-between gap-4 text-muted">
+                              <span className="flex items-center gap-1.5">
+                                <span className="size-2 rounded-full bg-previous" />
+                                Linear pace
+                              </span>
+                              <span>{formatCurrency(budgetRunwayValues[hoverIdx], 2)}</span>
+                            </div>
+                          ) : null}
+                        </>
+                      ) : (
+                        <>
+                          <div className="flex items-center justify-between gap-4">
+                            <span className="flex items-center gap-1.5">
+                              <span className="size-2 rounded-full bg-plot" />
+                              {metric === 'requests'
+                                ? 'Requests'
+                                : metric === 'tokens'
+                                  ? 'Tokens'
+                                  : metric === 'savings'
+                                    ? 'Saved'
+                                    : 'Spend'}
+                            </span>
+                            <strong className="text-ink">
+                              {metric === 'requests'
+                                ? activePoint.requestCount.toLocaleString('en-US')
+                                : metric === 'tokens'
+                                  ? formatTokens(activePoint.totalTokens)
+                                  : metric === 'savings'
+                                    ? formatCurrency(
+                                        activePoint.cacheSavingsUsd + activePoint.downgradeSavingsUsd,
+                                        2,
+                                      )
+                                    : formatCurrency(activePoint.totalUsd, 2)}
+                            </strong>
+                          </div>
+                          {activePrev && (metric === 'spend' || metric === 'requests') ? (
+                            <div className="flex items-center justify-between gap-4 text-muted">
+                              <span className="flex items-center gap-1.5">
+                                <span className="size-2 rounded-full bg-previous" />
+                                Prior ({formatShortDate(activePrev.date)})
+                              </span>
+                              <span>
+                                {metric === 'requests'
+                                  ? activePrev.requestCount.toLocaleString('en-US')
+                                  : formatCurrency(activePrev.totalUsd, 2)}
+                              </span>
+                            </div>
+                          ) : null}
+                          <div className="flex items-center justify-between gap-4 border-t border-line pt-1 text-[11px]">
+                            <span>Tokens / Reqs</span>
+                            <span>
+                              {formatTokens(activePoint.totalTokens)} ·{' '}
+                              {activePoint.requestCount.toLocaleString('en-US')}
+                            </span>
+                          </div>
+                          {activePoint.cacheSavingsUsd > 0 ? (
+                            <div className="flex items-center justify-between gap-4 text-[11px] text-teal">
+                              <span>Cache saved</span>
+                              <span>+{formatCurrency(activePoint.cacheSavingsUsd, 2)}</span>
+                            </div>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="mt-2 flex justify-between font-mono-tabular text-[11px] text-muted">
+                {axisTicks.map((d, i) => (
+                  <span key={`${d}-${i}`}>{d}</span>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------------------
+ * DashboardPage
+ * -------------------------------------------------------------------------*/
 
 interface DashboardPageProps {
   capabilities?: OpsCapabilities | null;
@@ -217,6 +1124,8 @@ export function DashboardPage({
       ? raw
       : 'overview';
   });
+  const [activeKpiTab, setActiveKpiTab] = useState<HeroKpiTabId>('spend');
+  const [heroMetric, setHeroMetric] = useState<HeroChartMetric>('spend');
   const [breakdownTab, setBreakdownTab] = useState<BreakdownTab>('scope');
   const [adoptionTab, setAdoptionTab] = useState<AdoptionCardTab>('funnel');
   const [governanceTab, setGovernanceTab] = useState<GovernanceCardTab>('approvals');
@@ -274,6 +1183,7 @@ export function DashboardPage({
   const [ackingAlertId, setAckingAlertId] = useState<string | null>(null);
   const [policyTarget, setPolicyTarget] = useState<PolicyTarget | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const breakdownSectionRef = useRef<HTMLElement | null>(null);
 
   const monthOptions = useMemo(() => buildRecentMonthOptions(12), []);
 
@@ -424,7 +1334,9 @@ export function DashboardPage({
       });
       setEfficiencyData(res);
     } catch (err) {
-      setEfficiencyError(err instanceof Error ? err.message : 'Failed to load FinOps efficiency telemetry');
+      setEfficiencyError(
+        err instanceof Error ? err.message : 'Failed to load FinOps efficiency telemetry',
+      );
     } finally {
       setLoadingEfficiency(false);
     }
@@ -489,7 +1401,6 @@ export function DashboardPage({
     setLoadingChargeback(true);
     setChargebackError(null);
     try {
-      // DASH-03: Scope Chargeback BvA strictly to calendar months (MTD, Last Month, or explicit YYYY-MM)
       const cbRange: UsageTimeRange = month ? 'mtd' : range === 'last_month' ? 'last_month' : 'mtd';
       const cbScopeType: 'org' | 'bu' | 'team' =
         scopeType === 'team' ? 'team' : scopeType === 'bu' ? 'bu' : 'org';
@@ -566,6 +1477,38 @@ export function DashboardPage({
       return () => window.clearTimeout(t);
     }
   }, [dashTab, loadEfficiency, loadChargeback, loadTools]);
+
+  function handleSelectKpiTab(id: string) {
+    const nextId = id as HeroKpiTabId;
+    setActiveKpiTab(nextId);
+    if (nextId === 'spend') {
+      setHeroMetric((prev) => (prev === 'burnup' || prev === 'anatomy' ? prev : 'spend'));
+    } else if (nextId === 'savings') {
+      setHeroMetric('savings');
+    } else if (nextId === 'adoption') {
+      setHeroMetric('tokens');
+    } else if (nextId === 'guardrails') {
+      setHeroMetric('requests');
+    }
+  }
+
+  function handleSelectHeroMetric(next: HeroChartMetric) {
+    setHeroMetric(next);
+    if (next === 'spend' || next === 'burnup' || next === 'anatomy') {
+      setActiveKpiTab('spend');
+    } else if (next === 'savings') {
+      setActiveKpiTab('savings');
+    } else if (next === 'tokens') {
+      setActiveKpiTab('adoption');
+    } else if (next === 'requests') {
+      setActiveKpiTab('guardrails');
+    }
+  }
+
+  function scrollToBreakdown(tab: BreakdownTab) {
+    setBreakdownTab(tab);
+    breakdownSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 
   function openPolicyByScope(targetType: ScopeType, targetId: string) {
     if (!tree) return;
@@ -836,36 +1779,9 @@ export function DashboardPage({
           ? 'Engineers'
           : 'Client surfaces';
 
-  const totalCostForBar = Math.max(summary.totalUsd, 0.000001);
-  const mixSegments = [
-    {
-      label: 'Uncached In',
-      share: summary.totalUsd > 0 ? (summary.inputCostUsd / totalCostForBar) * 100 : 0,
-      usd: summary.inputCostUsd,
-      fill: 'bg-blue-5',
-    },
-    {
-      label: 'Output',
-      share: summary.totalUsd > 0 ? (summary.outputCostUsd / totalCostForBar) * 100 : 0,
-      usd: summary.outputCostUsd,
-      fill: 'bg-blue-4',
-    },
-    {
-      label: 'Thinking',
-      share: summary.totalUsd > 0 ? (summary.thinkingCostUsd / totalCostForBar) * 100 : 0,
-      usd: summary.thinkingCostUsd,
-      fill: 'bg-blue-3',
-    },
-    {
-      label: 'Cached In',
-      share: summary.totalUsd > 0 ? (summary.cachedInputCostUsd / totalCostForBar) * 100 : 0,
-      usd: summary.cachedInputCostUsd,
-      fill: 'bg-blue-2',
-    },
-  ];
-
   const pendingTopups = data.pendingTopups ?? [];
   const recentAlerts = data.recentAlerts ?? [];
+  const unackedAlertsCount = recentAlerts.filter((a) => !a.acknowledged).length;
   const showSeatBenchmark =
     roi !== undefined &&
     roi.seatBenchmarkUsdPerUser > 0 &&
@@ -884,53 +1800,223 @@ export function DashboardPage({
   const isRollingWindow = !isHistoricalWindow && range !== 'mtd';
   const activeCurrencyCode = capabilities?.displayCurrency ?? 'USD';
   const kpiPrimarySpendUsd = isHistoricalWindow ? summary.totalUsd : forecast.mtdSpendUsd;
+  const formattedPrimarySpend = formatDisplayCurrency(kpiPrimarySpendUsd, {
+    decimals: activeCurrencyCode === 'USD' ? (kpiPrimarySpendUsd < 10 ? 2 : 0) : undefined,
+  });
+
+  // 4-Up Attached KPI Tab Strip Items (Preline Analytics Hero)
+  const spendPriorDeltaPct =
+    previousPeriod && previousPeriod.spendUsd > 0
+      ? ((summary.totalUsd - previousPeriod.spendUsd) / previousPeriod.spendUsd) * 100
+      : null;
+
+  const adoptionPriorDeltaPct =
+    !isUserScope && previousPeriod && previousPeriod.activeUsers > 0
+      ? (((adoption?.activeUsersCount ?? summary.activeUsersCount) - previousPeriod.activeUsers) /
+          previousPeriod.activeUsers) *
+        100
+      : null;
+
+  const kpiTabItems: AttachedKpiTabItem[] = [
+    {
+      id: 'spend',
+      label: isHistoricalWindow ? 'Period Spend' : 'MTD Spend vs. Cap',
+      icon: <Wallet className="size-4" strokeWidth={1.75} aria-hidden="true" />,
+      value: formattedPrimarySpend,
+      badge: isScopeUncapped
+        ? 'Uncapped'
+        : !isHistoricalWindow && forecast.projectedEomPct !== null
+          ? `${Math.round(forecast.projectedEomPct)}% EOM`
+          : scope.utilizationPct !== null
+            ? `${formatPercent(scope.utilizationPct, 1)} cap`
+            : undefined,
+      delta:
+        spendPriorDeltaPct !== null
+          ? `${Math.abs(spendPriorDeltaPct).toFixed(1)}%`
+          : !isScopeUncapped && scope.utilizationPct !== null
+            ? `${formatPercent(scope.utilizationPct, 1)} cap`
+            : undefined,
+      deltaDirection:
+        spendPriorDeltaPct !== null
+          ? spendPriorDeltaPct >= 0
+            ? 'up'
+            : 'down'
+          : 'flat',
+      deltaPositive: spendPriorDeltaPct !== null ? spendPriorDeltaPct <= 0 : undefined,
+      subtext:
+        !isScopeUncapped && forecast.projectedHardStopDate
+          ? `Hard stop projected ${forecast.projectedHardStopDate}`
+          : !isScopeUncapped && forecast.projectedDowngradeDate
+            ? `90% downgrade projected ${forecast.projectedDowngradeDate}`
+            : `Est. EOM ${formatDisplayCurrency(forecast.projectedEomUsd, { decimals: 0 })} · ${formatDisplayCurrency(forecast.avgDailyBurnUsd)}/day`,
+    },
+    {
+      id: 'savings',
+      label: 'PAYG ROI & Savings',
+      icon: <Sparkles className="size-4" strokeWidth={1.75} aria-hidden="true" />,
+      value:
+        showSeatBenchmark && roi.paygVsSeatsSavingsUsd !== null
+          ? `${roi.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}${formatDisplayCurrency(Math.abs(roi.paygVsSeatsSavingsUsd), { decimals: 0 })}`
+          : formatDisplayCurrency(totalOptSaved, {
+              decimals: activeCurrencyCode === 'USD' ? (totalOptSaved < 10 ? 2 : 0) : undefined,
+            }),
+      badge:
+        showSeatBenchmark && roi.paygVsSeatsSavingsPct !== null
+          ? `${Math.abs(roi.paygVsSeatsSavingsPct).toFixed(0)}% ${(roi.paygVsSeatsSavingsUsd ?? 0) >= 0 ? 'vs seats' : 'over seats'}`
+          : `${roi?.effectiveDiscountPct.toFixed(0) ?? 0}% eff. disc.`,
+      delta:
+        showSeatBenchmark && roi.paygVsSeatsSavingsPct !== null
+          ? `${Math.abs(roi.paygVsSeatsSavingsPct).toFixed(0)}%`
+          : `${formatPercent(summary.cacheHitRatePct, 0)} cache`,
+      deltaDirection:
+        showSeatBenchmark && roi.paygVsSeatsSavingsUsd !== null
+          ? roi.paygVsSeatsSavingsUsd >= 0
+            ? 'up'
+            : 'down'
+          : totalOptSaved > 0
+            ? 'up'
+            : 'flat',
+      deltaPositive:
+        showSeatBenchmark && roi.paygVsSeatsSavingsUsd !== null
+          ? roi.paygVsSeatsSavingsUsd >= 0
+          : totalOptSaved > 0,
+      subtext: `Cache ${formatDisplayCurrency(summary.cacheSavingsUsd)} · Downgrade ${formatDisplayCurrency(summary.downgradeSavingsUsd)}`,
+    },
+    {
+      id: 'adoption',
+      label: isUserScope ? 'Cost / Request' : 'Adoption & Cost / Dev',
+      icon: <Users className="size-4" strokeWidth={1.75} aria-hidden="true" />,
+      value: isUserScope
+        ? formatCurrency(summary.avgCostPerRequestUsd, 4)
+        : formatPercent(adoption?.adoptionRatePct ?? 0, 0),
+      badge: isUserScope
+        ? `${data.engagement?.activeDays ?? 0}d active`
+        : `${adoption?.activeUsersCount ?? summary.activeUsersCount} / ${adoption?.provisionedUsersCount ?? summary.activeUsersCount} active`,
+      delta:
+        adoptionPriorDeltaPct !== null
+          ? `${Math.abs(adoptionPriorDeltaPct).toFixed(0)}%`
+          : `${formatPercent(summary.cacheHitRatePct, 0)} cache`,
+      deltaDirection:
+        adoptionPriorDeltaPct !== null
+          ? adoptionPriorDeltaPct >= 0
+            ? 'up'
+            : 'down'
+          : 'flat',
+      deltaPositive: adoptionPriorDeltaPct !== null ? adoptionPriorDeltaPct >= 0 : true,
+      subtext: isUserScope
+        ? `${summary.requestCount.toLocaleString('en-US')} reqs · ${formatTokens(summary.totalTokens)} tok`
+        : `Avg ${formatCurrency(adoption?.avgSpendPerActiveUserUsd ?? summary.avgCostPerActiveUserUsd, 2)} / dev · ${formatTokens(summary.totalTokens)} tok`,
+    },
+    {
+      id: 'guardrails',
+      label: 'Guardrails & Approvals',
+      icon: <ShieldAlert className="size-4" strokeWidth={1.75} aria-hidden="true" />,
+      value: `${guardrails?.blockedCount ?? 0} Blocked`,
+      badge: `${guardrails?.downgradedCount ?? 0} downgraded`,
+      delta: `${guardrails?.pendingTopupsCount ?? 0} pending`,
+      deltaDirection:
+        (guardrails?.blockedCount ?? 0) > 0 || (guardrails?.downgradedCount ?? 0) > 0
+          ? 'down'
+          : 'flat',
+      deltaPositive:
+        (guardrails?.blockedCount ?? 0) === 0 && (guardrails?.downgradedCount ?? 0) === 0,
+      subtext: `${guardrails?.nearCapCount ?? 0} near-cap · ${pluralize(guardrails?.pendingTopupsCount ?? 0, 'pending top-up')}`,
+    },
+  ];
+
+  // Row 2 Left: BarOverlayLeaderboard rows for Top Models
+  const maxModelShare = Math.max(1, ...data.byModel.map((m) => m.sharePct));
+  const modelLeaderboardRows: BarOverlayLeaderboardRow[] = data.byModel.slice(0, 6).map((m) => ({
+    id: m.modelId,
+    label: m.displayName,
+    icon: <ModelVendorIcon provider={m.provider} modelId={m.modelId} size={15} />,
+    sharePct: (m.sharePct / maxModelShare) * 100,
+    primaryValue: formatDisplayCurrency(m.totalUsd, {
+      decimals: activeCurrencyCode === 'USD' ? (m.totalUsd < 10 ? 2 : 0) : undefined,
+    }),
+    secondaryValue: `${m.sharePct.toFixed(0)}%`,
+    onClick: () => scrollToBreakdown('model'),
+  }));
+
+  // Row 2 Right: BarOverlayLeaderboard rows for Business Units / Child Scopes
+  const childSpendSum = Math.max(
+    0.000001,
+    data.byChildScope.reduce((acc, r) => acc + r.totalUsd, 0),
+  );
+  const maxChildSpend = Math.max(0.000001, ...data.byChildScope.map((r) => r.totalUsd));
+  const scopeLeaderboardRows: BarOverlayLeaderboardRow[] = data.byChildScope
+    .slice(0, 5)
+    .map((row) => ({
+      id: row.scopeId,
+      label: row.scopeName,
+      sublabel: row.costCenter ? row.costCenter : undefined,
+      sharePct: (row.totalUsd / maxChildSpend) * 100,
+      primaryValue: formatDisplayCurrency(row.totalUsd, {
+        decimals: activeCurrencyCode === 'USD' ? (row.totalUsd < 10 ? 2 : 0) : undefined,
+      }),
+      secondaryValue:
+        row.utilizationPct !== null && !row.monthlyUncapped
+          ? `${Math.round(row.utilizationPct)}% cap`
+          : `${Math.round((row.totalUsd / childSpendSum) * 100)}%`,
+      onClick: row.scopeType !== 'surface' ? () => handleDrillRow(row) : undefined,
+    }));
+
+  const cappedScopesForMeters = data.byChildScope
+    .filter((r) => !r.monthlyUncapped && r.utilizationPct !== null && r.effectiveLimitUsd !== null)
+    .slice(0, 3);
+
+  // User-scope Client Surfaces BarOverlayLeaderboard rows
+  const maxSurfaceShare = Math.max(1, ...data.bySurface.map((s) => s.sharePct));
+  const surfaceLeaderboardRows: BarOverlayLeaderboardRow[] = data.bySurface.slice(0, 5).map((s) => ({
+    id: s.clientSurface,
+    label: s.clientSurface,
+    sharePct: (s.sharePct / maxSurfaceShare) * 100,
+    primaryValue: formatCurrency(s.totalUsd, 2),
+    secondaryValue: `${s.sharePct.toFixed(0)}%`,
+  }));
+
+  // Cache Efficiency Gauge segments (Preline CRM SemiCircleArcGauge — arc matches exact cacheHitRatePct)
+  const totalInputTokens = summary.uncachedInputTokens + summary.cachedInputTokens;
+  const cacheTargetGap = summary.cacheHitRatePct - 70;
+  const cacheGaugeSegments = [
+    {
+      label: 'Cached input',
+      value: `${formatTokens(summary.cachedInputTokens)} tok`,
+      sharePct: Math.max(0, summary.cacheHitRatePct),
+      color: 'var(--plot)',
+    },
+    {
+      label: 'Uncached input',
+      value: `${formatTokens(summary.uncachedInputTokens)} tok`,
+      sharePct: 0,
+      color: 'var(--previous)',
+    },
+    {
+      label: 'Cache savings',
+      value: formatDisplayCurrency(summary.cacheSavingsUsd),
+      sharePct: 0,
+      color: 'var(--chart-cyan)',
+    },
+    {
+      label: 'Downgrade saved',
+      value: formatDisplayCurrency(summary.downgradeSavingsUsd),
+      sharePct: 0,
+      color: 'var(--blue-3)',
+    },
+  ];
 
   return (
     <div
       className={cn('space-y-5 transition-opacity duration-150', refreshing && 'opacity-75')}
       data-testid="dashboard-page"
     >
-      {/* Unified Header & Filter Bar */}
-      <div className="space-y-2.5">
+      {/* Preline Analytics Header + Toolbar + Underline Tabs */}
+      <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
-            <h1 className="text-[24px] leading-8 font-semibold tracking-[-0.02em] text-ink">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2.5">
+            <h1 className="text-[20px] leading-7 font-semibold tracking-[-0.02em] text-ink">
               Dashboard
             </h1>
-
-            <div
-              role="tablist"
-              aria-label="FinOps dashboard section"
-              className="inline-flex max-w-full overflow-x-auto no-scrollbar rounded-lg bg-well p-0.5 text-[12.5px]"
-            >
-              {(
-                [
-                  ['overview', 'Overview'],
-                  ['efficiency', 'Efficiency & Waste'],
-                  ['tools', 'Tools & Agent'],
-                  ['simulator', 'What-If Simulator'],
-                  ['chargeback', 'Chargeback & FOCUS'],
-                ] as const
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  id={`dashboard-subtab-${id}`}
-                  data-testid={`dashboard-subtab-${id}`}
-                  role="tab"
-                  aria-selected={dashTab === id}
-                  onClick={() => setDashTab(id)}
-                  className={cn(
-                    'shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition-colors',
-                    dashTab === id
-                      ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                      : 'text-mid hover:text-ink',
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
 
             <AsyncScopePicker
               tree={tree}
@@ -945,8 +2031,14 @@ export function DashboardPage({
             />
 
             {scope.clamped ? (
-              <span className="rounded-md border border-line bg-well px-2 py-1 text-[11.5px] font-medium text-mid">
+              <span className="rounded-full border border-line bg-well px-2.5 py-0.5 text-[11px] font-medium text-mid">
                 Role-scoped
+              </span>
+            ) : null}
+
+            {scope.costCenter ? (
+              <span className="rounded-full border border-line bg-card px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-muted">
+                {scope.costCenter}
               </span>
             ) : null}
           </div>
@@ -957,7 +2049,7 @@ export function DashboardPage({
                 type="button"
                 id="dashboard-resume-onboarding"
                 onClick={onOpenOnboarding}
-                className="ledger-btn-primary h-9 text-[13px]"
+                className="ledger-btn-primary h-9 text-xs"
               >
                 Finish setup
               </button>
@@ -967,7 +2059,7 @@ export function DashboardPage({
             <div
               role="group"
               aria-label="Dashboard timeframe"
-              className="inline-flex h-9 max-w-full items-center overflow-x-auto no-scrollbar rounded-lg bg-well p-0.5 text-[12.5px]"
+              className="inline-flex h-9 max-w-full items-center overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well p-0.5 text-xs"
             >
               {RANGE_OPTIONS.map((opt) => (
                 <button
@@ -979,7 +2071,7 @@ export function DashboardPage({
                   className={cn(
                     'shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 font-medium transition-colors',
                     !month && range === opt.id
-                      ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
+                      ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
                       : 'text-mid hover:text-ink',
                   )}
                 >
@@ -989,14 +2081,14 @@ export function DashboardPage({
             </div>
 
             {/* Historical Month Picker (YYYY-MM) */}
-            <label className="relative flex h-9 items-center gap-1.5 rounded-lg border border-line bg-card px-2.5 text-[12.5px] font-medium text-mid hover:border-border-strong">
-              <Calendar className="size-3.5 text-muted" strokeWidth={1.75} />
+            <label className="relative flex h-9 items-center gap-1.5 rounded-lg border border-line bg-card px-2.5 text-xs font-medium text-mid transition-colors hover:border-line-strong">
+              <Calendar className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
               <select
                 id="dashboard-month-select"
                 aria-label="Select billing month"
                 value={month ?? ''}
                 onChange={(e) => setMonth(e.target.value || null)}
-                className="cursor-pointer appearance-none bg-transparent pr-1 text-[12.5px] font-medium text-ink focus:outline-none"
+                className="cursor-pointer appearance-none bg-transparent pr-1 text-xs font-medium text-ink focus:outline-none"
               >
                 <option value="">Month…</option>
                 {monthOptions.map((m) => (
@@ -1013,7 +2105,7 @@ export function DashboardPage({
               aria-label="Filter model provider"
               value={provider}
               onChange={(e) => setProvider(e.target.value as ProviderFilter)}
-              className="h-9 rounded-lg border border-line bg-card px-2.5 text-[12.5px] font-medium text-ink focus:border-plot focus:outline-none"
+              className="h-9 rounded-lg border border-line bg-card px-2.5 text-xs font-medium text-ink focus:border-plot focus:outline-none"
             >
               <option value="all">All providers</option>
               <option value="google">1P Gemini</option>
@@ -1022,7 +2114,7 @@ export function DashboardPage({
               <option value="xai">xAI Grok</option>
             </select>
 
-            {/* Quiet Data Health & Source Filter Popover */}
+            {/* Data Health & Source Filter Popover */}
             <TelemetryHealthPopover
               activeSource={source}
               onSelectSource={(next) => {
@@ -1046,7 +2138,7 @@ export function DashboardPage({
               data-testid="dashboard-export-csv"
               disabled={exportingCsv}
               onClick={() => void handleExportCsv()}
-              className="ledger-btn-secondary h-9 text-[12.5px]"
+              className="ledger-btn-secondary h-9 text-xs"
             >
               <DownloadIcon size={14} />
               {exportingCsv ? 'Exporting…' : 'CSV'}
@@ -1074,21 +2166,66 @@ export function DashboardPage({
           </div>
         </div>
 
-        {/* Interactive Scope Breadcrumb + Quiet Timestamp */}
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+        {/* Crisp Preline Underline Tab Bar */}
+        <div className="border-b border-line">
+          <div
+            role="tablist"
+            aria-label="FinOps dashboard section"
+            className="-mb-px flex max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap no-scrollbar"
+          >
+            {(
+              [
+                ['overview', 'Overview'],
+                ['efficiency', 'Efficiency & Waste'],
+                ['tools', 'Tools & Agent'],
+                ['simulator', 'What-If Simulator'],
+                ['chargeback', 'Chargeback & FOCUS'],
+              ] as const
+            ).map(([id, label]) => {
+              const active = dashTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  id={`dashboard-subtab-${id}`}
+                  data-testid={`dashboard-subtab-${id}`}
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setDashTab(id)}
+                  className={cn(
+                    'shrink-0 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-plot/40',
+                    active
+                      ? 'border-plot font-semibold text-plot'
+                      : 'border-transparent font-medium text-mid hover:border-line-strong hover:text-ink',
+                  )}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Interactive Scope Breadcrumb + Quiet Billing Timestamp */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <nav aria-label="Scope breadcrumb" className="flex flex-wrap items-center gap-1 text-mid">
             {breadcrumbs.map((crumb, idx) => {
               const isLast = idx === breadcrumbs.length - 1;
               return (
-                <span key={`${crumb.scopeType}-${crumb.scopeId}`} className="inline-flex items-center gap-1">
-                  {idx > 0 ? <ChevronRight className="size-3.5 text-muted" strokeWidth={1.75} /> : null}
+                <span
+                  key={`${crumb.scopeType}-${crumb.scopeId}`}
+                  className="inline-flex items-center gap-1"
+                >
+                  {idx > 0 ? (
+                    <ChevronRight className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+                  ) : null}
                   {isLast ? (
                     <span className="font-semibold text-ink">{crumb.scopeName}</span>
                   ) : (
                     <button
                       type="button"
                       onClick={() => applyScope(crumb.scopeType, crumb.scopeId, crumb.scopeName)}
-                      className="rounded px-1 py-0.5 hover:bg-well hover:text-ink"
+                      className="rounded px-1 py-0.5 transition-colors hover:bg-well hover:text-ink"
                     >
                       {crumb.scopeName}
                     </button>
@@ -1096,20 +2233,15 @@ export function DashboardPage({
                 </span>
               );
             })}
-            {scope.costCenter ? (
-              <span className="ml-2 rounded bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] text-muted">
-                {scope.costCenter}
-              </span>
-            ) : null}
           </nav>
 
           <span
-            className="inline-flex items-center gap-1.5 text-[11.5px] text-muted tabular-nums"
+            className="inline-flex items-center gap-1.5 text-[11.5px] text-muted tabular-nums-strict"
             title={`Generated ${data.generatedAt} · Reset timezone ${effectiveTimezone}`}
           >
-            <Clock className="size-3" strokeWidth={1.75} />
-            {effectiveTimezone} · {month ? `Billing ${month}` : `Cycle ${forecast.billingMonth}`} · Updated{' '}
-            {formatDateTime(data.generatedAt)}
+            <Clock className="size-3" strokeWidth={1.75} aria-hidden="true" />
+            {effectiveTimezone} · {month ? `Billing ${month}` : `Cycle ${forecast.billingMonth}`} ·
+            Updated {formatDateTime(data.generatedAt)}
           </span>
         </div>
       </div>
@@ -1126,16 +2258,18 @@ export function DashboardPage({
         <div
           role="alert"
           data-testid="dashboard-anomaly-banner"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-alert-border bg-status-alert-bg/60 px-4 py-2.5 text-[12.5px] text-status-alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-alert-border bg-status-alert-bg/60 px-4 py-2.5 text-xs text-status-alert"
         >
           <span className="flex items-center gap-2">
-            <AlertTriangle className="size-4 shrink-0" strokeWidth={1.75} />
-            <strong>Spend spike detected:</strong> Today ({formatCurrency(forecast.todaySpendUsd, 2)})
-            is <strong className="font-mono-tabular">{forecast.anomalyRatio.toFixed(1)}×</strong>{' '}
-            the 7-day rolling average ({formatCurrency(forecast.rolling7dAvgUsd, 2)}/day).
+            <AlertTriangle className="size-4 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+            <span>
+              <strong>Spend spike detected:</strong> Today ({formatCurrency(forecast.todaySpendUsd, 2)})
+              is <strong className="font-mono-tabular">{forecast.anomalyRatio.toFixed(1)}×</strong>{' '}
+              the 7-day rolling average ({formatCurrency(forecast.rolling7dAvgUsd, 2)}/day).
+            </span>
           </span>
           <div className="flex items-center gap-3">
-            <span className="font-mono-tabular text-[12px] text-mid">{scope.scopeName}</span>
+            <span className="font-mono-tabular text-xs text-mid">{scope.scopeName}</span>
             {dashTab === 'overview' ? (
               <button
                 type="button"
@@ -1152,10 +2286,10 @@ export function DashboardPage({
       {degradedSources.length > 0 ? (
         <div
           role="status"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-alert-border bg-status-alert-bg/45 px-4 py-2 text-[12px] text-status-alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-alert-border bg-status-alert-bg/45 px-4 py-2 text-xs text-status-alert"
         >
           <span className="flex items-center gap-2">
-            <AlertTriangle className="size-3.5 shrink-0" strokeWidth={1.75} />
+            <AlertTriangle className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
             <span>
               <strong>Telemetry notice:</strong>{' '}
               {degradedSources.map((s) => `${s.label}: ${s.note}`).join(' · ')}
@@ -1173,6 +2307,7 @@ export function DashboardPage({
         </div>
       ) : null}
 
+      {/* FinOps Sub-Views */}
       {dashTab === 'efficiency' ? (
         loadingEfficiency && !efficiencyData ? (
           <LoadingLedger rows={5} />
@@ -1274,941 +2409,1074 @@ export function DashboardPage({
           />
         ) : null
       ) : (
-      <>
-      {/* Band 1: 4 Executive & Manager Decision KPI Cards */}
-      <section
-        aria-label="Executive ROI and budget KPIs"
-        className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
-      >
-        {/* KPI 1: MTD Spend vs Monthly Cap (DASH-02 / DASH-05 / 6B) */}
-        <article
-          className="ledger-surface flex flex-col justify-between p-5"
-          data-testid="kpi-spend-pacing"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12.5px] font-medium text-mid">
-              {isHistoricalWindow ? 'Period spend' : 'MTD spend vs. monthly cap'}
-            </span>
-            {isScopeUncapped ? (
-              <span
-                data-testid="kpi-uncapped-badge"
-                className="rounded-md bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid"
-              >
-                Uncapped
-              </span>
-            ) : !isHistoricalWindow && forecast.projectedEomPct !== null ? (
-              <span
-                className={cn(
-                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono-tabular text-[11.5px] font-semibold',
-                  forecast.projectedEomPct >= 100
-                    ? 'bg-status-blocked-bg text-status-blocked'
-                    : forecast.projectedEomPct >= 90
-                      ? 'bg-status-downgraded-bg text-status-downgraded'
-                      : 'bg-positive-soft text-positive',
-                )}
-              >
-                {Math.round(forecast.projectedEomPct)}% EOM
-              </span>
-            ) : null}
-          </div>
-
-          <div className="mt-2.5 flex flex-wrap items-baseline gap-2">
-            <span
-              data-testid="dashboard-total-usd"
-              title={formatUsdSubtitle(kpiPrimarySpendUsd) ?? undefined}
-              className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink"
-            >
-              {formatDisplayCurrency(kpiPrimarySpendUsd, {
-                decimals: activeCurrencyCode === 'USD' ? (kpiPrimarySpendUsd < 10 ? 2 : 0) : undefined,
-              })}
-            </span>
-            {isScopeUncapped ? (
-              <span className="font-mono-tabular text-[12.5px] text-muted">
-                · Uncapped
-              </span>
-            ) : scope.effectiveLimitUsd !== null ? (
-              <span
-                title={formatUsdSubtitle(scope.effectiveLimitUsd, 0) ?? undefined}
-                className="font-mono-tabular text-[12.5px] text-muted"
-              >
-                / {formatDisplayCurrency(scope.effectiveLimitUsd, { decimals: 0 })} cap
-              </span>
-            ) : null}
-          </div>
-
-          <div className="mt-3 space-y-1.5">
-            {isScopeUncapped ? (
-              <div
-                aria-label="Uncapped budget"
-                className="h-2 w-full overflow-hidden rounded-full bg-well"
-              />
-            ) : scope.utilizationPct !== null ? (
-              <BudgetBar utilizationPct={scope.utilizationPct} compact />
-            ) : null}
-            <p className="text-[11.5px] text-mid tabular-nums">
-              {!isScopeUncapped && forecast.projectedHardStopDate ? (
-                <span className="font-medium text-status-blocked">
-                  Hard stop projected {forecast.projectedHardStopDate}
-                </span>
-              ) : !isScopeUncapped && forecast.projectedDowngradeDate ? (
-                <span className="font-medium text-status-downgraded">
-                  90% downgrade projected {forecast.projectedDowngradeDate}
-                </span>
-              ) : (
-                <>
-                  Est. EOM{' '}
-                  <strong
-                    title={formatUsdSubtitle(forecast.projectedEomUsd, 0) ?? undefined}
-                    className="text-ink"
-                  >
-                    {formatDisplayCurrency(forecast.projectedEomUsd, { decimals: 0 })}
-                  </strong>{' '}
-                  · {formatDisplayCurrency(forecast.avgDailyBurnUsd)}/day
-                </>
-              )}
-            </p>
-            {isRollingWindow ? (
-              <p
-                data-testid="kpi-rolling-window-secondary"
-                className="font-mono-tabular text-[11px] text-muted"
-                title={formatUsdSubtitle(summary.totalUsd) ?? undefined}
-              >
-                Rolling {range.toUpperCase()} window:{' '}
-                <strong className="text-ink">{formatDisplayCurrency(summary.totalUsd)}</strong>
-                {formatUsdSubtitle(kpiPrimarySpendUsd)
-                  ? ` · MTD ${formatUsdSubtitle(kpiPrimarySpendUsd)}`
-                  : ''}
-              </p>
-            ) : formatUsdSubtitle(kpiPrimarySpendUsd) ? (
-              <p className="font-mono-tabular text-[11px] text-muted">
-                {formatUsdSubtitle(kpiPrimarySpendUsd)}
-              </p>
-            ) : null}
-          </div>
-        </article>
-
-        {/* KPI 2: PAYG Value & Optimization ROI */}
-        <article
-          className="ledger-surface flex flex-col justify-between p-5"
-          data-testid="kpi-payg-roi"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12.5px] font-medium text-mid">PAYG ROI &amp; savings</span>
-            {showSeatBenchmark && roi.paygVsSeatsSavingsPct !== null ? (
-              <span
-                title={`Compared against ${formatCurrency(roi.seatBenchmarkUsdPerUser, 0)}/user/mo fixed-seat benchmark (pro-rated ${(roi.periodProrationFactor * 100).toFixed(0)}% for window)`}
-                className={cn(
-                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono-tabular text-[11.5px] font-semibold',
-                  (roi.paygVsSeatsSavingsUsd ?? 0) >= 0
-                    ? 'bg-positive-soft text-positive'
-                    : 'bg-status-alert-bg text-status-alert',
-                )}
-              >
-                {(roi.paygVsSeatsSavingsUsd ?? 0) >= 0 ? (
-                  <TrendingDown className="size-3" strokeWidth={2} />
-                ) : (
-                  <TrendingUp className="size-3" strokeWidth={2} />
-                )}
-                {Math.abs(roi.paygVsSeatsSavingsPct).toFixed(0)}%{' '}
-                {(roi.paygVsSeatsSavingsUsd ?? 0) >= 0 ? 'vs seats' : 'over seats'}
-              </span>
-            ) : (
-              <span className="rounded-md bg-positive-soft px-1.5 py-0.5 font-mono-tabular text-[11.5px] font-semibold text-positive">
-                {roi?.effectiveDiscountPct.toFixed(0) ?? 0}% eff. discount
-              </span>
-            )}
-          </div>
-
-          <div className="mt-2.5 flex items-baseline gap-2">
-            {showSeatBenchmark && roi.paygVsSeatsSavingsUsd !== null ? (
-              <>
-                <span
-                  title={formatUsdSubtitle(roi.paygVsSeatsSavingsUsd, 0) ?? undefined}
-                  className={cn(
-                    'font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em]',
-                    roi.paygVsSeatsSavingsUsd >= 0 ? 'text-positive' : 'text-status-alert',
-                  )}
-                >
-                  {roi.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}
-                  {formatDisplayCurrency(Math.abs(roi.paygVsSeatsSavingsUsd), { decimals: 0 })}
-                </span>
-                <span className="text-[12px] text-muted">
-                  vs {formatDisplayCurrency(roi.equivalentSeatCostUsd ?? 0, { decimals: 0 })} seats
-                </span>
-              </>
-            ) : (
-              <>
-                <span
-                  title={formatUsdSubtitle(totalOptSaved) ?? undefined}
-                  className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-positive"
-                >
-                  {formatDisplayCurrency(totalOptSaved, {
-                    decimals: activeCurrencyCode === 'USD' ? (totalOptSaved < 10 ? 2 : 0) : undefined,
-                  })}
-                </span>
-                <span className="text-[12px] text-muted">guardrail savings</span>
-              </>
-            )}
-          </div>
-
-          <div className="mt-3 space-y-0.5 text-[11.5px] text-mid tabular-nums">
-            <p>
-              Cache {formatDisplayCurrency(summary.cacheSavingsUsd)} · Downgrade{' '}
-              {formatDisplayCurrency(summary.downgradeSavingsUsd)}
-            </p>
-            {showSeatBenchmark && roi ? (
-              <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
-                <span>
-                  {roi.idleProvisionedUsersCount} idle seats @ $0 (
-                  {formatDisplayCurrency(roi.idleSeatWasteAvoidedUsd ?? 0, { decimals: 0 })} avoided)
-                </span>
-                {isOrgAdmin ? (
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('gateway', { gatewayTab: 'ops' })}
-                    className="shrink-0 font-medium text-plot hover:underline"
-                  >
-                    ${roi.seatBenchmarkUsdPerUser}/seat
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-        </article>
-
-        {/* KPI 3: Adoption & Unit Economics */}
-        <article
-          className="ledger-surface flex flex-col justify-between p-5"
-          data-testid="kpi-adoption"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12.5px] font-medium text-mid">
-              {isUserScope ? 'Engineer unit economics' : 'Adoption & cost / dev'}
-            </span>
-            <Users className="size-3.5 text-muted" strokeWidth={1.75} />
-          </div>
-
-          <div className="mt-2.5 flex items-baseline gap-2">
-            {isUserScope ? (
-              <>
-                <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
-                  {formatCurrency(summary.avgCostPerRequestUsd, 4)}
-                </span>
-                <span className="text-[12px] text-muted">/ request</span>
-              </>
-            ) : (
-              <>
-                <span className="font-mono-tabular text-[26px] leading-8 font-bold tracking-[-0.02em] text-ink">
-                  {formatPercent(adoption?.adoptionRatePct ?? 0)}
-                </span>
-                <span className="font-mono-tabular text-[12px] text-muted">
-                  {adoption?.activeUsersCount ?? summary.activeUsersCount} /{' '}
-                  {adoption?.provisionedUsersCount ?? summary.activeUsersCount} active
-                </span>
-              </>
-            )}
-          </div>
-
-          <div className="mt-3 space-y-0.5 text-[11.5px] text-mid tabular-nums">
-            {isUserScope ? (
-              <>
-                <p>
-                  {summary.requestCount.toLocaleString('en-US')} reqs ·{' '}
-                  {formatTokens(summary.totalTokens)} tok
-                </p>
-                <p className="text-[11px] text-muted">
-                  {formatPercent(summary.cacheHitRatePct)} prompt cache ·{' '}
-                  {data.engagement?.activeDays ?? 0} active days
-                </p>
-              </>
-            ) : (
-              <>
-                <p>
-                  Avg <strong className="text-ink">{formatCurrency(adoption?.avgSpendPerActiveUserUsd ?? summary.avgCostPerActiveUserUsd, 2)}</strong> / active dev
-                  {adoption && adoption.medianSpendPerActiveUserUsd > 0
-                    ? ` · Median ${formatCurrency(adoption.medianSpendPerActiveUserUsd, 2)}`
-                    : ''}
-                </p>
-                <p className="text-[11px] text-muted">
-                  {summary.requestCount.toLocaleString('en-US')} reqs ·{' '}
-                  {formatPercent(summary.cacheHitRatePct)} cache hit
-                </p>
-              </>
-            )}
-          </div>
-        </article>
-
-        {/* KPI 4: Guardrail Risk & Approvals */}
-        <article
-          className="ledger-surface flex flex-col justify-between p-5"
-          data-testid="kpi-guardrails"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12.5px] font-medium text-mid">Guardrails &amp; approvals</span>
-            <ShieldAlert className="size-3.5 text-muted" strokeWidth={1.75} />
-          </div>
-
-          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() =>
-                onNavigate('budgets', { budgetsTab: 'people', statusFilter: 'blocked' })
-              }
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] font-semibold transition-colors tabular-nums',
-                (guardrails?.blockedCount ?? 0) > 0
-                  ? 'border-status-blocked-border bg-status-blocked-bg text-status-blocked'
-                  : 'border-line bg-paper text-mid hover:bg-well',
-              )}
-            >
-              <span>{guardrails?.blockedCount ?? 0}</span>
-              <span className="font-medium">Blocked</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onNavigate('budgets', { budgetsTab: 'people', statusFilter: 'downgraded' })
-              }
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] font-semibold transition-colors tabular-nums',
-                (guardrails?.downgradedCount ?? 0) > 0
-                  ? 'border-status-downgraded-border bg-status-downgraded-bg text-status-downgraded'
-                  : 'border-line bg-paper text-mid hover:bg-well',
-              )}
-            >
-              <span>{guardrails?.downgradedCount ?? 0}</span>
-              <span className="font-medium">Downgraded</span>
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                onNavigate('budgets', { budgetsTab: 'people', statusFilter: 'alert' })
-              }
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] font-semibold transition-colors tabular-nums',
-                (guardrails?.nearCapCount ?? 0) > 0
-                  ? 'border-status-alert-border bg-status-alert-bg text-status-alert'
-                  : 'border-line bg-paper text-mid hover:bg-well',
-              )}
-            >
-              <span>{guardrails?.nearCapCount ?? 0}</span>
-              <span className="font-medium">Near-cap</span>
-            </button>
-          </div>
-
-          <div className="mt-3 flex items-center justify-between text-[11.5px] text-mid">
-            <span className="tabular-nums">
-              <strong className="text-ink">{guardrails?.pendingTopupsCount ?? 0}</strong> pending
-              top-up{(guardrails?.pendingTopupsCount ?? 0) === 1 ? '' : 's'}
-            </span>
-            <button
-              type="button"
-              onClick={() => onNavigate('budgets', { budgetsTab: 'approvals' })}
-              className="font-medium text-plot hover:underline"
-            >
-              Review →
-            </button>
-          </div>
-        </article>
-      </section>
-
-      {/* Band 2: Full-Width Unified Trend Hero + Clean MTD Runway Context (DASH-02 / DASH-05) */}
-      <div className="space-y-2">
-        {isRollingWindow ? (
-          <div
-            data-testid="dashboard-mtd-runway-strip"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-card px-4 py-2 text-[12px] text-mid"
+        <>
+          {/* ROW 1: Preline Analytics Unified Hero Card (Attached 4-Up KPI Tab Strip + Dual-Series Chart) */}
+          <section
+            aria-label="Executive ROI and budget telemetry"
+            data-testid="kpi-spend-pacing"
+            className="preline-card overflow-hidden"
           >
-            <div className="flex flex-wrap items-center gap-2 tabular-nums">
-              <span className="font-semibold text-ink">Monthly Burn-Up Runway</span>
-              <span>
-                MTD <strong className="font-mono-tabular text-ink">{formatDisplayCurrency(forecast.mtdSpendUsd)}</strong>
-                {isScopeUncapped
-                  ? ' (Uncapped)'
-                  : scope.effectiveLimitUsd !== null
-                    ? ` / ${formatDisplayCurrency(scope.effectiveLimitUsd, { decimals: 0 })} cap (${formatPercent(scope.utilizationPct ?? 0)})`
-                    : ''}
-              </span>
-              <span className="text-muted">·</span>
-              <span className="text-muted">
-                Day {forecast.daysElapsed}/{forecast.daysInMonth} ({forecast.billingMonth}) · Chart
-                below shows rolling {range.toUpperCase()} ({formatDisplayCurrency(summary.totalUsd)})
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setRange('mtd')}
-              className="font-medium text-plot hover:underline"
-            >
-              Switch chart to MTD →
-            </button>
-          </div>
-        ) : null}
-        <SpendTrendHeroPanel
-          dailySeries={data.dailySeries}
-          previousDailySeries={previousPeriod?.dailySeries}
-          previousSpendUsd={previousPeriod?.spendUsd}
-          previousRequests={previousPeriod?.requestCount}
-          previousCacheSavingsUsd={previousPeriod?.cacheSavingsUsd}
-          effectiveBudgetUsd={isScopeUncapped || isRollingWindow ? null : scope.effectiveLimitUsd}
-          subtitle={
-            isScopeUncapped
-              ? `${scope.scopeName} · MTD ${formatDisplayCurrency(forecast.mtdSpendUsd)} (Uncapped) · ${summary.requestCount.toLocaleString('en-US')} requests · ${formatTokens(summary.totalTokens)} tokens`
-              : `${scope.scopeName} · MTD ${formatDisplayCurrency(forecast.mtdSpendUsd)} / ${formatDisplayCurrency(scope.effectiveLimitUsd ?? 0, { decimals: 0 })} cap · ${summary.requestCount.toLocaleString('en-US')} requests · ${formatTokens(summary.totalTokens)} tokens`
-          }
-        />
-      </div>
+            <AttachedKpiTabStrip
+              items={kpiTabItems}
+              activeId={activeKpiTab}
+              onSelect={handleSelectKpiTab}
+            />
 
-      {/* Band 3: 3 Balanced Management Decision Tiles */}
-      <section
-        aria-label="Model mix, adoption concentration, and governance actions"
-        className="grid grid-cols-1 gap-4 lg:grid-cols-3"
-      >
-        {/* Tile 1: Model & 4-Way Token Economics Mix */}
-        <article className="ledger-surface flex flex-col justify-between p-6">
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[15.5px] font-semibold text-ink">Model &amp; token mix</h2>
-              <span className="rounded-md bg-well px-2 py-0.5 font-mono-tabular text-[11.5px] font-medium text-mid">
-                {summary.frontierSharePct.toFixed(0)}% frontier
-              </span>
-            </div>
-
-            {/* 4-Way Cost Bar */}
-            <div className="mt-4 flex h-5 gap-1">
-              {summary.totalUsd > 0 ? (
-                mixSegments
-                  .filter((s) => s.share > 0)
-                  .map((s) => (
-                    <span
-                      key={s.label}
-                      title={`${s.label}: ${formatCurrency(s.usd, 4)} (${s.share.toFixed(1)}%)`}
-                      className={cn('rounded-md hatch', s.fill)}
-                      style={{ flexGrow: Math.max(s.share, 3) }}
-                    />
-                  ))
-              ) : (
-                <span className="flex-1 rounded-md bg-well" />
-              )}
-            </div>
-
-            <div className="mt-2.5 grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11.5px]">
-              {mixSegments.map((s) => (
-                <div
-                  key={s.label}
-                  className="flex min-w-0 items-center justify-between gap-2"
-                >
-                  <span className="flex min-w-0 items-center gap-1.5 text-mid">
-                    <span className={cn('size-2 shrink-0 rounded-[2px]', s.fill)} />
-                    <span className="truncate whitespace-nowrap" title={s.label}>
-                      {s.label}
-                    </span>
-                  </span>
-                  <span className="shrink-0 text-right font-mono-tabular tabular-nums text-ink">
-                    {formatCurrency(s.usd, 2)}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            {/* Top 4 Models */}
-            <div className="mt-4 border-t border-line pt-3.5">
-              {data.byModel.length === 0 ? (
-                <p className="py-3 text-center text-[12.5px] text-muted">
-                  No model usage in selected period
-                </p>
-              ) : (
-                <ul className="space-y-2">
-                  {data.byModel.slice(0, 4).map((m) => (
-                    <li key={m.modelId} className="flex items-center justify-between gap-2 text-[12.5px]">
-                      <span className="flex min-w-0 items-center gap-2">
-                        <ModelVendorIcon provider={m.provider} size={15} />
-                        <span className="truncate font-medium text-ink">{m.displayName}</span>
-                      </span>
-                      <span className="shrink-0 font-mono-tabular text-mid">
-                        {formatCurrency(m.totalUsd, 2)}{' '}
-                        <span className="text-[11px] text-muted">({m.sharePct.toFixed(0)}%)</span>
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          </div>
-
-          <div className="mt-4 flex items-center justify-between border-t border-line pt-3 text-[12px] text-mid">
-            <span>{data.byModel.length} active model{data.byModel.length === 1 ? '' : 's'}</span>
-            <button
-              type="button"
-              onClick={() => setBreakdownTab('model')}
-              className="font-medium text-plot hover:underline"
-            >
-              Full breakdown ↓
-            </button>
-          </div>
-        </article>
-
-        {/* Tile 2: Adoption Funnel / Spend Distribution Concentration */}
-        <div className="flex flex-col">
-          {isUserScope ? (
-            <article className="ledger-surface flex h-full flex-col justify-between p-6">
-              <div>
-                <h2 className="text-[15.5px] font-semibold text-ink">Client surfaces</h2>
-                <p className="mt-1 text-[12px] text-muted">
-                  IDE &amp; CLI breakdown for {scope.scopeName}
-                </p>
-                <div className="mt-4 space-y-3">
-                  {data.bySurface.length === 0 ? (
-                    <p className="py-8 text-center text-[12.5px] text-muted">No surface activity</p>
-                  ) : (
-                    data.bySurface.slice(0, 5).map((s, idx) => (
-                      <div key={s.clientSurface} className="space-y-1">
-                        <div className="flex items-baseline justify-between text-[12.5px]">
-                          <span className="font-medium text-ink">{s.clientSurface}</span>
-                          <span className="font-mono-tabular text-mid">
-                            {formatCurrency(s.totalUsd, 2)} · {s.sharePct.toFixed(0)}%
-                          </span>
-                        </div>
-                        <div className="h-2 w-full overflow-hidden rounded-full bg-well">
-                          <div
-                            style={{ width: `${Math.min(100, Math.max(s.sharePct > 0 ? 4 : 0, s.sharePct))}%` }}
-                            className={cn(
-                              'h-full rounded-full hatch',
-                              idx === 0 ? 'bg-blue-5' : idx === 1 ? 'bg-blue-4' : 'bg-blue-3',
-                            )}
-                          />
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-              <p className="mt-4 border-t border-line pt-3 text-[12px] text-muted">
-                {formatTokens(summary.avgTokensPerRequest)} avg tokens / request
-              </p>
-            </article>
-          ) : (
-            <div className="relative h-full">
-              <div className="absolute top-5 right-5 z-10 inline-flex rounded-lg bg-well p-0.5 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setAdoptionTab('funnel')}
-                  className={cn(
-                    'rounded-md px-2 py-0.5 font-medium transition-colors',
-                    adoptionTab === 'funnel' ? 'bg-card text-ink shadow-xs' : 'text-mid hover:text-ink',
-                  )}
-                >
-                  Funnel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAdoptionTab('distribution')}
-                  className={cn(
-                    'rounded-md px-2 py-0.5 font-medium transition-colors',
-                    adoptionTab === 'distribution'
-                      ? 'bg-card text-ink shadow-xs'
-                      : 'text-mid hover:text-ink',
-                  )}
-                >
-                  Tiers
-                </button>
-              </div>
-              {adoptionTab === 'funnel' ? (
-                <AdoptionFunnelTile
-                  stages={
-                    adoption?.funnel ?? [
-                      { id: 'provisioned', label: 'Provisioned', count: 0, sharePct: 100 },
-                      { id: 'active', label: 'Active', count: 0, sharePct: 0 },
-                      { id: 'cached', label: 'Cache-Hit', count: 0, sharePct: 0 },
-                      { id: 'guardrailed', label: 'Guardrailed', count: 0, sharePct: 0 },
-                    ]
-                  }
-                  previousActiveUsers={previousPeriod?.activeUsers}
-                />
-              ) : (
-                <SpendDistributionTile
-                  buckets={adoption?.spendDistribution ?? []}
-                  medianSpendUsd={adoption?.medianSpendPerActiveUserUsd ?? 0}
-                  activeUsersCount={adoption?.activeUsersCount ?? summary.activeUsersCount}
-                />
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Tile 3: Actionable Governance Queue (Approvals + Alerts + Billing Health) */}
-        <article
-          className="ledger-surface flex flex-col justify-between p-6"
-          data-testid="dashboard-governance-card"
-        >
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <div
-                role="tablist"
-                aria-label="Governance queue"
-                className="inline-flex rounded-lg bg-well p-0.5 text-[12px]"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={governanceTab === 'approvals'}
-                  onClick={() => setGovernanceTab('approvals')}
-                  className={cn(
-                    'rounded-md px-2.5 py-0.5 font-medium transition-colors',
-                    governanceTab === 'approvals'
-                      ? 'bg-card text-ink shadow-xs'
-                      : 'text-mid hover:text-ink',
-                  )}
-                >
-                  Approvals ({pendingTopups.length})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={governanceTab === 'alerts'}
-                  onClick={() => setGovernanceTab('alerts')}
-                  className={cn(
-                    'rounded-md px-2.5 py-0.5 font-medium transition-colors',
-                    governanceTab === 'alerts'
-                      ? 'bg-card text-ink shadow-xs'
-                      : 'text-mid hover:text-ink',
-                  )}
-                >
-                  Alerts ({recentAlerts.filter((a) => !a.acknowledged).length})
-                </button>
-              </div>
-
-              <button
-                type="button"
-                onClick={() =>
-                  governanceTab === 'approvals'
-                    ? onNavigate('budgets', { budgetsTab: 'approvals' })
-                    : onNavigate('access', { accessTab: 'audit', auditPlane: 'alerts' })
+            <PrelineHeroTelemetryChart
+              metric={heroMetric}
+              onSelectMetric={handleSelectHeroMetric}
+              dailySeries={data.dailySeries}
+              previousDailySeries={previousPeriod?.dailySeries}
+              previousSpendUsd={previousPeriod?.spendUsd}
+              previousRequests={previousPeriod?.requestCount}
+              previousCacheSavingsUsd={previousPeriod?.cacheSavingsUsd}
+              effectiveBudgetUsd={isScopeUncapped || isRollingWindow ? null : scope.effectiveLimitUsd}
+              subtitle={
+                isScopeUncapped
+                  ? `${scope.scopeName} · MTD ${formatDisplayCurrency(forecast.mtdSpendUsd)} (Uncapped) · ${summary.requestCount.toLocaleString('en-US')} reqs · ${formatTokens(summary.totalTokens)} tok`
+                  : `${scope.scopeName} · MTD ${formatDisplayCurrency(forecast.mtdSpendUsd)} / ${formatDisplayCurrency(scope.effectiveLimitUsd ?? 0, { decimals: 0 })} cap · ${summary.requestCount.toLocaleString('en-US')} reqs · ${formatTokens(summary.totalTokens)} tok`
+              }
+              isScopeUncapped={isScopeUncapped}
+              isRollingWindow={isRollingWindow}
+              kpiPrimarySpendUsd={kpiPrimarySpendUsd}
+              guardrails={guardrails}
+              showSeatBenchmark={showSeatBenchmark}
+              seatBenchmarkUsd={roi?.seatBenchmarkUsdPerUser}
+              isOrgAdmin={isOrgAdmin}
+              onNavigateGuardrail={(target) => {
+                if (target === 'approvals') {
+                  onNavigate('budgets', { budgetsTab: 'approvals' });
+                } else {
+                  onNavigate('budgets', { budgetsTab: 'people', statusFilter: target });
                 }
-                className="text-[12px] font-medium text-plot hover:underline"
+              }}
+              onOpenBenchmarkSettings={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+            />
+
+            {isRollingWindow ? (
+              <div
+                data-testid="dashboard-mtd-runway-strip"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper/70 px-5 py-2.5 text-xs text-mid"
               >
-                View all
-              </button>
-            </div>
-
-            {governanceTab === 'approvals' ? (
-              pendingTopups.length === 0 ? (
-                <div className="py-10 text-center">
-                  <p className="text-[13px] font-medium text-ink">Queue clear</p>
-                  <p className="mt-1 text-[12px] text-muted">
-                    No pending budget top-up requests in this scope.
-                  </p>
+                <div className="flex flex-wrap items-center gap-2 tabular-nums-strict">
+                  <span className="font-semibold text-ink">Monthly Burn-Up Runway</span>
+                  <span>
+                    MTD{' '}
+                    <strong
+                      data-testid="dashboard-total-usd"
+                      title={formatUsdSubtitle(forecast.mtdSpendUsd) ?? undefined}
+                      className="font-mono-tabular text-ink"
+                    >
+                      {formatDisplayCurrency(forecast.mtdSpendUsd)}
+                    </strong>
+                    {isScopeUncapped
+                      ? ' (Uncapped)'
+                      : scope.effectiveLimitUsd !== null
+                        ? ` / ${formatDisplayCurrency(scope.effectiveLimitUsd, { decimals: 0 })} cap (${formatPercent(scope.utilizationPct ?? 0)})`
+                        : ''}
+                  </span>
+                  <span className="text-muted">·</span>
+                  <span
+                    data-testid="kpi-rolling-window-secondary"
+                    className="text-muted"
+                    title={formatUsdSubtitle(summary.totalUsd) ?? undefined}
+                  >
+                    Day {forecast.daysElapsed}/{forecast.daysInMonth} ({forecast.billingMonth}) ·
+                    Rolling {range.toUpperCase()} ({formatDisplayCurrency(summary.totalUsd)})
+                  </span>
                 </div>
-              ) : (
-                <div className="mt-4 divide-y divide-line">
-                  {pendingTopups.slice(0, 3).map((req) => (
-                    <div key={req.requestId} className="py-2.5 first:pt-0 last:pb-0">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <p className="truncate text-[13px] font-semibold text-ink">
-                            {req.scopeName}
-                          </p>
-                          <p className="truncate text-[11.5px] text-muted">
-                            {req.requesterName} · {formatScopeLabel(req.scopeType)}
-                          </p>
-                        </div>
-                        <span className="shrink-0 font-mono-tabular text-[12.5px] font-semibold text-plot">
-                          +{formatCurrency(req.requestedUsd, 0)} · {req.durationDays}d
-                        </span>
-                      </div>
-                      {req.canDecide ? (
-                        <div className="mt-2 flex items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={decidingId === req.requestId}
-                            onClick={() => void handleQuickDecision(req.requestId, 'approved')}
-                            className="ledger-btn-primary flex-1 py-1 text-[11.5px]"
-                          >
-                            <Check className="size-3.5" strokeWidth={2} />
-                            Approve
-                          </button>
-                          <button
-                            type="button"
-                            disabled={decidingId === req.requestId}
-                            onClick={() => void handleQuickDecision(req.requestId, 'rejected')}
-                            className="ledger-btn-secondary py-1 text-[11.5px]"
-                          >
-                            <X className="size-3.5" strokeWidth={2} />
-                            Reject
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              )
-            ) : recentAlerts.length === 0 ? (
-              <div className="py-10 text-center">
-                <p className="text-[13px] font-medium text-ink">No recent alerts</p>
-                <p className="mt-1 text-[12px] text-muted">
-                  All scopes are pacing within threshold rules.
-                </p>
-              </div>
-            ) : (
-              <ul className="mt-4 divide-y divide-line">
-                {recentAlerts.slice(0, 4).map((alert) => (
-                  <li key={alert.alertId} className="py-2 first:pt-0 last:pb-0 text-[12px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-medium text-ink">{alert.scopeName}</span>
-                      <BudgetDecisionTag
-                        decision={
-                          alert.actionTaken === 'BLOCK'
-                            ? 'BLOCK'
-                            : alert.actionTaken === 'DOWNGRADE'
-                              ? 'DOWNGRADE'
-                              : 'ALLOW'
-                        }
-                      />
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-[11px] text-muted">
-                      <span className="font-mono-tabular">
-                        ≥{alert.thresholdPct}% · {formatDateTime(alert.eventTs)}
-                      </span>
-                      {!alert.acknowledged ? (
-                        <button
-                          type="button"
-                          disabled={ackingAlertId === alert.alertId}
-                          onClick={() => void handleQuickAckAlert(alert.alertId)}
-                          className="font-medium text-plot hover:underline"
-                        >
-                          Ack
-                        </button>
-                      ) : (
-                        <span>Acked</span>
-                      )}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          {/* Compact Cloud Billing Reconciliation Status Footer */}
-          {reconciliation ? (
-            <div className="mt-4 flex items-center justify-between gap-2 border-t border-line pt-3 text-[12px]">
-              <span className="text-mid">Cloud Billing</span>
-              {reconciliation.status === 'NOT_CONFIGURED' ? (
                 <button
                   type="button"
-                  onClick={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+                  onClick={() => setRange('mtd')}
                   className="font-medium text-plot hover:underline"
                 >
-                  Link export →
+                  Switch chart to MTD →
                 </button>
-              ) : (
-                <div className="flex items-center gap-2">
-                  {reconciliation.driftPctSigned !== null ? (
-                    <span className="font-mono-tabular text-[11.5px] text-mid">
-                      {reconciliation.driftPctSigned >= 0 ? '+' : ''}
-                      {reconciliation.driftPctSigned.toFixed(2)}%
-                    </span>
-                  ) : null}
-                  <ReconciliationStatusTag status={reconciliation.status} />
-                </div>
-              )}
-            </div>
-          ) : null}
-        </article>
-      </section>
+              </div>
+            ) : null}
+          </section>
 
-      {/* Band 4: Unified Drill-Down Breakdown (Org -> BU -> Team -> User | Models | Daily Ledger) */}
-      <section className="ledger-surface overflow-hidden" data-testid="dashboard-breakdown-card">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-6 py-4">
-          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
-            <div
-              role="tablist"
-              aria-label="Breakdown view"
-              className="inline-flex max-w-full overflow-x-auto no-scrollbar rounded-lg bg-well p-0.5 text-[12.5px]"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={breakdownTab === 'scope'}
-                onClick={() => setBreakdownTab('scope')}
-                className={cn(
-                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
-                  breakdownTab === 'scope'
-                    ? 'bg-card text-ink shadow-xs'
-                    : 'text-mid hover:text-ink',
-                )}
-              >
-                {childHeaderLabel} ({pagination.total.toLocaleString('en-US')})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={breakdownTab === 'model'}
-                onClick={() => setBreakdownTab('model')}
-                className={cn(
-                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
-                  breakdownTab === 'model'
-                    ? 'bg-card text-ink shadow-xs'
-                    : 'text-mid hover:text-ink',
-                )}
-              >
-                Models ({data.byModel.length})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={breakdownTab === 'daily'}
-                onClick={() => setBreakdownTab('daily')}
-                className={cn(
-                  'shrink-0 whitespace-nowrap rounded-md px-3 py-1 font-medium transition-colors',
-                  breakdownTab === 'daily'
-                    ? 'bg-card text-ink shadow-xs'
-                    : 'text-mid hover:text-ink',
-                )}
-              >
-                Daily ledger ({data.dailySeries.length})
-              </button>
-            </div>
-          </div>
+          {/* ROW 2: 2-Column Preline Bar-Overlay Leaderboards */}
+          <section
+            aria-label="Model mix and scope burn leaderboards"
+            className="grid grid-cols-1 gap-4 lg:grid-cols-2"
+          >
+            {/* Left Card: Model & Token Mix (BarOverlayLeaderboard + 4-Segment TokenMixSegmentBar) */}
+            <div className="preline-card flex flex-col overflow-hidden">
+              <BarOverlayLeaderboard
+                title="Model & token mix"
+                subtitle={`${pluralize(data.byModel.length, 'active model')} · ${formatTokens(summary.totalTokens)} total tokens`}
+                headerRight={
+                  <span className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                    {summary.frontierSharePct.toFixed(0)}% frontier
+                  </span>
+                }
+                columns={['Model', 'Spend', 'Share']}
+                rows={modelLeaderboardRows}
+                emptyText="No model usage recorded for this timeframe."
+                className="flex-1 rounded-none border-0 shadow-none"
+              />
 
-          {breakdownTab === 'scope' ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search
-                  className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted"
-                  strokeWidth={1.75}
-                />
-                <input
-                  type="text"
-                  aria-label={`Filter ${childHeaderLabel.toLowerCase()}`}
-                  value={childSearch}
-                  onChange={(e) => setChildSearch(e.target.value)}
-                  placeholder={`Filter ${childHeaderLabel.toLowerCase()}…`}
-                  className="h-8 w-52 rounded-lg border border-line bg-paper pr-3 pl-8 text-[12.5px] text-ink placeholder:text-muted focus:border-plot focus:bg-card focus:outline-none"
+              <div className="border-t border-line bg-paper/50 px-5 py-3.5">
+                <TokenMixSegmentBar
+                  inputCostUsd={summary.inputCostUsd}
+                  outputCostUsd={summary.outputCostUsd}
+                  thinkingCostUsd={summary.thinkingCostUsd}
+                  cachedInputCostUsd={summary.cachedInputCostUsd}
+                  totalUsd={summary.totalUsd}
                 />
               </div>
 
-              <select
-                aria-label="Sort breakdown"
-                value={childSort}
-                onChange={(e) => {
-                  setChildSort(e.target.value as ChildSort);
-                  setChildPage(1);
-                }}
-                className="h-8 rounded-lg border border-line bg-card px-2.5 text-[12.5px] text-ink focus:border-plot focus:outline-none"
+              <button
+                type="button"
+                onClick={() => scrollToBreakdown('model')}
+                className="w-full border-t border-line px-5 py-3 text-center text-xs font-medium text-plot transition-colors hover:bg-paper focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-plot/40"
               >
-                <option value="spend_desc">Highest spend</option>
-                <option value="tokens_desc">Most tokens</option>
-                <option value="requests_desc">Most requests</option>
-                <option value="name_asc">Name A–Z</option>
-              </select>
+                Full breakdown →
+              </button>
             </div>
-          ) : null}
-        </div>
 
-        {breakdownTab === 'scope' ? (
-          data.byChildScope.length === 0 ? (
-            <EmptyState
-              title="No matching records"
-              description="Adjust the scope, search filter, or timeframe."
-            />
-          ) : (
-            <>
+            {/* Right Card: Scope Burn & Quota Pacing (BarOverlayLeaderboard + SegmentedMicroMeter) */}
+            <div className="preline-card flex flex-col overflow-hidden">
+              <BarOverlayLeaderboard
+                title={`${childHeaderLabel} burn & pacing`}
+                subtitle={`Top ${childHeaderLabel.toLowerCase()} inside ${scope.scopeName}`}
+                headerRight={
+                  <span className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                    {pagination.total.toLocaleString('en-US')} total
+                  </span>
+                }
+                columns={[
+                  childHeaderLabel.replace(/s$/, ''),
+                  'Spend',
+                  data.childScopeType === 'surface' ? 'Share' : 'Cap',
+                ]}
+                rows={scopeLeaderboardRows}
+                emptyText={`No ${childHeaderLabel.toLowerCase()} usage recorded for this window.`}
+                className="flex-1 rounded-none border-0 shadow-none"
+              />
+
+              <div className="border-t border-line bg-paper/50 px-5 py-3.5">
+                {cappedScopesForMeters.length > 0 ? (
+                  <div className="space-y-2.5">
+                    {cappedScopesForMeters.map((row) => {
+                      const pct = row.utilizationPct ?? 0;
+                      const tone =
+                        pct >= 100 ? 'blocked' : pct >= 85 ? 'alert' : 'primary';
+                      return (
+                        <SegmentedMicroMeter
+                          key={row.scopeId}
+                          valuePct={pct}
+                          segments={10}
+                          tone={tone}
+                          label={row.scopeName}
+                          valueText={`${formatPercent(pct, 1)} of ${formatDisplayCurrency(row.effectiveLimitUsd ?? 0, { decimals: 0 })}`}
+                        />
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <SegmentedMicroMeter
+                    valuePct={summary.cacheHitRatePct}
+                    segments={10}
+                    tone={summary.cacheHitRatePct >= 70 ? 'healthy' : 'primary'}
+                    label="Prompt cache hit efficiency"
+                    valueText={`${formatPercent(summary.cacheHitRatePct, 1)} (target 70%)`}
+                  />
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onNavigate('budgets', { budgetsTab: 'structure' })}
+                className="w-full border-t border-line px-5 py-3 text-center text-xs font-medium text-plot transition-colors hover:bg-paper focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-plot/40"
+              >
+                Manage budgets →
+              </button>
+            </div>
+          </section>
+
+          {/* ROW 3: 3-Column Analytical Bento (Cache Gauge, Adoption Funnel/Tiers, Governance Queue) */}
+          <section
+            aria-label="Cache efficiency, adoption concentration, and governance queue"
+            className="grid grid-cols-1 gap-4 lg:grid-cols-3"
+          >
+            {/* Col 1: Preline CRM SemiCircleArcGauge — Cache & Efficiency */}
+            <article className="preline-card flex flex-col justify-between overflow-hidden">
+              <div className="p-5">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold text-ink">Cache &amp; efficiency</h2>
+                  <span className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                    70% target
+                  </span>
+                </div>
+
+                <div className="mt-3">
+                  <SemiCircleArcGauge
+                    valuePct={summary.cacheHitRatePct}
+                    headline={formatPercent(summary.cacheHitRatePct, 1)}
+                    delta={
+                      totalInputTokens > 0
+                        ? `${cacheTargetGap >= 0 ? '+' : ''}${cacheTargetGap.toFixed(1)} pts vs target`
+                        : undefined
+                    }
+                    deltaPositive={cacheTargetGap >= 0}
+                    subtitle={`${formatTokens(summary.cachedInputTokens)} cached of ${formatTokens(totalInputTokens)} input tokens`}
+                    segments={cacheGaugeSegments}
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setDashTab('efficiency')}
+                className="w-full border-t border-line px-5 py-3 text-center text-xs font-medium text-plot transition-colors hover:bg-paper focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-plot/40"
+              >
+                Inspect efficiency &amp; waste →
+              </button>
+            </article>
+
+            {/* Col 2: Adoption Funnel / Spend Tiers (or Client Surfaces on user scope) */}
+            <div className="flex flex-col">
+              {isUserScope ? (
+                <div className="preline-card flex h-full flex-col overflow-hidden">
+                  <BarOverlayLeaderboard
+                    title="Client surfaces"
+                    subtitle={`IDE & CLI breakdown for ${scope.scopeName}`}
+                    columns={['Surface', 'Spend', 'Share']}
+                    rows={surfaceLeaderboardRows}
+                    emptyText="No surface activity recorded."
+                    className="flex-1 rounded-none border-0 shadow-none"
+                  />
+                  <div className="border-t border-line px-5 py-3 text-xs text-muted tabular-nums-strict">
+                    {formatTokens(summary.avgTokensPerRequest)} avg tokens / request
+                  </div>
+                </div>
+              ) : (
+                <div className="relative h-full">
+                  <div
+                    role="group"
+                    aria-label="Adoption view mode"
+                    className="absolute top-5 right-5 z-10 inline-flex rounded-lg border border-line bg-well p-0.5 text-[11px]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setAdoptionTab('funnel')}
+                      className={cn(
+                        'rounded-md px-2 py-0.5 font-medium transition-colors',
+                        adoptionTab === 'funnel'
+                          ? 'bg-card text-ink shadow-2xs'
+                          : 'text-mid hover:text-ink',
+                      )}
+                    >
+                      Funnel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAdoptionTab('distribution')}
+                      className={cn(
+                        'rounded-md px-2 py-0.5 font-medium transition-colors',
+                        adoptionTab === 'distribution'
+                          ? 'bg-card text-ink shadow-2xs'
+                          : 'text-mid hover:text-ink',
+                      )}
+                    >
+                      Tiers
+                    </button>
+                  </div>
+                  {adoptionTab === 'funnel' ? (
+                    <AdoptionFunnelTile
+                      stages={
+                        adoption?.funnel ?? [
+                          { id: 'provisioned', label: 'Provisioned', count: 0, sharePct: 100 },
+                          { id: 'active', label: 'Active', count: 0, sharePct: 0 },
+                          { id: 'cached', label: 'Cache-Hit', count: 0, sharePct: 0 },
+                          { id: 'guardrailed', label: 'Guardrailed', count: 0, sharePct: 0 },
+                        ]
+                      }
+                      previousActiveUsers={previousPeriod?.activeUsers}
+                    />
+                  ) : (
+                    <SpendDistributionTile
+                      buckets={adoption?.spendDistribution ?? []}
+                      medianSpendUsd={adoption?.medianSpendPerActiveUserUsd ?? 0}
+                      activeUsersCount={adoption?.activeUsersCount ?? summary.activeUsersCount}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Col 3: Actionable Governance Queue (Approvals + Alerts + Cloud Billing Health) */}
+            <article
+              className="preline-card flex flex-col justify-between overflow-hidden"
+              data-testid="dashboard-governance-card"
+            >
+              <div className="flex flex-1 flex-col">
+                <div className="flex items-center justify-between gap-2 border-b border-line px-5 pt-3">
+                  <div
+                    role="tablist"
+                    aria-label="Governance queue"
+                    className="-mb-px flex items-center gap-1 overflow-x-auto whitespace-nowrap no-scrollbar"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={governanceTab === 'approvals'}
+                      onClick={() => setGovernanceTab('approvals')}
+                      className={cn(
+                        'shrink-0 whitespace-nowrap border-b-2 px-2 py-2 text-xs transition-colors',
+                        governanceTab === 'approvals'
+                          ? 'border-plot font-semibold text-plot'
+                          : 'border-transparent font-medium text-mid hover:text-ink',
+                      )}
+                    >
+                      Approvals ({pendingTopups.length})
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={governanceTab === 'alerts'}
+                      onClick={() => setGovernanceTab('alerts')}
+                      className={cn(
+                        'shrink-0 whitespace-nowrap border-b-2 px-2 py-2 text-xs transition-colors',
+                        governanceTab === 'alerts'
+                          ? 'border-plot font-semibold text-plot'
+                          : 'border-transparent font-medium text-mid hover:text-ink',
+                      )}
+                    >
+                      Alerts ({unackedAlertsCount})
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      governanceTab === 'approvals'
+                        ? onNavigate('budgets', { budgetsTab: 'approvals' })
+                        : onNavigate('access', { accessTab: 'audit', auditPlane: 'alerts' })
+                    }
+                    className="mb-1 shrink-0 text-xs font-medium text-plot hover:underline"
+                  >
+                    View all
+                  </button>
+                </div>
+
+                <div className="flex-1 px-5 py-4">
+                  {governanceTab === 'approvals' ? (
+                    pendingTopups.length === 0 ? (
+                      <PrelineEmptyState
+                        icon={<Check className="size-4 text-positive" aria-hidden="true" />}
+                        title="Queue clear"
+                        description="No pending budget top-up requests in this scope."
+                        className="py-6"
+                      />
+                    ) : (
+                      <div className="divide-y divide-line">
+                        {pendingTopups.slice(0, 3).map((req) => (
+                          <div key={req.requestId} className="py-2.5 first:pt-0 last:pb-0">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="truncate text-[13px] font-semibold text-ink">
+                                  {req.scopeName}
+                                </p>
+                                <p className="truncate text-[11.5px] text-muted">
+                                  {req.requesterName} · {formatScopeLabel(req.scopeType)}
+                                </p>
+                              </div>
+                              <span className="shrink-0 font-mono-tabular text-xs font-semibold text-plot">
+                                +{formatCurrency(req.requestedUsd, 0)} · {req.durationDays}d
+                              </span>
+                            </div>
+                            {req.canDecide ? (
+                              <div className="mt-2 flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={decidingId === req.requestId}
+                                  onClick={() => void handleQuickDecision(req.requestId, 'approved')}
+                                  className="ledger-btn-primary flex-1 py-1 text-[11.5px]"
+                                >
+                                  <Check className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                                  Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={decidingId === req.requestId}
+                                  onClick={() => void handleQuickDecision(req.requestId, 'rejected')}
+                                  className="ledger-btn-secondary py-1 text-[11.5px]"
+                                >
+                                  <X className="size-3.5" strokeWidth={2} aria-hidden="true" />
+                                  Reject
+                                </button>
+                              </div>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  ) : recentAlerts.length === 0 ? (
+                    <PrelineEmptyState
+                      icon={<Layers className="size-4 text-muted" aria-hidden="true" />}
+                      title="No recent alerts"
+                      description="All scopes are pacing cleanly within threshold rules."
+                      className="py-6"
+                    />
+                  ) : (
+                    <ul className="divide-y divide-line">
+                      {recentAlerts.slice(0, 4).map((alert) => (
+                        <li key={alert.alertId} className="py-2 text-xs first:pt-0 last:pb-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-medium text-ink">{alert.scopeName}</span>
+                            <BudgetDecisionTag
+                              decision={
+                                alert.actionTaken === 'BLOCK'
+                                  ? 'BLOCK'
+                                  : alert.actionTaken === 'DOWNGRADE'
+                                    ? 'DOWNGRADE'
+                                    : 'ALLOW'
+                              }
+                            />
+                          </div>
+                          <div className="mt-1 flex items-center justify-between text-[11px] text-muted">
+                            <span className="font-mono-tabular">
+                              ≥{alert.thresholdPct}% · {formatDateTime(alert.eventTs)}
+                            </span>
+                            {!alert.acknowledged ? (
+                              <button
+                                type="button"
+                                disabled={ackingAlertId === alert.alertId}
+                                onClick={() => void handleQuickAckAlert(alert.alertId)}
+                                className="font-medium text-plot hover:underline"
+                              >
+                                Ack
+                              </button>
+                            ) : (
+                              <span>Acked</span>
+                            )}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+
+              {/* Compact Cloud Billing Reconciliation Footer */}
+              {reconciliation ? (
+                <div className="flex items-center justify-between gap-2 border-t border-line bg-paper/50 px-5 py-3 text-xs">
+                  <span className="text-mid">Cloud Billing</span>
+                  {reconciliation.status === 'NOT_CONFIGURED' ? (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('gateway', { gatewayTab: 'ops' })}
+                      className="font-medium text-plot hover:underline"
+                    >
+                      Link export →
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      {reconciliation.driftPctSigned !== null ? (
+                        <span className="font-mono-tabular text-[11.5px] text-mid">
+                          {reconciliation.driftPctSigned >= 0 ? '+' : ''}
+                          {reconciliation.driftPctSigned.toFixed(2)}%
+                        </span>
+                      ) : null}
+                      <ReconciliationStatusTag status={reconciliation.status} />
+                    </div>
+                  )}
+                </div>
+              ) : null}
+            </article>
+          </section>
+
+          {/* ROW 4: Unified Drill-Down Breakdown (Org -> BU -> Team -> User | Models | Daily Ledger) */}
+          <section
+            ref={breakdownSectionRef}
+            className="preline-card overflow-hidden"
+            data-testid="dashboard-breakdown-card"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 pt-3 pb-0">
+              <div
+                role="tablist"
+                aria-label="Breakdown view"
+                className="-mb-px flex max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap no-scrollbar"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={breakdownTab === 'scope'}
+                  onClick={() => setBreakdownTab('scope')}
+                  className={cn(
+                    'shrink-0 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] transition-colors',
+                    breakdownTab === 'scope'
+                      ? 'border-plot font-semibold text-plot'
+                      : 'border-transparent font-medium text-mid hover:border-line-strong hover:text-ink',
+                  )}
+                >
+                  {childHeaderLabel} ({pagination.total.toLocaleString('en-US')})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={breakdownTab === 'model'}
+                  onClick={() => setBreakdownTab('model')}
+                  className={cn(
+                    'shrink-0 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] transition-colors',
+                    breakdownTab === 'model'
+                      ? 'border-plot font-semibold text-plot'
+                      : 'border-transparent font-medium text-mid hover:border-line-strong hover:text-ink',
+                  )}
+                >
+                  Models ({data.byModel.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={breakdownTab === 'daily'}
+                  onClick={() => setBreakdownTab('daily')}
+                  className={cn(
+                    'shrink-0 whitespace-nowrap border-b-2 px-3 py-2.5 text-[13px] transition-colors',
+                    breakdownTab === 'daily'
+                      ? 'border-plot font-semibold text-plot'
+                      : 'border-transparent font-medium text-mid hover:border-line-strong hover:text-ink',
+                  )}
+                >
+                  Daily ledger ({data.dailySeries.length})
+                </button>
+              </div>
+
+              {breakdownTab === 'scope' ? (
+                <div className="mb-2.5 flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search
+                      className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="text"
+                      aria-label={`Filter ${childHeaderLabel.toLowerCase()}`}
+                      value={childSearch}
+                      onChange={(e) => setChildSearch(e.target.value)}
+                      placeholder={`Search ${childHeaderLabel.toLowerCase()}…`}
+                      className="preline-search-soft h-8 min-h-0 w-52 py-1 pr-3 pl-8 text-xs"
+                    />
+                  </div>
+
+                  <select
+                    aria-label="Sort breakdown"
+                    value={childSort}
+                    onChange={(e) => {
+                      setChildSort(e.target.value as ChildSort);
+                      setChildPage(1);
+                    }}
+                    className="h-8 rounded-lg border border-line bg-card px-2.5 text-xs text-ink focus:border-plot focus:outline-none"
+                  >
+                    <option value="spend_desc">Highest spend</option>
+                    <option value="tokens_desc">Most tokens</option>
+                    <option value="requests_desc">Most requests</option>
+                    <option value="name_asc">Name A–Z</option>
+                  </select>
+                </div>
+              ) : null}
+            </div>
+
+            {breakdownTab === 'scope' ? (
+              data.byChildScope.length === 0 ? (
+                <PrelineEmptyState
+                  title="No matching records"
+                  description="Adjust the scope, search filter, or timeframe to inspect child spend."
+                />
+              ) : (
+                <>
+                  <div className="overflow-x-auto">
+                    <table className="w-full min-w-[780px] border-collapse text-left text-[12.5px] xl:min-w-0">
+                      <thead>
+                        <tr>
+                          <th className="ledger-th">{childHeaderLabel}</th>
+                          {showAdoptionColumns ? (
+                            <th className="ledger-th text-right">Adoption</th>
+                          ) : (
+                            <th className="ledger-th text-right">Requests</th>
+                          )}
+                          <th className="ledger-th text-right">Spend</th>
+                          <th className="ledger-th w-40">Budget &amp; pacing</th>
+                          <th className="ledger-th text-right">Cache &amp; savings</th>
+                          {showAdoptionColumns && showSeatBenchmark ? (
+                            <th className="ledger-th text-right">PAYG vs seats</th>
+                          ) : (
+                            <th className="ledger-th text-right">Tokens</th>
+                          )}
+                          {canEditPolicy && data.childScopeType !== 'surface' ? (
+                            <th className="ledger-th text-right">Actions</th>
+                          ) : null}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-line">
+                        {data.byChildScope.map((row) => {
+                          const clickable = row.scopeType !== 'surface';
+                          const rowOptSaved = row.cacheSavingsUsd + row.downgradeSavingsUsd;
+                          return (
+                            <tr
+                              key={row.scopeId}
+                              data-testid={`dashboard-child-row-${row.scopeId}`}
+                              onClick={() => clickable && handleDrillRow(row)}
+                              className={cn(
+                                'transition-colors hover:bg-surface-hover',
+                                clickable && 'cursor-pointer',
+                              )}
+                            >
+                              <td className="px-3.5 py-3">
+                                <div className="flex items-center gap-2.5">
+                                  {row.scopeType === 'user' ? (
+                                    <span
+                                      aria-hidden="true"
+                                      className="grid size-7 shrink-0 place-items-center rounded-full border border-accent-border bg-blue-1 text-[11px] font-semibold text-plot"
+                                    >
+                                      {getInitials(row.scopeName)}
+                                    </span>
+                                  ) : null}
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="max-w-[200px] truncate font-medium text-ink">
+                                        {row.scopeName}
+                                      </span>
+                                      {clickable ? (
+                                        <ChevronRight
+                                          className="size-3.5 shrink-0 text-muted"
+                                          strokeWidth={1.75}
+                                          aria-hidden="true"
+                                        />
+                                      ) : null}
+                                    </div>
+                                    {row.subtitle || row.costCenter ? (
+                                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                                        {row.subtitle ? (
+                                          <span className="max-w-[180px] truncate font-mono-tabular text-[11px] text-muted">
+                                            {row.subtitle}
+                                          </span>
+                                        ) : null}
+                                        {row.costCenter ? (
+                                          <span className="rounded-full border border-line bg-well px-1.5 py-0.25 font-mono-tabular text-[10px] font-medium text-mid">
+                                            {row.costCenter}
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              </td>
+
+                              {showAdoptionColumns ? (
+                                <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
+                                  <div className="font-medium text-ink">
+                                    {formatPercent(row.adoptionRatePct ?? 0)}
+                                  </div>
+                                  <div className="text-[11px] text-muted">
+                                    {row.activeUsersCount ?? 0} / {row.provisionedUsersCount ?? 0} active
+                                  </div>
+                                </td>
+                              ) : (
+                                <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular text-mid">
+                                  <div>{row.requestCount.toLocaleString('en-US')}</div>
+                                  <div className="text-[11px] text-muted">
+                                    {formatCurrency(row.avgCostPerRequestUsd, 4)}/req
+                                  </div>
+                                </td>
+                              )}
+
+                              <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
+                                <div
+                                  title={formatUsdSubtitle(row.totalUsd) ?? undefined}
+                                  className="font-semibold text-ink"
+                                >
+                                  {formatDisplayCurrency(row.totalUsd, {
+                                    decimals:
+                                      activeCurrencyCode === 'USD'
+                                        ? row.totalUsd < 10
+                                          ? 3
+                                          : 2
+                                        : undefined,
+                                  })}
+                                </div>
+                                {showAdoptionColumns &&
+                                row.avgSpendPerActiveUserUsd !== undefined ? (
+                                  <div className="text-[11px] text-muted">
+                                    {formatDisplayCurrency(row.avgSpendPerActiveUserUsd)} / active
+                                  </div>
+                                ) : (
+                                  <div className="text-[11px] text-muted">
+                                    {formatTokens(row.totalTokens)} tok
+                                  </div>
+                                )}
+                              </td>
+
+                              <td className="px-3.5 py-3">
+                                {row.monthlyUncapped ? (
+                                  <div className="space-y-1">
+                                    <div className="flex justify-between font-mono-tabular text-[11px]">
+                                      <span className="font-medium text-mid">Uncapped</span>
+                                      <span className="text-muted">No cap</span>
+                                    </div>
+                                    <div
+                                      aria-label="Uncapped monthly budget"
+                                      className="h-2 w-full rounded-full bg-well"
+                                    />
+                                  </div>
+                                ) : row.effectiveLimitUsd !== null &&
+                                  row.utilizationPct !== null ? (
+                                  <div className="space-y-1">
+                                    <div className="flex justify-between font-mono-tabular text-[11px]">
+                                      <span
+                                        title={
+                                          formatUsdSubtitle(row.effectiveLimitUsd, 0) ?? undefined
+                                        }
+                                        className="text-muted"
+                                      >
+                                        Cap{' '}
+                                        {formatDisplayCurrency(row.effectiveLimitUsd, {
+                                          decimals: 0,
+                                        })}
+                                      </span>
+                                      <span className="font-medium text-ink">
+                                        {formatPercent(row.utilizationPct)}
+                                      </span>
+                                    </div>
+                                    <BudgetBar utilizationPct={row.utilizationPct} compact />
+                                  </div>
+                                ) : (
+                                  <span className="text-muted">—</span>
+                                )}
+                              </td>
+
+                              <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
+                                <div className="text-positive">
+                                  +{formatCurrency(rowOptSaved, rowOptSaved < 1 ? 3 : 2)}
+                                </div>
+                                <div className="text-[11px] text-muted">
+                                  {row.cacheHitRatePct.toFixed(0)}% cache
+                                </div>
+                              </td>
+
+                              {showAdoptionColumns && showSeatBenchmark ? (
+                                <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
+                                  {row.paygVsSeatsSavingsUsd !== null &&
+                                  row.paygVsSeatsSavingsUsd !== undefined ? (
+                                    <span
+                                      className={cn(
+                                        'font-semibold',
+                                        row.paygVsSeatsSavingsUsd >= 0
+                                          ? 'text-positive'
+                                          : 'text-status-alert',
+                                      )}
+                                    >
+                                      {row.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}
+                                      {formatCurrency(Math.abs(row.paygVsSeatsSavingsUsd), 0)}
+                                    </span>
+                                  ) : (
+                                    <span className="text-muted">—</span>
+                                  )}
+                                </td>
+                              ) : (
+                                <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular text-mid">
+                                  <div>{formatTokens(row.totalTokens)}</div>
+                                  <div className="text-[11px] text-muted">
+                                    {formatTokens(row.outputTokens + row.thinkingTokens)} out
+                                  </div>
+                                </td>
+                              )}
+
+                              {canEditPolicy && data.childScopeType !== 'surface' ? (
+                                <td
+                                  className="whitespace-nowrap px-3.5 py-3 text-right"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenRowPolicy(row)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-line bg-card px-2.5 py-1 text-[11.5px] font-medium text-mid transition-colors hover:border-line-strong hover:bg-well hover:text-ink"
+                                  >
+                                    <SlidersHorizontal
+                                      className="size-3"
+                                      strokeWidth={1.75}
+                                      aria-hidden="true"
+                                    />
+                                    Cap
+                                  </button>
+                                </td>
+                              ) : null}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {pagination.total > pagination.pageSize || pagination.page > 1 ? (
+                    <PrelineTablePagination
+                      page={pagination.page}
+                      pageSize={pagination.pageSize}
+                      total={pagination.total}
+                      totalPages={pagination.totalPages}
+                      itemLabel={childHeaderLabel.toLowerCase()}
+                      pageSizeOptions={[25, 50, 100]}
+                      onPageChange={setChildPage}
+                      onPageSizeChange={(sz) => {
+                        setChildPageSize(sz);
+                        setChildPage(1);
+                      }}
+                    />
+                  ) : null}
+                </>
+              )
+            ) : breakdownTab === 'model' ? (
+              <div className="p-4">
+                <ExpandableModelAttributionList models={data.byModel} />
+              </div>
+            ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[980px] border-collapse text-left text-[12.5px]">
+                <table className="w-full min-w-[680px] border-collapse text-left text-[12.5px] xl:min-w-0">
                   <thead>
                     <tr>
-                      <th className="ledger-th">{childHeaderLabel}</th>
-                      {showAdoptionColumns ? (
-                        <th className="ledger-th text-right">Adoption</th>
-                      ) : (
-                        <th className="ledger-th text-right">Requests</th>
-                      )}
+                      <th className="ledger-th">Date</th>
+                      <th className="ledger-th">Top model</th>
+                      <th className="ledger-th text-right">Requests</th>
+                      <th className="ledger-th text-right">Tokens</th>
+                      <th className="ledger-th text-right">Cache hit</th>
                       <th className="ledger-th text-right">Spend</th>
-                      <th className="ledger-th w-44">Budget &amp; pacing</th>
-                      <th className="ledger-th text-right">Cache &amp; savings</th>
-                      {showAdoptionColumns && showSeatBenchmark ? (
-                        <th className="ledger-th text-right">PAYG vs seats</th>
-                      ) : (
-                        <th className="ledger-th text-right">Tokens</th>
-                      )}
-                      {canEditPolicy && data.childScopeType !== 'surface' ? (
-                        <th className="ledger-th text-right">Actions</th>
-                      ) : null}
+                      <th className="ledger-th text-right">Day Δ</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-line">
-                    {data.byChildScope.map((row) => {
-                      const clickable = row.scopeType !== 'surface';
-                      const rowOptSaved = row.cacheSavingsUsd + row.downgradeSavingsUsd;
-                      return (
-                        <tr
-                          key={row.scopeId}
-                          data-testid={`dashboard-child-row-${row.scopeId}`}
-                          onClick={() => clickable && handleDrillRow(row)}
-                          className={cn(
-                            'transition-colors hover:bg-surface-hover',
-                            clickable && 'cursor-pointer',
-                          )}
-                        >
-                          <td className="px-4 py-3">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-medium text-ink">{row.scopeName}</span>
-                              {clickable ? (
-                                <ChevronRight className="size-3.5 text-muted" strokeWidth={1.75} />
-                              ) : null}
-                            </div>
-                            {row.subtitle ? (
-                              <p className="truncate font-mono-tabular text-[11px] text-muted">
-                                {row.subtitle}
-                                {row.costCenter ? ` · ${row.costCenter}` : ''}
-                              </p>
-                            ) : null}
+                    {(data.dailyLedger ?? []).length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="px-4 py-8 text-center text-muted">
+                          No daily telemetry in selected range
+                        </td>
+                      </tr>
+                    ) : (
+                      [...(data.dailyLedger ?? [])].reverse().map((row) => (
+                        <tr key={row.date} className="transition-colors hover:bg-surface-hover">
+                          <td className="whitespace-nowrap px-4 py-2.5 font-mono-tabular font-medium text-ink">
+                            {formatShortDate(row.date)}
                           </td>
-
-                          {showAdoptionColumns ? (
-                            <td className="px-4 py-3 text-right font-mono-tabular">
-                              <div className="font-medium text-ink">
-                                {formatPercent(row.adoptionRatePct ?? 0)}
-                              </div>
-                              <div className="text-[11px] text-muted">
-                                {row.activeUsersCount ?? 0} / {row.provisionedUsersCount ?? 0} active
-                              </div>
-                            </td>
-                          ) : (
-                            <td className="px-4 py-3 text-right font-mono-tabular text-mid">
-                              <div>{row.requestCount.toLocaleString('en-US')}</div>
-                              <div className="text-[11px] text-muted">
-                                {formatCurrency(row.avgCostPerRequestUsd, 4)}/req
-                              </div>
-                            </td>
-                          )}
-
-                          <td className="px-4 py-3 text-right font-mono-tabular">
-                            <div
-                              title={formatUsdSubtitle(row.totalUsd) ?? undefined}
-                              className="font-semibold text-ink"
-                            >
-                              {formatDisplayCurrency(row.totalUsd, {
-                                decimals:
-                                  activeCurrencyCode === 'USD'
-                                    ? row.totalUsd < 10
-                                      ? 3
-                                      : 2
-                                    : undefined,
-                              })}
-                            </div>
-                            {showAdoptionColumns && row.avgSpendPerActiveUserUsd !== undefined ? (
-                              <div className="text-[11px] text-muted">
-                                {formatDisplayCurrency(row.avgSpendPerActiveUserUsd)} / active
-                              </div>
+                          <td className="max-w-[240px] truncate px-4 py-2.5 text-mid">
+                            {row.topModelName ?? '—'}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-mid">
+                            {row.requests.toLocaleString('en-US')}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-ink">
+                            {formatTokens(row.tokens)}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-positive">
+                            {row.cacheHitRatePct.toFixed(0)}%
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular font-semibold text-ink">
+                            {formatCurrency(row.costUsd, 3)}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-[11.5px]">
+                            {row.deltaPct === null ? (
+                              <span className="text-muted">—</span>
                             ) : (
-                              <div className="text-[11px] text-muted">
-                                {formatTokens(row.totalTokens)} tok
-                              </div>
+                              <span className={row.deltaPct > 0 ? 'text-mid' : 'text-positive'}>
+                                {row.deltaPct > 0 ? '+' : ''}
+                                {row.deltaPct.toFixed(0)}%
+                              </span>
                             )}
                           </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
 
-                          <td className="px-4 py-3">
+          {/* ROW 5: Preline Admin/Analytics Server-Paginated Top Spenders Leaderboard */}
+          <section
+            className="preline-card overflow-hidden"
+            data-testid="dashboard-top-spenders-card"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-ink">Top Spenders</h2>
+                  {topSpenders ? (
+                    <span className="rounded-full border border-line bg-well px-2.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                      {topSpenders.summary.activeUsersCount.toLocaleString('en-US')} active ·{' '}
+                      {topSpenders.total.toLocaleString('en-US')} total
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-0.5 text-xs text-muted">
+                  Server-paginated engineer leaderboard across {scope.scopeName} (
+                  {month || range.toUpperCase()}). Click any engineer to drill into personal usage.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted"
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    id="top-spenders-search"
+                    data-testid="top-spenders-search"
+                    aria-label="Search top spenders by engineer, team, or cost center"
+                    value={topSpendersSearch}
+                    onChange={(e) => setTopSpendersSearch(e.target.value)}
+                    placeholder="Search engineer, team, cost center…"
+                    className="preline-search-soft h-8 min-h-0 w-56 py-1 pr-3 pl-8 text-xs"
+                  />
+                </div>
+
+                <select
+                  aria-label="Sort top spenders"
+                  id="top-spenders-sort"
+                  value={topSpendersSort}
+                  onChange={(e) => {
+                    setTopSpendersSort(e.target.value as TopSpendersSort);
+                    setTopSpendersPage(1);
+                  }}
+                  className="h-8 rounded-lg border border-line bg-card px-2.5 text-xs text-ink focus:border-plot focus:outline-none"
+                >
+                  <option value="spend_desc">Highest spend</option>
+                  <option value="utilization_desc">Highest utilization</option>
+                  <option value="tokens_desc">Most tokens</option>
+                  <option value="requests_desc">Most requests</option>
+                  <option value="name_asc">Name A–Z</option>
+                </select>
+
+                <button
+                  type="button"
+                  id="btn-export-top-spenders-csv"
+                  data-testid="btn-export-top-spenders-csv"
+                  disabled={exportingTopSpendersCsv}
+                  onClick={() => void handleExportTopSpendersCsv()}
+                  className="ledger-btn-secondary h-8 text-xs"
+                >
+                  <DownloadIcon size={13} />
+                  {exportingTopSpendersCsv ? 'Exporting…' : 'Export CSV'}
+                </button>
+              </div>
+            </div>
+
+            {topSpendersError ? (
+              <div className="p-4">
+                <ErrorBanner
+                  message={topSpendersError}
+                  onRetry={() => void loadTopSpenders()}
+                />
+              </div>
+            ) : loadingTopSpenders && !topSpenders ? (
+              <div className="p-4">
+                <LoadingLedger rows={4} />
+              </div>
+            ) : !topSpenders || topSpenders.items.length === 0 ? (
+              <PrelineEmptyState
+                title="No matching engineers"
+                description="Adjust the search query, scope, or timeframe to view top spenders."
+              />
+            ) : (
+              <>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[820px] border-collapse text-left text-[12.5px] xl:min-w-0">
+                    <thead>
+                      <tr>
+                        <th className="ledger-th w-10 text-right">#</th>
+                        <th className="ledger-th">Engineer</th>
+                        <th className="ledger-th">BU &amp; Team</th>
+                        <th className="ledger-th text-right">
+                          {isRollingWindow ? `${range.toUpperCase()} Spend` : 'Spend'}
+                        </th>
+                        <th className="ledger-th w-40">Monthly Utilization</th>
+                        <th className="ledger-th">Top Model &amp; Cache</th>
+                        <th className="ledger-th text-right">Tokens / Reqs</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {topSpenders.items.map((row) => (
+                        <tr
+                          key={row.userId}
+                          data-testid={`top-spender-row-${row.userId}`}
+                          onClick={() => applyScope('user', row.userId, row.displayName)}
+                          className="cursor-pointer transition-colors hover:bg-surface-hover"
+                        >
+                          <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular text-xs text-muted">
+                            {row.rank}
+                          </td>
+                          <td className="px-3.5 py-3">
+                            <div className="flex items-center gap-2.5">
+                              <span
+                                aria-hidden="true"
+                                className="grid size-7 shrink-0 place-items-center rounded-full border border-line bg-well text-[11px] font-semibold text-ink"
+                              >
+                                {getInitials(row.displayName)}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1">
+                                  <span className="max-w-[175px] truncate font-medium text-ink">
+                                    {row.displayName}
+                                  </span>
+                                  <ChevronRight
+                                    className="size-3.5 shrink-0 text-muted"
+                                    strokeWidth={1.75}
+                                    aria-hidden="true"
+                                  />
+                                </div>
+                                <p
+                                  className="max-w-[195px] truncate font-mono-tabular text-[11px] text-muted"
+                                  title={row.email}
+                                >
+                                  {row.email}
+                                </p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-3.5 py-3">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className="max-w-[130px] truncate rounded-full border border-line bg-paper px-2 py-0.5 text-[11px] font-medium text-ink"
+                                title={row.teamName}
+                              >
+                                {row.teamName}
+                              </span>
+                              <span
+                                className="max-w-[120px] truncate rounded-full border border-line bg-well px-2 py-0.5 text-[11px] text-mid"
+                                title={row.buName}
+                              >
+                                {row.buName}
+                              </span>
+                              {row.costCenter ? (
+                                <span className="rounded-full border border-line bg-card px-1.5 py-0.5 font-mono-tabular text-[10px] text-muted">
+                                  {row.costCenter}
+                                </span>
+                              ) : null}
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular">
+                            <div
+                              title={formatUsdSubtitle(row.spendUsd) ?? undefined}
+                              className="font-semibold text-ink"
+                            >
+                              {formatDisplayCurrency(row.spendUsd)}
+                            </div>
+                            {isRollingWindow ? (
+                              <div className="text-[11px] text-muted">
+                                MTD {formatDisplayCurrency(row.mtdSpendUsd)}
+                              </div>
+                            ) : formatUsdSubtitle(row.spendUsd) ? (
+                              <div className="text-[11px] text-muted">
+                                {formatUsdSubtitle(row.spendUsd)}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td className="px-3.5 py-3">
                             {row.monthlyUncapped ? (
                               <div className="space-y-1">
                                 <div className="flex justify-between font-mono-tabular text-[11px]">
@@ -2220,478 +3488,166 @@ export function DashboardPage({
                                   className="h-2 w-full rounded-full bg-well"
                                 />
                               </div>
-                            ) : row.effectiveLimitUsd !== null && row.utilizationPct !== null ? (
+                            ) : (
                               <div className="space-y-1">
                                 <div className="flex justify-between font-mono-tabular text-[11px]">
                                   <span
                                     title={formatUsdSubtitle(row.effectiveLimitUsd, 0) ?? undefined}
                                     className="text-muted"
                                   >
-                                    Cap {formatDisplayCurrency(row.effectiveLimitUsd, { decimals: 0 })}
+                                    Cap{' '}
+                                    {formatDisplayCurrency(row.effectiveLimitUsd, { decimals: 0 })}
                                   </span>
                                   <span className="font-medium text-ink">
                                     {formatPercent(row.utilizationPct)}
                                   </span>
                                 </div>
-                                <BudgetBar utilizationPct={row.utilizationPct} compact />
+                                <BudgetBar
+                                  utilizationPct={row.utilizationPct}
+                                  status={row.status}
+                                  compact
+                                />
                               </div>
-                            ) : (
-                              <span className="text-muted">—</span>
                             )}
                           </td>
-
-                          <td className="px-4 py-3 text-right font-mono-tabular">
-                            <div className="text-positive">
-                              +{formatCurrency(rowOptSaved, rowOptSaved < 1 ? 3 : 2)}
+                          <td className="px-3.5 py-3">
+                            <div
+                              className="max-w-[165px] truncate font-mono-tabular text-xs text-ink"
+                              title={row.topModelName ?? undefined}
+                            >
+                              {row.topModelName ?? '—'}
                             </div>
-                            <div className="text-[11px] text-muted">
+                            <div className="font-mono-tabular text-[11px] text-positive">
                               {row.cacheHitRatePct.toFixed(0)}% cache
                             </div>
                           </td>
-
-                          {showAdoptionColumns && showSeatBenchmark ? (
-                            <td className="px-4 py-3 text-right font-mono-tabular">
-                              {row.paygVsSeatsSavingsUsd !== null &&
-                              row.paygVsSeatsSavingsUsd !== undefined ? (
-                                <span
-                                  className={cn(
-                                    'font-semibold',
-                                    row.paygVsSeatsSavingsUsd >= 0
-                                      ? 'text-positive'
-                                      : 'text-status-alert',
-                                  )}
-                                >
-                                  {row.paygVsSeatsSavingsUsd >= 0 ? '+' : '-'}
-                                  {formatCurrency(Math.abs(row.paygVsSeatsSavingsUsd), 0)}
-                                </span>
-                              ) : (
-                                <span className="text-muted">—</span>
-                              )}
-                            </td>
-                          ) : (
-                            <td className="px-4 py-3 text-right font-mono-tabular text-mid">
-                              <div>{formatTokens(row.totalTokens)}</div>
-                              <div className="text-[11px] text-muted">
-                                {formatTokens(row.outputTokens + row.thinkingTokens)} out
-                              </div>
-                            </td>
-                          )}
-
-                          {canEditPolicy && data.childScopeType !== 'surface' ? (
-                            <td
-                              className="px-4 py-3 text-right"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => handleOpenRowPolicy(row)}
-                                className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-1 text-[11.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
-                              >
-                                <SlidersHorizontal className="size-3" strokeWidth={1.75} />
-                                Cap
-                              </button>
-                            </td>
-                          ) : null}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              {pagination.total > pagination.pageSize || pagination.page > 1 ? (
-                <PaginationBar
-                  page={pagination.page}
-                  pageSize={pagination.pageSize}
-                  total={pagination.total}
-                  totalPages={pagination.totalPages}
-                  itemLabel={childHeaderLabel.toLowerCase()}
-                  onPageChange={setChildPage}
-                  onPageSizeChange={(sz) => {
-                    setChildPageSize(sz);
-                    setChildPage(1);
-                  }}
-                />
-              ) : null}
-            </>
-          )
-        ) : breakdownTab === 'model' ? (
-          <div className="p-4">
-            <ExpandableModelAttributionList models={data.byModel} />
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[780px] border-collapse text-left text-[12.5px]">
-              <thead>
-                <tr>
-                  <th className="ledger-th">Date</th>
-                  <th className="ledger-th">Top model</th>
-                  <th className="ledger-th text-right">Requests</th>
-                  <th className="ledger-th text-right">Tokens</th>
-                  <th className="ledger-th text-right">Cache hit</th>
-                  <th className="ledger-th text-right">Spend</th>
-                  <th className="ledger-th text-right">Day Δ</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-line">
-                {(data.dailyLedger ?? []).length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="px-4 py-8 text-center text-muted">
-                      No daily telemetry in selected range
-                    </td>
-                  </tr>
-                ) : (
-                  [...(data.dailyLedger ?? [])].reverse().map((row) => (
-                    <tr key={row.date} className="hover:bg-surface-hover">
-                      <td className="px-4 py-2.5 font-mono-tabular font-medium text-ink">
-                        {formatShortDate(row.date)}
-                      </td>
-                      <td className="px-4 py-2.5 text-mid">
-                        {row.topModelName ?? '—'}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono-tabular text-mid">
-                        {row.requests.toLocaleString('en-US')}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono-tabular text-ink">
-                        {formatTokens(row.tokens)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono-tabular text-positive">
-                        {row.cacheHitRatePct.toFixed(0)}%
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono-tabular font-semibold text-ink">
-                        {formatCurrency(row.costUsd, 3)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono-tabular text-[11.5px]">
-                        {row.deltaPct === null ? (
-                          <span className="text-muted">—</span>
-                        ) : (
-                          <span className={row.deltaPct > 0 ? 'text-mid' : 'text-positive'}>
-                            {row.deltaPct > 0 ? '+' : ''}
-                            {row.deltaPct.toFixed(0)}%
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
-      {/* Band 4B: Server-Paginated Top Spenders Leaderboard (Workstream 6B) */}
-      <section className="ledger-surface overflow-hidden" data-testid="dashboard-top-spenders-card">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-6 py-4">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[15.5px] font-semibold tracking-[-0.015em] text-ink">
-                Top Spenders
-              </h2>
-              {topSpenders ? (
-                <span className="rounded-md bg-well px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
-                  {topSpenders.summary.activeUsersCount.toLocaleString('en-US')} active ·{' '}
-                  {topSpenders.total.toLocaleString('en-US')} total
-                </span>
-              ) : null}
-            </div>
-            <p className="mt-0.5 text-[12px] text-muted">
-              Server-paginated engineer leaderboard across {scope.scopeName} ({month || range.toUpperCase()}). Click any engineer to drill into personal usage.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search
-                className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted"
-                strokeWidth={1.75}
-              />
-              <input
-                type="search"
-                id="top-spenders-search"
-                data-testid="top-spenders-search"
-                aria-label="Search top spenders by engineer, team, or cost center"
-                value={topSpendersSearch}
-                onChange={(e) => setTopSpendersSearch(e.target.value)}
-                placeholder="Search engineer, team, cost center…"
-                className="h-8 w-56 rounded-lg border border-line bg-paper pr-3 pl-8 text-[12.5px] text-ink placeholder:text-muted focus:border-plot focus:bg-card focus:outline-none"
-              />
-            </div>
-
-            <select
-              aria-label="Sort top spenders"
-              id="top-spenders-sort"
-              value={topSpendersSort}
-              onChange={(e) => {
-                setTopSpendersSort(e.target.value as TopSpendersSort);
-                setTopSpendersPage(1);
-              }}
-              className="h-8 rounded-lg border border-line bg-card px-2.5 text-[12.5px] text-ink focus:border-plot focus:outline-none"
-            >
-              <option value="spend_desc">Highest spend</option>
-              <option value="utilization_desc">Highest utilization</option>
-              <option value="tokens_desc">Most tokens</option>
-              <option value="requests_desc">Most requests</option>
-              <option value="name_asc">Name A–Z</option>
-            </select>
-
-            <button
-              type="button"
-              id="btn-export-top-spenders-csv"
-              data-testid="btn-export-top-spenders-csv"
-              disabled={exportingTopSpendersCsv}
-              onClick={() => void handleExportTopSpendersCsv()}
-              className="ledger-btn-secondary h-8 text-[12px]"
-            >
-              <DownloadIcon size={13} />
-              {exportingTopSpendersCsv ? 'Exporting…' : 'Export CSV'}
-            </button>
-          </div>
-        </div>
-
-        {topSpendersError ? (
-          <div className="p-4">
-            <ErrorBanner message={topSpendersError} onRetry={() => void loadTopSpenders()} />
-          </div>
-        ) : loadingTopSpenders && !topSpenders ? (
-          <div className="p-4">
-            <LoadingLedger rows={4} />
-          </div>
-        ) : !topSpenders || topSpenders.items.length === 0 ? (
-          <EmptyState
-            title="No matching engineers"
-            description="Adjust the search query, scope, or timeframe to view top spenders."
-          />
-        ) : (
-          <>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[960px] border-collapse text-left text-[12.5px]">
-                <thead>
-                  <tr>
-                    <th className="ledger-th w-12 text-right">#</th>
-                    <th className="ledger-th">Engineer</th>
-                    <th className="ledger-th">Team &amp; Cost Center</th>
-                    <th className="ledger-th text-right">
-                      {isRollingWindow ? `${range.toUpperCase()} Spend` : 'Spend'}
-                    </th>
-                    <th className="ledger-th w-48">Monthly Utilization</th>
-                    <th className="ledger-th">Top Model &amp; Cache</th>
-                    <th className="ledger-th text-right">Tokens / Reqs</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {topSpenders.items.map((row) => (
-                    <tr
-                      key={row.userId}
-                      data-testid={`top-spender-row-${row.userId}`}
-                      onClick={() => applyScope('user', row.userId, row.displayName)}
-                      className="cursor-pointer transition-colors hover:bg-surface-hover"
-                    >
-                      <td className="px-4 py-3 text-right font-mono-tabular text-[12px] text-muted">
-                        {row.rank}
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-medium text-ink">{row.displayName}</span>
-                          <ChevronRight className="size-3.5 text-muted" strokeWidth={1.75} />
-                        </div>
-                        <p className="truncate font-mono-tabular text-[11px] text-muted">
-                          {row.email}
-                        </p>
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="text-ink">{row.teamName}</div>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
-                          <span>{row.buName}</span>
-                          {row.costCenter ? (
-                            <span className="rounded bg-well px-1.5 py-0.25 font-mono-tabular text-[10.5px] text-mid">
-                              {row.costCenter}
-                            </span>
-                          ) : null}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono-tabular">
-                        <div
-                          title={formatUsdSubtitle(row.spendUsd) ?? undefined}
-                          className="font-semibold text-ink"
-                        >
-                          {formatDisplayCurrency(row.spendUsd)}
-                        </div>
-                        {isRollingWindow ? (
-                          <div className="text-[11px] text-muted">
-                            MTD {formatDisplayCurrency(row.mtdSpendUsd)}
-                          </div>
-                        ) : formatUsdSubtitle(row.spendUsd) ? (
-                          <div className="text-[11px] text-muted">
-                            {formatUsdSubtitle(row.spendUsd)}
-                          </div>
-                        ) : null}
-                      </td>
-                      <td className="px-4 py-3">
-                        {row.monthlyUncapped ? (
-                          <div className="space-y-1">
-                            <div className="flex justify-between font-mono-tabular text-[11px]">
-                              <span className="font-medium text-mid">Uncapped</span>
-                              <span className="text-muted">No cap</span>
+                          <td className="whitespace-nowrap px-3.5 py-3 text-right font-mono-tabular text-mid">
+                            <div className="text-ink">{formatTokens(row.totalTokens)}</div>
+                            <div className="text-[11px] text-muted">
+                              {row.requestCount.toLocaleString('en-US')} reqs
                             </div>
-                            <div
-                              aria-label="Uncapped monthly budget"
-                              className="h-2 w-full rounded-full bg-well"
-                            />
-                          </div>
-                        ) : (
-                          <div className="space-y-1">
-                            <div className="flex justify-between font-mono-tabular text-[11px]">
-                              <span
-                                title={formatUsdSubtitle(row.effectiveLimitUsd, 0) ?? undefined}
-                                className="text-muted"
-                              >
-                                Cap {formatDisplayCurrency(row.effectiveLimitUsd, { decimals: 0 })}
-                              </span>
-                              <span className="font-medium text-ink">
-                                {formatPercent(row.utilizationPct)}
-                              </span>
-                            </div>
-                            <BudgetBar
-                              utilizationPct={row.utilizationPct}
-                              status={row.status}
-                              compact
-                            />
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="truncate font-mono-tabular text-[12px] text-ink">
-                          {row.topModelName ?? '—'}
-                        </div>
-                        <div className="font-mono-tabular text-[11px] text-positive">
-                          {row.cacheHitRatePct.toFixed(0)}% cache
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 text-right font-mono-tabular text-mid">
-                        <div className="text-ink">{formatTokens(row.totalTokens)}</div>
-                        <div className="text-[11px] text-muted">
-                          {row.requestCount.toLocaleString('en-US')} reqs
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {topSpenders.total > topSpenders.pageSize || topSpenders.page > 1 ? (
-              <PaginationBar
-                page={topSpenders.page}
-                pageSize={topSpenders.pageSize}
-                total={topSpenders.total}
-                totalPages={topSpenders.totalPages}
-                itemLabel="engineers"
-                onPageChange={setTopSpendersPage}
-                onPageSizeChange={(sz) => {
-                  setTopSpendersPageSize(sz);
-                  setTopSpendersPage(1);
-                }}
-              />
-            ) : null}
-          </>
-        )}
-      </section>
-
-      {/* Band 5: Collapsible Deep Telemetry & AI CoE Patterns */}
-      <section className="ledger-surface overflow-hidden" data-testid="dashboard-deep-telemetry">
-        <button
-          type="button"
-          id="dashboard-deep-telemetry-toggle"
-          aria-expanded={deepOpen}
-          onClick={() => setDeepOpen((v) => !v)}
-          className="flex w-full items-center justify-between gap-3 px-6 py-4 text-left transition-colors hover:bg-surface-hover"
-        >
-          <div>
-            <h2 className="text-[14.5px] font-semibold text-ink">
-              Deep telemetry &amp; activity patterns
-            </h2>
-            <p className="mt-0.5 text-[12px] text-muted">
-              90-day usage heatmap, hourly demand profile ({effectiveTimezone}), generation speed,
-              auth method mix, and 7-day Cloud Billing reconciliation.
-            </p>
-          </div>
-          {deepOpen ? (
-            <ChevronDown className="size-4 shrink-0 text-mid" strokeWidth={1.75} />
-          ) : (
-            <ChevronRight className="size-4 shrink-0 text-mid" strokeWidth={1.75} />
-          )}
-        </button>
-
-        {deepOpen ? (
-          <div className="space-y-4 border-t border-line bg-paper/40 p-5">
-            <ActivityHeatmapPanel
-              days={data.activityHeatmap}
-              engagement={data.engagement}
-              velocity={data.velocity}
-              cacheHitRatePct={summary.cacheHitRatePct}
-              authMethodBreakdown={data.authMethodBreakdown}
-              timezone={effectiveTimezone}
-            />
-
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              <HourlyDemandTile
-                hourlySeries={data.hourlySeries ?? []}
-                timezone={effectiveTimezone}
-              />
-              <LiveVelocityCard velocity={data.velocity} />
-            </div>
-
-            {reconciliation && reconciliation.rows.length > 0 ? (
-              <div className="ledger-surface overflow-hidden">
-                <div className="flex items-center justify-between border-b border-line px-5 py-3">
-                  <h3 className="text-[13.5px] font-semibold text-ink">
-                    7-day GCP Cloud Billing reconciliation
-                  </h3>
-                  <ReconciliationStatusTag status={reconciliation.status} />
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full min-w-[600px] border-collapse text-left text-[12px]">
-                    <thead>
-                      <tr>
-                        <th className="ledger-th">Date</th>
-                        <th className="ledger-th text-right">Gateway Est.</th>
-                        <th className="ledger-th text-right">GCP Net Billed</th>
-                        <th className="ledger-th text-right">Variance</th>
-                        <th className="ledger-th text-right">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-line">
-                      {reconciliation.rows.map((r) => (
-                        <tr key={r.usageDate}>
-                          <td className="px-4 py-2 font-mono-tabular text-ink">
-                            {formatShortDate(r.usageDate)}
-                          </td>
-                          <td className="px-4 py-2 text-right font-mono-tabular text-mid">
-                            {formatCurrency(r.gatewayEstimatedUsd, 2)}
-                          </td>
-                          <td className="px-4 py-2 text-right font-mono-tabular text-ink">
-                            {r.gcpBilledNetUsd === null ? '—' : formatCurrency(r.gcpBilledNetUsd, 2)}
-                          </td>
-                          <td className="px-4 py-2 text-right font-mono-tabular text-mid">
-                            {r.variancePct === null
-                              ? '—'
-                              : `${r.variancePct >= 0 ? '+' : ''}${r.variancePct.toFixed(2)}%`}
-                          </td>
-                          <td className="px-4 py-2 text-right">
-                            <ReconciliationStatusTag status={r.status} />
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
+
+                {topSpenders.total > topSpenders.pageSize || topSpenders.page > 1 ? (
+                  <PrelineTablePagination
+                    page={topSpenders.page}
+                    pageSize={topSpenders.pageSize}
+                    total={topSpenders.total}
+                    totalPages={topSpenders.totalPages}
+                    itemLabel="engineers"
+                    pageSizeOptions={[10, 25, 50, 100]}
+                    onPageChange={setTopSpendersPage}
+                    onPageSizeChange={(sz) => {
+                      setTopSpendersPageSize(sz);
+                      setTopSpendersPage(1);
+                    }}
+                  />
+                ) : null}
+              </>
+            )}
+          </section>
+
+          {/* ROW 6: Collapsible Deep Telemetry & AI CoE Patterns */}
+          <section className="preline-card overflow-hidden" data-testid="dashboard-deep-telemetry">
+            <button
+              type="button"
+              id="dashboard-deep-telemetry-toggle"
+              aria-expanded={deepOpen}
+              onClick={() => setDeepOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-3 px-5 py-4 text-left transition-colors hover:bg-surface-hover"
+            >
+              <div>
+                <h2 className="text-sm font-semibold text-ink">
+                  Deep telemetry &amp; activity patterns
+                </h2>
+                <p className="mt-0.5 text-xs text-muted">
+                  90-day usage heatmap, hourly demand profile ({effectiveTimezone}), generation
+                  speed, auth method mix, and 7-day Cloud Billing reconciliation.
+                </p>
+              </div>
+              {deepOpen ? (
+                <ChevronDown className="size-4 shrink-0 text-mid" strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <ChevronRight className="size-4 shrink-0 text-mid" strokeWidth={1.75} aria-hidden="true" />
+              )}
+            </button>
+
+            {deepOpen ? (
+              <div className="space-y-4 border-t border-line bg-paper/50 p-5">
+                <ActivityHeatmapPanel
+                  days={data.activityHeatmap}
+                  engagement={data.engagement}
+                  velocity={data.velocity}
+                  cacheHitRatePct={summary.cacheHitRatePct}
+                  authMethodBreakdown={data.authMethodBreakdown}
+                  timezone={effectiveTimezone}
+                />
+
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  <HourlyDemandTile
+                    hourlySeries={data.hourlySeries ?? []}
+                    timezone={effectiveTimezone}
+                  />
+                  <LiveVelocityCard velocity={data.velocity} />
+                </div>
+
+                {reconciliation && reconciliation.rows.length > 0 ? (
+                  <div className="preline-card overflow-hidden">
+                    <div className="flex items-center justify-between border-b border-line px-5 py-3">
+                      <h3 className="text-[13.5px] font-semibold text-ink">
+                        7-day GCP Cloud Billing reconciliation
+                      </h3>
+                      <ReconciliationStatusTag status={reconciliation.status} />
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[540px] border-collapse text-left text-xs xl:min-w-0">
+                        <thead>
+                          <tr>
+                            <th className="ledger-th">Date</th>
+                            <th className="ledger-th text-right">Gateway Est.</th>
+                            <th className="ledger-th text-right">GCP Net Billed</th>
+                            <th className="ledger-th text-right">Variance</th>
+                            <th className="ledger-th text-right">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-line">
+                          {reconciliation.rows.map((r) => (
+                            <tr key={r.usageDate} className="transition-colors hover:bg-surface-hover">
+                              <td className="whitespace-nowrap px-4 py-2.5 font-mono-tabular text-ink">
+                                {formatShortDate(r.usageDate)}
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-mid">
+                                {formatCurrency(r.gatewayEstimatedUsd, 2)}
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-ink">
+                                {r.gcpBilledNetUsd === null
+                                  ? '—'
+                                  : formatCurrency(r.gcpBilledNetUsd, 2)}
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono-tabular text-mid">
+                                {r.variancePct === null
+                                  ? '—'
+                                  : `${r.variancePct >= 0 ? '+' : ''}${r.variancePct.toFixed(2)}%`}
+                              </td>
+                              <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                                <ReconciliationStatusTag status={r.status} />
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ) : null}
               </div>
             ) : null}
-          </div>
-        ) : null}
-      </section>
-      </>
+          </section>
+        </>
       )}
 
       <PolicyDrawer

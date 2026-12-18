@@ -18,6 +18,13 @@ import {
   type ExtendedOpsHealthSummaryResponse,
 } from '../api/client';
 import { ErrorBanner, LoadingLedger } from '../components/PageState';
+import {
+  PrelineEmptyState,
+  ProportionalSegmentBar,
+  SignalStrengthBars,
+  type ProportionalSegmentItem,
+  type SignalStrengthLevel,
+} from '../components/preline/PrelinePrimitives';
 import { StatusTag } from '../components/StatusTag';
 import {
   formatAuthMethodLabel,
@@ -69,6 +76,41 @@ function componentStatusLabel(status: ComponentHealthCheck['status']): string {
       return 'DOWN';
     case 'unconfigured':
       return 'LOCAL / OFF';
+  }
+}
+
+function componentSignalLevel(status: ComponentHealthCheck['status']): SignalStrengthLevel {
+  switch (status) {
+    case 'healthy':
+      return 'healthy';
+    case 'degraded':
+      return 'medium';
+    case 'down':
+      return 'high';
+    case 'unconfigured':
+      return 'info';
+  }
+}
+
+const AUTH_METHOD_COLORS = [
+  'bg-plot',
+  'bg-teal',
+  'bg-blue-3',
+  'bg-amber-500 dark:bg-amber-400',
+] as const;
+
+function authMethodSignalLevel(method: string): 'healthy' | 'medium' | 'info' {
+  switch (method.toLowerCase()) {
+    case 'phase2_broker':
+    case 'mtls_cert':
+    case 'direct_paygo':
+    case 'citizen_dpop':
+      return 'healthy';
+    case 'phase1_portal':
+    case 'phase2_loopback':
+      return 'medium';
+    default:
+      return 'info';
   }
 }
 
@@ -127,45 +169,80 @@ export function SystemHealthPage({
     slo24h.budgetBlock429Count + slo24h.policyBlock403Count + slo24h.modelArmorBlock400Count;
   const totalErrorEvents = slo24h.error5xxCount + governanceBlocksCount;
   const authMethodEntries = Object.entries(slo24h.authMethodCounts).sort((a, b) => b[1] - a[1]);
+  const healthyComponentsCount = summary.components.filter((c) => c.status === 'healthy').length;
+
+  const authMethodSegments: ProportionalSegmentItem[] = authMethodEntries.map(
+    ([method, count], idx) => {
+      const pct = slo24h.totalRequests > 0 ? Math.round((count / slo24h.totalRequests) * 100) : 0;
+      const isOverflow = idx >= AUTH_METHOD_COLORS.length;
+      return {
+        id: method,
+        label: `${formatAuthMethodLabel(method)} (${pct}%)`,
+        count: count.toLocaleString(),
+        pct: Math.max(pct, count > 0 ? 1 : 0),
+        colorClass: isOverflow ? 'bg-well' : AUTH_METHOD_COLORS[idx],
+        hatched: isOverflow,
+        signalLevel: authMethodSignalLevel(method),
+      };
+    },
+  );
+
+  const overallSignalLevel: SignalStrengthLevel =
+    summary.overallStatus === 'healthy'
+      ? 'healthy'
+      : summary.overallStatus === 'degraded'
+        ? 'medium'
+        : 'high';
 
   return (
     <div className="space-y-5" data-testid="system-health-page">
-      {/* Top Status Banner */}
-      <section className="ledger-surface flex flex-wrap items-center justify-between gap-4 p-5">
-        <div className="flex items-start gap-3">
-          <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-subtle">
+      {/* Top Status Banner — Preline Analytics Incidents Clarity */}
+      <section className="preline-card flex flex-wrap items-center justify-between gap-4 bg-card p-5">
+        <div className="flex items-start gap-3.5">
+          <span
+            className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border ${
+              summary.overallStatus === 'healthy'
+                ? 'border-status-healthy-border bg-positive-soft text-positive'
+                : summary.overallStatus === 'degraded'
+                  ? 'border-status-alert-border bg-status-alert-bg text-status-alert'
+                  : 'border-status-blocked-border bg-status-blocked-bg text-status-blocked'
+            }`}
+          >
             {summary.overallStatus === 'healthy' ? (
-              <CheckCircle2 className="h-4 w-4 text-status-healthy" />
+              <CheckCircle2 className="h-4.5 w-4.5" aria-hidden="true" />
             ) : summary.overallStatus === 'degraded' ? (
-              <AlertTriangle className="h-4 w-4 text-status-alert" />
+              <AlertTriangle className="h-4.5 w-4.5" aria-hidden="true" />
             ) : (
-              <XCircle className="h-4 w-4 text-status-blocked" />
+              <XCircle className="h-4.5 w-4.5" aria-hidden="true" />
             )}
           </span>
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[15px] font-semibold text-ink-primary">
+              <h2 className="text-[15px] font-semibold text-ink">
                 Platform Reliability &amp; Dependency Health
               </h2>
-              <StatusTag
-                label={
-                  summary.overallStatus === 'healthy'
-                    ? 'ALL SYSTEMS OPERATIONAL'
-                    : summary.overallStatus === 'degraded'
-                      ? 'DEGRADED'
-                      : 'OUTAGE DETECTED'
-                }
-                tone={
-                  summary.overallStatus === 'healthy'
-                    ? 'healthy'
-                    : summary.overallStatus === 'degraded'
-                      ? 'alert'
-                      : 'blocked'
-                }
-                mono
-              />
+              <span className="inline-flex items-center gap-1.5">
+                <SignalStrengthBars level={overallSignalLevel} />
+                <StatusTag
+                  label={
+                    summary.overallStatus === 'healthy'
+                      ? 'ALL SYSTEMS OPERATIONAL'
+                      : summary.overallStatus === 'degraded'
+                        ? 'DEGRADED'
+                        : 'OUTAGE DETECTED'
+                  }
+                  tone={
+                    summary.overallStatus === 'healthy'
+                      ? 'healthy'
+                      : summary.overallStatus === 'degraded'
+                        ? 'alert'
+                        : 'blocked'
+                  }
+                  mono
+                />
+              </span>
             </div>
-            <p className="mt-0.5 text-xs text-ink-secondary">
+            <p className="mt-0.5 text-xs text-mid">
               Live probe results across database, Memorystore Redis, LiteLLM Gateway, BigQuery
               FinOps/SOC, Cloud Trace API, and IdP sync · Checked {formatDateTime(summary.generatedAt)}.
             </p>
@@ -176,76 +253,100 @@ export function SystemHealthPage({
           type="button"
           id="health-refresh-btn"
           data-testid="health-refresh-btn"
+          aria-label="Run live infrastructure health probes"
           disabled={refreshing}
           onClick={() => void loadHealth(true)}
           className="ledger-btn-secondary h-9"
         >
-          <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+            aria-hidden="true"
+          />
           {refreshing ? 'Probing…' : 'Run Live Probes'}
         </button>
       </section>
 
-      {/* 24-Hour Gateway SLO KPIs (LIVE-05: 5xx-free Availability separated from Governance Blocks) */}
+      {/* 24-Hour Gateway SLO KPIs (Preline Analytics Incidents 4-Up Stat Cards) */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <article className="ledger-surface p-4" data-testid="health-kpi-availability">
-          <div className="flex items-center justify-between text-xs text-ink-muted">
-            <span className="font-medium">24h Availability (5xx-free)</span>
-            <Activity className="h-3.5 w-3.5 text-accent" />
+        <article
+          className="preline-card flex flex-col justify-between bg-card p-4"
+          data-testid="health-kpi-availability"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+              24h Availability (5xx-Free)
+            </span>
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-plot">
+              <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+            </span>
           </div>
-          <p className="mt-2 font-mono-tabular text-2xl font-bold tracking-tight text-ink-primary">
+          <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
             {availabilityPct.toFixed(2)}%
           </p>
-          <p className="mt-1 font-mono-tabular text-[11px] text-ink-muted">
-            {slo24h.error5xxCount.toLocaleString()} server 5xx / {slo24h.totalRequests.toLocaleString()} reqs · 2xx share {success2xxSharePct.toFixed(1)}%
+          <p className="mt-1.5 font-mono-tabular text-[11px] text-muted">
+            {slo24h.error5xxCount.toLocaleString()} server 5xx /{' '}
+            {slo24h.totalRequests.toLocaleString()} reqs · 2xx {success2xxSharePct.toFixed(1)}%
           </p>
         </article>
 
-        <article className="ledger-surface p-4">
-          <div className="flex items-center justify-between text-xs text-ink-muted">
-            <span className="font-medium">End-to-End Latency (p50 / p95)</span>
-            <Clock className="h-3.5 w-3.5 text-accent" />
+        <article className="preline-card flex flex-col justify-between bg-card p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+              Latency (p50 / p95)
+            </span>
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-subtle text-plot">
+              <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+            </span>
           </div>
-          <p className="mt-2 font-mono-tabular text-2xl font-bold tracking-tight text-ink-primary">
+          <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
             {slo24h.p50LatencyMs !== null ? formatLatency(slo24h.p50LatencyMs) : '—'}
-            <span className="mx-1.5 text-sm font-normal text-ink-muted">/</span>
-            <span className="text-lg font-semibold text-ink-secondary">
+            <span className="mx-1.5 text-sm font-normal text-muted">/</span>
+            <span className="text-lg font-medium text-mid">
               {slo24h.p95LatencyMs !== null ? formatLatency(slo24h.p95LatencyMs) : '—'}
             </span>
           </p>
-          <p className="mt-1 font-mono-tabular text-[11px] text-ink-muted">
+          <p className="mt-1.5 font-mono-tabular text-[11px] text-muted">
             TTFT p50:{' '}
             {slo24h.p50TtftMs !== null ? formatLatency(slo24h.p50TtftMs) : 'n/a'} · p95:{' '}
             {slo24h.p95TtftMs !== null ? formatLatency(slo24h.p95TtftMs) : 'n/a'}
           </p>
         </article>
 
-        <article className="ledger-surface p-4">
-          <div className="flex items-center justify-between text-xs text-ink-muted">
-            <span className="font-medium">Governance Stage Overhead</span>
-            <ShieldCheck className="h-3.5 w-3.5 text-accent" />
+        <article className="preline-card flex flex-col justify-between bg-card p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+              Governance Overhead
+            </span>
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-positive-soft text-positive">
+              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            </span>
           </div>
-          <p className="mt-2 font-mono-tabular text-2xl font-bold tracking-tight text-ink-primary">
+          <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
             {slo24h.avgBudgetCheckMs !== null ? `${slo24h.avgBudgetCheckMs}ms` : '—'}
           </p>
-          <p className="mt-1 font-mono-tabular text-[11px] text-ink-muted">
-            Redis budget avg · Model Armor avg:{' '}
+          <p className="mt-1.5 font-mono-tabular text-[11px] text-muted">
+            Redis budget avg · Model Armor:{' '}
             {slo24h.avgModelArmorMs !== null ? `${slo24h.avgModelArmorMs}ms` : 'n/a'}
           </p>
         </article>
 
         <article
-          className="ledger-surface flex flex-col justify-between p-4"
+          className="preline-card flex flex-col justify-between bg-card p-4"
           data-testid="health-kpi-governance-blocks"
         >
           <div>
-            <div className="flex items-center justify-between text-xs text-ink-muted">
-              <span className="font-medium">Governance Blocks (429/403/400)</span>
-              <Server className="h-3.5 w-3.5 text-ink-muted" />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+                Governance Blocks
+              </span>
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-well text-mid">
+                <Server className="h-3.5 w-3.5" aria-hidden="true" />
+              </span>
             </div>
-            <p className="mt-2 font-mono-tabular text-2xl font-bold tracking-tight text-ink-primary">
+            <p className="mt-2.5 font-mono-tabular text-2xl font-semibold tracking-tight text-ink">
               {governanceBlocksCount.toLocaleString()}
             </p>
-            <div className="mt-1 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 font-mono-tabular text-[11px] text-ink-muted">
+            <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 font-mono-tabular text-[11px] text-muted">
               <span>
                 <strong className="text-status-blocked">{slo24h.budgetBlock429Count}</strong> 429
               </span>
@@ -266,30 +367,43 @@ export function SystemHealthPage({
               type="button"
               id="health-inspect-errors-btn"
               onClick={onJumpToAuditErrors}
-              className="mt-2.5 inline-flex items-center gap-1 text-[11.5px] font-medium text-accent hover:underline"
+              className="mt-2.5 inline-flex items-center gap-1 text-[11.5px] font-medium text-plot hover:underline"
             >
               Inspect{' '}
               {totalErrorEvents > 0
                 ? pluralize(totalErrorEvents, 'error/block event')
                 : 'error logs'}
-              <ArrowRight className="h-3 w-3" />
+              <ArrowRight className="h-3 w-3" aria-hidden="true" />
             </button>
           ) : null}
         </article>
       </section>
 
-      {/* Dependency Probe Cards */}
-      <section className="ledger-surface overflow-hidden">
-        <div className="border-b border-border px-5 py-3.5">
-          <h3 className="text-[14px] font-semibold text-ink-primary">
-            Infrastructure Dependency Checks
-          </h3>
-          <p className="mt-0.5 text-xs text-ink-secondary">
-            Real-time health pings executed from the Control Plane service account.
-          </p>
+      {/* Dependency Probe Cards with SignalStrengthBars */}
+      <section className="preline-card overflow-hidden bg-card">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+          <div>
+            <h3 className="text-[14px] font-semibold text-ink">
+              Infrastructure Dependency Checks
+            </h3>
+            <p className="mt-0.5 text-xs text-mid">
+              Real-time health pings executed from the Control Plane service account.
+            </p>
+          </div>
+          <StatusTag
+            label={`${healthyComponentsCount}/${summary.components.length} HEALTHY`}
+            tone={
+              healthyComponentsCount === summary.components.length
+                ? 'healthy'
+                : summary.overallStatus === 'down'
+                  ? 'blocked'
+                  : 'alert'
+            }
+            mono
+          />
         </div>
 
-        <div className="divide-y divide-border">
+        <div className="divide-y divide-line">
           {summary.components.map((comp) => {
             const isDegradedIdp = comp.id === 'idp_sync' && comp.status === 'degraded';
             const detailLower = comp.detail.toLowerCase();
@@ -297,23 +411,24 @@ export function SystemHealthPage({
               <div
                 key={comp.id}
                 data-testid={`health-component-${comp.id}`}
-                className="space-y-2 px-5 py-3.5"
+                className="space-y-2 px-5 py-3.5 transition-colors hover:bg-surface-hover"
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold text-ink-primary">{comp.label}</span>
+                      <SignalStrengthBars level={componentSignalLevel(comp.status)} />
+                      <span className="text-xs font-semibold text-ink">{comp.label}</span>
                       <StatusTag
                         label={componentStatusLabel(comp.status)}
                         tone={componentTone(comp.status)}
                         mono
                       />
                     </div>
-                    <p className="mt-0.5 text-xs text-ink-secondary">
+                    <p className="mt-1 pl-5 text-xs text-mid">
                       {formatComponentDetail(comp.detail)}
                     </p>
                   </div>
-                  <div className="font-mono-tabular text-xs text-ink-muted whitespace-nowrap">
+                  <div className="whitespace-nowrap rounded-md border border-line bg-paper px-2 py-0.5 font-mono-tabular text-xs text-muted">
                     {comp.latencyMs !== null ? formatLatency(comp.latencyMs) : '—'}
                   </div>
                 </div>
@@ -321,11 +436,11 @@ export function SystemHealthPage({
                 {isDegradedIdp ? (
                   <div
                     data-testid="idp-sync-degraded-guidance"
-                    className="flex items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/45 px-3.5 py-2.5 text-[11.5px] text-ink-secondary"
+                    className="ml-5 flex items-start gap-2.5 rounded-lg border border-status-alert-border bg-status-alert-bg/45 px-3.5 py-2.5 text-[11.5px] text-mid"
                   >
-                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-alert" />
+                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-alert" aria-hidden="true" />
                     <div className="space-y-1 leading-relaxed">
-                      <p className="font-semibold text-ink-primary">
+                      <p className="font-semibold text-ink">
                         IdP Directory Sync Remediation Checklist
                       </p>
                       <ul className="list-disc space-y-0.5 pl-4">
@@ -374,55 +489,59 @@ export function SystemHealthPage({
 
       {/* Workstation Auth Posture & 24h Auth Method Mix */}
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <article className="ledger-surface space-y-3.5 p-5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <KeyRound className="h-4 w-4 text-accent" />
-              <h3 className="text-[14px] font-semibold text-ink-primary">
-                Workstation Auth Readiness
-              </h3>
+        <article className="preline-card flex flex-col justify-between space-y-4 bg-card p-5">
+          <div className="space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-plot" aria-hidden="true" />
+                <h3 className="text-[14px] font-semibold text-ink">
+                  Workstation Auth Readiness
+                </h3>
+              </div>
+              {onJumpToSettings ? (
+                <button
+                  type="button"
+                  onClick={onJumpToSettings}
+                  className="text-xs font-medium text-plot hover:underline"
+                >
+                  Manage policy →
+                </button>
+              ) : null}
             </div>
-            {onJumpToSettings ? (
-              <button
-                type="button"
-                onClick={onJumpToSettings}
-                className="text-xs font-medium text-accent hover:underline"
-              >
-                Manage policy →
-              </button>
-            ) : null}
-          </div>
 
-          <div className="grid grid-cols-2 gap-3 text-xs">
-            <div className="rounded-lg border border-border bg-surface-subtle/50 p-3">
-              <p className="text-[11px] text-ink-muted">mTLS Workstation Certs</p>
-              <p className="mt-1 font-semibold text-ink-primary">
-                {workstationAuth.mtlsEnabled ? 'Enabled (ALB Proxy)' : 'Not Enabled Yet'}
-              </p>
-            </div>
-            <div className="rounded-lg border border-border bg-surface-subtle/50 p-3">
-              <p className="text-[11px] text-ink-muted">Phase 1 Static Keys</p>
-              <p className="mt-1 font-semibold text-ink-primary">
-                {workstationAuth.allowPhase1StaticKeys ? 'Open (Testing / POC)' : 'Closed (Production)'}
-              </p>
-            </div>
-            <div className="rounded-lg border border-border bg-surface-subtle/50 p-3">
-              <p className="text-[11px] text-ink-muted">Active Keys (Phase 1 / Loopback)</p>
-              <p className="mt-1 font-mono-tabular font-semibold text-ink-primary">
-                {workstationAuth.activePhase1Keys} / {workstationAuth.activeLoopbackKeys}
-              </p>
-            </div>
-            <div className="rounded-lg border border-border bg-surface-subtle/50 p-3">
-              <p className="text-[11px] text-ink-muted">Keys Expiring ≤ 7 Days</p>
-              <p
-                className={`mt-1 font-mono-tabular font-semibold ${
-                  workstationAuth.expiringWithin7dKeys > 0
-                    ? 'text-status-alert'
-                    : 'text-ink-primary'
-                }`}
-              >
-                {workstationAuth.expiringWithin7dKeys}
-              </p>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="rounded-xl border border-line bg-paper p-3">
+                <p className="text-[11px] text-muted">mTLS Workstation Certs</p>
+                <p className="mt-1 font-semibold text-ink">
+                  {workstationAuth.mtlsEnabled ? 'Enabled (ALB Proxy)' : 'Not Enabled Yet'}
+                </p>
+              </div>
+              <div className="rounded-xl border border-line bg-paper p-3">
+                <p className="text-[11px] text-muted">Phase 1 Static Keys</p>
+                <p className="mt-1 font-semibold text-ink">
+                  {workstationAuth.allowPhase1StaticKeys
+                    ? 'Open (Testing / POC)'
+                    : 'Closed (Production)'}
+                </p>
+              </div>
+              <div className="rounded-xl border border-line bg-paper p-3">
+                <p className="text-[11px] text-muted">Active Keys (Phase 1 / Loopback)</p>
+                <p className="mt-1 font-mono-tabular font-semibold text-ink">
+                  {workstationAuth.activePhase1Keys} / {workstationAuth.activeLoopbackKeys}
+                </p>
+              </div>
+              <div className="rounded-xl border border-line bg-paper p-3">
+                <p className="text-[11px] text-muted">Keys Expiring ≤ 7 Days</p>
+                <p
+                  className={`mt-1 font-mono-tabular font-semibold ${
+                    workstationAuth.expiringWithin7dKeys > 0
+                      ? 'text-status-alert'
+                      : 'text-ink'
+                  }`}
+                >
+                  {workstationAuth.expiringWithin7dKeys}
+                </p>
+              </div>
             </div>
           </div>
 
@@ -434,49 +553,38 @@ export function SystemHealthPage({
               className="ledger-btn-secondary w-full justify-center text-xs"
             >
               Open Active Keys Inventory
-              <ArrowRight className="h-3.5 w-3.5" />
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           ) : null}
         </article>
 
-        <article className="ledger-surface space-y-3.5 p-5">
-          <div>
-            <h3 className="text-[14px] font-semibold text-ink-primary">
-              24h Gateway Traffic by Auth Method
-            </h3>
-            <p className="mt-0.5 text-xs text-ink-secondary">
-              Tracks migration progress from temporary Phase 1 virtual keys to mTLS workstation certificates.
-            </p>
+        <article className="preline-card space-y-4 bg-card p-5">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="text-[14px] font-semibold text-ink">
+                24h Gateway Traffic by Auth Method
+              </h3>
+              <p className="mt-0.5 text-xs text-mid">
+                Tracks migration from temporary Phase 1 virtual keys to Zero-Exposure Broker &amp;
+                mTLS workstation certificates.
+              </p>
+            </div>
+            <StatusTag
+              label={pluralize(slo24h.totalRequests, 'request')}
+              tone="neutral"
+              mono
+            />
           </div>
 
           {authMethodEntries.length === 0 ? (
-            <p className="rounded-lg border border-border bg-surface-subtle/40 p-4 text-xs text-ink-muted">
-              No gateway requests recorded in the past 24 hours.
-            </p>
+            <PrelineEmptyState
+              title="No gateway traffic in the last 24 hours"
+              description="Authentication method distribution will appear automatically as developer workstations send inference requests."
+              className="py-6"
+            />
           ) : (
-            <div className="space-y-2.5">
-              {authMethodEntries.map(([method, count]) => {
-                const pct =
-                  slo24h.totalRequests > 0 ? Math.round((count / slo24h.totalRequests) * 100) : 0;
-                return (
-                  <div key={method} className="space-y-1">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-ink-primary" title={method}>
-                        {formatAuthMethodLabel(method)}
-                      </span>
-                      <span className="font-mono-tabular text-ink-secondary">
-                        {count.toLocaleString()} ({pct}%)
-                      </span>
-                    </div>
-                    <div className="h-2 overflow-hidden rounded-full bg-well">
-                      <div
-                        className="h-full rounded-full bg-blue-4"
-                        style={{ width: `${Math.max(4, pct)}%` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
+            <div className="pt-1">
+              <ProportionalSegmentBar segments={authMethodSegments} />
             </div>
           )}
         </article>

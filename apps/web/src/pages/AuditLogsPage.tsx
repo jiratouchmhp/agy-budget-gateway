@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   AdminAuditEvent,
   BudgetAlertEvent,
@@ -47,8 +47,13 @@ import {
   getToolLogsPage,
 } from '../api/client';
 import { AsyncScopePicker, type ScopeSelection } from '../components/AsyncScopePicker';
-import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
+import {
+  PrelineEmptyState,
+  ProportionalSegmentBar,
+  type ProportionalSegmentItem,
+} from '../components/preline/PrelinePrimitives';
 import {
   BudgetDecisionTag,
   ModelArmorVerdictTag,
@@ -560,116 +565,187 @@ export function AuditLogsPage({
     });
   }
 
+  function getFinOpsSquareDotClass(ev: FinOpsEvent): string {
+    if (ev.budgetAction === 'BLOCK' || ev.httpStatus >= 400) {
+      return 'bg-red-500 dark:bg-red-400';
+    }
+    if (ev.budgetAction === 'DOWNGRADE' || ev.wasDowngraded) {
+      return 'bg-orange-500 dark:bg-orange-400';
+    }
+    return 'bg-positive';
+  }
+
+  function getToolSquareDotClass(status: ToolExecutionStatus): string {
+    if (status === 'ERROR' || status === 'DENIED') {
+      return 'bg-red-500 dark:bg-red-400';
+    }
+    if (status === 'CANCELED') {
+      return 'bg-amber-500 dark:bg-amber-400';
+    }
+    if (status === 'PROPOSED') {
+      return 'bg-plot';
+    }
+    return 'bg-positive';
+  }
+
+  const finopsSummaryBreakdown = useMemo(() => {
+    const total = finopsEvents.length;
+    if (total === 0) return null;
+    let allowCount = 0;
+    let downgradeCount = 0;
+    let blockedCount = 0;
+    let totalUsd = 0;
+    for (const ev of finopsEvents) {
+      totalUsd += ev.estimatedUsd || 0;
+      if (ev.budgetAction === 'BLOCK' || ev.httpStatus >= 400) {
+        blockedCount += 1;
+      } else if (ev.budgetAction === 'DOWNGRADE' || ev.wasDowngraded) {
+        downgradeCount += 1;
+      } else {
+        allowCount += 1;
+      }
+    }
+    const segments: ProportionalSegmentItem[] = [
+      {
+        id: 'allow',
+        label: 'ALLOW',
+        count: allowCount.toLocaleString('en-US'),
+        pct: (allowCount / total) * 100,
+        colorClass: 'bg-positive',
+        signalLevel: 'healthy',
+      },
+      {
+        id: 'downgrade',
+        label: 'DOWNGRADE',
+        count: downgradeCount.toLocaleString('en-US'),
+        pct: (downgradeCount / total) * 100,
+        colorClass: 'bg-orange-500 dark:bg-orange-400',
+        signalLevel: downgradeCount > 0 ? 'medium' : 'info',
+      },
+      {
+        id: 'blocked',
+        label: 'BLOCKED',
+        count: blockedCount.toLocaleString('en-US'),
+        pct: (blockedCount / total) * 100,
+        colorClass: 'bg-red-500 dark:bg-red-400',
+        signalLevel: blockedCount > 0 ? 'high' : 'info',
+      },
+    ];
+    return { total, totalUsd, segments };
+  }, [finopsEvents]);
+
   return (
-    <div className="space-y-5" data-testid="audit-logs-page">
-      {/* Split-Plane Switcher (Single-Line) + Separate Filter Toolbar */}
+    <div className="space-y-4" data-testid="audit-logs-page">
+      {/* Preline Underline Audit Plane Tabs (Single-Line Scrollable) + Filter Toolbar */}
       <div className="space-y-3">
-        <div
-          role="tablist"
-          aria-label="Observability split plane"
-          className="flex w-fit max-w-full items-center gap-1 overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-border bg-surface-subtle p-0.5"
-        >
-          <button
-            type="button"
-            id="audit-plane-finops"
-            data-testid="audit-plane-finops"
-            role="tab"
-            aria-selected={plane === 'finops'}
-            onClick={() => {
-              setPlane('finops');
-              setPage(1);
-            }}
-            className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-              plane === 'finops'
-                ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                : 'text-ink-secondary hover:text-ink-primary'
-            }`}
+        <div className="border-b border-line">
+          <div
+            role="tablist"
+            aria-label="Observability split plane"
+            className="-mb-px flex max-w-full items-center gap-5 overflow-x-auto whitespace-nowrap no-scrollbar text-[13px]"
           >
-            FinOps Ledger
-          </button>
-          <button
-            type="button"
-            id="audit-plane-tools"
-            data-testid="audit-plane-tools"
-            role="tab"
-            aria-selected={plane === 'tools'}
-            onClick={() => {
-              setPlane('tools');
-              setPage(1);
-            }}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-              plane === 'tools'
-                ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                : 'text-ink-secondary hover:text-ink-primary'
-            }`}
-          >
-            <Wrench className="h-3 w-3 text-plot" />
-            Tools
-          </button>
-          <button
-            type="button"
-            id="audit-plane-soc"
-            data-testid="audit-plane-soc"
-            role="tab"
-            aria-selected={plane === 'soc'}
-            onClick={() => {
-              setPlane('soc');
-              setPage(1);
-            }}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-              plane === 'soc'
-                ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                : 'text-ink-secondary hover:text-ink-primary'
-            }`}
-          >
-            <Lock className="h-3 w-3 text-status-alert" />
-            SOC Prompt Audit
-          </button>
-          <button
-            type="button"
-            id="audit-plane-alerts"
-            data-testid="audit-plane-alerts"
-            role="tab"
-            aria-selected={plane === 'alerts'}
-            onClick={() => {
-              setPlane('alerts');
-              setPage(1);
-            }}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-              plane === 'alerts'
-                ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                : 'text-ink-secondary hover:text-ink-primary'
-            }`}
-          >
-            <Bell className="h-3 w-3 text-status-alert" />
-            Gateway Alerts
-            {unackedCount > 0 ? (
-              <span className="rounded border border-status-alert-border bg-status-alert-bg px-1.5 py-0 font-mono-tabular text-[10px] font-semibold text-status-alert">
-                {unackedCount}
-              </span>
-            ) : null}
-          </button>
-          {canViewAdminAudit ? (
             <button
               type="button"
-              id="audit-plane-admin"
-              data-testid="audit-plane-admin"
+              id="audit-plane-finops"
+              data-testid="audit-plane-finops"
               role="tab"
-              aria-selected={plane === 'admin'}
+              aria-selected={plane === 'finops'}
               onClick={() => {
-                setPlane('admin');
+                setPlane('finops');
                 setPage(1);
               }}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                plane === 'admin'
-                  ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                  : 'text-ink-secondary hover:text-ink-primary'
+              className={`shrink-0 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+                plane === 'finops'
+                  ? 'border-plot font-semibold text-plot'
+                  : 'border-transparent text-mid hover:border-line-strong hover:text-ink'
               }`}
             >
-              <History className="h-3 w-3 text-plot" />
-              Admin Changes
+              FinOps Ledger
             </button>
-          ) : null}
+            <button
+              type="button"
+              id="audit-plane-tools"
+              data-testid="audit-plane-tools"
+              role="tab"
+              aria-selected={plane === 'tools'}
+              onClick={() => {
+                setPlane('tools');
+                setPage(1);
+              }}
+              className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+                plane === 'tools'
+                  ? 'border-plot font-semibold text-plot'
+                  : 'border-transparent text-mid hover:border-line-strong hover:text-ink'
+              }`}
+            >
+              <Wrench className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
+              Tools
+            </button>
+            <button
+              type="button"
+              id="audit-plane-soc"
+              data-testid="audit-plane-soc"
+              role="tab"
+              aria-selected={plane === 'soc'}
+              onClick={() => {
+                setPlane('soc');
+                setPage(1);
+              }}
+              className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+                plane === 'soc'
+                  ? 'border-plot font-semibold text-plot'
+                  : 'border-transparent text-mid hover:border-line-strong hover:text-ink'
+              }`}
+            >
+              <Lock className="h-3.5 w-3.5 text-status-alert" aria-hidden="true" />
+              SOC Prompt Audit
+            </button>
+            <button
+              type="button"
+              id="audit-plane-alerts"
+              data-testid="audit-plane-alerts"
+              role="tab"
+              aria-selected={plane === 'alerts'}
+              onClick={() => {
+                setPlane('alerts');
+                setPage(1);
+              }}
+              className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+                plane === 'alerts'
+                  ? 'border-plot font-semibold text-plot'
+                  : 'border-transparent text-mid hover:border-line-strong hover:text-ink'
+              }`}
+            >
+              <Bell className="h-3.5 w-3.5 text-status-alert" aria-hidden="true" />
+              Gateway Alerts
+              {unackedCount > 0 ? (
+                <span className="rounded-full border border-status-alert-border bg-status-alert-bg px-1.5 py-0.5 font-mono-tabular text-[10px] font-semibold leading-none text-status-alert">
+                  {unackedCount}
+                </span>
+              ) : null}
+            </button>
+            {canViewAdminAudit ? (
+              <button
+                type="button"
+                id="audit-plane-admin"
+                data-testid="audit-plane-admin"
+                role="tab"
+                aria-selected={plane === 'admin'}
+                onClick={() => {
+                  setPlane('admin');
+                  setPage(1);
+                }}
+                className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+                  plane === 'admin'
+                    ? 'border-plot font-semibold text-plot'
+                    : 'border-transparent text-mid hover:border-line-strong hover:text-ink'
+                }`}
+              >
+                <History className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
+                Admin Changes
+              </button>
+            ) : null}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -678,7 +754,7 @@ export function AuditLogsPage({
             role="group"
             aria-label="Log time range"
             data-testid="audit-time-window"
-            className="inline-flex h-9 items-center rounded-lg border border-border bg-surface-subtle p-0.5"
+            className="inline-flex h-9 items-center rounded-lg border border-line bg-well p-0.5"
           >
             {AUDIT_TIME_WINDOWS.map((w) => (
               <button
@@ -686,14 +762,15 @@ export function AuditLogsPage({
                 type="button"
                 id={`audit-window-${w.id}`}
                 data-testid={`audit-window-${w.id}`}
+                aria-pressed={timeWindow === w.id}
                 onClick={() => {
                   setTimeWindow(w.id);
                   setPage(1);
                 }}
                 className={`rounded-md px-2.5 py-1 font-mono-tabular text-[11.5px] font-medium transition-colors ${
                   timeWindow === w.id
-                    ? 'bg-surface text-ink-primary shadow-[0_1px_2px_rgba(24,24,27,0.06)]'
-                    : 'text-ink-secondary hover:text-ink-primary'
+                    ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                    : 'text-mid hover:text-ink'
                 }`}
               >
                 {w.label}
@@ -732,16 +809,19 @@ export function AuditLogsPage({
                     setScopeFilter(null);
                     setPage(1);
                   }}
-                  className="inline-flex h-9 w-8 items-center justify-center rounded-lg border border-border bg-surface text-ink-muted transition-colors hover:border-border-strong hover:text-ink-primary"
+                  className="inline-flex h-9 w-8 items-center justify-center rounded-lg border border-line bg-card text-muted transition-colors hover:border-line-strong hover:text-ink"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               ) : null}
             </div>
           ) : null}
 
-          <div className="relative w-full sm:w-52">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
+          <div className="relative w-full sm:w-56">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+              aria-hidden="true"
+            />
             <input
               id="audit-search-input"
               data-testid="audit-search-input"
@@ -773,7 +853,7 @@ export function AuditLogsPage({
                 setSearch(e.target.value);
                 setPage(1);
               }}
-              className="ledger-input h-9 pl-8.5 text-xs"
+              className="preline-search-soft h-9 pl-8.5 text-xs"
             />
           </div>
 
@@ -960,33 +1040,62 @@ export function AuditLogsPage({
 
       {/* Separation-of-Duties Context Strip */}
       {plane === 'finops' ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary sm:flex-nowrap">
-          <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <ShieldCheck className="h-4 w-4 shrink-0 text-accent" />
-            <span>
-              <strong className="font-semibold text-ink-primary">Plane A (BigQuery ag_finops):</strong>{' '}
-              Metadata-only FinOps ledger (zero prompt bodies). Click any row to open its OTel
-              waterfall and Google Cloud Trace link.
-            </span>
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-card px-4 py-2.5 text-xs text-mid shadow-2xs sm:flex-nowrap">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-plot" aria-hidden="true" />
+              <span>
+                <strong className="font-semibold text-ink">Plane A (BigQuery ag_finops):</strong>{' '}
+                Metadata-only FinOps ledger (zero prompt bodies). Click any row to open its OTel
+                waterfall and Google Cloud Trace link.
+              </span>
+            </div>
+            <div
+              className="flex shrink-0 items-center gap-1.5 whitespace-nowrap"
+              data-testid="audit-telemetry-source-badge"
+            >
+              <Database className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
+              <StatusTag
+                label={isBigQueryLive ? 'Live BigQuery' : 'SQL Ledger'}
+                tone={isBigQueryLive ? 'healthy' : 'neutral'}
+                mono
+              />
+            </div>
           </div>
-          <div
-            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap"
-            data-testid="audit-telemetry-source-badge"
-          >
-            <Database className="h-3.5 w-3.5 text-accent" />
-            <StatusTag
-              label={isBigQueryLive ? 'Live BigQuery' : 'SQL Ledger'}
-              tone={isBigQueryLive ? 'healthy' : 'neutral'}
-              mono
-            />
-          </div>
+
+          {/* Preline Analytics Incidents: Compact Proportional Decision Breakdown Card */}
+          {!loading && !error && finopsSummaryBreakdown ? (
+            <section
+              data-testid="finops-decision-summary"
+              className="preline-card px-5 py-4"
+            >
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-muted">
+                    Decision Breakdown (Loaded Page)
+                  </h2>
+                  <span className="rounded-full border border-line bg-well px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-ink">
+                    {finopsSummaryBreakdown.total.toLocaleString('en-US')} of{' '}
+                    {finopsTotal.toLocaleString('en-US')} events
+                  </span>
+                </div>
+                <span className="font-mono-tabular text-xs font-medium text-mid">
+                  Page Spend:{' '}
+                  <strong className="text-ink">
+                    {formatCurrency(finopsSummaryBreakdown.totalUsd, 4)}
+                  </strong>
+                </span>
+              </div>
+              <ProportionalSegmentBar segments={finopsSummaryBreakdown.segments} />
+            </section>
+          ) : null}
         </div>
       ) : plane === 'tools' ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary sm:flex-nowrap">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-card px-4 py-2.5 text-xs text-mid shadow-2xs sm:flex-nowrap">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <Wrench className="h-4 w-4 shrink-0 text-plot" />
+            <Wrench className="h-4 w-4 shrink-0 text-plot" aria-hidden="true" />
             <span>
-              <strong className="font-semibold text-ink-primary">
+              <strong className="font-semibold text-ink">
                 Plane A (BigQuery ag_finops.tool_usage_events):
               </strong>{' '}
               Dual-layer tool metadata stream combining always-on Gateway Wire calls and Antigravity
@@ -994,7 +1103,7 @@ export function AuditLogsPage({
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
-            <Database className="h-3.5 w-3.5 text-accent" />
+            <Database className="h-3.5 w-3.5 text-plot" aria-hidden="true" />
             <StatusTag
               label={isBigQueryLive ? 'Live BigQuery' : 'SQL Ledger'}
               tone={isBigQueryLive ? 'healthy' : 'neutral'}
@@ -1005,19 +1114,19 @@ export function AuditLogsPage({
       ) : plane === 'soc' ? (
         <div
           data-testid="soc-separation-notice"
-          className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-status-alert-border bg-status-alert-bg/60 px-4 py-3 text-xs text-ink-primary sm:flex-nowrap sm:items-center"
+          className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-status-alert-border bg-status-alert-bg/50 px-4 py-3 text-xs text-ink sm:flex-nowrap sm:items-center"
         >
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
-            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" />
+            <Lock className="mt-0.5 h-4 w-4 shrink-0 text-status-alert" aria-hidden="true" />
             <div>
               <p className="font-semibold text-status-alert">
                 Plane B (BigQuery ag_audit_prompts) — InfoSec Separation-of-Duties Restricted View
               </p>
-              <p className="mt-0.5 text-ink-secondary">
+              <p className="mt-0.5 text-mid">
                 Encrypted at rest with Cloud KMS CMEK (deployed table retention:{' '}
                 <strong
                   data-testid="soc-retention-days"
-                  className="font-mono-tabular font-semibold text-ink-primary"
+                  className="font-mono-tabular font-semibold text-ink"
                 >
                   {deployedRetentionDays} days
                 </strong>{' '}
@@ -1033,11 +1142,11 @@ export function AuditLogsPage({
           ) : null}
         </div>
       ) : plane === 'admin' ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary sm:flex-nowrap">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-card px-4 py-2.5 text-xs text-mid shadow-2xs sm:flex-nowrap">
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <History className="h-4 w-4 shrink-0 text-plot" />
+            <History className="h-4 w-4 shrink-0 text-plot" aria-hidden="true" />
             <span>
-              <strong className="font-semibold text-ink-primary">Immutable Admin Change Trail:</strong>{' '}
+              <strong className="font-semibold text-ink">Immutable Admin Change Trail:</strong>{' '}
               Records every budget cap update, bulk policy change, top-up approval, model catalog
               edit, IdP configuration change, and user revocation with server-verified actor email.
             </span>
@@ -1049,14 +1158,14 @@ export function AuditLogsPage({
       ) : (
         <div
           data-testid="alerts-source-notice"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-subtle/60 px-4 py-2.5 text-xs text-ink-secondary sm:flex-nowrap"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-card px-4 py-2.5 text-xs text-mid shadow-2xs sm:flex-nowrap"
         >
           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-            <Bell className="h-4 w-4 shrink-0 text-status-alert" />
+            <Bell className="h-4 w-4 shrink-0 text-status-alert" aria-hidden="true" />
             <span>
-              <strong className="font-semibold text-ink-primary">Live Gateway Threshold Alerts:</strong>{' '}
+              <strong className="font-semibold text-ink">Live Gateway Threshold Alerts:</strong>{' '}
               Merges real-time Redis alerts (
-              <code className="font-mono-tabular text-ink-primary">agy:alerts:recent</code>) and SQL
+              <code className="font-mono-tabular text-ink">agy:alerts:recent</code>) and SQL
               audit records across 70%, 85%, 90% downgrade, and 100% hard-stop events.
             </span>
           </div>
@@ -1072,9 +1181,9 @@ export function AuditLogsPage({
       ) : loading ? (
         <LoadingLedger rows={7} />
       ) : plane === 'finops' ? (
-        <section className="ledger-surface overflow-hidden" data-testid="finops-events-table">
+        <section className="preline-card overflow-hidden" data-testid="finops-events-table">
           {finopsEvents.length === 0 ? (
-            <EmptyState
+            <PrelineEmptyState
               title="No FinOps metadata events match"
               description={
                 consoleEnabled
@@ -1084,209 +1193,215 @@ export function AuditLogsPage({
             />
           ) : (
             <>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[820px] border-collapse text-left text-xs">
-                <thead>
-                  <tr>
-                    <th className="ledger-th px-2.5">Timestamp</th>
-                    <th className="ledger-th px-2.5">User</th>
-                    <th className="ledger-th px-2.5">BU / Team</th>
-                    <th className="ledger-th px-2.5">Requested → Served</th>
-                    <th className="ledger-th px-2.5">Action</th>
-                    <th className="ledger-th px-2.5 text-right">Tokens / Cached</th>
-                    <th className="ledger-th px-2.5 text-right">Cost / Latency</th>
-                    <th className="ledger-th px-2.5 text-right">Trace</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {finopsEvents.map((ev) => {
-                    const userMetaTitle = [
-                      ev.clientSurface,
-                      ev.authMethod,
-                      `HTTP ${ev.httpStatus}`,
-                      ev.errorCode,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ');
-                    const modelTitle = ev.wasDowngraded
-                      ? `${ev.requestedModel} → ${ev.servedModel}`
-                      : ev.servedModel;
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[780px] border-collapse text-left text-xs">
+                  <thead>
+                    <tr>
+                      <th className="ledger-th px-2">Timestamp</th>
+                      <th className="ledger-th px-2">User</th>
+                      <th className="ledger-th px-2">BU / Team</th>
+                      <th className="ledger-th px-2">Requested → Served</th>
+                      <th className="ledger-th px-2">Action</th>
+                      <th className="ledger-th px-2 text-right">Tokens / Cached</th>
+                      <th className="ledger-th px-2 text-right">Cost / Latency</th>
+                      <th className="ledger-th px-2 text-right">Trace</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-line">
+                    {finopsEvents.map((ev) => {
+                      const userMetaTitle = [
+                        ev.clientSurface,
+                        ev.authMethod,
+                        `HTTP ${ev.httpStatus}`,
+                        ev.errorCode,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ');
+                      const modelTitle = ev.wasDowngraded
+                        ? `${ev.requestedModel} → ${ev.servedModel}`
+                        : ev.servedModel;
 
-                    return (
-                      <tr
-                        key={ev.eventId}
-                        data-testid={`finops-row-${ev.eventId}`}
-                        onClick={() => setSelectedTraceId(ev.traceId || ev.requestId)}
-                        className="cursor-pointer transition-colors hover:bg-surface-hover"
-                      >
-                        <td className="px-2.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
-                          {formatDateTime(ev.eventTs)}
-                        </td>
-                        <td className="max-w-[195px] px-2.5 py-2.5">
-                          <p
-                            title={ev.userEmail}
-                            className="truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary"
-                          >
-                            {ev.userEmail}
-                          </p>
-                          <p
-                            title={userMetaTitle}
-                            className="flex items-center gap-1 overflow-hidden font-mono-tabular text-[10.5px] text-ink-muted"
-                          >
-                            <span className="truncate">
-                              {ev.clientSurface}
-                              {ev.authMethod ? ` · ${ev.authMethod}` : ''}
-                            </span>
-                            <span
-                              className={`shrink-0 ${ev.httpStatus >= 400 ? 'font-semibold text-status-blocked' : ''}`}
+                      return (
+                        <tr
+                          key={ev.eventId}
+                          data-testid={`finops-row-${ev.eventId}`}
+                          onClick={() => setSelectedTraceId(ev.traceId || ev.requestId)}
+                          className="cursor-pointer transition-colors hover:bg-surface-hover"
+                        >
+                          <td className="px-2 py-2.5 font-mono-tabular text-[11px] text-muted whitespace-nowrap">
+                            {formatDateTime(ev.eventTs)}
+                          </td>
+                          <td className="max-w-[165px] px-2 py-2.5">
+                            <p
+                              title={ev.userEmail}
+                              className="truncate font-mono-tabular text-[11.5px] font-medium text-ink"
                             >
-                              · {ev.httpStatus}
-                            </span>
-                            {ev.errorCode ? (
-                              <span className="shrink-0 rounded bg-status-blocked-bg px-1 py-0 text-[9.5px] font-semibold text-status-blocked">
-                                {ev.errorCode}
+                              {ev.userEmail}
+                            </p>
+                            <p
+                              title={userMetaTitle}
+                              className="flex items-center gap-1 overflow-hidden font-mono-tabular text-[10.5px] text-muted"
+                            >
+                              <span className="truncate">
+                                {ev.clientSurface}
+                                {ev.authMethod ? ` · ${ev.authMethod}` : ''}
                               </span>
-                            ) : null}
-                          </p>
-                        </td>
-                        <td
-                          className="max-w-[130px] px-2.5 py-2.5 font-mono-tabular text-[11px]"
-                          title={`${ev.buId} / ${ev.teamId}`}
-                        >
-                          <p className="truncate text-ink-primary">{ev.buId}</p>
-                          <p className="truncate text-[10.5px] text-ink-muted">{ev.teamId}</p>
-                        </td>
-                        <td
-                          className="max-w-[155px] px-2.5 py-2.5 font-mono-tabular text-[11.5px]"
-                          title={modelTitle}
-                        >
-                          {ev.wasDowngraded ? (
-                            <div className="flex flex-col leading-tight">
-                              <span className="truncate text-[10.5px] text-ink-muted line-through">
-                                {ev.requestedModel}
-                              </span>
-                              <span className="mt-0.5 flex min-w-0 items-center gap-1">
-                                <span className="shrink-0 text-status-downgraded">→</span>
-                                <strong className="truncate text-ink-primary">
-                                  {ev.servedModel}
-                                </strong>
-                              </span>
-                            </div>
-                          ) : (
-                            <span className="block truncate text-ink-primary">
-                              {ev.servedModel}
-                            </span>
-                          )}
-                          {ev.toolCallCount && ev.toolCallCount > 0 ? (
-                            <div className="mt-0.5 flex items-center gap-1 overflow-hidden">
                               <span
-                                title={ev.toolNames?.join(', ')}
-                                className="truncate rounded bg-blue-1/70 px-1.5 py-0 font-mono-tabular text-[10px] font-medium text-blue-5"
+                                className={`shrink-0 ${ev.httpStatus >= 400 ? 'font-semibold text-status-blocked' : ''}`}
                               >
-                                {ev.toolCallCount} tool{ev.toolCallCount > 1 ? 's' : ''}
-                                {ev.toolNames && ev.toolNames.length > 0
-                                  ? `: ${ev.toolNames.slice(0, 2).join(', ')}${ev.toolNames.length > 2 ? '…' : ''}`
-                                  : ''}
+                                · {ev.httpStatus}
                               </span>
-                            </div>
-                          ) : null}
-                        </td>
-                        <td className="px-2.5 py-2.5 whitespace-nowrap">
-                          <BudgetDecisionTag
-                            decision={ev.budgetAction}
-                            httpStatus={ev.httpStatus}
-                            errorCode={ev.errorCode}
-                          />
-                        </td>
-                        <td className="px-2.5 py-2.5 text-right font-mono-tabular text-[11px] whitespace-nowrap">
-                          <div className="text-ink-primary">
-                            {formatTokens(ev.inputTokens + ev.outputTokens + ev.thinkingTokens)}
-                          </div>
-                          <div className="flex items-center justify-end gap-1.5 text-[10px]">
-                            {ev.cachedInputTokens > 0 ? (
-                              <span className="text-status-healthy">
-                                {formatTokens(ev.cachedInputTokens)} cache
-                              </span>
-                            ) : null}
-                            {ev.thinkingTokens > 0 ? (
-                              <span className="text-ink-muted">
-                                {formatTokens(ev.thinkingTokens)} think
-                              </span>
-                            ) : null}
-                          </div>
-                        </td>
-                        <td className="px-2.5 py-2.5 text-right font-mono-tabular whitespace-nowrap">
-                          <div className="font-semibold text-ink-primary">
-                            {formatCurrency(ev.estimatedUsd, 4)}
-                          </div>
-                          <div className="text-[10.5px] text-ink-muted">
-                            {formatLatency(ev.latencyMs)}
-                          </div>
-                        </td>
-                        <td className="px-2.5 py-2.5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            id={`view-trace-${ev.eventId}`}
-                            data-testid={`view-trace-${ev.eventId}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedTraceId(ev.traceId || ev.requestId);
-                            }}
-                            className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2 font-mono-tabular text-[11px] font-medium text-accent whitespace-nowrap transition-colors hover:border-accent hover:bg-accent-subtle"
+                              {ev.errorCode ? (
+                                <span className="shrink-0 rounded bg-status-blocked-bg px-1 py-0 text-[9.5px] font-semibold text-status-blocked">
+                                  {ev.errorCode}
+                                </span>
+                              ) : null}
+                            </p>
+                          </td>
+                          <td
+                            className="max-w-[110px] px-2 py-2.5 font-mono-tabular text-[11px]"
+                            title={`${ev.buId} / ${ev.teamId}`}
                           >
-                            <Activity className="h-3 w-3 shrink-0" />
-                            Trace
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-            {finopsTotal > pageSize || page > 1 ? (
-              <PaginationBar
-                page={page}
-                pageSize={pageSize}
-                total={finopsTotal}
-                totalPages={Math.max(1, Math.ceil(finopsTotal / pageSize))}
-                itemLabel="events"
-                onPageChange={setPage}
-                onPageSizeChange={(sz) => {
-                  setPageSize(sz);
-                  setPage(1);
-                }}
-              />
-            ) : null}
+                            <p className="truncate text-ink">{ev.buId}</p>
+                            <p className="truncate text-[10.5px] text-muted">{ev.teamId}</p>
+                          </td>
+                          <td
+                            className="max-w-[148px] px-2 py-2.5 font-mono-tabular text-[11.5px]"
+                            title={modelTitle}
+                          >
+                            {ev.wasDowngraded ? (
+                              <div className="flex flex-col leading-tight">
+                                <span className="truncate text-[10.5px] text-muted line-through">
+                                  {ev.requestedModel}
+                                </span>
+                                <span className="mt-0.5 flex min-w-0 items-center gap-1">
+                                  <span className="shrink-0 text-status-downgraded">→</span>
+                                  <strong className="truncate text-ink">
+                                    {ev.servedModel}
+                                  </strong>
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="block truncate text-ink">
+                                {ev.servedModel}
+                              </span>
+                            )}
+                            {ev.toolCallCount && ev.toolCallCount > 0 ? (
+                              <div className="mt-0.5 flex items-center gap-1 overflow-hidden">
+                                <span
+                                  title={ev.toolNames?.join(', ')}
+                                  className="truncate rounded bg-blue-1/70 px-1.5 py-0 font-mono-tabular text-[10px] font-medium text-blue-5"
+                                >
+                                  {ev.toolCallCount} tool{ev.toolCallCount > 1 ? 's' : ''}
+                                  {ev.toolNames && ev.toolNames.length > 0
+                                    ? `: ${ev.toolNames.slice(0, 2).join(', ')}${ev.toolNames.length > 2 ? '…' : ''}`
+                                    : ''}
+                                </span>
+                              </div>
+                            ) : null}
+                          </td>
+                          <td className="px-2 py-2.5 whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <span
+                                aria-hidden="true"
+                                className={`h-2 w-2 shrink-0 rounded-[2px] ${getFinOpsSquareDotClass(ev)}`}
+                              />
+                              <BudgetDecisionTag
+                                decision={ev.budgetAction}
+                                httpStatus={ev.httpStatus}
+                                errorCode={ev.errorCode}
+                              />
+                            </div>
+                          </td>
+                          <td className="px-2 py-2.5 text-right font-mono-tabular text-[11px] whitespace-nowrap">
+                            <div className="text-ink">
+                              {formatTokens(ev.inputTokens + ev.outputTokens + ev.thinkingTokens)}
+                            </div>
+                            <div className="flex items-center justify-end gap-1.5 text-[10px]">
+                              {ev.cachedInputTokens > 0 ? (
+                                <span className="text-positive">
+                                  {formatTokens(ev.cachedInputTokens)} cache
+                                </span>
+                              ) : null}
+                              {ev.thinkingTokens > 0 ? (
+                                <span className="text-muted">
+                                  {formatTokens(ev.thinkingTokens)} think
+                                </span>
+                              ) : null}
+                            </div>
+                          </td>
+                          <td className="px-2 py-2.5 text-right font-mono-tabular whitespace-nowrap">
+                            <div className="font-semibold text-ink">
+                              {formatCurrency(ev.estimatedUsd, 4)}
+                            </div>
+                            <div className="text-[10.5px] text-muted">
+                              {formatLatency(ev.latencyMs)}
+                            </div>
+                          </td>
+                          <td className="px-2 py-2.5 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              id={`view-trace-${ev.eventId}`}
+                              data-testid={`view-trace-${ev.eventId}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedTraceId(ev.traceId || ev.requestId);
+                              }}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-card px-2 font-mono-tabular text-[11px] font-medium text-plot whitespace-nowrap transition-colors hover:border-plot hover:bg-accent-subtle"
+                            >
+                              <Activity className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              Trace
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+              {finopsTotal > pageSize || page > 1 ? (
+                <PaginationBar
+                  page={page}
+                  pageSize={pageSize}
+                  total={finopsTotal}
+                  totalPages={Math.max(1, Math.ceil(finopsTotal / pageSize))}
+                  itemLabel="events"
+                  onPageChange={setPage}
+                  onPageSizeChange={(sz) => {
+                    setPageSize(sz);
+                    setPage(1);
+                  }}
+                />
+              ) : null}
             </>
           )}
         </section>
       ) : plane === 'tools' ? (
-        <section className="ledger-surface overflow-hidden" data-testid="tools-events-table">
+        <section className="preline-card overflow-hidden" data-testid="tools-events-table">
           {toolEvents.length === 0 ? (
-            <EmptyState
+            <PrelineEmptyState
               title="No tool usage events match"
               description="Run an Antigravity agentic prompt that invokes tools (or enable Client OTLP via ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT) to stream real tool execution records here."
             />
           ) : (
             <>
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[820px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[780px] border-collapse text-left text-xs">
                   <thead>
                     <tr>
-                      <th className="ledger-th px-2.5">Timestamp</th>
-                      <th className="ledger-th px-2.5">User / Surface</th>
-                      <th className="ledger-th px-2.5">Tool &amp; Category</th>
-                      <th className="ledger-th px-2.5">Layer</th>
-                      <th className="ledger-th px-2.5">Status</th>
-                      <th className="ledger-th px-2.5 text-right">Duration</th>
-                      <th className="ledger-th px-2.5 text-right" title="Payload / Schema size">
+                      <th className="ledger-th px-2">Timestamp</th>
+                      <th className="ledger-th px-2">User / Surface</th>
+                      <th className="ledger-th px-2">Tool &amp; Category</th>
+                      <th className="ledger-th px-2">Layer</th>
+                      <th className="ledger-th px-2">Status</th>
+                      <th className="ledger-th px-2 text-right">Duration</th>
+                      <th className="ledger-th px-2 text-right" title="Payload / Schema size">
                         Payload
                       </th>
-                      <th className="ledger-th px-2.5 text-right">Trace</th>
+                      <th className="ledger-th px-2 text-right">Trace</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-border">
+                  <tbody className="divide-y divide-line">
                     {toolEvents.map((ev) => {
                       const surfaceLine = `${ev.teamId} · ${ev.clientSurface}${ev.clientVersion ? ` v${ev.clientVersion}` : ''}`;
                       return (
@@ -1301,28 +1416,28 @@ export function AuditLogsPage({
                               : 'hover:bg-surface-hover/50'
                           }
                         >
-                          <td className="px-2.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
+                          <td className="px-2 py-2.5 font-mono-tabular text-[11px] text-muted whitespace-nowrap">
                             {formatDateTime(ev.eventTs)}
                           </td>
-                          <td className="max-w-[185px] px-2.5 py-2.5">
+                          <td className="max-w-[160px] px-2 py-2.5">
                             <p
                               title={ev.userEmail}
-                              className="truncate font-mono-tabular text-[11.5px] font-medium text-ink-primary"
+                              className="truncate font-mono-tabular text-[11.5px] font-medium text-ink"
                             >
                               {ev.userEmail}
                             </p>
                             <p
                               title={surfaceLine}
-                              className="truncate font-mono-tabular text-[10.5px] text-ink-muted"
+                              className="truncate font-mono-tabular text-[10.5px] text-muted"
                             >
                               {surfaceLine}
                             </p>
                           </td>
-                          <td className="max-w-[215px] px-2.5 py-2.5">
+                          <td className="max-w-[195px] px-2 py-2.5">
                             <div className="flex min-w-0 items-center gap-1.5">
                               <span
                                 title={ev.toolName}
-                                className="truncate font-mono-tabular text-[11.5px] font-semibold text-ink-primary"
+                                className="truncate font-mono-tabular text-[11.5px] font-semibold text-ink"
                               >
                                 {ev.toolName}
                               </span>
@@ -1343,7 +1458,7 @@ export function AuditLogsPage({
                                 {ev.servedModel ? (
                                   <span
                                     title={`model: ${ev.servedModel}`}
-                                    className="truncate font-mono-tabular text-[10.5px] text-ink-muted"
+                                    className="truncate font-mono-tabular text-[10.5px] text-muted"
                                   >
                                     {ev.servedModel}
                                   </span>
@@ -1351,7 +1466,7 @@ export function AuditLogsPage({
                               </div>
                             ) : null}
                           </td>
-                          <td className="px-2.5 py-2.5 whitespace-nowrap">
+                          <td className="px-2 py-2.5 whitespace-nowrap">
                             <span
                               title={
                                 ev.telemetrySource === 'client_otlp'
@@ -1366,25 +1481,31 @@ export function AuditLogsPage({
                               />
                             </span>
                           </td>
-                          <td className="px-2.5 py-2.5 whitespace-nowrap">
-                            <StatusTag
-                              label={ev.status}
-                              tone={
-                                ev.status === 'ERROR' || ev.status === 'DENIED'
-                                  ? 'blocked'
-                                  : ev.status === 'CANCELED'
-                                    ? 'alert'
-                                    : ev.status === 'PROPOSED'
-                                      ? 'neutral'
-                                      : 'healthy'
-                              }
-                              mono
-                            />
+                          <td className="px-2 py-2.5 whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <span
+                                aria-hidden="true"
+                                className={`h-2 w-2 shrink-0 rounded-[2px] ${getToolSquareDotClass(ev.status)}`}
+                              />
+                              <StatusTag
+                                label={ev.status}
+                                tone={
+                                  ev.status === 'ERROR' || ev.status === 'DENIED'
+                                    ? 'blocked'
+                                    : ev.status === 'CANCELED'
+                                      ? 'alert'
+                                      : ev.status === 'PROPOSED'
+                                        ? 'neutral'
+                                        : 'healthy'
+                                }
+                                mono
+                              />
+                            </div>
                           </td>
-                          <td className="px-2.5 py-2.5 text-right font-mono-tabular text-ink-secondary whitespace-nowrap">
+                          <td className="px-2 py-2.5 text-right font-mono-tabular text-mid whitespace-nowrap">
                             {ev.durationMs !== null ? formatLatency(ev.durationMs) : '—'}
                           </td>
-                          <td className="px-2.5 py-2.5 text-right font-mono-tabular text-[11px] text-ink-secondary whitespace-nowrap">
+                          <td className="px-2 py-2.5 text-right font-mono-tabular text-[11px] text-mid whitespace-nowrap">
                             {ev.resultEstTokens
                               ? `${formatTokens(ev.resultEstTokens)} res`
                               : ev.toolSchemaEstTokens
@@ -1393,7 +1514,7 @@ export function AuditLogsPage({
                                   ? `${ev.argBytes} B`
                                   : '—'}
                           </td>
-                          <td className="px-2.5 py-2.5 text-right whitespace-nowrap">
+                          <td className="px-2 py-2.5 text-right whitespace-nowrap">
                             {ev.traceId ? (
                               <button
                                 type="button"
@@ -1401,13 +1522,13 @@ export function AuditLogsPage({
                                   e.stopPropagation();
                                   setSelectedTraceId(ev.traceId);
                                 }}
-                                className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2 font-mono-tabular text-[11px] font-medium text-accent whitespace-nowrap transition-colors hover:border-accent hover:bg-accent-subtle"
+                                className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-card px-2 font-mono-tabular text-[11px] font-medium text-plot whitespace-nowrap transition-colors hover:border-plot hover:bg-accent-subtle"
                               >
-                                <Activity className="h-3 w-3 shrink-0" />
+                                <Activity className="h-3 w-3 shrink-0" aria-hidden="true" />
                                 Trace
                               </button>
                             ) : (
-                              <span className="text-[11px] text-ink-muted">—</span>
+                              <span className="text-[11px] text-muted">—</span>
                             )}
                           </td>
                         </tr>
@@ -1416,7 +1537,7 @@ export function AuditLogsPage({
                   </tbody>
                 </table>
               </div>
-              <div className="border-t border-border px-4 py-2.5">
+              <div className="border-t border-line">
                 <PaginationBar
                   page={page}
                   pageSize={pageSize}
@@ -1439,16 +1560,16 @@ export function AuditLogsPage({
           {socDisabledByConfig ? (
             <div
               data-testid="soc-viewer-disabled"
-              className="ledger-surface flex items-start gap-3.5 p-6"
+              className="preline-card flex items-start gap-3.5 p-6"
             >
-              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-border bg-surface-subtle text-ink-secondary">
-                <ShieldOff className="h-4 w-4" />
+              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-line bg-well text-mid">
+                <ShieldOff className="h-4 w-4" aria-hidden="true" />
               </span>
               <div>
-                <h3 className="text-sm font-semibold text-ink-primary">
+                <h3 className="text-sm font-semibold text-ink">
                   SOC Prompt Audit Viewer Disabled
                 </h3>
-                <p className="mt-1 max-w-xl text-xs leading-relaxed text-ink-secondary">
+                <p className="mt-1 max-w-xl text-xs leading-relaxed text-mid">
                   Plane B BigQuery SOC prompt viewing is disabled in this environment (
                   <code className="font-mono-tabular">socViewerEnabled=false</code>). Only Plane A
                   metadata-only FinOps telemetry is queried by the Control Plane.
@@ -1458,19 +1579,19 @@ export function AuditLogsPage({
           ) : socForbidden ? (
             <div
               data-testid="soc-viewer-forbidden"
-              className="ledger-surface flex items-start gap-3.5 border-status-alert-border bg-status-alert-bg/40 p-6"
+              className="preline-card flex items-start gap-3.5 border-status-alert-border bg-status-alert-bg/40 p-6"
             >
-              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-status-alert-border bg-surface text-status-alert">
-                <Lock className="h-4 w-4" />
+              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-status-alert-border bg-card text-status-alert">
+                <Lock className="h-4 w-4" aria-hidden="true" />
               </span>
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-sm font-semibold text-ink-primary">
+                  <h3 className="text-sm font-semibold text-ink">
                     Restricted InfoSec Access (HTTP 403)
                   </h3>
                   <StatusTag label="ORG / BU ADMIN ONLY" tone="alert" mono />
                 </div>
-                <p className="mt-1 max-w-xl text-xs leading-relaxed text-ink-secondary">
+                <p className="mt-1 max-w-xl text-xs leading-relaxed text-mid">
                   Separation-of-duties policy restricts Plane B redacted prompt audit records to{' '}
                   <code className="font-mono-tabular">org_admin</code> and{' '}
                   <code className="font-mono-tabular">bu_admin</code> accounts. Switch back to the
@@ -1479,8 +1600,8 @@ export function AuditLogsPage({
               </div>
             </div>
           ) : socEvents.length === 0 ? (
-            <div className="ledger-surface">
-              <EmptyState
+            <div className="preline-card">
+              <PrelineEmptyState
                 title="No SOC audit records match"
                 description={
                   consoleEnabled
@@ -1491,111 +1612,122 @@ export function AuditLogsPage({
             </div>
           ) : (
             <>
-            {socEvents.map((item) => {
-              const isOpen = !!expandedSocIds[item.auditId];
-              const fullItem = socDetailsById[item.auditId] ?? item;
-              const isLoadingBody = loadingSocDetailId === item.auditId;
-              return (
-                <article
-                  key={item.auditId}
-                  data-testid={`soc-card-${item.auditId}`}
-                  className="ledger-surface overflow-hidden"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-surface-hover">
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleSocCard(item)}
-                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                    >
-                      {isOpen ? (
-                        <ChevronDown className="h-4 w-4 shrink-0 text-ink-muted" />
-                      ) : (
-                        <ChevronRight className="h-4 w-4 shrink-0 text-ink-muted" />
-                      )}
-                      <ModelArmorVerdictTag verdict={item.modelArmorVerdict} />
-                      <span className="truncate font-mono-tabular text-xs font-semibold text-ink-primary">
-                        {item.userEmail}
-                      </span>
-                      <span className="hidden font-mono-tabular text-[11px] text-ink-muted sm:inline">
-                        {item.servedModel}
-                      </span>
-                      <div className="flex flex-wrap gap-1">
-                        {item.detectedFindings.map((finding) => (
-                          <StatusTag key={finding} label={finding} tone="alert" mono />
-                        ))}
-                      </div>
-                    </button>
+              {socEvents.map((item) => {
+                const isOpen = !!expandedSocIds[item.auditId];
+                const fullItem = socDetailsById[item.auditId] ?? item;
+                const isLoadingBody = loadingSocDetailId === item.auditId;
+                const dotColor =
+                  item.modelArmorVerdict === 'BLOCKED'
+                    ? 'bg-red-500 dark:bg-red-400'
+                    : item.modelArmorVerdict === 'MASKED'
+                      ? 'bg-amber-500 dark:bg-amber-400'
+                      : 'bg-positive';
 
-                    <div className="flex items-center gap-3">
-                      <span className="font-mono-tabular text-[11px] text-ink-muted">
-                        {formatDateTime(item.eventTs)}
-                      </span>
+                return (
+                  <article
+                    key={item.auditId}
+                    data-testid={`soc-card-${item.auditId}`}
+                    className="preline-card overflow-hidden"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-surface-hover">
                       <button
                         type="button"
-                        onClick={() => setSelectedTraceId(item.traceId)}
-                        className="inline-flex h-7 items-center gap-1 rounded border border-border bg-surface px-2.5 font-mono-tabular text-[11px] font-medium text-accent hover:border-accent"
+                        onClick={() => void handleToggleSocCard(item)}
+                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                       >
-                        <Activity className="h-3 w-3" />
-                        Trace
+                        {isOpen ? (
+                          <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
+                        )}
+                        <span
+                          aria-hidden="true"
+                          className={`h-2 w-2 shrink-0 rounded-[2px] ${dotColor}`}
+                        />
+                        <ModelArmorVerdictTag verdict={item.modelArmorVerdict} />
+                        <span className="truncate font-mono-tabular text-xs font-semibold text-ink">
+                          {item.userEmail}
+                        </span>
+                        <span className="hidden font-mono-tabular text-[11px] text-muted sm:inline">
+                          {item.servedModel}
+                        </span>
+                        <div className="flex flex-wrap gap-1">
+                          {item.detectedFindings.map((finding) => (
+                            <StatusTag key={finding} label={finding} tone="alert" mono />
+                          ))}
+                        </div>
                       </button>
-                    </div>
-                  </div>
 
-                  {isOpen ? (
-                    <div className="grid grid-cols-1 gap-4 border-t border-line bg-paper p-4 lg:grid-cols-2">
-                      <div>
-                        <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-                          Redacted Prompt Payload (SDP Sanitized)
-                          {isLoadingBody ? ' · Loading full record…' : ''}
-                        </p>
-                        <div className="max-h-56 overflow-auto rounded-md border border-border bg-surface p-3 font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary whitespace-pre-wrap">
-                          <HighlightedRedactedText text={fullItem.redactedPromptJson} />
-                        </div>
-                      </div>
-                      <div>
-                        <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-                          Redacted Model Response
-                        </p>
-                        <div className="max-h-56 overflow-auto rounded-md border border-border bg-surface p-3 font-mono-tabular text-[11.5px] leading-relaxed text-ink-primary whitespace-pre-wrap">
-                          <HighlightedRedactedText text={fullItem.redactedResponseText} />
-                        </div>
+                      <div className="flex items-center gap-3">
+                        <span className="font-mono-tabular text-[11px] text-muted">
+                          {formatDateTime(item.eventTs)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedTraceId(item.traceId)}
+                          className="inline-flex h-7 items-center gap-1 rounded-lg border border-line bg-card px-2.5 font-mono-tabular text-[11px] font-medium text-plot transition-colors hover:border-plot hover:bg-accent-subtle"
+                        >
+                          <Activity className="h-3 w-3" aria-hidden="true" />
+                          Trace
+                        </button>
                       </div>
                     </div>
-                  ) : null}
-                </article>
-              );
-            })}
-            {socTotal > pageSize || page > 1 ? (
-              <div className="ledger-surface overflow-hidden">
-                <PaginationBar
-                  page={page}
-                  pageSize={pageSize}
-                  total={socTotal}
-                  totalPages={Math.max(1, Math.ceil(socTotal / pageSize))}
-                  itemLabel="audit records"
-                  onPageChange={setPage}
-                  onPageSizeChange={(sz) => {
-                    setPageSize(sz);
-                    setPage(1);
-                  }}
-                />
-              </div>
-            ) : null}
+
+                    {isOpen ? (
+                      <div className="grid grid-cols-1 gap-4 border-t border-line bg-paper p-4 lg:grid-cols-2">
+                        <div>
+                          <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-muted uppercase">
+                            Redacted Prompt Payload (SDP Sanitized)
+                            {isLoadingBody ? ' · Loading full record…' : ''}
+                          </p>
+                          <div className="max-h-56 overflow-auto rounded-lg border border-line bg-card p-3 font-mono-tabular text-[11.5px] leading-relaxed text-ink whitespace-pre-wrap">
+                            <HighlightedRedactedText text={fullItem.redactedPromptJson} />
+                          </div>
+                        </div>
+                        <div>
+                          <p className="mb-1.5 text-[11px] font-semibold tracking-wider text-muted uppercase">
+                            Redacted Model Response
+                          </p>
+                          <div className="max-h-56 overflow-auto rounded-lg border border-line bg-card p-3 font-mono-tabular text-[11.5px] leading-relaxed text-ink whitespace-pre-wrap">
+                            <HighlightedRedactedText text={fullItem.redactedResponseText} />
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+                  </article>
+                );
+              })}
+              {socTotal > pageSize || page > 1 ? (
+                <div className="preline-card overflow-hidden">
+                  <PaginationBar
+                    page={page}
+                    pageSize={pageSize}
+                    total={socTotal}
+                    totalPages={Math.max(1, Math.ceil(socTotal / pageSize))}
+                    itemLabel="audit records"
+                    onPageChange={setPage}
+                    onPageSizeChange={(sz) => {
+                      setPageSize(sz);
+                      setPage(1);
+                    }}
+                  />
+                </div>
+              ) : null}
             </>
           )}
         </section>
       ) : plane === 'admin' ? (
         /* Admin Change Audit Trail */
-        <section className="ledger-surface overflow-hidden" data-testid="admin-audit-table">
+        <section className="preline-card overflow-hidden" data-testid="admin-audit-table">
           {adminEvents.length === 0 ? (
-            <EmptyState
+            <PrelineEmptyState
               title="No admin changes recorded yet"
               description="Administrative actions such as policy edits, bulk caps, top-up decisions, model updates, and user revocations appear here automatically."
             />
           ) : (
             <>
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+                <table className="w-full min-w-[820px] border-collapse text-left text-xs">
                   <thead>
                     <tr>
                       <th className="ledger-th">Timestamp</th>
@@ -1605,18 +1737,18 @@ export function AuditLogsPage({
                       <th className="ledger-th">Details</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-border">
+                  <tbody className="divide-y divide-line">
                     {adminEvents.map((ev) => (
                       <tr key={ev.auditId} className="hover:bg-surface-hover">
-                        <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
+                        <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-muted whitespace-nowrap">
                           {formatDateTime(ev.eventTs)}
                         </td>
                         <td className="px-3.5 py-2.5">
-                          <p className="font-mono-tabular text-[11.5px] font-medium text-ink-primary">
+                          <p className="font-mono-tabular text-[11.5px] font-medium text-ink">
                             {ev.actorEmail}
                           </p>
                           {ev.actorRole ? (
-                            <p className="font-mono-tabular text-[10px] text-ink-muted">
+                            <p className="font-mono-tabular text-[10px] text-muted">
                               {ev.actorRole}
                             </p>
                           ) : null}
@@ -1625,10 +1757,10 @@ export function AuditLogsPage({
                           <StatusTag label={ev.action} tone="cobalt" mono />
                         </td>
                         <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] whitespace-nowrap">
-                          <span className="text-ink-muted">{ev.targetType}:</span>{' '}
-                          <span className="text-ink-primary">{ev.targetId}</span>
+                          <span className="text-muted">{ev.targetType}:</span>{' '}
+                          <span className="text-ink">{ev.targetId}</span>
                         </td>
-                        <td className="max-w-[360px] px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-secondary">
+                        <td className="max-w-[320px] px-3.5 py-2.5 font-mono-tabular text-[11px] text-mid">
                           <span className="block truncate" title={ev.summary || ev.afterJson || ''}>
                             {ev.summary || ev.afterJson || '—'}
                           </span>
@@ -1657,15 +1789,15 @@ export function AuditLogsPage({
         </section>
       ) : (
         /* Live Gateway Budget Alerts Ledger (SQL + Redis agy:alerts:recent) */
-        <section className="ledger-surface overflow-hidden" data-testid="gateway-alerts-table">
+        <section className="preline-card overflow-hidden" data-testid="gateway-alerts-table">
           {alerts.length === 0 ? (
-            <EmptyState
+            <PrelineEmptyState
               title="No budget threshold alerts match"
               description="Deduplicated 70%, 85%, 90% auto-downgrade, and 100% hard-stop alerts emitted by the LiteLLM Gateway appear here automatically."
             />
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+              <table className="w-full min-w-[820px] border-collapse text-left text-xs">
                 <thead>
                   <tr>
                     <th className="ledger-th">Timestamp</th>
@@ -1677,79 +1809,92 @@ export function AuditLogsPage({
                     <th className="ledger-th text-right">Status</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-border">
-                  {alerts.map((alert) => (
-                    <tr
-                      key={alert.alertId}
-                      data-testid={`alert-row-${alert.alertId}`}
-                      className={`transition-colors hover:bg-surface-hover ${
-                        alert.acknowledged ? 'opacity-70' : ''
-                      }`}
-                    >
-                      <td className="px-3.5 py-3 font-mono-tabular text-[11px] text-ink-muted whitespace-nowrap">
-                        {formatDateTime(alert.eventTs)}
-                      </td>
-                      <td className="px-3.5 py-3">
-                        <p className="font-semibold text-ink-primary">{alert.scopeName}</p>
-                        <p className="font-mono-tabular text-[10.5px] text-ink-muted">
-                          {formatScopeLabel(alert.scopeType)} · {alert.scopeId}
-                        </p>
-                      </td>
-                      <td className="px-3.5 py-3 font-mono-tabular whitespace-nowrap">
-                        <span className="font-semibold text-ink-primary">
-                          ≥{alert.thresholdPct}%
-                        </span>
-                        <span className="ml-1.5 text-ink-secondary">
-                          ({alert.actualPct.toFixed(1)}% actual)
-                        </span>
-                      </td>
-                      <td className="px-3.5 py-3 text-right font-mono-tabular whitespace-nowrap">
-                        <span className="font-semibold text-ink-primary">
-                          {formatCurrency(alert.spendUsd, 2)}
-                        </span>
-                        <span className="text-ink-muted">
-                          {' '}
-                          / {formatCurrency(alert.effectiveLimitUsd, 0)}
-                        </span>
-                      </td>
-                      <td className="px-3.5 py-3 font-mono-tabular text-[11px]">
-                        <p className="text-ink-primary">{alert.requestedModel}</p>
-                        {alert.userEmail ? (
-                          <p className="truncate text-[10.5px] text-ink-muted">
-                            {alert.userEmail}
+                <tbody className="divide-y divide-line">
+                  {alerts.map((alert) => {
+                    const alertDot =
+                      alert.actionTaken === 'BLOCK'
+                        ? 'bg-red-500 dark:bg-red-400'
+                        : alert.actionTaken === 'DOWNGRADE'
+                          ? 'bg-orange-500 dark:bg-orange-400'
+                          : 'bg-amber-500 dark:bg-amber-400';
+
+                    return (
+                      <tr
+                        key={alert.alertId}
+                        data-testid={`alert-row-${alert.alertId}`}
+                        className={`transition-colors hover:bg-surface-hover ${
+                          alert.acknowledged ? 'opacity-70' : ''
+                        }`}
+                      >
+                        <td className="px-3 py-3 font-mono-tabular text-[11px] text-muted whitespace-nowrap">
+                          {formatDateTime(alert.eventTs)}
+                        </td>
+                        <td className="max-w-[175px] px-3 py-3">
+                          <p className="truncate font-semibold text-ink">{alert.scopeName}</p>
+                          <p className="truncate font-mono-tabular text-[10.5px] text-muted">
+                            {formatScopeLabel(alert.scopeType)} · {alert.scopeId}
                           </p>
-                        ) : null}
-                      </td>
-                      <td className="px-3.5 py-3 whitespace-nowrap">
-                        <BudgetDecisionTag
-                          decision={
-                            alert.actionTaken === 'BLOCK'
-                              ? 'BLOCK'
-                              : alert.actionTaken === 'DOWNGRADE'
-                                ? 'DOWNGRADE'
-                                : 'ALLOW'
-                          }
-                        />
-                      </td>
-                      <td className="px-3.5 py-3 text-right whitespace-nowrap">
-                        {alert.acknowledged ? (
-                          <StatusTag label="Acknowledged" tone="neutral" />
-                        ) : (
-                          <button
-                            type="button"
-                            id={`ack-alert-${alert.alertId}`}
-                            data-testid={`ack-alert-${alert.alertId}`}
-                            disabled={ackingAlertId === alert.alertId}
-                            onClick={() => void handleAckAlert(alert)}
-                            className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-accent"
-                          >
-                            <Check className="h-3 w-3" />
-                            {ackingAlertId === alert.alertId ? 'Saving…' : 'Acknowledge'}
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="px-3 py-3 font-mono-tabular whitespace-nowrap">
+                          <span className="font-semibold text-ink">≥{alert.thresholdPct}%</span>
+                          <span className="ml-1.5 text-mid">
+                            ({alert.actualPct.toFixed(1)}% actual)
+                          </span>
+                        </td>
+                        <td className="px-3 py-3 text-right font-mono-tabular whitespace-nowrap">
+                          <span className="font-semibold text-ink">
+                            {formatCurrency(alert.spendUsd, 2)}
+                          </span>
+                          <span className="text-muted">
+                            {' '}
+                            / {formatCurrency(alert.effectiveLimitUsd, 0)}
+                          </span>
+                        </td>
+                        <td className="max-w-[165px] px-3 py-3 font-mono-tabular text-[11px]">
+                          <p className="truncate text-ink">{alert.requestedModel}</p>
+                          {alert.userEmail ? (
+                            <p className="truncate text-[10.5px] text-muted">
+                              {alert.userEmail}
+                            </p>
+                          ) : null}
+                        </td>
+                        <td className="px-3 py-3 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <span
+                              aria-hidden="true"
+                              className={`h-2 w-2 shrink-0 rounded-[2px] ${alertDot}`}
+                            />
+                            <BudgetDecisionTag
+                              decision={
+                                alert.actionTaken === 'BLOCK'
+                                  ? 'BLOCK'
+                                  : alert.actionTaken === 'DOWNGRADE'
+                                    ? 'DOWNGRADE'
+                                    : 'ALLOW'
+                              }
+                            />
+                          </div>
+                        </td>
+                        <td className="px-3 py-3 text-right whitespace-nowrap">
+                          {alert.acknowledged ? (
+                            <StatusTag label="Acknowledged" tone="neutral" />
+                          ) : (
+                            <button
+                              type="button"
+                              id={`ack-alert-${alert.alertId}`}
+                              data-testid={`ack-alert-${alert.alertId}`}
+                              disabled={ackingAlertId === alert.alertId}
+                              onClick={() => void handleAckAlert(alert)}
+                              className="ledger-btn-secondary h-7 px-2.5 py-0 text-[11.5px] text-plot"
+                            >
+                              <Check className="h-3 w-3" aria-hidden="true" />
+                              {ackingAlertId === alert.alertId ? 'Saving…' : 'Acknowledge'}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

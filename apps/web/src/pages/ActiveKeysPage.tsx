@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState } from 'react';
 import type { AdminKeyRecord, PaginatedKeysResponse } from '@agy/shared';
 import { AlertTriangle, KeyRound, RefreshCw, Search, ShieldOff } from 'lucide-react';
 import { getAdminKeys, revokeAdminKey } from '../api/client';
-import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { PaginationBar } from '../components/PaginationBar';
+import { PrelineEmptyState } from '../components/preline/PrelinePrimitives';
 import { StatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
 import { formatDateTime } from '../utils/format';
@@ -105,18 +106,25 @@ export function ActiveKeysPage() {
 
   return (
     <div className="space-y-5" data-testid="active-keys-page">
-      {/* KPI Summary Strip */}
+      {/* Preline KPI Summary Strip */}
       <section className="grid grid-cols-2 gap-3.5 lg:grid-cols-5">
         <button
           type="button"
           onClick={() => {
             setStatusFilter('active');
+            setAuthPhaseFilter('all');
             setPage(1);
           }}
-          className="ledger-surface p-3.5 text-left transition-colors hover:border-accent"
+          className={`preline-card p-4 text-left transition-colors hover:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+            statusFilter === 'active' && authPhaseFilter === 'all'
+              ? 'border-plot ring-1 ring-plot/20'
+              : ''
+          }`}
         >
-          <p className="text-[11px] font-medium text-ink-muted">Active Virtual Keys</p>
-          <p className="mt-1 font-mono-tabular text-xl font-bold text-ink-primary">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+            Active Virtual Keys
+          </p>
+          <p className="mt-1.5 font-mono-tabular text-[22px] font-semibold leading-tight text-ink">
             {summary ? summary.activeCount.toLocaleString() : '—'}
           </p>
         </button>
@@ -127,13 +135,17 @@ export function ActiveKeysPage() {
             setStatusFilter('expiring_soon');
             setPage(1);
           }}
-          className="ledger-surface p-3.5 text-left transition-colors hover:border-status-alert"
+          className={`preline-card p-4 text-left transition-colors hover:border-status-alert focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+            statusFilter === 'expiring_soon'
+              ? 'border-status-alert-border ring-1 ring-status-alert/25'
+              : ''
+          }`}
         >
-          <p className="flex items-center gap-1 text-[11px] font-medium text-ink-muted">
-            <AlertTriangle className="h-3 w-3 text-status-alert" />
+          <p className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-muted">
+            <AlertTriangle className="h-3 w-3 text-status-alert" aria-hidden="true" />
             Expiring ≤ 7 Days
           </p>
-          <p className="mt-1 font-mono-tabular text-xl font-bold text-status-alert">
+          <p className="mt-1.5 font-mono-tabular text-[22px] font-semibold leading-tight text-status-alert">
             {summary ? summary.expiringWithin7dCount.toLocaleString() : '—'}
           </p>
         </button>
@@ -145,10 +157,16 @@ export function ActiveKeysPage() {
             setAuthPhaseFilter('phase1_portal');
             setPage(1);
           }}
-          className="ledger-surface p-3.5 text-left transition-colors hover:border-accent"
+          className={`preline-card p-4 text-left transition-colors hover:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+            authPhaseFilter === 'phase1_portal'
+              ? 'border-plot ring-1 ring-plot/20'
+              : ''
+          }`}
         >
-          <p className="text-[11px] font-medium text-ink-muted">Phase 1 (Testing Only)</p>
-          <p className="mt-1 font-mono-tabular text-xl font-bold text-ink-primary">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+            Phase 1 (Testing Only)
+          </p>
+          <p className="mt-1.5 font-mono-tabular text-[22px] font-semibold leading-tight text-ink">
             {summary ? summary.phase1ActiveCount.toLocaleString() : '—'}
           </p>
         </button>
@@ -160,10 +178,16 @@ export function ActiveKeysPage() {
             setAuthPhaseFilter('phase2_broker');
             setPage(1);
           }}
-          className="ledger-surface p-3.5 text-left transition-colors hover:border-accent"
+          className={`preline-card p-4 text-left transition-colors hover:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+            authPhaseFilter === 'phase2_broker'
+              ? 'border-plot ring-1 ring-plot/20'
+              : ''
+          }`}
         >
-          <p className="text-[11px] font-medium text-ink-muted">Phase 2 (Loopback SSO)</p>
-          <p className="mt-1 font-mono-tabular text-xl font-bold text-ink-primary">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+            Phase 2 (Loopback SSO)
+          </p>
+          <p className="mt-1.5 font-mono-tabular text-[22px] font-semibold leading-tight text-ink">
             {summary ? summary.phase2ActiveCount.toLocaleString() : '—'}
           </p>
         </button>
@@ -174,10 +198,14 @@ export function ActiveKeysPage() {
             setStatusFilter('revoked');
             setPage(1);
           }}
-          className="ledger-surface p-3.5 text-left transition-colors hover:border-accent"
+          className={`preline-card p-4 text-left transition-colors hover:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+            statusFilter === 'revoked' ? 'border-plot ring-1 ring-plot/20' : ''
+          }`}
         >
-          <p className="text-[11px] font-medium text-ink-muted">Revoked Keys</p>
-          <p className="mt-1 font-mono-tabular text-xl font-bold text-ink-secondary">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+            Revoked Keys
+          </p>
+          <p className="mt-1.5 font-mono-tabular text-[22px] font-semibold leading-tight text-mid">
             {summary ? summary.revokedCount.toLocaleString() : '—'}
           </p>
         </button>
@@ -187,10 +215,14 @@ export function ActiveKeysPage() {
       <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
+            <Search
+              className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+              aria-hidden="true"
+            />
             <input
               id="keys-search-input"
               data-testid="keys-search-input"
+              aria-label="Search virtual keys by email, alias, prefix, or team"
               type="text"
               placeholder="Search email, alias, prefix, team…"
               value={search}
@@ -198,7 +230,7 @@ export function ActiveKeysPage() {
                 setSearch(e.target.value);
                 setPage(1);
               }}
-              className="ledger-input h-9 pl-8.5 text-xs"
+              className="preline-search-soft h-9 pl-8.5 text-xs"
             />
           </div>
 
@@ -252,16 +284,31 @@ export function ActiveKeysPage() {
       ) : loading && !data ? (
         <LoadingLedger rows={6} />
       ) : !data || data.items.length === 0 ? (
-        <div className="ledger-surface">
-          <EmptyState
+        <div className="preline-card">
+          <PrelineEmptyState
             title="No virtual keys match the current filters"
-            description="Adjust status or search filters. Workstations using corporate mTLS certificates authenticate without issuing static virtual keys."
+            description="Adjust status or search filters. Workstations using corporate mTLS certificates or DPoP enrollment authenticate without issuing static virtual keys."
+            actionLabel={
+              search || statusFilter !== 'all' || authPhaseFilter !== 'all'
+                ? 'Clear Filters'
+                : undefined
+            }
+            onAction={
+              search || statusFilter !== 'all' || authPhaseFilter !== 'all'
+                ? () => {
+                    setSearch('');
+                    setStatusFilter('all');
+                    setAuthPhaseFilter('all');
+                    setPage(1);
+                  }
+                : undefined
+            }
           />
         </div>
       ) : (
-        <section className="ledger-surface overflow-hidden">
+        <section className="preline-card overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[920px] border-collapse text-left text-xs">
+            <table className="w-full min-w-[840px] border-collapse text-left text-xs">
               <thead>
                 <tr>
                   <th className="ledger-th">User</th>
@@ -273,7 +320,7 @@ export function ActiveKeysPage() {
                   <th className="ledger-th text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-border">
+              <tbody className="divide-y divide-line">
                 {data.items.map((item) => {
                   const badge = keyStatusBadge(item.status);
                   const canRevoke = item.status === 'active' || item.status === 'expiring_soon';
@@ -285,42 +332,42 @@ export function ActiveKeysPage() {
                       data-testid={`key-row-${item.keyId}`}
                       className="transition-colors hover:bg-surface-hover"
                     >
-                      <td className="px-3.5 py-2.5">
-                        <p className="font-medium text-ink-primary">{item.userDisplayName}</p>
-                        <p className="font-mono-tabular text-[11px] text-ink-muted">
+                      <td className="max-w-[195px] px-3.5 py-2.5">
+                        <p className="truncate font-medium text-ink">{item.userDisplayName}</p>
+                        <p className="truncate font-mono-tabular text-[11px] text-muted">
                           {item.userEmail}
                         </p>
                       </td>
-                      <td className="px-3.5 py-2.5 text-[11.5px]">
-                        <p className="text-ink-primary">{item.buName}</p>
-                        <p className="text-ink-muted">{item.teamName}</p>
+                      <td className="max-w-[155px] px-3.5 py-2.5 text-[11.5px]">
+                        <p className="truncate text-ink">{item.buName}</p>
+                        <p className="truncate text-muted">{item.teamName}</p>
                       </td>
-                      <td className="px-3.5 py-2.5 font-mono-tabular">
-                        <p className="flex items-center gap-1.5 text-[11.5px] font-medium text-ink-primary">
-                          <KeyRound className="h-3 w-3 text-ink-muted" />
-                          {item.keyPrefix}
+                      <td className="max-w-[175px] px-3.5 py-2.5 font-mono-tabular">
+                        <p className="flex items-center gap-1.5 text-[11.5px] font-medium text-ink">
+                          <KeyRound className="h-3 w-3 shrink-0 text-muted" aria-hidden="true" />
+                          <span className="truncate">{item.keyPrefix}</span>
                         </p>
-                        <p className="text-[10.5px] text-ink-muted">{item.keyAlias}</p>
+                        <p className="truncate text-[10.5px] text-muted">{item.keyAlias}</p>
                       </td>
-                      <td className="px-3.5 py-2.5 text-[11.5px] text-ink-secondary whitespace-nowrap">
+                      <td className="px-3.5 py-2.5 text-[11.5px] text-mid whitespace-nowrap">
                         {formatAuthPhase(item.authPhase)}
                       </td>
                       <td className="px-3.5 py-2.5 whitespace-nowrap">
                         <StatusTag label={badge.label} tone={badge.tone} mono />
                       </td>
-                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-ink-secondary whitespace-nowrap">
+                      <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-mid whitespace-nowrap">
                         {item.revokedAt ? (
                           <div>
                             <p className="text-status-blocked">{formatDateTime(item.revokedAt)}</p>
                             {item.revokedReason ? (
-                              <p className="text-[10px] text-ink-muted">{item.revokedReason}</p>
+                              <p className="text-[10px] text-muted">{item.revokedReason}</p>
                             ) : null}
                           </div>
                         ) : (
                           <div>
-                            <p>{formatDateTime(item.expiresAt)}</p>
+                            <p className="text-ink">{formatDateTime(item.expiresAt)}</p>
                             {item.daysRemaining !== null ? (
-                              <p className="text-[10px] text-ink-muted">
+                              <p className="text-[10px] text-muted">
                                 {item.daysRemaining}d remaining
                               </p>
                             ) : null}
@@ -335,14 +382,14 @@ export function ActiveKeysPage() {
                                 type="button"
                                 disabled={revokingId === item.keyId}
                                 onClick={() => void handleRevoke(item)}
-                                className="rounded bg-status-blocked px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                                className="rounded-lg bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-red-700 disabled:opacity-50 dark:bg-red-600 dark:hover:bg-red-500"
                               >
                                 {revokingId === item.keyId ? 'Revoking…' : 'Confirm'}
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmRevokeId(null)}
-                                className="rounded border border-border px-2 py-1 text-[11px] text-ink-secondary hover:bg-surface-hover"
+                                className="rounded-lg border border-line bg-card px-2 py-1 text-[11px] text-mid hover:bg-well"
                               >
                                 Cancel
                               </button>
@@ -352,14 +399,14 @@ export function ActiveKeysPage() {
                               type="button"
                               data-testid={`revoke-key-${item.keyId}`}
                               onClick={() => setConfirmRevokeId(item.keyId)}
-                              className="inline-flex items-center gap-1 rounded border border-border bg-surface px-2.5 py-1 text-[11px] font-medium text-status-blocked transition-colors hover:border-status-blocked hover:bg-status-blocked-bg"
+                              className="inline-flex items-center gap-1 rounded-lg border border-line bg-card px-2.5 py-1 text-[11px] font-medium text-status-blocked transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg"
                             >
-                              <ShieldOff className="h-3 w-3" />
+                              <ShieldOff className="h-3 w-3" aria-hidden="true" />
                               Revoke
                             </button>
                           )
                         ) : (
-                          <span className="text-[11px] text-ink-muted">—</span>
+                          <span className="text-[11px] text-muted">—</span>
                         )}
                       </td>
                     </tr>

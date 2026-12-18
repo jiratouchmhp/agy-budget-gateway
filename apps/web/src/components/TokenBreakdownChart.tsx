@@ -20,6 +20,44 @@ const Bar = RechartsBar as unknown as React.ComponentType<Record<string, unknown
 
 export type ChartMetricMode = 'cost' | 'tokens';
 
+/**
+ * Preline Analytics 4-segment chart palette:
+ * - Uncached Input: var(--plot) (#155dfc light / #2b7fff dark)
+ * - Output:         var(--chart-cyan) (#00d3f3)
+ * - Thinking:       var(--blue-3) (#50a2ff)
+ * - Cached Input:   var(--previous) (#d1d5dc light / #525252 dark)
+ */
+export const TOKEN_SEGMENT_PALETTE = {
+  uncachedInput: {
+    label: 'Uncached In',
+    fullLabel: 'Uncached Input',
+    stroke: 'var(--plot)',
+    dotClass: 'bg-plot',
+    barClass: 'bg-plot',
+  },
+  output: {
+    label: 'Output',
+    fullLabel: 'Output',
+    stroke: 'var(--chart-cyan)',
+    dotClass: 'bg-chart-cyan',
+    barClass: 'bg-chart-cyan',
+  },
+  thinking: {
+    label: 'Thinking',
+    fullLabel: 'Thinking',
+    stroke: 'var(--blue-3)',
+    dotClass: 'bg-blue-3',
+    barClass: 'bg-blue-3',
+  },
+  cachedInput: {
+    label: 'Cached In',
+    fullLabel: 'Cached Input',
+    stroke: 'var(--previous)',
+    dotClass: 'bg-previous',
+    barClass: 'bg-previous',
+  },
+} as const;
+
 interface TooltipProps {
   active?: boolean;
   label?: string | number;
@@ -36,7 +74,7 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
   const cacheHitPct = totalInput > 0 ? (pt.cachedInputTokens / totalInput) * 100 : 0;
 
   return (
-    <div className="min-w-[248px] rounded-xl border border-line bg-card p-3 text-xs shadow-[var(--shadow-popover)]">
+    <div className="min-w-[252px] rounded-xl border border-line bg-card p-3 text-xs shadow-[var(--shadow-popover)]">
       <div className="flex items-center justify-between gap-4 border-b border-line pb-1.5">
         <span className="font-semibold text-ink">
           {formatShortDate(String(label ?? pt.date))}
@@ -49,7 +87,7 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
       <div className="mt-2 space-y-1.5 font-mono-tabular text-[11.5px]">
         <div className="flex items-center justify-between gap-4">
           <span className="flex items-center gap-1.5 text-mid">
-            <span className="size-2.5 rounded-[3px] bg-blue-5" />
+            <span className="size-2.5 shrink-0 rounded-[3px] bg-plot" />
             Uncached Input
           </span>
           <span className="text-ink">
@@ -61,7 +99,7 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
 
         <div className="flex items-center justify-between gap-4">
           <span className="flex items-center gap-1.5 text-mid">
-            <span className="size-2.5 rounded-[3px] bg-blue-4" />
+            <span className="size-2.5 shrink-0 rounded-[3px] bg-chart-cyan" />
             Output
           </span>
           <span className="text-ink">
@@ -73,7 +111,7 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
 
         <div className="flex items-center justify-between gap-4">
           <span className="flex items-center gap-1.5 text-mid">
-            <span className="size-2.5 rounded-[3px] bg-blue-3" />
+            <span className="size-2.5 shrink-0 rounded-[3px] bg-blue-3" />
             Thinking
           </span>
           <span className="text-ink">
@@ -85,10 +123,10 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
 
         <div className="flex items-center justify-between gap-4">
           <span className="flex items-center gap-1.5 text-mid">
-            <span className="size-2.5 rounded-[3px] bg-blue-2" />
+            <span className="size-2.5 shrink-0 rounded-[3px] bg-previous" />
             Cached Input
           </span>
-          <span className="text-positive">
+          <span className="text-teal">
             {metricMode === 'cost'
               ? `${formatCurrency(pt.cachedInputCostUsd, 4)} (${formatTokens(pt.cachedInputTokens)})`
               : `${formatTokens(pt.cachedInputTokens)} (${formatCurrency(pt.cachedInputCostUsd, 4)})`}
@@ -103,7 +141,7 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
         </div>
 
         {pt.cacheSavingsUsd > 0 || pt.downgradeSavingsUsd > 0 ? (
-          <div className="space-y-0.5 border-t border-line pt-1 text-[11px] text-positive">
+          <div className="space-y-0.5 border-t border-line pt-1 text-[11px] text-teal">
             {pt.cacheSavingsUsd > 0 ? (
               <div className="flex items-center justify-between gap-4">
                 <span>Cache Savings ({cacheHitPct.toFixed(0)}% hit)</span>
@@ -126,18 +164,27 @@ function UsageTooltip({ active, payload, label, metricMode }: TooltipProps) {
 interface TokenBreakdownChartProps {
   data: DailyUsagePoint[];
   metricMode: ChartMetricMode;
+  height?: number;
 }
 
-export function TokenBreakdownChart({ data, metricMode }: TokenBreakdownChartProps) {
+export function TokenBreakdownChart({
+  data,
+  metricMode,
+  height = 240,
+}: TokenBreakdownChartProps) {
   return (
-    <div className="h-[280px] w-full" data-testid="token-breakdown-chart">
+    <div
+      className="w-full"
+      style={{ height }}
+      data-testid="token-breakdown-chart"
+    >
       <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={data} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
-          <CartesianGrid vertical={false} stroke="var(--line)" />
+        <BarChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+          <CartesianGrid vertical={false} stroke="var(--line)" strokeDasharray="3 3" />
           <XAxis
             dataKey="date"
             tickFormatter={formatShortDate}
-            tick={{ fontSize: 11.5, fill: 'var(--mid)', fontFamily: 'JetBrains Mono' }}
+            tick={{ fontSize: 11, fill: 'var(--muted)', fontFamily: 'JetBrains Mono' }}
             axisLine={{ stroke: 'var(--line)' }}
             tickLine={false}
           />
@@ -149,23 +196,26 @@ export function TokenBreakdownChart({ data, metricMode }: TokenBreakdownChartPro
                   : `$${v.toFixed(2)}`
                 : formatTokens(v)
             }
-            tick={{ fontSize: 11.5, fill: 'var(--mid)', fontFamily: 'JetBrains Mono' }}
+            tick={{ fontSize: 11, fill: 'var(--muted)', fontFamily: 'JetBrains Mono' }}
             axisLine={false}
             tickLine={false}
-            width={62}
+            width={58}
           />
-          <Tooltip content={<UsageTooltip metricMode={metricMode} />} cursor={{ fill: 'var(--well)', opacity: 0.6 }} />
+          <Tooltip
+            content={<UsageTooltip metricMode={metricMode} />}
+            cursor={{ fill: 'var(--well)', opacity: 0.55 }}
+          />
           <Bar
             dataKey={metricMode === 'cost' ? 'inputCostUsd' : 'uncachedInputTokens'}
             stackId="usage"
-            fill="var(--blue-5)"
+            fill="var(--plot)"
             name="Uncached Input"
             isAnimationActive={false}
           />
           <Bar
             dataKey={metricMode === 'cost' ? 'outputCostUsd' : 'outputTokens'}
             stackId="usage"
-            fill="var(--blue-4)"
+            fill="var(--chart-cyan)"
             name="Output"
             isAnimationActive={false}
           />
@@ -179,13 +229,118 @@ export function TokenBreakdownChart({ data, metricMode }: TokenBreakdownChartPro
           <Bar
             dataKey={metricMode === 'cost' ? 'cachedInputCostUsd' : 'cachedInputTokens'}
             stackId="usage"
-            fill="var(--blue-2)"
+            fill="var(--previous)"
             radius={[4, 4, 0, 0]}
             name="Cached Input"
             isAnimationActive={false}
           />
         </BarChart>
       </ResponsiveContainer>
+    </div>
+  );
+}
+
+export interface TokenMixSegmentBarProps {
+  inputCostUsd: number;
+  outputCostUsd: number;
+  thinkingCostUsd: number;
+  cachedInputCostUsd: number;
+  totalUsd: number;
+  className?: string;
+}
+
+/**
+ * Compact 4-segment Preline Analytics token mix bar + 2x2 legend,
+ * aligned to the exact same Preline Analytics palette as TokenBreakdownChart.
+ */
+export function TokenMixSegmentBar({
+  inputCostUsd,
+  outputCostUsd,
+  thinkingCostUsd,
+  cachedInputCostUsd,
+  totalUsd,
+  className = '',
+}: TokenMixSegmentBarProps) {
+  const denom = Math.max(totalUsd, 0.000001);
+  const segments = [
+    {
+      key: 'uncachedInput',
+      label: TOKEN_SEGMENT_PALETTE.uncachedInput.label,
+      usd: inputCostUsd,
+      share: totalUsd > 0 ? (inputCostUsd / denom) * 100 : 0,
+      barClass: TOKEN_SEGMENT_PALETTE.uncachedInput.barClass,
+      dotClass: TOKEN_SEGMENT_PALETTE.uncachedInput.dotClass,
+    },
+    {
+      key: 'output',
+      label: TOKEN_SEGMENT_PALETTE.output.label,
+      usd: outputCostUsd,
+      share: totalUsd > 0 ? (outputCostUsd / denom) * 100 : 0,
+      barClass: TOKEN_SEGMENT_PALETTE.output.barClass,
+      dotClass: TOKEN_SEGMENT_PALETTE.output.dotClass,
+    },
+    {
+      key: 'thinking',
+      label: TOKEN_SEGMENT_PALETTE.thinking.label,
+      usd: thinkingCostUsd,
+      share: totalUsd > 0 ? (thinkingCostUsd / denom) * 100 : 0,
+      barClass: TOKEN_SEGMENT_PALETTE.thinking.barClass,
+      dotClass: TOKEN_SEGMENT_PALETTE.thinking.dotClass,
+    },
+    {
+      key: 'cachedInput',
+      label: TOKEN_SEGMENT_PALETTE.cachedInput.label,
+      usd: cachedInputCostUsd,
+      share: totalUsd > 0 ? (cachedInputCostUsd / denom) * 100 : 0,
+      barClass: TOKEN_SEGMENT_PALETTE.cachedInput.barClass,
+      dotClass: TOKEN_SEGMENT_PALETTE.cachedInput.dotClass,
+    },
+  ];
+
+  const activeSegments = segments.filter((s) => s.share > 0);
+
+  return (
+    <div className={className} data-testid="token-mix-segment-bar">
+      <div
+        role="img"
+        aria-label="Token cost breakdown by component"
+        className="flex h-2.5 w-full items-center gap-1 overflow-hidden rounded-full bg-well"
+      >
+        {totalUsd > 0 && activeSegments.length > 0 ? (
+          activeSegments.map((seg) => (
+            <span
+              key={seg.key}
+              title={`${seg.label}: ${formatCurrency(seg.usd, 4)} (${seg.share.toFixed(1)}%)`}
+              className={`h-full min-w-[6px] rounded-full transition-[flex-grow] duration-300 ${seg.barClass}`}
+              style={{ flexGrow: Math.max(seg.share, 3) }}
+            />
+          ))
+        ) : (
+          <span className="h-full w-full rounded-full bg-well" />
+        )}
+      </div>
+
+      <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
+        {segments.map((seg) => (
+          <div key={seg.key} className="flex min-w-0 items-center justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-1.5 text-mid">
+              <span
+                aria-hidden="true"
+                className={`size-2 shrink-0 rounded-full ${seg.dotClass}`}
+              />
+              <span className="truncate" title={seg.label}>
+                {seg.label}
+              </span>
+            </span>
+            <span className="shrink-0 font-mono-tabular text-[11.5px] font-medium text-ink">
+              {formatCurrency(seg.usd, 2)}
+              <span className="ml-1 text-[10.5px] font-normal text-muted">
+                {seg.share.toFixed(0)}%
+              </span>
+            </span>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

@@ -58,7 +58,12 @@ import {
 } from '../api/client';
 import { BudgetBar } from '../components/BudgetBar';
 import { EnrolledDevicesPanel } from '../components/EnrolledDevicesPanel';
-import { EmptyState, ErrorBanner, LoadingLedger } from '../components/PageState';
+import { ErrorBanner, LoadingLedger } from '../components/PageState';
+import {
+  BarOverlayLeaderboard,
+  PrelineEmptyState,
+  SegmentedMicroMeter,
+} from '../components/preline/PrelinePrimitives';
 import { BudgetStatusTag, StatusTag, TopUpStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
 import {
@@ -871,8 +876,8 @@ export function DeveloperPortalPage({
           </h1>
           <PortalLocaleToggle locale={locale} onChange={setLocale} />
         </div>
-        <div className="ledger-surface" data-testid="portal-empty-state">
-          <EmptyState
+        <div className="preline-card" data-testid="portal-empty-state">
+          <PrelineEmptyState
             title={isAdminPreview ? 'No developer profiles enrolled yet' : tp.noProfileTitle}
             description={
               isAdminPreview
@@ -1183,11 +1188,11 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
       {isAdminPreview && adminPreviewUsers.length > 0 ? (
         <div
           data-testid="admin-portal-preview-bar"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent-border bg-accent-subtle/50 px-4 py-2.5 text-xs"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent-border bg-accent-subtle/60 px-4 py-2.5 text-xs shadow-2xs"
         >
           <div className="flex flex-wrap items-center gap-2">
             <StatusTag label="Admin Preview" tone="cobalt" />
-            <span className="text-ink-secondary">Viewing Developer Portal as</span>
+            <span className="text-mid">Viewing Developer Portal as</span>
           </div>
           <select
             id="admin-portal-preview-select"
@@ -1207,11 +1212,11 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
       ) : null}
 
       {/* ================================================================= */}
-      {/* 1) CALM HEADER BAR WITH IDENTITY + EN | ไทย SWITCHER              */}
+      {/* 1) PRELINE USER-PROFILE HEADER BAR + EN | ไทย SWITCHER            */}
       {/* ================================================================= */}
-      <section className="ledger-surface flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-        <div className="flex min-w-0 flex-wrap items-center gap-3">
-          <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-accent-border bg-accent-subtle text-sm font-semibold text-accent">
+      <section className="preline-card flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+        <div className="flex min-w-0 flex-wrap items-center gap-3.5">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-accent-border bg-accent-subtle text-sm font-semibold text-plot">
             {currentCtx.user.displayName
               .split(' ')
               .map((p) => p[0])
@@ -1236,7 +1241,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                 }
               />
             </div>
-            <p className="mt-0.5 truncate font-mono-tabular text-[11.5px] text-ink-muted">
+            <p className="mt-0.5 truncate font-mono-tabular text-[11.5px] text-muted">
               {currentCtx.user.email} · {currentCtx.bu.name} / {currentCtx.team.name} ·{' '}
               {formatRoleLabel(currentCtx.user.role)}
             </p>
@@ -1267,28 +1272,28 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
       {iapEnrollBanner}
 
       {/* ================================================================= */}
-      {/* 2) QUOTA & GRANT STATUS STRIP FIRST                               */}
+      {/* 2) PRELINE BILLING QUOTA STRIP WITH SEGMENTED MICRO-METER         */}
       {/* ================================================================= */}
       <section
         aria-label={tp.quotaSectionTitle}
         data-testid="portal-quota-strip"
-        className="ledger-surface overflow-hidden"
+        className="preline-card overflow-hidden"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-paper px-5 py-3.5">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-line bg-paper/70 px-5 py-4">
+          <div className="min-w-0 flex-1 space-y-1">
             <h2 className="text-[14.5px] font-semibold text-ink">{tp.quotaSectionTitle}</h2>
-            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-mid">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-mid">
               <span
                 data-testid="portal-reset-date"
                 className="inline-flex items-center gap-1 font-mono-tabular"
               >
-                <CalendarClock className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} />
+                <CalendarClock className="h-3.5 w-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
                 {tp.resetsLabel} {resetInfo.dateLabel} ({resetInfo.timeZone})
               </span>
               {activeTopupUsd > 0 ? (
                 <span
                   data-testid="portal-active-topup-badge"
-                  className="inline-flex items-center gap-1 rounded-md bg-positive-soft px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-positive"
+                  className="inline-flex items-center gap-1 rounded-full bg-positive-soft px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-positive"
                 >
                   {tp.tempTopupPrefix} +{formatCurrency(activeTopupUsd, 2)}
                   {topupExpiresAt
@@ -1299,7 +1304,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
               {currentCtx.team.expiresAt ? (
                 <span
                   data-testid="portal-grant-expiry"
-                  className="inline-flex items-center gap-1 rounded-md bg-accent-subtle px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-blue-5"
+                  className="inline-flex items-center gap-1 rounded-full bg-accent-subtle px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-plot"
                 >
                   {tp.grantEndsLabel} {formatDateTime(currentCtx.team.expiresAt)}
                 </span>
@@ -1307,16 +1312,41 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
             </div>
           </div>
 
-          <button
-            type="button"
-            id="portal-request-topup-btn"
-            data-testid="portal-request-topup-btn"
-            onClick={() => setTopUpTarget(defaultTopUpTarget)}
-            className="ledger-btn-secondary h-9 text-[12.5px]"
-          >
-            <PlusCircle className="size-3.5 text-plot" strokeWidth={1.75} />
-            {primaryTopUpBtnLabel}
-          </button>
+          <div className="flex flex-wrap items-center gap-4">
+            <div className="w-44 shrink-0" data-testid="portal-quota-micro-meter">
+              <SegmentedMicroMeter
+                valuePct={userMonthlyUncapped ? 0 : currentCtx.user.utilizationPct}
+                segments={10}
+                tone={
+                  userMonthlyUncapped
+                    ? 'primary'
+                    : currentCtx.user.status === 'blocked'
+                      ? 'blocked'
+                      : currentCtx.user.status === 'downgraded' ||
+                          currentCtx.user.status === 'alert'
+                        ? 'alert'
+                        : 'primary'
+                }
+                label={tp.myMonthlyQuota}
+                valueText={
+                  userMonthlyUncapped
+                    ? copy.common.uncapped
+                    : formatPercent(currentCtx.user.utilizationPct)
+                }
+              />
+            </div>
+
+            <button
+              type="button"
+              id="portal-request-topup-btn"
+              data-testid="portal-request-topup-btn"
+              onClick={() => setTopUpTarget(defaultTopUpTarget)}
+              className="ledger-btn-secondary h-9 text-[12.5px]"
+            >
+              <PlusCircle className="size-3.5 text-plot" strokeWidth={1.75} aria-hidden="true" />
+              {primaryTopUpBtnLabel}
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4">
@@ -1562,84 +1592,87 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                 </div>
               ) : (
                 <div className="space-y-4">
-                  {/* Admin-Enabled Distribution Channel Tabs */}
-                  <div
-                    role="tablist"
-                    aria-label={tp.connectCardTitle}
-                    data-testid="portal-connect-channel-tabs"
-                    className="flex flex-wrap gap-1.5 rounded-lg border border-line bg-paper p-1"
-                  >
-                    {enabledConnectChannels.map((channel) => {
-                      const isActive = activeConnectChannel === channel;
-                      const isPrimary = resolvedPrimaryChannel === channel;
-                      const meta =
-                        channel === 'ide_extension'
-                          ? {
-                              label: tp.channelIdeExtension,
-                              badge: isPrimary ? tp.badgeRecommended : null,
-                              icon: Puzzle,
-                            }
-                          : channel === 'desktop_installer'
+                  {/* Admin-Enabled Distribution Channel Tabs (Preline Underline Single-Line Scrollable) */}
+                  <div className="border-b border-line">
+                    <div
+                      role="tablist"
+                      aria-label={tp.connectCardTitle}
+                      data-testid="portal-connect-channel-tabs"
+                      className="-mb-px flex max-w-full items-center gap-4 overflow-x-auto whitespace-nowrap no-scrollbar"
+                    >
+                      {enabledConnectChannels.map((channel) => {
+                        const isActive = activeConnectChannel === channel;
+                        const isPrimary = resolvedPrimaryChannel === channel;
+                        const meta =
+                          channel === 'ide_extension'
                             ? {
-                                label: tp.channelDesktopInstaller,
-                                badge: isPrimary ? tp.badgePrimary : null,
-                                icon: Download,
+                                label: tp.channelIdeExtension,
+                                badge: isPrimary ? tp.badgeRecommended : null,
+                                icon: Puzzle,
                               }
-                            : channel === 'browser_workspace'
+                            : channel === 'desktop_installer'
                               ? {
-                                  label: tp.channelBrowserWorkspace,
-                                  badge: isPrimary ? tp.badgePrimary : tp.badgeZeroInstall,
-                                  icon: Cloud,
+                                  label: tp.channelDesktopInstaller,
+                                  badge: isPrimary ? tp.badgePrimary : null,
+                                  icon: Download,
                                 }
-                              : {
-                                  label: tp.channelShellScript,
-                                  badge: tp.badgeInternalOnly,
-                                  icon: Terminal,
-                                };
-                      const Icon = meta.icon;
-                      return (
-                        <button
-                          key={channel}
-                          type="button"
-                          id={`portal-channel-tab-${channel}`}
-                          data-testid={`portal-channel-tab-${channel}`}
-                          role="tab"
-                          aria-selected={isActive}
-                          onClick={() => {
-                            setActiveConnectChannel(channel);
-                            setUserSelectedChannel(true);
-                          }}
-                          className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                            isActive
-                              ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                              : 'text-mid hover:text-ink'
-                          }`}
-                        >
-                          <Icon
-                            className={`h-3.5 w-3.5 ${
-                              channel === 'pipe_to_shell'
-                                ? 'text-status-alert'
-                                : isActive
-                                  ? 'text-plot'
-                                  : 'text-muted'
+                              : channel === 'browser_workspace'
+                                ? {
+                                    label: tp.channelBrowserWorkspace,
+                                    badge: isPrimary ? tp.badgePrimary : tp.badgeZeroInstall,
+                                    icon: Cloud,
+                                  }
+                                : {
+                                    label: tp.channelShellScript,
+                                    badge: tp.badgeInternalOnly,
+                                    icon: Terminal,
+                                  };
+                        const Icon = meta.icon;
+                        return (
+                          <button
+                            key={channel}
+                            type="button"
+                            id={`portal-channel-tab-${channel}`}
+                            data-testid={`portal-channel-tab-${channel}`}
+                            role="tab"
+                            aria-selected={isActive}
+                            onClick={() => {
+                              setActiveConnectChannel(channel);
+                              setUserSelectedChannel(true);
+                            }}
+                            className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 text-xs font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
+                              isActive
+                                ? 'border-plot font-semibold text-plot'
+                                : 'border-transparent text-mid hover:border-line-strong hover:text-ink'
                             }`}
-                            strokeWidth={1.75}
-                          />
-                          <span>{meta.label}</span>
-                          {meta.badge ? (
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          >
+                            <Icon
+                              className={`h-3.5 w-3.5 shrink-0 ${
                                 channel === 'pipe_to_shell'
-                                  ? 'bg-status-alert-bg text-status-alert'
-                                  : 'bg-accent-subtle text-blue-5'
+                                  ? 'text-status-alert'
+                                  : isActive
+                                    ? 'text-plot'
+                                    : 'text-muted'
                               }`}
-                            >
-                              {meta.badge}
-                            </span>
-                          ) : null}
-                        </button>
-                      );
-                    })}
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <span>{meta.label}</span>
+                            {meta.badge ? (
+                              <span
+                                className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  channel === 'pipe_to_shell'
+                                    ? 'bg-status-alert-bg text-status-alert'
+                                    : 'bg-accent-subtle text-plot'
+                                }`}
+                              >
+                                {meta.badge}
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   {bootstrapError ? (
@@ -1655,11 +1688,14 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                       className="space-y-4 rounded-xl border border-line bg-paper p-4"
                     >
                       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                        {/* Step 1: Install Extension */}
-                        <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                        {/* Step 1: Install Extension (Preline Welcome Step Card) */}
+                        <div className="flex flex-col justify-between space-y-3 rounded-xl border border-line bg-card p-5 shadow-2xs">
                           <div className="space-y-2.5">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                              <span className="inline-flex items-center gap-2 font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-accent-subtle text-[11px] font-bold text-plot">
+                                  1
+                                </span>
                                 {tp.step1InstallExtension}
                               </span>
                               {vsixArtifact?.available ? (
@@ -1773,11 +1809,14 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                           ) : null}
                         </div>
 
-                        {/* Step 2: 1-Click Connect Antigravity IDE */}
-                        <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                        {/* Step 2: 1-Click Connect Antigravity IDE (Preline Welcome Step Card) */}
+                        <div className="flex flex-col justify-between space-y-3 rounded-xl border border-line bg-card p-5 shadow-2xs">
                           <div className="space-y-2.5">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                              <span className="inline-flex items-center gap-2 font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-accent-subtle text-[11px] font-bold text-plot">
+                                  2
+                                </span>
                                 {tp.step2OneClickConnect}
                               </span>
                               <StatusTag label={tp.singleUseCodeTag} tone="cobalt" mono />
@@ -1904,7 +1943,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                         <div
                           role="tablist"
                           aria-label="Desktop operating system"
-                          className="inline-flex flex-wrap rounded-md border border-line bg-card p-0.5"
+                          className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-card p-0.5"
                         >
                           {(
                             [
@@ -1987,10 +2026,13 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                       ) : (
                         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                           {/* Step 1: Signed Package OR Raw Binary + 2-Line Setup (EUX-01) */}
-                          <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                          <div className="flex flex-col justify-between space-y-3 rounded-xl border border-line bg-card p-5 shadow-2xs">
                             <div className="space-y-3">
                               <div className="flex items-center justify-between gap-2">
-                                <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                                <span className="inline-flex items-center gap-2 font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                                  <span className="flex h-5 w-5 items-center justify-center rounded-full bg-accent-subtle text-[11px] font-bold text-plot">
+                                    1
+                                  </span>
                                   {tp.step1InstallHelper}
                                 </span>
                                 <StatusTag
@@ -2185,10 +2227,13 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                           </div>
 
                           {/* Step 2: Connect Desktop App (1-Click if installer exists; 1-line code command if raw binary) */}
-                          <div className="flex flex-col justify-between space-y-3 rounded-lg border border-line bg-card p-4">
+                          <div className="flex flex-col justify-between space-y-3 rounded-xl border border-line bg-card p-5 shadow-2xs">
                             <div className="space-y-2.5">
                               <div className="flex items-center justify-between gap-2">
-                                <span className="font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                                <span className="inline-flex items-center gap-2 font-mono-tabular text-[11px] font-semibold tracking-wider text-plot uppercase">
+                                  <span className="flex h-5 w-5 items-center justify-center rounded-full bg-accent-subtle text-[11px] font-bold text-plot">
+                                    2
+                                  </span>
                                   {tp.desktopConnectStep2Title}
                                 </span>
                                 <StatusTag
@@ -2353,7 +2398,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                         <div
                           role="tablist"
                           aria-label="Shell script platform"
-                          className="inline-flex rounded-md border border-line bg-card p-0.5"
+                          className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-card p-0.5"
                         >
                           {(
                             [
@@ -2814,64 +2859,68 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
               </div>
             </div>
 
-            <div className="space-y-3 rounded-xl border border-line bg-paper p-4 lg:col-span-7">
-              <div>
-                <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
-                  My top cost-driving models (MTD)
-                </h3>
-                {portalMe.coaching.topModels.length === 0 ? (
-                  <p className="mt-1.5 text-[12px] text-muted">
-                    No personal inference requests recorded this billing cycle yet.
-                  </p>
-                ) : (
-                  <ul className="mt-2 space-y-1.5 text-[12px]">
-                    {portalMe.coaching.topModels.map((m) => (
-                      <li key={m.modelId} className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-ink">{m.displayName}</span>
-                        <span className="font-mono-tabular text-mid">
-                          <strong className="text-ink">{formatCurrency(m.spendUsd, 3)}</strong> (
-                          {m.spendSharePct.toFixed(0)}% spend · {m.requestSharePct.toFixed(0)}% reqs)
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
+            <div className="space-y-4 lg:col-span-7">
+              <BarOverlayLeaderboard
+                title="My top cost-driving models (MTD)"
+                subtitle="Proportional share of your monthly spend across models"
+                columns={['Model', 'Spend', 'Share']}
+                emptyText="No personal inference requests recorded this billing cycle yet."
+                rows={portalMe.coaching.topModels.map((m) => ({
+                  id: m.modelId,
+                  label: m.displayName,
+                  sublabel: `${m.requestSharePct.toFixed(0)}% reqs`,
+                  sharePct: m.spendSharePct,
+                  primaryValue: formatCurrency(m.spendUsd, 3),
+                  secondaryValue: `${m.spendSharePct.toFixed(0)}%`,
+                }))}
+              />
 
-              {portalMe.effectiveAllowedModels && portalMe.effectiveAllowedModels.length > 0 ? (
-                <div className="border-t border-line pt-2.5">
-                  <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
-                    Allowed models ({portalMe.effectiveAllowedModels.length})
-                  </h3>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {portalMe.effectiveAllowedModels.map((m) => (
-                      <span
-                        key={m.modelId}
-                        className="rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-ink"
-                      >
-                        {m.modelId}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
+              {(portalMe.effectiveAllowedModels && portalMe.effectiveAllowedModels.length > 0) ||
+              (portalMe.coaching.topTools && portalMe.coaching.topTools.length > 0) ? (
+                <div className="space-y-3 rounded-xl border border-line bg-paper p-4">
+                  {portalMe.effectiveAllowedModels && portalMe.effectiveAllowedModels.length > 0 ? (
+                    <div>
+                      <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
+                        Allowed models ({portalMe.effectiveAllowedModels.length})
+                      </h3>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {portalMe.effectiveAllowedModels.map((m) => (
+                          <span
+                            key={m.modelId}
+                            className="rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-ink"
+                          >
+                            {m.modelId}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
 
-              {portalMe.coaching.topTools && portalMe.coaching.topTools.length > 0 ? (
-                <div className="border-t border-line pt-2.5">
-                  <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
-                    Top tools used (30D)
-                  </h3>
-                  <div className="mt-1.5 flex flex-wrap gap-1.5">
-                    {portalMe.coaching.topTools.map((t) => (
-                      <span
-                        key={t.toolName}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-ink"
-                      >
-                        <span>{t.toolName}</span>
-                        <span className="text-muted">{t.invocations}×</span>
-                      </span>
-                    ))}
-                  </div>
+                  {portalMe.coaching.topTools && portalMe.coaching.topTools.length > 0 ? (
+                    <div
+                      className={
+                        portalMe.effectiveAllowedModels &&
+                        portalMe.effectiveAllowedModels.length > 0
+                          ? 'border-t border-line pt-2.5'
+                          : ''
+                      }
+                    >
+                      <h3 className="text-[11.5px] font-semibold tracking-wide text-muted uppercase">
+                        Top tools used (30D)
+                      </h3>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {portalMe.coaching.topTools.map((t) => (
+                          <span
+                            key={t.toolName}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-ink"
+                          >
+                            <span>{t.toolName}</span>
+                            <span className="text-muted">{t.invocations}×</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -3098,17 +3147,23 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                 {/* Static Key Setup Commands + MDM Downloads */}
                 <div className="overflow-hidden rounded-lg border border-border">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-subtle px-3.5 py-2">
-                    <div className="inline-flex rounded-md border border-border bg-canvas p-0.5">
+                    <div
+                      role="tablist"
+                      aria-label="Legacy setup platform"
+                      className="inline-flex max-w-full overflow-x-auto whitespace-nowrap no-scrollbar rounded-lg border border-line bg-well p-0.5"
+                    >
                       {(['unix', 'windows', 'jetbrains'] as SetupOsTab[]).map((tab) => (
                         <button
                           key={tab}
                           type="button"
                           id={`portal-setup-${tab}`}
+                          role="tab"
+                          aria-selected={setupOs === tab}
                           onClick={() => setSetupOs(tab)}
-                          className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          className={`shrink-0 rounded-md px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
                             setupOs === tab
-                              ? 'bg-surface text-ink-primary shadow-xs'
-                              : 'text-ink-secondary hover:text-ink-primary'
+                              ? 'bg-card text-ink shadow-[var(--shadow-ledger)]'
+                              : 'text-mid hover:text-ink'
                           }`}
                         >
                           {setupCommands[tab].label}

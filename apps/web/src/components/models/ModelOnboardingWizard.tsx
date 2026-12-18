@@ -62,6 +62,7 @@ import {
   testProviderCredential,
 } from '../../api/client';
 import { StatusTag } from '../StatusTag';
+import { SignalStrengthBars } from '../preline/PrelinePrimitives';
 import { useToast } from '../ToastProvider';
 import {
   formatCurrency,
@@ -1355,19 +1356,177 @@ export function ModelOnboardingWizard({
         ? 'Vertex AI Dedicated Endpoint'
         : 'External Provider — Custom API Key';
 
+  const preFlightGateInfo: {
+    label: string;
+    tone: 'healthy' | 'alert' | 'blocked' | 'neutral';
+    signal: 'healthy' | 'medium' | 'high' | 'info';
+    detail: string;
+  } = testingCandidate
+    ? {
+        label: 'Checking…',
+        tone: 'neutral',
+        signal: 'info',
+        detail: 'Running 5-stage live verification probe…',
+      }
+    : preFlightCompleted
+      ? {
+          label: 'Completed ✓',
+          tone: 'healthy',
+          signal: 'healthy',
+          detail: `${passedChecksCount}/${totalChecksCount} checks passed · ${formatCountdownSeconds(verificationRemainingSec)} left`,
+        }
+      : testError || (testResult && !isTestStale && !isVerificationExpired)
+        ? {
+            label: 'Failed',
+            tone: 'blocked',
+            signal: 'high',
+            detail: 'Fix failed critical checks in Step 4 before Pilot or GA publish.',
+          }
+        : isTestStale || isVerificationExpired
+          ? {
+              label: 'Re-check Needed',
+              tone: 'alert',
+              signal: 'medium',
+              detail: isTestStale
+                ? 'Config changed after last check — re-run Step 4.'
+                : 'Verification token expired — re-run Step 4.',
+            }
+          : {
+              label: 'Pending',
+              tone: 'neutral',
+              signal: 'info',
+              detail: 'Required before publishing to Pilot or Org-Wide GA.',
+            };
+
+  const liveSummarySidebar = (
+    <aside
+      data-testid="model-wizard-live-summary"
+      aria-label="Live model configuration summary"
+      className="rounded-xl border border-line bg-paper p-4 space-y-3.5 text-xs lg:sticky lg:top-0"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-line pb-2.5">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">
+          Live Summary
+        </span>
+        <StatusTag
+          label={egressBoundary === 'in_perimeter_gcp' ? 'IN-PERIMETER' : 'EXTERNAL'}
+          tone={egressBoundary === 'in_perimeter_gcp' ? 'healthy' : 'alert'}
+          mono
+        />
+      </div>
+
+      {/* Live Pre-Flight Status Gate */}
+      <div
+        data-testid="wizard-summary-preflight-gate"
+        className={`rounded-lg border p-2.5 space-y-1 ${
+          preFlightCompleted
+            ? 'border-status-healthy-border bg-positive-soft/35'
+            : preFlightGateInfo.tone === 'blocked'
+              ? 'border-status-blocked-border bg-status-blocked-bg/35'
+              : preFlightGateInfo.tone === 'alert'
+                ? 'border-status-alert-border bg-status-alert-bg/35'
+                : 'border-line bg-card'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[10.5px] font-semibold uppercase tracking-wide text-muted">
+            Pre-Flight Gate
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <SignalStrengthBars level={preFlightGateInfo.signal} />
+            <StatusTag label={preFlightGateInfo.label} tone={preFlightGateInfo.tone} />
+          </span>
+        </div>
+        <p className="text-[11px] leading-snug text-mid">{preFlightGateInfo.detail}</p>
+      </div>
+
+      {/* Live Configuration Properties */}
+      <dl className="divide-y divide-line/80 text-xs">
+        <div className="py-2 first:pt-0">
+          <dt className="text-[10.5px] font-medium uppercase tracking-wide text-muted">Route ID</dt>
+          <dd className="mt-0.5 truncate font-mono-tabular font-semibold text-ink">
+            {modelId.trim() || <span className="font-normal text-muted">Not set yet</span>}
+          </dd>
+          {displayName.trim() ? (
+            <dd className="truncate text-[11px] text-mid">{displayName.trim()}</dd>
+          ) : null}
+        </div>
+
+        <div className="py-2">
+          <dt className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+            Backend &amp; Auth
+          </dt>
+          <dd className="mt-0.5 font-medium text-ink">{selectedSourceLabel}</dd>
+          <dd className="mt-0.5 truncate font-mono-tabular text-[11px] text-muted">
+            {sourceChoice === 'external_provider_key'
+              ? selectedCredential?.name || 'No credential selected'
+              : `Keyless ADC · ${vertexLocation || 'global'}`}
+          </dd>
+        </div>
+
+        <div className="py-2">
+          <dt className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+            Wire Protocol
+          </dt>
+          <dd className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono-tabular">
+            <span className="rounded border border-line bg-card px-1.5 py-0.5 text-[10.5px] font-semibold text-ink uppercase">
+              {wireProtocol}
+            </span>
+            <span className="text-[11px] text-mid">
+              {formatProviderLabel(provider)} · {formatTierLabel(tier)}
+            </span>
+          </dd>
+        </div>
+
+        <div className="py-2">
+          <dt className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+            Pricing (/1M)
+          </dt>
+          <dd className="mt-0.5 font-mono-tabular font-semibold text-ink">
+            {formatModelRate(Number(inputUsd) || 0)}{' '}
+            <span className="font-normal text-muted">/</span>{' '}
+            {formatModelRate(Number(outputUsd) || 0)}
+          </dd>
+          <dd className="font-mono-tabular text-[11px] text-muted">
+            Cache{' '}
+            <span className="font-medium text-positive">
+              {formatModelRate(Number(cachedUsd) || 0)}
+            </span>
+          </dd>
+          <dd className="mt-0.5 truncate font-mono-tabular text-[10.5px] text-status-downgraded">
+            90% → {downgradeTarget.trim() || 'Economy floor'}
+          </dd>
+        </div>
+
+        <div className="pt-2">
+          <dt className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
+            Target Rollout
+          </dt>
+          <dd className="mt-0.5 font-medium text-ink">
+            {lifecycleStatus === 'pilot'
+              ? `Pilot (${pluralize(selectedPilotTeamIds.length, 'team')})`
+              : lifecycleStatus === 'active'
+                ? 'Active (Org-Wide GA)'
+                : 'Draft (Saved, Inactive)'}
+          </dd>
+        </div>
+      </dl>
+    </aside>
+  );
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Onboard AI Model Wizard"
       data-testid="model-onboarding-wizard-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-ink/35 p-3 sm:p-5 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-3 backdrop-blur-[2px] dark:bg-black/65 sm:p-5"
       onClick={() => {
         if (!publishing) onClose();
       }}
     >
       <div
-        className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-line bg-card shadow-xl"
+        className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-line bg-card shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
@@ -1392,9 +1551,9 @@ export function ModelOnboardingWizard({
             disabled={publishing}
             onClick={onClose}
             aria-label="Close model onboarding wizard"
-            className="rounded-md p-1.5 text-muted transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-well hover:text-ink disabled:opacity-50"
           >
-            <X className="h-4 w-4" strokeWidth={1.75} />
+            <X className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
           </button>
         </header>
 
@@ -1410,7 +1569,7 @@ export function ModelOnboardingWizard({
             </span>
             {loadingReadiness && !readiness ? (
               <span className="inline-flex items-center gap-1.5 text-mid">
-                <RefreshCw className="h-3 w-3 animate-spin text-plot" strokeWidth={1.75} />
+                <RefreshCw className="h-3 w-3 animate-spin text-plot" strokeWidth={1.75} aria-hidden="true" />
                 Checking Gateway, Redis, ADC, Model Armor &amp; Vault…
               </span>
             ) : readiness ? (
@@ -1443,64 +1602,68 @@ export function ModelOnboardingWizard({
             <RefreshCw
               className={`h-3 w-3 ${loadingReadiness ? 'animate-spin' : ''}`}
               strokeWidth={1.75}
+              aria-hidden="true"
             />
             Re-check
           </button>
         </section>
 
-        {/* 5-Step Progress Indicator Bar */}
+        {/* Preline Segmented 5-Step Progress Indicator Bar */}
         <nav
           aria-label="Model onboarding wizard steps"
-          className="grid grid-cols-2 gap-1.5 border-b border-line bg-paper px-6 py-3 sm:grid-cols-5"
+          className="border-b border-line bg-paper px-6 py-3"
         >
-          {WIZARD_STEPS.map((item) => {
-            const isCurrent = step === item.step;
-            const isComplete = item.step < step;
-            const canJump =
-              item.step < step ||
-              (item.step === 2 && step === 1) ||
-              (item.step === 5 && (preFlightCompleted || draftBypassSelected));
+          <div className="flex max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto whitespace-nowrap no-scrollbar rounded-xl border border-line bg-well/70 p-1 sm:grid sm:grid-cols-5">
+            {WIZARD_STEPS.map((item) => {
+              const isCurrent = step === item.step;
+              const isComplete = item.step < step;
+              const canJump =
+                item.step < step ||
+                (item.step === 2 && step === 1) ||
+                (item.step === 5 && (preFlightCompleted || draftBypassSelected));
 
-            return (
-              <button
-                key={item.step}
-                type="button"
-                data-testid={`model-wizard-step-${item.step}`}
-                disabled={!canJump && !isCurrent}
-                onClick={() => {
-                  if (isCurrent) return;
-                  setStepError(null);
-                  if (item.step < step) {
-                    setStep(item.step);
-                  } else if (item.step === 2 && step === 1) {
-                    setStep(2);
-                  } else if (item.step === 5 && (preFlightCompleted || draftBypassSelected)) {
-                    setStep(5);
-                  }
-                }}
-                className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors ${
-                  isCurrent
-                    ? 'border-plot bg-card font-semibold text-ink shadow-2xs'
-                    : isComplete
-                      ? 'border-status-healthy-border bg-positive-soft/45 font-medium text-ink hover:bg-positive-soft/75'
-                      : 'border-line bg-card/60 text-muted disabled:cursor-not-allowed disabled:opacity-65'
-                }`}
-              >
-                <span
-                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono-tabular text-[10.5px] font-semibold ${
+              return (
+                <button
+                  key={item.step}
+                  type="button"
+                  data-testid={`model-wizard-step-${item.step}`}
+                  aria-current={isCurrent ? 'step' : undefined}
+                  disabled={!canJump && !isCurrent}
+                  onClick={() => {
+                    if (isCurrent) return;
+                    setStepError(null);
+                    if (item.step < step) {
+                      setStep(item.step);
+                    } else if (item.step === 2 && step === 1) {
+                      setStep(2);
+                    } else if (item.step === 5 && (preFlightCompleted || draftBypassSelected)) {
+                      setStep(5);
+                    }
+                  }}
+                  className={`flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                     isCurrent
-                      ? 'bg-plot text-white'
+                      ? 'bg-card font-semibold text-ink shadow-[var(--shadow-ledger)] ring-1 ring-plot/30'
                       : isComplete
-                        ? 'bg-positive text-white'
-                        : 'border border-line bg-paper text-muted'
+                        ? 'font-medium text-ink hover:bg-card/70'
+                        : 'text-muted disabled:cursor-not-allowed disabled:opacity-60'
                   }`}
                 >
-                  {isComplete ? <Check className="h-3 w-3" strokeWidth={2.25} /> : item.step}
-                </span>
-                <span className="truncate">{item.label.replace(/^\d+\.\s*/, '')}</span>
-              </button>
-            );
-          })}
+                  <span
+                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono-tabular text-[10.5px] font-semibold ${
+                      isCurrent
+                        ? 'bg-plot text-white'
+                        : isComplete
+                          ? 'bg-positive text-white'
+                          : 'border border-line bg-card text-muted'
+                    }`}
+                  >
+                    {isComplete ? <Check className="h-3 w-3" strokeWidth={2.25} aria-hidden="true" /> : item.step}
+                  </span>
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </nav>
 
         {/* Scrollable Step Body */}
@@ -1706,6 +1869,12 @@ export function ModelOnboardingWizard({
           ) : null}
 
           {/* =============================================================== */}
+          {/* STEPS 2-5: PRELINE CMS SPLIT WITH LIVE SUMMARY SIDEBAR (lg+)    */}
+          {/* =============================================================== */}
+          {step >= 2 ? (
+            <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_250px]">
+              <div className="min-w-0 space-y-5">
+          {/* =============================================================== */}
           {/* STEP 2: ENDPOINT & CREDENTIAL CONFIGURATION (TAILORED)          */}
           {/* =============================================================== */}
           {step === 2 ? (
@@ -1767,7 +1936,10 @@ export function ModelOnboardingWizard({
                         ) : null}
                       </div>
                       <div className="relative w-full sm:w-64">
-                        <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+                        <Search
+                          className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted"
+                          aria-hidden="true"
+                        />
                         <input
                           type="text"
                           aria-label="Search Model Garden presets or publishers"
@@ -1775,22 +1947,27 @@ export function ModelOnboardingWizard({
                           placeholder="Search models or publishers…"
                           value={presetSearch}
                           onChange={(e) => setPresetSearch(e.target.value)}
-                          className="ledger-input h-8 min-h-0 pl-8 text-xs"
+                          className="preline-search-soft h-8 min-h-0 pl-8 text-xs"
                         />
                       </div>
                     </div>
 
                     {/* Family Filter Chips */}
-                    <div className="flex flex-wrap gap-1.5">
+                    <div
+                      role="group"
+                      aria-label="Filter presets by model family"
+                      className="flex max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto whitespace-nowrap no-scrollbar"
+                    >
                       {PRESET_FAMILIES.map((fam) => (
                         <button
                           key={fam.key}
                           type="button"
+                          aria-pressed={presetFamily === fam.key}
                           onClick={() => setPresetFamily(fam.key)}
-                          className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          className={`shrink-0 whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
                             presetFamily === fam.key
-                              ? 'border-plot bg-accent-subtle text-blue-5'
-                              : 'border-line bg-card text-mid hover:text-ink'
+                              ? 'border-accent-border bg-accent-subtle text-plot'
+                              : 'border-line bg-card text-mid hover:bg-well hover:text-ink'
                           }`}
                         >
                           {fam.label}
@@ -1802,7 +1979,7 @@ export function ModelOnboardingWizard({
                     {filteredPresets.length > 0 ? (
                       <div
                         data-testid="model-garden-preset-list"
-                        className="grid max-h-[230px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3"
+                        className="grid max-h-[220px] grid-cols-1 gap-2 overflow-y-auto pr-1 sm:grid-cols-2"
                       >
                         {filteredPresets.slice(0, 24).map((p) => {
                           const alreadyInCatalog = existingModels.some(
@@ -3585,6 +3762,10 @@ export function ModelOnboardingWizard({
                   </div>
                 </div>
               </div>
+            </div>
+          ) : null}
+              </div>
+              {liveSummarySidebar}
             </div>
           ) : null}
         </div>

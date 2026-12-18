@@ -9,10 +9,11 @@ import type {
   TelemetrySourceId,
   UsageTimeRange,
 } from '@agy/shared';
-import { Lock, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Command, Lock, RefreshCw, ShieldAlert } from 'lucide-react';
 import {
   getCapabilities,
   getHealth,
+  getHierarchy,
   getOnboardingStatus,
   getPortalWhoAmI,
   getTopUpsPage,
@@ -22,12 +23,20 @@ import {
   resetOnboarding,
   type HealthResponse,
 } from './api/client';
+import { ActivityDrawer } from './components/ActivityDrawer';
 import { CommandSearchModal } from './components/CommandSearchModal';
 import { DeviceApprovalCard } from './components/DeviceApprovalCard';
 import { ErrorBanner, LoadingLedger } from './components/PageState';
+import {
+  Sidebar,
+  type AppMode,
+  type OrgQuotaSummary,
+  type PrimarySection,
+} from './components/Sidebar';
 import { StatusTag } from './components/StatusTag';
+import { ThemeProvider } from './components/ThemeProvider';
 import { ToastProvider } from './components/ToastProvider';
-import { Sidebar, type AppMode, type PrimarySection } from './components/Sidebar';
+import { TopNavbar } from './components/TopNavbar';
 import { AccessWorkspace, type AccessTab } from './pages/AccessWorkspace';
 import { AuthGatePage } from './pages/AuthGatePage';
 import { BudgetsWorkspace, type BudgetsTab } from './pages/BudgetsWorkspace';
@@ -271,7 +280,10 @@ export function App() {
 
   const [pendingTopupsCount, setPendingTopupsCount] = useState(0);
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [orgQuota, setOrgQuota] = useState<OrgQuotaSummary | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   // Runtime Capabilities, Session & Onboarding State
   const [booting, setBooting] = useState(true);
@@ -377,18 +389,6 @@ export function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Global ⌘K / Ctrl+K quick search shortcut
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        setSearchOpen((v) => !v);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
   const userRole = whoAmI?.user?.role ?? null;
   const userTeamId = whoAmI?.user?.teamId ?? null;
   const isAuthenticated = whoAmI?.authenticated ?? false;
@@ -404,8 +404,13 @@ export function App() {
   const showSimulator =
     (isLiveGateway || capabilities?.enableGatewaySimulator !== false) &&
     (!isAuthenticated || userRole !== 'finops_viewer');
+  const canViewHealth =
+    !isAuthenticated || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'finops_viewer';
   const canViewIdentity = isAdminRole;
+  const canViewKeys =
+    !isAuthenticated || userRole === 'org_admin' || userRole === 'bu_admin' || userRole === 'team_manager';
   const canViewOps = isAdminRole;
+  const canViewAdminAudit = isAdminRole || userRole === 'finops_viewer';
 
   const isAuthGateMode =
     capabilities?.authMode === 'oidc_sso' ||
@@ -430,6 +435,19 @@ export function App() {
 
   const effectiveMode: AppMode = canAccessOpsConsole ? mode : 'portal';
 
+  // Global ⌘K / Ctrl+K quick search shortcut (Ops Console)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        if (effectiveMode !== 'admin') return;
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [effectiveMode]);
+
   useEffect(() => {
     if (
       booting ||
@@ -446,6 +464,21 @@ export function App() {
     getTopUpsPage({ status: 'pending', page: 1, pageSize: 1 })
       .then((res) => {
         if (active) setPendingTopupsCount(res.total);
+      })
+      .catch(() => {});
+    getHierarchy({ includeUsers: false })
+      .then((tree) => {
+        if (!active) return;
+        const primaryOrg = tree.organizations?.[0];
+        if (primaryOrg) {
+          setOrgQuota({
+            spendUsd: primaryOrg.monthlySpendUsd,
+            limitUsd: primaryOrg.effectiveLimitUsd,
+            utilizationPct: primaryOrg.utilizationPct,
+            orgName: primaryOrg.name,
+            monthlyUncapped: primaryOrg.monthlyUncapped,
+          });
+        }
       })
       .catch(() => {});
     return () => {
@@ -613,6 +646,9 @@ export function App() {
       setWizardForcedOpen(false);
       setOnboardingDismissed(false);
       setPendingTopupsCount(0);
+      setOrgQuota(null);
+      setActivityOpen(false);
+      setMobileSidebarOpen(false);
       await loadBootContext(false);
     }
   }
@@ -653,6 +689,47 @@ export function App() {
     setActiveSection(section);
   }
 
+  function handleSelectBudgetsTab(tab: BudgetsTab) {
+    setBudgetsStatusFilter('all');
+    setDashboardScope(null);
+    setBudgetsTab(tab);
+    setMode('admin');
+    setActiveSection('budgets');
+  }
+
+  function handleSelectGatewayTab(tab: GatewayTab) {
+    setDashboardScope(null);
+    setGatewayTab(tab);
+    setMode('admin');
+    setActiveSection('gateway');
+  }
+
+  function handleSelectAccessTab(tab: AccessTab) {
+    setDashboardScope(null);
+    setAccessTab(tab);
+    setMode('admin');
+    setActiveSection('access');
+  }
+
+  function handleOpenFullAudit(plane?: 'finops' | 'alerts' | 'admin') {
+    setDashboardScope(null);
+    setAccessTab('audit');
+    setAuditInitialPlane(plane ?? 'finops');
+    setAuditInitialStatusClass('');
+    setMode('admin');
+    setActiveSection('access');
+  }
+
+  function handleBrandClick() {
+    if (canAccessOpsConsole) {
+      setMode('admin');
+      setDashboardScope(null);
+      setActiveSection('dashboard');
+    } else {
+      setMode('portal');
+    }
+  }
+
   function handleInspectScopeUsage(scopeType: ScopeType, scopeId: string) {
     setDashboardScope({ scopeType, scopeId });
     setMode('admin');
@@ -680,302 +757,375 @@ export function App() {
   }
 
   return (
-    <ToastProvider>
-      {booting ? (
-        <div
-          data-testid="app-booting"
-          className="mx-auto flex min-h-screen max-w-[1360px] flex-col justify-center bg-card px-6 py-10"
-        >
-          <LoadingLedger rows={4} />
-        </div>
-      ) : bootError && !capabilities ? (
-        <div className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center bg-card px-6 py-10">
-          <ErrorBanner message={bootError} onRetry={() => void loadBootContext(true)} />
-        </div>
-      ) : requiresAuthGate && capabilities ? (
-        <AuthGatePage capabilities={capabilities} onAuthenticated={handleAuthenticated} />
-      ) : requiresGcpIapAuth ? (
-        <div
-          data-testid="gcp-identity-required"
-          className="flex min-h-screen items-center justify-center bg-paper px-5 py-10"
-        >
-          <div className="ledger-surface max-w-md space-y-4 p-6 text-center">
-            <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-accent-border bg-accent-subtle text-plot">
-              <Lock className="h-4 w-4" strokeWidth={1.75} />
-            </span>
-            <div>
-              <h1 className="text-base font-semibold text-ink">
-                Google Cloud Identity Sign-In Required
-              </h1>
-              <p className="mt-1.5 text-xs leading-relaxed text-mid">
-                This deployment enforces{' '}
-                <code className="font-mono-tabular">AUTH_MODE=gcp_identity</code>. Open this portal
-                through Cloud Run IAP or supply a verified OIDC Bearer token.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadBootContext(true)}
-              className="ledger-btn-primary w-full justify-center"
-            >
-              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
-              Retry session check
-            </button>
+    <ThemeProvider>
+      <ToastProvider>
+        {booting ? (
+          <div
+            data-testid="app-booting"
+            className="mx-auto flex min-h-screen max-w-[1360px] flex-col justify-center bg-canvas px-6 py-10"
+          >
+            <LoadingLedger rows={4} />
           </div>
-        </div>
-      ) : isIapAccessPending ? (
-        <div
-          data-testid="iap-access-pending"
-          className="flex min-h-screen items-center justify-center bg-paper px-5 py-10"
-        >
-          <div className="ledger-surface w-full max-w-[480px] overflow-hidden">
-            <div className="border-b border-line bg-paper px-6 py-4">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-status-alert uppercase">
-                  <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  Group Authorization Required
-                </span>
-                <StatusTag
-                  label={formatIdpProviderLabel(
-                    capabilities?.activeIdpProvider ?? 'gcp_cloud_identity',
-                  )}
-                  tone="cobalt"
-                />
-              </div>
-              <h1 className="mt-2 text-[18px] font-semibold tracking-tight text-ink">
-                Access pending — IdP group membership required
-              </h1>
-            </div>
-
-            <div className="space-y-4 p-6">
-              <div className="rounded-lg border border-line bg-paper px-3.5 py-2.5">
-                <span className="block text-[10.5px] font-semibold tracking-wider text-muted uppercase">
-                  Verified Corporate Email
-                </span>
-                <code
-                  data-testid="iap-pending-email"
-                  className="mt-0.5 block font-mono-tabular text-[13px] font-semibold text-ink"
-                >
-                  {whoAmI?.email ?? 'Unknown identity'}
-                </code>
-              </div>
-
-              <p className="text-xs leading-relaxed text-mid">
-                Your identity was verified by Google Cloud IAP, but access is controlled by
-                enterprise IdP group mappings. Ask your administrator to add your corporate account
-                to an authorized group under <strong className="font-semibold text-ink">Access</strong>.
-              </p>
-
-              <button
-                type="button"
-                id="btn-recheck-access"
-                data-testid="btn-recheck-access"
-                onClick={() => void loadBootContext(true)}
-                className="ledger-btn-primary w-full justify-center py-2.5 text-[13px] font-semibold"
-              >
-                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
-                Re-check access
-              </button>
-            </div>
+        ) : bootError && !capabilities ? (
+          <div className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center bg-canvas px-6 py-10">
+            <ErrorBanner message={bootError} onRetry={() => void loadBootContext(true)} />
           </div>
-        </div>
-      ) : showDeviceApproval && deviceApprovalIntent ? (
-        <DeviceApprovalCard
-          initialEnrollmentId={deviceApprovalIntent.enrollmentId}
-          initialUserCode={deviceApprovalIntent.userCode}
-          userEmail={whoAmI?.user?.email ?? whoAmI?.email ?? ''}
-          userDisplayName={whoAmI?.user?.displayName ?? null}
-          deploymentProfile={capabilities?.deploymentProfile ?? 'enterprise'}
-          onDone={handleCompleteDeviceApproval}
-        />
-      ) : showOnboardingWizard ? (
-        <Suspense
-          fallback={
-            <div className="mx-auto flex min-h-screen max-w-[1360px] flex-col justify-center bg-card px-6 py-10">
-              <LoadingLedger rows={4} />
-            </div>
-          }
-        >
-          <OnboardingWizardPage
-            adminEmail={whoAmI?.user?.email ?? whoAmI?.email}
-            onSkip={handleOnboardingSkip}
-            onCompleted={handleOnboardingCompleted}
-          />
-        </Suspense>
-      ) : (
-        <div className="flex min-h-screen flex-col bg-paper/45 text-ink md:flex-row">
-          <Sidebar
-            mode={effectiveMode}
-            activeSection={activeSection}
-            pendingTopupsCount={pendingTopupsCount}
-            health={health}
-            capabilities={capabilities}
-            whoAmI={whoAmI}
-            onboardingCompleted={onboardingCompleted}
-            canAccessOpsConsole={canAccessOpsConsole}
-            signingOut={signingOut}
-            onSelectSection={handleSelectSection}
-            onSwitchMode={(nextMode) => {
-              if (nextMode === 'admin' && !canAccessOpsConsole) return;
-              setMode(nextMode);
-            }}
-            onOpenSearch={() => setSearchOpen(true)}
-            onOpenOnboarding={handleOpenOnboarding}
-            onSignOut={() => void handleSignOut()}
-          />
-
-          <div className="flex min-w-0 flex-1 flex-col">
-            <main className="mx-auto w-full max-w-[1400px] flex-1 px-4 py-6 sm:px-8">
-              <WorkspaceErrorBoundary>
-                {effectiveMode === 'portal' ? (
-                  <Suspense fallback={<LoadingLedger rows={5} />}>
-                    <DeveloperPortalPage
-                      capabilities={capabilities}
-                      initialWhoAmI={whoAmI}
-                      onEnrolled={() => loadBootContext(false)}
-                    />
-                  </Suspense>
-                ) : activeSection === 'dashboard' ? (
-                  <DashboardPage
-                    capabilities={capabilities}
-                    approverEmail={whoAmI?.user?.email}
-                    userRole={userRole}
-                    userTeamId={userTeamId}
-                    isOrgAdmin={isOrgAdmin}
-                    onboardingCompleted={onboardingCompleted}
-                    initialScope={dashboardScope}
-                    onScopeChange={setDashboardScope}
-                    range={sharedRange}
-                    onRangeChange={setSharedRange}
-                    month={sharedMonth}
-                    onMonthChange={setSharedMonth}
-                    telemetrySource={sharedSource}
-                    onTelemetrySourceChange={setSharedSource}
-                    onNavigate={handleDashboardNavigate}
-                    onOpenOnboarding={handleOpenOnboarding}
-                    onPendingTopupsChange={setPendingTopupsCount}
-                  />
-                ) : activeSection === 'budgets' ? (
-                  <BudgetsWorkspace
-                    initialTab={budgetsTab}
-                    onTabChange={setBudgetsTab}
-                    initialStatusFilter={budgetsStatusFilter}
-                    userRole={userRole}
-                    userTeamId={userTeamId}
-                    operatorEmail={whoAmI?.user?.email}
-                    pendingTopupsCount={pendingTopupsCount}
-                    onPendingCountChange={setPendingTopupsCount}
-                    onInspectUsage={handleInspectScopeUsage}
-                  />
-                ) : activeSection === 'gateway' ? (
-                  <GatewayWorkspace
-                    initialTab={gatewayTab}
-                    onTabChange={setGatewayTab}
-                    capabilities={capabilities}
-                    userRole={userRole}
-                    isOrgAdmin={isOrgAdmin}
-                    onboardingCompleted={onboardingCompleted}
-                    operatorEmail={whoAmI?.user?.email}
-                    canViewOps={canViewOps}
-                    canUseConsole={showSimulator}
-                    onJumpToApprovals={() => {
-                      setBudgetsTab('approvals');
-                      setActiveSection('budgets');
-                    }}
-                    onJumpToAuditErrors={() => {
-                      setAccessTab('audit');
-                      setAuditInitialPlane('finops');
-                      setAuditInitialStatusClass('errors');
-                      setActiveSection('access');
-                    }}
-                    onJumpToActiveKeys={() => {
-                      setAccessTab('keys');
-                      setActiveSection('access');
-                    }}
-                    onOpenOnboarding={handleOpenOnboarding}
-                    onResetOnboarding={handleResetOnboarding}
-                    onRefreshCapabilities={() => void loadBootContext(false)}
-                  />
-                ) : (
-                  <div
-                    onClickCapture={(e) => {
-                      const btn = (e.target as HTMLElement | null)?.closest?.(
-                        '#access-tab-identity, #access-tab-keys, #access-tab-audit',
-                      );
-                      if (!btn) return;
-                      if (btn.id === 'access-tab-identity') setAccessTab('identity');
-                      else if (btn.id === 'access-tab-keys') setAccessTab('keys');
-                      else if (btn.id === 'access-tab-audit') setAccessTab('audit');
-                    }}
-                  >
-                    <AccessWorkspace
-                      initialTab={accessTab}
-                      initialAuditPlane={auditInitialPlane}
-                      initialAuditStatusClass={auditInitialStatusClass}
-                      capabilities={capabilities}
-                      userRole={userRole}
-                      canViewIdentity={canViewIdentity}
-                      onOpenPeople={() => {
-                        setBudgetsTab('people');
-                        setActiveSection('budgets');
-                      }}
-                    />
-                  </div>
-                )}
-              </WorkspaceErrorBoundary>
-            </main>
-          </div>
-
-          <CommandSearchModal
-            open={searchOpen}
-            onClose={() => setSearchOpen(false)}
-            onSelectScope={handleInspectScopeUsage}
-            onJumpSection={handleSelectSection}
-          />
-        </div>
-      )}
-      {iapSessionExpired ? (
-        <div
-          data-testid="iap-session-expired-modal"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="iap-expired-title"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/30 px-4 backdrop-blur-[1px]"
-        >
-          <div className="ledger-surface w-full max-w-md space-y-4 p-6">
-            <div className="flex items-start gap-3">
-              <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-accent-border bg-accent-subtle text-plot">
+        ) : requiresAuthGate && capabilities ? (
+          <AuthGatePage capabilities={capabilities} onAuthenticated={handleAuthenticated} />
+        ) : requiresGcpIapAuth ? (
+          <div
+            data-testid="gcp-identity-required"
+            className="flex min-h-screen items-center justify-center bg-canvas px-5 py-10"
+          >
+            <div className="ledger-surface max-w-md space-y-4 p-6 text-center">
+              <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-accent-border bg-accent-subtle text-plot">
                 <Lock className="h-4 w-4" strokeWidth={1.75} />
               </span>
-              <div className="min-w-0">
-                <h2
-                  id="iap-expired-title"
-                  className="text-[15px] font-semibold text-ink"
-                >
-                  Your Google Cloud session expired
-                </h2>
-                <p className="mt-1 text-xs leading-relaxed text-mid">
-                  Your Identity-Aware Proxy (IAP) sign-in timed out. Sign in again to refresh your
-                  session and continue where you left off.
+              <div>
+                <h1 className="text-base font-semibold text-ink">
+                  Google Cloud Identity Sign-In Required
+                </h1>
+                <p className="mt-1.5 text-xs leading-relaxed text-mid">
+                  This deployment enforces{' '}
+                  <code className="font-mono-tabular">AUTH_MODE=gcp_identity</code>. Open this portal
+                  through Cloud Run IAP or supply a verified OIDC Bearer token.
                 </p>
               </div>
-            </div>
-            <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
               <button
                 type="button"
-                id="btn-iap-signin-again"
-                data-testid="btn-iap-signin-again"
-                onClick={() => window.location.reload()}
-                className="ledger-btn-primary"
+                onClick={() => void loadBootContext(true)}
+                className="ledger-btn-primary w-full justify-center"
               >
                 <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
-                Sign in again
+                Retry session check
               </button>
             </div>
           </div>
-        </div>
-      ) : null}
-    </ToastProvider>
+        ) : isIapAccessPending ? (
+          <div
+            data-testid="iap-access-pending"
+            className="flex min-h-screen items-center justify-center bg-canvas px-5 py-10"
+          >
+            <div className="ledger-surface w-full max-w-[480px] overflow-hidden">
+              <div className="border-b border-line bg-paper px-6 py-4">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-mono-tabular text-[10.5px] font-semibold tracking-[0.06em] text-status-alert uppercase">
+                    <ShieldAlert className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    Group Authorization Required
+                  </span>
+                  <StatusTag
+                    label={formatIdpProviderLabel(
+                      capabilities?.activeIdpProvider ?? 'gcp_cloud_identity',
+                    )}
+                    tone="cobalt"
+                  />
+                </div>
+                <h1 className="mt-2 text-[18px] font-semibold tracking-tight text-ink">
+                  Access pending — IdP group membership required
+                </h1>
+              </div>
+
+              <div className="space-y-4 p-6">
+                <div className="rounded-lg border border-line bg-paper px-3.5 py-2.5">
+                  <span className="block text-[10.5px] font-semibold tracking-wider text-muted uppercase">
+                    Verified Corporate Email
+                  </span>
+                  <code
+                    data-testid="iap-pending-email"
+                    className="mt-0.5 block font-mono-tabular text-[13px] font-semibold text-ink"
+                  >
+                    {whoAmI?.email ?? 'Unknown identity'}
+                  </code>
+                </div>
+
+                <p className="text-xs leading-relaxed text-mid">
+                  Your identity was verified by Google Cloud IAP, but access is controlled by
+                  enterprise IdP group mappings. Ask your administrator to add your corporate account
+                  to an authorized group under <strong className="font-semibold text-ink">Access</strong>.
+                </p>
+
+                <button
+                  type="button"
+                  id="btn-recheck-access"
+                  data-testid="btn-recheck-access"
+                  onClick={() => void loadBootContext(true)}
+                  className="ledger-btn-primary w-full justify-center py-2.5 text-[13px] font-semibold"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  Re-check access
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : showDeviceApproval && deviceApprovalIntent ? (
+          <DeviceApprovalCard
+            initialEnrollmentId={deviceApprovalIntent.enrollmentId}
+            initialUserCode={deviceApprovalIntent.userCode}
+            userEmail={whoAmI?.user?.email ?? whoAmI?.email ?? ''}
+            userDisplayName={whoAmI?.user?.displayName ?? null}
+            deploymentProfile={capabilities?.deploymentProfile ?? 'enterprise'}
+            onDone={handleCompleteDeviceApproval}
+          />
+        ) : showOnboardingWizard ? (
+          <Suspense
+            fallback={
+              <div className="mx-auto flex min-h-screen max-w-[1360px] flex-col justify-center bg-canvas px-6 py-10">
+                <LoadingLedger rows={4} />
+              </div>
+            }
+          >
+            <OnboardingWizardPage
+              adminEmail={whoAmI?.user?.email ?? whoAmI?.email}
+              onSkip={handleOnboardingSkip}
+              onCompleted={handleOnboardingCompleted}
+            />
+          </Suspense>
+        ) : (
+          <div className="flex min-h-screen bg-canvas text-ink">
+            <Sidebar
+              mode={effectiveMode}
+              activeSection={activeSection}
+              budgetsTab={budgetsTab}
+              gatewayTab={gatewayTab}
+              accessTab={accessTab}
+              pendingTopupsCount={pendingTopupsCount}
+              capabilities={capabilities}
+              whoAmI={whoAmI}
+              orgQuota={orgQuota}
+              onboardingCompleted={onboardingCompleted}
+              canAccessOpsConsole={canAccessOpsConsole}
+              canViewOps={canViewOps}
+              canUseConsole={showSimulator}
+              canViewHealth={canViewHealth}
+              canViewIdentity={canViewIdentity}
+              canViewKeys={canViewKeys}
+              mobileOpen={mobileSidebarOpen}
+              onCloseMobile={() => setMobileSidebarOpen(false)}
+              onSelectSection={handleSelectSection}
+              onSelectBudgetsTab={handleSelectBudgetsTab}
+              onSelectGatewayTab={handleSelectGatewayTab}
+              onSelectAccessTab={handleSelectAccessTab}
+              onSwitchMode={(nextMode) => {
+                if (nextMode === 'admin' && !canAccessOpsConsole) return;
+                setMode(nextMode);
+              }}
+              onOpenOnboarding={handleOpenOnboarding}
+            />
+
+            <div className="flex min-w-0 flex-1 flex-col">
+              <TopNavbar
+                mode={effectiveMode}
+                activeSection={activeSection}
+                pendingTopupsCount={pendingTopupsCount}
+                health={health}
+                capabilities={capabilities}
+                whoAmI={whoAmI}
+                onboardingCompleted={onboardingCompleted}
+                canAccessOpsConsole={canAccessOpsConsole}
+                canViewHealth={canViewHealth}
+                signingOut={signingOut}
+                onOpenMobileMenu={() => setMobileSidebarOpen(true)}
+                onOpenSearch={() => setSearchOpen(true)}
+                onOpenActivity={() => setActivityOpen(true)}
+                onReviewApprovals={() => handleSelectBudgetsTab('approvals')}
+                onOpenSystemHealth={() => handleSelectGatewayTab('health')}
+                onOpenOnboarding={handleOpenOnboarding}
+                onSwitchMode={(nextMode) => {
+                  if (nextMode === 'admin' && !canAccessOpsConsole) return;
+                  setMode(nextMode);
+                }}
+                onBrandClick={handleBrandClick}
+                onSignOut={() => void handleSignOut()}
+              />
+
+              <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-7">
+                <WorkspaceErrorBoundary>
+                  {effectiveMode === 'portal' ? (
+                    <Suspense fallback={<LoadingLedger rows={5} />}>
+                      <DeveloperPortalPage
+                        capabilities={capabilities}
+                        initialWhoAmI={whoAmI}
+                        onEnrolled={() => loadBootContext(false)}
+                      />
+                    </Suspense>
+                  ) : activeSection === 'dashboard' ? (
+                    <DashboardPage
+                      capabilities={capabilities}
+                      approverEmail={whoAmI?.user?.email}
+                      userRole={userRole}
+                      userTeamId={userTeamId}
+                      isOrgAdmin={isOrgAdmin}
+                      onboardingCompleted={onboardingCompleted}
+                      initialScope={dashboardScope}
+                      onScopeChange={setDashboardScope}
+                      range={sharedRange}
+                      onRangeChange={setSharedRange}
+                      month={sharedMonth}
+                      onMonthChange={setSharedMonth}
+                      telemetrySource={sharedSource}
+                      onTelemetrySourceChange={setSharedSource}
+                      onNavigate={handleDashboardNavigate}
+                      onOpenOnboarding={handleOpenOnboarding}
+                      onPendingTopupsChange={setPendingTopupsCount}
+                    />
+                  ) : activeSection === 'budgets' ? (
+                    <BudgetsWorkspace
+                      initialTab={budgetsTab}
+                      onTabChange={setBudgetsTab}
+                      initialStatusFilter={budgetsStatusFilter}
+                      userRole={userRole}
+                      userTeamId={userTeamId}
+                      operatorEmail={whoAmI?.user?.email}
+                      pendingTopupsCount={pendingTopupsCount}
+                      onPendingCountChange={setPendingTopupsCount}
+                      onInspectUsage={handleInspectScopeUsage}
+                    />
+                  ) : activeSection === 'gateway' ? (
+                    <GatewayWorkspace
+                      initialTab={gatewayTab}
+                      onTabChange={setGatewayTab}
+                      capabilities={capabilities}
+                      userRole={userRole}
+                      isOrgAdmin={isOrgAdmin}
+                      onboardingCompleted={onboardingCompleted}
+                      operatorEmail={whoAmI?.user?.email}
+                      canViewOps={canViewOps}
+                      canUseConsole={showSimulator}
+                      onJumpToApprovals={() => {
+                        setBudgetsTab('approvals');
+                        setActiveSection('budgets');
+                      }}
+                      onJumpToAuditErrors={() => {
+                        setAccessTab('audit');
+                        setAuditInitialPlane('finops');
+                        setAuditInitialStatusClass('errors');
+                        setActiveSection('access');
+                      }}
+                      onJumpToActiveKeys={() => {
+                        setAccessTab('keys');
+                        setActiveSection('access');
+                      }}
+                      onOpenOnboarding={handleOpenOnboarding}
+                      onResetOnboarding={handleResetOnboarding}
+                      onRefreshCapabilities={() => void loadBootContext(false)}
+                    />
+                  ) : (
+                    <div
+                      onClickCapture={(e) => {
+                        const btn = (e.target as HTMLElement | null)?.closest?.(
+                          '#access-tab-identity, #access-tab-keys, #access-tab-audit',
+                        );
+                        if (!btn) return;
+                        if (btn.id === 'access-tab-identity') setAccessTab('identity');
+                        else if (btn.id === 'access-tab-keys') setAccessTab('keys');
+                        else if (btn.id === 'access-tab-audit') setAccessTab('audit');
+                      }}
+                    >
+                      <AccessWorkspace
+                        initialTab={accessTab}
+                        initialAuditPlane={auditInitialPlane}
+                        initialAuditStatusClass={auditInitialStatusClass}
+                        capabilities={capabilities}
+                        userRole={userRole}
+                        canViewIdentity={canViewIdentity}
+                        onOpenPeople={() => {
+                          setBudgetsTab('people');
+                          setActiveSection('budgets');
+                        }}
+                      />
+                    </div>
+                  )}
+                </WorkspaceErrorBoundary>
+              </main>
+
+              {/* Preline Admin Subtle Bottom Footer Bar */}
+              <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line bg-card/60 px-4 py-3 text-xs text-muted sm:px-6 lg:px-7">
+                <span>Antigravity Enterprise Budget Gateway · PAYG Governance</span>
+                <div className="flex items-center gap-3">
+                  {effectiveMode === 'admin' && canViewHealth ? (
+                    <button
+                      type="button"
+                      onClick={() => handleSelectGatewayTab('health')}
+                      className="rounded transition-colors hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                    >
+                      System Health
+                    </button>
+                  ) : null}
+                  {effectiveMode === 'admin' ? (
+                    <button
+                      type="button"
+                      onClick={() => setSearchOpen(true)}
+                      aria-label="Open command search palette"
+                      title="Open command search (⌘K)"
+                      className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-mid transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                    >
+                      <Command className="size-3" strokeWidth={1.8} aria-hidden="true" />
+                      <span>K</span>
+                    </button>
+                  ) : null}
+                </div>
+              </footer>
+            </div>
+
+            <CommandSearchModal
+              open={searchOpen}
+              onClose={() => setSearchOpen(false)}
+              onSelectScope={handleInspectScopeUsage}
+              onJumpSection={handleSelectSection}
+              onSelectModel={() => handleSelectGatewayTab('models')}
+            />
+
+            <ActivityDrawer
+              open={activityOpen}
+              onClose={() => setActivityOpen(false)}
+              canViewAdminAudit={canViewAdminAudit}
+              onOpenFullAudit={handleOpenFullAudit}
+            />
+          </div>
+        )}
+        {iapSessionExpired ? (
+          <div
+            data-testid="iap-session-expired-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="iap-expired-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-ink/30 px-4 backdrop-blur-[2px] dark:bg-black/60"
+          >
+            <div className="ledger-surface w-full max-w-md space-y-4 p-6">
+              <div className="flex items-start gap-3">
+                <span className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-accent-border bg-accent-subtle text-plot">
+                  <Lock className="h-4 w-4" strokeWidth={1.75} />
+                </span>
+                <div className="min-w-0">
+                  <h2
+                    id="iap-expired-title"
+                    className="text-[15px] font-semibold text-ink"
+                  >
+                    Your Google Cloud session expired
+                  </h2>
+                  <p className="mt-1 text-xs leading-relaxed text-mid">
+                    Your Identity-Aware Proxy (IAP) sign-in timed out. Sign in again to refresh your
+                    session and continue where you left off.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+                <button
+                  type="button"
+                  id="btn-iap-signin-again"
+                  data-testid="btn-iap-signin-again"
+                  onClick={() => window.location.reload()}
+                  className="ledger-btn-primary"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  Sign in again
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </ToastProvider>
+    </ThemeProvider>
   );
 }
 

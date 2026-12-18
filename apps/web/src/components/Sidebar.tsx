@@ -1,162 +1,205 @@
 import { useEffect, useRef, useState } from 'react';
 import type { OpsCapabilities, PortalWhoAmIResponse } from '@agy/shared';
 import {
+  ArrowRight,
+  Building2,
+  Check,
+  ChevronDown,
+  ChevronsUpDown,
   Cpu,
   LayoutDashboard,
-  LogOut,
-  Menu,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Search,
   ShieldCheck,
   Sparkles,
   User,
   Wallet,
   X,
 } from 'lucide-react';
-import type { HealthResponse } from '../api/client';
-import { AntigravityLogo } from './icons/BrandIcons';
+import type { AccessTab } from '../pages/AccessWorkspace';
+import type { BudgetsTab } from '../pages/BudgetsWorkspace';
+import type { GatewayTab } from '../pages/GatewayWorkspace';
 import { cn } from '../utils/cn';
-import {
-  formatAuthModeLabel,
-  formatIdpProviderLabel,
-  formatRoleLabel,
-} from '../utils/format';
+import { formatCurrency, formatPercent, formatSpendPrecise } from '../utils/format';
+import { AntigravityLogo } from './icons/BrandIcons';
+import { QuotaDonutRing } from './preline/PrelinePrimitives';
 
 export type PrimarySection = 'dashboard' | 'budgets' | 'gateway' | 'access';
 export type AppMode = 'admin' | 'portal';
 
-const SIDEBAR_STORAGE_KEY = 'agy.sidebar.collapsed';
+export interface OrgQuotaSummary {
+  spendUsd: number;
+  limitUsd: number;
+  utilizationPct: number;
+  orgName: string;
+  monthlyUncapped?: boolean;
+}
 
-interface SidebarProps {
+type AccordionGroup = 'budgets' | 'gateway' | 'access';
+
+export interface SidebarProps {
   mode: AppMode;
   activeSection: PrimarySection;
+  budgetsTab: BudgetsTab;
+  gatewayTab: GatewayTab;
+  accessTab: AccessTab;
   pendingTopupsCount: number;
-  health: HealthResponse | null;
   capabilities?: OpsCapabilities | null;
   whoAmI?: PortalWhoAmIResponse | null;
+  orgQuota?: OrgQuotaSummary | null;
   onboardingCompleted?: boolean;
   canAccessOpsConsole?: boolean;
-  signingOut?: boolean;
+  canViewOps?: boolean;
+  canUseConsole?: boolean;
+  canViewHealth?: boolean;
+  canViewIdentity?: boolean;
+  canViewKeys?: boolean;
+  mobileOpen: boolean;
+  onCloseMobile: () => void;
   onSelectSection: (section: PrimarySection) => void;
+  onSelectBudgetsTab: (tab: BudgetsTab) => void;
+  onSelectGatewayTab: (tab: GatewayTab) => void;
+  onSelectAccessTab: (tab: AccessTab) => void;
   onSwitchMode: (mode: AppMode) => void;
-  onOpenSearch: () => void;
   onOpenOnboarding?: () => void;
-  onSignOut?: () => void;
 }
 
-function getInitials(nameOrEmail?: string | null): string {
-  if (!nameOrEmail) return 'AG';
-  const clean = nameOrEmail.split('@')[0].replace(/[._-]+/g, ' ').trim();
-  const parts = clean.split(/\s+/).filter(Boolean);
-  if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
-  return clean.slice(0, 2).toUpperCase() || 'AG';
-}
-
+/**
+ * Preline Admin 260px fixed left sidebar (`lg+`) with off-canvas slide-over drawer (`< lg`),
+ * expandable navigation accordions, Preline `APPS` blue-tile section, Analytics monthly
+ * budget quota donut ring card, and pinned bottom workspace switcher.
+ */
 export function Sidebar({
   mode,
   activeSection,
+  budgetsTab,
+  gatewayTab,
+  accessTab,
   pendingTopupsCount,
-  health,
   capabilities,
   whoAmI,
+  orgQuota = null,
   onboardingCompleted = true,
   canAccessOpsConsole = true,
-  signingOut = false,
+  canViewOps = true,
+  canUseConsole = true,
+  canViewHealth = true,
+  canViewIdentity = true,
+  canViewKeys = true,
+  mobileOpen,
+  onCloseMobile,
   onSelectSection,
+  onSelectBudgetsTab,
+  onSelectGatewayTab,
+  onSelectAccessTab,
   onSwitchMode,
-  onOpenSearch,
   onOpenOnboarding,
-  onSignOut,
 }: SidebarProps) {
-  const [collapsed, setCollapsed] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1';
-    } catch {
-      return false;
-    }
-  });
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const [accountOpen, setAccountOpen] = useState(false);
-  const accountRef = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState<Record<AccordionGroup, boolean>>(() => ({
+    budgets: activeSection === 'budgets',
+    gateway: activeSection === 'gateway',
+    access: activeSection === 'access',
+  }));
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const desktopSwitcherRef = useRef<HTMLDivElement>(null);
+  const mobileSwitcherRef = useRef<HTMLDivElement>(null);
 
+  // Auto-open the active section's accordion when navigating via URL, Command Palette, or drill-downs.
   useEffect(() => {
-    try {
-      window.localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? '1' : '0');
-    } catch {
-      // Ignore storage failures in restricted browsers
+    if (activeSection === 'budgets' || activeSection === 'gateway' || activeSection === 'access') {
+      setExpanded((prev) => (prev[activeSection] ? prev : { ...prev, [activeSection]: true }));
     }
-  }, [collapsed]);
+  }, [activeSection]);
 
+  // Close mobile drawer on Escape
   useEffect(() => {
-    if (!accountOpen) return;
-    const handleClick = (e: MouseEvent) => {
-      if (accountRef.current && !accountRef.current.contains(e.target as Node)) {
-        setAccountOpen(false);
+    if (!mobileOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseMobile();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileOpen, onCloseMobile]);
+
+  // Close workspace switcher popover on outside click / Escape
+  useEffect(() => {
+    if (!switcherOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      const inDesktop = desktopSwitcherRef.current?.contains(target) ?? false;
+      const inMobile = mobileSwitcherRef.current?.contains(target) ?? false;
+      if (!inDesktop && !inMobile) {
+        setSwitcherOpen(false);
       }
     };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setAccountOpen(false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSwitcherOpen(false);
     };
-    document.addEventListener('mousedown', handleClick);
-    document.addEventListener('keydown', handleKey);
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown);
     return () => {
-      document.removeEventListener('mousedown', handleClick);
-      document.removeEventListener('keydown', handleKey);
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
     };
-  }, [accountOpen]);
+  }, [switcherOpen]);
 
   const userRole = whoAmI?.user?.role ?? null;
-  const isAdminRole =
-    !whoAmI?.authenticated || userRole === 'org_admin' || userRole === 'bu_admin';
-  const showSetupShortcut =
+  const canOpenWizard =
     Boolean(onOpenOnboarding) &&
-    !onboardingCompleted &&
     (userRole === 'org_admin' || capabilities?.authMode === 'dev_open');
+  const hasAccessAccordion = canViewIdentity || canViewKeys;
 
-  const navItems: Array<{
-    id: PrimarySection;
-    label: string;
-    icon: typeof LayoutDashboard;
-    count?: number;
-  }> = [
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  const budgetsItems: Array<{ id: BudgetsTab; label: string; count?: number }> = [
+    { id: 'structure', label: 'Org & BU Structure' },
+    { id: 'people', label: 'People Directory' },
     {
-      id: 'budgets',
-      label: 'Budgets',
-      icon: Wallet,
+      id: 'approvals',
+      label: 'Approvals',
       count: pendingTopupsCount > 0 ? pendingTopupsCount : undefined,
     },
-    { id: 'gateway', label: 'Gateway', icon: Cpu },
-    { id: 'access', label: isAdminRole ? 'Access' : 'Audit', icon: ShieldCheck },
   ];
 
-  const identityName =
-    whoAmI?.user?.displayName ?? whoAmI?.user?.email ?? whoAmI?.email ?? 'Operator';
-  const identityEmail = whoAmI?.user?.email ?? whoAmI?.email ?? '';
-  const roleLabel = whoAmI?.user ? formatRoleLabel(whoAmI.user.role) : 'Operator';
+  const gatewayItems: Array<{ id: GatewayTab; label: string }> = [
+    { id: 'models', label: 'Models & Vault' },
+    ...(canUseConsole ? [{ id: 'console' as const, label: 'Test Console' }] : []),
+    ...(canViewHealth ? [{ id: 'health' as const, label: 'System Health' }] : []),
+    ...(canViewOps ? [{ id: 'ops' as const, label: 'Guardrails & Settings' }] : []),
+  ];
 
-  const authPostureLabel = capabilities?.mtlsEnabled
-    ? capabilities.allowPhase1StaticKeys
-      ? 'mTLS + Pilot Keys'
-      : 'mTLS Hardened'
-    : capabilities?.allowPhase1StaticKeys === false
-      ? 'Phase 1 Closed'
-      : 'Pilot Keys Open';
+  const accessItems: Array<{ id: AccessTab; label: string }> = [
+    ...(canViewIdentity ? [{ id: 'identity' as const, label: 'Identity & SSO' }] : []),
+    ...(canViewKeys ? [{ id: 'keys' as const, label: 'Devices & Keys' }] : []),
+    { id: 'audit', label: 'Audit & Traces' },
+  ];
 
-  function renderNavBody(isCompact: boolean, closeMobile?: () => void) {
+  const quotaTone: 'primary' | 'alert' | 'blocked' =
+    !orgQuota || orgQuota.monthlyUncapped
+      ? 'primary'
+      : orgQuota.utilizationPct >= 100
+        ? 'blocked'
+        : orgQuota.utilizationPct >= 80
+          ? 'alert'
+          : 'primary';
+
+  const orgDisplayName = orgQuota?.orgName?.trim() || 'Enterprise AI Platform';
+
+  function handleGroupTrigger(group: AccordionGroup) {
+    if (activeSection === group && mode === 'admin') {
+      setExpanded((prev) => ({ ...prev, [group]: !prev[group] }));
+    } else {
+      onSelectSection(group);
+      setExpanded((prev) => ({ ...prev, [group]: true }));
+    }
+  }
+
+  function renderSidebarInner(isMobile: boolean) {
+    const closeIfMobile = isMobile ? onCloseMobile : undefined;
+
     return (
-      <div className="flex h-full flex-col">
-        {/* Brand Header */}
-        <div
-          className={cn(
-            'flex h-16 shrink-0 items-center border-b border-line',
-            isCompact ? 'justify-center px-2' : 'justify-between px-4',
-          )}
-        >
+      <div className="flex h-full flex-col bg-card">
+        {/* Top Brand Header (59px, aligned with TopNavbar) */}
+        <div className="flex h-[59px] shrink-0 items-center justify-between border-b border-line px-5">
           <button
             type="button"
-            id="brand-home-btn"
+            id={isMobile ? undefined : 'brand-home-btn'}
             onClick={() => {
               if (canAccessOpsConsole) {
                 onSwitchMode('admin');
@@ -164,430 +207,527 @@ export function Sidebar({
               } else {
                 onSwitchMode('portal');
               }
-              closeMobile?.();
+              closeIfMobile?.();
             }}
-            title="Antigravity FinOps"
-            className="flex min-w-0 items-center gap-2 text-[16px] leading-none font-semibold tracking-[-0.3px] text-ink"
+            className="flex min-w-0 items-center gap-2.5 text-[15.5px] font-semibold tracking-[-0.02em] text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 rounded-md"
           >
             <AntigravityLogo size={22} className="shrink-0" />
-            {!isCompact ? (
-              <span className="truncate">
-                Antigravity <span className="font-medium text-mid">FinOps</span>
-              </span>
-            ) : null}
+            <span className="truncate">
+              Antigravity <span className="font-medium text-muted">FinOps</span>
+            </span>
           </button>
 
-          {!closeMobile && !isCompact ? (
+          {isMobile ? (
             <button
               type="button"
-              onClick={() => setCollapsed(true)}
-              title="Collapse sidebar"
-              aria-label="Collapse sidebar"
-              className="grid size-7 shrink-0 place-items-center rounded-md text-muted transition-colors hover:bg-well hover:text-ink"
+              onClick={onCloseMobile}
+              aria-label="Close navigation menu"
+              className="grid size-8 shrink-0 place-items-center rounded-lg text-mid transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
             >
-              <PanelLeftClose className="size-4" strokeWidth={1.75} />
+              <X className="size-4" strokeWidth={1.8} aria-hidden="true" />
             </button>
           ) : null}
         </div>
 
-        {/* Quick Search Trigger */}
-        {mode === 'admin' ? (
-          <div className={cn('px-3 pt-3', isCompact && 'px-2')}>
-            <button
-              type="button"
-              id={closeMobile ? undefined : 'btn-global-search'}
-              data-testid={closeMobile ? undefined : 'btn-global-search'}
-              onClick={() => {
-                closeMobile?.();
-                onOpenSearch();
-              }}
-              title="Search users, teams, business units, or models (⌘K)"
-              className={cn(
-                'flex h-9 w-full items-center rounded-lg border border-line bg-paper/70 text-mid transition-colors hover:border-line hover:bg-well/70 hover:text-ink',
-                isCompact ? 'justify-center px-0' : 'gap-2 px-2.5',
-              )}
-            >
-              <Search className="size-3.5 shrink-0" strokeWidth={1.75} />
-              {!isCompact ? (
-                <>
-                  <span className="flex-1 text-left text-[12.5px] text-muted">Search…</span>
-                  <kbd className="rounded border border-line bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted">
-                    ⌘K
-                  </kbd>
-                </>
-              ) : null}
-            </button>
-          </div>
-        ) : null}
-
-        {/* Primary Navigation Links */}
+        {/* Scrollable Primary Nav + APPS Section */}
         <nav
           aria-label={mode === 'admin' ? 'Primary navigation' : 'Developer portal navigation'}
-          className={cn('flex-1 space-y-1 overflow-y-auto px-3 py-3', isCompact && 'px-2')}
+          className="flex-1 overflow-y-auto px-3 py-4"
         >
           {mode === 'admin' ? (
-            navItems.map((item) => {
-              const Icon = item.icon;
-              const isActive = activeSection === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  id={closeMobile ? undefined : `nav-${item.id}`}
-                  data-testid={closeMobile ? undefined : `nav-${item.id}`}
-                  onClick={() => {
-                    onSelectSection(item.id);
-                    closeMobile?.();
-                  }}
-                  title={isCompact ? item.label : undefined}
+            <div className="space-y-1">
+              {/* Dashboard (Direct Link) */}
+              <button
+                type="button"
+                id={isMobile ? undefined : 'nav-dashboard'}
+                data-testid={isMobile ? undefined : 'nav-dashboard'}
+                onClick={() => {
+                  onSelectSection('dashboard');
+                  closeIfMobile?.();
+                }}
+                className={cn(
+                  'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                  activeSection === 'dashboard'
+                    ? 'bg-well text-ink'
+                    : 'text-mid hover:bg-well/60 hover:text-ink',
+                )}
+              >
+                <LayoutDashboard
                   className={cn(
-                    'relative flex h-9 w-full items-center rounded-lg text-[13.5px] font-medium transition-colors',
-                    isCompact ? 'justify-center px-0' : 'gap-2.5 px-2.5',
-                    isActive
+                    'size-4 shrink-0',
+                    activeSection === 'dashboard' ? 'text-ink' : 'text-muted',
+                  )}
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
+                <span className="flex-1 truncate text-left">Dashboard</span>
+              </button>
+
+              {/* Budgets Accordion */}
+              <div>
+                <button
+                  type="button"
+                  id={isMobile ? undefined : 'nav-budgets'}
+                  data-testid={isMobile ? undefined : 'nav-budgets'}
+                  aria-expanded={expanded.budgets}
+                  onClick={() => handleGroupTrigger('budgets')}
+                  className={cn(
+                    'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                    activeSection === 'budgets'
                       ? 'bg-well text-ink'
-                      : 'text-mid hover:bg-well/55 hover:text-ink',
+                      : 'text-mid hover:bg-well/60 hover:text-ink',
                   )}
                 >
-                  <Icon
-                    className={cn('size-4 shrink-0', isActive ? 'text-ink' : 'text-muted')}
+                  <Wallet
+                    className={cn(
+                      'size-4 shrink-0',
+                      activeSection === 'budgets' ? 'text-ink' : 'text-muted',
+                    )}
                     strokeWidth={1.75}
+                    aria-hidden="true"
                   />
-                  {!isCompact ? <span className="flex-1 truncate text-left">{item.label}</span> : null}
-                  {item.count !== undefined ? (
+                  <span className="flex-1 truncate text-left">Budgets</span>
+                  {pendingTopupsCount > 0 ? (
                     <span
-                      data-testid={closeMobile ? undefined : 'nav-topups-badge'}
-                      className={cn(
-                        'font-mono-tabular text-[11px] font-semibold',
-                        isCompact
-                          ? 'absolute top-1 right-1 flex size-4 items-center justify-center rounded-full bg-blue-5 text-[9.5px] text-white'
-                          : 'rounded-md bg-blue-1/80 px-1.5 py-0.5 text-blue-5',
-                      )}
+                      data-testid={isMobile ? undefined : 'nav-topups-badge'}
+                      className="preline-badge-count"
                     >
-                      {item.count}
+                      {pendingTopupsCount > 99 ? '99+' : pendingTopupsCount}
                     </span>
                   ) : null}
+                  <ChevronDown
+                    className={cn(
+                      'size-3.5 shrink-0 text-muted transition-transform duration-150',
+                      expanded.budgets && 'rotate-180',
+                    )}
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
                 </button>
-              );
-            })
-          ) : (
-            <div
-              title={isCompact ? 'My Workspace' : undefined}
-              className={cn(
-                'flex h-9 w-full items-center rounded-lg bg-well text-[13.5px] font-medium text-ink',
-                isCompact ? 'justify-center px-0' : 'gap-2.5 px-2.5',
+
+                {expanded.budgets ? (
+                  <div className="mt-1 ml-[19px] space-y-0.5 border-l border-line pl-3">
+                    {budgetsItems.map((child) => {
+                      const isChildActive = activeSection === 'budgets' && budgetsTab === child.id;
+                      return (
+                        <button
+                          key={child.id}
+                          type="button"
+                          onClick={() => {
+                            onSelectBudgetsTab(child.id);
+                            closeIfMobile?.();
+                          }}
+                          className={cn(
+                            'flex h-8 w-full items-center justify-between gap-2 rounded-lg px-2.5 text-[13px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                            isChildActive
+                              ? 'bg-well font-medium text-ink'
+                              : 'text-mid hover:bg-well/55 hover:text-ink',
+                          )}
+                        >
+                          <span className="truncate">{child.label}</span>
+                          {child.count !== undefined ? (
+                            <span className="preline-badge-count">
+                              {child.count > 99 ? '99+' : child.count}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Gateway Accordion */}
+              <div>
+                <button
+                  type="button"
+                  id={isMobile ? undefined : 'nav-gateway'}
+                  data-testid={isMobile ? undefined : 'nav-gateway'}
+                  aria-expanded={expanded.gateway}
+                  onClick={() => handleGroupTrigger('gateway')}
+                  className={cn(
+                    'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                    activeSection === 'gateway'
+                      ? 'bg-well text-ink'
+                      : 'text-mid hover:bg-well/60 hover:text-ink',
+                  )}
+                >
+                  <Cpu
+                    className={cn(
+                      'size-4 shrink-0',
+                      activeSection === 'gateway' ? 'text-ink' : 'text-muted',
+                    )}
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <span className="flex-1 truncate text-left">Gateway</span>
+                  <ChevronDown
+                    className={cn(
+                      'size-3.5 shrink-0 text-muted transition-transform duration-150',
+                      expanded.gateway && 'rotate-180',
+                    )}
+                    strokeWidth={1.8}
+                    aria-hidden="true"
+                  />
+                </button>
+
+                {expanded.gateway ? (
+                  <div className="mt-1 ml-[19px] space-y-0.5 border-l border-line pl-3">
+                    {gatewayItems.map((child) => {
+                      const isChildActive = activeSection === 'gateway' && gatewayTab === child.id;
+                      return (
+                        <button
+                          key={child.id}
+                          type="button"
+                          onClick={() => {
+                            onSelectGatewayTab(child.id);
+                            closeIfMobile?.();
+                          }}
+                          className={cn(
+                            'flex h-8 w-full items-center rounded-lg px-2.5 text-left text-[13px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                            isChildActive
+                              ? 'bg-well font-medium text-ink'
+                              : 'text-mid hover:bg-well/55 hover:text-ink',
+                          )}
+                        >
+                          <span className="truncate">{child.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Access Accordion (or Audit & Traces direct link for non-admin viewers) */}
+              {hasAccessAccordion ? (
+                <div>
+                  <button
+                    type="button"
+                    id={isMobile ? undefined : 'nav-access'}
+                    data-testid={isMobile ? undefined : 'nav-access'}
+                    aria-expanded={expanded.access}
+                    onClick={() => handleGroupTrigger('access')}
+                    className={cn(
+                      'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                      activeSection === 'access'
+                        ? 'bg-well text-ink'
+                        : 'text-mid hover:bg-well/60 hover:text-ink',
+                    )}
+                  >
+                    <ShieldCheck
+                      className={cn(
+                        'size-4 shrink-0',
+                        activeSection === 'access' ? 'text-ink' : 'text-muted',
+                      )}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span className="flex-1 truncate text-left">Access</span>
+                    <ChevronDown
+                      className={cn(
+                        'size-3.5 shrink-0 text-muted transition-transform duration-150',
+                        expanded.access && 'rotate-180',
+                      )}
+                      strokeWidth={1.8}
+                      aria-hidden="true"
+                    />
+                  </button>
+
+                  {expanded.access ? (
+                    <div className="mt-1 ml-[19px] space-y-0.5 border-l border-line pl-3">
+                      {accessItems.map((child) => {
+                        const isChildActive = activeSection === 'access' && accessTab === child.id;
+                        return (
+                          <button
+                            key={child.id}
+                            type="button"
+                            onClick={() => {
+                              onSelectAccessTab(child.id);
+                              closeIfMobile?.();
+                            }}
+                            className={cn(
+                              'flex h-8 w-full items-center rounded-lg px-2.5 text-left text-[13px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                              isChildActive
+                                ? 'bg-well font-medium text-ink'
+                                : 'text-mid hover:bg-well/55 hover:text-ink',
+                            )}
+                          >
+                            <span className="truncate">{child.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  id={isMobile ? undefined : 'nav-access'}
+                  data-testid={isMobile ? undefined : 'nav-access'}
+                  onClick={() => {
+                    onSelectAccessTab('audit');
+                    closeIfMobile?.();
+                  }}
+                  className={cn(
+                    'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                    activeSection === 'access'
+                      ? 'bg-well text-ink'
+                      : 'text-mid hover:bg-well/60 hover:text-ink',
+                  )}
+                >
+                  <ShieldCheck
+                    className={cn(
+                      'size-4 shrink-0',
+                      activeSection === 'access' ? 'text-ink' : 'text-muted',
+                    )}
+                    strokeWidth={1.75}
+                    aria-hidden="true"
+                  />
+                  <span className="flex-1 truncate text-left">Audit &amp; Traces</span>
+                </button>
               )}
-            >
-              <User className="size-4 shrink-0 text-ink" strokeWidth={1.75} />
-              {!isCompact ? <span className="truncate">My Workspace</span> : null}
+            </div>
+          ) : (
+            <div className="space-y-1">
+              <div className="flex h-9 w-full items-center gap-2.5 rounded-lg bg-well px-2.5 text-[13.5px] font-medium text-ink">
+                <User className="size-4 shrink-0 text-ink" strokeWidth={1.75} aria-hidden="true" />
+                <span className="truncate">My Workspace</span>
+              </div>
+              {canAccessOpsConsole ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSwitchMode('admin');
+                    closeIfMobile?.();
+                  }}
+                  className="flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium text-mid transition-colors hover:bg-well/60 hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                >
+                  <LayoutDashboard className="size-4 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
+                  <span className="truncate">Back to Ops Console</span>
+                </button>
+              ) : null}
             </div>
           )}
 
-          {showSetupShortcut ? (
-            <div className="pt-2">
+          {/* Preline APPS Section: PORTAL & SETUP */}
+          <div className="mt-5 border-t border-line pt-4">
+            <p className="px-2.5 pb-2 text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
+              Portal &amp; Setup
+            </p>
+            <div className="space-y-1">
               <button
                 type="button"
-                id={closeMobile ? undefined : 'btn-sidebar-setup-wizard'}
-                data-testid={closeMobile ? undefined : 'btn-sidebar-setup-wizard'}
+                id={isMobile ? undefined : 'mode-switch-portal'}
+                data-testid={isMobile ? undefined : 'mode-switch-portal'}
                 onClick={() => {
-                  closeMobile?.();
-                  onOpenOnboarding?.();
+                  onSwitchMode('portal');
+                  closeIfMobile?.();
                 }}
-                title="Resume Setup Wizard"
                 className={cn(
-                  'flex h-9 w-full items-center rounded-lg border border-blue-2/80 bg-blue-1/35 text-[12.5px] font-medium text-blue-5 transition-colors hover:bg-blue-1/65',
-                  isCompact ? 'justify-center px-0' : 'gap-2 px-2.5',
+                  'flex h-9 w-full items-center gap-2.5 rounded-lg px-2 text-[13px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                  mode === 'portal'
+                    ? 'bg-well text-ink'
+                    : 'text-mid hover:bg-well/60 hover:text-ink',
                 )}
               >
-                <Sparkles className="size-3.5 shrink-0" strokeWidth={1.75} />
-                {!isCompact ? <span className="truncate">Resume Setup</span> : null}
+                <span
+                  aria-hidden="true"
+                  className="grid size-6 shrink-0 place-items-center rounded-md bg-[#155dfc] text-white dark:bg-plot"
+                >
+                  <User className="size-3.5" strokeWidth={2} />
+                </span>
+                <span className="flex-1 truncate text-left">My Workspace (Portal)</span>
               </button>
+
+              {canOpenWizard ? (
+                <button
+                  type="button"
+                  id={isMobile ? undefined : 'btn-sidebar-setup-wizard'}
+                  data-testid={isMobile ? undefined : 'btn-sidebar-setup-wizard'}
+                  onClick={() => {
+                    closeIfMobile?.();
+                    onOpenOnboarding?.();
+                  }}
+                  className="flex h-9 w-full items-center gap-2.5 rounded-lg px-2 text-[13px] font-medium text-mid transition-colors hover:bg-well/60 hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="grid size-6 shrink-0 place-items-center rounded-md bg-[#155dfc] text-white dark:bg-plot"
+                  >
+                    <Sparkles className="size-3.5" strokeWidth={2} />
+                  </span>
+                  <span className="flex-1 truncate text-left">Setup Wizard</span>
+                  {!onboardingCompleted ? (
+                    <span
+                      title="Setup incomplete"
+                      className="size-2 shrink-0 rounded-full bg-status-alert"
+                    />
+                  ) : null}
+                </button>
+              ) : null}
             </div>
-          ) : null}
+          </div>
         </nav>
 
-        {/* Bottom Utility Stack: Mode Switch + Collapse Expand + User Account */}
-        <div className={cn('shrink-0 space-y-2 border-t border-line p-3', isCompact && 'px-2')}>
-          {!closeMobile && isCompact ? (
-            <button
-              type="button"
-              onClick={() => setCollapsed(false)}
-              title="Expand sidebar"
-              aria-label="Expand sidebar"
-              className="grid h-8 w-full place-items-center rounded-lg text-muted transition-colors hover:bg-well hover:text-ink"
-            >
-              <PanelLeftOpen className="size-4" strokeWidth={1.75} />
-            </button>
-          ) : null}
-
-          {canAccessOpsConsole ? (
-            isCompact ? (
-              <button
-                type="button"
-                onClick={() => onSwitchMode(mode === 'admin' ? 'portal' : 'admin')}
-                title={mode === 'admin' ? 'Switch to Developer Portal' : 'Switch to Ops Console'}
-                className="grid h-8 w-full place-items-center rounded-lg border border-line bg-well/60 text-[11px] font-semibold text-mid transition-colors hover:text-ink"
-              >
-                {mode === 'admin' ? 'Dev' : 'Ops'}
-              </button>
-            ) : (
-              <div
-                role="tablist"
-                aria-label="Console mode switch"
-                className="grid grid-cols-2 rounded-lg border border-line bg-well p-0.5"
-              >
-                <button
-                  type="button"
-                  id={closeMobile ? undefined : 'mode-switch-admin'}
-                  data-testid={closeMobile ? undefined : 'mode-switch-admin'}
-                  role="tab"
-                  aria-selected={mode === 'admin'}
-                  onClick={() => {
-                    onSwitchMode('admin');
-                    closeMobile?.();
-                  }}
-                  className={cn(
-                    'rounded-md py-1 text-[12px] font-medium transition-colors',
-                    mode === 'admin'
-                      ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                      : 'text-mid hover:text-ink',
-                  )}
-                >
-                  Console
-                </button>
-                <button
-                  type="button"
-                  id={closeMobile ? undefined : 'mode-switch-portal'}
-                  data-testid={closeMobile ? undefined : 'mode-switch-portal'}
-                  role="tab"
-                  aria-selected={mode === 'portal'}
-                  onClick={() => {
-                    onSwitchMode('portal');
-                    closeMobile?.();
-                  }}
-                  className={cn(
-                    'rounded-md py-1 text-[12px] font-medium transition-colors',
-                    mode === 'portal'
-                      ? 'bg-card text-ink shadow-[0_1px_2px_rgb(2_6_23/0.06)]'
-                      : 'text-mid hover:text-ink',
-                  )}
-                >
-                  Portal
-                </button>
-              </div>
-            )
-          ) : null}
-
-          {/* Account Trigger & Popover (Desktop) or Inline Account Block + Sign Out (Mobile Drawer) */}
-          {closeMobile ? (
+        {/* Preline Analytics Bottom Monthly Quota Donut Card */}
+        {mode === 'admin' && orgQuota ? (
+          <div className="shrink-0 px-3 pb-3">
             <div
-              data-testid="mobile-sidebar-account"
-              className="space-y-2.5 rounded-xl border border-line bg-paper/75 p-2.5"
+              data-testid="sidebar-quota-card"
+              className="rounded-xl border border-line bg-paper/70 p-3"
             >
-              <div className="flex items-center gap-2.5">
-                <span className="relative grid size-8 shrink-0 place-items-center rounded-full bg-blue-1 text-[12px] font-semibold text-blue-5 ring-1 ring-blue-2">
-                  {getInitials(identityName)}
-                  <span
-                    title={health?.status === 'ok' ? 'System online' : 'Connecting'}
-                    className={cn(
-                      'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card',
-                      health?.status === 'ok' ? 'bg-positive' : 'bg-previous',
-                    )}
-                  />
-                </span>
+              <div className="flex items-center justify-between gap-2.5">
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-[12.5px] font-semibold text-ink">{identityName}</p>
-                  {identityEmail ? (
-                    <p className="truncate font-mono-tabular text-[10.5px] text-muted">
-                      {identityEmail}
-                    </p>
-                  ) : null}
+                  <p className="text-[11px] font-medium text-muted">Org Monthly Budget</p>
+                  <p className="mt-0.5 truncate font-mono-tabular text-[12.5px] font-semibold text-ink">
+                    {formatSpendPrecise(orgQuota.spendUsd)}{' '}
+                    <span className="font-normal text-muted">
+                      /{' '}
+                      {orgQuota.monthlyUncapped
+                        ? 'Uncapped'
+                        : formatCurrency(orgQuota.limitUsd, 0)}
+                    </span>
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-muted tabular-nums-strict">
+                    {orgQuota.monthlyUncapped
+                      ? 'MTD spend · No cap'
+                      : `${formatPercent(orgQuota.utilizationPct, 1)} used MTD`}
+                  </p>
                 </div>
+
+                <QuotaDonutRing
+                  pct={orgQuota.monthlyUncapped ? 0 : orgQuota.utilizationPct}
+                  size={42}
+                  strokeWidth={4.5}
+                  tone={quotaTone}
+                />
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="rounded-md bg-blue-1/70 px-1.5 py-0.5 text-[10.5px] font-semibold text-blue-5">
-                  {roleLabel}
-                </span>
-                {capabilities ? (
-                  <span className="rounded-md bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid">
-                    {formatAuthModeLabel(capabilities.authMode)}
-                  </span>
-                ) : null}
-              </div>
-
-              <div className="space-y-1 border-t border-line pt-2">
-                {onOpenOnboarding && (userRole === 'org_admin' || capabilities?.authMode === 'dev_open') ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      closeMobile();
-                      onOpenOnboarding();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium text-mid hover:bg-well hover:text-ink"
-                  >
-                    <Sparkles className="size-3.5 text-plot" strokeWidth={1.75} />
-                    {onboardingCompleted ? 'Re-open Setup Wizard' : 'Resume Setup Wizard'}
-                  </button>
-                ) : null}
-
-                {whoAmI?.authSource === 'session' && onSignOut ? (
-                  <button
-                    type="button"
-                    id="btn-mobile-sidebar-signout"
-                    data-testid="btn-mobile-sidebar-signout"
-                    disabled={signingOut}
-                    onClick={() => {
-                      closeMobile();
-                      onSignOut();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[12px] font-medium text-status-blocked hover:bg-status-blocked-bg/50 disabled:opacity-50"
-                  >
-                    <LogOut className="size-3.5" strokeWidth={1.75} />
-                    {signingOut ? 'Signing out…' : 'Sign Out'}
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          ) : (
-            <div ref={accountRef} className="relative">
               <button
                 type="button"
-                id="btn-account-menu"
-                data-testid="sidebar-user-card"
-                onClick={() => setAccountOpen((v) => !v)}
-                aria-expanded={accountOpen}
-                aria-label="Account and system status"
-                className={cn(
-                  'flex w-full items-center rounded-lg py-1.5 text-left transition-colors hover:bg-well/70',
-                  isCompact ? 'justify-center px-0' : 'gap-2.5 px-2',
-                )}
+                onClick={() => {
+                  onSelectBudgetsTab('structure');
+                  closeIfMobile?.();
+                }}
+                className="mt-2.5 inline-flex items-center gap-1 text-[11.5px] font-semibold text-plot transition-colors hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 rounded"
               >
-                <span className="relative grid size-8 shrink-0 place-items-center rounded-full bg-blue-1 text-[12px] font-semibold text-blue-5 ring-1 ring-blue-2">
-                  {getInitials(identityName)}
-                  <span
-                    title={health?.status === 'ok' ? 'System online' : 'Connecting'}
-                    className={cn(
-                      'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card',
-                      health?.status === 'ok' ? 'bg-positive' : 'bg-previous',
-                    )}
-                  />
+                <span>Manage caps</span>
+                <ArrowRight className="size-3" strokeWidth={2} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* Pinned Bottom Workspace Switcher (61px, Preline Admin style) */}
+        <div
+          ref={isMobile ? mobileSwitcherRef : desktopSwitcherRef}
+          className="relative flex h-[61px] shrink-0 items-center border-t border-line px-3"
+        >
+          {canAccessOpsConsole ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setSwitcherOpen((v) => !v)}
+                aria-expanded={switcherOpen}
+                aria-haspopup="true"
+                aria-label="Switch workspace mode"
+                data-testid={isMobile ? undefined : 'sidebar-workspace-switcher'}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-well/70 focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+              >
+                <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-well text-ink">
+                  <Building2 className="size-4" strokeWidth={1.8} aria-hidden="true" />
                 </span>
-                {!isCompact ? (
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-[12.5px] font-semibold text-ink">{identityName}</p>
-                    <p
-                      data-testid="sidebar-user-role"
-                      className="truncate text-[11px] text-muted"
-                    >
-                      {roleLabel}
-                    </p>
-                  </div>
-                ) : null}
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[12.5px] font-semibold text-ink">
+                    {orgDisplayName}
+                  </span>
+                  <span className="block truncate text-[11px] text-muted">
+                    {mode === 'admin' ? 'Ops Console' : 'Developer Portal'}
+                  </span>
+                </span>
+                <ChevronsUpDown
+                  className="size-4 shrink-0 text-muted"
+                  strokeWidth={1.75}
+                  aria-hidden="true"
+                />
               </button>
 
-              {accountOpen ? (
+              {switcherOpen ? (
                 <div
-                  className={cn(
-                    'absolute bottom-full z-50 mb-2 w-72 rounded-xl border border-line bg-card p-3 shadow-[var(--shadow-popover)]',
-                    isCompact ? 'left-0' : 'left-0',
-                  )}
+                  role="menu"
+                  aria-label="Workspace mode options"
+                  className="absolute right-3 bottom-full left-3 z-50 mb-2 rounded-xl border border-line bg-card p-1.5 shadow-[var(--shadow-popover)]"
                 >
-                  <div className="border-b border-line pb-2.5">
-                    <p className="truncate text-[13px] font-semibold text-ink">{identityName}</p>
-                    {identityEmail ? (
-                      <p className="truncate font-mono-tabular text-[11px] text-muted">
-                        {identityEmail}
-                      </p>
-                    ) : null}
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      <span className="rounded-md bg-blue-1/70 px-1.5 py-0.5 text-[10.5px] font-semibold text-blue-5">
-                        {roleLabel}
+                  <p className="px-2.5 py-1 text-[10.5px] font-semibold tracking-wider text-muted uppercase">
+                    Switch workspace
+                  </p>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={mode === 'admin'}
+                    id={isMobile ? undefined : 'mode-switch-admin'}
+                    data-testid={isMobile ? undefined : 'mode-switch-admin'}
+                    onClick={() => {
+                      setSwitcherOpen(false);
+                      onSwitchMode('admin');
+                      closeIfMobile?.();
+                    }}
+                    className={cn(
+                      'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors',
+                      mode === 'admin'
+                        ? 'bg-well font-semibold text-ink'
+                        : 'text-mid hover:bg-well/60 hover:text-ink',
+                    )}
+                  >
+                    <span className="min-w-0">
+                      <span className="block truncate">Ops Console</span>
+                      <span className="block truncate text-[11px] font-normal text-muted">
+                        FinOps, budgets &amp; gateway
                       </span>
-                      {capabilities ? (
-                        <span
-                          data-testid="sidebar-auth-mode-badge"
-                          className="rounded-md bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid"
-                        >
-                          {formatAuthModeLabel(capabilities.authMode)}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
+                    </span>
+                    {mode === 'admin' ? (
+                      <Check className="size-3.5 shrink-0 text-plot" strokeWidth={2.2} aria-hidden="true" />
+                    ) : null}
+                  </button>
 
-                  <div className="space-y-1.5 border-b border-line py-2.5 text-[11.5px]">
-                    <div className="flex items-center justify-between text-mid">
-                      <span>Gateway</span>
-                      <span className="font-mono-tabular font-medium text-ink">
-                        {capabilities?.liveGatewayConnected ? 'Live Vertex PAYG' : 'Local Sim'}
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={mode === 'portal'}
+                    onClick={() => {
+                      setSwitcherOpen(false);
+                      onSwitchMode('portal');
+                      closeIfMobile?.();
+                    }}
+                    className={cn(
+                      'mt-0.5 flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors',
+                      mode === 'portal'
+                        ? 'bg-well font-semibold text-ink'
+                        : 'text-mid hover:bg-well/60 hover:text-ink',
+                    )}
+                  >
+                    <span className="min-w-0">
+                      <span className="block truncate">Developer Portal</span>
+                      <span className="block truncate text-[11px] font-normal text-muted">
+                        Personal quota &amp; device setup
                       </span>
-                    </div>
-                    <div className="flex items-center justify-between text-mid">
-                      <span>Workstation Auth</span>
-                      <span className="font-mono-tabular font-medium text-ink">
-                        {authPostureLabel}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-mid">
-                      <span>Telemetry</span>
-                      <span
-                        data-testid="api-health-indicator"
-                        className={cn(
-                          'font-mono-tabular font-medium',
-                          health?.status === 'ok' ? 'text-positive' : 'text-muted',
-                        )}
-                      >
-                        {capabilities?.telemetrySource === 'bigquery'
-                          ? 'BigQuery Live'
-                          : (health?.dbDriver?.toUpperCase() ?? 'SQL')}
-                      </span>
-                    </div>
-                    {capabilities?.activeIdpProvider ? (
-                      <div className="flex items-center justify-between text-mid">
-                        <span>Identity</span>
-                        <span
-                          data-testid="sidebar-idp-provider-badge"
-                          className="truncate pl-3 font-medium text-ink"
-                        >
-                          {formatIdpProviderLabel(capabilities.activeIdpProvider)}
-                        </span>
-                      </div>
+                    </span>
+                    {mode === 'portal' ? (
+                      <Check className="size-3.5 shrink-0 text-plot" strokeWidth={2.2} aria-hidden="true" />
                     ) : null}
-                  </div>
-
-                  <div className="mt-2 space-y-1">
-                    {onOpenOnboarding && (userRole === 'org_admin' || capabilities?.authMode === 'dev_open') ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAccountOpen(false);
-                          onOpenOnboarding();
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid hover:bg-well hover:text-ink"
-                      >
-                        <Sparkles className="size-3.5 text-plot" strokeWidth={1.75} />
-                        {onboardingCompleted ? 'Re-open Setup Wizard' : 'Resume Setup Wizard'}
-                      </button>
-                    ) : null}
-
-                    {whoAmI?.authSource === 'session' && onSignOut ? (
-                      <button
-                        type="button"
-                        id="btn-sidebar-signout"
-                        data-testid="btn-sidebar-signout"
-                        disabled={signingOut}
-                        onClick={() => {
-                          setAccountOpen(false);
-                          onSignOut();
-                        }}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid hover:bg-well hover:text-status-blocked disabled:opacity-50"
-                      >
-                        <LogOut className="size-3.5" strokeWidth={1.75} />
-                        {signingOut ? 'Signing out…' : 'Sign Out'}
-                      </button>
-                    ) : null}
-                  </div>
+                  </button>
                 </div>
               ) : null}
+            </>
+          ) : (
+            <div className="flex w-full items-center gap-2.5 px-2 py-1.5">
+              <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line bg-well text-ink">
+                <Building2 className="size-4" strokeWidth={1.8} aria-hidden="true" />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-[12.5px] font-semibold text-ink">{orgDisplayName}</p>
+                <p className="truncate text-[11px] text-muted">Developer Portal</p>
+              </div>
             </div>
           )}
         </div>
@@ -597,66 +737,29 @@ export function Sidebar({
 
   return (
     <>
-      {/* Desktop Left Sidebar */}
+      {/* Desktop 260px Fixed Sidebar */}
       <aside
         aria-label="Workspace sidebar"
-        className={cn(
-          'sticky top-0 hidden h-screen shrink-0 border-r border-line bg-card transition-[width] duration-150 md:block',
-          collapsed ? 'w-[68px]' : 'w-60',
-        )}
+        className="sticky top-0 hidden h-screen w-[260px] shrink-0 border-r border-line bg-card lg:flex lg:flex-col"
       >
-        {renderNavBody(collapsed)}
+        {renderSidebarInner(false)}
       </aside>
 
-      {/* Mobile Slim Top Header */}
-      <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between border-b border-line bg-card/95 px-4 backdrop-blur-xs md:hidden">
-        <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            id="mobile-menu-open"
-            onClick={() => setMobileOpen(true)}
-            aria-label="Open navigation menu"
-            className="grid size-9 place-items-center rounded-lg text-mid hover:bg-well hover:text-ink"
-          >
-            <Menu className="size-4" strokeWidth={1.75} />
-          </button>
-          <span className="flex items-center gap-2 text-[15px] font-semibold tracking-[-0.3px] text-ink">
-            <AntigravityLogo size={20} />
-            <span>Antigravity</span>
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          {mode === 'admin' ? (
-            <button
-              type="button"
-              onClick={onOpenSearch}
-              aria-label="Search"
-              className="grid size-9 place-items-center rounded-lg text-mid hover:bg-well hover:text-ink"
-            >
-              <Search className="size-4" strokeWidth={1.75} />
-            </button>
-          ) : null}
-        </div>
-      </header>
-
-      {/* Mobile Slide-Over Sidebar Drawer */}
+      {/* Mobile Off-Canvas Slide-Over Drawer (< lg) */}
       {mobileOpen ? (
-        <div className="fixed inset-0 z-50 flex md:hidden">
+        <div
+          className="fixed inset-0 z-50 flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+        >
           <div
-            className="fixed inset-0 bg-ink/20 backdrop-blur-[1px]"
-            onClick={() => setMobileOpen(false)}
+            aria-hidden="true"
+            className="fixed inset-0 bg-slate-950/35 backdrop-blur-[2px] dark:bg-black/60"
+            onClick={onCloseMobile}
           />
-          <aside className="relative z-10 flex h-full w-64 flex-col border-r border-line bg-card shadow-[var(--shadow-popover)]">
-            <button
-              type="button"
-              onClick={() => setMobileOpen(false)}
-              aria-label="Close navigation menu"
-              className="absolute top-3.5 right-3 grid size-8 place-items-center rounded-lg text-mid hover:bg-well hover:text-ink"
-            >
-              <X className="size-4" strokeWidth={1.75} />
-            </button>
-            {renderNavBody(false, () => setMobileOpen(false))}
+          <aside className="relative z-10 flex h-full w-[260px] max-w-[85vw] flex-col border-r border-line bg-card shadow-[var(--shadow-popover)]">
+            {renderSidebarInner(true)}
           </aside>
         </div>
       ) : null}

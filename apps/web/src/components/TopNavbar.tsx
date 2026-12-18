@@ -1,0 +1,629 @@
+import { useEffect, useRef, useState } from 'react';
+import type { OpsCapabilities, PortalWhoAmIResponse, TopUpRequest } from '@agy/shared';
+import {
+  Activity,
+  ArrowRight,
+  ArrowLeftRight,
+  Bell,
+  CheckCircle2,
+  HeartPulse,
+  HelpCircle,
+  LogOut,
+  Menu,
+  Search,
+  Sparkles,
+} from 'lucide-react';
+import { getTopUpsPage, type HealthResponse } from '../api/client';
+import { cn } from '../utils/cn';
+import {
+  formatAuthModeLabel,
+  formatCurrency,
+  formatIdpProviderLabel,
+  formatRelativeTime,
+  formatRoleLabel,
+} from '../utils/format';
+import { AntigravityLogo } from './icons/BrandIcons';
+import type { AppMode, PrimarySection } from './Sidebar';
+import { ThemeSegmentedToggle } from './ThemeProvider';
+
+type OpenPopover = 'approvals' | 'help' | 'account' | null;
+
+export interface TopNavbarProps {
+  mode: AppMode;
+  activeSection?: PrimarySection;
+  pendingTopupsCount: number;
+  health: HealthResponse | null;
+  capabilities?: OpsCapabilities | null;
+  whoAmI?: PortalWhoAmIResponse | null;
+  onboardingCompleted?: boolean;
+  canAccessOpsConsole?: boolean;
+  canViewHealth?: boolean;
+  signingOut?: boolean;
+  onOpenMobileMenu: () => void;
+  onOpenSearch: () => void;
+  onOpenActivity: () => void;
+  onReviewApprovals: () => void;
+  onOpenSystemHealth?: () => void;
+  onOpenOnboarding?: () => void;
+  onSwitchMode: (mode: AppMode) => void;
+  onBrandClick: () => void;
+  onSignOut?: () => void;
+}
+
+function getInitials(nameOrEmail?: string | null): string {
+  if (!nameOrEmail) return 'AG';
+  const clean = nameOrEmail.split('@')[0].replace(/[._-]+/g, ' ').trim();
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+  return clean.slice(0, 2).toUpperCase() || 'AG';
+}
+
+/**
+ * Preline Admin fixed 59px utility top navbar.
+ * Sits cleanly to the right of the 260px desktop sidebar on `lg+` and full width below `lg`.
+ */
+export function TopNavbar({
+  mode,
+  pendingTopupsCount,
+  health,
+  capabilities,
+  whoAmI,
+  onboardingCompleted = true,
+  canAccessOpsConsole = true,
+  canViewHealth = true,
+  signingOut = false,
+  onOpenMobileMenu,
+  onOpenSearch,
+  onOpenActivity,
+  onReviewApprovals,
+  onOpenSystemHealth,
+  onOpenOnboarding,
+  onSwitchMode,
+  onBrandClick,
+  onSignOut,
+}: TopNavbarProps) {
+  const [openPopover, setOpenPopover] = useState<OpenPopover>(null);
+  const [pendingPreview, setPendingPreview] = useState<TopUpRequest[]>([]);
+  const [loadingPending, setLoadingPending] = useState(false);
+  const clusterRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!openPopover) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      if (clusterRef.current && !clusterRef.current.contains(e.target as Node)) {
+        setOpenPopover(null);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenPopover(null);
+    };
+    document.addEventListener('mousedown', handleMouseDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openPopover]);
+
+  useEffect(() => {
+    if (openPopover !== 'approvals' || mode !== 'admin') return;
+    if (pendingTopupsCount <= 0) {
+      setPendingPreview([]);
+      return;
+    }
+    let active = true;
+    setLoadingPending(true);
+    getTopUpsPage({ status: 'pending', page: 1, pageSize: 3 })
+      .then((res) => {
+        if (active) setPendingPreview(res.topups);
+      })
+      .catch(() => {
+        if (active) setPendingPreview([]);
+      })
+      .finally(() => {
+        if (active) setLoadingPending(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [openPopover, mode, pendingTopupsCount]);
+
+  const userRole = whoAmI?.user?.role ?? null;
+  const canOpenWizard =
+    Boolean(onOpenOnboarding) &&
+    (userRole === 'org_admin' || capabilities?.authMode === 'dev_open');
+
+  const identityName =
+    whoAmI?.user?.displayName ?? whoAmI?.user?.email ?? whoAmI?.email ?? 'Operator';
+  const identityEmail = whoAmI?.user?.email ?? whoAmI?.email ?? '';
+  const roleLabel = whoAmI?.user ? formatRoleLabel(whoAmI.user.role) : 'Operator';
+
+  const authPostureLabel = capabilities?.mtlsEnabled
+    ? capabilities.allowPhase1StaticKeys
+      ? 'mTLS + Pilot Keys'
+      : 'mTLS Hardened'
+    : capabilities?.allowPhase1StaticKeys === false
+      ? 'Phase 1 Closed'
+      : 'Pilot Keys Open';
+
+  const togglePopover = (next: Exclude<OpenPopover, null>) => {
+    setOpenPopover((prev) => (prev === next ? null : next));
+  };
+
+  return (
+    <header
+      data-testid="top-navbar"
+      className="sticky top-0 z-30 flex h-[59px] shrink-0 items-center justify-between gap-3 border-b border-line bg-card px-4 sm:px-6"
+    >
+      {/* Left Cluster: Mobile Hamburger + Brand, Desktop 380px Global Search */}
+      <div className="flex min-w-0 items-center gap-2.5">
+        <button
+          type="button"
+          id="mobile-menu-open"
+          data-testid="mobile-menu-open"
+          onClick={onOpenMobileMenu}
+          aria-label="Open navigation menu"
+          className="grid size-9 shrink-0 place-items-center rounded-lg text-mid transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 lg:hidden"
+        >
+          <Menu className="size-4" strokeWidth={1.8} aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onBrandClick}
+          aria-label="Antigravity FinOps home"
+          className="flex min-w-0 items-center gap-2 text-[15px] font-semibold tracking-[-0.02em] text-ink lg:hidden"
+        >
+          <AntigravityLogo size={22} className="shrink-0" />
+          <span className="hidden truncate sm:inline">Antigravity</span>
+        </button>
+
+        {mode === 'admin' ? (
+          <button
+            type="button"
+            id="btn-global-search"
+            data-testid="btn-global-search"
+            onClick={onOpenSearch}
+            aria-label="Search engineers, teams, models"
+            className="hidden h-[38px] w-[380px] max-w-full items-center gap-2.5 rounded-lg border border-line bg-card px-3 text-mid transition-colors hover:border-line-strong hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 lg:flex"
+          >
+            <Search className="size-4 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
+            <span className="flex-1 truncate text-left text-[13px] text-muted">
+              Search engineers, teams, models…
+            </span>
+            <kbd className="shrink-0 rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-medium text-muted">
+              ⌘K
+            </kbd>
+          </button>
+        ) : (
+          <div className="hidden items-center gap-2 text-xs text-muted lg:flex">
+            <span className="font-semibold text-ink">My Workspace</span>
+            <span aria-hidden="true" className="text-line-strong">
+              /
+            </span>
+            <span>Developer Self-Serve Portal</span>
+          </div>
+        )}
+      </div>
+
+      {/* Right Quick-Action Cluster */}
+      <div ref={clusterRef} className="flex shrink-0 items-center gap-1.5">
+        {mode === 'admin' ? (
+          <button
+            type="button"
+            onClick={onOpenSearch}
+            aria-label="Search engineers, teams, models"
+            className="grid size-[38px] place-items-center rounded-full text-mid transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 lg:hidden"
+          >
+            <Search className="size-[18px]" strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        ) : null}
+
+        {/* 1. System Pulse / Activity Feed Trigger */}
+        {mode === 'admin' ? (
+          <button
+            type="button"
+            id="btn-open-activity"
+            data-testid="btn-open-activity"
+            onClick={() => {
+              setOpenPopover(null);
+              onOpenActivity();
+            }}
+            aria-label="Open recent activity feed"
+            title="Recent activity feed"
+            className="relative grid size-[38px] place-items-center rounded-full text-mid transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+          >
+            <Activity className="size-[18px]" strokeWidth={1.75} aria-hidden="true" />
+            {health?.status === 'ok' ? (
+              <span
+                aria-hidden="true"
+                className="absolute top-2 right-2 size-2 rounded-full bg-positive ring-2 ring-card"
+              />
+            ) : null}
+          </button>
+        ) : null}
+
+        {/* 2. Pending Approvals Bell & Popover */}
+        {mode === 'admin' ? (
+          <div className="relative">
+            <button
+              type="button"
+              id="btn-approvals-bell"
+              data-testid="btn-approvals-bell"
+              onClick={() => togglePopover('approvals')}
+              aria-label="Pending budget approvals"
+              aria-expanded={openPopover === 'approvals'}
+              aria-haspopup="true"
+              title="Pending budget approvals"
+              className={cn(
+                'relative grid size-[38px] place-items-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+                openPopover === 'approvals'
+                  ? 'bg-well text-ink'
+                  : 'text-mid hover:bg-well hover:text-ink',
+              )}
+            >
+              <Bell className="size-[18px]" strokeWidth={1.75} aria-hidden="true" />
+              {pendingTopupsCount > 0 ? (
+                <span
+                  data-testid="navbar-approvals-badge"
+                  className="absolute -top-0.5 -right-0.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-[#fb2c36] px-1 font-mono-tabular text-[10px] font-semibold leading-none text-white ring-2 ring-card dark:bg-red-500"
+                >
+                  {pendingTopupsCount > 99 ? '99+' : pendingTopupsCount}
+                </span>
+              ) : null}
+            </button>
+
+            {openPopover === 'approvals' ? (
+              <div
+                role="dialog"
+                aria-label="Pending budget approvals"
+                className="absolute right-0 z-50 mt-2 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-popover)]"
+              >
+                <div className="flex items-center justify-between border-b border-line px-4 py-3">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-[13px] font-semibold text-ink">Budget Approvals</h3>
+                    {pendingTopupsCount > 0 ? (
+                      <span className="preline-badge-count">{pendingTopupsCount}</span>
+                    ) : null}
+                  </div>
+                  <span className="text-[11px] text-muted">Top-up queue</span>
+                </div>
+
+                <div className="max-h-72 overflow-y-auto px-4 py-3">
+                  {pendingTopupsCount === 0 ? (
+                    <div className="flex flex-col items-center py-5 text-center">
+                      <span className="grid size-9 place-items-center rounded-full bg-positive-soft text-positive">
+                        <CheckCircle2 className="size-4" strokeWidth={1.8} aria-hidden="true" />
+                      </span>
+                      <p className="mt-2.5 text-[13px] font-medium text-ink">All caught up</p>
+                      <p className="mt-0.5 text-xs text-muted">
+                        No pending budget top-up requests require review.
+                      </p>
+                    </div>
+                  ) : loadingPending ? (
+                    <div className="space-y-2.5 py-1">
+                      {[0, 1].map((i) => (
+                        <div key={i} className="space-y-1.5 rounded-lg border border-line p-2.5">
+                          <div className="h-3.5 w-2/3 animate-pulse rounded bg-well" />
+                          <div className="h-3 w-1/2 animate-pulse rounded bg-well/80" />
+                        </div>
+                      ))}
+                    </div>
+                  ) : pendingPreview.length > 0 ? (
+                    <ul className="space-y-2">
+                      {pendingPreview.map((req) => (
+                        <li
+                          key={req.requestId}
+                          className="rounded-lg border border-line bg-paper/70 px-3 py-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-xs font-semibold text-ink">
+                              {req.scopeName}
+                            </span>
+                            <span className="shrink-0 font-mono-tabular text-xs font-semibold text-plot">
+                              +{formatCurrency(req.requestedUsd, 0)}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted">
+                            <span className="truncate">{req.requesterName || req.requesterEmail}</span>
+                            <span className="shrink-0 font-mono-tabular">
+                              {formatRelativeTime(req.createdAt)}
+                            </span>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="py-3 text-xs text-mid">
+                      {pendingTopupsCount}{' '}
+                      {pendingTopupsCount === 1
+                        ? 'budget top-up request awaits approval.'
+                        : 'budget top-up requests await approval.'}
+                    </p>
+                  )}
+                </div>
+
+                <div className="border-t border-line bg-paper/60 px-3 py-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenPopover(null);
+                      onReviewApprovals();
+                    }}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold text-plot transition-colors hover:bg-well focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                  >
+                    <span>Review approvals</span>
+                    <ArrowRight className="size-3.5" strokeWidth={1.8} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* 3. Help & Keyboard Shortcuts Popover */}
+        <div className="relative">
+          <button
+            type="button"
+            id="btn-help-shortcuts"
+            data-testid="btn-help-shortcuts"
+            onClick={() => togglePopover('help')}
+            aria-label="Help and keyboard shortcuts"
+            aria-expanded={openPopover === 'help'}
+            aria-haspopup="true"
+            title="Help & keyboard shortcuts"
+            className={cn(
+              'grid size-[38px] place-items-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+              openPopover === 'help'
+                ? 'bg-well text-ink'
+                : 'text-mid hover:bg-well hover:text-ink',
+            )}
+          >
+            <HelpCircle className="size-[18px]" strokeWidth={1.75} aria-hidden="true" />
+          </button>
+
+          {openPopover === 'help' ? (
+            <div
+              role="dialog"
+              aria-label="Help and keyboard shortcuts"
+              className="absolute right-0 z-50 mt-2 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-line bg-card p-3 shadow-[var(--shadow-popover)]"
+            >
+              <div className="border-b border-line pb-2.5">
+                <p className="text-[12.5px] font-semibold text-ink">Keyboard Shortcuts</p>
+                <div className="mt-2 space-y-1.5 text-xs text-mid">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Global search</span>
+                    <kbd className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-ink">
+                      ⌘K
+                    </kbd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Close drawer or modal</span>
+                    <kbd className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-ink">
+                      Esc
+                    </kbd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Navigate palette results</span>
+                    <kbd className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] text-ink">
+                      ↑↓ · ↵
+                    </kbd>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-2 space-y-1">
+                {mode === 'admin' && canViewHealth && onOpenSystemHealth ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenPopover(null);
+                      onOpenSystemHealth();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                  >
+                    <HeartPulse className="size-3.5 text-positive" strokeWidth={1.8} aria-hidden="true" />
+                    <span>System Health &amp; Dependencies</span>
+                  </button>
+                ) : null}
+
+                {canOpenWizard ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenPopover(null);
+                      onOpenOnboarding?.();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                  >
+                    <Sparkles className="size-3.5 text-plot" strokeWidth={1.8} aria-hidden="true" />
+                    <span>{onboardingCompleted ? 'Open Setup Wizard' : 'Resume Setup Wizard'}</span>
+                  </button>
+                ) : null}
+
+                <div className="flex items-center justify-between rounded-lg bg-paper/70 px-2.5 py-1.5 text-[11px] text-muted">
+                  <span>Control Plane API</span>
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1.5 font-mono-tabular font-medium',
+                      health?.status === 'ok' ? 'text-positive' : 'text-muted',
+                    )}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        'size-1.5 rounded-full',
+                        health?.status === 'ok' ? 'bg-positive' : 'bg-previous',
+                      )}
+                    />
+                    {health?.status === 'ok' ? 'Operational' : 'Connecting'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        {/* 4. User Avatar Dropdown (with Preline 3-way Theme Toggle) */}
+        <div className="relative pl-1">
+          <button
+            type="button"
+            id="btn-account-menu"
+            data-testid="sidebar-user-card"
+            onClick={() => togglePopover('account')}
+            aria-label="Account, theme, and workspace menu"
+            aria-expanded={openPopover === 'account'}
+            aria-haspopup="true"
+            className={cn(
+              'relative grid size-[38px] place-items-center rounded-full bg-blue-1 text-[12.5px] font-semibold text-blue-5 ring-1 ring-blue-2 transition-shadow hover:ring-plot/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/50',
+              openPopover === 'account' && 'ring-2 ring-plot/50',
+            )}
+          >
+            <span>{getInitials(identityName)}</span>
+            <span
+              title={health?.status === 'ok' ? 'System online' : 'Connecting'}
+              aria-hidden="true"
+              className={cn(
+                'absolute right-0 bottom-0 size-2.5 rounded-full ring-2 ring-card',
+                health?.status === 'ok' ? 'bg-positive' : 'bg-previous',
+              )}
+            />
+          </button>
+
+          {openPopover === 'account' ? (
+            <div
+              role="dialog"
+              aria-label="Account and appearance menu"
+              className="absolute right-0 z-50 mt-2 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-line bg-card p-3 shadow-[var(--shadow-popover)]"
+            >
+              {/* Identity Summary */}
+              <div className="border-b border-line pb-2.5">
+                <p className="truncate text-[13px] font-semibold text-ink">{identityName}</p>
+                {identityEmail ? (
+                  <p className="truncate font-mono-tabular text-[11px] text-muted">
+                    {identityEmail}
+                  </p>
+                ) : null}
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <span
+                    data-testid="sidebar-user-role"
+                    className="rounded-md bg-blue-1 px-1.5 py-0.5 text-[10.5px] font-semibold text-blue-5"
+                  >
+                    {roleLabel}
+                  </span>
+                  {capabilities ? (
+                    <span
+                      data-testid="sidebar-auth-mode-badge"
+                      className="rounded-md bg-well px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-mid"
+                    >
+                      {formatAuthModeLabel(capabilities.authMode)}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Preline 3-way Theme Toggle */}
+              <div className="border-b border-line py-2.5">
+                <span className="mb-1.5 block text-[11px] font-medium text-muted">Appearance</span>
+                <ThemeSegmentedToggle showLabels size="sm" className="w-full [&>button]:flex-1" />
+              </div>
+
+              {/* Compact Runtime Telemetry Summary */}
+              <div className="space-y-1.5 border-b border-line py-2.5 text-[11.5px]">
+                <div className="flex items-center justify-between text-mid">
+                  <span>Gateway</span>
+                  <span className="font-mono-tabular font-medium text-ink">
+                    {capabilities?.liveGatewayConnected ? 'Live Vertex PAYG' : 'Local Sim'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-mid">
+                  <span>Workstation Auth</span>
+                  <span className="font-mono-tabular font-medium text-ink">
+                    {authPostureLabel}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-mid">
+                  <span>Telemetry</span>
+                  <span
+                    data-testid="api-health-indicator"
+                    className={cn(
+                      'font-mono-tabular font-medium',
+                      health?.status === 'ok' ? 'text-positive' : 'text-muted',
+                    )}
+                  >
+                    {capabilities?.telemetrySource === 'bigquery'
+                      ? 'BigQuery Live'
+                      : (health?.dbDriver?.toUpperCase() ?? 'SQL')}
+                  </span>
+                </div>
+                {capabilities?.activeIdpProvider ? (
+                  <div className="flex items-center justify-between text-mid">
+                    <span>Identity</span>
+                    <span
+                      data-testid="sidebar-idp-provider-badge"
+                      className="truncate pl-3 font-medium text-ink"
+                    >
+                      {formatIdpProviderLabel(capabilities.activeIdpProvider)}
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Actions */}
+              <div className="mt-2 space-y-1">
+                {canAccessOpsConsole ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenPopover(null);
+                      onSwitchMode(mode === 'admin' ? 'portal' : 'admin');
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                  >
+                    <ArrowLeftRight className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+                    <span>
+                      {mode === 'admin' ? 'Switch to Developer Portal' : 'Switch to Ops Console'}
+                    </span>
+                  </button>
+                ) : null}
+
+                {canOpenWizard ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenPopover(null);
+                      onOpenOnboarding?.();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                  >
+                    <Sparkles className="size-3.5 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                    <span>
+                      {onboardingCompleted ? 'Re-open Setup Wizard' : 'Resume Setup Wizard'}
+                    </span>
+                  </button>
+                ) : null}
+
+                {whoAmI?.authSource === 'session' && onSignOut ? (
+                  <button
+                    type="button"
+                    id="btn-sidebar-signout"
+                    data-testid="btn-sidebar-signout"
+                    disabled={signingOut}
+                    onClick={() => {
+                      setOpenPopover(null);
+                      onSignOut();
+                    }}
+                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-status-blocked-bg/50 hover:text-status-blocked disabled:opacity-50"
+                  >
+                    <LogOut className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                    <span>{signingOut ? 'Signing out…' : 'Sign Out'}</span>
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </header>
+  );
+}
