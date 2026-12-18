@@ -1,0 +1,851 @@
+import {
+  coalesceToolUsageEvents,
+  computeActiveTopupUsd,
+  computeBudgetStatus,
+  computeCostBreakdown,
+  computeEffectiveLimitUsd,
+  computeThroughputRates,
+  computeUtilizationPct,
+  getDefaultModelPricing,
+  microUsdToUsd,
+  resolveModelAlias,
+  type BrokerBudgetAction,
+  type BrokerDailyBurnPoint,
+  type BrokerPersonalUsageResponse,
+  type BrokerRecentRequestItem,
+  type BrokerTopModelItem,
+  type BrokerTopToolItem,
+  type BrokerUsageDeviceItem,
+  type BrokerUsageLimitScope,
+  type BrokerUsageWindowSummary,
+  type BudgetPolicy,
+  type FinOpsEvent,
+  type ModelCatalogEntry,
+  type ModelProvider,
+  type ToolCategory,
+  type ToolUsageEvent,
+  type User,
+} from '@agy/shared';
+import type { UsageAnalyticsBucketRow } from '../db/repository.js';
+import {
+  getDateKeyInTz,
+  getDayStartIsoInTz,
+  getMonthStartIsoInTz,
+  getUtcDateKey,
+  normalizeTimeZone,
+} from './budgetEngine.js';
+import {
+  makeFallbackPolicy,
+  resolvePublicEndpoints,
+  type AppServices,
+} from '../routes/context.js';
+
+const RECENT_REQUESTS_LIMIT = 20;
+const RECENT_REQUESTS_FETCH_LIMIT = 40;
+const TOP_MODELS_BROKER_LIMIT = 6;
+const TOP_TOOLS_BROKER_LIMIT = 8;
+
+export function isSyntheticProbeModel(model?: string | null): boolean {
+  return Boolean(model && model.trim().toLowerCase().startsWith('__agy_probe_'));
+}
+
+export function isSyntheticProbeRecord(record: {
+  servedModel?: string | null;
+  requestedModel?: string | null;
+  clientSurface?: string | null;
+}): boolean {
+  return (
+    isSyntheticProbeModel(record.servedModel) ||
+    isSyntheticProbeModel(record.requestedModel) ||
+    (record.clientSurface || '').trim().toLowerCase() === 'ops-model-preflight'
+  );
+}
+
+export function normalizeBrokerBudgetAction(action?: string | null): BrokerBudgetAction {
+  const upper = (action ?? '').trim().toUpperCase();
+  if (upper === 'BLOCK' || upper === 'BLOCKED') return 'blocked';
+  if (upper === 'DOWNGRADE' || upper === 'DOWNGRADED') return 'downgraded';
+  return 'allowed';
+}
+
+function computeTimezoneOffsetMs(utcMs: number, safeTz: string): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: safeTz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(utcMs));
+  const py = Number(parts.find((p) => p.type === 'year')?.value ?? 1970);
+  const pm = Number(parts.find((p) => p.type === 'month')?.value ?? 1);
+  const pd = Number(parts.find((p) => p.type === 'day')?.value ?? 1);
+  const rawHour = Number(parts.find((p) => p.type === 'hour')?.value ?? 0);
+  const ph = rawHour === 24 ? 0 : rawHour;
+  const pmin = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
+  const psec = Number(parts.find((p) => p.type === 'second')?.value ?? 0);
+  const asUtcMs = Date.UTC(py, pm - 1, pd, ph, pmin, psec, 0);
+  return asUtcMs - utcMs;
+}
+
+/**
+ * Returns the exact UTC ISO timestamp for `00:00:00` local time on `YYYY-MM-DD` in `tz`,
+ * using a 2-pass offset refinement so DST transition boundaries resolve accurately.
+ */
+export function getExactLocalMidnightIsoInTz(dateKey: string, tz?: string | null): string {
+  const safeTz = normalizeTimeZone(tz);
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const approxUtcMs = Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+  if (safeTz === 'UTC') {
+    return new Date(approxUtcMs).toISOString();
+  }
+  const offset1 = computeTimezoneOffsetMs(approxUtcMs, safeTz);
+  const guess1 = approxUtcMs - offset1;
+  const offset2 = computeTimezoneOffsetMs(guess1, safeTz);
+  return new Date(approxUtcMs - offset2).toISOString();
+}
+
+/**
+ * Returns the UTC ISO timestamp of the next local midnight in `tz` (strictly after `now`).
+ */
+export function getNextDailyResetIsoInTz(
+  now: Date = new Date(),
+  tz?: string | null,
+): string {
+  const safeTz = normalizeTimeZone(tz);
+  const todayKey = getDateKeyInTz(now, safeTz);
+  const [ty, tm, td] = todayKey.split('-').map(Number);
+  const nextDateKey = getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td + 1)));
+  return getExactLocalMidnightIsoInTz(nextDateKey, safeTz);
+}
+
+/**
+ * Returns the UTC ISO timestamp of the 1st of next month at 00:00 local time in `tz`.
+ */
+export function getNextMonthlyResetIsoInTz(
+  now: Date = new Date(),
+  tz?: string | null,
+): string {
+  const safeTz = normalizeTimeZone(tz);
+  const todayKey = getDateKeyInTz(now, safeTz);
+  const [ty, tm] = todayKey.split('-').map(Number);
+  const nextMonthFirstKey = getUtcDateKey(new Date(Date.UTC(ty, tm, 1)));
+  return getExactLocalMidnightIsoInTz(nextMonthFirstKey, safeTz);
+}
+
+function inferModelProvider(
+  modelId: string,
+  catalogById: Map<string, ModelCatalogEntry>,
+): ModelProvider {
+  const resolved = resolveModelAlias(modelId);
+  const entry = catalogById.get(resolved) ?? getDefaultModelPricing(resolved);
+  if (entry) return entry.provider;
+  const lower = resolved.toLowerCase();
+  if (lower.includes('claude')) return 'anthropic';
+  if (lower.includes('azure')) return 'azure_openai';
+  if (lower.includes('gpt') || lower.includes('o1') || lower.includes('o3')) return 'openai';
+  if (lower.includes('grok')) return 'xai';
+  if (lower.includes('llama') || lower.includes('meta/')) return 'meta';
+  if (lower.includes('mistral') || lower.includes('codestral') || lower.includes('mixtral')) {
+    return 'mistral';
+  }
+  if (lower.includes('deepseek')) return 'deepseek';
+  return 'google';
+}
+
+export interface PersonalToolStat {
+  toolName: string;
+  category: ToolCategory;
+  mcpServer: string | null;
+  invocations: number;
+  errorCount: number;
+  errorRatePct: number;
+  avgDurationMs: number | null;
+}
+
+export function computePersonalToolStats(rawTools: ToolUsageEvent[]): PersonalToolStat[] {
+  const toolMap = new Map<
+    string,
+    {
+      category: ToolCategory;
+      mcpServer: string | null;
+      count: number;
+      errors: number;
+      durSum: number;
+      durCnt: number;
+    }
+  >();
+
+  for (const tev of coalesceToolUsageEvents(rawTools).events) {
+    if (tev.eventKind !== 'tool_execution') continue;
+    const cur = toolMap.get(tev.toolName) ?? {
+      category: tev.toolCategory,
+      mcpServer: tev.mcpServer,
+      count: 0,
+      errors: 0,
+      durSum: 0,
+      durCnt: 0,
+    };
+    cur.count += 1;
+    if (tev.status === 'ERROR' || tev.status === 'DENIED') cur.errors += 1;
+    if (typeof tev.durationMs === 'number' && tev.durationMs >= 0) {
+      cur.durSum += tev.durationMs;
+      cur.durCnt += 1;
+    }
+    toolMap.set(tev.toolName, cur);
+  }
+
+  return Array.from(toolMap.entries())
+    .sort((a, b) => b[1].count - a[1].count)
+    .map(([toolName, v]) => ({
+      toolName,
+      category: v.category,
+      mcpServer: v.mcpServer,
+      invocations: v.count,
+      errorCount: v.errors,
+      errorRatePct: v.count > 0 ? Number(((v.errors / v.count) * 100).toFixed(1)) : 0,
+      avgDurationMs: v.durCnt > 0 ? Math.round(v.durSum / v.durCnt) : null,
+    }));
+}
+
+interface WindowAccumulator {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  spendUsd: number;
+  cacheSavedUsd: number;
+  requestCount: number;
+  timedTokens: number;
+  timedOutputTokens: number;
+  timedDurationMs: number;
+}
+
+function createWindowAccumulator(): WindowAccumulator {
+  return {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    totalTokens: 0,
+    spendUsd: 0,
+    cacheSavedUsd: 0,
+    requestCount: 0,
+    timedTokens: 0,
+    timedOutputTokens: 0,
+    timedDurationMs: 0,
+  };
+}
+
+function addBucketToWindow(
+  acc: WindowAccumulator,
+  params: {
+    billableInputTokens: number;
+    cachedInputTokens: number;
+    outputTokens: number;
+    thinkingTokens: number;
+    totalTokens: number;
+    spendUsd: number;
+    cacheSavedUsd: number;
+    requestCount: number;
+    latencyMs: number;
+  },
+): void {
+  acc.inputTokens += params.billableInputTokens;
+  acc.cachedInputTokens += params.cachedInputTokens;
+  acc.outputTokens += params.outputTokens;
+  acc.thinkingTokens += params.thinkingTokens;
+  acc.totalTokens += params.totalTokens;
+  acc.spendUsd += params.spendUsd;
+  acc.cacheSavedUsd += params.cacheSavedUsd;
+  acc.requestCount += params.requestCount;
+  if (params.latencyMs > 0) {
+    acc.timedTokens += params.totalTokens;
+    acc.timedOutputTokens += params.outputTokens + params.thinkingTokens;
+    acc.timedDurationMs += params.latencyMs;
+  }
+}
+
+function finalizeWindow(acc: WindowAccumulator): BrokerUsageWindowSummary {
+  const totalPromptTokens = acc.inputTokens + acc.cachedInputTokens;
+  const cacheHitRatePct =
+    totalPromptTokens > 0
+      ? Number(((acc.cachedInputTokens / totalPromptTokens) * 100).toFixed(1))
+      : 0;
+  const { outputTokPerSec } = computeThroughputRates({
+    timedTokens: acc.timedTokens,
+    timedOutputTokens: acc.timedOutputTokens,
+    timedDurationMs: acc.timedDurationMs,
+  });
+
+  return {
+    totalTokens: Math.round(acc.totalTokens),
+    inputTokens: Math.round(acc.inputTokens),
+    cachedInputTokens: Math.round(acc.cachedInputTokens),
+    outputTokens: Math.round(acc.outputTokens),
+    thinkingTokens: Math.round(acc.thinkingTokens),
+    spendUsd: Number(acc.spendUsd.toFixed(6)),
+    cacheSavedUsd: Number(acc.cacheSavedUsd.toFixed(6)),
+    cacheHitRatePct,
+    requestCount: Math.round(acc.requestCount),
+    avgTokensPerSec: outputTokPerSec,
+  };
+}
+
+export interface AggregatePersonalUsageBucketsInput {
+  buckets: readonly UsageAnalyticsBucketRow[];
+  catalogById: Map<string, ModelCatalogEntry>;
+  todayKey: string;
+  monthStartDate: string;
+  burnDayKeys: readonly string[];
+}
+
+export interface PersonalUsageBucketAggregation {
+  windows: {
+    today: BrokerUsageWindowSummary;
+    month: BrokerUsageWindowSummary;
+    rolling14d: BrokerUsageWindowSummary;
+  };
+  dailyBurn14d: BrokerDailyBurnPoint[];
+  topModels: BrokerTopModelItem[];
+  coachingTopModels: Array<{
+    modelId: string;
+    displayName: string;
+    provider: ModelProvider;
+    spendUsd: number;
+    spendSharePct: number;
+    requestSharePct: number;
+    requests: number;
+  }>;
+  personalInputTok: number;
+  personalCachedTok: number;
+  personalOutputCostUsd: number;
+  personalThinkingCostUsd: number;
+  personalReqsMtd: number;
+  personalSpendMtd: number;
+}
+
+export function aggregatePersonalUsageBuckets(
+  input: AggregatePersonalUsageBucketsInput,
+): PersonalUsageBucketAggregation {
+  const { buckets, catalogById, todayKey, monthStartDate, burnDayKeys } = input;
+  const dailyBurnMap = new Map(
+    burnDayKeys.map((dk) => [dk, { spendUsd: 0, totalTokens: 0, requests: 0 }]),
+  );
+
+  const todayAcc = createWindowAccumulator();
+  const monthAcc = createWindowAccumulator();
+  const rolling14dAcc = createWindowAccumulator();
+
+  let personalInputTok = 0;
+  let personalCachedTok = 0;
+  let personalOutputCostUsd = 0;
+  let personalThinkingCostUsd = 0;
+  let personalReqsMtd = 0;
+  let personalSpendMtd = 0;
+  const personalModelMap = new Map<
+    string,
+    { spendUsd: number; totalTokens: number; requests: number }
+  >();
+
+  for (const b of buckets) {
+    if (isSyntheticProbeRecord(b)) continue;
+
+    const resolved = resolveModelAlias(b.servedModel || b.requestedModel || 'unknown');
+    const bd = computeCostBreakdown({
+      modelId: resolved,
+      inputTokens: b.inputTokens,
+      cachedTokens: b.cachedInputTokens,
+      outputTokens: b.outputTokens,
+      thinkingTokens: b.thinkingTokens,
+      pricingEntry: catalogById.get(resolved),
+    });
+    const usd = b.estimatedUsd > 0 ? b.estimatedUsd : bd.costUsd;
+    const totalTokens =
+      bd.billableInputTokens + bd.cachedInputTokens + bd.outputTokens + bd.thinkingTokens;
+    const latencyMs =
+      typeof b.totalLatencyMs === 'number' && Number.isFinite(b.totalLatencyMs) && b.totalLatencyMs > 0
+        ? b.totalLatencyMs
+        : 0;
+
+    const contribution = {
+      billableInputTokens: bd.billableInputTokens,
+      cachedInputTokens: bd.cachedInputTokens,
+      outputTokens: bd.outputTokens,
+      thinkingTokens: bd.thinkingTokens,
+      totalTokens,
+      spendUsd: usd,
+      cacheSavedUsd: bd.cacheSavingsUsd,
+      requestCount: b.requestCount,
+      latencyMs,
+    };
+
+    if (b.usageDate === todayKey) {
+      addBucketToWindow(todayAcc, contribution);
+    }
+
+    const dayCell = dailyBurnMap.get(b.usageDate);
+    if (dayCell) {
+      dayCell.spendUsd += usd;
+      dayCell.totalTokens += totalTokens;
+      dayCell.requests += b.requestCount;
+      addBucketToWindow(rolling14dAcc, contribution);
+    }
+
+    if (b.usageDate >= monthStartDate && b.usageDate <= todayKey) {
+      addBucketToWindow(monthAcc, contribution);
+      personalInputTok += bd.billableInputTokens + bd.cachedInputTokens;
+      personalCachedTok += bd.cachedInputTokens;
+      const scale = usd > 0 && bd.costUsd > 0 ? usd / bd.costUsd : 1;
+      personalOutputCostUsd += bd.outputCostUsd * scale;
+      personalThinkingCostUsd += bd.thinkingCostUsd * scale;
+      personalReqsMtd += b.requestCount;
+      personalSpendMtd += usd;
+      const mp = personalModelMap.get(resolved) ?? { spendUsd: 0, totalTokens: 0, requests: 0 };
+      mp.spendUsd += usd;
+      mp.totalTokens += totalTokens;
+      mp.requests += b.requestCount;
+      personalModelMap.set(resolved, mp);
+    }
+  }
+
+  const sortedModels = Array.from(personalModelMap.entries()).sort((a, b) => {
+    if (b[1].spendUsd !== a[1].spendUsd) return b[1].spendUsd - a[1].spendUsd;
+    if (b[1].totalTokens !== a[1].totalTokens) return b[1].totalTokens - a[1].totalTokens;
+    return b[1].requests - a[1].requests;
+  });
+
+  const topModels: BrokerTopModelItem[] = sortedModels
+    .slice(0, TOP_MODELS_BROKER_LIMIT)
+    .map(([mId, v]) => {
+      const entry = catalogById.get(mId) ?? getDefaultModelPricing(mId);
+      return {
+        modelId: mId,
+        displayName: entry?.displayName ?? mId,
+        provider: entry?.provider ?? inferModelProvider(mId, catalogById),
+        spendUsd: Number(v.spendUsd.toFixed(4)),
+        totalTokens: Math.round(v.totalTokens),
+        requests: Math.round(v.requests),
+        spendSharePct:
+          personalSpendMtd > 0 ? Number(((v.spendUsd / personalSpendMtd) * 100).toFixed(1)) : 0,
+      };
+    });
+
+  const coachingTopModels = sortedModels.slice(0, 3).map(([mId, v]) => {
+    const entry = catalogById.get(mId) ?? getDefaultModelPricing(mId);
+    return {
+      modelId: mId,
+      displayName: entry?.displayName ?? mId,
+      provider: entry?.provider ?? inferModelProvider(mId, catalogById),
+      spendUsd: Number(v.spendUsd.toFixed(4)),
+      spendSharePct:
+        personalSpendMtd > 0 ? Number(((v.spendUsd / personalSpendMtd) * 100).toFixed(1)) : 0,
+      requestSharePct:
+        personalReqsMtd > 0 ? Number(((v.requests / personalReqsMtd) * 100).toFixed(1)) : 0,
+      requests: Math.round(v.requests),
+    };
+  });
+
+  const dailyBurn14d: BrokerDailyBurnPoint[] = burnDayKeys.map((dk) => {
+    const c = dailyBurnMap.get(dk)!;
+    return {
+      date: dk,
+      spendUsd: Number(c.spendUsd.toFixed(4)),
+      totalTokens: Math.round(c.totalTokens),
+      requests: Math.round(c.requests),
+    };
+  });
+
+  return {
+    windows: {
+      today: finalizeWindow(todayAcc),
+      month: finalizeWindow(monthAcc),
+      rolling14d: finalizeWindow(rolling14dAcc),
+    },
+    dailyBurn14d,
+    topModels,
+    coachingTopModels,
+    personalInputTok,
+    personalCachedTok,
+    personalOutputCostUsd,
+    personalThinkingCostUsd,
+    personalReqsMtd,
+    personalSpendMtd,
+  };
+}
+
+function mapRecentRequest(ev: FinOpsEvent): BrokerRecentRequestItem {
+  const rawInput = Math.max(0, Math.round(ev.inputTokens || 0));
+  const cachedInputTokens = Math.min(rawInput, Math.max(0, Math.round(ev.cachedInputTokens || 0)));
+  const inputTokens = Math.max(0, rawInput - cachedInputTokens);
+  const outputTokens = Math.max(0, Math.round(ev.outputTokens || 0));
+  const thinkingTokens = Math.max(0, Math.round(ev.thinkingTokens || 0));
+  const latencyMs = Math.max(0, Math.round(ev.latencyMs || 0));
+  const tokensPerSec =
+    latencyMs > 0 && outputTokens > 0
+      ? computeThroughputRates({
+          timedTokens: inputTokens + cachedInputTokens + outputTokens + thinkingTokens,
+          timedOutputTokens: outputTokens + thinkingTokens,
+          timedDurationMs: latencyMs,
+        }).outputTokPerSec
+      : 0;
+  const costUsd = Number(
+    (ev.estimatedUsd > 0 ? ev.estimatedUsd : microUsdToUsd(ev.costMicroUsd)).toFixed(6),
+  );
+
+  return {
+    requestId: ev.requestId,
+    timestamp: ev.eventTs,
+    requestedModel: ev.requestedModel,
+    servedModel: ev.servedModel,
+    budgetAction: normalizeBrokerBudgetAction(ev.budgetAction),
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    thinkingTokens,
+    costUsd,
+    latencyMs,
+    tokensPerSec,
+    clientSurface: ev.clientSurface || 'antigravity',
+    traceId: ev.traceId || '',
+  };
+}
+
+function buildDailyLimitScope(params: {
+  policy: BudgetPolicy;
+  spendUsd: number;
+  resetAtIso: string;
+  now: Date;
+}): BrokerUsageLimitScope {
+  const { policy, spendUsd, resetAtIso, now } = params;
+  const activeTopupUsd = computeActiveTopupUsd(policy, now);
+  const hasDailyCap =
+    policy.dailyUsdLimit !== null &&
+    policy.dailyUsdLimit !== undefined &&
+    Number.isFinite(policy.dailyUsdLimit) &&
+    policy.dailyUsdLimit >= 0;
+  const uncapped = !hasDailyCap;
+  const limitUsd = hasDailyCap
+    ? Number((policy.dailyUsdLimit! + activeTopupUsd).toFixed(4))
+    : 0;
+  const utilizationPct = uncapped ? 0 : computeUtilizationPct(spendUsd, limitUsd, false);
+  const remainingPct = uncapped
+    ? 100
+    : Number(Math.max(0, Math.min(100, 100 - utilizationPct)).toFixed(1));
+  const status = uncapped
+    ? 'healthy'
+    : computeBudgetStatus(
+        utilizationPct,
+        {
+          alertPct1: policy.alertPct1,
+          downgradePct: policy.downgradePct,
+          hardStopPct: policy.hardStopPct,
+          monthlyUncapped: false,
+        },
+        null,
+      );
+
+  return {
+    scope: 'user_daily',
+    label: 'Daily Personal',
+    spendUsd: Number(spendUsd.toFixed(6)),
+    limitUsd,
+    uncapped,
+    utilizationPct,
+    remainingPct,
+    status,
+    resetAtIso,
+    downgradePct: policy.downgradePct,
+    hardStopPct: policy.hardStopPct,
+    activeTopupUsd,
+  };
+}
+
+function buildMonthlyLimitScope(params: {
+  scope: 'user_monthly' | 'team_monthly' | 'bu_monthly';
+  label: string;
+  policy: BudgetPolicy;
+  spendUsd: number;
+  resetAtIso: string;
+  now: Date;
+}): BrokerUsageLimitScope {
+  const { scope, label, policy, spendUsd, resetAtIso, now } = params;
+  const activeTopupUsd = computeActiveTopupUsd(policy, now);
+  const uncapped = Boolean(policy.monthlyUncapped);
+  const limitUsd = uncapped ? 0 : computeEffectiveLimitUsd(policy, now);
+  const utilizationPct = computeUtilizationPct(spendUsd, limitUsd, uncapped);
+  const remainingPct = uncapped
+    ? 100
+    : Number(Math.max(0, Math.min(100, 100 - utilizationPct)).toFixed(1));
+  const status = computeBudgetStatus(utilizationPct, policy, null);
+
+  return {
+    scope,
+    label,
+    spendUsd: Number(spendUsd.toFixed(6)),
+    limitUsd,
+    uncapped,
+    utilizationPct,
+    remainingPct,
+    status,
+    resetAtIso,
+    downgradePct: policy.downgradePct,
+    hardStopPct: policy.hardStopPct,
+    activeTopupUsd,
+  };
+}
+
+/**
+ * Builds the strict self-only `BrokerPersonalUsageResponse` for an authenticated DPoP device.
+ * Strictly O(1) scoped to `user.userId` (zero full-org user scans or cross-user data leakage).
+ */
+export async function buildBrokerPersonalUsage(
+  services: AppServices,
+  user: User,
+  currentDeviceId: string | null,
+  options?: { isRelay?: boolean; now?: Date },
+): Promise<BrokerPersonalUsageResponse> {
+  const now = options?.now ?? new Date();
+  const opsSettings = await services.repo.getOpsSettings();
+  const tz = normalizeTimeZone(opsSettings.defaultResetTimezone);
+  const useBq = services.bqTelemetry.isFinOpsEnabled;
+  const bucketTz = useBq ? tz : 'UTC';
+
+  const bucketTodayKey = getDateKeyInTz(now, bucketTz);
+  const [bty, btm, btd] = bucketTodayKey.split('-').map(Number);
+  const bucketMonthStartDate = `${bucketTodayKey.slice(0, 7)}-01`;
+  const burnDayKeys: string[] = [];
+  for (let i = 13; i >= 0; i -= 1) {
+    burnDayKeys.push(getUtcDateKey(new Date(Date.UTC(bty, btm - 1, btd - i))));
+  }
+
+  const monthStartIso = getMonthStartIsoInTz(now, tz);
+  const dayStartIso = getDayStartIsoInTz(now, tz);
+  const fourteenDaysAgoIso = getExactLocalMidnightIsoInTz(burnDayKeys[0], bucketTz);
+  const sinceIso = [monthStartIso, fourteenDaysAgoIso].sort()[0];
+
+  const [
+    userScopeSnaps,
+    org,
+    bu,
+    team,
+    userPolicyRaw,
+    teamPolicyRaw,
+    buPolicyRaw,
+    models,
+    activeDevices,
+    userBuckets,
+    userRawTools,
+    recentEventsRes,
+    bqScopeRollup,
+  ] = await Promise.all([
+    services.budgetEngine.getUserScopeSnapshots(user, undefined, now),
+    services.repo.getOrganization(user.orgId),
+    services.repo.getBusinessUnit(user.buId),
+    services.repo.getTeam(user.teamId),
+    services.repo.getBudgetPolicy('user', user.userId),
+    services.repo.getBudgetPolicy('team', user.teamId),
+    services.repo.getBudgetPolicy('bu', user.buId),
+    services.repo.listModels(),
+    services.repo.listActiveDevicesForUser(user.userId),
+    useBq
+      ? services.bqTelemetry
+          .getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }, tz)
+          .catch(() =>
+            services.repo.getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }),
+          )
+      : services.repo.getUsageAnalyticsBuckets({ userId: user.userId, sinceIso }),
+    services.bqTelemetry.isToolUsageEnabled
+      ? services.bqTelemetry
+          .listToolUsageEventsForRange({
+            userId: user.userId,
+            sinceIso,
+            eventKind: 'tool_execution',
+            limit: 2000,
+          })
+          .catch(() =>
+            services.repo
+              .listToolUsageEvents({
+                userId: user.userId,
+                sinceIso,
+                eventKind: 'tool_execution',
+                limit: 2000,
+              })
+              .then((r) => r.events)
+              .catch(() => []),
+          )
+      : services.repo
+          .listToolUsageEvents({
+            userId: user.userId,
+            sinceIso,
+            eventKind: 'tool_execution',
+            limit: 2000,
+          })
+          .then((r) => r.events)
+          .catch(() => []),
+    useBq
+      ? services.bqTelemetry
+          .listFinOpsEvents({ userId: user.userId, limit: RECENT_REQUESTS_FETCH_LIMIT })
+          .catch(() =>
+            services.repo.listFinOpsEvents({
+              userId: user.userId,
+              limit: RECENT_REQUESTS_FETCH_LIMIT,
+            }),
+          )
+      : services.repo.listFinOpsEvents({
+          userId: user.userId,
+          limit: RECENT_REQUESTS_FETCH_LIMIT,
+        }),
+    useBq
+      ? services.bqTelemetry
+          .getScopeSpendSummary({ monthStartIso, dayStartIso })
+          .catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  const catalogById = new Map(models.map((m) => [resolveModelAlias(m.modelId), m]));
+  const aggregated = aggregatePersonalUsageBuckets({
+    buckets: userBuckets,
+    catalogById,
+    todayKey: bucketTodayKey,
+    monthStartDate: bucketMonthStartDate,
+    burnDayKeys,
+  });
+
+  const personalToolStats = computePersonalToolStats(userRawTools);
+  const topTools: BrokerTopToolItem[] = personalToolStats
+    .slice(0, TOP_TOOLS_BROKER_LIMIT)
+    .map((t) => ({
+      toolName: t.toolName,
+      category: t.category,
+      invocations: t.invocations,
+      errorCount: t.errorCount,
+    }));
+
+  const recentRequests: BrokerRecentRequestItem[] = recentEventsRes.events
+    .filter((ev) => !isSyntheticProbeRecord(ev))
+    .sort((a, b) => Date.parse(b.eventTs) - Date.parse(a.eventTs))
+    .slice(0, RECENT_REQUESTS_LIMIT)
+    .map(mapRecentRequest);
+
+  const userPolicy = userPolicyRaw ?? makeFallbackPolicy('user', user.userId);
+  const teamPolicy = teamPolicyRaw ?? makeFallbackPolicy('team', user.teamId);
+  const buPolicy = buPolicyRaw ?? makeFallbackPolicy('bu', user.buId);
+
+  const userDailySnap = userScopeSnaps.find((s) => s.scope === 'user_daily');
+  const userMonthlySnap = userScopeSnaps.find((s) => s.scope === 'user_monthly');
+  const teamMonthlySnap = userScopeSnaps.find((s) => s.scope === 'team_monthly');
+  const buMonthlySnap = userScopeSnaps.find((s) => s.scope === 'bu_monthly');
+
+  const bqUserDailyUsd = microUsdToUsd(bqScopeRollup?.dailyByUser.get(user.userId) ?? 0);
+  const bqUserMonthlyUsd = microUsdToUsd(
+    bqScopeRollup?.monthlyByUser.get(user.userId)?.spendMicroUsd ?? 0,
+  );
+  const bqTeamMonthlyUsd = microUsdToUsd(
+    bqScopeRollup?.monthlyByTeam.get(user.teamId)?.spendMicroUsd ?? 0,
+  );
+  const bqBuMonthlyUsd = microUsdToUsd(
+    bqScopeRollup?.monthlyByBu.get(user.buId)?.spendMicroUsd ?? 0,
+  );
+
+  const dailySpendUsd = Math.max(
+    userDailySnap?.spendAfterUsd ?? 0,
+    bqUserDailyUsd,
+    useBq ? aggregated.windows.today.spendUsd : 0,
+  );
+  const monthlySpendUsd = Math.max(
+    userMonthlySnap?.spendAfterUsd ?? 0,
+    bqUserMonthlyUsd,
+    useBq ? aggregated.windows.month.spendUsd : 0,
+  );
+  const teamMonthlySpendUsd = Math.max(teamMonthlySnap?.spendAfterUsd ?? 0, bqTeamMonthlyUsd);
+  const buMonthlySpendUsd = Math.max(buMonthlySnap?.spendAfterUsd ?? 0, bqBuMonthlyUsd);
+
+  const dailyResetAtIso = getNextDailyResetIsoInTz(now, tz);
+  const monthlyResetAtIso = getNextMonthlyResetIsoInTz(now, tz);
+
+  const devices: BrokerUsageDeviceItem[] = activeDevices
+    .map((d) => ({
+      deviceId: d.deviceId,
+      deviceName: d.deviceName,
+      os: d.os,
+      arch: d.arch,
+      lastSeenAt: d.lastSeenAt,
+      isCurrentDevice: currentDeviceId !== null && d.deviceId === currentDeviceId,
+    }))
+    .sort((a, b) => {
+      if (a.isCurrentDevice !== b.isCurrentDevice) return a.isCurrentDevice ? -1 : 1;
+      return Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt);
+    });
+
+  const endpoints = resolvePublicEndpoints(
+    opsSettings,
+    services.config,
+    Boolean(options?.isRelay),
+  );
+  const portalUrl = endpoints.controlPlaneHost;
+  const topUpUrl = portalUrl ? `${portalUrl}/?mode=portal#topup` : '/?mode=portal#topup';
+
+  return {
+    user: {
+      userId: user.userId,
+      email: user.email,
+      displayName: user.displayName,
+      teamName: team?.name ?? user.teamId,
+      buName: bu?.name ?? user.buId,
+      orgName: org?.name ?? user.orgId,
+      role: user.role,
+      cohortExpiresAt: team?.expiresAt ?? null,
+    },
+    currency: {
+      code: opsSettings.displayCurrency ?? 'USD',
+      exchangeRateToUsd: opsSettings.exchangeRateToUsd ?? 1,
+    },
+    limits: {
+      daily: buildDailyLimitScope({
+        policy: userPolicy,
+        spendUsd: dailySpendUsd,
+        resetAtIso: dailyResetAtIso,
+        now,
+      }),
+      monthly: buildMonthlyLimitScope({
+        scope: 'user_monthly',
+        label: 'Monthly Personal',
+        policy: userPolicy,
+        spendUsd: monthlySpendUsd,
+        resetAtIso: monthlyResetAtIso,
+        now,
+      }),
+      teamMonthly: buildMonthlyLimitScope({
+        scope: 'team_monthly',
+        label: 'Team Pool',
+        policy: teamPolicy,
+        spendUsd: teamMonthlySpendUsd,
+        resetAtIso: monthlyResetAtIso,
+        now,
+      }),
+      buMonthly: buildMonthlyLimitScope({
+        scope: 'bu_monthly',
+        label: 'BU Pool',
+        policy: buPolicy,
+        spendUsd: buMonthlySpendUsd,
+        resetAtIso: monthlyResetAtIso,
+        now,
+      }),
+    },
+    windows: aggregated.windows,
+    dailyBurn14d: aggregated.dailyBurn14d,
+    topModels: aggregated.topModels,
+    topTools,
+    recentRequests,
+    devices,
+    links: {
+      portalUrl,
+      topUpUrl,
+    },
+    syncedAt: now.toISOString(),
+  };
+}

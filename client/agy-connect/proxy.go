@@ -137,6 +137,16 @@ func (m *TokenManager) PrivateKey() *ecdsa.PrivateKey {
 	return m.privKey
 }
 
+// BrokerURL returns the configured broker base URL safely under lock.
+func (m *TokenManager) BrokerURL() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.creds == nil {
+		return ""
+	}
+	return m.creds.BrokerURL
+}
+
 // SnapshotMetadata returns non-secret identity/routing metadata safely under lock.
 func (m *TokenManager) SnapshotMetadata() (deviceID, userEmail, gatewayURL, localSecret string, tokenRemainingSec int64) {
 	m.mu.Lock()
@@ -489,6 +499,7 @@ type LoopbackProxy struct {
 	tokens     *TokenManager
 	httpClient *http.Client
 	maxBody    int64
+	usage      *UsageTracker
 }
 
 func NewLoopbackProxy(tokens *TokenManager, httpClient *http.Client) *LoopbackProxy {
@@ -499,6 +510,26 @@ func NewLoopbackProxy(tokens *TokenManager, httpClient *http.Client) *LoopbackPr
 		tokens:     tokens,
 		httpClient: httpClient,
 		maxBody:    MaxProxyRequestBodySize,
+		usage:      NewUsageTracker(tokens, httpClient),
+	}
+}
+
+// Usage returns the passive usage tracker attached to this proxy.
+func (p *LoopbackProxy) Usage() *UsageTracker {
+	return p.usage
+}
+
+// StartUsagePoller starts the adaptive burn-rate cloud usage poller.
+func (p *LoopbackProxy) StartUsagePoller(ctx context.Context) {
+	if p != nil && p.usage != nil {
+		p.usage.Start(ctx)
+	}
+}
+
+// Close stops background usage polling timers cleanly.
+func (p *LoopbackProxy) Close() {
+	if p != nil && p.usage != nil {
+		p.usage.Close()
 	}
 }
 
@@ -579,6 +610,12 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 5b. Loopback personal usage endpoint (guarded by Host, Origin/CSRF, and X-AGY-Local-Secret).
+	if r.URL.Path == "/_agy_connect/usage" {
+		p.usage.HandleUsageEndpoint(w, r)
+		return
+	}
+
 	cleanPath := strings.TrimPrefix(r.URL.Path, "/")
 
 	// 6. Immediately acknowledge Antigravity /v1internal:* & /v1beta:* telemetry endpoints.
@@ -656,6 +693,7 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upReq.Header.Set("Authorization", "Bearer "+accessToken)
 	upReq.Header.Set("DPoP", dpopProof)
 
+	reqStarted := p.tokens.now()
 	upResp, err := p.httpClient.Do(upReq)
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -673,14 +711,22 @@ func (p *LoopbackProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.tokens.Invalidate(accessToken)
 	}
 
+	var obs *StreamUsageObserver
+	if p.usage != nil && isTrackableInferenceCall(r.Method, cleanPath, upResp.Header) {
+		obs = p.usage.BeginCall(cleanPath, reqStarted, upResp.StatusCode, upResp.Header)
+	}
+
 	copySanitizedResponseHeaders(w.Header(), upResp.Header)
 	w.WriteHeader(upResp.StatusCode)
 
-	// 12. Stream upstream response body unbuffered via http.Flusher (SSE-safe).
-	streamWithFlush(w, upResp.Body)
+	// 12. Stream upstream response body unbuffered via http.Flusher (SSE-safe) while tapping usage passively.
+	streamWithFlush(w, upResp.Body, obs)
+	if obs != nil {
+		obs.Finish()
+	}
 }
 
-func streamWithFlush(w http.ResponseWriter, body io.Reader) {
+func streamWithFlush(w http.ResponseWriter, body io.Reader, obs *StreamUsageObserver) {
 	flusher, canFlush := w.(http.Flusher)
 	buf := make([]byte, 4096)
 	for {
@@ -691,6 +737,9 @@ func streamWithFlush(w http.ResponseWriter, body io.Reader) {
 			}
 			if canFlush {
 				flusher.Flush()
+			}
+			if obs != nil {
+				obs.ObserveChunk(buf[:n])
 			}
 		}
 		if err != nil {

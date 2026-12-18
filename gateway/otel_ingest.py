@@ -980,6 +980,29 @@ def _extract_query_string(request: Any) -> str:
     return ""
 
 
+def _extract_broker_access_token(req_headers: Mapping[str, str]) -> Optional[str]:
+    """Extract raw `agy_bt_...` token from inbound Authorization (Bearer/DPoP) or X-AGY-Broker-Access-Token."""
+    auth_val = (req_headers.get("authorization") or "").strip()
+    if auth_val:
+        parts = auth_val.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() in ("bearer", "dpop"):
+            candidate = parts[1].strip()
+            if (
+                candidate.startswith("agy_bt_")
+                and len(candidate) > len("agy_bt_")
+                and not any(ch.isspace() for ch in candidate)
+            ):
+                return candidate
+    direct_tok = (req_headers.get("x-agy-broker-access-token") or "").strip()
+    if (
+        direct_tok.startswith("agy_bt_")
+        and len(direct_tok) > len("agy_bt_")
+        and not any(ch.isspace() for ch in direct_tok)
+    ):
+        return direct_tok
+    return None
+
+
 class BrokerRelayProxy:
     """Allowlisted IAP / Cloud Run IAM relay for public `/agy-broker/*` setup and token routes."""
 
@@ -1122,6 +1145,7 @@ class BrokerRelayProxy:
         upstream_path: str,
         stream_binary: bool = False,
         max_download_bytes: int = MAX_BROKER_RELAY_DOWNLOAD_BYTES,
+        forward_broker_token: bool = False,
     ) -> Any:
         base_url = (
             self._base_url
@@ -1167,6 +1191,11 @@ class BrokerRelayProxy:
             upstream_headers["Accept"] = req_headers["accept"]
         if req_headers.get("user-agent"):
             upstream_headers["User-Agent"] = req_headers["user-agent"]
+
+        if forward_broker_token:
+            broker_token = _extract_broker_access_token(req_headers)
+            if broker_token:
+                upstream_headers["X-AGY-Broker-Access-Token"] = broker_token
 
         if use_iap_signed_jwt:
             signed_jwt = await self.get_signed_iap_jwt(base_url)
@@ -1454,6 +1483,15 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
     @router.post("/revoke")
     async def relay_broker_revoke(request: Request) -> Any:
         return await active_proxy.forward(request, method="POST", upstream_path="/api/v1/broker/revoke")
+
+    @router.get("/me/usage")
+    async def relay_broker_me_usage(request: Request) -> Any:
+        return await active_proxy.forward(
+            request,
+            method="GET",
+            upstream_path="/api/v1/broker/me/usage",
+            forward_broker_token=True,
+        )
 
     return router
 

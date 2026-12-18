@@ -8,6 +8,11 @@ const {
   parseBrokerTokenExpiryMs,
   timingSafeEqualStrings,
 } = require('./dpopCrypto');
+const {
+  createUsageTracker,
+  extractRequestedModelFromPath,
+  isInferenceRequest,
+} = require('./usageTracker');
 
 const DEFAULT_PORT = 8787;
 const DEFAULT_REFRESH_LEAD_MS = 2 * 60 * 1000; // 2 minutes
@@ -501,6 +506,8 @@ class LoopbackProxy {
    *   onAuthFailure?: (err: BrokerAuthError) => void,
    *   onAuthRecovered?: () => void,
    *   onAllowedModels?: (allowedModels: Array<object>) => Promise<void> | void,
+   *   usageTracker?: ReturnType<typeof createUsageTracker>,
+   *   usageTrackerOptions?: object,
    *   refreshLeadMs?: number,
    *   permanentErrorBackoffMs?: number,
    *   maxBodyBytes?: number,
@@ -570,6 +577,27 @@ class LoopbackProxy {
     this._lastErrorMessage = null;
     this._refreshInFlight = null;
     this._server = null;
+
+    if (options.usageTracker && typeof options.usageTracker === 'object') {
+      this._usageTracker = options.usageTracker;
+      this._ownsUsageTracker = false;
+    } else {
+      this._usageTracker = createUsageTracker({
+        getAccessToken: () => this.getValidAccessToken(),
+        getAuthContext: () => ({
+          brokerUrl: this._brokerUrl,
+          privateJwk: this._privateJwk,
+          publicJwk: this._publicJwk,
+        }),
+        onUnauthorizedAccessToken: (failedTok) => this.invalidateAccessToken(failedTok),
+        nowFn: this._nowFn,
+        logger: this._logger,
+        ...(options.usageTrackerOptions && typeof options.usageTrackerOptions === 'object'
+          ? options.usageTrackerOptions
+          : {}),
+      });
+      this._ownsUsageTracker = true;
+    }
   }
 
   _resolveInitialExpiry(accessToken, explicitExpiry) {
@@ -596,6 +624,14 @@ class LoopbackProxy {
 
   get isRunning() {
     return Boolean(this._server && this._server.listening);
+  }
+
+  get usageTracker() {
+    return this._usageTracker;
+  }
+
+  getUsageSnapshot() {
+    return this._usageTracker ? this._usageTracker.getSnapshot() : null;
   }
 
   /**
@@ -921,6 +957,9 @@ class LoopbackProxy {
    * @returns {Promise<void>}
    */
   stop() {
+    if (this._usageTracker && this._ownsUsageTracker) {
+      this._usageTracker.stop();
+    }
     this._accessToken = null;
     this._tokenExpiresAtMs = 0;
     this._permanentError = null;
@@ -1036,6 +1075,37 @@ class LoopbackProxy {
       return;
     }
 
+    // 5b. Authenticated local usage endpoint (exact shared contract with Go CLI daemon)
+    if (decodedPath === '/_agy_connect/usage') {
+      if ((req.method || 'GET').toUpperCase() !== 'GET') {
+        writeJson(res, 405, { error: 'Method not allowed' });
+        return;
+      }
+      const queryParams = new URLSearchParams(rawQueryPart);
+      const forceRefresh =
+        queryParams.get('refresh') === '1' || queryParams.get('refresh') === 'true';
+      if (forceRefresh && this._usageTracker) {
+        try {
+          await this._usageTracker.refreshCloud({ force: true });
+        } catch {
+          // Tracker records lastCloudError and preserves cached/local data
+        }
+      }
+      const snapshot = this._usageTracker
+        ? this._usageTracker.getSnapshot()
+        : {
+            ok: true,
+            source: 'local_only',
+            cloud: null,
+            localSession: null,
+            lastCloudSyncAt: null,
+            lastCloudError: null,
+            stale: false,
+          };
+      writeJson(res, 200, snapshot, { 'Cache-Control': 'no-store' });
+      return;
+    }
+
     const cleanPath = decodedPath.replace(/^\/+/, '');
 
     // 6. Immediately acknowledge Antigravity /v1internal:* and /v1beta:* RPC probes
@@ -1125,6 +1195,8 @@ class LoopbackProxy {
     const transport = parsedTarget.protocol === 'https:' ? https : http;
 
     // 11. Forward upstream and stream response unbuffered via Node pipe (SSE-safe)
+    const requestStartedAtMs = this._nowFn();
+    const requestedModelHint = extractRequestedModelFromPath(cleanPath);
     await new Promise((resolve) => {
       let settled = false;
       const done = () => {
@@ -1149,6 +1221,23 @@ class LoopbackProxy {
             this.invalidateAccessToken(accessToken);
           }
 
+          const shouldTap = Boolean(
+            this._usageTracker && isInferenceRequest(method, cleanPath, upRes.headers),
+          );
+          const streamTap = shouldTap
+            ? this._usageTracker.createStreamTap({
+                requestedModel: requestedModelHint,
+                startedAtMs: requestStartedAtMs,
+                statusCode,
+                responseHeaders: upRes.headers,
+              })
+            : null;
+
+          if (streamTap) {
+            upRes.on('data', (chunk) => streamTap.onChunk(chunk));
+            upRes.on('end', () => streamTap.onEnd());
+          }
+
           const outHeaders = sanitizeResponseHeaders(upRes.headers);
           if (res.socket && typeof res.socket.setNoDelay === 'function') {
             res.socket.setNoDelay(true);
@@ -1157,6 +1246,9 @@ class LoopbackProxy {
           res.flushHeaders();
 
           upRes.on('error', () => {
+            if (streamTap) {
+              streamTap.onError();
+            }
             if (!res.writableEnded) {
               res.end();
             }

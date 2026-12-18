@@ -42,6 +42,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import pathlib
 import random
@@ -56,7 +57,7 @@ try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
-from typing import Any, AsyncGenerator, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, AsyncGenerator, Callable, Dict, Iterator, List, Mapping, Optional, Set, Tuple
 from urllib.parse import quote, urlparse
 
 
@@ -3075,6 +3076,57 @@ class NativeGenAIModelArmorCallback(CustomLogger):
                     pass
 
 
+_LUA_CHECK_RETURN_SENTINEL = (
+    '  return { action, triggered_scope, highest_pct, table.concat(new_alerts, ",") }'
+)
+
+_LUA_USER_SNAPSHOT_RETURN_BLOCK = """\
+  local user_snap = ""
+  if KEYS[1] and KEYS[4] then
+    local function read_user_scope_snapshot(spend_key, inflight_key, policy_key, idx)
+      local spend_m = tonumber(redis.call("GET", spend_key)) or 0
+      local inflight_m = 0
+      if pruned_scopes[idx] or (action ~= "BLOCK" and est_micro > 0) then
+        inflight_m = tonumber(redis.call("GET", inflight_key)) or 0
+      else
+        inflight_m = prune_and_get_inflight(inflight_key, now_sec, key_ttl)
+      end
+      local raw_lim = redis.call("HGET", policy_key, "limit_micro_usd")
+      local is_uncapped = (redis.call("HGET", policy_key, "monthly_uncapped") == "1")
+      local lim_val = tonumber(raw_lim)
+      local eff_lim = -1
+      if is_uncapped then
+        eff_lim = -1
+      elseif lim_val and lim_val >= 0 then
+        eff_lim = lim_val + sum_active_topups(policy_key, now_sec)
+      end
+      local total_m = spend_m + inflight_m
+      if action == "BLOCK" and triggered_scope == ARGV[5 + idx] and eff_lim > 0 then
+        total_m = total_m + est_micro
+      end
+      return total_m, eff_lim, (is_uncapped and 1 or 0)
+    end
+    local ud_spend, ud_limit, ud_uncapped = read_user_scope_snapshot(KEYS[1], KEYS[2], KEYS[3], 0)
+    local um_spend, um_limit, um_uncapped = read_user_scope_snapshot(KEYS[4], KEYS[5], KEYS[6], 1)
+    user_snap = table.concat({
+      string.format("%.0f", math.floor(um_spend)),
+      string.format("%.0f", math.floor(um_limit)),
+      tostring(um_uncapped),
+      string.format("%.0f", math.floor(ud_spend)),
+      string.format("%.0f", math.floor(ud_limit)),
+      tostring(ud_uncapped),
+    }, "|")
+  end
+  return { action, triggered_scope, highest_pct, table.concat(new_alerts, ","), user_snap }"""
+
+
+def _augment_budget_lua_with_user_snapshot(raw_lua: str) -> str:
+    """Extend CHECK_AND_RESERVE return tuple with atomic user monthly/daily snapshot (zero extra RTTs)."""
+    if raw_lua.count(_LUA_CHECK_RETURN_SENTINEL) != 1:
+        return raw_lua
+    return raw_lua.replace(_LUA_CHECK_RETURN_SENTINEL, _LUA_USER_SNAPSHOT_RETURN_BLOCK, 1)
+
+
 class HierarchicalBudgetCallback(CustomLogger):
     """Atomic 5-scope USD budget enforcement, graceful Flash downgrade & split-plane logging."""
 
@@ -3084,8 +3136,10 @@ class HierarchicalBudgetCallback(CustomLogger):
         self._lua_sha: Optional[str] = None
         self._redis_lock = asyncio.Lock()
         self._temp_ca_path: Optional[str] = None
-        self._lua_source = (pathlib.Path(__file__).parent / "redis_budget.lua").read_text(
-            encoding="utf-8"
+        self._lua_source = _augment_budget_lua_with_user_snapshot(
+            (pathlib.Path(__file__).parent / "redis_budget.lua").read_text(
+                encoding="utf-8"
+            )
         )
         self._fail_open = os.getenv("BUDGET_FAIL_OPEN", "false").lower() == "true"
         self._portal_url = os.getenv("CONTROL_PLANE_PORTAL_URL", "https://ai-portal.corp.internal")
@@ -4195,6 +4249,122 @@ class HierarchicalBudgetCallback(CustomLogger):
         )
 
     @staticmethod
+    def _parse_user_budget_snapshot(raw_snapshot: Any) -> Dict[str, Any]:
+        """Parse optional 5th Lua return value into user monthly/daily spend, limit, and pct."""
+        if raw_snapshot is None:
+            return {}
+        if isinstance(raw_snapshot, Mapping):
+            return {
+                "user_monthly_spend_usd": raw_snapshot.get("user_monthly_spend_usd"),
+                "user_monthly_limit_usd": raw_snapshot.get("user_monthly_limit_usd"),
+                "user_monthly_uncapped": bool(raw_snapshot.get("user_monthly_uncapped", False)),
+                "user_monthly_pct": raw_snapshot.get("user_monthly_pct"),
+                "user_daily_spend_usd": raw_snapshot.get("user_daily_spend_usd"),
+                "user_daily_limit_usd": raw_snapshot.get("user_daily_limit_usd"),
+                "user_daily_pct": raw_snapshot.get("user_daily_pct"),
+            }
+        if isinstance(raw_snapshot, (bytes, bytearray)):
+            raw_text = raw_snapshot.decode("utf-8", errors="replace").strip()
+        else:
+            raw_text = str(raw_snapshot).strip()
+        if not raw_text:
+            return {}
+        parts = raw_text.split("|")
+        if len(parts) < 6:
+            return {}
+        try:
+            um_spend_m = max(0, int(float(parts[0])))
+            um_limit_m = int(float(parts[1]))
+            um_uncapped = parts[2].strip() == "1"
+            ud_spend_m = max(0, int(float(parts[3])))
+            ud_limit_m = int(float(parts[4]))
+            ud_uncapped = parts[5].strip() == "1"
+        except (TypeError, ValueError):
+            return {}
+
+        um_spend_usd = um_spend_m / MICRO_USD
+        if um_uncapped:
+            um_limit_usd: Optional[float] = None
+            um_pct: Optional[float] = 0.0
+        elif um_limit_m >= 0:
+            um_limit_usd = um_limit_m / MICRO_USD
+            um_pct = round((um_spend_m * 100.0) / um_limit_m, 1) if um_limit_m > 0 else 100.0
+        else:
+            um_limit_usd = None
+            um_pct = None
+
+        ud_spend_usd = ud_spend_m / MICRO_USD
+        if not ud_uncapped and ud_limit_m >= 0:
+            ud_limit_usd: Optional[float] = ud_limit_m / MICRO_USD
+            ud_pct: Optional[float] = (
+                round((ud_spend_m * 100.0) / ud_limit_m, 1) if ud_limit_m > 0 else 100.0
+            )
+        else:
+            ud_limit_usd = None
+            ud_pct = None
+
+        return {
+            "user_monthly_spend_usd": um_spend_usd,
+            "user_monthly_limit_usd": um_limit_usd,
+            "user_monthly_uncapped": um_uncapped,
+            "user_monthly_pct": um_pct,
+            "user_daily_spend_usd": ud_spend_usd,
+            "user_daily_limit_usd": ud_limit_usd,
+            "user_daily_pct": ud_pct,
+        }
+
+    @staticmethod
+    def _append_user_budget_headers(
+        headers: Dict[str, str],
+        ctx: Mapping[str, Any],
+    ) -> None:
+        """Attach live X-AGY-User-* personal budget snapshot headers from ctx when known."""
+        monthly_spend = ctx.get("user_monthly_spend_usd")
+        if (
+            isinstance(monthly_spend, (int, float))
+            and not isinstance(monthly_spend, bool)
+            and math.isfinite(float(monthly_spend))
+        ):
+            headers["X-AGY-User-Spend-Usd"] = f"{float(monthly_spend):.4f}"
+
+        monthly_uncapped = bool(ctx.get("user_monthly_uncapped", False))
+        monthly_limit = ctx.get("user_monthly_limit_usd")
+        if monthly_uncapped:
+            headers["X-AGY-User-Limit-Usd"] = "uncapped"
+        elif (
+            isinstance(monthly_limit, (int, float))
+            and not isinstance(monthly_limit, bool)
+            and math.isfinite(float(monthly_limit))
+        ):
+            headers["X-AGY-User-Limit-Usd"] = f"{float(monthly_limit):.2f}"
+
+        monthly_pct = ctx.get("user_monthly_pct")
+        if (
+            isinstance(monthly_pct, (int, float))
+            and not isinstance(monthly_pct, bool)
+            and math.isfinite(float(monthly_pct))
+        ):
+            headers["X-AGY-User-Pct"] = f"{float(monthly_pct):.1f}"
+        elif monthly_uncapped:
+            headers["X-AGY-User-Pct"] = "0.0"
+
+        daily_spend = ctx.get("user_daily_spend_usd")
+        if (
+            isinstance(daily_spend, (int, float))
+            and not isinstance(daily_spend, bool)
+            and math.isfinite(float(daily_spend))
+        ):
+            headers["X-AGY-User-Daily-Spend-Usd"] = f"{float(daily_spend):.4f}"
+
+        daily_pct = ctx.get("user_daily_pct")
+        if (
+            isinstance(daily_pct, (int, float))
+            and not isinstance(daily_pct, bool)
+            and math.isfinite(float(daily_pct))
+        ):
+            headers["X-AGY-User-Daily-Pct"] = f"{float(daily_pct):.1f}"
+
+    @staticmethod
     def _extract_model_armor_ms(container: Any) -> Optional[int]:
         ma_state = _lookup_metadata_key(container, "_agy_model_armor")
         if not isinstance(ma_state, dict):
@@ -4426,6 +4596,9 @@ class HierarchicalBudgetCallback(CustomLogger):
                     int(result[2]),
                     str(result[3]),
                 )
+                user_snapshot = self._parse_user_budget_snapshot(
+                    result[4] if len(result) >= 5 else None
+                )
             except Exception as exc:
                 check_ms = int(round((time.monotonic() - budget_t0) * 1000.0))
                 logger.exception("Redis hierarchical budget check failed: %s", exc)
@@ -4504,13 +4677,32 @@ class HierarchicalBudgetCallback(CustomLogger):
                 scope_label_human = SCOPE_DISPLAY_LABELS.get(
                     triggered_scope, f"AI budget ({triggered_scope})"
                 )
-                spend_usd_opt, limit_usd_opt = await self._fetch_scope_spend_and_limit(
-                    triggered_scope=triggered_scope,
-                    hierarchy=hierarchy,
-                    now_utc=now_utc,
-                    org_tz=org_tz,
-                    est_reservation_micro=est_reservation_micro,
-                )
+                if (
+                    triggered_scope == "user_monthly"
+                    and user_snapshot.get("user_monthly_spend_usd") is not None
+                    and user_snapshot.get("user_monthly_limit_usd") is not None
+                ):
+                    spend_usd_opt: Optional[float] = round(
+                        float(user_snapshot["user_monthly_spend_usd"]), 2
+                    )
+                    limit_usd_opt: Optional[float] = round(
+                        float(user_snapshot["user_monthly_limit_usd"]), 2
+                    )
+                elif (
+                    triggered_scope == "user_daily"
+                    and user_snapshot.get("user_daily_spend_usd") is not None
+                    and user_snapshot.get("user_daily_limit_usd") is not None
+                ):
+                    spend_usd_opt = round(float(user_snapshot["user_daily_spend_usd"]), 2)
+                    limit_usd_opt = round(float(user_snapshot["user_daily_limit_usd"]), 2)
+                else:
+                    spend_usd_opt, limit_usd_opt = await self._fetch_scope_spend_and_limit(
+                        triggered_scope=triggered_scope,
+                        hierarchy=hierarchy,
+                        now_utc=now_utc,
+                        org_tz=org_tz,
+                        est_reservation_micro=est_reservation_micro,
+                    )
                 usage_summary = (
                     f"${spend_usd_opt:.2f} / ${limit_usd_opt:.2f}, {highest_pct}% used"
                     if (spend_usd_opt is not None and limit_usd_opt is not None)
@@ -4521,6 +4713,43 @@ class HierarchicalBudgetCallback(CustomLogger):
                     triggered_scope, now_utc, org_tz
                 )
                 topup_url = self._portal_topup_url(triggered_scope)
+                block_headers: Dict[str, str] = {
+                    "Retry-After": str(retry_after_sec),
+                    "X-AGY-Requested-Model": requested_model,
+                    "X-AGY-Served-Model": requested_model,
+                    "X-AGY-Budget-Action": "blocked",
+                    "X-AGY-Triggered-Scope": triggered_scope,
+                    "X-AGY-Request-Id": request_id,
+                    "X-AGY-Trace-Id": trace_id,
+                }
+                block_ctx: Dict[str, Any] = dict(user_snapshot)
+                if (
+                    triggered_scope == "user_monthly"
+                    and block_ctx.get("user_monthly_spend_usd") is None
+                    and spend_usd_opt is not None
+                    and limit_usd_opt is not None
+                ):
+                    block_ctx["user_monthly_spend_usd"] = spend_usd_opt
+                    block_ctx["user_monthly_limit_usd"] = limit_usd_opt
+                    block_ctx["user_monthly_uncapped"] = False
+                    block_ctx["user_monthly_pct"] = (
+                        round((spend_usd_opt * 100.0) / limit_usd_opt, 1)
+                        if limit_usd_opt > 0
+                        else 100.0
+                    )
+                elif (
+                    triggered_scope == "user_daily"
+                    and block_ctx.get("user_daily_spend_usd") is None
+                    and spend_usd_opt is not None
+                    and limit_usd_opt is not None
+                ):
+                    block_ctx["user_daily_spend_usd"] = spend_usd_opt
+                    block_ctx["user_daily_pct"] = (
+                        round((spend_usd_opt * 100.0) / limit_usd_opt, 1)
+                        if limit_usd_opt > 0
+                        else 100.0
+                    )
+                self._append_user_budget_headers(block_headers, block_ctx)
                 raise HTTPException(
                     status_code=429,
                     detail=(
@@ -4529,11 +4758,7 @@ class HierarchicalBudgetCallback(CustomLogger):
                         f"Request a temporary top-up at {topup_url} "
                         f"(request_id={request_id})"
                     ),
-                    headers={
-                        "Retry-After": str(retry_after_sec),
-                        "X-AGY-Triggered-Scope": triggered_scope,
-                        "X-AGY-Request-Id": request_id,
-                    },
+                    headers=block_headers,
                 )
 
             served_model = requested_model
@@ -4606,6 +4831,12 @@ class HierarchicalBudgetCallback(CustomLogger):
             "wire_protocol": wire_protocol,
             "budget_action": effective_action,
             "triggered_scope": triggered_scope,
+            "user_monthly_spend_usd": user_snapshot.get("user_monthly_spend_usd"),
+            "user_monthly_limit_usd": user_snapshot.get("user_monthly_limit_usd"),
+            "user_monthly_uncapped": bool(user_snapshot.get("user_monthly_uncapped", False)),
+            "user_monthly_pct": user_snapshot.get("user_monthly_pct"),
+            "user_daily_spend_usd": user_snapshot.get("user_daily_spend_usd"),
+            "user_daily_pct": user_snapshot.get("user_daily_pct"),
             "client_surface": client_surface,
             "client_ip_hash": client_ip_hash,
             "auth_method": auth_method,
@@ -4831,11 +5062,16 @@ class HierarchicalBudgetCallback(CustomLogger):
             "X-AGY-Request-Id": str(ctx.get("request_id", "")),
             "X-AGY-Trace-Id": str(ctx.get("trace_id", "")),
         }
-        if ctx.get("budget_action") == "DOWNGRADE":
+        action_raw = str(ctx.get("budget_action") or "").upper()
+        if action_raw == "DOWNGRADE":
             headers["X-AGY-Budget-Action"] = "downgraded"
+            headers["X-AGY-Triggered-Scope"] = str(ctx.get("triggered_scope", ""))
+        elif action_raw == "BLOCK":
+            headers["X-AGY-Budget-Action"] = "blocked"
             headers["X-AGY-Triggered-Scope"] = str(ctx.get("triggered_scope", ""))
         else:
             headers["X-AGY-Budget-Action"] = "allowed"
+        self._append_user_budget_headers(headers, ctx)
         return headers
 
     async def async_post_call_failure_hook(

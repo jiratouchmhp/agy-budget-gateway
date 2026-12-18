@@ -16,7 +16,11 @@ export const REQUIRED_SRC_FILES = [
   'loopbackProxy.js',
   'uninstallHook.js',
   'uriValidator.js',
+  'usageTracker.js',
+  'usageWebview.js',
 ];
+
+export const REQUIRED_ASSET_FILES = ['antigravity-activitybar.svg'];
 
 // Precompute standard IEEE 802.3 CRC-32 lookup table (polynomial 0xedb88320).
 const CRC32_TABLE = (() => {
@@ -158,6 +162,7 @@ export function renderContentTypesXml() {
   <Default Extension=".vsixmanifest" ContentType="text/xml" />
   <Default Extension=".json" ContentType="application/json" />
   <Default Extension=".js" ContentType="application/javascript" />
+  <Default Extension=".svg" ContentType="image/svg+xml" />
   <Default Extension=".md" ContentType="text/markdown" />
   <Default Extension=".txt" ContentType="text/plain" />
 </Types>
@@ -211,6 +216,7 @@ export function buildVsix({ rootDir = DEFAULT_ROOT_DIR, outPath } = {}) {
   const pkgPath = path.join(resolvedRoot, 'package.json');
   const readmePath = path.join(resolvedRoot, 'README.md');
   const srcDir = path.join(resolvedRoot, 'src');
+  const assetsDir = path.join(resolvedRoot, 'assets');
 
   const pkgRaw = fs.readFileSync(pkgPath);
   const pkg = JSON.parse(pkgRaw.toString('utf8'));
@@ -234,6 +240,22 @@ export function buildVsix({ rootDir = DEFAULT_ROOT_DIR, outPath } = {}) {
     if (!srcFiles.includes(requiredFile)) {
       throw new Error(
         `Required extension source file missing under ${srcDir}: ${requiredFile}`,
+      );
+    }
+  }
+
+  const assetFiles = fs.existsSync(assetsDir)
+    ? fs
+        .readdirSync(assetsDir, { withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => entry.name)
+        .sort()
+    : [];
+
+  for (const requiredAsset of REQUIRED_ASSET_FILES) {
+    if (!assetFiles.includes(requiredAsset)) {
+      throw new Error(
+        `Required extension asset missing under ${assetsDir}: ${requiredAsset}`,
       );
     }
   }
@@ -266,6 +288,14 @@ export function buildVsix({ rootDir = DEFAULT_ROOT_DIR, outPath } = {}) {
     entries.push({
       name: `extension/src/${filename}`,
       data: fs.readFileSync(path.join(srcDir, filename)),
+      mtime: fixedMtime,
+    });
+  }
+
+  for (const filename of assetFiles) {
+    entries.push({
+      name: `extension/assets/${filename}`,
+      data: fs.readFileSync(path.join(assetsDir, filename)),
       mtime: fixedMtime,
     });
   }

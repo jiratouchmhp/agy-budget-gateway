@@ -1,0 +1,1590 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	maxLocalCallRingSize       = 50
+	maxStreamTailBufferBytes   = 64 * 1024 // 64 KB bounded tail buffer
+	maxStreamLineBufferBytes   = 16 * 1024 // 16 KB bounded incremental SSE line buffer
+	defaultIdlePollInterval    = 5 * time.Minute
+	defaultMinPollInterval     = 30 * time.Second
+	defaultPostCallDebounce    = 2 * time.Second
+	defaultCloudStaleThreshold = 10 * time.Minute
+)
+
+// Exact wire contract DTOs matching Control Plane GET /api/v1/broker/me/usage
+// and LiteLLM Gateway relay GET /agy-broker/me/usage.
+
+type BrokerUsageUser struct {
+	UserID          string  `json:"userId"`
+	Email           string  `json:"email"`
+	DisplayName     string  `json:"displayName"`
+	TeamName        string  `json:"teamName"`
+	BUName          string  `json:"buName"`
+	OrgName         string  `json:"orgName"`
+	Role            string  `json:"role"`
+	CohortExpiresAt *string `json:"cohortExpiresAt"`
+}
+
+type BrokerUsageCurrency struct {
+	Code              string  `json:"code"`
+	ExchangeRateToUsd float64 `json:"exchangeRateToUsd"`
+}
+
+type BrokerUsageLimitScope struct {
+	Scope          string   `json:"scope"`
+	Label          string   `json:"label"`
+	SpendUsd       float64  `json:"spendUsd"`
+	LimitUsd       *float64 `json:"limitUsd"`
+	Uncapped       bool     `json:"uncapped"`
+	UtilizationPct float64  `json:"utilizationPct"`
+	RemainingPct   float64  `json:"remainingPct"`
+	Status         string   `json:"status"`
+	ResetAtIso     string   `json:"resetAtIso"`
+	DowngradePct   float64  `json:"downgradePct"`
+	HardStopPct    float64  `json:"hardStopPct"`
+	ActiveTopupUsd float64  `json:"activeTopupUsd"`
+}
+
+// EffectiveLimit returns the finite USD limit and true when capped, or (0, false) when uncapped.
+func (s *BrokerUsageLimitScope) EffectiveLimit() (float64, bool) {
+	if s == nil || s.Uncapped || s.LimitUsd == nil || *s.LimitUsd <= 0 {
+		return 0, false
+	}
+	return *s.LimitUsd, true
+}
+
+type BrokerUsageLimits struct {
+	Daily       *BrokerUsageLimitScope `json:"daily,omitempty"`
+	Monthly     *BrokerUsageLimitScope `json:"monthly,omitempty"`
+	TeamMonthly *BrokerUsageLimitScope `json:"teamMonthly,omitempty"`
+	BUMonthly   *BrokerUsageLimitScope `json:"buMonthly,omitempty"`
+}
+
+type BrokerUsageWindow struct {
+	TotalTokens       int64   `json:"totalTokens"`
+	InputTokens       int64   `json:"inputTokens"`
+	CachedInputTokens int64   `json:"cachedInputTokens"`
+	OutputTokens      int64   `json:"outputTokens"`
+	ThinkingTokens    int64   `json:"thinkingTokens"`
+	SpendUsd          float64 `json:"spendUsd"`
+	CacheSavedUsd     float64 `json:"cacheSavedUsd"`
+	CacheHitRatePct   float64 `json:"cacheHitRatePct"`
+	RequestCount      int64   `json:"requestCount"`
+	AvgTokensPerSec   float64 `json:"avgTokensPerSec"`
+}
+
+type BrokerUsageWindows struct {
+	Today      BrokerUsageWindow `json:"today"`
+	Month      BrokerUsageWindow `json:"month"`
+	Rolling14d BrokerUsageWindow `json:"rolling14d"`
+}
+
+type BrokerDailyBurnPoint struct {
+	Date        string  `json:"date"`
+	SpendUsd    float64 `json:"spendUsd"`
+	TotalTokens int64   `json:"totalTokens"`
+	Requests    int64   `json:"requests"`
+}
+
+type BrokerTopModel struct {
+	ModelID       string  `json:"modelId"`
+	DisplayName   string  `json:"displayName"`
+	Provider      string  `json:"provider"`
+	SpendUsd      float64 `json:"spendUsd"`
+	TotalTokens   int64   `json:"totalTokens"`
+	Requests      int64   `json:"requests"`
+	SpendSharePct float64 `json:"spendSharePct"`
+}
+
+type BrokerTopTool struct {
+	ToolName    string `json:"toolName"`
+	Category    string `json:"category"`
+	Invocations int64  `json:"invocations"`
+	ErrorCount  int64  `json:"errorCount"`
+}
+
+type BrokerRecentRequest struct {
+	RequestID         string  `json:"requestId"`
+	Timestamp         string  `json:"timestamp"`
+	RequestedModel    string  `json:"requestedModel"`
+	ServedModel       string  `json:"servedModel"`
+	BudgetAction      string  `json:"budgetAction"`
+	InputTokens       int64   `json:"inputTokens"`
+	CachedInputTokens int64   `json:"cachedInputTokens"`
+	OutputTokens      int64   `json:"outputTokens"`
+	ThinkingTokens    int64   `json:"thinkingTokens"`
+	CostUsd           float64 `json:"costUsd"`
+	LatencyMs         int64   `json:"latencyMs"`
+	TokensPerSec      float64 `json:"tokensPerSec"`
+	ClientSurface     string  `json:"clientSurface"`
+	TraceID           string  `json:"traceId"`
+}
+
+type BrokerEnrolledDevice struct {
+	DeviceID        string `json:"deviceId"`
+	DeviceName      string `json:"deviceName"`
+	OS              string `json:"os"`
+	Arch            string `json:"arch"`
+	LastSeenAt      string `json:"lastSeenAt"`
+	IsCurrentDevice bool   `json:"isCurrentDevice"`
+}
+
+type BrokerUsageLinks struct {
+	PortalURL string `json:"portalUrl"`
+	TopUpURL  string `json:"topUpUrl"`
+}
+
+type BrokerPersonalUsageResponse struct {
+	User           BrokerUsageUser        `json:"user"`
+	Currency       BrokerUsageCurrency    `json:"currency"`
+	Limits         BrokerUsageLimits      `json:"limits"`
+	Windows        BrokerUsageWindows     `json:"windows"`
+	DailyBurn14d   []BrokerDailyBurnPoint `json:"dailyBurn14d"`
+	TopModels      []BrokerTopModel       `json:"topModels"`
+	TopTools       []BrokerTopTool        `json:"topTools"`
+	RecentRequests []BrokerRecentRequest  `json:"recentRequests"`
+	Devices        []BrokerEnrolledDevice `json:"devices"`
+	Links          BrokerUsageLinks       `json:"links"`
+	SyncedAt       string                 `json:"syncedAt"`
+}
+
+// LocalCallRecord holds metadata-only telemetry for a proxied LLM request.
+// Prompt text, response bodies, refresh tokens, and access tokens are NEVER stored.
+type LocalCallRecord struct {
+	RequestID         string  `json:"requestId"`
+	Timestamp         string  `json:"timestamp"`
+	RequestedModel    string  `json:"requestedModel"`
+	ServedModel       string  `json:"servedModel"`
+	BudgetAction      string  `json:"budgetAction"`
+	TriggeredScope    string  `json:"triggeredScope,omitempty"`
+	HTTPStatus        int     `json:"httpStatus"`
+	InputTokens       int64   `json:"inputTokens"`
+	CachedInputTokens int64   `json:"cachedInputTokens"`
+	OutputTokens      int64   `json:"outputTokens"`
+	ThinkingTokens    int64   `json:"thinkingTokens"`
+	TotalTokens       int64   `json:"totalTokens"`
+	EstimatedCostUsd  float64 `json:"estimatedCostUsd"`
+	LatencyMs         int64   `json:"latencyMs"`
+	TokensPerSec      float64 `json:"tokensPerSec"`
+	TraceID           string  `json:"traceId,omitempty"`
+}
+
+// LocalSessionUsage matches the shared /_agy_connect/usage `localSession` contract.
+type LocalSessionUsage struct {
+	StartedAt               string            `json:"startedAt"`
+	RequestCount            int64             `json:"requestCount"`
+	TotalTokens             int64             `json:"totalTokens"`
+	InputTokens             int64             `json:"inputTokens"`
+	CachedInputTokens       int64             `json:"cachedInputTokens"`
+	OutputTokens            int64             `json:"outputTokens"`
+	ThinkingTokens          int64             `json:"thinkingTokens"`
+	EstimatedSpendUsd       float64           `json:"estimatedSpendUsd"`
+	LiveTokensPerSec        float64           `json:"liveTokensPerSec"`
+	LastModel               string            `json:"lastModel"`
+	LastBudgetAction        string            `json:"lastBudgetAction"`
+	LastHeaderSpendUsd      *float64          `json:"lastHeaderSpendUsd"`
+	LastHeaderLimitUsd      *float64          `json:"lastHeaderLimitUsd"`
+	LastHeaderPct           *float64          `json:"lastHeaderPct"`
+	LastHeaderDailySpendUsd *float64          `json:"lastHeaderDailySpendUsd"`
+	LastHeaderDailyPct      *float64          `json:"lastHeaderDailyPct"`
+	LastCallAt              *string           `json:"lastCallAt"`
+	RecentCalls             []LocalCallRecord `json:"recentCalls"`
+}
+
+// LocalUsageResponse is returned by loopback GET /_agy_connect/usage.
+type LocalUsageResponse struct {
+	OK              bool                         `json:"ok"`
+	Source          string                       `json:"source"`
+	Cloud           *BrokerPersonalUsageResponse `json:"cloud"`
+	LocalSession    LocalSessionUsage            `json:"localSession"`
+	LastCloudSyncAt *string                      `json:"lastCloudSyncAt"`
+	LastCloudError  *string                      `json:"lastCloudError"`
+	Stale           bool                         `json:"stale"`
+}
+
+type cloudRefreshFlight struct {
+	done chan struct{}
+	err  error
+}
+
+// UsageTracker passively taps proxied LLM inference responses and runs an adaptive
+// burn-rate DPoP cloud poller against GET <brokerUrl>/me/usage.
+type UsageTracker struct {
+	mu               sync.Mutex
+	tokens           *TokenManager
+	httpClient       *http.Client
+	nowFn            func() time.Time
+	debounceDuration time.Duration
+	idlePollInterval time.Duration
+	minPollInterval  time.Duration
+
+	startedAt     time.Time
+	session       LocalSessionUsage
+	recentCallTS  []time.Time // timestamps of recent local calls for adaptive burn-rate
+	localReqSeq   atomic.Uint64
+	cloud         *BrokerPersonalUsageResponse
+	lastSyncTime  time.Time
+	lastCloudErr  string
+	inFlightSync  *cloudRefreshFlight
+	pollerRunning bool
+	pollerCancel  context.CancelFunc
+	debounceTimer *time.Timer
+	wakeCh        chan struct{}
+	closed        bool
+}
+
+func NewUsageTracker(tokens *TokenManager, httpClient *http.Client) *UsageTracker {
+	if httpClient == nil {
+		httpClient = newUpstreamHTTPClient()
+	}
+	nowFn := func() time.Time { return time.Now().UTC() }
+	if tokens != nil && tokens.nowFn != nil {
+		nowFn = tokens.nowFn
+	}
+	started := nowFn()
+	return &UsageTracker{
+		tokens:           tokens,
+		httpClient:       httpClient,
+		nowFn:            nowFn,
+		debounceDuration: defaultPostCallDebounce,
+		idlePollInterval: defaultIdlePollInterval,
+		minPollInterval:  defaultMinPollInterval,
+		startedAt:        started,
+		session: LocalSessionUsage{
+			StartedAt:   started.Format(time.RFC3339),
+			RecentCalls: []LocalCallRecord{},
+		},
+		wakeCh: make(chan struct{}, 1),
+	}
+}
+
+func (u *UsageTracker) now() time.Time {
+	if u != nil && u.nowFn != nil {
+		return u.nowFn()
+	}
+	if u != nil && u.tokens != nil {
+		return u.tokens.now()
+	}
+	return time.Now().UTC()
+}
+
+// Start launches the adaptive burn-rate background poller. Calling Start multiple times is safe.
+func (u *UsageTracker) Start(ctx context.Context) {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	if u.pollerRunning || u.closed {
+		u.mu.Unlock()
+		return
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	u.pollerRunning = true
+	u.pollerCancel = cancel
+	u.mu.Unlock()
+
+	go u.pollLoop(runCtx)
+}
+
+// Close stops the background poller and cancels any pending post-call debounce timer.
+func (u *UsageTracker) Close() {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	u.closed = true
+	cancel := u.pollerCancel
+	u.pollerCancel = nil
+	u.pollerRunning = false
+	if u.debounceTimer != nil {
+		u.debounceTimer.Stop()
+		u.debounceTimer = nil
+	}
+	u.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (u *UsageTracker) pollLoop(ctx context.Context) {
+	// Perform an initial cloud sync shortly after startup so /_agy_connect/usage is warm.
+	syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	_ = u.RefreshNow(syncCtx)
+	cancel()
+
+	for {
+		interval := u.ComputeAdaptivePollInterval()
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-u.wakeCh:
+			timer.Stop()
+			// Recompute wait interval or execute immediate refresh when woken by debounce.
+			rCtx, rCancel := context.WithTimeout(ctx, 15*time.Second)
+			_ = u.RefreshNow(rCtx)
+			rCancel()
+		case <-timer.C:
+			rCtx, rCancel := context.WithTimeout(ctx, 15*time.Second)
+			_ = u.RefreshNow(rCtx)
+			rCancel()
+		}
+	}
+}
+
+func (u *UsageTracker) scheduleDebouncedRefreshLocked() {
+	if !u.pollerRunning || u.closed {
+		return
+	}
+	delay := u.debounceDuration
+	if delay <= 0 {
+		delay = defaultPostCallDebounce
+	}
+	if u.debounceTimer != nil {
+		u.debounceTimer.Reset(delay)
+		return
+	}
+	u.debounceTimer = time.AfterFunc(delay, func() {
+		u.mu.Lock()
+		running := u.pollerRunning && !u.closed
+		u.mu.Unlock()
+		if !running {
+			return
+		}
+		select {
+		case u.wakeCh <- struct{}{}:
+		default:
+		}
+	})
+}
+
+// ComputeAdaptivePollInterval returns a dynamic poll interval between 30s and 5m
+// based on remaining budget headroom, recent call burst activity, and burn rate.
+func (u *UsageTracker) ComputeAdaptivePollInterval() time.Duration {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	idle := u.idlePollInterval
+	if idle <= 0 {
+		idle = defaultIdlePollInterval
+	}
+	minInt := u.minPollInterval
+	if minInt <= 0 {
+		minInt = defaultMinPollInterval
+	}
+
+	interval := idle
+	now := u.now()
+
+	// 1. Recent local activity accelerates refresh cadence.
+	recent2m := 0
+	for _, ts := range u.recentCallTS {
+		if now.Sub(ts) <= 2*time.Minute {
+			recent2m++
+		}
+	}
+	if recent2m >= 3 {
+		interval = minDuration(interval, 45*time.Second)
+	} else if recent2m >= 1 {
+		interval = minDuration(interval, 60*time.Second)
+	}
+
+	// 2. Budget utilization headroom from both live headers and authoritative cloud limits.
+	maxPct := 0.0
+	if u.session.LastHeaderPct != nil && *u.session.LastHeaderPct > maxPct {
+		maxPct = *u.session.LastHeaderPct
+	}
+	if u.session.LastHeaderDailyPct != nil && *u.session.LastHeaderDailyPct > maxPct {
+		maxPct = *u.session.LastHeaderDailyPct
+	}
+	action := strings.ToLower(strings.TrimSpace(u.session.LastBudgetAction))
+	if action == "downgraded" || action == "blocked" {
+		interval = minDuration(interval, 30*time.Second)
+	}
+
+	if u.cloud != nil {
+		for _, scope := range []*BrokerUsageLimitScope{
+			u.cloud.Limits.Daily,
+			u.cloud.Limits.Monthly,
+			u.cloud.Limits.TeamMonthly,
+			u.cloud.Limits.BUMonthly,
+		} {
+			if scope == nil || scope.Uncapped {
+				continue
+			}
+			if scope.UtilizationPct > maxPct {
+				maxPct = scope.UtilizationPct
+			}
+			// Estimate time-to-exhaustion from session burn rate.
+			if lim, ok := scope.EffectiveLimit(); ok && u.session.EstimatedSpendUsd > 0 {
+				elapsedHours := now.Sub(u.startedAt).Hours()
+				if elapsedHours < 0.05 {
+					elapsedHours = 0.05
+				}
+				burnPerHour := u.session.EstimatedSpendUsd / elapsedHours
+				remainingUsd := lim - scope.SpendUsd
+				if burnPerHour > 0 && remainingUsd >= 0 {
+					hoursLeft := remainingUsd / burnPerHour
+					if hoursLeft <= 0.25 {
+						interval = minDuration(interval, 30*time.Second)
+					} else if hoursLeft <= 1.0 {
+						interval = minDuration(interval, 60*time.Second)
+					}
+				}
+			}
+		}
+	}
+
+	switch {
+	case maxPct >= 90:
+		interval = minDuration(interval, 30*time.Second)
+	case maxPct >= 80:
+		interval = minDuration(interval, 45*time.Second)
+	case maxPct >= 70:
+		interval = minDuration(interval, 60*time.Second)
+	case maxPct >= 50:
+		interval = minDuration(interval, 2*time.Minute)
+	}
+
+	if interval < minInt {
+		interval = minInt
+	}
+	if interval > idle {
+		interval = idle
+	}
+	return interval
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// RefreshNow performs a single-flight DPoP-authenticated GET <brokerUrl>/me/usage fetch.
+func (u *UsageTracker) RefreshNow(ctx context.Context) error {
+	if u == nil || u.tokens == nil {
+		return errors.New("usage tracker has no token manager")
+	}
+
+	u.mu.Lock()
+	if u.inFlightSync != nil {
+		flight := u.inFlightSync
+		u.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	flight := &cloudRefreshFlight{done: make(chan struct{})}
+	u.inFlightSync = flight
+	u.mu.Unlock()
+
+	resp, err := fetchBrokerPersonalUsage(ctx, u.tokens, u.httpClient, u.now)
+
+	u.mu.Lock()
+	if err == nil && resp != nil {
+		u.cloud = resp
+		u.lastSyncTime = u.now()
+		u.lastCloudErr = ""
+	} else if err != nil {
+		u.lastCloudErr = err.Error()
+	}
+	flight.err = err
+	u.inFlightSync = nil
+	close(flight.done)
+	u.mu.Unlock()
+
+	return err
+}
+
+// fetchBrokerPersonalUsage calls GET <brokerUrl>/me/usage with Bearer agy_bt_ + ES256 DPoP (ath).
+// On HTTP 401, it invalidates the cached RAM token once and retries with a fresh token.
+func fetchBrokerPersonalUsage(
+	ctx context.Context,
+	tokens *TokenManager,
+	httpClient *http.Client,
+	nowFn func() time.Time,
+) (*BrokerPersonalUsageResponse, error) {
+	if tokens == nil {
+		return nil, errors.New("token manager required")
+	}
+	if httpClient == nil {
+		httpClient = newUpstreamHTTPClient()
+	}
+	if nowFn == nil {
+		nowFn = tokens.now
+	}
+
+	brokerURL := strings.TrimRight(strings.TrimSpace(tokens.BrokerURL()), "/")
+	if brokerURL == "" {
+		return nil, errors.New("brokerUrl is not configured")
+	}
+	endpoint := brokerURL + "/me/usage"
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		accessToken, err := tokens.GetToken(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("acquire broker token: %w", err)
+		}
+
+		dpopProof, err := SignDPoPProof(tokens.PrivateKey(), http.MethodGet, endpoint, accessToken, nowFn())
+		if err != nil {
+			return nil, fmt.Errorf("sign DPoP proof for /me/usage: %w", err)
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, fmt.Errorf("create /me/usage request: %w", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		req.Header.Set("DPoP", dpopProof)
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("GET %s failed: %w", endpoint, err)
+		}
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read /me/usage response: %w", readErr)
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			tokens.Invalidate(accessToken)
+			lastErr = fmt.Errorf("HTTP 401 from %s: %s", endpoint, strings.TrimSpace(string(bodyBytes)))
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, endpoint, strings.TrimSpace(string(bodyBytes)))
+		}
+
+		var parsed BrokerPersonalUsageResponse
+		if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+			return nil, fmt.Errorf("parse /me/usage response: %w", err)
+		}
+		return &parsed, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("failed to fetch /me/usage")
+}
+
+// Snapshot returns a thread-safe deep-enough copy of LocalUsageResponse for /_agy_connect/usage.
+func (u *UsageTracker) Snapshot() LocalUsageResponse {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	sessionCopy := u.session
+	sessionCopy.RecentCalls = make([]LocalCallRecord, len(u.session.RecentCalls))
+	copy(sessionCopy.RecentCalls, u.session.RecentCalls)
+	sessionCopy.LastHeaderSpendUsd = cloneFloatPtr(u.session.LastHeaderSpendUsd)
+	sessionCopy.LastHeaderLimitUsd = cloneFloatPtr(u.session.LastHeaderLimitUsd)
+	sessionCopy.LastHeaderPct = cloneFloatPtr(u.session.LastHeaderPct)
+	sessionCopy.LastHeaderDailySpendUsd = cloneFloatPtr(u.session.LastHeaderDailySpendUsd)
+	sessionCopy.LastHeaderDailyPct = cloneFloatPtr(u.session.LastHeaderDailyPct)
+	sessionCopy.LastCallAt = cloneStringPtr(u.session.LastCallAt)
+
+	var cloudCopy *BrokerPersonalUsageResponse
+	if u.cloud != nil {
+		cp := *u.cloud
+		cloudCopy = &cp
+	}
+
+	source := "local_only"
+	if cloudCopy != nil {
+		source = "cloud+local"
+	}
+
+	var lastSyncPtr *string
+	if !u.lastSyncTime.IsZero() {
+		ts := u.lastSyncTime.UTC().Format(time.RFC3339)
+		lastSyncPtr = &ts
+	}
+	var lastErrPtr *string
+	if strings.TrimSpace(u.lastCloudErr) != "" {
+		msg := u.lastCloudErr
+		lastErrPtr = &msg
+	}
+
+	stale := false
+	if cloudCopy != nil && !u.lastSyncTime.IsZero() {
+		if u.now().Sub(u.lastSyncTime) > defaultCloudStaleThreshold || u.lastCloudErr != "" {
+			stale = true
+		}
+	} else if u.lastCloudErr != "" {
+		stale = true
+	}
+
+	return LocalUsageResponse{
+		OK:              true,
+		Source:          source,
+		Cloud:           cloudCopy,
+		LocalSession:    sessionCopy,
+		LastCloudSyncAt: lastSyncPtr,
+		LastCloudError:  lastErrPtr,
+		Stale:           stale,
+	}
+}
+
+// HandleUsageEndpoint serves GET /_agy_connect/usage (caller must already enforce
+// loopback Host, Origin/CSRF, path-traversal, and constant-time X-AGY-Local-Secret).
+func (u *UsageTracker) HandleUsageEndpoint(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	refreshParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh")))
+	if refreshParam == "1" || refreshParam == "true" {
+		refreshCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		_ = u.RefreshNow(refreshCtx)
+		cancel()
+	}
+
+	snap := u.Snapshot()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(snap)
+}
+
+// isTrackableInferenceCall determines whether a proxied request should be tracked
+// as an LLM inference call (excluding OTLP telemetry & key management paths).
+func isTrackableInferenceCall(method, cleanPath string, respHeaders http.Header) bool {
+	if strings.HasPrefix(cleanPath, "agy-otel/") || strings.HasPrefix(cleanPath, "key/") {
+		return false
+	}
+	if respHeaders != nil {
+		if strings.TrimSpace(respHeaders.Get("X-AGY-Budget-Action")) != "" ||
+			strings.TrimSpace(respHeaders.Get("X-AGY-Served-Model")) != "" ||
+			strings.TrimSpace(respHeaders.Get("X-AGY-User-Spend-Usd")) != "" {
+			return true
+		}
+	}
+	if !strings.EqualFold(method, http.MethodPost) {
+		return false
+	}
+	if cleanPath == "models" {
+		return false
+	}
+	return strings.HasPrefix(cleanPath, "v1beta/") ||
+		strings.HasPrefix(cleanPath, "v1beta1/") ||
+		strings.HasPrefix(cleanPath, "v1/") ||
+		strings.HasPrefix(cleanPath, "chat/") ||
+		strings.HasPrefix(cleanPath, "models/")
+}
+
+// StreamUsageObserver passively collects metadata from an active proxied LLM stream.
+// It keeps at most a 64 KB rolling tail buffer and discards all bytes upon Finish().
+type StreamUsageObserver struct {
+	tracker        *UsageTracker
+	cleanPath      string
+	startedAt      time.Time
+	firstChunkAt   time.Time
+	httpStatus     int
+	reqModel       string
+	servedModel    string
+	budgetAction   string
+	triggeredScope string
+	requestID      string
+	traceID        string
+
+	hdrSpendUsd      *float64
+	hdrLimitUsd      *float64
+	hdrUncapped      bool
+	hdrPct           *float64
+	hdrDailySpendUsd *float64
+	hdrDailyPct      *float64
+
+	tailBuf     []byte
+	lineCarry   []byte
+	streamUsage parsedTokenUsage
+	finished    bool
+}
+
+type parsedTokenUsage struct {
+	Found             bool
+	Model             string
+	InputTokens       int64
+	CachedInputTokens int64
+	OutputTokens      int64
+	ThinkingTokens    int64
+	TotalTokens       int64
+}
+
+// BeginCall creates a passive StreamUsageObserver for a proxied LLM call.
+func (u *UsageTracker) BeginCall(
+	cleanPath string,
+	startedAt time.Time,
+	httpStatus int,
+	respHeaders http.Header,
+) *StreamUsageObserver {
+	if u == nil {
+		return nil
+	}
+	obs := &StreamUsageObserver{
+		tracker:    u,
+		cleanPath:  cleanPath,
+		startedAt:  startedAt,
+		httpStatus: httpStatus,
+	}
+
+	if respHeaders != nil {
+		obs.reqModel = strings.TrimSpace(respHeaders.Get("X-AGY-Requested-Model"))
+		obs.servedModel = strings.TrimSpace(respHeaders.Get("X-AGY-Served-Model"))
+		obs.budgetAction = strings.ToLower(strings.TrimSpace(respHeaders.Get("X-AGY-Budget-Action")))
+		obs.triggeredScope = strings.TrimSpace(respHeaders.Get("X-AGY-Triggered-Scope"))
+		obs.requestID = strings.TrimSpace(respHeaders.Get("X-AGY-Request-Id"))
+		obs.traceID = strings.TrimSpace(respHeaders.Get("X-AGY-Trace-Id"))
+
+		if v, ok := parseOptionalFloat(respHeaders.Get("X-AGY-User-Spend-Usd")); ok {
+			obs.hdrSpendUsd = floatPtr(v)
+		}
+		rawLimit := strings.TrimSpace(respHeaders.Get("X-AGY-User-Limit-Usd"))
+		if strings.EqualFold(rawLimit, "uncapped") {
+			obs.hdrUncapped = true
+		} else if v, ok := parseOptionalFloat(rawLimit); ok {
+			obs.hdrLimitUsd = floatPtr(v)
+		}
+		if v, ok := parseOptionalFloat(respHeaders.Get("X-AGY-User-Pct")); ok {
+			obs.hdrPct = floatPtr(v)
+		}
+		if v, ok := parseOptionalFloat(respHeaders.Get("X-AGY-User-Daily-Spend-Usd")); ok {
+			obs.hdrDailySpendUsd = floatPtr(v)
+		}
+		if v, ok := parseOptionalFloat(respHeaders.Get("X-AGY-User-Daily-Pct")); ok {
+			obs.hdrDailyPct = floatPtr(v)
+		}
+	}
+
+	if obs.reqModel == "" {
+		obs.reqModel = extractModelFromPath(cleanPath)
+	}
+	if obs.servedModel == "" {
+		obs.servedModel = obs.reqModel
+	}
+	if obs.budgetAction == "" {
+		if httpStatus == http.StatusTooManyRequests {
+			obs.budgetAction = "blocked"
+		} else if httpStatus >= 200 && httpStatus < 300 {
+			obs.budgetAction = "allowed"
+		}
+	}
+
+	return obs
+}
+
+// ObserveChunk inspects a response chunk passively (called AFTER flushing to client).
+func (o *StreamUsageObserver) ObserveChunk(chunk []byte) {
+	if o == nil || o.finished || len(chunk) == 0 {
+		return
+	}
+	if o.firstChunkAt.IsZero() {
+		o.firstChunkAt = o.tracker.now()
+	}
+
+	// 1. Maintain bounded 64 KB rolling tail buffer.
+	if len(chunk) >= maxStreamTailBufferBytes {
+		o.tailBuf = append(o.tailBuf[:0], chunk[len(chunk)-maxStreamTailBufferBytes:]...)
+	} else {
+		total := len(o.tailBuf) + len(chunk)
+		if total > maxStreamTailBufferBytes {
+			drop := total - maxStreamTailBufferBytes
+			copy(o.tailBuf, o.tailBuf[drop:])
+			o.tailBuf = o.tailBuf[:len(o.tailBuf)-drop]
+		}
+		o.tailBuf = append(o.tailBuf, chunk...)
+	}
+
+	// 2. Incrementally scan SSE lines so early Anthropic message_start usage isn't lost on long streams.
+	data := chunk
+	if len(o.lineCarry) > 0 {
+		combined := make([]byte, 0, len(o.lineCarry)+len(chunk))
+		combined = append(combined, o.lineCarry...)
+		combined = append(combined, chunk...)
+		o.lineCarry = o.lineCarry[:0]
+		data = combined
+	}
+
+	for len(data) > 0 {
+		idx := bytes.IndexByte(data, '\n')
+		if idx < 0 {
+			if len(data) <= maxStreamLineBufferBytes {
+				o.lineCarry = append(o.lineCarry[:0], data...)
+			}
+			break
+		}
+		line := bytes.TrimSpace(data[:idx])
+		data = data[idx+1:]
+		if len(line) == 0 {
+			continue
+		}
+		o.scanJSONLineIfUsage(line)
+	}
+}
+
+func (o *StreamUsageObserver) scanJSONLineIfUsage(line []byte) {
+	trimmed := line
+	if bytes.HasPrefix(trimmed, []byte("data:")) {
+		trimmed = bytes.TrimSpace(trimmed[5:])
+	}
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return
+	}
+	// Cheap pre-filter so we don't JSON-unmarshal every text delta token.
+	if !bytes.Contains(trimmed, []byte("usage")) && !bytes.Contains(trimmed, []byte("usageMetadata")) {
+		return
+	}
+	if parsed, ok := parseUsageJSONObject(trimmed); ok {
+		o.streamUsage = mergeParsedUsage(o.streamUsage, parsed)
+	}
+}
+
+// Finish finalizes token metrics, updates the ring buffer, discards body bytes,
+// and triggers the 2s debounced cloud refresh if the poller is running.
+func (o *StreamUsageObserver) Finish() {
+	if o == nil || o.finished {
+		return
+	}
+	o.finished = true
+	finishedAt := o.tracker.now()
+
+	// Process any final carried line plus the bounded 64 KB tail buffer (for non-SSE JSON payloads).
+	if len(o.lineCarry) > 0 {
+		o.scanJSONLineIfUsage(bytes.TrimSpace(o.lineCarry))
+	}
+	if len(o.tailBuf) > 0 {
+		if tailParsed, ok := parseUsageFromTailBuffer(o.tailBuf); ok {
+			o.streamUsage = mergeParsedUsage(o.streamUsage, tailParsed)
+		}
+	}
+
+	// Explicitly drop temporary stream byte buffers so zero response content persists in RAM.
+	o.tailBuf = nil
+	o.lineCarry = nil
+
+	usage := o.streamUsage
+	model := o.servedModel
+	if model == "" && usage.Model != "" {
+		model = usage.Model
+	}
+	if model == "" {
+		model = o.reqModel
+	}
+	reqModel := o.reqModel
+	if reqModel == "" {
+		reqModel = model
+	}
+
+	latencyMs := finishedAt.Sub(o.startedAt).Milliseconds()
+	if latencyMs < 0 {
+		latencyMs = 0
+	}
+
+	genTokens := usage.OutputTokens + usage.ThinkingTokens
+	tokPerSec := 0.0
+	if genTokens > 0 {
+		genDur := finishedAt.Sub(o.startedAt)
+		if !o.firstChunkAt.IsZero() && finishedAt.Sub(o.firstChunkAt) >= 50*time.Millisecond {
+			genDur = finishedAt.Sub(o.firstChunkAt)
+		}
+		if genDur < 10*time.Millisecond {
+			genDur = 10 * time.Millisecond
+		}
+		tokPerSec = math.Round((float64(genTokens)/genDur.Seconds())*10) / 10
+	}
+
+	estCost := estimateTokenCostUSD(model, usage.InputTokens, usage.CachedInputTokens, usage.OutputTokens, usage.ThinkingTokens)
+	reqID := o.requestID
+	if reqID == "" {
+		seq := o.tracker.localReqSeq.Add(1)
+		reqID = fmt.Sprintf("local-%d-%d", finishedAt.Unix(), seq)
+	}
+
+	rec := LocalCallRecord{
+		RequestID:         reqID,
+		Timestamp:         finishedAt.UTC().Format(time.RFC3339),
+		RequestedModel:    reqModel,
+		ServedModel:       model,
+		BudgetAction:      o.budgetAction,
+		TriggeredScope:    o.triggeredScope,
+		HTTPStatus:        o.httpStatus,
+		InputTokens:       usage.InputTokens,
+		CachedInputTokens: usage.CachedInputTokens,
+		OutputTokens:      usage.OutputTokens,
+		ThinkingTokens:    usage.ThinkingTokens,
+		TotalTokens:       usage.TotalTokens,
+		EstimatedCostUsd:  estCost,
+		LatencyMs:         latencyMs,
+		TokensPerSec:      tokPerSec,
+		TraceID:           o.traceID,
+	}
+
+	u := o.tracker
+	u.mu.Lock()
+	u.session.RequestCount++
+	u.session.TotalTokens += rec.TotalTokens
+	u.session.InputTokens += rec.InputTokens
+	u.session.CachedInputTokens += rec.CachedInputTokens
+	u.session.OutputTokens += rec.OutputTokens
+	u.session.ThinkingTokens += rec.ThinkingTokens
+	u.session.EstimatedSpendUsd = roundUSD(u.session.EstimatedSpendUsd + rec.EstimatedCostUsd)
+	if rec.TokensPerSec > 0 {
+		u.session.LiveTokensPerSec = rec.TokensPerSec
+	}
+	if rec.ServedModel != "" {
+		u.session.LastModel = rec.ServedModel
+	}
+	if rec.BudgetAction != "" {
+		u.session.LastBudgetAction = rec.BudgetAction
+	}
+	if o.hdrSpendUsd != nil {
+		u.session.LastHeaderSpendUsd = cloneFloatPtr(o.hdrSpendUsd)
+	}
+	if o.hdrUncapped {
+		u.session.LastHeaderLimitUsd = nil
+	} else if o.hdrLimitUsd != nil {
+		u.session.LastHeaderLimitUsd = cloneFloatPtr(o.hdrLimitUsd)
+	}
+	if o.hdrPct != nil {
+		u.session.LastHeaderPct = cloneFloatPtr(o.hdrPct)
+	}
+	if o.hdrDailySpendUsd != nil {
+		u.session.LastHeaderDailySpendUsd = cloneFloatPtr(o.hdrDailySpendUsd)
+	}
+	if o.hdrDailyPct != nil {
+		u.session.LastHeaderDailyPct = cloneFloatPtr(o.hdrDailyPct)
+	}
+	lastAt := rec.Timestamp
+	u.session.LastCallAt = &lastAt
+
+	// Prepend newest call to bounded 50-entry ring buffer.
+	if len(u.session.RecentCalls) >= maxLocalCallRingSize {
+		copy(u.session.RecentCalls[1:], u.session.RecentCalls[:maxLocalCallRingSize-1])
+		u.session.RecentCalls[0] = rec
+	} else {
+		u.session.RecentCalls = append([]LocalCallRecord{rec}, u.session.RecentCalls...)
+	}
+
+	// Keep recent timestamps (last 10m) for adaptive burn-rate polling.
+	cutoff := finishedAt.Add(-10 * time.Minute)
+	kept := u.recentCallTS[:0]
+	for _, ts := range u.recentCallTS {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	u.recentCallTS = append(kept, finishedAt)
+
+	u.scheduleDebouncedRefreshLocked()
+	u.mu.Unlock()
+}
+
+// parseUsageFromTailBuffer parses a bounded 64 KB buffer that may contain SSE lines,
+// a single JSON object, or a JSON array of response chunks (e.g. Vertex REST array).
+func parseUsageFromTailBuffer(buf []byte) (parsedTokenUsage, bool) {
+	trimmed := bytes.TrimSpace(buf)
+	if len(trimmed) == 0 {
+		return parsedTokenUsage{}, false
+	}
+
+	// Case 1: Plain JSON object.
+	if trimmed[0] == '{' {
+		if u, ok := parseUsageJSONObject(trimmed); ok {
+			return u, true
+		}
+	}
+
+	// Case 2: JSON array of chunks (e.g. GenAI non-SSE streaming JSON array).
+	if trimmed[0] == '[' {
+		var items []json.RawMessage
+		if err := json.Unmarshal(trimmed, &items); err == nil {
+			var acc parsedTokenUsage
+			for _, item := range items {
+				if u, ok := parseUsageJSONObject(item); ok {
+					acc = mergeParsedUsage(acc, u)
+				}
+			}
+			if acc.Found {
+				return acc, true
+			}
+		}
+	}
+
+	// Case 3: SSE lines ("data: {...}") inside tail buffer.
+	var acc parsedTokenUsage
+	for _, rawLine := range bytes.Split(trimmed, []byte("\n")) {
+		line := bytes.TrimSpace(rawLine)
+		if bytes.HasPrefix(line, []byte("data:")) {
+			line = bytes.TrimSpace(line[5:])
+		}
+		if len(line) < 2 || line[0] != '{' {
+			continue
+		}
+		if !bytes.Contains(line, []byte("usage")) && !bytes.Contains(line, []byte("usageMetadata")) {
+			continue
+		}
+		if u, ok := parseUsageJSONObject(line); ok {
+			acc = mergeParsedUsage(acc, u)
+		}
+	}
+	if acc.Found {
+		return acc, true
+	}
+
+	// Case 4: Pretty-printed / truncated tail containing an embedded "usageMetadata" or "usage" object.
+	for _, key := range [][]byte{[]byte(`"usageMetadata"`), []byte(`"usage"`)} {
+		if idx := bytes.LastIndex(trimmed, key); idx >= 0 {
+			sub := trimmed[idx+len(key):]
+			braceStart := bytes.IndexByte(sub, '{')
+			if braceStart >= 0 {
+				if obj := extractBalancedJSONObject(sub[braceStart:]); len(obj) > 0 {
+					wrapped := append([]byte(`{`), key...)
+					wrapped = append(wrapped, ':')
+					wrapped = append(wrapped, obj...)
+					wrapped = append(wrapped, '}')
+					if u, ok := parseUsageJSONObject(wrapped); ok {
+						return u, true
+					}
+				}
+			}
+		}
+	}
+
+	return parsedTokenUsage{}, false
+}
+
+func extractBalancedJSONObject(b []byte) []byte {
+	depth := 0
+	inString := false
+	escaped := false
+	for i, ch := range b {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return b[:i+1]
+			}
+		}
+	}
+	return nil
+}
+
+// parseUsageJSONObject extracts token counts from GenAI, OpenAI, or Anthropic payloads.
+func parseUsageJSONObject(raw []byte) (parsedTokenUsage, bool) {
+	var envelope struct {
+		Type         string `json:"type"`
+		Model        string `json:"model"`
+		ModelVersion string `json:"modelVersion"`
+
+		// Google GenAI / Vertex AI
+		UsageMetadata *struct {
+			PromptTokenCount        int64 `json:"promptTokenCount"`
+			CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+			CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+			ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
+			TotalTokenCount         int64 `json:"totalTokenCount"`
+		} `json:"usageMetadata"`
+
+		// OpenAI Chat/Responses & Anthropic message_delta / non-streaming
+		Usage *struct {
+			PromptTokens             int64 `json:"prompt_tokens"`
+			CompletionTokens         int64 `json:"completion_tokens"`
+			TotalTokens              int64 `json:"total_tokens"`
+			InputTokens              int64 `json:"input_tokens"`
+			OutputTokens             int64 `json:"output_tokens"`
+			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+			PromptTokensDetails      *struct {
+				CachedTokens int64 `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			InputTokensDetails *struct {
+				CachedTokens int64 `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
+			CompletionTokensDetails *struct {
+				ReasoningTokens int64 `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+			OutputTokensDetails *struct {
+				ReasoningTokens int64 `json:"reasoning_tokens"`
+			} `json:"output_tokens_details"`
+		} `json:"usage"`
+
+		// Anthropic message_start wrapper
+		Message *struct {
+			Model string `json:"model"`
+			Usage *struct {
+				InputTokens              int64 `json:"input_tokens"`
+				OutputTokens             int64 `json:"output_tokens"`
+				CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+			} `json:"usage"`
+		} `json:"message"`
+	}
+
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return parsedTokenUsage{}, false
+	}
+
+	model := strings.TrimSpace(envelope.ModelVersion)
+	if model == "" {
+		model = strings.TrimSpace(envelope.Model)
+	}
+	if model == "" && envelope.Message != nil {
+		model = strings.TrimSpace(envelope.Message.Model)
+	}
+
+	// 1. Google GenAI usageMetadata
+	if um := envelope.UsageMetadata; um != nil {
+		if um.PromptTokenCount > 0 || um.CandidatesTokenCount > 0 || um.TotalTokenCount > 0 || um.CachedContentTokenCount > 0 || um.ThoughtsTokenCount > 0 {
+			cached := maxInt64(0, um.CachedContentTokenCount)
+			uncached := maxInt64(0, um.PromptTokenCount-cached)
+			out := maxInt64(0, um.CandidatesTokenCount)
+			think := maxInt64(0, um.ThoughtsTokenCount)
+			total := uncached + cached + out + think
+			if um.TotalTokenCount > total {
+				total = um.TotalTokenCount
+			}
+			return parsedTokenUsage{
+				Found:             true,
+				Model:             model,
+				InputTokens:       uncached,
+				CachedInputTokens: cached,
+				OutputTokens:      out,
+				ThinkingTokens:    think,
+				TotalTokens:       total,
+			}, true
+		}
+	}
+
+	// 2. Anthropic message_start
+	if envelope.Message != nil && envelope.Message.Usage != nil {
+		au := envelope.Message.Usage
+		if au.InputTokens > 0 || au.OutputTokens > 0 || au.CacheReadInputTokens > 0 || au.CacheCreationInputTokens > 0 {
+			cached := maxInt64(0, au.CacheReadInputTokens)
+			uncached := maxInt64(0, au.InputTokens) + maxInt64(0, au.CacheCreationInputTokens)
+			out := maxInt64(0, au.OutputTokens)
+			return parsedTokenUsage{
+				Found:             true,
+				Model:             model,
+				InputTokens:       uncached,
+				CachedInputTokens: cached,
+				OutputTokens:      out,
+				TotalTokens:       uncached + cached + out,
+			}, true
+		}
+	}
+
+	// 3. OpenAI or Anthropic top-level usage
+	if u := envelope.Usage; u != nil {
+		isAnthropic := envelope.Type == "message_delta" || envelope.Type == "message" ||
+			u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0 ||
+			(u.PromptTokens == 0 && u.CompletionTokens == 0 && u.TotalTokens == 0 && (u.InputTokens > 0 || u.OutputTokens > 0) && u.InputTokensDetails == nil && u.OutputTokensDetails == nil)
+
+		if isAnthropic {
+			if u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0 {
+				cached := maxInt64(0, u.CacheReadInputTokens)
+				uncached := maxInt64(0, u.InputTokens) + maxInt64(0, u.CacheCreationInputTokens)
+				out := maxInt64(0, u.OutputTokens)
+				return parsedTokenUsage{
+					Found:             true,
+					Model:             model,
+					InputTokens:       uncached,
+					CachedInputTokens: cached,
+					OutputTokens:      out,
+					TotalTokens:       uncached + cached + out,
+				}, true
+			}
+			return parsedTokenUsage{}, false
+		}
+
+		// OpenAI Chat Completions / Responses API
+		promptTotal := u.PromptTokens
+		if promptTotal == 0 {
+			promptTotal = u.InputTokens
+		}
+		completionTotal := u.CompletionTokens
+		if completionTotal == 0 {
+			completionTotal = u.OutputTokens
+		}
+		var cached int64
+		if u.PromptTokensDetails != nil {
+			cached = maxInt64(0, u.PromptTokensDetails.CachedTokens)
+		} else if u.InputTokensDetails != nil {
+			cached = maxInt64(0, u.InputTokensDetails.CachedTokens)
+		}
+		var reasoning int64
+		if u.CompletionTokensDetails != nil {
+			reasoning = maxInt64(0, u.CompletionTokensDetails.ReasoningTokens)
+		} else if u.OutputTokensDetails != nil {
+			reasoning = maxInt64(0, u.OutputTokensDetails.ReasoningTokens)
+		}
+
+		if promptTotal > 0 || completionTotal > 0 || u.TotalTokens > 0 || cached > 0 || reasoning > 0 {
+			uncached := maxInt64(0, promptTotal-cached)
+			out := completionTotal
+			if reasoning > 0 && completionTotal >= reasoning {
+				out = completionTotal - reasoning
+			}
+			total := uncached + cached + out + reasoning
+			if u.TotalTokens > total {
+				total = u.TotalTokens
+			}
+			return parsedTokenUsage{
+				Found:             true,
+				Model:             model,
+				InputTokens:       uncached,
+				CachedInputTokens: cached,
+				OutputTokens:      out,
+				ThinkingTokens:    reasoning,
+				TotalTokens:       total,
+			}, true
+		}
+	}
+
+	return parsedTokenUsage{}, false
+}
+
+func mergeParsedUsage(prev, next parsedTokenUsage) parsedTokenUsage {
+	if !prev.Found {
+		return next
+	}
+	if !next.Found {
+		return prev
+	}
+	out := prev
+	if next.Model != "" {
+		out.Model = next.Model
+	}
+	if next.InputTokens > out.InputTokens {
+		out.InputTokens = next.InputTokens
+	}
+	if next.CachedInputTokens > out.CachedInputTokens {
+		out.CachedInputTokens = next.CachedInputTokens
+	}
+	if next.OutputTokens > out.OutputTokens {
+		out.OutputTokens = next.OutputTokens
+	}
+	if next.ThinkingTokens > out.ThinkingTokens {
+		out.ThinkingTokens = next.ThinkingTokens
+	}
+	sum := out.InputTokens + out.CachedInputTokens + out.OutputTokens + out.ThinkingTokens
+	out.TotalTokens = maxInt64(sum, maxInt64(out.TotalTokens, next.TotalTokens))
+	out.Found = true
+	return out
+}
+
+func extractModelFromPath(cleanPath string) string {
+	// Matches e.g. v1beta/models/gemini-4-hydrogen:streamGenerateContent or models/gemini-4-neon:generateContent
+	idx := strings.Index(cleanPath, "models/")
+	if idx < 0 {
+		return ""
+	}
+	rest := cleanPath[idx+len("models/"):]
+	if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+		rest = rest[:colon]
+	}
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		rest = rest[:slash]
+	}
+	return strings.TrimSpace(rest)
+}
+
+func estimateTokenCostUSD(model string, uncachedIn, cachedIn, out, thinking int64) float64 {
+	if uncachedIn == 0 && cachedIn == 0 && out == 0 && thinking == 0 {
+		return 0
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	// Per-1M token fallback rates (USD) for local session estimation before cloud sync.
+	inRate, cachedRate, outRate := 0.50, 0.125, 2.50
+	switch {
+	case strings.Contains(m, "hydrogen") || strings.Contains(m, "flash"):
+		inRate, cachedRate, outRate = 0.30, 0.075, 2.50
+	case strings.Contains(m, "neon") || strings.Contains(m, "pro"):
+		inRate, cachedRate, outRate = 1.25, 0.3125, 10.00
+	case strings.Contains(m, "carbon") || strings.Contains(m, "argon") || strings.Contains(m, "opus"):
+		inRate, cachedRate, outRate = 2.50, 0.625, 15.00
+	case strings.Contains(m, "sonnet"):
+		inRate, cachedRate, outRate = 3.00, 0.30, 15.00
+	}
+	cost := (float64(uncachedIn)*inRate +
+		float64(cachedIn)*cachedRate +
+		float64(out+thinking)*outRate) / 1_000_000.0
+	return roundUSD(cost)
+}
+
+func roundUSD(v float64) float64 {
+	return math.Round(v*1_000_000) / 1_000_000
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func parseOptionalFloat(raw string) (float64, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+func floatPtr(v float64) *float64 {
+	c := v
+	return &c
+}
+
+func cloneFloatPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	return &c
+}
+
+func cloneStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	return &c
+}
+
+// FetchUsageOptions controls how CLI subcommands retrieve usage snapshots.
+type FetchUsageOptions struct {
+	Port         int
+	Refresh      bool
+	LocalOnly    bool
+	Timeout      time.Duration
+	HomeDir      string
+	Store        SecretStore
+	Credentials  *StoredCredentials
+	HTTPClient   *http.Client
+	LocalBaseURL string // optional test override (default: http://127.0.0.1:<port>)
+}
+
+// FetchUsageSnapshot checks the local loopback proxy GET /_agy_connect/usage first (<5ms),
+// and falls back to direct DPoP GET <brokerUrl>/me/usage using OS Keychain credentials if
+// the local daemon is stopped (unless opts.LocalOnly is true).
+func FetchUsageSnapshot(ctx context.Context, opts FetchUsageOptions) (*LocalUsageResponse, error) {
+	homeDir := opts.HomeDir
+	if homeDir == "" {
+		homeDir, _ = os.UserHomeDir()
+	}
+
+	creds := opts.Credentials
+	store := opts.Store
+	if creds == nil {
+		if store == nil {
+			var err error
+			store, err = DefaultSecretStore()
+			if err == nil && store != nil {
+				creds, _ = store.Load()
+			}
+		} else {
+			creds, _ = store.Load()
+		}
+	}
+
+	port := opts.Port
+	localSecret := ""
+	if creds != nil {
+		if port == 0 && creds.Port >= 1 && creds.Port <= 65535 {
+			port = creds.Port
+		}
+		localSecret = strings.TrimSpace(creds.LocalSecret)
+	}
+
+	// Fallback: inspect ~/.gemini/config/config.json (allows reading a VSIX-owned loopback proxy).
+	if (localSecret == "" || port == 0) && homeDir != "" {
+		cfgPort, cfgSecret := readLocalProxyConfigFromGeminiConfig(homeDir)
+		if port == 0 && cfgPort > 0 {
+			port = cfgPort
+		}
+		if localSecret == "" && cfgSecret != "" {
+			localSecret = cfgSecret
+		}
+	}
+	if port == 0 {
+		port = DefaultListenPort
+	}
+
+	client := opts.HTTPClient
+	localTimeout := opts.Timeout
+	if localTimeout <= 0 {
+		if opts.Refresh {
+			localTimeout = 10 * time.Second
+		} else {
+			localTimeout = 1500 * time.Millisecond
+		}
+	}
+
+	// 1. Fast path: local loopback proxy /_agy_connect/usage (<5ms).
+	if localSecret != "" {
+		baseURL := strings.TrimRight(strings.TrimSpace(opts.LocalBaseURL), "/")
+		if baseURL == "" {
+			baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+		}
+		endpoint := baseURL + "/_agy_connect/usage"
+		if opts.Refresh {
+			endpoint += "?refresh=1"
+		}
+
+		localClient := client
+		if localClient == nil {
+			localClient = &http.Client{Timeout: localTimeout}
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, localTimeout)
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+		if reqErr == nil {
+			req.Header.Set("Accept", "application/json")
+			req.Header.Set(LocalSecretHeaderName, localSecret)
+			resp, doErr := localClient.Do(req)
+			if doErr == nil {
+				bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+				resp.Body.Close()
+				cancel()
+				if readErr == nil && resp.StatusCode == http.StatusOK {
+					var parsed LocalUsageResponse
+					if jsonErr := json.Unmarshal(bodyBytes, &parsed); jsonErr == nil && parsed.OK {
+						if parsed.LocalSession.RecentCalls == nil {
+							parsed.LocalSession.RecentCalls = []LocalCallRecord{}
+						}
+						return &parsed, nil
+					}
+				}
+			} else {
+				cancel()
+			}
+		} else {
+			cancel()
+		}
+	}
+
+	if opts.LocalOnly {
+		return nil, errors.New("local proxy usage endpoint unavailable")
+	}
+
+	// 2. Fallback: direct DPoP GET <brokerUrl>/me/usage using OS Keychain credentials.
+	if creds == nil {
+		return nil, ErrCredentialsNotFound
+	}
+	remoteTimeout := opts.Timeout
+	if remoteTimeout <= 0 {
+		remoteTimeout = 15 * time.Second
+	}
+	remoteClient := client
+	if remoteClient == nil {
+		remoteClient = newUpstreamHTTPClient()
+		remoteClient.Timeout = remoteTimeout
+	}
+	tm, err := NewTokenManager(store, creds, remoteClient)
+	if err != nil {
+		return nil, err
+	}
+	remoteCtx, cancel := context.WithTimeout(ctx, remoteTimeout)
+	defer cancel()
+
+	cloudResp, err := fetchBrokerPersonalUsage(remoteCtx, tm, remoteClient, nil)
+	if err != nil {
+		return nil, err
+	}
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	syncTS := cloudResp.SyncedAt
+	if syncTS == "" {
+		syncTS = nowISO
+	}
+	return &LocalUsageResponse{
+		OK:     true,
+		Source: "cloud+local",
+		Cloud:  cloudResp,
+		LocalSession: LocalSessionUsage{
+			StartedAt:   nowISO,
+			RecentCalls: []LocalCallRecord{},
+		},
+		LastCloudSyncAt: &syncTS,
+		LastCloudError:  nil,
+		Stale:           false,
+	}, nil
+}
+
+func readLocalProxyConfigFromGeminiConfig(homeDir string) (port int, localSecret string) {
+	cfgPath := filepath.Join(homeDir, ".gemini", "config", "config.json")
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return 0, ""
+	}
+	var parsed struct {
+		Gateway struct {
+			URL           string            `json:"url"`
+			CustomHeaders map[string]string `json:"customHeaders"`
+		} `json:"gateway"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return 0, ""
+	}
+	if parsed.Gateway.URL != "" {
+		if u, err := url.Parse(parsed.Gateway.URL); err == nil {
+			if _, p, ok := parseLoopbackHost(u.Host); ok && p >= 1 && p <= 65535 {
+				port = p
+			}
+		}
+	}
+	for k, v := range parsed.Gateway.CustomHeaders {
+		if strings.EqualFold(strings.TrimSpace(k), LocalSecretHeaderName) {
+			localSecret = strings.TrimSpace(v)
+			break
+		}
+	}
+	return port, localSecret
+}

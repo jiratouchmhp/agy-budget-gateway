@@ -6,8 +6,6 @@ import {
   SelfEnrollInputSchema,
   TokenExchangeInputSchema,
   buildDeveloperCoachingSummary,
-  coalesceToolUsageEvents,
-  computeCostBreakdown,
   getDefaultModelPricing,
   resolveModelAlias,
   type DeveloperCoachingSummary,
@@ -17,7 +15,6 @@ import {
   type ResolvedUserHierarchy,
   type SelfEnrollResponse,
   type TokenExchangeResponse,
-  type ToolCategory,
   type User,
 } from '@agy/shared';
 import {
@@ -26,6 +23,11 @@ import {
   getUtcDateKey,
   normalizeTimeZone,
 } from '../services/budgetEngine.js';
+import {
+  aggregatePersonalUsageBuckets,
+  computePersonalToolStats,
+  isSyntheticProbeRecord,
+} from '../services/personalUsageService.js';
 import {
   buildHierarchyTree,
   getAuthenticatedSource,
@@ -466,91 +468,49 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
               .catch(() => [])),
       ]);
 
-      const personalToolMap = new Map<
-        string,
-        { category: ToolCategory; mcpServer: string | null; count: number; errors: number; durSum: number; durCnt: number }
-      >();
-      for (const tev of coalesceToolUsageEvents(userRawTools).events) {
-        if (tev.eventKind !== 'tool_execution') continue;
-        const cur = personalToolMap.get(tev.toolName) ?? {
-          category: tev.toolCategory,
-          mcpServer: tev.mcpServer,
-          count: 0,
-          errors: 0,
-          durSum: 0,
-          durCnt: 0,
-        };
-        cur.count += 1;
-        if (tev.status === 'ERROR' || tev.status === 'DENIED') cur.errors += 1;
-        if (typeof tev.durationMs === 'number' && tev.durationMs >= 0) {
-          cur.durSum += tev.durationMs;
-          cur.durCnt += 1;
-        }
-        personalToolMap.set(tev.toolName, cur);
-      }
-      const topTools = Array.from(personalToolMap.entries())
-        .sort((a, b) => b[1].count - a[1].count)
+      const topTools = computePersonalToolStats(userRawTools)
         .slice(0, 6)
-        .map(([toolName, v]) => ({
+        .map(({ toolName, category, mcpServer, invocations, errorRatePct, avgDurationMs }) => ({
           toolName,
-          category: v.category,
-          mcpServer: v.mcpServer,
-          invocations: v.count,
-          errorRatePct: v.count > 0 ? Number(((v.errors / v.count) * 100).toFixed(1)) : 0,
-          avgDurationMs: v.durCnt > 0 ? Math.round(v.durSum / v.durCnt) : null,
+          category,
+          mcpServer,
+          invocations,
+          errorRatePct,
+          avgDurationMs,
         }));
 
       const catalogById = new Map(models.map((m) => [resolveModelAlias(m.modelId), m]));
-      const monthStartDate = monthStartIso.slice(0, 10);
+      const bucketTz = useBq ? tz : 'UTC';
+      const bucketTodayKey = getDateKeyInTz(now, bucketTz);
+      const [bty, btm, btd] = bucketTodayKey.split('-').map(Number);
+      const bucketMonthStartDate = `${bucketTodayKey.slice(0, 7)}-01`;
       const burnDayKeys: string[] = [];
       for (let i = 13; i >= 0; i -= 1) {
-        burnDayKeys.push(getUtcDateKey(new Date(Date.UTC(ty, tm - 1, td - i))));
+        burnDayKeys.push(getUtcDateKey(new Date(Date.UTC(bty, btm - 1, btd - i))));
       }
-      const dailyBurnMap = new Map(burnDayKeys.map((dk) => [dk, { spendUsd: 0, requests: 0 }]));
 
-      let personalInputTok = 0;
-      let personalCachedTok = 0;
-      let personalOutputCostUsd = 0;
-      let personalThinkingCostUsd = 0;
-      let personalReqsMtd = 0;
-      let personalSpendMtd = 0;
-      const personalModelMap = new Map<string, { spendUsd: number; requests: number }>();
+      const personalAgg = aggregatePersonalUsageBuckets({
+        buckets: userBuckets,
+        catalogById,
+        todayKey: bucketTodayKey,
+        monthStartDate: bucketMonthStartDate,
+        burnDayKeys,
+      });
 
-      for (const b of userBuckets) {
-        const resolved = resolveModelAlias(b.servedModel);
-        const bd = computeCostBreakdown({
-          modelId: resolved,
-          inputTokens: b.inputTokens,
-          cachedTokens: b.cachedInputTokens,
-          outputTokens: b.outputTokens,
-          thinkingTokens: b.thinkingTokens,
-          pricingEntry: catalogById.get(resolved),
-        });
-        const usd = b.estimatedUsd > 0 ? b.estimatedUsd : bd.costUsd;
-
-        const dayCell = dailyBurnMap.get(b.usageDate);
-        if (dayCell) {
-          dayCell.spendUsd += usd;
-          dayCell.requests += b.requestCount;
-        }
-        if (b.usageDate >= monthStartDate) {
-          personalInputTok += bd.billableInputTokens + bd.cachedInputTokens;
-          personalCachedTok += bd.cachedInputTokens;
-          const scale = usd > 0 && bd.costUsd > 0 ? usd / bd.costUsd : 1;
-          personalOutputCostUsd += bd.outputCostUsd * scale;
-          personalThinkingCostUsd += bd.thinkingCostUsd * scale;
-          personalReqsMtd += b.requestCount;
-          personalSpendMtd += usd;
-          const mp = personalModelMap.get(resolved) ?? { spendUsd: 0, requests: 0 };
-          mp.spendUsd += usd;
-          mp.requests += b.requestCount;
-          personalModelMap.set(resolved, mp);
-        }
-      }
+      const {
+        personalInputTok,
+        personalCachedTok,
+        personalOutputCostUsd,
+        personalThinkingCostUsd,
+        personalReqsMtd,
+        personalSpendMtd,
+        coachingTopModels: topModels,
+      } = personalAgg;
 
       let teamIn = 0;
       let teamCached = 0;
       for (const tb of teamBuckets) {
+        if (isSyntheticProbeRecord(tb)) continue;
         teamIn += tb.inputTokens;
         teamCached += tb.cachedInputTokens;
       }
@@ -574,24 +534,6 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
                 : sig.over272kRequests;
         }
       }
-
-      const topModels = Array.from(personalModelMap.entries())
-        .sort((a, b) => b[1].spendUsd - a[1].spendUsd)
-        .slice(0, 3)
-        .map(([mId, v]) => {
-          const entry = catalogById.get(mId) ?? getDefaultModelPricing(mId);
-          return {
-            modelId: mId,
-            displayName: entry?.displayName ?? mId,
-            provider: entry?.provider ?? 'google',
-            spendUsd: Number(v.spendUsd.toFixed(4)),
-            spendSharePct:
-              personalSpendMtd > 0 ? Number(((v.spendUsd / personalSpendMtd) * 100).toFixed(1)) : 0,
-            requestSharePct:
-              personalReqsMtd > 0 ? Number(((v.requests / personalReqsMtd) * 100).toFixed(1)) : 0,
-            requests: v.requests,
-          };
-        });
       const userMonthlySnap = userScopeSnaps.find((s) => s.scope === 'user_monthly');
       const userDailySnap = userScopeSnaps.find((s) => s.scope === 'user_daily');
       const fallbackPolicy = {
@@ -666,10 +608,11 @@ export function registerPortalRoutes(app: FastifyInstance, services: AppServices
         thinkingCostSharePct,
         longContextRequests,
         totalRequests: personalReqsMtd,
-        dailyBurn14d: burnDayKeys.map((dk) => {
-          const c = dailyBurnMap.get(dk)!;
-          return { date: dk, spendUsd: Number(c.spendUsd.toFixed(4)), requests: c.requests };
-        }),
+        dailyBurn14d: personalAgg.dailyBurn14d.map(({ date, spendUsd, requests }) => ({
+          date,
+          spendUsd,
+          requests,
+        })),
         topModels,
       });
       coaching.topTools = topTools;

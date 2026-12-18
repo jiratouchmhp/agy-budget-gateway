@@ -15,6 +15,7 @@ import type {
   UserNode,
 } from '@agy/shared';
 import {
+  Activity,
   AlertTriangle,
   CalendarClock,
   Check,
@@ -154,6 +155,107 @@ function launchCustomProtocolUrl(url: string) {
   document.body.removeChild(link);
 }
 
+type MonitorCmdKey = 'usage' | 'once' | 'shellInit';
+
+interface UsageMonitorLocaleCopy {
+  title: string;
+  subtitle: string;
+  zeroExtraLoginTag: string;
+  ideTitle: string;
+  statusBarPreviewLabel: string;
+  ideStatusBarLead: string;
+  ideStatusBarBody: string;
+  ideSidebarLead: string;
+  ideSidebarBody: string;
+  ideAlertsLead: string;
+  ideAlertsBody: string;
+  ideSharedProxyNote: string;
+  cliTitle: string;
+  cliCommands: Array<{ id: MonitorCmdKey; label: string; cmd: string }>;
+  cliFootnote: string;
+}
+
+const USAGE_MONITOR_COPY: Record<'en' | 'th', UsageMonitorLocaleCopy> = {
+  en: {
+    title: 'Monitor Usage in IDE & Terminal',
+    subtitle:
+      'Track live spend, token breakdown, and remaining budget headroom right where you code — reusing your existing workstation sign-in.',
+    zeroExtraLoginTag: 'ZERO EXTRA LOGIN',
+    ideTitle: 'Antigravity IDE / VS Code',
+    statusBarPreviewLabel: 'Live Status Bar',
+    ideStatusBarLead: 'Live bottom Status Bar meter',
+    ideStatusBarBody:
+      'Shows spend, cap, and active burst speed with hover quota bars and detailed, compact, or minimal density.',
+    ideSidebarLead: 'Antigravity Usage sidebar panel',
+    ideSidebarBody:
+      'Built-in Activity Bar view with Today / Month / 14d totals, token anatomy, limits & reset countdown, and recent calls.',
+    ideAlertsLead: '70 / 85 / 90 / 100% threshold alerts',
+    ideAlertsBody:
+      'One-time notifications per billing cycle before 90% auto-downgrade or 100% hard stop.',
+    ideSharedProxyNote:
+      'Shares the local 127.0.0.1:8787 proxy with the standalone agy-connect daemon with zero duplicate polling.',
+    cliTitle: 'Terminal & AGY CLI',
+    cliCommands: [
+      {
+        id: 'usage',
+        label: 'Interactive terminal dashboard (Today / Month / 14d)',
+        cmd: 'agy-connect usage',
+      },
+      {
+        id: 'once',
+        label: 'Quick non-interactive snapshot',
+        cmd: 'agy-connect usage --once',
+      },
+      {
+        id: 'shellInit',
+        label: 'Optional agy CLI wrapper with post-command usage footer',
+        cmd: 'eval "$(agy-connect shell-init zsh)"',
+      },
+    ],
+    cliFootnote:
+      'Also supports --json, --prompt (for shell prompts), bash / powershell shell-init, and AGY_USAGE_FOOTER=0 to mute the footer.',
+  },
+  th: {
+    title: 'ติดตามการใช้งานใน IDE และเทอร์มินัล',
+    subtitle:
+      'ดูยอดค่าใช้จ่าย สัดส่วนโทเค็น และวงเงินคงเหลือแบบเรียลไทม์จาก IDE หรือเทอร์มินัล โดยใช้การเชื่อมต่อเดิมของเครื่องโดยไม่ต้องเข้าสู่ระบบซ้ำ',
+    zeroExtraLoginTag: 'ไม่ต้องเข้าสู่ระบบซ้ำ',
+    ideTitle: 'Antigravity IDE / VS Code',
+    statusBarPreviewLabel: 'แถบสถานะแบบเรียลไทม์',
+    ideStatusBarLead: 'มาตรวัดที่แถบสถานะด้านล่าง',
+    ideStatusBarBody:
+      'แสดงยอดใช้จ่าย วงเงิน และความเร็วโทเค็น พร้อมแถบโควต้าเมื่อชี้เมาส์ และเลือกรูปแบบ detailed, compact หรือ minimal ได้',
+    ideSidebarLead: 'แถบข้าง Antigravity Usage ในตัว',
+    ideSidebarBody:
+      'เปิดจาก Activity Bar เพื่อดูสรุป Today / Month / 14d สัดส่วนโทเค็น วงเงินพร้อมเวลานับถอยหลังรีเซ็ต และรายการคำขอล่าสุด',
+    ideAlertsLead: 'แจ้งเตือนระดับ 70 / 85 / 90 / 100%',
+    ideAlertsBody:
+      'แจ้งเตือนครั้งเดียวต่อรอบบิลก่อนถึงระดับลดรุ่นโมเดลอัตโนมัติ (90%) หรือหยุดคำขอเมื่อเต็มวงเงิน (100%)',
+    ideSharedProxyNote:
+      'แชร์พร็อกซีเครื่อง 127.0.0.1:8787 ร่วมกับ agy-connect CLI โดยไม่ดึงข้อมูลซ้ำซ้อน',
+    cliTitle: 'เทอร์มินัลและ AGY CLI',
+    cliCommands: [
+      {
+        id: 'usage',
+        label: 'แดชบอร์ดติดตามการใช้งานแบบโต้ตอบ (Today / Month / 14d)',
+        cmd: 'agy-connect usage',
+      },
+      {
+        id: 'once',
+        label: 'สรุปยอดใช้งานแบบรวดเร็วในบรรทัดคำสั่ง',
+        cmd: 'agy-connect usage --once',
+      },
+      {
+        id: 'shellInit',
+        label: 'ตัวครอบคำสั่ง agy แบบสมัครใจ พร้อมสรุปยอดท้ายคำสั่ง',
+        cmd: 'eval "$(agy-connect shell-init zsh)"',
+      },
+    ],
+    cliFootnote:
+      'รองรับ --json, --prompt (สำหรับแสดงในพรอมต์เชลล์), shell-init สำหรับ bash / powershell และตั้ง AGY_USAGE_FOOTER=0 เพื่อปิดสรุปท้ายคำสั่งได้',
+  },
+};
+
 interface FlattenedUser {
   user: UserNode;
   team: PortalScopeSummary & { teamId: string; managerEmail?: string; expiresAt?: string | null };
@@ -224,6 +326,7 @@ export function DeveloperPortalPage({
   const [copiedShellCmd, setCopiedShellCmd] = useState<'install' | 'uninstall' | null>(null);
   const [revertOpen, setRevertOpen] = useState(false);
   const [copiedRevertKey, setCopiedRevertKey] = useState<string | null>(null);
+  const [copiedMonitorCmd, setCopiedMonitorCmd] = useState<MonitorCmdKey | null>(null);
 
   // Advanced / Legacy Access (single collapsed disclosure — hidden if gov citizen or Phase 1 closed)
   const [advancedLegacyOpen, setAdvancedLegacyOpen] = useState(false);
@@ -2619,6 +2722,167 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
           )}
         </section>
       ) : null}
+
+      {/* ================================================================= */}
+      {/* 3B) MONITOR USAGE IN IDE & TERMINAL (v1.1.0 DISCOVERY CARD)       */}
+      {/* ================================================================= */}
+      {zeroExposureEnabled
+        ? (() => {
+            const um = USAGE_MONITOR_COPY[locale];
+            return (
+              <section
+                aria-label={um.title}
+                data-testid="portal-usage-monitor-discovery"
+                className="preline-card space-y-4 p-5"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-line pb-3.5">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Activity className="h-4 w-4 text-plot" strokeWidth={1.75} aria-hidden="true" />
+                      <h2 className="text-[15px] font-semibold text-ink">{um.title}</h2>
+                    </div>
+                    <p className="mt-0.5 text-xs text-mid">{um.subtitle}</p>
+                  </div>
+                  <StatusTag label={um.zeroExtraLoginTag} tone="healthy" mono />
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  {/* Antigravity IDE / VS Code Extension (v1.1.0) */}
+                  <div className="flex flex-col justify-between space-y-3 rounded-xl border border-line bg-paper p-4">
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Puzzle
+                            className="h-4 w-4 shrink-0 text-plot"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <h3 className="text-[13.5px] font-semibold text-ink">{um.ideTitle}</h3>
+                        </div>
+                        <StatusTag label="agy-connect.vsix v1.1.0" tone="cobalt" mono />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-card px-3 py-2 text-[11.5px]">
+                        <span className="text-muted">{um.statusBarPreviewLabel}</span>
+                        <code className="rounded bg-well px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-ink">
+                          AGY $spend/$cap · tok/s
+                        </code>
+                      </div>
+
+                      <ul className="space-y-2 text-xs leading-relaxed text-mid">
+                        <li className="flex items-start gap-2">
+                          <span
+                            className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-plot"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            <strong className="font-semibold text-ink">{um.ideStatusBarLead}:</strong>{' '}
+                            {um.ideStatusBarBody}
+                          </span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span
+                            className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-plot"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            <strong className="font-semibold text-ink">{um.ideSidebarLead}:</strong>{' '}
+                            {um.ideSidebarBody}
+                          </span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <span
+                            className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-plot"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            <strong className="font-semibold text-ink">{um.ideAlertsLead}:</strong>{' '}
+                            {um.ideAlertsBody}
+                          </span>
+                        </li>
+                      </ul>
+                    </div>
+
+                    <p className="border-t border-line pt-2.5 text-[11px] leading-relaxed text-muted">
+                      {um.ideSharedProxyNote}
+                    </p>
+                  </div>
+
+                  {/* Terminal & AGY CLI (v1.1.0) */}
+                  <div className="flex flex-col justify-between space-y-3 rounded-xl border border-line bg-paper p-4">
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Terminal
+                            className="h-4 w-4 shrink-0 text-plot"
+                            strokeWidth={1.75}
+                            aria-hidden="true"
+                          />
+                          <h3 className="text-[13.5px] font-semibold text-ink">{um.cliTitle}</h3>
+                        </div>
+                        <StatusTag label="agy-connect v1.1.0" tone="neutral" mono />
+                      </div>
+
+                      <div className="space-y-2">
+                        {um.cliCommands.map((item) => {
+                          const isCopied = copiedMonitorCmd === item.id;
+                          return (
+                            <div
+                              key={item.id}
+                              className="rounded-lg border border-line bg-card px-3 py-2"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-medium text-mid">
+                                  {item.label}
+                                </span>
+                                <button
+                                  type="button"
+                                  data-testid={`btn-copy-usage-cmd-${item.id}`}
+                                  aria-label={`${copy.common.copy}: ${item.cmd}`}
+                                  onClick={() => {
+                                    void navigator.clipboard.writeText(item.cmd);
+                                    setCopiedMonitorCmd(item.id);
+                                    window.setTimeout(() => {
+                                      setCopiedMonitorCmd((prev) =>
+                                        prev === item.id ? null : prev,
+                                      );
+                                    }, 1800);
+                                  }}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-well px-2 py-0.5 text-[10.5px] font-medium text-mid transition-colors hover:border-line-strong hover:text-ink"
+                                >
+                                  {isCopied ? (
+                                    <Check
+                                      className="h-3 w-3 text-positive"
+                                      strokeWidth={1.75}
+                                      aria-hidden="true"
+                                    />
+                                  ) : (
+                                    <Copy className="h-3 w-3" strokeWidth={1.75} aria-hidden="true" />
+                                  )}
+                                  <span>{isCopied ? copy.common.copied : copy.common.copy}</span>
+                                </button>
+                              </div>
+                              <code
+                                data-testid={`portal-usage-cmd-${item.id}`}
+                                className="mt-1 block overflow-x-auto font-mono-tabular text-[11.5px] font-medium text-ink"
+                              >
+                                {item.cmd}
+                              </code>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <p className="border-t border-line pt-2.5 text-[11px] leading-relaxed text-muted">
+                      {um.cliFootnote}
+                    </p>
+                  </div>
+                </div>
+              </section>
+            );
+          })()
+        : null}
 
       {/* ================================================================= */}
       {/* 4) PERSONAL USAGE BREAKDOWN, COACHING & TOP-UP HISTORY            */}

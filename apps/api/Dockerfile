@@ -7,7 +7,7 @@
 FROM golang:1.24-alpine AS agy-connect-builder
 WORKDIR /src/client/agy-connect
 
-ARG AGY_CONNECT_VERSION=1.0.0
+ARG AGY_CONNECT_VERSION=1.1.0
 ARG PINNED_BROKER_HOSTS=""
 
 COPY client/agy-connect/ ./
@@ -39,7 +39,7 @@ RUN set -eux; \
 FROM node:24-slim AS builder
 WORKDIR /workspace
 
-ARG AGY_CONNECT_VERSION=1.0.0
+ARG AGY_CONNECT_VERSION=1.1.0
 
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 RUN corepack enable && corepack prepare pnpm@10.6.5 --activate

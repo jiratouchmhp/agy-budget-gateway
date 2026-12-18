@@ -541,8 +541,12 @@ bash client/setup/setup_laptop_unix.sh \
 | `agy-connect enroll-uri "<agy-connect://enroll?...>" [--yes] [--port 8787]` | Validate HTTPS & compile-time `PinnedBrokerHosts`, confirm broker hostname, back up config, enroll via bootstrap code, and start local proxy |
 | `agy-connect login --gateway-url <URL> [--code <BOOT>] [--port 8787] [--no-browser] [--no-service] [--no-otel]` | Back up existing config, enroll device interactively or via code, save to OS Keychain, configure Antigravity, start local proxy |
 | `agy-connect serve [--port 8787]` | Run the hardened `127.0.0.1` loopback DPoP proxy daemon in the foreground |
-| `agy-connect status [--json]` | Show local proxy health (`/_agy_connect/health`), RAM token remaining TTL, device ID, Keychain backend, backup status, and `agy` CLI path |
+| `agy-connect status [--json]` | Show local proxy health (`/_agy_connect/health`), live Today/MTD spend & cap %, cache hit rate, RAM token remaining TTL, device ID, Keychain backend, backup status, and `agy` CLI path |
+| `agy-connect usage [--once \| --json \| --prompt] [--period today\|month\|14d]` | Open the live individual usage TUI (aliases: `monitor`, `top`), print a quick snapshot (`--once`), dump JSON (`--json`), or print a 1-line shell prompt segment (`--prompt`) |
+| `agy-connect wrap [--no-footer] -- <agy args...>` | Run the real `agy` CLI with exact exit code passthrough and print a dim 1-line usage footer to `stderr` when attached to a TTY |
+| `agy-connect shell-init <zsh\|bash\|powershell> [--with-prompt]` | Print opt-in shell wrapper code for `agy` (and optional prompt segment) without editing rc files automatically |
 | `agy-connect doctor [--json] [--port 8787]` | Run end-to-end workstation diagnostics (local loopback proxy reachability, OS Keychain/DPAPI store, NTP clock drift against broker/gateway, `~/.gemini/config/config.json`, and `agy` CLI version) |
+| `agy-connect env [--format shell\|jetbrains]` | Print copy-ready environment variables (including `X-AGY-Local-Secret` for JetBrains / Zed ACP) |
 | `agy-connect logout` | Revoke device on Control Plane (DPoP-signed) and wipe OS Keychain without touching `config.json` or uninstalling the binary |
 | `agy-connect revert --yes` | Full 1-command clean revert: revoke device, stop/remove background service, wipe Keychain, restore pre-install `config.json`, clean shell profiles & `gateway.env` |
 | `agy-connect uninstall --yes` | Alias for `revert --yes` (also prints the binary path to delete if removing the binary manually) |
@@ -550,7 +554,61 @@ bash client/setup/setup_laptop_unix.sh \
 
 ---
 
-### 3. Automatic Pre-Install Backup & 1-Click / 1-Command Clean Revert
+### 3. Monitoring Your Personal Usage (IDE & CLI)
+
+Starting in `v1.1.0`, both the VS Code / Antigravity IDE extension (`agy-connect.vsix`) and the `agy-connect` Go CLI include built-in personal usage monitoring so you do not need to switch to the browser portal to check spend, cache hit rate, or remaining headroom before 90% downgrade or 100% hard stop.
+
+- **Zero extra login & strict isolation:** Reuses your workstation's existing ES256 + RFC 9449 DPoP device session against `GET /agy-broker/me/usage`, strictly scoped to your own account. No prompt text or response bodies are stored locally or returned by the monitor.
+- **Shared local cache (zero duplicate polling):** Whichever process owns `127.0.0.1:8787` (the IDE extension or the standalone `agy-connect` daemon) maintains the single passive SSE wire tap (last 50 metadata-only calls) and adaptive burn-rate poller (`5m` idle down to `30s`, plus a `2s` debounced refresh after each call), serving both IDE and CLI from `GET http://127.0.0.1:8787/_agy_connect/usage` (`X-AGY-Local-Secret`) in `<5ms`.
+
+#### In VS Code / Antigravity IDE (`agy-connect.vsix` v1.1.0)
+
+- **Live bottom Status Bar meter:** Shows `AGY $spend/$cap (pct) · tok/s` with hover ASCII bars (Daily, Monthly, Team, and cache hit %) and switches to warning/error styling at 85%+ and 100%. Click it to open the Usage Monitor, or adjust density via `agyConnect.statusBarFormat` (`detailed`, `compact`, `minimal`).
+- **Antigravity Usage Activity Bar panel:** Open the **Antigravity Usage** icon in the Activity Bar (or run **Antigravity Connect: Open Usage Monitor**) for a `Today / Month / 14d` switcher, 4-segment token anatomy bar (Uncached Input, Cached Input, Thinking, Output) with cache savings, Daily/Monthly/Team/BU budget bars with reset countdown and 14-day burn chart, top models and tools, recent metadata-only calls, enrolled devices, and a 1-click **Request Top-Up** button.
+- **Threshold notifications:** Alerts once per scope and billing cycle when crossing **70%**, **85%**, **90%**, or **100%** (resets automatically if a top-up raises your cap or a new cycle begins). Disable via `agyConnect.usageAlertsEnabled`, or set a fixed refresh cadence via `agyConnect.usageRefreshSeconds` (`0` = automatic adaptive cadence).
+
+#### In Terminal & AGY CLI (`agy-connect` v1.1.0)
+
+```bash
+# Interactive terminal dashboard (keys: ←/→ or 1/2/3 period, r refresh, c compact, q quit)
+agy-connect usage
+agy-connect usage --period month --refresh 5
+
+# Quick non-interactive snapshot (also auto-used when stdout is not a TTY)
+agy-connect usage --once
+
+# Raw JSON snapshot for scripts
+agy-connect usage --json
+
+# Fast local-only 1-line segment for shell prompts, tmux, or starship
+agy-connect usage --prompt
+# Example output: AGY $2.27/$200 1.1% · 37% cache
+```
+
+To see a concise 1-line usage footer after `agy` CLI runs (written only to `stderr` when attached to a TTY so `stdout` pipes stay clean, with exact exit code passthrough):
+
+```bash
+# Run a single wrapped command directly
+agy-connect wrap -- --model gemini-4-hydrogen -p "Summarize this diff"
+
+# Opt-in shell wrapper (add to ~/.zshrc or ~/.bashrc; never auto-mutated by login)
+eval "$(agy-connect shell-init zsh)"
+eval "$(agy-connect shell-init bash --with-prompt)"   # also adds prompt segment
+
+# Mute the post-command footer anytime
+AGY_USAGE_FOOTER=0 agy --model gemini-4-hydrogen -p "Quick check"
+```
+
+```powershell
+# PowerShell opt-in wrapper (add to $PROFILE)
+agy-connect shell-init powershell | Invoke-Expression
+# Optional prompt segment: agy-connect shell-init powershell --with-prompt | Invoke-Expression
+# Mute footer anytime: $env:AGY_USAGE_FOOTER = '0'
+```
+
+---
+
+### 4. Automatic Pre-Install Backup & 1-Click / 1-Command Clean Revert
 
 Developers and citizens often already have personal Antigravity preferences, MCP servers, or custom hooks in `~/.gemini/config/config.json`. The IDE extension, signed OS installers, `agy-connect`, and `setup_laptop_*` scripts all share the same non-destructive backup format:
 
@@ -596,7 +654,7 @@ Restart Antigravity App or your IDE after reverting to resume your prior configu
 
 ---
 
-### 4. Turnkey Enterprise MDM Kits (Jamf Pro, Microsoft Intune, Linux)
+### 5. Turnkey Enterprise MDM Kits (Jamf Pro, Microsoft Intune, Linux)
 
 Endpoint teams can either download dynamically generated, BU/Team-scoped MDM bundles directly from the Control Plane API (`GET /api/v1/ops/mdm-bundle/:os?mode=broker|mtls|direct_paygo[&buId=...&teamId=...]`, where `:os` is `macos`, `windows`, or `linux`) or use the checked-in fleet kits under `client/mdm/`.
 
@@ -678,7 +736,7 @@ Broker mode installs `/usr/local/bin/agy-connect` (`0755`, SHA-256 verified), `/
 
 ---
 
-### 5. Corporate mTLS Infrastructure Setup (Optional Enterprise PKI Profile)
+### 6. Corporate mTLS Infrastructure Setup (Optional Enterprise PKI Profile)
 
 To run mTLS workstation certificates instead of (or alongside) the `agy-connect` DPoP broker:
 
@@ -712,7 +770,7 @@ To run mTLS workstation certificates instead of (or alongside) the `agy-connect`
 
 ---
 
-### 6. Phase 1 Static Keys (Testing / POC Only)
+### 7. Phase 1 Static Keys (Testing / POC Only)
 
 For quick 15-minute evaluation before rolling out `agy-connect` or mTLS, leave **Allow Phase 1 Static Virtual Keys (Testing / POC Only)** turned ON in **Gateway → Guardrails & Settings → Workstation Auth & MDM**.
 
@@ -741,7 +799,7 @@ For quick 15-minute evaluation before rolling out `agy-connect` or mTLS, leave *
 
 ---
 
-### 7. Client surface notes, MDM permissions, and legacy Python helper
+### 8. Client surface notes, MDM permissions, and legacy Python helper
 
 Antigravity merges configuration field-by-field in strict precedence order: **(1) OS-level MDM `admin_settings.json`** (highest) > **(2) `AGY_LLM_GATEWAY_*` environment variables** > **(3) `~/.gemini/config/config.json`** (lowest).
 

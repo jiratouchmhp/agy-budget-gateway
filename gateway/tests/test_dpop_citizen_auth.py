@@ -1083,8 +1083,373 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("/agy-otel/v1/logs", paths)
             self.assertIn("/agy-broker/jwks.json", paths)
             self.assertIn("/agy-broker/device/complete-bootstrap", paths)
+            self.assertIn("/agy-broker/me/usage", paths)
         finally:
             otel_ingest._routes_registered = prev_registered
+
+    async def test_relay_me_usage_forwards_broker_token_dpop_and_iap_signed_jwt(self) -> None:
+        def _responder(call: Dict[str, Any]) -> Any:
+            url = call["url"]
+            if url == otel_ingest.GCE_METADATA_EMAIL_URL:
+                return SimpleNamespace(
+                    status_code=200,
+                    content=b"gw-sa@project.iam.gserviceaccount.com",
+                    headers={"Content-Type": "text/plain"},
+                )
+            if url == otel_ingest.GCE_METADATA_TOKEN_URL:
+                return SimpleNamespace(
+                    status_code=200,
+                    content=json.dumps({"access_token": "meta-access-tok"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+            if ":signJwt" in url:
+                return SimpleNamespace(
+                    status_code=200,
+                    content=json.dumps({"signedJwt": "signed-iap-sa-jwt"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+            return SimpleNamespace(
+                status_code=200,
+                content=json.dumps({"user": {"userId": "u-1"}, "syncedAt": "2026-12-18T05:00:00.000Z"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        fake_http = _FakeAsyncHttpClient(_responder)
+        proxy = otel_ingest.BrokerRelayProxy(
+            http_client=fake_http,
+            base_url="https://control-plane.internal",
+            iam_audience="https://control-plane.internal/*",
+        )
+        router = otel_ingest.build_broker_relay_router(proxy=proxy)
+        route_map = {(r.path, next(iter(r.methods))): r.endpoint for r in router.routes}
+        self.assertIn(("/agy-broker/me/usage", "GET"), route_map)
+        usage_handler = route_map[("/agy-broker/me/usage", "GET")]
+
+        # 1. Bearer agy_bt_... -> copied to X-AGY-Broker-Access-Token, DPoP preserved, Authorization = IAP JWT
+        broker_tok = "agy_bt_hdr.payload.sig123"
+        resp = await usage_handler(
+            _FakeRequest(
+                method="GET",
+                url="https://gw.example.com/agy-broker/me/usage",
+                headers={
+                    "Authorization": f"Bearer {broker_tok}",
+                    "DPoP": "dpop.proof.jwt",
+                    "Cookie": "must-not-forward=1",
+                },
+            )
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers.get("cache-control"), "no-store")
+        upstream_call = fake_http.calls[-1]
+        self.assertEqual(upstream_call["method"], "GET")
+        self.assertEqual(upstream_call["url"], "https://control-plane.internal/api/v1/broker/me/usage")
+        self.assertEqual(upstream_call["headers"]["X-AGY-Broker-Relay"], "true")
+        self.assertEqual(upstream_call["headers"]["X-AGY-Broker-Access-Token"], broker_tok)
+        self.assertEqual(upstream_call["headers"]["DPoP"], "dpop.proof.jwt")
+        self.assertEqual(upstream_call["headers"]["Authorization"], "Bearer signed-iap-sa-jwt")
+        self.assertNotIn("Cookie", upstream_call["headers"])
+
+        # 2. Case-insensitive DPoP scheme (DPoP agy_bt_...) is also extracted
+        broker_tok2 = "agy_bt_dpopscheme.payload.sig456"
+        resp2 = await usage_handler(
+            _FakeRequest(
+                method="GET",
+                url="https://gw.example.com/agy-broker/me/usage",
+                headers={
+                    "Authorization": f"dPoP   {broker_tok2}",
+                    "DPoP": "dpop.proof.jwt2",
+                },
+            )
+        )
+        self.assertEqual(resp2.status_code, 200)
+        self.assertEqual(fake_http.calls[-1]["headers"]["X-AGY-Broker-Access-Token"], broker_tok2)
+        self.assertEqual(fake_http.calls[-1]["headers"]["Authorization"], "Bearer signed-iap-sa-jwt")
+
+        # 3. Pre-existing X-AGY-Broker-Access-Token starting with agy_bt_ is preserved
+        broker_tok3 = "agy_bt_direct.payload.sig789"
+        resp3 = await usage_handler(
+            _FakeRequest(
+                method="GET",
+                url="https://gw.example.com/agy-broker/me/usage",
+                headers={
+                    "X-AGY-Broker-Access-Token": broker_tok3,
+                    "DPoP": "dpop.proof.jwt3",
+                },
+            )
+        )
+        self.assertEqual(resp3.status_code, 200)
+        self.assertEqual(fake_http.calls[-1]["headers"]["X-AGY-Broker-Access-Token"], broker_tok3)
+
+        # 4. Non-agy_bt_ Authorization or spoofed headers are NOT forwarded as X-AGY-Broker-Access-Token
+        for bad_headers in (
+            {"Authorization": "Bearer sk-virtual-key-12345"},
+            {"Authorization": "Basic dXNlcjpwYXNz"},
+            {"Authorization": "DPoP not_a_broker_token"},
+            {"Authorization": "Bearer agy_bt_"},
+            {"Authorization": "Bearer agy_bt_has space"},
+            {"X-AGY-Broker-Access-Token": "sk-not-broker-token"},
+        ):
+            bad_resp = await usage_handler(
+                _FakeRequest(
+                    method="GET",
+                    url="https://gw.example.com/agy-broker/me/usage",
+                    headers=bad_headers,
+                )
+            )
+            self.assertEqual(bad_resp.status_code, 200)
+            self.assertNotIn("X-AGY-Broker-Access-Token", fake_http.calls[-1]["headers"])
+            self.assertEqual(fake_http.calls[-1]["headers"]["Authorization"], "Bearer signed-iap-sa-jwt")
+
+        # 5. Other relay routes (forward_broker_token=False) never forward X-AGY-Broker-Access-Token
+        token_handler = route_map[("/agy-broker/token", "POST")]
+        await token_handler(
+            _FakeRequest(
+                method="POST",
+                url="https://gw.example.com/agy-broker/token",
+                headers={
+                    "Authorization": f"Bearer {broker_tok}",
+                    "X-AGY-Broker-Access-Token": broker_tok,
+                },
+                body=b"{}",
+            )
+        )
+        self.assertNotIn("X-AGY-Broker-Access-Token", fake_http.calls[-1]["headers"])
+
+
+class LiveUserBudgetHeaderTests(unittest.IsolatedAsyncioTestCase):
+    def _make_user(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            api_key="dpop:dev0123456789ab",
+            user_id="user-usage-001",
+            team_id="team-eng",
+            metadata={
+                "org_id": "org-acme",
+                "bu_id": "bu-platform",
+                "team_id": "team-eng",
+                "user_id": "user-usage-001",
+                "user_email": "dev@corp.example.org",
+                "auth_phase": "citizen_dpop",
+            },
+        )
+
+    async def test_response_headers_emit_user_budget_snapshot_for_capped_and_uncapped_users(
+        self,
+    ) -> None:
+        class _SnapshotRedis(FakeAsyncRedis):
+            def __init__(self, check_result: List[Any]) -> None:
+                super().__init__()
+                self._check_result = check_result
+
+            async def evalsha(self, _sha: str, _numkeys: int, *args: Any) -> List[Any]:
+                return list(self._check_result)
+
+        user = self._make_user()
+
+        # 1. Capped monthly ($2.27 / $200.00 = 1.1%) + capped daily ($0.42 / $25.00 = 1.7%)
+        capped_redis = _SnapshotRedis(["ALLOW", "", 2, "", "2270000|200000000|0|420000|25000000|0"])
+        cb_capped = callbacks.HierarchicalBudgetCallback()
+        cb_capped._redis = capped_redis
+        cb_capped._lua_sha = "fake-sha-snap"
+
+        out_capped = await cb_capped.async_pre_call_hook(
+            user, None, {"model": "gemini-4-hydrogen", "metadata": {}}, "completion"
+        )
+        ctx_capped = out_capped["metadata"]["_agy_ctx"]
+        self.assertAlmostEqual(ctx_capped["user_monthly_spend_usd"], 2.27, places=4)
+        self.assertAlmostEqual(ctx_capped["user_monthly_limit_usd"], 200.0, places=2)
+        self.assertFalse(ctx_capped["user_monthly_uncapped"])
+        self.assertAlmostEqual(ctx_capped["user_monthly_pct"], 1.1, places=1)
+        self.assertAlmostEqual(ctx_capped["user_daily_spend_usd"], 0.42, places=4)
+        self.assertAlmostEqual(ctx_capped["user_daily_pct"], 1.7, places=1)
+        self.assertEqual(capped_redis.get_calls, [])
+
+        hdrs_capped = await cb_capped.async_post_call_response_headers_hook(out_capped, user, None)
+        self.assertEqual(hdrs_capped["X-AGY-Budget-Action"], "allowed")
+        self.assertEqual(hdrs_capped["X-AGY-User-Spend-Usd"], "2.2700")
+        self.assertEqual(hdrs_capped["X-AGY-User-Limit-Usd"], "200.00")
+        self.assertEqual(hdrs_capped["X-AGY-User-Pct"], "1.1")
+        self.assertEqual(hdrs_capped["X-AGY-User-Daily-Spend-Usd"], "0.4200")
+        self.assertEqual(hdrs_capped["X-AGY-User-Daily-Pct"], "1.7")
+
+        # 2. Uncapped monthly ($12.50, uncapped) + NO daily cap configured ($1.25 daily spend)
+        uncapped_redis = _SnapshotRedis(["ALLOW", "", 0, "", "12500000|-1|1|1250000|-1|0"])
+        cb_uncapped = callbacks.HierarchicalBudgetCallback()
+        cb_uncapped._redis = uncapped_redis
+        cb_uncapped._lua_sha = "fake-sha-snap"
+
+        out_uncapped = await cb_uncapped.async_pre_call_hook(
+            user, None, {"model": "gemini-4-neon", "metadata": {}}, "completion"
+        )
+        ctx_uncapped = out_uncapped["metadata"]["_agy_ctx"]
+        self.assertTrue(ctx_uncapped["user_monthly_uncapped"])
+        self.assertIsNone(ctx_uncapped["user_monthly_limit_usd"])
+        self.assertEqual(ctx_uncapped["user_monthly_pct"], 0.0)
+        self.assertAlmostEqual(ctx_uncapped["user_daily_spend_usd"], 1.25, places=4)
+        self.assertIsNone(ctx_uncapped["user_daily_pct"])
+
+        hdrs_uncapped = await cb_uncapped.async_post_call_response_headers_hook(
+            out_uncapped, user, None
+        )
+        self.assertEqual(hdrs_uncapped["X-AGY-User-Spend-Usd"], "12.5000")
+        self.assertEqual(hdrs_uncapped["X-AGY-User-Limit-Usd"], "uncapped")
+        self.assertEqual(hdrs_uncapped["X-AGY-User-Pct"], "0.0")
+        self.assertEqual(hdrs_uncapped["X-AGY-User-Daily-Spend-Usd"], "1.2500")
+        self.assertNotIn("X-AGY-User-Daily-Pct", hdrs_uncapped)
+
+        # 3. Uncapped monthly WITH daily cap configured ($1.25 / $25.00 = 5.0%)
+        uncapped_daily_redis = _SnapshotRedis(
+            ["ALLOW", "", 5, "", "12500000|-1|1|1250000|25000000|0"]
+        )
+        cb_uncapped_daily = callbacks.HierarchicalBudgetCallback()
+        cb_uncapped_daily._redis = uncapped_daily_redis
+        cb_uncapped_daily._lua_sha = "fake-sha-snap"
+        out_ud = await cb_uncapped_daily.async_pre_call_hook(
+            user, None, {"model": "gemini-4-neon", "metadata": {}}, "completion"
+        )
+        hdrs_ud = await cb_uncapped_daily.async_post_call_response_headers_hook(out_ud, user, None)
+        self.assertEqual(hdrs_ud["X-AGY-User-Limit-Usd"], "uncapped")
+        self.assertEqual(hdrs_ud["X-AGY-User-Pct"], "0.0")
+        self.assertEqual(hdrs_ud["X-AGY-User-Daily-Spend-Usd"], "1.2500")
+        self.assertEqual(hdrs_ud["X-AGY-User-Daily-Pct"], "5.0")
+
+    async def test_429_budget_block_attaches_live_user_budget_headers(self) -> None:
+        class _BlockingSnapshotRedis(FakeAsyncRedis):
+            async def evalsha(self, _sha: str, _numkeys: int, *args: Any) -> List[Any]:
+                return [
+                    "BLOCK",
+                    "user_monthly",
+                    100,
+                    "user_monthly:100:100",
+                    "200050000|200000000|0|15000000|25000000|0",
+                ]
+
+        fake_redis = _BlockingSnapshotRedis()
+        cb = callbacks.HierarchicalBudgetCallback()
+        cb._redis = fake_redis
+        cb._lua_sha = "fake-sha-block"
+        user = self._make_user()
+
+        with self.assertRaises(callbacks.HTTPException) as cm:
+            await cb.async_pre_call_hook(
+                user, None, {"model": "gemini-4-neon", "metadata": {}}, "completion"
+            )
+        exc = cm.exception
+        self.assertEqual(exc.status_code, 429)
+        self.assertIsNotNone(exc.headers)
+        self.assertEqual(exc.headers["X-AGY-Requested-Model"], "gemini-4-neon")
+        self.assertEqual(exc.headers["X-AGY-Served-Model"], "gemini-4-neon")
+        self.assertEqual(exc.headers["X-AGY-Budget-Action"], "blocked")
+        self.assertEqual(exc.headers["X-AGY-Triggered-Scope"], "user_monthly")
+        self.assertTrue(exc.headers["X-AGY-Request-Id"])
+        self.assertTrue(exc.headers["X-AGY-Trace-Id"])
+        self.assertEqual(exc.headers["X-AGY-User-Spend-Usd"], "200.0500")
+        self.assertEqual(exc.headers["X-AGY-User-Limit-Usd"], "200.00")
+        self.assertEqual(exc.headers["X-AGY-User-Pct"], "100.0")
+        self.assertEqual(exc.headers["X-AGY-User-Daily-Spend-Usd"], "15.0000")
+        self.assertEqual(exc.headers["X-AGY-User-Daily-Pct"], "60.0")
+
+    def test_augmented_budget_lua_executes_user_snapshot_in_lua_vm(self) -> None:
+        try:
+            vm = _cb_tests._InMemoryRedisLuaVM()
+        except RuntimeError as exc:
+            if os.getenv("CI", "").strip().lower() == "true":
+                raise
+            self.skipTest(f"Skipping dynamic Lua VM execution outside CI: {exc}")
+
+        cb = callbacks.HierarchicalBudgetCallback()
+        lua_source = cb._lua_source
+
+        scopes = ["user_daily", "user_monthly", "team_monthly", "bu_monthly", "org_monthly"]
+        tags = ["u1:2026-12-18", "u1:2026-12", "t1:2026-12", "b1:2026-12", "o1:2026-12"]
+        check_keys: List[str] = []
+        settle_keys: List[str] = []
+        for s, t in zip(scopes, tags):
+            sk = f"agy:spend:{s}:{t}"
+            ik = f"agy:inflight:{s}:{t}"
+            pk = f"agy:policy:{s}"
+            check_keys.extend([sk, ik, pk])
+            settle_keys.extend([sk, ik])
+
+        now_ts = 1_797_571_200
+        # 1. Capped user: monthly $100 base + $100 active topup = $200; daily $25
+        vm.hashes["agy:policy:user_monthly"] = {
+            "limit_micro_usd": "100000000",
+            "monthly_uncapped": "0",
+            "active_topups_json": json.dumps(
+                [{"amount_micro_usd": 100000000, "expires_epoch": now_ts + 86400}]
+            ),
+            "alert1_pct": "70",
+            "alert2_pct": "85",
+            "downgrade_pct": "90",
+            "hard_stop_pct": "100",
+        }
+        vm.hashes["agy:policy:user_daily"] = {
+            "limit_micro_usd": "25000000",
+            "monthly_uncapped": "0",
+            "alert1_pct": "70",
+            "alert2_pct": "85",
+            "downgrade_pct": "90",
+            "hard_stop_pct": "100",
+        }
+        vm.kv["agy:spend:user_monthly:u1:2026-12"] = "2260000"  # $2.26
+        vm.kv["agy:spend:user_daily:u1:2026-12-18"] = "410000"  # $0.41
+
+        res1 = vm.eval_script(
+            lua_source,
+            check_keys,
+            ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, "req-1", "3600"],
+        )
+        self.assertEqual(res1[0], "ALLOW")
+        self.assertEqual(len(res1), 5)
+        snap1 = callbacks.HierarchicalBudgetCallback._parse_user_budget_snapshot(res1[4])
+        self.assertAlmostEqual(snap1["user_monthly_spend_usd"], 2.27, places=4)
+        self.assertAlmostEqual(snap1["user_monthly_limit_usd"], 200.0, places=2)
+        self.assertFalse(snap1["user_monthly_uncapped"])
+        self.assertAlmostEqual(snap1["user_monthly_pct"], 1.1, places=1)
+        self.assertAlmostEqual(snap1["user_daily_spend_usd"], 0.42, places=4)
+        self.assertAlmostEqual(snap1["user_daily_pct"], 1.7, places=1)
+
+        # SETTLE still returns ["OK"]
+        settle_res = vm.eval_script(
+            lua_source,
+            settle_keys,
+            ["SETTLE", "10000", "10000", "172800", "3888000", "3888000", "3888000", "3888000", "req-1"],
+        )
+        self.assertEqual(settle_res, ["OK"])
+
+        # 2. Uncapped monthly user (monthly_uncapped="1" overrides limit_micro_usd) + no daily cap
+        vm.hashes["agy:policy:user_monthly"]["monthly_uncapped"] = "1"
+        del vm.hashes["agy:policy:user_daily"]
+        res2 = vm.eval_script(
+            lua_source,
+            check_keys,
+            ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, "req-2", "3600"],
+        )
+        self.assertEqual(res2[0], "ALLOW")
+        snap2 = callbacks.HierarchicalBudgetCallback._parse_user_budget_snapshot(res2[4])
+        self.assertTrue(snap2["user_monthly_uncapped"])
+        self.assertIsNone(snap2["user_monthly_limit_usd"])
+        self.assertEqual(snap2["user_monthly_pct"], 0.0)
+        self.assertAlmostEqual(snap2["user_monthly_spend_usd"], 2.28, places=4)
+        self.assertAlmostEqual(snap2["user_daily_spend_usd"], 0.43, places=4)
+        self.assertIsNone(snap2["user_daily_pct"])
+
+        # 3. BLOCK at user_monthly reports projected spend >= 100%
+        vm.hashes["agy:policy:user_monthly"]["monthly_uncapped"] = "0"
+        vm.kv["agy:spend:user_monthly:u1:2026-12"] = "199995000"  # $199.995
+        res3 = vm.eval_script(
+            lua_source,
+            check_keys,
+            ["CHECK_AND_RESERVE", "10000", str(now_ts), "agy:alerted", *scopes, *tags, "req-3", "3600"],
+        )
+        self.assertEqual(res3[0], "BLOCK")
+        self.assertEqual(res3[1], "user_monthly")
+        snap3 = callbacks.HierarchicalBudgetCallback._parse_user_budget_snapshot(res3[4])
+        self.assertGreaterEqual(snap3["user_monthly_pct"], 100.0)
+        self.assertAlmostEqual(snap3["user_monthly_limit_usd"], 200.0, places=2)
 
 
 if __name__ == "__main__":

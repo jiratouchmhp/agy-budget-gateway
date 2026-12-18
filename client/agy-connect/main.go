@@ -24,7 +24,7 @@ import (
 )
 
 // Version is set at compile time via -ldflags "-X main.Version=...".
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 // PinnedBrokerHosts is an optional comma-separated allowlist of exact hostnames
 // and *.suffix wildcards (e.g. "ai.agency.go.th,*.go.th") baked at compile time via:
@@ -95,6 +95,10 @@ type revokeRequest struct {
 
 func main() {
 	if err := runCLI(os.Args[1:]); err != nil {
+		var exitErr *ExitCodeError
+		if errors.As(err, &exitErr) {
+			os.Exit(exitErr.Code)
+		}
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
@@ -119,6 +123,12 @@ func runCLI(args []string) error {
 		return cmdServe(args[1:])
 	case "status":
 		return cmdStatus(args[1:])
+	case "usage", "monitor", "top":
+		return cmdUsage(args[1:])
+	case "wrap":
+		return cmdWrap(args[1:])
+	case "shell-init":
+		return cmdShellInit(args[1:])
 	case "doctor":
 		return cmdDoctor(args[1:])
 	case "env":
@@ -155,7 +165,10 @@ Commands:
   enroll-uri  Handle an agy-connect://enroll?... deep link with strict HTTPS &
               compile-time pinned host validation, user confirmation, and backup.
   serve       Run the hardened 127.0.0.1 loopback DPoP proxy daemon.
-  status      Show local proxy health, device enrollment, backup status, and agy CLI path.
+  status      Show local proxy health, live spend/cap summary, device enrollment, and agy CLI path.
+  usage       Open the live individual usage monitor TUI (aliases: monitor, top; flags: --once, --json, --prompt).
+  wrap        Execute the real 'agy' CLI and print a concise dim 1-line usage footer to stderr.
+  shell-init  Print opt-in zsh, bash, or powershell hook snippets for 'agy' wrapping and prompt segment.
   doctor      Run end-to-end diagnostics (credentials, local proxy, gateway TLS, config, agy CLI).
   env         Print copy-ready environment variables (e.g. --format jetbrains for JetBrains/Zed ACP).
   revert      Revoke device, stop service, clear Keychain, and restore original config cleanly.
@@ -723,6 +736,10 @@ func cmdServe(args []string) error {
 		tokenMgr.SetConfigManager(NewConfigManager(homeDir))
 	}
 	proxy := NewLoopbackProxy(tokenMgr, httpClient)
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	defer cancelServe()
+	proxy.StartUsagePoller(serveCtx)
+	defer proxy.Close()
 
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	listener, err := net.Listen("tcp", addr)
@@ -795,20 +812,33 @@ func cmdStatus(args []string) error {
 	backup := cfgMgr.GetBackupStatus()
 	agyPath := findAgyCLIPath(homeDir)
 
+	type statusUsageSummary struct {
+		Source          string   `json:"source"`
+		TodaySpendUsd   float64  `json:"todaySpendUsd"`
+		TodayCapPct     *float64 `json:"todayCapPct,omitempty"`
+		MonthSpendUsd   float64  `json:"monthSpendUsd"`
+		MonthLimitUsd   *float64 `json:"monthLimitUsd,omitempty"`
+		MonthUncapped   bool     `json:"monthUncapped,omitempty"`
+		MonthCapPct     *float64 `json:"monthCapPct,omitempty"`
+		CacheHitRatePct *float64 `json:"cacheHitRatePct,omitempty"`
+		BudgetAction    string   `json:"budgetAction,omitempty"`
+	}
+
 	type statusReport struct {
-		Version         string          `json:"version"`
-		Enrolled        bool            `json:"enrolled"`
-		ServiceHealthy  bool            `json:"serviceHealthy"`
-		ServiceURL      string          `json:"serviceUrl"`
-		Health          *HealthResponse `json:"health,omitempty"`
-		UserEmail       string          `json:"userEmail,omitempty"`
-		TeamName        string          `json:"teamName,omitempty"`
-		DeviceID        string          `json:"deviceId,omitempty"`
-		GatewayURL      string          `json:"gatewayUrl,omitempty"`
-		BrokerURL       string          `json:"brokerUrl,omitempty"`
-		KeychainBackend string          `json:"keychainBackend"`
-		Backup          BackupStatus    `json:"backup"`
-		AgyCLIPath      string          `json:"agyCliPath,omitempty"`
+		Version         string              `json:"version"`
+		Enrolled        bool                `json:"enrolled"`
+		ServiceHealthy  bool                `json:"serviceHealthy"`
+		ServiceURL      string              `json:"serviceUrl"`
+		Health          *HealthResponse     `json:"health,omitempty"`
+		Usage           *statusUsageSummary `json:"usage,omitempty"`
+		UserEmail       string              `json:"userEmail,omitempty"`
+		TeamName        string              `json:"teamName,omitempty"`
+		DeviceID        string              `json:"deviceId,omitempty"`
+		GatewayURL      string              `json:"gatewayUrl,omitempty"`
+		BrokerURL       string              `json:"brokerUrl,omitempty"`
+		KeychainBackend string              `json:"keychainBackend"`
+		Backup          BackupStatus        `json:"backup"`
+		AgyCLIPath      string              `json:"agyCliPath,omitempty"`
 	}
 
 	rep := statusReport{
@@ -829,6 +859,69 @@ func cmdStatus(args []string) error {
 		rep.BrokerURL = creds.BrokerURL
 	}
 
+	if rep.ServiceHealthy {
+		uCtx, uCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		uSnap, uErr := FetchUsageSnapshot(uCtx, FetchUsageOptions{
+			Port:        port,
+			LocalOnly:   true,
+			Timeout:     500 * time.Millisecond,
+			HomeDir:     homeDir,
+			Credentials: creds,
+		})
+		uCancel()
+		if uErr == nil && uSnap != nil {
+			summary := &statusUsageSummary{
+				Source:       uSnap.Source,
+				BudgetAction: uSnap.LocalSession.LastBudgetAction,
+			}
+			hasAny := false
+			if uSnap.Cloud != nil {
+				summary.TodaySpendUsd = uSnap.Cloud.Windows.Today.SpendUsd
+				summary.MonthSpendUsd = uSnap.Cloud.Windows.Month.SpendUsd
+				hasAny = true
+				if uSnap.Cloud.Limits.Daily != nil && !uSnap.Cloud.Limits.Daily.Uncapped {
+					summary.TodayCapPct = floatPtr(uSnap.Cloud.Limits.Daily.UtilizationPct)
+				}
+				if uSnap.Cloud.Limits.Monthly != nil {
+					summary.MonthSpendUsd = uSnap.Cloud.Limits.Monthly.SpendUsd
+					if lim, capped := uSnap.Cloud.Limits.Monthly.EffectiveLimit(); capped {
+						summary.MonthLimitUsd = floatPtr(lim)
+						summary.MonthCapPct = floatPtr(uSnap.Cloud.Limits.Monthly.UtilizationPct)
+					} else {
+						summary.MonthUncapped = true
+					}
+				}
+			}
+			if uSnap.LocalSession.LastHeaderSpendUsd != nil && (!hasAny || *uSnap.LocalSession.LastHeaderSpendUsd >= summary.MonthSpendUsd) {
+				summary.MonthSpendUsd = *uSnap.LocalSession.LastHeaderSpendUsd
+				hasAny = true
+				if uSnap.LocalSession.LastHeaderLimitUsd != nil && *uSnap.LocalSession.LastHeaderLimitUsd > 0 {
+					summary.MonthLimitUsd = cloneFloatPtr(uSnap.LocalSession.LastHeaderLimitUsd)
+					summary.MonthUncapped = false
+					if uSnap.LocalSession.LastHeaderPct != nil {
+						summary.MonthCapPct = cloneFloatPtr(uSnap.LocalSession.LastHeaderPct)
+					}
+				} else if summary.MonthLimitUsd == nil {
+					summary.MonthUncapped = true
+				}
+			}
+			if uSnap.LocalSession.LastHeaderDailySpendUsd != nil {
+				summary.TodaySpendUsd = *uSnap.LocalSession.LastHeaderDailySpendUsd
+				hasAny = true
+				if uSnap.LocalSession.LastHeaderDailyPct != nil {
+					summary.TodayCapPct = cloneFloatPtr(uSnap.LocalSession.LastHeaderDailyPct)
+				}
+			}
+			if cachePct, ok := resolveHeadlineCachePct(uSnap); ok {
+				summary.CacheHitRatePct = floatPtr(cachePct)
+				hasAny = true
+			}
+			if hasAny {
+				rep.Usage = summary
+			}
+		}
+	}
+
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -843,6 +936,31 @@ func cmdStatus(args []string) error {
 		}
 	} else {
 		fmt.Printf("  Service:      stopped (%s)\n", rep.ServiceURL)
+	}
+	if rep.Usage != nil {
+		todayLine := formatCompactUSD(rep.Usage.TodaySpendUsd)
+		if rep.Usage.TodayCapPct != nil {
+			todayLine += fmt.Sprintf(" (%.1f%% daily cap)", *rep.Usage.TodayCapPct)
+		}
+		if rep.Usage.CacheHitRatePct != nil {
+			todayLine += fmt.Sprintf(" · %.1f%% cache hit", *rep.Usage.CacheHitRatePct)
+		}
+		fmt.Printf("  Today Usage:  %s\n", todayLine)
+
+		monthLine := formatCompactUSD(rep.Usage.MonthSpendUsd)
+		if rep.Usage.MonthLimitUsd != nil {
+			pct := 0.0
+			if rep.Usage.MonthCapPct != nil {
+				pct = *rep.Usage.MonthCapPct
+			}
+			monthLine += fmt.Sprintf(" / %s (%.1f%% MTD)", formatCompactCapUSD(*rep.Usage.MonthLimitUsd), pct)
+		} else if rep.Usage.MonthUncapped {
+			monthLine += " (uncapped)"
+		}
+		if rep.Usage.BudgetAction != "" && !strings.EqualFold(rep.Usage.BudgetAction, "allowed") {
+			monthLine += fmt.Sprintf(" [%s]", strings.ToUpper(rep.Usage.BudgetAction))
+		}
+		fmt.Printf("  Month Usage:  %s\n", monthLine)
 	}
 	if rep.Enrolled {
 		fmt.Printf("  User Email:   %s\n", rep.UserEmail)

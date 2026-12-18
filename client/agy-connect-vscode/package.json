@@ -1,9 +1,9 @@
 {
   "name": "agy-connect",
   "publisher": "gov-agy",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "displayName": "Antigravity Zero-Key Connect",
-  "description": "Zero-key-exposure ES256 + RFC 9449 DPoP connector for Antigravity Enterprise & Government Citizen AI Grants with 1-click config backup and revert.",
+  "description": "Zero-key-exposure ES256 + RFC 9449 DPoP connector for Antigravity Enterprise & Government Citizen AI Grants with built-in individual usage monitoring and 1-click config backup/revert.",
   "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.85.0"
@@ -16,11 +16,13 @@
     "dpop",
     "es256",
     "zero-key",
-    "ai-grant"
+    "ai-grant",
+    "usage-monitor"
   ],
   "activationEvents": [
     "onStartupFinished",
-    "onUri"
+    "onUri",
+    "onView:agyConnect.usageView"
   ],
   "main": "./src/extension.js",
   "scripts": {
@@ -29,6 +31,24 @@
     "package": "node scripts/build_vsix.mjs"
   },
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agyConnect",
+          "title": "Antigravity Usage",
+          "icon": "assets/antigravity-activitybar.svg"
+        }
+      ]
+    },
+    "views": {
+      "agyConnect": [
+        {
+          "type": "webview",
+          "id": "agyConnect.usageView",
+          "name": "Usage Monitor"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "agyConnect.connect",
@@ -45,6 +65,18 @@
       {
         "command": "agyConnect.revert",
         "title": "Antigravity Connect: Disconnect & Restore Original Config"
+      },
+      {
+        "command": "agyConnect.openUsageMonitor",
+        "title": "Antigravity Connect: Open Usage Monitor"
+      },
+      {
+        "command": "agyConnect.refreshUsage",
+        "title": "Antigravity Connect: Refresh Usage"
+      },
+      {
+        "command": "agyConnect.requestTopUp",
+        "title": "Antigravity Connect: Request Budget Top-Up"
       }
     ],
     "configuration": {
@@ -74,6 +106,28 @@
           "minimum": 1024,
           "maximum": 65535,
           "description": "Local loopback (127.0.0.1) port for the in-process ES256 DPoP proxy server (matches agy-connect daemon default 8787)."
+        },
+        "agyConnect.usageAlertsEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show deduplicated budget threshold notifications when crossing 70%, 85%, 90%, or 100% of a budget cap."
+        },
+        "agyConnect.statusBarFormat": {
+          "type": "string",
+          "enum": [
+            "detailed",
+            "compact",
+            "minimal"
+          ],
+          "default": "detailed",
+          "description": "Status bar usage display density: 'detailed' ($2.27/$200 (1.1%) · 72 tok/s), 'compact' ($2.27 (1.1%)), or 'minimal' (1.1%)."
+        },
+        "agyConnect.usageRefreshSeconds": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 3600,
+          "description": "Override cloud usage polling interval in seconds (0 = automatic adaptive burn-rate cadence between 30s and 5m)."
         }
       }
     }

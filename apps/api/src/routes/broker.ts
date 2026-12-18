@@ -20,7 +20,11 @@ import {
   BrokerCryptoError,
   generateOpaqueToken,
   generateUserCode,
+  type BrokerAccessTokenClaims,
+  type VerifiedDpopProof,
 } from '../services/brokerCrypto.js';
+import { buildBrokerPersonalUsage } from '../services/personalUsageService.js';
+import { getAppRateLimiter, sendRateLimitedReply } from '../services/rateLimiter.js';
 import {
   buildEnrollmentDeepLinks,
   getAuthenticatedUser,
@@ -137,6 +141,38 @@ function isRelayRequest(req: FastifyRequest): boolean {
   const raw = req.headers['x-agy-broker-relay'];
   const val = (Array.isArray(raw) ? raw[0] : raw)?.trim().toLowerCase();
   return val === '1' || val === 'true';
+}
+
+function stripAuthSchemePrefix(raw: string): string {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('bearer ')) return trimmed.slice(7).trim();
+  if (lower.startsWith('dpop ')) return trimmed.slice(5).trim();
+  return trimmed;
+}
+
+function extractBrokerAccessToken(req: FastifyRequest): string {
+  if (isRelayRequest(req)) {
+    const rawRelayToken = req.headers['x-agy-broker-access-token'];
+    const relayToken = stripAuthSchemePrefix(
+      (Array.isArray(rawRelayToken) ? rawRelayToken[0] : rawRelayToken) ?? '',
+    );
+    if (relayToken) {
+      return relayToken;
+    }
+    const rawAuth = req.headers.authorization;
+    const candidate = stripAuthSchemePrefix(
+      (Array.isArray(rawAuth) ? rawAuth[0] : rawAuth) ?? '',
+    );
+    return candidate.startsWith('agy_bt_') ? candidate : '';
+  }
+
+  const rawAuth = req.headers.authorization;
+  const header = (Array.isArray(rawAuth) ? rawAuth[0] : rawAuth)?.trim() ?? '';
+  const lower = header.toLowerCase();
+  if (lower.startsWith('bearer ')) return header.slice(7).trim();
+  if (lower.startsWith('dpop ')) return header.slice(5).trim();
+  return '';
 }
 
 function normalizeUserCode(raw: string): string {
@@ -1149,6 +1185,99 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
       revoked: true,
       deviceId: device.deviceId,
     };
+  });
+
+  // 8b. Strict Self-Only Personal Usage Summary (ES256 agy_bt_ + RFC 9449 DPoP ath/jkt/jti)
+  // Always scoped strictly to verifiedToken.sub; ignores any userId/email query params or IAP SA identity.
+  app.get('/api/v1/broker/me/usage', async (req, reply) => {
+    const opsSettings = await services.repo.getOpsSettings();
+    if (opsSettings.zeroExposureBrokerEnabled === false) {
+      return reply.code(403).send({
+        error: 'Zero-key-exposure token broker is disabled by organization policy',
+        code: 'BROKER_DISABLED',
+      });
+    }
+
+    const brokerToken = extractBrokerAccessToken(req);
+    if (!brokerToken) {
+      return reply.code(401).send({
+        error: 'Broker access token (agy_bt_...) is required',
+        code: 'MISSING_BROKER_TOKEN',
+      });
+    }
+
+    const dpopHeader = extractDpopHeader(req);
+    if (!dpopHeader) {
+      return reply.code(401).send({
+        error: 'DPoP proof header is required',
+        code: 'MISSING_DPOP_HEADER',
+      });
+    }
+
+    let verifiedToken: BrokerAccessTokenClaims;
+    try {
+      verifiedToken = await services.brokerCrypto.verifyBrokerAccessToken(brokerToken);
+    } catch (err) {
+      return replyBrokerCryptoError(reply, err);
+    }
+
+    const rateLimiter = getAppRateLimiter(app);
+    if (rateLimiter) {
+      const rl = await rateLimiter.consume(`broker-me-usage-dev:${verifiedToken.did}`, 60, 60);
+      if (!rl.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          rl,
+          'Too many personal usage polling requests from this device. Please slow down.',
+        );
+      }
+    }
+
+    let verifiedDpop: VerifiedDpopProof;
+    try {
+      verifiedDpop = await services.brokerCrypto.verifyDpopProof({
+        dpopHeader,
+        expectedMethod: 'GET',
+        expectedUrl: '/api/v1/broker/me/usage',
+        expectedJwkThumbprint: verifiedToken.cnf.jkt,
+        expectedAccessToken: brokerToken,
+        replayChecker: (jti) => services.budgetEngine.checkAndStoreDpopJti(jti),
+      });
+    } catch (err) {
+      return replyBrokerCryptoError(reply, err);
+    }
+
+    if (!services.brokerCrypto.timingSafeEqual(verifiedDpop.jwkThumbprint, verifiedToken.cnf.jkt)) {
+      return reply.code(401).send({
+        error: 'DPoP proof JWK thumbprint does not match bound access token cnf.jkt',
+        code: 'DPOP_THUMBPRINT_MISMATCH',
+      });
+    }
+
+    const device = await services.repo.getEnrolledDevice(verifiedToken.did);
+    if (
+      !device ||
+      device.userId !== verifiedToken.sub ||
+      device.status !== 'active' ||
+      Date.parse(device.refreshExpiresAt) <= Date.now() ||
+      !services.brokerCrypto.timingSafeEqual(device.jwkThumbprint, verifiedToken.cnf.jkt)
+    ) {
+      return reply.code(401).send({
+        error: 'Device enrollment has been revoked or expired. Re-authenticate with agy-connect login.',
+        code: 'DEVICE_REVOKED',
+      });
+    }
+
+    const user = await services.repo.getUser(verifiedToken.sub);
+    const validated = await validateActiveUserAndCohort(user, services, reply);
+    if (!validated) return;
+
+    const usage = await buildBrokerPersonalUsage(services, validated.user, device.deviceId, {
+      isRelay: isRelayRequest(req),
+    });
+
+    reply.header('Cache-Control', 'no-store');
+    return usage;
   });
 
   // 9. Server-Paginated Enrolled Device Inventory (strictly RBAC-scoped)

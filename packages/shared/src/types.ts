@@ -3497,6 +3497,124 @@ export interface SelfBootstrapResponse {
   deepLinks: EnrollmentDeepLinks;
 }
 
+export type BrokerBudgetAction = 'allowed' | 'downgraded' | 'blocked';
+
+export interface BrokerUsageLimitScope {
+  scope: 'user_daily' | 'user_monthly' | 'team_monthly' | 'bu_monthly';
+  label: string;
+  spendUsd: number;
+  limitUsd: number;
+  uncapped: boolean;
+  utilizationPct: number;
+  remainingPct: number;
+  status: BudgetStatus;
+  resetAtIso: string;
+  downgradePct: number;
+  hardStopPct: number;
+  activeTopupUsd: number;
+}
+
+export interface BrokerUsageWindowSummary {
+  totalTokens: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  spendUsd: number;
+  cacheSavedUsd: number;
+  cacheHitRatePct: number;
+  requestCount: number;
+  avgTokensPerSec: number;
+}
+
+export interface BrokerDailyBurnPoint {
+  date: string;
+  spendUsd: number;
+  totalTokens: number;
+  requests: number;
+}
+
+export interface BrokerTopModelItem {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  spendUsd: number;
+  totalTokens: number;
+  requests: number;
+  spendSharePct: number;
+}
+
+export interface BrokerTopToolItem {
+  toolName: string;
+  category: ToolCategory;
+  invocations: number;
+  errorCount: number;
+}
+
+export interface BrokerRecentRequestItem {
+  requestId: string;
+  timestamp: string;
+  requestedModel: string;
+  servedModel: string;
+  budgetAction: BrokerBudgetAction;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  costUsd: number;
+  latencyMs: number;
+  tokensPerSec: number;
+  clientSurface: string;
+  traceId: string;
+}
+
+export interface BrokerUsageDeviceItem {
+  deviceId: string;
+  deviceName: string;
+  os: string;
+  arch: string;
+  lastSeenAt: string;
+  isCurrentDevice: boolean;
+}
+
+export interface BrokerPersonalUsageResponse {
+  user: {
+    userId: string;
+    email: string;
+    displayName: string;
+    teamName: string;
+    buName: string;
+    orgName: string;
+    role: UserRole;
+    cohortExpiresAt: string | null;
+  };
+  currency: {
+    code: DisplayCurrency;
+    exchangeRateToUsd: number;
+  };
+  limits: {
+    daily: BrokerUsageLimitScope;
+    monthly: BrokerUsageLimitScope;
+    teamMonthly: BrokerUsageLimitScope;
+    buMonthly: BrokerUsageLimitScope;
+  };
+  windows: {
+    today: BrokerUsageWindowSummary;
+    month: BrokerUsageWindowSummary;
+    rolling14d: BrokerUsageWindowSummary;
+  };
+  dailyBurn14d: BrokerDailyBurnPoint[];
+  topModels: BrokerTopModelItem[];
+  topTools: BrokerTopToolItem[];
+  recentRequests: BrokerRecentRequestItem[];
+  devices: BrokerUsageDeviceItem[];
+  links: {
+    portalUrl: string;
+    topUpUrl: string;
+  };
+  syncedAt: string;
+}
+
 export type SetupManifestArtifactKind = 'vsix' | 'installer' | 'binary';
 export type SetupManifestArtifactOs = 'all' | 'macos' | 'windows' | 'linux';
 export type SetupManifestArtifactArch = 'universal' | 'amd64' | 'arm64';

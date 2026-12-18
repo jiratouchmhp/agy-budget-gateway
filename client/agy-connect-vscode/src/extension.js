@@ -29,10 +29,22 @@ const {
   createLoopbackProxy,
   postJsonBuiltin,
 } = require('./loopbackProxy');
+const {
+  ThresholdAlertEvaluator,
+  computeAdaptivePollIntervalMs,
+} = require('./usageTracker');
+const {
+  createUsageViewProvider,
+  formatTokensCompact,
+  openUsagePanel,
+} = require('./usageWebview');
 
-const EXTENSION_VERSION = '1.0.0';
+const EXTENSION_VERSION = '1.1.0';
 const CREDENTIALS_SECRET_KEY = 'agyConnect.credentials.v1';
 const LOCAL_SECRET_KEY = 'agyConnect.localSecret.v1';
+const INITIAL_USAGE_POLL_DELAY_MS = 1500;
+const EXTERNAL_DAEMON_POLL_MAX_MS = 30 * 1000;
+const LIVE_SPEED_RECENCY_MS = 30 * 1000;
 
 const BROKER_DOMAIN_404_CODES = new Set([
   'DEVICE_NOT_FOUND',
@@ -43,10 +55,18 @@ const BROKER_DOMAIN_404_CODES = new Set([
 
 let activeProxy = null;
 let activePort = DEFAULT_PORT;
+let activeCreds = null;
+let activeHomeDir = os.homedir();
 let statusBarItem = null;
 let outputChannel = null;
 let externalDaemonHealthy = false;
 let lastAuthError = null;
+let latestUsageSnapshot = null;
+let usageViewProvider = null;
+let usageUnsubscribe = null;
+let externalUsageTimer = null;
+let externalAlertEvaluator = new ThresholdAlertEvaluator();
+let activeExtensionContext = null;
 
 function logMessage(level, message) {
   const line = `[${new Date().toISOString()}] [${level}] ${message}`;
@@ -161,13 +181,91 @@ function getExtensionConfig() {
   const rawPort = Number(cfg.get('localPort', DEFAULT_PORT));
   const localPort =
     Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : DEFAULT_PORT;
+  const usageAlertsEnabled = cfg.get('usageAlertsEnabled', true) !== false;
+  const rawFormat = String(cfg.get('statusBarFormat', 'detailed') || 'detailed').trim().toLowerCase();
+  const statusBarFormat = ['detailed', 'compact', 'minimal'].includes(rawFormat)
+    ? rawFormat
+    : 'detailed';
+  const rawRefreshSec = Number(cfg.get('usageRefreshSeconds', 0));
+  const usageRefreshSeconds =
+    Number.isFinite(rawRefreshSec) && rawRefreshSec > 0
+      ? Math.min(3600, Math.floor(rawRefreshSec))
+      : 0;
 
   return {
     trustedBrokerHosts: Array.isArray(trustedBrokerHosts) ? trustedBrokerHosts : [],
     defaultBrokerUrl,
     defaultGatewayUrl,
     localPort,
+    usageAlertsEnabled,
+    statusBarFormat,
+    usageRefreshSeconds,
   };
+}
+
+/**
+ * Fetches `GET http://127.0.0.1:<port>/_agy_connect/usage` (with optional `?refresh=1`)
+ * authenticated via `X-AGY-Local-Secret` when reusing an external standalone `agy-connect` Go daemon.
+ *
+ * @param {number} port
+ * @param {string} localSecret
+ * @param {{ refresh?: boolean, timeoutMs?: number }} [options={}]
+ * @returns {Promise<any | null>}
+ */
+function fetchExternalDaemonUsage(port, localSecret, { refresh = false, timeoutMs = 4000 } = {}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return Promise.resolve(null);
+  }
+  if (typeof localSecret !== 'string' || !localSecret.trim()) {
+    return Promise.resolve(null);
+  }
+  const reqPath = refresh ? '/_agy_connect/usage?refresh=1' : '/_agy_connect/usage';
+  return new Promise((resolve) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: reqPath,
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'X-AGY-Local-Secret': localSecret.trim(),
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        const maxBytes = 2 * 1024 * 1024;
+        res.on('data', (c) => {
+          total += c.length;
+          if (total <= maxBytes) chunks.push(c);
+        });
+        res.on('end', () => {
+          if (res.statusCode !== 200) {
+            resolve(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (parsed && typeof parsed === 'object' && parsed.ok === true) {
+              resolve(parsed);
+              return;
+            }
+          } catch {
+            // Ignore malformed JSON
+          }
+          resolve(null);
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+    req.end();
+  });
 }
 
 /**
@@ -332,19 +430,59 @@ async function saveStoredCredentials(context, creds) {
   return sanitized;
 }
 
-function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = null) {
-  if (!statusBarItem) return;
+function renderAsciiBar(pct, width = 10) {
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  const filled = Math.round((clamped / 100) * width);
+  return `${'█'.repeat(filled)}${'░'.repeat(Math.max(0, width - filled))}`;
+}
 
+function formatCapShort(usd) {
+  if (typeof usd !== 'number' || !Number.isFinite(usd)) return '';
+  return Math.abs(usd - Math.round(usd)) < 0.005 ? `$${Math.round(usd)}` : `$${usd.toFixed(2)}`;
+}
+
+function formatPctShort(pct) {
+  if (typeof pct !== 'number' || !Number.isFinite(pct)) return '';
+  return pct >= 100 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+}
+
+/**
+ * Pure presentation helper computing status bar text, tooltip, severity background, and click
+ * command across disconnected, connecting, re-enroll, connected (initial), and live usage states.
+ *
+ * @param {{
+ *   state: 'disconnected' | 'connecting' | 're_enroll' | 'connected',
+ *   creds?: any,
+ *   port?: number,
+ *   authError?: any,
+ *   snapshot?: any,
+ *   externalDaemon?: boolean,
+ *   format?: 'detailed' | 'compact' | 'minimal',
+ *   nowMs?: number
+ * }} params
+ */
+function formatStatusBarPresentation({
+  state,
+  creds = null,
+  port = DEFAULT_PORT,
+  authError = null,
+  snapshot = null,
+  externalDaemon = false,
+  format = 'detailed',
+  nowMs = Date.now(),
+}) {
   if (state === 'connecting') {
-    statusBarItem.text = '$(sync~spin) AI Grant: Connecting...';
-    statusBarItem.tooltip = 'Completing zero-key-exposure Antigravity enrollment...';
-    statusBarItem.backgroundColor = undefined;
-    statusBarItem.show();
-    return;
+    return {
+      text: '$(sync~spin) AI Grant: Connecting...',
+      tooltipText: 'Completing zero-key-exposure Antigravity enrollment...',
+      tooltipMarkdown: null,
+      backgroundColorId: null,
+      command: 'agyConnect.status',
+    };
   }
 
   if (state === 're_enroll') {
-    const err = authError || lastAuthError;
+    const err = authError;
     const lines = ['Antigravity Zero-Key Connect — Re-enrollment Required'];
     if (err && err.code) {
       lines.push(`Reason: ${err.code}`);
@@ -355,50 +493,386 @@ function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = n
     if (err && err.portalUrl) {
       lines.push(`Portal: ${err.portalUrl}`);
     }
-    lines.push('Click to view status or re-enroll.');
+    lines.push('Click to re-enroll this workstation.');
 
-    statusBarItem.text = '$(warning) AI Grant: Re-enroll Required';
-    statusBarItem.tooltip = lines.join('\n');
-    if (typeof vscode.ThemeColor === 'function') {
-      statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
-    }
-    statusBarItem.show();
-    return;
+    return {
+      text: '$(warning) AI Grant: Re-enroll Required',
+      tooltipText: lines.join('\n'),
+      tooltipMarkdown: null,
+      backgroundColorId: 'statusBarItem.errorBackground',
+      command: 'agyConnect.connectWithCode',
+    };
   }
 
   if (state === 'connected' && creds) {
-    const lines = [
-      'Antigravity Zero-Key Connect (ES256 + DPoP)',
-      `User: ${creds.userEmail || 'Unknown'}`,
-    ];
-    if (creds.teamName) {
-      lines.push(`Team / Cohort: ${creds.teamName}`);
-    }
-    if (creds.cohortExpiresAt) {
-      lines.push(`Grant Expires: ${creds.cohortExpiresAt}`);
-    }
-    lines.push(`Device ID: ${creds.deviceId}`);
-    lines.push(
-      externalDaemonHealthy
-        ? `Proxy: 127.0.0.1:${port} (standalone daemon)`
-        : `Proxy: 127.0.0.1:${port} (in-process DPoP)`,
-    );
-    lines.push('Click to view status or disconnect & restore original config.');
+    const cloud = snapshot && snapshot.cloud ? snapshot.cloud : null;
+    const local = snapshot && snapshot.localSession ? snapshot.localSession : null;
+    const cloudMonthly = cloud && cloud.limits ? cloud.limits.monthly : null;
+    const cloudDaily = cloud && cloud.limits ? cloud.limits.daily : null;
+    const cloudTeam = cloud && cloud.limits ? cloud.limits.teamMonthly : null;
 
-    statusBarItem.text = '$(shield) AI Grant: Connected';
-    statusBarItem.tooltip = lines.join('\n');
-    statusBarItem.backgroundColor = undefined;
-    statusBarItem.show();
-    return;
+    const hasHeaderSpend = Boolean(
+      local &&
+        (typeof local.lastHeaderSpendUsd === 'number' ||
+          typeof local.lastHeaderDailySpendUsd === 'number'),
+    );
+    const hasLocalCalls = Boolean(local && local.requestCount > 0);
+    const hasUsageData = Boolean(cloudMonthly || cloudDaily || hasHeaderSpend || hasLocalCalls);
+
+    const proxyDesc = externalDaemon
+      ? `127.0.0.1:${port} (standalone daemon)`
+      : `127.0.0.1:${port} (in-process DPoP)`;
+
+    if (!hasUsageData) {
+      const plainLines = [
+        'Antigravity Zero-Key Connect (ES256 + DPoP)',
+        `User: ${creds.userEmail || 'Unknown'}`,
+      ];
+      if (creds.teamName) plainLines.push(`Team / Cohort: ${creds.teamName}`);
+      if (creds.cohortExpiresAt) plainLines.push(`Grant Expires: ${creds.cohortExpiresAt}`);
+      plainLines.push(`Device ID: ${creds.deviceId}`);
+      plainLines.push(`Proxy: ${proxyDesc}`);
+      plainLines.push('Click to open Antigravity Usage Monitor.');
+
+      return {
+        text: '$(shield) AI Grant: Connected',
+        tooltipText: plainLines.join('\n'),
+        tooltipMarkdown: null,
+        backgroundColorId: null,
+        command: 'agyConnect.openUsageMonitor',
+      };
+    }
+
+    // Resolve authoritative + live header monthly spend & cap
+    const hdrSpend = local && typeof local.lastHeaderSpendUsd === 'number' ? local.lastHeaderSpendUsd : null;
+    const hdrLimit = local && typeof local.lastHeaderLimitUsd === 'number' ? local.lastHeaderLimitUsd : null;
+    const hdrPct = local && typeof local.lastHeaderPct === 'number' ? local.lastHeaderPct : null;
+    const hdrDailyPct =
+      local && typeof local.lastHeaderDailyPct === 'number' ? local.lastHeaderDailyPct : null;
+
+    const cloudSpend =
+      cloudMonthly && typeof cloudMonthly.spendUsd === 'number' ? cloudMonthly.spendUsd : null;
+    const spendUsd =
+      hdrSpend !== null && (cloudSpend === null || hdrSpend >= cloudSpend)
+        ? hdrSpend
+        : cloudSpend !== null
+          ? cloudSpend
+          : local && typeof local.estimatedSpendUsd === 'number'
+            ? local.estimatedSpendUsd
+            : 0;
+
+    const uncapped = cloudMonthly
+      ? Boolean(cloudMonthly.uncapped)
+      : hdrLimit === null;
+    const limitUsd = uncapped
+      ? null
+      : hdrLimit !== null && hdrLimit > 0
+        ? hdrLimit
+        : cloudMonthly && typeof cloudMonthly.limitUsd === 'number' && cloudMonthly.limitUsd > 0
+          ? cloudMonthly.limitUsd
+          : null;
+
+    let pct = null;
+    if (!uncapped) {
+      if (
+        hdrPct !== null &&
+        (!cloudMonthly || hdrPct >= (cloudMonthly.utilizationPct || 0))
+      ) {
+        pct = hdrPct;
+      } else if (cloudMonthly && typeof cloudMonthly.utilizationPct === 'number') {
+        pct = cloudMonthly.utilizationPct;
+      } else if (limitUsd !== null && limitUsd > 0) {
+        pct = (spendUsd / limitUsd) * 100;
+      }
+    }
+
+    const dailyPct = Math.max(
+      cloudDaily && !cloudDaily.uncapped && typeof cloudDaily.utilizationPct === 'number'
+        ? cloudDaily.utilizationPct
+        : 0,
+      hdrDailyPct || 0,
+    );
+    const teamPct =
+      cloudTeam && !cloudTeam.uncapped && typeof cloudTeam.utilizationPct === 'number'
+        ? cloudTeam.utilizationPct
+        : 0;
+    const maxPct = Math.max(pct || 0, dailyPct, teamPct);
+
+    const isBlocked = Boolean(
+      (local && local.lastBudgetAction === 'blocked') ||
+        maxPct >= 100 ||
+        (cloudMonthly && cloudMonthly.status === 'blocked') ||
+        (cloudDaily && cloudDaily.status === 'blocked'),
+    );
+    const isDowngraded = Boolean(
+      !isBlocked &&
+        ((local && local.lastBudgetAction === 'downgraded') ||
+          maxPct >= 90 ||
+          (cloudMonthly && cloudMonthly.status === 'downgraded')),
+    );
+    const isWarning = !isBlocked && (isDowngraded || maxPct >= 85);
+
+    const icon = isBlocked ? '$(error)' : isWarning ? '$(warning)' : '$(pulse)';
+    const backgroundColorId = isBlocked
+      ? 'statusBarItem.errorBackground'
+      : isWarning
+        ? 'statusBarItem.warningBackground'
+        : null;
+
+    // Append live tok/s if a call completed within the last 30s
+    let tokSuffix = '';
+    if (local && local.liveTokensPerSec > 0 && local.lastCallAt) {
+      const lastCallMs = Date.parse(local.lastCallAt);
+      if (Number.isFinite(lastCallMs) && nowMs - lastCallMs <= LIVE_SPEED_RECENCY_MS) {
+        tokSuffix = ` · ${Math.round(local.liveTokensPerSec)} tok/s`;
+      }
+    }
+
+    let text;
+    if (format === 'minimal') {
+      text =
+        pct !== null
+          ? `${icon} AGY ${formatPctShort(pct)}`
+          : `${icon} AGY $${spendUsd.toFixed(2)}`;
+    } else if (format === 'compact') {
+      text =
+        pct !== null
+          ? `${icon} AGY $${spendUsd.toFixed(2)} (${formatPctShort(pct)})${tokSuffix}`
+          : `${icon} AGY $${spendUsd.toFixed(2)}${tokSuffix}`;
+    } else if (limitUsd !== null && limitUsd > 0 && pct !== null) {
+      text = `${icon} AGY $${spendUsd.toFixed(2)}/${formatCapShort(limitUsd)} (${formatPctShort(pct)})${tokSuffix}`;
+    } else if (spendUsd > 0 || cloudMonthly) {
+      text = `${icon} AGY $${spendUsd.toFixed(2)} MTD${tokSuffix}`;
+    } else {
+      text = `${icon} AGY ${formatTokensCompact((local && local.totalTokens) || 0)} tok${tokSuffix}`;
+    }
+
+    // Build rich Markdown tooltip with Daily/Monthly/Team progress bars & cache hit %
+    const mdLines = [
+      `**Antigravity Usage Monitor**`,
+      `${creds.userEmail || 'Developer'}${creds.teamName ? ` · ${creds.teamName}` : ''}`,
+      '',
+    ];
+    if (cloudDaily) {
+      const dStr = cloudDaily.uncapped
+        ? `$${Number(cloudDaily.spendUsd || 0).toFixed(2)} (uncapped)`
+        : `$${Number(cloudDaily.spendUsd || 0).toFixed(2)} / ${formatCapShort(cloudDaily.limitUsd)} \`${renderAsciiBar(cloudDaily.utilizationPct)}\` ${formatPctShort(cloudDaily.utilizationPct)}`;
+      mdLines.push(`- **Daily:** ${dStr}`);
+    } else if (local && typeof local.lastHeaderDailySpendUsd === 'number') {
+      const dp = typeof local.lastHeaderDailyPct === 'number' ? ` \`${renderAsciiBar(local.lastHeaderDailyPct)}\` ${formatPctShort(local.lastHeaderDailyPct)}` : '';
+      mdLines.push(`- **Daily:** $${local.lastHeaderDailySpendUsd.toFixed(2)}${dp}`);
+    }
+    if (cloudMonthly) {
+      const mStr = cloudMonthly.uncapped
+        ? `$${spendUsd.toFixed(2)} (uncapped)`
+        : `$${spendUsd.toFixed(2)} / ${formatCapShort(limitUsd)} \`${renderAsciiBar(pct || 0)}\` ${formatPctShort(pct || 0)}`;
+      mdLines.push(`- **Monthly:** ${mStr}`);
+    } else if (hdrSpend !== null) {
+      const mStr =
+        limitUsd !== null && pct !== null
+          ? `$${spendUsd.toFixed(2)} / ${formatCapShort(limitUsd)} \`${renderAsciiBar(pct)}\` ${formatPctShort(pct)}`
+          : `$${spendUsd.toFixed(2)}`;
+      mdLines.push(`- **Monthly:** ${mStr}`);
+    }
+    if (cloudTeam) {
+      const tStr = cloudTeam.uncapped
+        ? `$${Number(cloudTeam.spendUsd || 0).toFixed(2)} (uncapped)`
+        : `$${Number(cloudTeam.spendUsd || 0).toFixed(2)} / ${formatCapShort(cloudTeam.limitUsd)} \`${renderAsciiBar(cloudTeam.utilizationPct)}\` ${formatPctShort(cloudTeam.utilizationPct)}`;
+      mdLines.push(`- **Team Pool:** ${tStr}`);
+    }
+
+    const todayWin = cloud && cloud.windows ? cloud.windows.today : null;
+    if (todayWin) {
+      mdLines.push(
+        `- **Cache Hit (Today):** ${Number(todayWin.cacheHitRatePct || 0).toFixed(1)}% · Saved $${Number(todayWin.cacheSavedUsd || 0).toFixed(2)}`,
+      );
+    } else if (local && local.inputTokens + local.cachedInputTokens > 0) {
+      const localCachePct =
+        (local.cachedInputTokens / (local.inputTokens + local.cachedInputTokens)) * 100;
+      mdLines.push(`- **Cache Hit (Session):** ${localCachePct.toFixed(1)}%`);
+    }
+
+    mdLines.push('');
+    mdLines.push(`Proxy: \`${proxyDesc}\``);
+    mdLines.push('');
+    mdLines.push('_Click to open Antigravity Usage Monitor_');
+
+    const mdJoined = mdLines.join('\n');
+    return {
+      text,
+      tooltipText: mdJoined,
+      tooltipMarkdown: mdJoined,
+      backgroundColorId,
+      command: 'agyConnect.openUsageMonitor',
+    };
   }
 
-  statusBarItem.text = '$(shield) AI Grant: Disconnected';
-  statusBarItem.tooltip = 'Antigravity Zero-Key Connect — click to sign in or check status';
-  statusBarItem.backgroundColor = undefined;
+  return {
+    text: '$(shield) AI Grant: Disconnected',
+    tooltipText: 'Antigravity Zero-Key Connect — click to sign in or check status',
+    tooltipMarkdown: null,
+    backgroundColorId: null,
+    command: 'agyConnect.connect',
+  };
+}
+
+function updateStatusBar(state, creds = null, port = DEFAULT_PORT, authError = null) {
+  if (!statusBarItem) return;
+  const cfg = getExtensionConfig();
+  const pres = formatStatusBarPresentation({
+    state,
+    creds,
+    port,
+    authError: authError || (state === 're_enroll' ? lastAuthError : null),
+    snapshot: latestUsageSnapshot,
+    externalDaemon: externalDaemonHealthy,
+    format: cfg.statusBarFormat,
+  });
+
+  statusBarItem.text = pres.text;
+  statusBarItem.command = pres.command;
+  if (pres.tooltipMarkdown && typeof vscode.MarkdownString === 'function') {
+    const md = new vscode.MarkdownString(pres.tooltipMarkdown);
+    md.isTrusted = false;
+    statusBarItem.tooltip = md;
+  } else {
+    statusBarItem.tooltip = pres.tooltipText;
+  }
+  if (pres.backgroundColorId && typeof vscode.ThemeColor === 'function') {
+    statusBarItem.backgroundColor = new vscode.ThemeColor(pres.backgroundColorId);
+  } else {
+    statusBarItem.backgroundColor = undefined;
+  }
   statusBarItem.show();
 }
 
+function refreshUsageUi() {
+  if (usageViewProvider) {
+    usageViewProvider.refresh();
+  }
+  if (lastAuthError) {
+    updateStatusBar('re_enroll', activeCreds, activePort, lastAuthError);
+  } else if (activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)) {
+    updateStatusBar('connected', activeCreds, activePort);
+  } else {
+    updateStatusBar('disconnected', null, activePort);
+  }
+}
+
+function maybeNotifyThresholdAlert(context, snapshot, evaluator = null) {
+  if (!snapshot) return null;
+  const evalObj =
+    evaluator ||
+    (activeProxy && activeProxy.usageTracker ? activeProxy.usageTracker : null);
+  const alert = evalObj
+    ? typeof evalObj.evaluateThresholdAlert === 'function'
+      ? evalObj.evaluateThresholdAlert(snapshot)
+      : typeof evalObj.evaluate === 'function'
+        ? evalObj.evaluate(snapshot)
+        : null
+    : null;
+  if (!alert) return null;
+
+  const cfg = getExtensionConfig();
+  if (!cfg.usageAlertsEnabled) {
+    return null;
+  }
+
+  const actions = ['Open Usage Monitor', 'Request Top-Up'];
+  let toastPromise;
+  if (alert.severity === 'error') {
+    toastPromise = vscode.window.showErrorMessage(alert.message, ...actions);
+  } else if (alert.severity === 'warning') {
+    toastPromise = vscode.window.showWarningMessage(alert.message, ...actions);
+  } else {
+    toastPromise = vscode.window.showInformationMessage(alert.message, ...actions);
+  }
+
+  Promise.resolve(toastPromise)
+    .then((choice) => {
+      if (choice === 'Open Usage Monitor') {
+        return handleOpenUsageMonitor(context);
+      }
+      if (choice === 'Request Top-Up') {
+        return handleRequestTopUp(context);
+      }
+      return undefined;
+    })
+    .catch(() => {
+      // Ignore notification action errors
+    });
+
+  return alert;
+}
+
+function stopExternalUsagePoller() {
+  if (externalUsageTimer) {
+    clearTimeout(externalUsageTimer);
+    externalUsageTimer = null;
+  }
+}
+
+function startExternalUsagePoller(context, creds, port, homeDir, initialDelayMs = INITIAL_USAGE_POLL_DELAY_MS) {
+  stopExternalUsagePoller();
+
+  const scheduleNext = (delayMs) => {
+    stopExternalUsagePoller();
+    externalUsageTimer = setTimeout(async () => {
+      externalUsageTimer = null;
+      if (!externalDaemonHealthy || activePort !== port) return;
+      try {
+        await pollExternalDaemonOnce(context, creds, port, homeDir, { refresh: false });
+      } catch {
+        // Ignore transient poll errors
+      }
+      if (externalDaemonHealthy && activePort === port) {
+        const cfg = getExtensionConfig();
+        const overrideMs = cfg.usageRefreshSeconds > 0 ? cfg.usageRefreshSeconds * 1000 : null;
+        const adaptiveMs = computeAdaptivePollIntervalMs({
+          snapshot: latestUsageSnapshot,
+          overrideIntervalMs: overrideMs,
+        });
+        const nextDelay = overrideMs
+          ? overrideMs
+          : Math.min(EXTERNAL_DAEMON_POLL_MAX_MS, adaptiveMs);
+        scheduleNext(nextDelay);
+      }
+    }, delayMs);
+    if (typeof externalUsageTimer.unref === 'function') {
+      externalUsageTimer.unref();
+    }
+  };
+
+  scheduleNext(initialDelayMs);
+}
+
+async function pollExternalDaemonOnce(context, creds, port, homeDir, { refresh = false } = {}) {
+  let localSecret = await context.secrets.get(LOCAL_SECRET_KEY);
+  if (!localSecret) {
+    localSecret = readConfiguredLocalSecret({ homeDir });
+  }
+  if (!localSecret) {
+    return null;
+  }
+  const snap = await fetchExternalDaemonUsage(port, localSecret, { refresh });
+  if (snap) {
+    latestUsageSnapshot = snap;
+    refreshUsageUi();
+    maybeNotifyThresholdAlert(context, snap, externalAlertEvaluator);
+  }
+  return snap;
+}
+
 async function stopActiveProxy() {
+  stopExternalUsagePoller();
+  if (usageUnsubscribe) {
+    try {
+      usageUnsubscribe();
+    } catch {
+      // Ignore unsubscribe error
+    }
+    usageUnsubscribe = null;
+  }
   if (activeProxy) {
     const proxy = activeProxy;
     activeProxy = null;
@@ -409,6 +883,7 @@ async function stopActiveProxy() {
     }
   }
   externalDaemonHealthy = false;
+  latestUsageSnapshot = null;
 }
 
 async function ensureLoopbackProxyRunning(
@@ -437,6 +912,9 @@ async function ensureLoopbackProxyRunning(
       if (probeDeviceId && probeDeviceId === creds.deviceId) {
         externalDaemonHealthy = true;
         activePort = localPort;
+        activeCreds = creds;
+        activeHomeDir = homeDir;
+        latestUsageSnapshot = null;
         if (probe.data && probe.data.lastErrorCode) {
           lastAuthError = {
             code: probe.data.lastErrorCode,
@@ -446,6 +924,10 @@ async function ensureLoopbackProxyRunning(
         } else {
           lastAuthError = null;
           updateStatusBar('connected', creds, localPort);
+        }
+        startExternalUsagePoller(context, creds, localPort, homeDir);
+        if (usageViewProvider) {
+          usageViewProvider.refresh();
         }
         logMessage(
           'INFO',
@@ -515,12 +997,18 @@ async function ensureLoopbackProxyRunning(
         lastAuthError = err;
         logMessage('WARN', `Broker refresh failed [${err.code}]: ${err.message}`);
         updateStatusBar('re_enroll', creds, (createdProxy && createdProxy.port) || activePort, err);
+        if (usageViewProvider) {
+          usageViewProvider.refresh();
+        }
       },
       onAuthRecovered: () => {
         if (lastAuthError) {
           lastAuthError = null;
           logMessage('INFO', 'Broker token refresh recovered.');
           updateStatusBar('connected', creds, (createdProxy && createdProxy.port) || activePort);
+          if (usageViewProvider) {
+            usageViewProvider.refresh();
+          }
         }
       },
       onAllowedModels: (modelsList) => {
@@ -589,9 +1077,31 @@ async function ensureLoopbackProxyRunning(
 
   activeProxy = proxy;
   activePort = started.port;
+  activeCreds = creds;
+  activeHomeDir = homeDir;
   externalDaemonHealthy = false;
   lastAuthError = null;
+  latestUsageSnapshot = proxy.getUsageSnapshot();
+
+  if (proxy.usageTracker) {
+    usageUnsubscribe = proxy.usageTracker.subscribe((snap) => {
+      latestUsageSnapshot = snap;
+      refreshUsageUi();
+      maybeNotifyThresholdAlert(context, snap, proxy.usageTracker);
+    });
+    const cfgNow = getExtensionConfig();
+    const overrideIntervalMs =
+      cfgNow.usageRefreshSeconds > 0 ? cfgNow.usageRefreshSeconds * 1000 : null;
+    proxy.usageTracker.startPolling({
+      initialDelayMs: INITIAL_USAGE_POLL_DELAY_MS,
+      overrideIntervalMs,
+    });
+  }
+
   updateStatusBar('connected', creds, started.port);
+  if (usageViewProvider) {
+    usageViewProvider.refresh();
+  }
   return {
     port: started.port,
     externalDaemon: false,
@@ -921,6 +1431,102 @@ async function handleConnectMenu(context) {
   }
 }
 
+async function handleOpenUsageMonitor(context, options = {}) {
+  const openAsPanel = Boolean(options && options.asPanel);
+  let openedSidebar = false;
+  if (!openAsPanel && vscode.commands && typeof vscode.commands.executeCommand === 'function') {
+    try {
+      await vscode.commands.executeCommand('workbench.view.extension.agyConnect');
+      openedSidebar = true;
+    } catch {
+      openedSidebar = false;
+    }
+  }
+  if (!openedSidebar && usageViewProvider) {
+    openUsagePanel({ vscodeApi: vscode, provider: usageViewProvider });
+  }
+  // Trigger a non-blocking background refresh if connected
+  handleRefreshUsage(context, { force: false }).catch(() => {});
+}
+
+async function handleRefreshUsage(context, { force = true } = {}) {
+  const creds = activeCreds || (await loadStoredCredentials(context));
+  if (!creds) {
+    latestUsageSnapshot = null;
+    refreshUsageUi();
+    return null;
+  }
+
+  if (externalDaemonHealthy) {
+    return pollExternalDaemonOnce(context, creds, activePort, activeHomeDir, { refresh: force });
+  }
+
+  if (activeProxy && activeProxy.usageTracker) {
+    const snap = await activeProxy.usageTracker.refreshCloud({ force });
+    latestUsageSnapshot = snap;
+    refreshUsageUi();
+    return snap;
+  }
+
+  return latestUsageSnapshot;
+}
+
+async function handleRequestTopUp(context) {
+  const cfg = getExtensionConfig();
+  const creds = activeCreds || (await loadStoredCredentials(context));
+
+  let targetUrl = '';
+  const cloudLinks =
+    latestUsageSnapshot && latestUsageSnapshot.cloud && latestUsageSnapshot.cloud.links
+      ? latestUsageSnapshot.cloud.links
+      : null;
+
+  if (cloudLinks && cloudLinks.topUpUrl) {
+    targetUrl = cloudLinks.topUpUrl;
+  } else if (cloudLinks && cloudLinks.portalUrl) {
+    targetUrl = `${String(cloudLinks.portalUrl).replace(/\/+$/, '')}/?mode=portal#topup`;
+  } else if (creds && creds.controlPlaneUrl) {
+    targetUrl = `${String(creds.controlPlaneUrl).replace(/\/+$/, '')}/?mode=portal#topup`;
+  } else if (creds && creds.brokerUrl) {
+    try {
+      targetUrl = `${new URL(creds.brokerUrl).origin}/?mode=portal#topup`;
+    } catch {
+      targetUrl = '';
+    }
+  } else if (cfg.defaultBrokerUrl) {
+    try {
+      targetUrl = `${new URL(cfg.defaultBrokerUrl).origin}/?mode=portal#topup`;
+    } catch {
+      targetUrl = '';
+    }
+  }
+
+  if (!targetUrl) {
+    vscode.window.showInformationMessage(
+      'Antigravity Connect: Sign in first to open your Developer Portal top-up page.',
+    );
+    return false;
+  }
+
+  try {
+    // Strip fragment before validateEndpointUrl (which forbids #), then re-attach safely
+    const hashIdx = targetUrl.indexOf('#');
+    const basePart = hashIdx >= 0 ? targetUrl.slice(0, hashIdx) : targetUrl;
+    const fragPart = hashIdx >= 0 ? targetUrl.slice(hashIdx) : '';
+    if (/[\x00-\x1f\x7f]/.test(fragPart)) {
+      throw new Error('Top-up URL fragment contains forbidden control characters');
+    }
+    const validated = validateEndpointUrl(basePart, 'topUpUrl');
+    await vscode.env.openExternal(vscode.Uri.parse(`${validated.url}${fragPart}`));
+    return true;
+  } catch (err) {
+    vscode.window.showErrorMessage(
+      `Invalid top-up portal URL: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
+}
+
 async function handleStatus(context) {
   const cfg = getExtensionConfig();
   const creds = await loadStoredCredentials(context);
@@ -947,6 +1553,11 @@ async function handleStatus(context) {
         action: 'connect',
       });
     }
+    items.push({
+      label: '$(graph) Open Usage Monitor',
+      description: 'View live tokens, cache savings, budget limits, and recent calls',
+      action: 'usage',
+    });
     items.push({
       label: `$(account) User: ${creds.userEmail || 'Unknown'}`,
       description: creds.teamName ? `Team: ${creds.teamName}` : undefined,
@@ -1010,7 +1621,9 @@ async function handleStatus(context) {
   });
   if (!picked) return;
 
-  if (picked.action === 'revert') {
+  if (picked.action === 'usage') {
+    await handleOpenUsageMonitor(context);
+  } else if (picked.action === 'revert') {
     await handleRevert(context);
   } else if (picked.action === 'connect') {
     await handleConnectWithCode(context);
@@ -1051,7 +1664,10 @@ async function handleRevert(context, options = {}) {
 
   // 2. Stop in-process loopback proxy
   await stopActiveProxy();
+  activeCreds = null;
   lastAuthError = null;
+  latestUsageSnapshot = null;
+  externalAlertEvaluator.reset();
   activePort = cfg.localPort;
 
   // 3. Clear VS Code SecretStorage entries
@@ -1073,6 +1689,9 @@ async function handleRevert(context, options = {}) {
 
   // 5. Update status bar and notify user
   updateStatusBar('disconnected', null, cfg.localPort);
+  if (usageViewProvider) {
+    usageViewProvider.refresh();
+  }
   vscode.window.showInformationMessage(
     `Antigravity Connect: Disconnected. ${revertSummary}`,
   );
@@ -1083,17 +1702,80 @@ async function handleRevert(context, options = {}) {
  * @param {import('vscode').ExtensionContext} context
  */
 async function activate(context) {
+  activeExtensionContext = context;
   if (typeof vscode.window.createOutputChannel === 'function') {
     outputChannel = vscode.window.createOutputChannel('Antigravity Zero-Key Connect');
     context.subscriptions.push(outputChannel);
   }
 
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-  statusBarItem.command = 'agyConnect.status';
+  statusBarItem.command = 'agyConnect.connect';
   context.subscriptions.push(statusBarItem);
   lastAuthError = null;
+  latestUsageSnapshot = null;
+  activeCreds = null;
+  externalAlertEvaluator = new ThresholdAlertEvaluator();
   activePort = getExtensionConfig().localPort;
   updateStatusBar('disconnected');
+
+  // Register Activity Bar Usage Monitor WebviewViewProvider
+  usageViewProvider = createUsageViewProvider({
+    getUsageSnapshot: () => latestUsageSnapshot,
+    getUiState: () => ({
+      connected: Boolean(activeCreds && ((activeProxy && activeProxy.isRunning) || externalDaemonHealthy)),
+      userEmail: activeCreds ? activeCreds.userEmail : '',
+      teamName: activeCreds ? activeCreds.teamName : '',
+      port: activePort,
+      externalDaemon: externalDaemonHealthy,
+      authError: lastAuthError,
+    }),
+    onAction: async (msg) => {
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'refresh') {
+        await handleRefreshUsage(context, { force: true });
+      } else if (msg.type === 'viewOpened') {
+        await handleRefreshUsage(context, { force: false });
+      } else if (msg.type === 'requestTopUp') {
+        await handleRequestTopUp(context);
+      } else if (msg.type === 'copyCliCmd') {
+        if (vscode.env && vscode.env.clipboard && typeof vscode.env.clipboard.writeText === 'function') {
+          await vscode.env.clipboard.writeText('agy-connect usage');
+        }
+        vscode.window.showInformationMessage('Copied `agy-connect usage` to clipboard.');
+      } else if (msg.type === 'status') {
+        await handleStatus(context);
+      } else if (msg.type === 'connect') {
+        await handleConnectMenu(context);
+      } else if (msg.type === 'connectWithCode') {
+        await handleConnectWithCode(context);
+      }
+    },
+  });
+  if (typeof vscode.window.registerWebviewViewProvider === 'function') {
+    context.subscriptions.push(
+      vscode.window.registerWebviewViewProvider('agyConnect.usageView', usageViewProvider, {
+        webviewOptions: { retainContextWhenHidden: true },
+      }),
+    );
+  }
+
+  // React to settings updates (statusBarFormat, usageRefreshSeconds, usageAlertsEnabled)
+  if (vscode.workspace && typeof vscode.workspace.onDidChangeConfiguration === 'function') {
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e && typeof e.affectsConfiguration === 'function' && !e.affectsConfiguration('agyConnect')) {
+          return;
+        }
+        const cfg = getExtensionConfig();
+        if (activeProxy && activeProxy.usageTracker) {
+          activeProxy.usageTracker.setOverrideIntervalMs(
+            cfg.usageRefreshSeconds > 0 ? cfg.usageRefreshSeconds * 1000 : null,
+          );
+        }
+        refreshUsageUi();
+      }),
+    );
+  }
 
   // Register URI handler for antigravity://gov-agy.agy-connect/enroll?...
   const uriHandlerDisposable = vscode.window.registerUriHandler({
@@ -1132,6 +1814,15 @@ async function activate(context) {
     ),
     vscode.commands.registerCommand('agyConnect.status', () => handleStatus(context)),
     vscode.commands.registerCommand('agyConnect.revert', () => handleRevert(context)),
+    vscode.commands.registerCommand('agyConnect.openUsageMonitor', (opts) =>
+      handleOpenUsageMonitor(context, opts),
+    ),
+    vscode.commands.registerCommand('agyConnect.refreshUsage', () =>
+      handleRefreshUsage(context, { force: true }),
+    ),
+    vscode.commands.registerCommand('agyConnect.requestTopUp', () =>
+      handleRequestTopUp(context),
+    ),
   );
 
   // On startup: if credentials exist in SecretStorage, check if standalone agy-connect daemon
@@ -1153,8 +1844,16 @@ async function activate(context) {
 
 async function deactivate() {
   await stopActiveProxy();
+  activeCreds = null;
+  activeExtensionContext = null;
   lastAuthError = null;
+  latestUsageSnapshot = null;
+  externalAlertEvaluator.reset();
   activePort = DEFAULT_PORT;
+  if (usageViewProvider) {
+    usageViewProvider.dispose();
+    usageViewProvider = null;
+  }
   if (statusBarItem) {
     statusBarItem.dispose();
     statusBarItem = null;
@@ -1170,14 +1869,20 @@ async function deactivate() {
 module.exports = {
   activate,
   deactivate,
+  EXTENSION_VERSION,
   CREDENTIALS_SECRET_KEY,
   LOCAL_SECRET_KEY,
   sanitizePersistedCredentials,
   buildEnrollmentConfirmation,
+  formatStatusBarPresentation,
+  fetchExternalDaemonUsage,
   probeLocalHealth,
   completeBootstrapEnrollment,
   revokeDeviceBestEffort,
   ensureLoopbackProxyRunning,
   performEnrollment,
   handleConnectWithCode,
+  handleOpenUsageMonitor,
+  handleRefreshUsage,
+  handleRequestTopUp,
 };

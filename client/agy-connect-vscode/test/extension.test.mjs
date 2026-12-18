@@ -20,6 +20,8 @@ const uriValidator = require('../src/uriValidator.js');
 const configBackup = require('../src/configBackup.js');
 const loopbackProxy = require('../src/loopbackProxy.js');
 const uninstallHook = require('../src/uninstallHook.js');
+const usageTracker = require('../src/usageTracker.js');
+const usageWebview = require('../src/usageWebview.js');
 import { buildVsix } from '../scripts/build_vsix.mjs';
 
 /**
@@ -789,7 +791,7 @@ describe('build_vsix.mjs', () => {
 
       assert.equal(result.publisher, 'gov-agy');
       assert.equal(result.id, 'agy-connect');
-      assert.equal(result.version, '1.0.0');
+      assert.equal(result.version, '1.1.0');
       assert.ok(fs.existsSync(outPath));
 
       const raw = fs.readFileSync(outPath);
@@ -859,6 +861,9 @@ describe('build_vsix.mjs', () => {
         'extension/src/loopbackProxy.js',
         'extension/src/uninstallHook.js',
         'extension/src/uriValidator.js',
+        'extension/src/usageTracker.js',
+        'extension/src/usageWebview.js',
+        'extension/assets/antigravity-activitybar.svg',
       ]) {
         assert.ok(
           inspected.names.includes(expectedEntry),
@@ -868,13 +873,24 @@ describe('build_vsix.mjs', () => {
 
       assert.ok(inspected.manifest.includes('Publisher="gov-agy"'));
       assert.ok(inspected.manifest.includes('Id="agy-connect"'));
-      assert.ok(inspected.manifest.includes('Version="1.0.0"'));
+      assert.ok(inspected.manifest.includes('Version="1.1.0"'));
       assert.ok(inspected.ct.includes('Extension=".vsixmanifest"'));
+      assert.ok(inspected.ct.includes('Extension=".svg"'));
       assert.equal(inspected.pkg.name, 'agy-connect');
       assert.equal(inspected.pkg.publisher, 'gov-agy');
+      assert.equal(inspected.pkg.version, '1.1.0');
+      assert.equal(inspected.pkg.dependencies, undefined, 'VSIX must have zero external npm dependencies');
       assert.equal(
         inspected.pkg.scripts && inspected.pkg.scripts['vscode:uninstall'],
         'node ./src/uninstallHook.js',
+      );
+      assert.equal(
+        inspected.pkg.contributes?.viewsContainers?.activitybar?.[0]?.id,
+        'agyConnect',
+      );
+      assert.equal(
+        inspected.pkg.contributes?.views?.agyConnect?.[0]?.id,
+        'agyConnect.usageView',
       );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1953,6 +1969,1213 @@ describe('EUX-08: clean uninstallHook.js', () => {
       assert.equal(fs.existsSync(paths.manifestPath), false);
     } finally {
       fs.rmSync(homeCli, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Individual Usage Monitoring v1.1.0 Tests (usageTracker, /_agy_connect/usage,
+//    usageWebview CSP/XSS, status bar formatting, external daemon polling & alerts)
+// ---------------------------------------------------------------------------
+
+function makeSampleCloudUsage(overrides = {}) {
+  return {
+    user: {
+      userId: 'usr-01',
+      email: 'dev@agency.go.th',
+      displayName: 'Dev User',
+      teamName: 'Platform Eng',
+      buName: 'Digital Services',
+      orgName: 'Citizen AI',
+      role: 'developer',
+      cohortExpiresAt: '2027-01-31T00:00:00.000Z',
+    },
+    currency: { code: 'USD', exchangeRateToUsd: 1 },
+    limits: {
+      daily: {
+        scope: 'user_daily',
+        label: 'Daily Personal',
+        spendUsd: 0.42,
+        limitUsd: 25,
+        uncapped: false,
+        utilizationPct: 1.7,
+        remainingPct: 98.3,
+        status: 'healthy',
+        resetAtIso: '2026-12-19T00:00:00.000Z',
+        downgradePct: 90,
+        hardStopPct: 100,
+        activeTopupUsd: 0,
+      },
+      monthly: {
+        scope: 'user_monthly',
+        label: 'Monthly Personal',
+        spendUsd: 2.27,
+        limitUsd: 200,
+        uncapped: false,
+        utilizationPct: 1.1,
+        remainingPct: 98.9,
+        status: 'healthy',
+        resetAtIso: '2027-01-01T00:00:00.000Z',
+        downgradePct: 90,
+        hardStopPct: 100,
+        activeTopupUsd: 0,
+      },
+      teamMonthly: {
+        scope: 'team_monthly',
+        label: 'Team Pool',
+        spendUsd: 420.5,
+        limitUsd: 2000,
+        uncapped: false,
+        utilizationPct: 21.0,
+        remainingPct: 79.0,
+        status: 'healthy',
+        resetAtIso: '2027-01-01T00:00:00.000Z',
+        downgradePct: 90,
+        hardStopPct: 100,
+        activeTopupUsd: 0,
+      },
+      buMonthly: {
+        scope: 'bu_monthly',
+        label: 'BU Pool',
+        spendUsd: 1200,
+        limitUsd: 10000,
+        uncapped: false,
+        utilizationPct: 12.0,
+        remainingPct: 88.0,
+        status: 'healthy',
+        resetAtIso: '2027-01-01T00:00:00.000Z',
+        downgradePct: 90,
+        hardStopPct: 100,
+        activeTopupUsd: 0,
+      },
+    },
+    windows: {
+      today: {
+        totalTokens: 120000,
+        inputTokens: 50000,
+        cachedInputTokens: 45000,
+        outputTokens: 20000,
+        thinkingTokens: 5000,
+        spendUsd: 0.42,
+        cacheSavedUsd: 0.12,
+        cacheHitRatePct: 47.4,
+        requestCount: 12,
+        avgTokensPerSec: 68.5,
+      },
+      month: {
+        totalTokens: 1450000,
+        inputTokens: 600000,
+        cachedInputTokens: 550000,
+        outputTokens: 250000,
+        thinkingTokens: 50000,
+        spendUsd: 2.27,
+        cacheSavedUsd: 0.85,
+        cacheHitRatePct: 47.8,
+        requestCount: 118,
+        avgTokensPerSec: 71.2,
+      },
+      rolling14d: {
+        totalTokens: 980000,
+        inputTokens: 400000,
+        cachedInputTokens: 380000,
+        outputTokens: 160000,
+        thinkingTokens: 40000,
+        spendUsd: 1.85,
+        cacheSavedUsd: 0.62,
+        cacheHitRatePct: 48.7,
+        requestCount: 84,
+        avgTokensPerSec: 70.0,
+      },
+    },
+    dailyBurn14d: [
+      { date: '2026-12-15', spendUsd: 0.35, totalTokens: 95000, requests: 9 },
+      { date: '2026-12-16', spendUsd: 0.88, totalTokens: 240000, requests: 21 },
+      { date: '2026-12-17', spendUsd: 0.62, totalTokens: 175000, requests: 16 },
+      { date: '2026-12-18', spendUsd: 0.42, totalTokens: 120000, requests: 12 },
+    ],
+    topModels: [
+      {
+        modelId: 'gemini-4-hydrogen',
+        displayName: 'Gemini 4 Hydrogen',
+        provider: 'google',
+        spendUsd: 1.45,
+        totalTokens: 950000,
+        requests: 82,
+        spendSharePct: 63.9,
+      },
+      {
+        modelId: 'gemini-4-neon',
+        displayName: 'Gemini 4 Neon',
+        provider: 'google',
+        spendUsd: 0.82,
+        totalTokens: 500000,
+        requests: 36,
+        spendSharePct: 36.1,
+      },
+    ],
+    topTools: [
+      { toolName: 'read_file', category: 'file', invocations: 42, errorCount: 0 },
+      { toolName: 'run_command', category: 'shell', invocations: 18, errorCount: 1 },
+    ],
+    recentRequests: [
+      {
+        requestId: 'req-cloud-1',
+        timestamp: '2026-12-18T04:55:00.000Z',
+        requestedModel: 'gemini-4-neon',
+        servedModel: 'gemini-4-hydrogen',
+        budgetAction: 'downgraded',
+        inputTokens: 12000,
+        cachedInputTokens: 8000,
+        outputTokens: 1400,
+        thinkingTokens: 300,
+        costUsd: 0.0124,
+        latencyMs: 1420,
+        tokensPerSec: 48.2,
+        clientSurface: 'antigravity-ide',
+        traceId: 'tr-cloud-1',
+      },
+    ],
+    devices: [
+      {
+        deviceId: 'dev-local-1',
+        deviceName: 'workstation-linux',
+        os: 'linux',
+        arch: 'amd64',
+        lastSeenAt: '2026-12-18T04:59:00.000Z',
+        isCurrentDevice: true,
+      },
+    ],
+    links: {
+      portalUrl: 'https://portal.example.go.th',
+      topUpUrl: 'https://portal.example.go.th/?mode=portal#topup',
+    },
+    syncedAt: '2026-12-18T05:00:00.000Z',
+    ...overrides,
+  };
+}
+
+describe('usageTracker (SSE/JSON parsing, DPoP /me/usage, adaptive burn-rate & alerts)', () => {
+  it('parses GenAI usageMetadata, OpenAI usage, and >64KB Anthropic message_start/message_delta streams without retaining prompt text', () => {
+    // 1. GenAI SSE stream
+    const genaiSse = [
+      'data: {"candidates":[{"content":{"parts":[{"text":"SECRET_PROMPT_REPLY_MUST_NOT_LEAK"}]}}]}',
+      'data: {"modelVersion":"gemini-4-hydrogen","usageMetadata":{"promptTokenCount":15000,"cachedContentTokenCount":10000,"candidatesTokenCount":1200,"thoughtsTokenCount":400}}',
+      '',
+    ].join('\n');
+    const gRes = usageTracker.parseUsageFromResponseText(genaiSse);
+    assert.equal(gRes.found, true);
+    assert.equal(gRes.inputTokens, 5000);
+    assert.equal(gRes.cachedInputTokens, 10000);
+    assert.equal(gRes.outputTokens, 1200);
+    assert.equal(gRes.thinkingTokens, 400);
+    assert.equal(gRes.totalTokens, 16600);
+    assert.equal(gRes.model, 'gemini-4-hydrogen');
+
+    // 2. OpenAI JSON usage with cached_tokens + reasoning_tokens
+    const openaiJson = JSON.stringify({
+      model: 'gpt-6.2-sol',
+      usage: {
+        prompt_tokens: 8000,
+        completion_tokens: 1500,
+        prompt_tokens_details: { cached_tokens: 6000 },
+        completion_tokens_details: { reasoning_tokens: 500 },
+      },
+    });
+    const oRes = usageTracker.parseUsageFromResponseText(openaiJson);
+    assert.equal(oRes.found, true);
+    assert.equal(oRes.inputTokens, 2000);
+    assert.equal(oRes.cachedInputTokens, 6000);
+    assert.equal(oRes.outputTokens, 1000);
+    assert.equal(oRes.thinkingTokens, 500);
+    assert.equal(oRes.totalTokens, 9500);
+
+    // 3. Anthropic SSE stream > 64 KiB via createStreamTap (head + rolling tail capture)
+    let fakeNow = Date.parse('2026-12-18T05:00:00.000Z');
+    const tracker = usageTracker.createUsageTracker({
+      getAccessToken: async () => makeStubBrokerAccessToken(Math.floor(fakeNow / 1000) + 900),
+      getAuthContext: () => null,
+      nowFn: () => fakeNow,
+      debounceMs: 60_000,
+    });
+
+    const tap = tracker.createStreamTap({
+      requestedModel: 'claude-sonnet-5-5',
+      startedAtMs: fakeNow,
+      statusCode: 200,
+      responseHeaders: {
+        'x-agy-served-model': 'claude-sonnet-5-5',
+        'x-agy-budget-action': 'allowed',
+        'x-agy-trace-id': 'tr-anth-1',
+        'x-agy-user-spend-usd': '3.5000',
+        'x-agy-user-limit-usd': '200.00',
+        'x-agy-user-pct': '1.8',
+        'x-agy-user-daily-spend-usd': '0.5000',
+        'x-agy-user-daily-pct': '2.0',
+      },
+    });
+    tap.onChunk(
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-5-5","usage":{"input_tokens":4200,"cache_read_input_tokens":9800,"output_tokens":1}}}\n\n',
+    );
+    // Feed > 70 KiB of secret body text to ensure head+tail capture works and ZERO body text is retained
+    const filler = `data: {"type":"content_block_delta","delta":{"text":"PRIVATE_BODY_${'X'.repeat(4000)}"}}\n\n`;
+    for (let i = 0; i < 20; i += 1) {
+      tap.onChunk(filler);
+    }
+    tap.onChunk(
+      'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":720}}\n\n',
+    );
+    fakeNow += 10_000; // 10 seconds -> 720 / 10 = 72.0 tok/s
+    const rec = tap.onEnd();
+
+    assert.equal(rec.inputTokens, 4200);
+    assert.equal(rec.cachedInputTokens, 9800);
+    assert.equal(rec.outputTokens, 720);
+    assert.equal(rec.totalTokens, 14720);
+    assert.equal(rec.tokensPerSec, 72);
+    assert.equal(rec.budgetAction, 'allowed');
+    assert.equal(rec.traceId, 'tr-anth-1');
+
+    const snap = tracker.getSnapshot();
+    const serialized = JSON.stringify(snap);
+    assert.equal(serialized.includes('PRIVATE_BODY_'), false, 'Response text must NEVER be retained');
+    assert.equal(snap.localSession.lastHeaderSpendUsd, 3.5);
+    assert.equal(snap.localSession.lastHeaderLimitUsd, 200);
+    assert.equal(snap.localSession.lastHeaderPct, 1.8);
+    assert.equal(snap.localSession.lastHeaderDailySpendUsd, 0.5);
+    assert.equal(snap.localSession.lastHeaderDailyPct, 2);
+    assert.equal(snap.localSession.liveTokensPerSec, 72);
+
+    // 4. Ring buffer caps strictly at 50 calls
+    for (let i = 0; i < 60; i += 1) {
+      const t = tracker.createStreamTap({
+        requestedModel: `gemini-4-hydrogen`,
+        startedAtMs: fakeNow,
+        statusCode: 200,
+        responseHeaders: { 'x-agy-request-id': `req-ring-${i}` },
+      });
+      t.onEnd();
+    }
+    const afterRing = tracker.getSnapshot();
+    assert.equal(afterRing.localSession.recentCalls.length, 50);
+    assert.equal(afterRing.localSession.recentCalls[0].requestId, 'req-ring-59');
+    tracker.stop();
+  });
+
+  it('signs GET <brokerUrl>/me/usage with ES256 DPoP ath and retries once on 401 token invalidation', async () => {
+    const kp = dpopCrypto.generateDeviceKeypair();
+    let tokenCalls = 0;
+    let invalidatedToken = null;
+    const fakeNow = Date.parse('2026-12-18T05:00:00.000Z');
+    const tok1 = makeStubBrokerAccessToken(Math.floor(fakeNow / 1000) + 900, 'first');
+    const tok2 = makeStubBrokerAccessToken(Math.floor(fakeNow / 1000) + 900, 'second');
+
+    const seenRequests = [];
+    const tracker = usageTracker.createUsageTracker({
+      getAccessToken: async () => {
+        tokenCalls += 1;
+        return tokenCalls === 1 ? tok1 : tok2;
+      },
+      getAuthContext: () => ({
+        brokerUrl: 'https://gateway.example.go.th/agy-broker',
+        privateJwk: kp.privateJwk,
+        publicJwk: kp.publicJwk,
+      }),
+      onUnauthorizedAccessToken: (tok) => {
+        invalidatedToken = tok;
+      },
+      nowFn: () => fakeNow,
+      fetchJson: async (url, headers) => {
+        seenRequests.push({ url, headers });
+        const expectedTok = seenRequests.length === 1 ? tok1 : tok2;
+        assert.equal(url, 'https://gateway.example.go.th/agy-broker/me/usage');
+        assert.equal(headers.Authorization, `Bearer ${expectedTok}`);
+        dpopCrypto.verifyDpopProofForTest(headers.DPoP, {
+          expectedMethod: 'GET',
+          expectedUrl: 'https://gateway.example.go.th/agy-broker/me/usage',
+          expectedThumbprint: kp.jwkThumbprint,
+          expectedAccessToken: expectedTok,
+          nowSec: Math.floor(fakeNow / 1000),
+        });
+        if (seenRequests.length === 1) {
+          return { statusCode: 401, bodyText: '{"error":"expired"}', json: { error: 'expired' } };
+        }
+        return { statusCode: 200, bodyText: '', json: makeSampleCloudUsage() };
+      },
+    });
+
+    const snap = await tracker.refreshCloud({ force: true });
+    assert.equal(seenRequests.length, 2);
+    assert.equal(invalidatedToken, tok1);
+    assert.equal(snap.ok, true);
+    assert.equal(snap.source, 'cloud+local');
+    assert.equal(snap.stale, false);
+    assert.equal(snap.lastCloudError, null);
+    assert.equal(snap.cloud.user.email, 'dev@agency.go.th');
+    assert.equal(snap.cloud.limits.monthly.spendUsd, 2.27);
+    tracker.stop();
+  });
+
+  it('computes adaptive burn-rate polling intervals from 300s idle down to 30s near exhaustion and respects overrides', () => {
+    const nowMs = Date.parse('2026-12-18T05:00:00.000Z');
+    const idleSnap = {
+      cloud: makeSampleCloudUsage(),
+      localSession: { lastCallAt: null, recentCalls: [] },
+    };
+    assert.equal(
+      usageTracker.computeAdaptivePollIntervalMs({ snapshot: idleSnap, nowMs }),
+      300_000,
+    );
+
+    // Active call within 2m -> 90s
+    const activeSnap = {
+      cloud: makeSampleCloudUsage(),
+      localSession: { lastCallAt: new Date(nowMs - 30_000).toISOString(), recentCalls: [] },
+    };
+    assert.equal(
+      usageTracker.computeAdaptivePollIntervalMs({ snapshot: activeSnap, nowMs }),
+      90_000,
+    );
+
+    // 75% utilization -> 60s
+    const warnSnap = {
+      cloud: makeSampleCloudUsage({
+        limits: {
+          ...makeSampleCloudUsage().limits,
+          monthly: { ...makeSampleCloudUsage().limits.monthly, utilizationPct: 75, spendUsd: 150 },
+        },
+      }),
+      localSession: { lastCallAt: null, recentCalls: [] },
+    };
+    assert.equal(
+      usageTracker.computeAdaptivePollIntervalMs({ snapshot: warnSnap, nowMs }),
+      60_000,
+    );
+
+    // 92% utilization -> 30s
+    const critSnap = {
+      cloud: makeSampleCloudUsage({
+        limits: {
+          ...makeSampleCloudUsage().limits,
+          monthly: { ...makeSampleCloudUsage().limits.monthly, utilizationPct: 92, spendUsd: 184 },
+        },
+      }),
+      localSession: { lastCallAt: null, recentCalls: [] },
+    };
+    assert.equal(
+      usageTracker.computeAdaptivePollIntervalMs({ snapshot: critSnap, nowMs }),
+      30_000,
+    );
+
+    // High burn velocity: $1 remaining while burning $0.50/min -> <= 30m to cap -> 30s
+    const fastBurnSnap = {
+      cloud: makeSampleCloudUsage({
+        limits: {
+          ...makeSampleCloudUsage().limits,
+          daily: {
+            ...makeSampleCloudUsage().limits.daily,
+            spendUsd: 14,
+            limitUsd: 15,
+            utilizationPct: 40, // low static pct, but tiny $1 remaining!
+          },
+        },
+      }),
+      localSession: {
+        lastCallAt: new Date(nowMs - 10_000).toISOString(),
+        recentCalls: [{ timestamp: new Date(nowMs - 60_000).toISOString(), costUsd: 0.5 }],
+      },
+    };
+    assert.equal(
+      usageTracker.computeAdaptivePollIntervalMs({ snapshot: fastBurnSnap, nowMs }),
+      30_000,
+    );
+
+    // User setting override honored (clamped >= 15s)
+    assert.equal(
+      usageTracker.computeAdaptivePollIntervalMs({
+        snapshot: critSnap,
+        nowMs,
+        overrideIntervalMs: 120_000,
+      }),
+      120_000,
+    );
+    assert.equal(
+      usageTracker.computeAdaptivePollIntervalMs({
+        snapshot: idleSnap,
+        nowMs,
+        overrideIntervalMs: 5_000,
+      }),
+      15_000,
+    );
+  });
+
+  it('deduplicates 70/85/90/100% threshold alerts per billing month + limit ceiling and resets on top-up or new month', () => {
+    let fakeNow = Date.parse('2026-12-18T05:00:00.000Z');
+    const evaluator = new usageTracker.ThresholdAlertEvaluator({ nowFn: () => fakeNow });
+    const makeSnap = (spendUsd, limitUsd) => {
+      const pct = (spendUsd / limitUsd) * 100;
+      const cloud = makeSampleCloudUsage();
+      cloud.limits.monthly.spendUsd = spendUsd;
+      cloud.limits.monthly.limitUsd = limitUsd;
+      cloud.limits.monthly.utilizationPct = pct;
+      cloud.limits.monthly.remainingPct = Math.max(0, 100 - pct);
+      return { ok: true, source: 'cloud+local', cloud, localSession: {} };
+    };
+
+    // Below 70% -> null
+    assert.equal(evaluator.evaluate(makeSnap(100, 200)), null);
+    // Crosses 70% -> fires once
+    const a70 = evaluator.evaluate(makeSnap(144, 200));
+    assert.ok(a70 && a70.tier === 70 && a70.severity === 'info');
+    // Same tier -> deduplicated
+    assert.equal(evaluator.evaluate(makeSnap(160, 200)), null);
+    // Jumps to 91% -> fires 90% warning
+    const a90 = evaluator.evaluate(makeSnap(182, 200));
+    assert.ok(a90 && a90.tier === 90 && a90.severity === 'warning');
+    assert.equal(evaluator.evaluate(makeSnap(190, 200)), null);
+    // Hits 100% -> fires error
+    const a100 = evaluator.evaluate(makeSnap(200, 200));
+    assert.ok(a100 && a100.tier === 100 && a100.severity === 'error');
+    assert.equal(evaluator.evaluate(makeSnap(200, 200)), null);
+
+    // Top-up raises ceiling from $200 to $300 -> resets watermark!
+    assert.equal(evaluator.evaluate(makeSnap(200, 300)), null); // 66.7%
+    const a70AfterTopup = evaluator.evaluate(makeSnap(216, 300)); // 72%
+    assert.ok(a70AfterTopup && a70AfterTopup.tier === 70);
+
+    // New billing month (2027-01) -> resets watermark even on same $300 ceiling!
+    fakeNow = Date.parse('2027-01-02T05:00:00.000Z');
+    const a70NewMonth = evaluator.evaluate(makeSnap(216, 300));
+    assert.ok(a70NewMonth && a70NewMonth.tier === 70 && a70NewMonth.cycleKey === '2027-01');
+  });
+});
+
+describe('loopbackProxy /_agy_connect/usage & passive wire-tap', () => {
+  it('guards /_agy_connect/usage with X-AGY-Local-Secret, taps SSE & 429 headers, and merges ?refresh=1 cloud data', async () => {
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const localSecret = dpopCrypto.generateLocalSecret(24);
+    const fakeNowMs = Date.parse('2026-12-18T05:00:00.000Z');
+    const token = makeStubBrokerAccessToken(Math.floor(fakeNowMs / 1000) + 900, 'usage');
+    let cloudUsageHits = 0;
+
+    const stubServer = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        if (req.method === 'GET' && reqUrl.pathname === '/api/v1/broker/me/usage') {
+          cloudUsageHits += 1;
+          assert.equal(req.headers.authorization, `Bearer ${token}`);
+          dpopCrypto.verifyDpopProofForTest(req.headers.dpop, {
+            expectedMethod: 'GET',
+            expectedUrl: `http://127.0.0.1:${stubPort}/api/v1/broker/me/usage`,
+            expectedThumbprint: kp.jwkThumbprint,
+            expectedAccessToken: token,
+            nowSec: Math.floor(fakeNowMs / 1000),
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(makeSampleCloudUsage()));
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/v1beta/models/gemini-4-neon:streamGenerateContent') {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'X-AGY-Requested-Model': 'gemini-4-neon',
+            'X-AGY-Served-Model': 'gemini-4-hydrogen',
+            'X-AGY-Budget-Action': 'downgraded',
+            'X-AGY-Triggered-Scope': 'user_monthly',
+            'X-AGY-Request-Id': 'req-live-sse-1',
+            'X-AGY-Trace-Id': 'tr-live-sse-1',
+            'X-AGY-User-Spend-Usd': '180.5000',
+            'X-AGY-User-Limit-Usd': '200.00',
+            'X-AGY-User-Pct': '90.3',
+            'X-AGY-User-Daily-Spend-Usd': '12.4000',
+            'X-AGY-User-Daily-Pct': '49.6',
+          });
+          res.write('data: {"candidates":[{"content":{"parts":[{"text":"DO_NOT_RECORD_BODY"}]}}]}\n\n');
+          res.write(
+            'data: {"usageMetadata":{"promptTokenCount":10000,"cachedContentTokenCount":7000,"candidatesTokenCount":600,"thoughtsTokenCount":200}}\n\n',
+          );
+          res.end();
+          return;
+        }
+        if (req.method === 'POST' && reqUrl.pathname === '/v1beta/models/gemini-4-argon:generateContent') {
+          res.writeHead(429, {
+            'Content-Type': 'application/json',
+            'X-AGY-Requested-Model': 'gemini-4-argon',
+            'X-AGY-Served-Model': 'gemini-4-argon',
+            'X-AGY-Budget-Action': 'blocked',
+            'X-AGY-Triggered-Scope': 'user_monthly',
+            'X-AGY-User-Spend-Usd': '200.0000',
+            'X-AGY-User-Limit-Usd': '200.00',
+            'X-AGY-User-Pct': '100.0',
+          });
+          res.end(JSON.stringify({ error: 'Budget cap reached' }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise((resolve) => stubServer.listen(0, '127.0.0.1', resolve));
+    const stubPort = stubServer.address().port;
+
+    const proxy = loopbackProxy.createLoopbackProxy({
+      port: 0,
+      localSecret,
+      deviceId: 'dev-usage-proxy-1',
+      privateJwk: kp.privateJwk,
+      publicJwk: kp.publicJwk,
+      brokerUrl: `http://127.0.0.1:${stubPort}/api/v1/broker`,
+      gatewayUrl: `http://127.0.0.1:${stubPort}`,
+      refreshToken: 'rt_usage_secret_001',
+      accessToken: token,
+      accessTokenExpiresAt: fakeNowMs + 900_000,
+      nowFn: () => fakeNowMs,
+      usageTrackerOptions: { debounceMs: 60_000 },
+    });
+
+    const { port: proxyPort } = await proxy.start();
+    try {
+      // 1. Auth & CSRF guards on /_agy_connect/usage
+      const noSec = await rawHttpRequest({ port: proxyPort, method: 'GET', path: '/_agy_connect/usage' });
+      assert.equal(noSec.statusCode, 403);
+      const wrongSec = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/_agy_connect/usage',
+        headers: { 'X-AGY-Local-Secret': 'wrong' },
+      });
+      assert.equal(wrongSec.statusCode, 403);
+      const badMethod = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/_agy_connect/usage',
+        headers: { 'X-AGY-Local-Secret': localSecret },
+      });
+      assert.equal(badMethod.statusCode, 405);
+      const badOrigin = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/_agy_connect/usage',
+        headers: { 'X-AGY-Local-Secret': localSecret, Origin: 'https://evil.example.com' },
+      });
+      assert.equal(badOrigin.statusCode, 403);
+
+      // 2. Proxied SSE inference call populates localSession passively
+      const sseRes = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+        headers: { 'X-AGY-Local-Secret': localSecret, 'Content-Type': 'application/json' },
+        body: { contents: [{ parts: [{ text: 'SECRET_PROMPT_INPUT' }] }] },
+      });
+      assert.equal(sseRes.statusCode, 200);
+      assert.ok(sseRes.text.includes('DO_NOT_RECORD_BODY'), 'Client must still receive exact wire bytes');
+
+      // 3. Read /_agy_connect/usage (local_only before refresh)
+      const localSnap = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/_agy_connect/usage',
+        headers: { 'X-AGY-Local-Secret': localSecret },
+      });
+      assert.equal(localSnap.statusCode, 200);
+      assert.equal(localSnap.json.ok, true);
+      assert.equal(localSnap.json.source, 'local_only');
+      assert.equal(localSnap.json.localSession.requestCount, 1);
+      assert.equal(localSnap.json.localSession.inputTokens, 3000);
+      assert.equal(localSnap.json.localSession.cachedInputTokens, 7000);
+      assert.equal(localSnap.json.localSession.outputTokens, 600);
+      assert.equal(localSnap.json.localSession.thinkingTokens, 200);
+      assert.equal(localSnap.json.localSession.totalTokens, 10800);
+      assert.equal(localSnap.json.localSession.lastModel, 'gemini-4-hydrogen');
+      assert.equal(localSnap.json.localSession.lastBudgetAction, 'downgraded');
+      assert.equal(localSnap.json.localSession.lastHeaderSpendUsd, 180.5);
+      assert.equal(localSnap.json.localSession.lastHeaderLimitUsd, 200);
+      assert.equal(localSnap.json.localSession.lastHeaderPct, 90.3);
+      assert.equal(localSnap.json.localSession.lastHeaderDailySpendUsd, 12.4);
+      assert.equal(localSnap.json.localSession.lastHeaderDailyPct, 49.6);
+      assert.equal(localSnap.text.includes('DO_NOT_RECORD_BODY'), false);
+      assert.equal(localSnap.text.includes('SECRET_PROMPT_INPUT'), false);
+      assert.equal(localSnap.text.includes(token), false);
+      assert.equal(localSnap.text.includes('rt_usage_secret_001'), false);
+
+      // 4. 429 block updates localSession immediately
+      const blockRes = await rawHttpRequest({
+        port: proxyPort,
+        method: 'POST',
+        path: '/v1beta/models/gemini-4-argon:generateContent',
+        headers: { 'X-AGY-Local-Secret': localSecret, 'Content-Type': 'application/json' },
+        body: { contents: [] },
+      });
+      assert.equal(blockRes.statusCode, 429);
+
+      // 5. ?refresh=1 fetches /me/usage with DPoP ath and returns cloud+local
+      const cloudSnap = await rawHttpRequest({
+        port: proxyPort,
+        method: 'GET',
+        path: '/_agy_connect/usage?refresh=1',
+        headers: { 'X-AGY-Local-Secret': localSecret },
+      });
+      assert.equal(cloudSnap.statusCode, 200);
+      assert.equal(cloudUsageHits, 1);
+      assert.equal(cloudSnap.json.source, 'cloud+local');
+      assert.equal(cloudSnap.json.cloud.user.email, 'dev@agency.go.th');
+      assert.equal(cloudSnap.json.localSession.requestCount, 2);
+      assert.equal(cloudSnap.json.localSession.lastBudgetAction, 'blocked');
+      assert.equal(cloudSnap.json.localSession.lastHeaderPct, 100);
+    } finally {
+      await proxy.stop();
+      await new Promise((resolve) => stubServer.close(resolve));
+    }
+  });
+});
+
+describe('usageWebview (strict CSP, XSS escaping & WebviewViewProvider)', () => {
+  it('enforces strict nonce CSP with zero inline style/on* attributes and escapes all untrusted strings', () => {
+    const xss = '<script>alert("xss")</script>" onload="evil()';
+    const cloud = makeSampleCloudUsage();
+    cloud.user.email = `alice+${xss}@agency.go.th`;
+    cloud.user.teamName = `Team ${xss}`;
+    cloud.topModels[0].displayName = `Model ${xss}`;
+    cloud.topTools[0].toolName = `tool_${xss}`;
+    cloud.devices[0].deviceName = `dev_${xss}`;
+    cloud.recentRequests[0].servedModel = `served_${xss}`;
+
+    const snap = {
+      ok: true,
+      source: 'cloud+local',
+      cloud,
+      localSession: {
+        startedAt: '2026-12-18T04:00:00.000Z',
+        requestCount: 1,
+        totalTokens: 12000,
+        inputTokens: 5000,
+        cachedInputTokens: 5000,
+        outputTokens: 1500,
+        thinkingTokens: 500,
+        estimatedSpendUsd: 0.01,
+        liveTokensPerSec: 74.2,
+        lastModel: 'gemini-4-hydrogen',
+        lastBudgetAction: 'allowed',
+        lastCallAt: '2026-12-18T04:59:30.000Z',
+        recentCalls: [
+          {
+            requestId: 'req-cloud-1', // duplicate of cloud requestId -> must deduplicate!
+            timestamp: '2026-12-18T04:55:00.000Z',
+            requestedModel: 'gemini-4-neon',
+            servedModel: 'gemini-4-hydrogen',
+            budgetAction: 'downgraded',
+            inputTokens: 12000,
+            cachedInputTokens: 8000,
+            outputTokens: 1400,
+            thinkingTokens: 300,
+            costUsd: 0.0124,
+            latencyMs: 1420,
+            tokensPerSec: 48.2,
+          },
+          {
+            requestId: 'req-local-only-2',
+            timestamp: '2026-12-18T04:59:30.000Z',
+            requestedModel: 'gemini-4-hydrogen',
+            servedModel: 'gemini-4-hydrogen',
+            budgetAction: 'allowed',
+            inputTokens: 5000,
+            cachedInputTokens: 5000,
+            outputTokens: 1500,
+            thinkingTokens: 500,
+            costUsd: 0.01,
+            latencyMs: 900,
+            tokensPerSec: 74.2,
+          },
+        ],
+      },
+      lastCloudSyncAt: '2026-12-18T05:00:00.000Z',
+      lastCloudError: `Sync error ${xss}`,
+      stale: false,
+    };
+
+    const html = usageWebview.renderUsageWebviewHtml(snap, {
+      nonce: 'TestNonce12345678',
+      state: {
+        connected: true,
+        period: 'today',
+        nowMs: Date.parse('2026-12-18T05:00:00.000Z'),
+      },
+    });
+
+    // Strict CSP check
+    assert.ok(
+      html.includes(
+        "content=\"default-src 'none'; style-src 'nonce-TestNonce12345678'; script-src 'nonce-TestNonce12345678';\"",
+      ),
+    );
+    assert.ok(html.includes('<style nonce="TestNonce12345678">'));
+    assert.ok(html.includes('<script nonce="TestNonce12345678">'));
+
+    // Zero inline style="..." or real HTML on*= event handler attributes (strict CSP compliance)
+    assert.equal(/\sstyle\s*=/i.test(html), false, 'HTML must have ZERO inline style="" attributes');
+    assert.equal(
+      /<[a-z][^>]*\son[a-z]+\s*=\s*["']/i.test(html),
+      false,
+      'HTML must have ZERO inline on*= attributes',
+    );
+    const cleanHtml = usageWebview.renderUsageWebviewHtml(
+      { ok: true, source: 'cloud+local', cloud: makeSampleCloudUsage(), localSession: {} },
+      { nonce: 'CleanNonce123456', state: { connected: true, period: 'today' } },
+    );
+    assert.equal(/\son[a-z]+\s*=/i.test(cleanHtml), false, 'Clean HTML must have ZERO on*= strings');
+
+    // Zero unescaped XSS strings anywhere
+    assert.equal(html.includes('<script>alert('), false, 'Untrusted <script> tag must be escaped');
+    assert.equal(html.includes('" onload="'), false, 'Untrusted attribute breakout must be escaped');
+    assert.ok(html.includes('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'));
+
+    // Key UI elements present
+    assert.ok(html.includes('120,000'));
+    assert.ok(html.includes('47.4% cache'));
+    assert.ok(html.includes('74.2 tok/s'));
+    assert.ok(html.includes('Daily Personal'));
+    assert.ok(html.includes('Monthly Personal'));
+    assert.ok(html.includes('Team Pool'));
+    assert.ok(html.includes('BU Pool'));
+    assert.ok(html.includes('THIS DEVICE'));
+    assert.ok(html.includes('DOWNGRADE'));
+    assert.ok(html.includes('ALLOW'));
+    assert.ok(html.includes('Request Top-Up'));
+
+    // Merged calls deduplicated by requestId
+    const merged = usageWebview.mergeRecentCalls(snap, 10);
+    assert.equal(merged.length, 2);
+    assert.equal(merged[0].requestId, 'req-local-only-2');
+    assert.equal(merged[1].requestId, 'req-cloud-1');
+
+    // Disconnected empty state
+    const emptyHtml = usageWebview.renderUsageWebviewHtml(null, {
+      nonce: 'EmptyNonce123456',
+      state: { connected: false },
+    });
+    assert.ok(emptyHtml.includes('Not Connected'));
+    assert.ok(emptyHtml.includes('Sign In &amp; Connect'));
+  });
+
+  it('implements WebviewViewProvider with period switching and action forwarding', () => {
+    const actions = [];
+    let messageListener = null;
+    const fakeWebviewView = {
+      webview: {
+        options: null,
+        html: '',
+        onDidReceiveMessage: (cb) => {
+          messageListener = cb;
+        },
+      },
+      onDidDispose: () => {},
+    };
+
+    const provider = usageWebview.createUsageViewProvider({
+      getUsageSnapshot: () => ({
+        ok: true,
+        source: 'cloud+local',
+        cloud: makeSampleCloudUsage(),
+        localSession: {},
+        lastCloudSyncAt: '2026-12-18T05:00:00.000Z',
+        lastCloudError: null,
+        stale: false,
+      }),
+      getUiState: () => ({ connected: true }),
+      onAction: (msg) => actions.push(msg),
+    });
+
+    provider.resolveWebviewView(fakeWebviewView);
+    assert.ok(fakeWebviewView.webview.html.includes('120,000')); // Today window
+    assert.ok(actions.some((a) => a.type === 'viewOpened'));
+
+    messageListener({ type: 'setPeriod', period: 'month' });
+    assert.equal(provider.getSelectedPeriod(), 'month');
+    assert.ok(fakeWebviewView.webview.html.includes('1,450,000')); // Month window
+
+    messageListener({ type: 'requestTopUp' });
+    assert.ok(actions.some((a) => a.type === 'requestTopUp'));
+    provider.dispose();
+  });
+});
+
+describe('extension.js v1.1.0 live status bar, external daemon sync & commands', () => {
+  it('formats status bar text, tok/s recency, severity backgrounds, and Markdown tooltips across all formats', () => {
+    const origLoad = Module._load;
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      workspace: { getConfiguration: () => ({ get: (_k, d) => d }) },
+      window: {},
+      commands: {},
+      env: {},
+      Uri: { parse: (s) => s },
+    };
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+
+      const nowMs = Date.parse('2026-12-18T05:00:00.000Z');
+      const creds = {
+        deviceId: 'dev-1',
+        userEmail: 'dev@agency.go.th',
+        teamName: 'Platform Eng',
+      };
+      const baseSnap = {
+        ok: true,
+        source: 'cloud+local',
+        cloud: makeSampleCloudUsage(),
+        localSession: {
+          liveTokensPerSec: 72.4,
+          lastCallAt: new Date(nowMs - 10_000).toISOString(), // 10s ago -> show tok/s
+          lastBudgetAction: 'allowed',
+        },
+      };
+
+      // Detailed + active tok/s within 30s
+      const detailed = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: baseSnap,
+        format: 'detailed',
+        nowMs,
+      });
+      assert.equal(detailed.text, '$(pulse) AGY $2.27/$200 (1.1%) · 72 tok/s');
+      assert.equal(detailed.backgroundColorId, null);
+      assert.equal(detailed.command, 'agyConnect.openUsageMonitor');
+      assert.ok(detailed.tooltipMarkdown.includes('**Daily:**'));
+      assert.ok(detailed.tooltipMarkdown.includes('**Monthly:**'));
+      assert.ok(detailed.tooltipMarkdown.includes('**Team Pool:**'));
+      assert.ok(detailed.tooltipMarkdown.includes('47.4%'));
+
+      // Stale call (> 30s ago) omits tok/s
+      const staleTokSnap = {
+        ...baseSnap,
+        localSession: {
+          ...baseSnap.localSession,
+          lastCallAt: new Date(nowMs - 45_000).toISOString(),
+        },
+      };
+      const detailedQuiet = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: staleTokSnap,
+        format: 'detailed',
+        nowMs,
+      });
+      assert.equal(detailedQuiet.text, '$(pulse) AGY $2.27/$200 (1.1%)');
+
+      // Compact & Minimal formats
+      const compact = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: staleTokSnap,
+        format: 'compact',
+        nowMs,
+      });
+      assert.equal(compact.text, '$(pulse) AGY $2.27 (1.1%)');
+
+      const minimal = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: staleTokSnap,
+        format: 'minimal',
+        nowMs,
+      });
+      assert.equal(minimal.text, '$(pulse) AGY 1.1%');
+
+      // >= 85% warning background
+      const warnCloud = makeSampleCloudUsage();
+      warnCloud.limits.monthly.spendUsd = 176;
+      warnCloud.limits.monthly.utilizationPct = 88.0;
+      const warnPres = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: { ok: true, source: 'cloud+local', cloud: warnCloud, localSession: {} },
+        format: 'detailed',
+        nowMs,
+      });
+      assert.equal(warnPres.text, '$(warning) AGY $176.00/$200 (88.0%)');
+      assert.equal(warnPres.backgroundColorId, 'statusBarItem.warningBackground');
+
+      // 100% blocked error background
+      const blockCloud = makeSampleCloudUsage();
+      blockCloud.limits.monthly.spendUsd = 200;
+      blockCloud.limits.monthly.utilizationPct = 100;
+      blockCloud.limits.monthly.status = 'blocked';
+      const blockPres = ext.formatStatusBarPresentation({
+        state: 'connected',
+        creds,
+        port: 8787,
+        snapshot: {
+          ok: true,
+          source: 'cloud+local',
+          cloud: blockCloud,
+          localSession: { lastBudgetAction: 'blocked' },
+        },
+        format: 'detailed',
+        nowMs,
+      });
+      assert.equal(blockPres.text, '$(error) AGY $200.00/$200 (100%)');
+      assert.equal(blockPres.backgroundColorId, 'statusBarItem.errorBackground');
+
+      // Disconnected & Re-enroll click commands
+      const disconn = ext.formatStatusBarPresentation({ state: 'disconnected' });
+      assert.equal(disconn.command, 'agyConnect.connect');
+      const reEnroll = ext.formatStatusBarPresentation({
+        state: 're_enroll',
+        authError: { code: 'DEVICE_REVOKED', fix: 'Re-enroll now' },
+      });
+      assert.equal(reEnroll.command, 'agyConnect.connectWithCode');
+      assert.equal(reEnroll.backgroundColorId, 'statusBarItem.errorBackground');
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+    }
+  });
+
+  it('polls external Go daemon /_agy_connect/usage with X-AGY-Local-Secret (zero duplicate cloud polls), registers view provider & commands, and fires deduplicated alerts', async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-vscode-ext-daemon-'));
+    const kp = dpopCrypto.generateDeviceKeypair();
+    const daemonSecret = 'daemon-shared-local-secret-12345';
+    let daemonUsageHits = 0;
+
+    // External Go daemon stub serving /healthz and /_agy_connect/usage
+    const daemonUsagePayload = {
+      ok: true,
+      source: 'cloud+local',
+      cloud: makeSampleCloudUsage({
+        limits: {
+          ...makeSampleCloudUsage().limits,
+          monthly: {
+            ...makeSampleCloudUsage().limits.monthly,
+            spendUsd: 184.0,
+            limitUsd: 200,
+            utilizationPct: 92.0,
+            remainingPct: 8.0,
+            status: 'downgraded',
+          },
+        },
+      }),
+      localSession: {
+        startedAt: '2026-12-18T04:00:00.000Z',
+        requestCount: 3,
+        totalTokens: 32000,
+        inputTokens: 15000,
+        cachedInputTokens: 12000,
+        outputTokens: 4000,
+        thinkingTokens: 1000,
+        estimatedSpendUsd: 0.03,
+        liveTokensPerSec: 65,
+        lastModel: 'gemini-4-hydrogen',
+        lastBudgetAction: 'downgraded',
+        lastCallAt: new Date(Date.now() - 5000).toISOString(),
+        recentCalls: [],
+      },
+      lastCloudSyncAt: new Date().toISOString(),
+      lastCloudError: null,
+      stale: false,
+    };
+
+    const daemonStub = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+      if (reqUrl.pathname === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            mode: 'standalone_daemon',
+            deviceId: 'dev-daemon-match-1',
+          }),
+        );
+        return;
+      }
+      if (reqUrl.pathname === '/_agy_connect/usage') {
+        daemonUsageHits += 1;
+        if (req.headers['x-agy-local-secret'] !== daemonSecret) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Forbidden' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(daemonUsagePayload));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise((resolve) => daemonStub.listen(0, '127.0.0.1', resolve));
+    const daemonPort = daemonStub.address().port;
+
+    // Write daemon's X-AGY-Local-Secret to ~/.gemini/config/config.json as Go CLI does
+    configBackup.applyGatewayConfig({
+      homeDir,
+      port: daemonPort,
+      localSecret: daemonSecret,
+    });
+
+    const registeredViews = new Map();
+    const openedUrls = [];
+    const executedCmds = [];
+    const harness = loadExtensionWithMockVscode({ localPort: daemonPort });
+    // Enhance mockVscode on the fly via direct test of exported functions + full mock below
+    await harness.cleanup();
+
+    const registeredCommands = new Map();
+    const secretMap = new Map();
+    const warnings = [];
+    const statusBar = {
+      text: '',
+      tooltip: '',
+      command: '',
+      backgroundColor: undefined,
+      show() {},
+      dispose() {},
+    };
+    const mockVscode = {
+      StatusBarAlignment: { Right: 2 },
+      ThemeColor: class ThemeColor {
+        constructor(id) {
+          this.id = id;
+        }
+      },
+      MarkdownString: class MarkdownString {
+        constructor(val) {
+          this.value = val;
+          this.isTrusted = false;
+        }
+      },
+      workspace: {
+        getConfiguration: () => ({
+          get: (key, def) => {
+            if (key === 'localPort') return daemonPort;
+            if (key === 'usageAlertsEnabled') return true;
+            if (key === 'statusBarFormat') return 'detailed';
+            return def;
+          },
+        }),
+      },
+      window: {
+        createStatusBarItem: () => statusBar,
+        registerUriHandler: () => ({ dispose() {} }),
+        registerWebviewViewProvider: (viewId, provider) => {
+          registeredViews.set(viewId, provider);
+          return { dispose() {} };
+        },
+        showInformationMessage: async () => undefined,
+        showWarningMessage: async (msg, ...items) => {
+          warnings.push({ msg, items });
+          return undefined;
+        },
+        showErrorMessage: async (msg) => {
+          throw new Error(`Unexpected error message: ${msg}`);
+        },
+        showQuickPick: async () => undefined,
+        showInputBox: async () => undefined,
+      },
+      commands: {
+        registerCommand: (id, cb) => {
+          registeredCommands.set(id, cb);
+          return { dispose() {} };
+        },
+        executeCommand: async (id) => {
+          executedCmds.push(id);
+        },
+      },
+      env: {
+        openExternal: async (uri) => {
+          openedUrls.push(uri.toString());
+          return true;
+        },
+      },
+      Uri: { parse: (s) => ({ toString: () => s }) },
+    };
+
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request, parent, isMain) {
+      if (request === 'vscode') return mockVscode;
+      return origLoad.call(this, request, parent, isMain);
+    };
+
+    try {
+      const extPath = require.resolve('../src/extension.js');
+      delete require.cache[extPath];
+      const ext = require('../src/extension.js');
+      const mockContext = {
+        subscriptions: [],
+        secrets: {
+          get: async (k) => secretMap.get(k),
+          store: async (k, v) => secretMap.set(k, v),
+          delete: async (k) => secretMap.delete(k),
+        },
+      };
+
+      await ext.activate(mockContext);
+      assert.ok(registeredViews.has('agyConnect.usageView'));
+      for (const cmd of [
+        'agyConnect.openUsageMonitor',
+        'agyConnect.refreshUsage',
+        'agyConnect.requestTopUp',
+      ]) {
+        assert.ok(registeredCommands.has(cmd), `Expected command ${cmd}`);
+      }
+
+      const myCreds = {
+        deviceId: 'dev-daemon-match-1',
+        privateJwk: kp.privateJwk,
+        publicJwk: kp.publicJwk,
+        refreshToken: 'rt_daemon_1',
+        brokerUrl: 'https://broker.example.go.th/api/v1/broker',
+        gatewayUrl: 'https://gw.example.go.th',
+        userEmail: 'dev@agency.go.th',
+        teamName: 'Platform Eng',
+      };
+      const started = await ext.ensureLoopbackProxyRunning(mockContext, myCreds, null, 0, {
+        homeDir,
+      });
+      assert.equal(started.externalDaemon, true);
+
+      // Refresh reads from standalone Go daemon via /_agy_connect/usage?refresh=1
+      await registeredCommands.get('agyConnect.refreshUsage')();
+      assert.equal(daemonUsageHits, 1);
+      assert.ok(statusBar.text.startsWith('$(warning) AGY $184.00/$200 (92.0%)'));
+      assert.equal(statusBar.backgroundColor.id, 'statusBarItem.warningBackground');
+      assert.equal(warnings.length, 1, 'Expected 90% threshold alert toast on first crossing');
+      assert.deepEqual(warnings[0].items, ['Open Usage Monitor', 'Request Top-Up']);
+
+      // Second refresh at same 92% -> alert MUST be deduplicated!
+      await registeredCommands.get('agyConnect.refreshUsage')();
+      assert.equal(daemonUsageHits, 2);
+      assert.equal(warnings.length, 1, '90% threshold alert must not fire twice in same cycle');
+
+      // Open Usage Monitor focuses Activity Bar container
+      await registeredCommands.get('agyConnect.openUsageMonitor')();
+      assert.ok(executedCmds.includes('workbench.view.extension.agyConnect'));
+
+      // Request Top-Up opens validated portal top-up URL
+      await registeredCommands.get('agyConnect.requestTopUp')();
+      assert.deepEqual(openedUrls, ['https://portal.example.go.th/?mode=portal#topup']);
+
+      await ext.deactivate();
+    } finally {
+      Module._load = origLoad;
+      delete require.cache[require.resolve('../src/extension.js')];
+      await new Promise((resolve) => daemonStub.close(resolve));
+      fs.rmSync(homeDir, { recursive: true, force: true });
     }
   });
 });

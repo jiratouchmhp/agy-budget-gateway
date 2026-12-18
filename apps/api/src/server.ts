@@ -242,6 +242,11 @@ const EXPOSED_AGY_HEADERS = [
   'X-AGY-Request-Id',
   'X-AGY-Cost-Usd',
   'X-AGY-Cache-Savings-Usd',
+  'X-AGY-User-Spend-Usd',
+  'X-AGY-User-Limit-Usd',
+  'X-AGY-User-Pct',
+  'X-AGY-User-Daily-Spend-Usd',
+  'X-AGY-User-Daily-Pct',
 ];
 
 const PUBLIC_API_PATHS = new Set([
@@ -265,6 +270,7 @@ const PUBLIC_API_PATHS = new Set([
   '/api/v1/broker/token',
   '/api/v1/broker/token/refresh',
   '/api/v1/broker/revoke',
+  '/api/v1/broker/me/usage',
   '/api/v1/portal/whoami',
 ]);
 
@@ -288,6 +294,7 @@ const PUBLIC_OIDC_ENFORCE_PATHS = new Set([
   '/api/v1/broker/token',
   '/api/v1/broker/token/refresh',
   '/api/v1/broker/revoke',
+  '/api/v1/broker/me/usage',
   '/api/v1/portal/whoami',
 ]);
 
@@ -921,11 +928,29 @@ export async function buildApp(
         },
   );
 
-  // Fixed-Window IP Rate Limiting for High-Risk Public Auth & Device Start Endpoints (SEC-08)
+  // Fixed-Window IP Rate Limiting for High-Risk Public Auth & Device Endpoints (SEC-08)
   app.addHook('onRequest', async (req, reply) => {
-    if (req.method.toUpperCase() !== 'POST') return;
+    const method = req.method.toUpperCase();
     const pathname = (req.url || '').split('?')[0];
     const clientIp = extractClientIp(req);
+
+    if (method === 'GET' && pathname === '/api/v1/broker/me/usage') {
+      const rawRelay = req.headers['x-agy-broker-relay'];
+      const relayVal = (Array.isArray(rawRelay) ? rawRelay[0] : rawRelay)?.trim().toLowerCase();
+      const isRelay = relayVal === 'true' || relayVal === '1';
+      const limit = isRelay ? 1000 : 120;
+      const res = await rateLimiter.consume(`broker-me-usage-ip:${clientIp}`, limit, 60);
+      if (!res.allowed) {
+        return sendRateLimitedReply(
+          reply,
+          res,
+          'Too many personal usage requests from this IP address. Please retry later.',
+        );
+      }
+      return;
+    }
+
+    if (method !== 'POST') return;
 
     if (pathname === '/api/v1/auth/login') {
       const res = await rateLimiter.consume(`login-ip:${clientIp}`, 10, 60);
