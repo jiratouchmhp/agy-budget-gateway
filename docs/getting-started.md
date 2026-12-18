@@ -2,6 +2,8 @@
 
 Deploy Antigravity Enterprise Budget Gateway to Google Cloud, run the 8-gate live verification suite, and tear down resources safely. Deploying provisions billable Google Cloud resources including Cloud Run, Cloud SQL, Memorystore Redis, Cloud NAT, BigQuery, Secret Manager, and Cloud KMS.
 
+> **Local preview without GCP:** To explore the Admin Console and **My Workspace** locally with the seeded **Acme Global Financial** dataset and zero cloud resources, run `make demo-local`. See [Demo Guide](../DEMOGUIDE.md) and [Local Development](local-development.md).
+
 ## Prerequisites
 
 Install these tools on your workstation (or use Google Cloud Shell):
@@ -10,7 +12,7 @@ Install these tools on your workstation (or use Google Cloud Shell):
 - `terraform` `>= 1.7` for provisioning GCP infrastructure (`google` and `google-beta >= 6.0`, `tls >= 4.0`).
 - `python3` `>= 3.10` for helper steps inside the setup, deploy, and verification scripts.
 - `openssl` for generating initial secret values during bootstrap.
-- Optional: `node >= 24`, `pnpm >= 10`, `agy` CLI (`>= 1.2.15`), and `bq`.
+- Optional: `node >= 24`, `pnpm >= 10`, `go >= 1.24` (needed for `make demo-local` and `make test-all`), `agy` CLI (`>= 1.2.15`), and `bq`.
 
 Authenticate both `gcloud` and Application Default Credentials (Terraform and Python helpers use ADC rather than printed access tokens):
 
@@ -42,7 +44,7 @@ To pass `--create-project` to `infra/scripts/deploy.sh`, you also need `roles/re
 
 Confirm that billing is linked to your target project and that the four default Gemini 4 models (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`) are callable in Vertex AI Global.
 
-To serve third-party partner models (Anthropic Claude, OpenAI GPT, or xAI Grok), enable each publisher model in the Vertex AI Model Garden console and uncomment its entry in `gateway/config.yaml` before deploying.
+To serve third-party partner models (Anthropic Claude, OpenAI GPT, or xAI Grok), enable each publisher model in the Vertex AI Model Garden console and either onboard it post-deploy from **Gateway → Models & Vault → + Onboard Model** (zero redeploy) or uncomment its entry in `gateway/config.yaml` before deploying.
 
 ## Path A: Interactive Setup (`./setup.sh` or `make init`)
 
@@ -78,7 +80,7 @@ To generate environment files without interactive prompts, pass `--non-interacti
   --region us-central1 \
   --auth-mode gcp_identity \
   --domain company.com \
-  --gcp-customer-id C01234567 \
+  --gcp-customer-id C0XXXXXXX \
   --iap-members "user:admin@company.com,domain:company.com" \
   --org-name "Platform Engineering AI" \
   --monthly-cap 5000
@@ -173,7 +175,7 @@ Example `environments/pilot/bootstrap.json` for Google Cloud Identity:
   "idp": {
     "activeProvider": "gcp_cloud_identity",
     "gcpDomain": "company.com",
-    "gcpCustomerId": "C01234567",
+    "gcpCustomerId": "C0XXXXXXX",
     "unmappedUserPolicy": "deny",
     "defaultTeamId": "team-platform",
     "allowLocalSelfRegistration": false,
@@ -256,6 +258,8 @@ Full 8-gate `make verify` checks:
 
 Pass `--skip-scheduler` to `scripts/verify.sh` to skip the IdP Sync Job during quick pilot smoke runs.
 
+To validate local code or policy changes before deploying to GCP, run `make test-all` (executes the Vitest, Python `unittest`, VS Code extension `node --test`, and Go `agy-connect` `go test -race` suites).
+
 ### Tear down safely
 
 ```bash
@@ -274,6 +278,7 @@ Passing `--delete-project` to `infra/scripts/destroy.sh` scans for non-`agy-*` C
 
 ## Next Steps
 
+- Run the 2-minute zero-GCP local demo (`make demo-local`) and live walkthrough in [Demo Guide](../DEMOGUIDE.md).
 - Review APAC regional residency, cost estimates, and the IT/InfoSec pre-flight checklist in [Customer Handoff and APAC Replication](customer-handoff.md).
 - Review architecture, IAM, sizing, and security boundaries in [Infrastructure and Security](infrastructure.md).
 - Configure your IdP and complete the 4-step Setup Wizard in [Admin and Developer Onboarding](onboarding.md).

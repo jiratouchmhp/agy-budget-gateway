@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a bug in the Control Plane, LiteLLM Gateway, Terraform stack, or agy-connect clients.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Please do not paste real API keys, GCP service account secrets, private customer domains, or sensitive prompt text.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Control Plane API / Admin UI
+        - LiteLLM Gateway / Redis Lua / Model Armor
+        - Terraform / Deployment Scripts (setup.sh / deploy.sh)
+        - agy-connect Go CLI / Daemon
+        - agy-connect.vsix IDE Extension
+        - Documentation / Demo Guide
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Concise description of the issue and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `make deploy ENV=pilot` (or `make demo-local`)
+        2. Navigate to ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment details
+      placeholder: |
+        - Deployment mode: local SQLite / docker-compose / Cloud Run (multi_device or internal_vpc)
+        - Auth mode: dev_open / gcp_identity / oidc_sso / local_pilot
+        - Client OS & version (if applicable): macOS / Windows / Linux, agy-connect v1.1.0

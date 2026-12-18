@@ -93,17 +93,17 @@ describe('Workflow Hardening Regressions (Workstreams 1-7)', () => {
           tempTopupExpiresAt: '2026-12-10T00:00:00.000Z',
           activeTopupGrants: [
             {
-              grantId: 'g-expired',
+              requestId: 'g-expired',
               amountUsd: 100,
               expiresAt: '2026-12-14T11:00:00.000Z',
             },
             {
-              grantId: 'g-active-1',
+              requestId: 'g-active-1',
               amountUsd: 50,
               expiresAt: '2026-12-16T00:00:00.000Z',
             },
             {
-              grantId: 'g-active-2',
+              requestId: 'g-active-2',
               amountUsd: 75,
               expiresAt: '2026-12-20T00:00:00.000Z',
             },

@@ -27,7 +27,7 @@ Open **Microsoft Intune admin center** > **Apps** > **Windows** > **Add** > **Wi
 
 - **Install command:**
   ```text
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Mode broker -GatewayUrl "https://agy-gateway.company.com" -Version "1.0.0"
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Mode broker -GatewayUrl "https://agy-gateway.company.com" -Version "1.1.0"
   ```
   (If you bundled `agy-connect.exe` inside the `.intunewin` package, append `-BinaryPath ".\agy-connect.exe"`.)
 - **Uninstall command:**
@@ -55,7 +55,7 @@ Credentials are stored encrypted with CurrentUser DPAPI (`%LOCALAPPDATA%\Antigra
    - **Key storage provider (KSP):** `Enroll to Software KSP` with **Key exportable** enabled (required so `export_windows_scep_cert.ps1` can write PEM files for Antigravity).
 2. Deploy the Win32 App with:
    ```text
-   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Mode mtls -GatewayUrl "https://agy-gateway.company.com" -Version "1.0.0"
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Mode mtls -GatewayUrl "https://agy-gateway.company.com" -Version "1.1.0"
    ```
 3. Configure an Intune **Proactive Remediation** (running in the **logged-on user** context daily) that runs `export_windows_scep_cert.ps1 -StoreLocation CurrentUser -SanEmailDomain "company.com"` so newly issued and renewed SCEP certificates are automatically mirrored to `%ProgramData%\Antigravity\certs\client.pem` and `client.key`.
 

@@ -1,4 +1,4 @@
-.PHONY: help doctor init deploy verify verify-prod destroy setup dev build typecheck test test-py docker-up docker-down clean
+.PHONY: help doctor init deploy verify verify-prod destroy setup dev demo-local build typecheck test test-py test-vsix test-go test-all docker-up docker-down clean
 
 SHELL := /usr/bin/env bash
 ENV ?= pilot
@@ -16,13 +16,17 @@ help:
 	@echo "  make verify-prod ENV=prod   Run read-only --prod-safe verification (safe after closing Phase 1)"
 	@echo "  make destroy ENV=pilot      Tear down Terraform-managed agy-* resources safely"
 	@echo ""
-	@echo "Local Development & Testing:"
+	@echo "Local Development, Demo & Testing:"
 	@echo "  make setup             Install pnpm workspace dependencies and build @agy/shared"
 	@echo "  make dev               Run Control Plane API (:8080) + Admin Web UI (:5173) locally"
+	@echo "  make demo-local        Launch 2-minute zero-GCP local demo with seeded Acme Global Financial data"
 	@echo "  make build             Typecheck and build all TypeScript workspaces"
 	@echo "  make typecheck         Run TypeScript typecheck across all workspaces"
-	@echo "  make test              Run TypeScript and Python test suites"
+	@echo "  make test              Run TypeScript (Vitest) and Python test suites"
+	@echo "  make test-all          Run all 4 test suites (TypeScript, Python, VS Code VSIX, Go CLI -race)"
 	@echo "  make test-py           Run Python gateway and loopback helper unit tests"
+	@echo "  make test-vsix         Run Antigravity IDE extension (agy-connect.vsix) unit tests"
+	@echo "  make test-go           Run Go agy-connect CLI tests with race detector"
 	@echo "  make docker-up         Start local Postgres, Redis, LiteLLM Gateway, and Control Plane"
 	@echo "  make docker-down       Stop and remove local Docker Compose containers and volumes"
 	@echo "  make clean             Remove build outputs and local .data/ SQLite store"
@@ -72,6 +76,23 @@ setup:
 dev:
 	pnpm dev
 
+demo-local:
+	@if [ ! -d node_modules ]; then \
+		echo "Installing workspace dependencies..."; \
+		COREPACK_ENABLE_AUTO_PIN=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm install; \
+	fi
+	@echo ""
+	@echo "=================================================================="
+	@echo "  Antigravity Enterprise Budget Gateway — Local Seeded Demo"
+	@echo "  Admin Console: http://localhost:5173"
+	@echo "  My Workspace:  http://localhost:5173/?mode=portal"
+	@echo "  API Health:    http://localhost:8080/healthz"
+	@echo "  Auth Mode:     dev_open (Acme Global Financial seeded dataset)"
+	@echo "  Tip: Run 'make clean' to reset the local SQLite demo database."
+	@echo "=================================================================="
+	@echo ""
+	AUTH_MODE=dev_open SEED_MODE=demo ENABLE_GATEWAY_SIMULATOR=true COREPACK_ENABLE_AUTO_PIN=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 pnpm dev
+
 typecheck:
 	pnpm typecheck
 
@@ -85,6 +106,14 @@ test:
 
 test-py:
 	pnpm test:py
+
+test-vsix:
+	cd client/agy-connect-vscode && node --test test/extension.test.mjs
+
+test-go:
+	cd client/agy-connect && go test -race ./...
+
+test-all: test test-vsix test-go
 
 docker-up:
 	docker compose up --build

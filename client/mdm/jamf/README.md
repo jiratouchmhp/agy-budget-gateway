@@ -20,7 +20,7 @@ Run `build_macos_pkg.sh` on a Mac with Xcode Command Line Tools (`pkgbuild` and 
 bash client/mdm/jamf/build_macos_pkg.sh \
   --gateway-url "https://agy-gateway.company.com" \
   --mode broker \
-  --version "1.0.0" \
+  --version "1.1.0" \
   --sign "Developer ID Installer: Example Corp (TEAMID1234)"
 
 # Or bundle a pre-built local binary (for air-gapped build hosts):
@@ -28,7 +28,7 @@ bash client/mdm/jamf/build_macos_pkg.sh \
   --gateway-url "https://agy-gateway.company.com" \
   --mode broker \
   --binary ./dist/agy-connect-darwin-universal \
-  --version "1.0.0" \
+  --version "1.1.0" \
   --sign "Developer ID Installer: Example Corp (TEAMID1234)"
 
 # Corporate mTLS mode:
@@ -36,7 +36,7 @@ bash client/mdm/jamf/build_macos_pkg.sh \
   --gateway-url "https://agy-gateway.company.com" \
   --mode mtls \
   --ca-cert ./certs/corp-root-ca.pem \
-  --version "1.0.0" \
+  --version "1.1.0" \
   --sign "Developer ID Installer: Example Corp (TEAMID1234)"
 ```
 
@@ -46,11 +46,11 @@ To inspect the staged directory tree on Linux CI without running `pkgbuild`, add
 
 ```bash
 xcrun notarytool submit \
-  dist/AntigravityEnterpriseGateway-broker-1.0.0.pkg \
+  dist/AntigravityEnterpriseGateway-broker-1.1.0.pkg \
   --keychain-profile "AC_NOTARY_PROFILE" \
   --wait
 
-xcrun stapler staple dist/AntigravityEnterpriseGateway-broker-1.0.0.pkg
+xcrun stapler staple dist/AntigravityEnterpriseGateway-broker-1.1.0.pkg
 ```
 
 ## 3. Upload and scope in Jamf Pro
@@ -58,7 +58,7 @@ xcrun stapler staple dist/AntigravityEnterpriseGateway-broker-1.0.0.pkg
 1. Open **Settings** > **Computer Management** > **Packages** and upload the signed `.pkg`.
 2. Create a new **Policy** under **Computers** > **Policies**:
    - **General**: Trigger on `Recurring Check-in` (or `Enrollment Complete`), Execution Frequency `Once per computer`.
-   - **Packages**: Attach `AntigravityEnterpriseGateway-broker-1.0.0.pkg` (`Install`).
+   - **Packages**: Attach `AntigravityEnterpriseGateway-broker-1.1.0.pkg` (`Install`).
    - **Scope**: Target your pilot Smart Computer Group first, then expand to engineering groups.
 3. Optional **Self Service** enrollment action (Broker mode): expose a one-click Self Service script running as the logged-in console user:
    ```bash

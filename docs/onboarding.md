@@ -192,11 +192,11 @@ Use Path B when citizens have already authenticated inside an existing governmen
    - Render a primary **Open in Antigravity IDE** button bound to `handoff.deepLinks.antigravityIde` (with a link to Open VSX or `handoff.downloads.vsixUrl` for first-time installs).
    - Render a secondary **Connect Desktop App** button bound to `handoff.deepLinks.desktopApp` alongside the OS-appropriate signed installer link from `handoff.downloads` (`macosPkgUrl`, `windowsMsiUrl`, `linuxDebUrl`, `linuxRpmUrl`).
    - Offer a **Copy Enrollment Code** fallback displaying `handoff.bootstrapCode` (valid 5 minutes) for citizens whose browser blocks custom protocol handlers.
-   - `installCommands` is `null` by default (`pipeToShellAllowed: false`). It only returns `curl | bash` / `irm | iex` commands if an `org_admin` explicitly enables `allowPipeToShellInstallers` in **Gateway → Operations → Client Distribution Channels**.
+   - `installCommands` is `null` by default (`pipeToShellAllowed: false`). It only returns `curl | bash` / `irm | iex` commands if an `org_admin` explicitly enables `allowPipeToShellInstallers` in **Gateway → Guardrails & Settings → Distribution & MDM**.
    - When the citizen clicks either deep link and confirms the broker hostname in the modal prompt, the IDE extension or `agy-connect` generates a local P-256 keypair in OS Keychain/SecretStorage and calls `POST <brokerUrl>/device/complete-bootstrap` with a fresh ES256 DPoP proof — **zero terminal and zero second login**.
 
 4. **Flow B2 — Zero-Double-Login Web Portal Launch (`GET /api/v1/auth/partner/sso`):**
-   To open the Antigravity Developer Portal (quota dashboard, device list, top-up requests) or approve an interactive CLI enrollment directly from the partner portal without a login screen, redirect the citizen's browser to:
+   To open **My Workspace** (`/?mode=portal` — quota dashboard, device list, top-up requests) or approve an interactive CLI enrollment directly from the partner portal without a login screen, redirect the citizen's browser to:
    ```text
    https://<ADMIN_CONSOLE_HOST>/api/v1/auth/partner/sso?partnerId=thaid-citizen-portal&assertion=<SIGNED_PARTNER_JWT>
    ```
@@ -244,7 +244,13 @@ After initial onboarding, **Access** displays an always-visible IdP health indic
 2. **Connection & Setup Guide:** Fill only the fields required by the chosen provider alongside copyable Service Account email or OIDC Redirect URI instructions.
 3. **Live Pre-Flight Test (Required Before Apply):** Calls `POST /api/v1/identity/test-connection` against the **unsaved candidate settings** (zero database writes). Verifies `AUTH_MODE` compatibility, SSRF-guarded OIDC discovery, live JWKS signing keys, server secret readiness, live Directory API group discovery, admin lockout safety, and an optional user/group access resolution preview. Critical failures block Apply; soft warnings (such as `JIT Claims Only` before `Groups Reader` is granted) require explicit acknowledgement.
 4. **Group Mappings, Policy & Candidate Dry-Run:** Map live discovered groups and run a candidate dry-run sync (`POST /api/v1/identity/sync?dryRun=true` with staged config and mappings) to inspect planned creates, updates, offboards, or cross-source unlinks before committing.
-5. **Review Diff & Apply:** Review changes, apply the source + staged mappings, and optionally run an initial live directory sync. Third-party citizen portals (`Partner Portals (ThaID)`) also include a pre-save **Test Connection** check (`POST /api/v1/identity/partners/test`) for live JWKS, PEM, or HMAC validation.
+5. **Review Diff & Apply:** Review changes, apply the source + staged mappings, and optionally run an initial live directory sync. Third-party citizen portals (**Partner Portals (ThaID)**) also include a pre-save **Test Connection** check (`POST /api/v1/identity/partners/test`) for live JWKS, PEM, or HMAC validation.
+
+When multiple identity sources are enabled, configure cross-source reconciliation via **Edit Multi-IdP Rules** (`PUT /api/v1/identity/policies`) and inspect linked accounts or pending conflicts under **Users & Multi-IdP Links**:
+
+- **Account Linking (`accountLinkingPolicy`):** `verified_email` (default — binds matching verified emails across IdPs to one canonical user and one budget cap) or `strict_per_source` (keeps each source isolated unless explicitly linked).
+- **Conflict Precedence (`multiIdpConflictPolicy`):** `source_priority` (default — lowest rank number / Primary IdP governs Team and Role), `highest_privilege` (keeps the higher RBAC role), or `manual_review` (retains current access and flags conflicts in **Users & Multi-IdP Links** for Org Admin approval).
+- **Cross-Source Offboarding (`crossSourceOffboardPolicy`):** `primary_authoritative` (default — removal from the Primary IdP offboards the user and revokes keys; removal from a secondary IdP only unlinks that secondary identity) or `all_sources_absent` (offboards only when absent from every enabled IdP).
 
 #### Step 2: Organization, Teams & Budgets
 
@@ -286,19 +292,19 @@ Endpoints: `POST /api/v1/onboarding/sync-idp-users`, `POST /api/v1/onboarding/us
 2. Choose your **Workstation Auth Mode**:
    - **Zero-Key-Exposure DPoP Broker (`agy-connect`):** Recommended for both enterprise SSO fleets without SCEP PKI and unmanaged BYOD / citizen laptops. Eliminates static keys on disk completely.
    - **Corporate mTLS Certificate:** Zero static API keys and zero login on managed enterprise laptops with corporate X.509 certificates; closes Phase 1 static keys (`allowPhase1StaticKeys: false`) automatically.
-   - **Phase 1 Static Keys (Testing / POC Only):** Keeps temporary personal keys open for quick 2–5 laptop pilot testing; close anytime in **Gateway → Guardrails & Settings → Workstation Auth & MDM**.
+   - **Phase 1 Static Keys (Testing / POC Only):** Keeps temporary personal keys open for quick 2–5 laptop pilot testing; close anytime in **Gateway → Guardrails & Settings → Workstation Access**.
 3. Pick `macOS`, `Linux`, or `Windows` to download a pre-filled `admin_settings.json` / MDM bundle or copy the 1-command workstation install script, complete the Bootstrap Admin handoff, and click **Complete Setup & Activate Platform**.
-4. Open **Gateway → Models**, click **Test Live** on `gemini-4-hydrogen`, and confirm a real Vertex AI response (`executionMode: "live_gateway"`) before rolling out to users.
+4. Open **Gateway → Models & Vault**, click **Test Live** on `gemini-4-hydrogen`, and confirm a real Vertex AI response (`executionMode: "live_gateway"`) before rolling out to users.
 
-### 4. Configuring Client Distribution Channels & Unified Settings (`Settings`)
+### 4. Configuring Client Distribution Channels & Guardrails (`Gateway → Guardrails & Settings`)
 
-Before opening the Developer Portal or connecting a Partner Portal, `org_admin` should review **Settings → Client Distribution** (persisted via `PUT /api/v1/ops/settings` and exposed to clients via `GET /api/v1/setup/manifest`). Unified **Settings** also houses guardrails, workstation auth & MDM, telemetry sources, and **Tenant Config Export / Import** (`GET /api/v1/ops/export-config`, `POST /api/v1/ops/import-config?dryRun=true`).
+Before opening **My Workspace** or connecting a Partner Portal, `org_admin` should review **Gateway → Guardrails & Settings → Distribution & MDM** (persisted via `PUT /api/v1/ops/settings` and exposed to clients via `GET /api/v1/setup/manifest`). **Guardrails & Settings** also houses **Guardrails & Models**, **Workstation Access**, **Telemetry & Alerts**, and **Tenant Config Export / Import** (`GET /api/v1/ops/export-config`, `POST /api/v1/ops/import-config?dryRun=true`).
 
-The Developer Portal (`?mode=portal`) uses a restrained, single-focus layout with an **English (`en`) / Thai (`th-TH`)** language switcher in the header so Thai citizen and enterprise users can enroll devices, check remaining quota, and request top-ups in their preferred language.
+**My Workspace** (`/?mode=portal`, or **My Workspace (Portal)** in the sidebar) uses a restrained, single-focus layout with an **English (`en`) / Thai (`th-TH`)** language switcher in the header so Thai citizen and enterprise users can enroll devices, check remaining quota, and request top-ups in their preferred language.
 
 | Setting (`PUT /api/v1/ops/settings`) | Default | Purpose |
 | :--- | :--- | :--- |
-| `primaryDistributionChannel` | `ide_extension` | Sets the default highlighted card in **My Workspace / Dev Portal** and `POST /api/v1/auth/partner/handoff` (`ide_extension`, `desktop_installer`, `browser_workspace`, or `pipe_to_shell`). |
+| `primaryDistributionChannel` | `ide_extension` | Sets the default highlighted card in **My Workspace** and `POST /api/v1/auth/partner/handoff` (`ide_extension`, `desktop_installer`, `browser_workspace`, or `pipe_to_shell`). |
 | `distIdeExtensionEnabled` | `true` | Shows the zero-terminal Antigravity / VS Code extension card (`antigravity://<publisher>/enroll?...`, Open VSX link, and `<SETUP_BASE>/extension.vsix` download). |
 | `distDesktopInstallerEnabled` | `true` | Shows signed native OS installers (`.pkg`, `.msi`, `.deb`, `.rpm`), `winget` / Homebrew commands, and the `agy-connect://enroll?...` deep link. |
 | `distMdmKitsEnabled` | `true` | Exposes Jamf Pro, Microsoft Intune, and Linux Ansible/systemd MDM bundle downloads for managed enterprise fleets. |
@@ -310,11 +316,11 @@ The Developer Portal (`?mode=portal`) uses a restrained, single-focus layout wit
 | `hostedCloudIdeUrl` | `null` | Required `https://` URL when `distBrowserWorkspaceEnabled` is `true`. |
 | `allowManagedVaultApiKeys` | `true` | Controls whether Org Admins can store external model keys in LiteLLM's `LITELLM_SALT_KEY` encrypted vault (`Gateway → Guardrails & Settings → Guardrails & Models`). Set `false` to enforce GCP Secret Manager references (`agy-ext-*`) only. |
 
-Use the **Artifact Availability** readout in **Gateway → Operations** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confirm which artifacts are baked into `/app/client-downloads` (`agy-connect.vsix`, 6 Go binaries, and Linux `.deb`/`.rpm` ship in every Control Plane container build; signed macOS `.pkg` and Windows `.msi` are produced by `.github/workflows/release-client.yml`).
+Use the **Artifact Availability** readout in **Gateway → Guardrails & Settings → Distribution & MDM** (or `curl -fsS "<SETUP_BASE>/manifest"`) to confirm which artifacts are baked into `/app/client-downloads` (`agy-connect.vsix`, 6 Go binaries, and Linux `.deb`/`.rpm` ship in every Control Plane container build; signed macOS `.pkg` and Windows `.msi` are produced by `.github/workflows/release-client.yml`).
 
-### 5. Enterprise Model Onboarding & External Provider Credentials (`Gateway → Models`)
+### 5. Enterprise Model Onboarding & External Provider Credentials (`Gateway → Models & Vault`)
 
-The four first-party Gemini 4 models ship active out of the box via `gateway/config.yaml`. Because the LiteLLM OSS Gateway runs with `general_settings.store_model_in_db: true`, Org Admins can onboard additional Vertex AI Model Garden partner models, private Vertex Dedicated Endpoints, or external provider API models directly from **Gateway → Models → + Onboard Model** with **zero Cloud Run redeploys**.
+The four first-party Gemini 4 models ship active out of the box via `gateway/config.yaml`. Because the LiteLLM OSS Gateway runs with `general_settings.store_model_in_db: true`, Org Admins can onboard additional Vertex AI Model Garden partner models, private Vertex Dedicated Endpoints, or external provider API models directly from **Gateway → Models & Vault → + Onboard Model** with **zero Cloud Run redeploys**.
 
 #### Choosing a model deployment backend
 
@@ -326,7 +332,7 @@ The four first-party Gemini 4 models ship active out of the box via `gateway/con
 
 #### Walking through the 5-step Model Onboarding Wizard
 
-Open **Gateway → Models**, review the **Executive Readiness** strip (catalog egress split, credential vault policy, and live router readiness from `GET /api/v1/models/onboarding-readiness`), and click **+ Onboard Model**:
+Open **Gateway → Models & Vault** (**Model Catalog**), review the **Executive Readiness** strip (catalog egress split, credential vault policy, and live router readiness from `GET /api/v1/models/onboarding-readiness`), and click **+ Onboard Model**:
 
 1. **Source & Boundary:** Choose Vertex AI Model Garden MaaS (supports live project discovery and curated presets via `GET /api/v1/models/discover-model-garden`), Vertex Dedicated Endpoint, or External Provider API Key.
 2. **Endpoint & Credential:** Set the alias (`modelId`), display name, upstream model ID or endpoint ID, wire protocol, and (for external models) select or register a credential under **Provider Credentials**. Raw API keys are never stored in Control Plane PostgreSQL or returned by any GET API.
@@ -363,7 +369,7 @@ For production deployments, keep external provider keys in GCP Secret Manager ra
    ]
    ```
    Also grant `roles/secretmanager.viewer` on the secret to `agy-control-plane-sa-<env>` if you want the Control Plane pre-flight check to verify secret metadata existence.
-3. Register `projects/my-gcp-project/secrets/agy-ext-openai-prod/versions/latest` under **Gateway → Models → Provider Credentials → + Add External Credential** (or inline during Wizard Step 2) and click **Test Connectivity**.
+3. Register `projects/my-gcp-project/secrets/agy-ext-openai-prod/versions/latest` under **Gateway → Models & Vault → Provider Credentials → + Add External Credential** (or inline during Wizard Step 2) and click **Test Connectivity**.
 4. *(Recommended for hardened environments)* Turn **Allow Managed Encrypted Vault for External Model API Keys** **OFF** (`allowManagedVaultApiKeys: false`) in **Gateway → Guardrails & Settings → Guardrails & Models** to enforce strict `agy-ext-*` Secret Manager references only.
 
 > **Critical Warning — Never rotate `LITELLM_SALT_KEY` (`agy-litellm-salt-key-<env>`) after DB-backed models exist.**
@@ -403,7 +409,7 @@ flowchart LR
 - **IDE extensions:** VS Code, Visual Studio, or JetBrains / Zed (ACP `>= 1.3.0`).
 - **Gateway / Portal URLs:** Provided by your platform team (or Partner Portal).
 
-Antigravity Web does not support Enterprise Gateway mode. If a hybrid team requires Antigravity Web or direct WIF access without a proxy, export a **Direct GCP PAYG / WIF** MDM profile (`GET /api/v1/ops/mdm-bundle/:os?mode=direct_paygo`) from **Gateway → Guardrails & Settings → Workstation Auth & MDM** to lock `licenseType: "paygo"` and your `wifProvider` cleanly.
+Antigravity Web does not support Enterprise Gateway mode. If a hybrid team requires Antigravity Web or direct WIF access without a proxy, export a **Direct GCP PAYG / WIF** MDM profile (`GET /api/v1/ops/mdm-bundle/:os?mode=direct_paygo`) from **Gateway → Guardrails & Settings → Distribution & MDM** to lock `licenseType: "paygo"` and your `wifProvider` cleanly.
 
 ---
 
@@ -415,7 +421,7 @@ Choose **Manual Self-Serve** for unmanaged/BYOD laptops, citizen cohorts, and ra
 | :--- | :--- | :--- | :--- | :--- |
 | **Target fleet** | Unmanaged BYOD, G2C citizen laptops, fast self-serve onboarding | Managed corporate laptops using Entra ID / Okta / Google Workspace SSO without PKI | Managed corporate fleets with existing ADCS / SCEP / Smallstep / Vault X.509 certs | 2–5 laptop Day-0 evaluation before closing Phase 1 |
 | **Admin / `sudo` required?** | **No** (IDE extension or per-user `.msi` / user Keychain; macOS `.pkg` and Linux `.deb`/`.rpm` use standard OS installer prompt) | **Yes — IT pushes via MDM** (`root` / `SYSTEM`); user login is non-admin | **Yes — IT pushes via MDM** (`root` / `SYSTEM`); zero user steps | **No** (optional `sudo` only for `--mode mdm`) |
-| **What IT / Platform Admin owns** | Deploy Control Plane + Gateway, configure IdP or Partner Federation, select channels in **Gateway → Operations**, enforce budgets/cohorts, revoke lost devices (`<1s` Redis) | Build/upload Jamf `.pkg`, Intune `.intunewin`, or run Ansible playbook (`admin_settings.json` + `/usr/local/bin/agy-connect` + auto-start service) | Enable `enable_gateway_mtls = true` with Root CA PEM, push SCEP cert profile (+ Windows PEM bridge) + `admin_settings.json`, close Phase 1 | Enable `allowPhase1StaticKeys`, share Portal URL, close Phase 1 before GA |
+| **What IT / Platform Admin owns** | Deploy Control Plane + Gateway, configure IdP or Partner Federation, select channels in **Gateway → Guardrails & Settings → Distribution & MDM**, enforce budgets/cohorts, revoke lost devices (`<1s` Redis) | Build/upload Jamf `.pkg`, Intune `.intunewin`, or run Ansible playbook (`admin_settings.json` + `/usr/local/bin/agy-connect` + auto-start service) | Enable `enable_gateway_mtls = true` with Root CA PEM, push SCEP cert profile (+ Windows PEM bridge) + `admin_settings.json`, close Phase 1 | Enable `allowPhase1StaticKeys`, share Portal URL, close Phase 1 before GA |
 | **What Developer / Citizen runs** | **Zero terminal:** install IDE extension (`gov-agy.agy-connect`) or signed OS installer (`.pkg`/`.msi`/`.deb`/`.rpm`), click 1-click deep link, confirm broker host | One-time non-admin `agy-connect login --gateway-url <URL>` (or Jamf Self Service button) | **Nothing** — open Antigravity App / `agy` / VS Code and start coding | Mint `sk-...` key in Portal, run `setup_laptop_* --api-key` |
 | **Static API keys on disk?** | **Zero** (P-256 key + rotating refresh token in VS Code `SecretStorage` / OS Keychain; 15m `agy_bt_` in RAM only) | **Zero** | **Zero** (mTLS cert + non-secret sentinel `"mtls-workstation-managed"`) | Yes (expiring `sk-...` in `0600` user config) |
 | **OTLP telemetry auth** | Automatic via `http://127.0.0.1:8787/agy-otel` (IDE extension & `agy-connect` share default port `8787`) | Automatic via `http://127.0.0.1:8787/agy-otel` | Direct `<GATEWAY_URL>/agy-otel` with mTLS client cert | Direct `<GATEWAY_URL>/agy-otel` with `sk-...` |
@@ -452,7 +458,7 @@ Best for citizens and developers working inside Antigravity IDE or VS Code: zero
 
 1. **Install the extension:** Search for **Antigravity Zero-Key Connect** (`gov-agy.agy-connect`) on Open VSX inside your IDE's Extensions panel, or download `<SETUP_BASE>/extension.vsix` and select **Extensions → `...` → Install from VSIX...**.
 2. **Connect in 1 click (Portal Deep Link):**
-   - Sign in to **My Workspace / Dev Portal** (which calls `POST /api/v1/broker/self-bootstrap`) or your ThaID Partner Portal (`POST /api/v1/auth/partner/handoff`), and click **Open in Antigravity IDE**.
+   - Sign in to **My Workspace** (which calls `POST /api/v1/broker/self-bootstrap`) or your ThaID Partner Portal (`POST /api/v1/auth/partner/handoff`), and click **Open in Antigravity IDE**.
    - The browser opens:
      ```text
      antigravity://gov-agy.agy-connect/enroll?code=<boot_...>&broker=<https://...>&gateway=<https://...>&controlPlane=<https://...>
@@ -477,7 +483,7 @@ Best for users who need `agy` CLI, Antigravity Desktop App, or multiple IDEs wit
      ```
    - **Linux (Debian/Ubuntu & Fedora/RHEL):** Download `<SETUP_BASE>/package/linux-deb` (`linux-arm64-deb`) or `linux-rpm` (`linux-arm64-rpm`) and open with Software Center (or install via `sudo apt install ./agy-connect-linux-amd64.deb` / `sudo dnf install ./agy-connect-linux-amd64.rpm`). Installs `/usr/bin/agy-connect` and registers `agy-connect://` via `/usr/share/applications/agy-connect-url-handler.desktop`.
 2. **Connect in 1 click (`agy-connect://` deep link):**
-   - Click **Connect Desktop App** in Dev Portal or the ThaID Partner Portal. The browser invokes:
+   - Click **Connect Desktop App** in **My Workspace** or the ThaID Partner Portal. The browser invokes:
      ```text
      agy-connect://enroll?code=<boot_...>&broker=<https://...>&gateway=<https://...>&controlPlane=<https://...>
      ```
@@ -489,7 +495,7 @@ Best for users who need `agy` CLI, Antigravity Desktop App, or multiple IDEs wit
 
 #### 2C. Opt-In CLI & Pipe-to-Shell Installers (Technical Pilots Only)
 
-Hosted pipe-to-shell routes (`install.sh`, `install.ps1`, `uninstall.sh`, `uninstall.ps1`) are **disabled by default** (`HTTP 403 PIPE_TO_SHELL_DISABLED`). Only enable `allowPipeToShellInstallers` in **Gateway → Operations → Client Distribution Channels** for internal technical pilots where engineers expect terminal scripts:
+Hosted pipe-to-shell routes (`install.sh`, `install.ps1`, `uninstall.sh`, `uninstall.ps1`) are **disabled by default** (`HTTP 403 PIPE_TO_SHELL_DISABLED`). Only enable `allowPipeToShellInstallers` in **Gateway → Guardrails & Settings → Distribution & MDM** for internal technical pilots where engineers expect terminal scripts:
 
 ```bash
 # macOS / Linux (requires allowPipeToShellInstallers = true):
@@ -656,7 +662,7 @@ Restart Antigravity App or your IDE after reverting to resume your prior configu
 
 ### 5. Turnkey Enterprise MDM Kits (Jamf Pro, Microsoft Intune, Linux)
 
-Endpoint teams can either download dynamically generated, BU/Team-scoped MDM bundles directly from the Control Plane API (`GET /api/v1/ops/mdm-bundle/:os?mode=broker|mtls|direct_paygo[&buId=...&teamId=...]`, where `:os` is `macos`, `windows`, or `linux`) or use the checked-in fleet kits under `client/mdm/`.
+Endpoint teams can either download dynamically generated, BU/Team-scoped MDM bundles from **Gateway → Guardrails & Settings → Distribution & MDM** (`GET /api/v1/ops/mdm-bundle/:os?mode=broker|mtls|direct_paygo[&buId=...&teamId=...]`, where `:os` is `macos`, `windows`, or `linux`) or use the checked-in fleet kits under `client/mdm/`.
 
 Every MDM kit writes system-level `admin_settings.json` with strict OS permissions (`0644` owned by `root` on Unix; `SYSTEM:F`, `Administrators:F`, `Users:R` on Windows), locks `authControls.disableConsumerLogin: true`, and **never** embeds personal API keys.
 
@@ -670,7 +676,7 @@ Files: `build_macos_pkg.sh` (Bash 3.2 portable), `com.antigravity.connect.plist`
    bash client/mdm/jamf/build_macos_pkg.sh \
      --gateway-url "https://agy-gateway.company.com" \
      --mode broker \
-     --version "1.0.0" \
+     --version "1.1.0" \
      --sign "Developer ID Installer: Example Corp (TEAMID1234)"
 
    # Corporate mTLS mode (pairs with Jamf SCEP/ADCS client cert profile):
@@ -678,7 +684,7 @@ Files: `build_macos_pkg.sh` (Bash 3.2 portable), `com.antigravity.connect.plist`
      --gateway-url "https://agy-gateway.company.com" \
      --mode mtls \
      --ca-cert ./certs/corp-root-ca.pem \
-     --version "1.0.0" \
+     --version "1.1.0" \
      --sign "Developer ID Installer: Example Corp (TEAMID1234)"
    ```
    Pass `--binary ./dist/agy-connect-darwin-universal` on air-gapped build hosts.
@@ -698,7 +704,7 @@ Files: `install_antigravity_intune.ps1`, `detect_antigravity_intune.ps1`, `expor
    - **Install behavior:** `System`
    - **Install command:**
      ```text
-     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Mode broker -GatewayUrl "https://agy-gateway.company.com" -Version "1.0.0"
+     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Mode broker -GatewayUrl "https://agy-gateway.company.com" -Version "1.1.0"
      ```
      (Installs `%ProgramFiles%\Antigravity\agy-connect.exe`, writes `%ProgramData%\Antigravity\admin_settings.json` with strict NTFS ACLs, and registers the `AntigravityConnect` logon Scheduled Task.)
    - **Uninstall command:** `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install_antigravity_intune.ps1 -Uninstall`
@@ -707,7 +713,7 @@ Files: `install_antigravity_intune.ps1`, `detect_antigravity_intune.ps1`, `expor
 3. **Option 2 — Corporate mTLS Mode + Windows SCEP PEM Bridge (`export_windows_scep_cert.ps1`):**
    Antigravity's TLS stack expects PEM files (`client.pem` / `client.key`), whereas Intune SCEP delivers certificates into the Windows Certificate Store (`Cert:\CurrentUser\My`). `export_windows_scep_cert.ps1` bridges this gap with **pure .NET (zero OpenSSL)**:
    - Configure your Intune **SCEP Certificate Profile** with **Certificate type** `User`, **SAN (Email address)** `{{EmailAddress}}`, **EKU** `Client Authentication (1.3.6.1.5.5.7.3.2)`, and **Software KSP** with **Key exportable** enabled (required so CNG permits PKCS#8 export).
-   - Deploy `install_antigravity_intune.ps1 -Mode mtls -GatewayUrl "https://agy-gateway.company.com" -Version "1.0.0"` in `System` context.
+   - Deploy `install_antigravity_intune.ps1 -Mode mtls -GatewayUrl "https://agy-gateway.company.com" -Version "1.1.0"` in `System` context.
    - Schedule `export_windows_scep_cert.ps1 -StoreLocation CurrentUser -SanEmailDomain "company.com"` as a daily Intune **Proactive Remediation** in the **logged-on user** context. It selects the newest valid non-expired Client Auth certificate with a matching email SAN, compares its SHA-256 thumbprint against any existing `%ProgramData%\Antigravity\certs\client.pem` (no-op unless renewed), exports `client.pem` (`SYSTEM:F`, `Administrators:F`, `Users:R`) and PKCS#8 `client.key` (`SYSTEM:F`, `Administrators:F`, `<logged-on-user>:R`), and logs to `%ProgramData%\Antigravity\logs\intune-install.log`.
 
 #### C. Linux — systemd + Ansible Fleet Kit (`client/mdm/linux/`)
@@ -766,15 +772,15 @@ To run mTLS workstation certificates instead of (or alongside) the `agy-connect`
      -GatewayUrl "https://agy-gateway.company.com" `
      -ClientCertPath .\client.pem -ClientKeyPath .\client.key
    ```
-4. **Close Phase 1 for production:** Open **Gateway → Guardrails & Settings → Workstation Auth & MDM** and click **Close Phase 1 & Revoke Keys**.
+4. **Close Phase 1 for production:** Open **Gateway → Guardrails & Settings → Workstation Access** and click **Close Phase 1 & Revoke Keys**.
 
 ---
 
 ### 7. Phase 1 Static Keys (Testing / POC Only)
 
-For quick 15-minute evaluation before rolling out `agy-connect` or mTLS, leave **Allow Phase 1 Static Virtual Keys (Testing / POC Only)** turned ON in **Gateway → Guardrails & Settings → Workstation Auth & MDM**.
+For quick 15-minute evaluation before rolling out `agy-connect` or mTLS, leave **Allow Phase 1 Static Virtual Keys (Testing / POC Only)** turned ON in **Gateway → Guardrails & Settings → Workstation Access**.
 
-1. Sign in to the **Developer Portal** (`?mode=portal`), enter a **Workstation / Key Alias**, choose an expiry (`7`, `14`, `30`, `60`, or `90` days), and click **Generate Key** (`POST /api/v1/portal/keys/issue`). Copy the `sk-...` key immediately.
+1. Sign in to **My Workspace** (`/?mode=portal`), enter a **Workstation / Key Alias**, choose an expiry (`7`, `14`, `30`, `60`, or `90` days), and click **Generate Key** (`POST /api/v1/portal/keys/issue`). Copy the `sk-...` key immediately.
 2. Run the unified setup script (zero `sudo` / Admin; automatically backs up existing `config.json`):
    ```bash
    # macOS / Linux:
@@ -789,7 +795,7 @@ For quick 15-minute evaluation before rolling out `agy-connect` or mTLS, leave *
      -GatewayUrl "https://agy-litellm-gateway-pilot-123456789012.us-central1.run.app" `
      -ApiKey "<PASTE_YOUR_VIRTUAL_KEY>"
    ```
-   Alternatively, click **Download User `config.json`** in **Dev Portal** and save it to `~/.gemini/config/config.json` (`chmod 600`) or `%USERPROFILE%\.gemini\config\config.json`.
+   Alternatively, click **Download User `config.json`** in **My Workspace** and save it to `~/.gemini/config/config.json` (`chmod 600`) or `%USERPROFILE%\.gemini\config\config.json`.
 3. Verify connectivity:
    ```bash
    agy models

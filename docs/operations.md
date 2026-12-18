@@ -7,14 +7,14 @@ Operational procedures for Platform Ops, FinOps, and SecOps teams running Antigr
 Governance operates across two complementary axes so you do not have to choose between financial spend caps and real-time burst protection:
 
 - **Financial spend caps (Redis Lua atomic engine):** Enforces micro-USD monthly caps across `org`, `bu`, `team`, and `user`, plus a personal **Daily Loop Cap** (`user_daily`) on `user` policies to halt runaway coding loops. Supports progressive thresholds (`70%` / `85%` alerts, `90%` auto-downgrade to `gemini-4-hydrogen`, `100%` fail-closed HTTP 429).
-- **Per-scope model allowlists (`allowedModelIds`):** Optional compliance allowlists on `org`, `bu`, `team`, and `user` policies sync to Redis (`allowed_models_json`) and enforce **strict intersection** (`Org ∩ BU ∩ Team ∩ User` — child scopes can only narrow parent allowlists). Disallowed requests fail closed at the Gateway with HTTP `403` (`MODEL_NOT_ALLOWED_FOR_SCOPE`), 90% auto-downgrade respects the effective intersection, and **Gateway → Guardrails & Settings → Workstation Auth & MDM** exports BU- or Team-scoped MDM bundles (`GET /api/v1/ops/mdm-bundle/:os?mode=broker|mtls&buId=...&teamId=...`) matching the same allowlist.
+- **Per-scope model allowlists (`allowedModelIds`):** Optional compliance allowlists on `org`, `bu`, `team`, and `user` policies sync to Redis (`allowed_models_json`) and enforce **strict intersection** (`Org ∩ BU ∩ Team ∩ User` — child scopes can only narrow parent allowlists). Disallowed requests fail closed at the Gateway with HTTP `403` (`MODEL_NOT_ALLOWED_FOR_SCOPE`), 90% auto-downgrade respects the effective intersection, and **Gateway → Guardrails & Settings → Distribution & MDM** exports BU- or Team-scoped MDM bundles (`GET /api/v1/ops/mdm-bundle/:os?mode=broker|mtls&buId=...&teamId=...`) matching the same allowlist.
 - **Throughput & burst guardrails (LiteLLM OSS native & DPoP/mTLS Redis limits):** Optional `tpmLimit` (tokens/min), `rpmLimit` (requests/min), and `maxParallelRequests` on `team` and `user` policies sync directly into LiteLLM OSS native Teams (`/team/new`, `/team/update`), Virtual Keys (`/key/generate`, `/key/update`), and Redis user identity records (`agy:user_id:<id>` / `agy:user_email:<email>` for DPoP and mTLS callers).
 
 All policy rules persist in PostgreSQL (`agy_control_plane.budget_policies`), push immediately to Memorystore Redis (`agy:policy:*`), and synchronize team/key limits to LiteLLM OSS.
 
 ### Updating policies and hierarchy
 
-Open **Budgets → Structure** (for Org, Business Unit, and Team/Cohort caps) or **Budgets → People** (for individual engineers/citizens) in the Admin Console to inspect live spend (reconciled across PostgreSQL, BigQuery `ag_finops`, and Redis spend plus inflight reservations) and edit any scope (`org`, `bu`, `team`, or `user`). Use the 1-click Governance Presets (`Enterprise Strict`, `Early Downgrade`, `Alerts + Hard Cap`), **Bulk Apply Cap** for team- or BU-wide updates, or optional TPM/RPM/Concurrency limits on `team` and `user` scopes. Setting a scope cap to `$0` enforces an immediate hard-stop freeze; enable **Uncapped** when a level should inherit parent caps without imposing its own ceiling.
+Open **Budgets → Org & BU Structure** (for Org, Business Unit, and Team/Cohort caps) or **Budgets → People Directory** (for individual engineers/citizens) in the Admin Console to inspect live spend (reconciled across PostgreSQL, BigQuery `ag_finops`, and Redis spend plus inflight reservations) and edit any scope (`org`, `bu`, `team`, or `user`). Use the 1-click Governance Presets (`Enterprise Strict`, `Early Downgrade`, `Alerts + Hard Cap`), **Bulk Apply Cap** for team- or BU-wide updates, or optional TPM/RPM/Concurrency limits on `team` and `user` scopes. Setting a scope cap to `$0` enforces an immediate hard-stop freeze; enable **Uncapped** when a level should inherit parent caps without imposing its own ceiling.
 
 For scripted updates, call the Control Plane API (replace `-H "Authorization: Bearer <TOKEN>"` with `-b cookies.txt` when using `oidc_sso` or `local_pilot` session cookies):
 
@@ -39,7 +39,7 @@ curl -X PUT "${CONTROL_PLANE_URL}/api/v1/budgets/user/<USER_UUID>" \
 ### FinOps Token & Cost Analytics and 3-Source PAYG Telemetry
 
 Open **Dashboard** in the Ops Console to inspect consolidated ROI, adoption, spend, budget pacing, and Org → BU → Team → Engineer drill-downs via `GET /api/v1/analytics/usage` across any scope, rolling timeframe (`7d`, `14d`, `30d`, `mtd`, `last_month`), or historical billing month (`YYYY-MM`). Telemetry is focused strictly on **Google Antigravity** running on **Consumption Pay-As-You-Go (Vertex AI PAYG)** (zero Gemini Enterprise seat-licensed native models):
-- **ROI & Fixed-Seat Benchmark:** Compares actual PAYG spend against both automatic optimization savings (Prompt Cache + 90% Auto-Downgrade) and a configurable Fixed-Seat Benchmark (`seatBenchmarkUsdPerUser` in **Gateway → Guardrails & Settings → Guardrails & ROI**, default `$30/user/mo`, set `$0` to disable).
+- **ROI & Fixed-Seat Benchmark:** Compares actual PAYG spend against both automatic optimization savings (Prompt Cache + 90% Auto-Downgrade) and a configurable Fixed-Seat Benchmark (`seatBenchmarkUsdPerUser` in **Gateway → Guardrails & Settings → Guardrails & Models**, default `$30/user/mo`, set `$0` to disable).
 - **Quiet Source Health Popover:** Click **Unified PAYG** in the top filter bar to inspect live Gateway Logs, LiteLLM Cross-Check drift, Direct Vertex PAYG, and Cloud Billing status or isolate a single source during FinOps troubleshooting.
 
 - **Three unified real telemetry sources (zero double-counting):**
@@ -51,7 +51,7 @@ Open **Dashboard** in the Ops Console to inspect consolidated ROI, adoption, spe
 - **Forecasting, anomaly detection & chargeback CSV:** Projects End-of-Month (EOM) burn rate and estimated 90% downgrade / 100% hard-stop dates, flags days exceeding `2x` the rolling 7-day daily average, and exports a formula-safe CSV ledger for finance allocation.
 - **Configuring Source 3 in Day-2 Ops:** Open **Gateway → Guardrails & Settings → Telemetry & Alerts** to paste your `BQ_AGY_VERTEX_DIRECT_TABLE` or `BQ_AGY_VERTEX_AUDIT_TABLE` table FQN, copy the ready-to-run `gcloud logging sinks create` command, and click **Test** (`POST /api/v1/ops/test-telemetry-source`) to verify live BigQuery read access.
 
-Role isolation applies identically across all three telemetry sources: `developer` accounts can query only their own `user` scope (also displayed inline on **Dev Portal**), `team_manager` accounts can query their own `team` and its members, and `finops_viewer`, `bu_admin`, and `org_admin` have organization-wide visibility.
+Role isolation applies identically across all three telemetry sources: `developer` accounts can query only their own `user` scope (also displayed inline in **My Workspace**), `team_manager` accounts can query their own `team` and its members, and `finops_viewer`, `bu_admin`, and `org_admin` have organization-wide visibility.
 
 Hierarchy CRUD routes (`org_admin` or `bu_admin`; budget updates require `team_manager` or higher):
 
@@ -61,7 +61,7 @@ Hierarchy CRUD routes (`org_admin` or `bu_admin`; budget updates require `team_m
 
 ### Top-up approvals and emergency overrides
 
-When a scope reaches 100%, the Gateway returns HTTP 429 with a direct link to `<CONTROL_PLANE_URL>/?mode=portal&action=topup` (which opens the Developer Portal Request Top-Up drawer directly).
+When a scope reaches 100%, the Gateway returns HTTP 429 with a direct link to `<CONTROL_PLANE_URL>/?mode=portal&action=topup` (which opens the **My Workspace** Request Top-Up drawer directly).
 
 - **Approve or reject requests:** Open **Budgets → Approvals** (or `GET /api/v1/topups?status=pending`) and decide via UI or API:
   ```bash
@@ -81,7 +81,7 @@ When a scope reaches 100%, the Gateway returns HTTP 429 with a direct link to `<
 
 ### Alert webhooks, FinOps operating cadence, and Pub/Sub DLQ
 
-Configure Slack webhooks, Microsoft Teams webhooks (with live **Send Test** verification via `POST /api/v1/ops/test-webhook`), default new-user caps, fixed-seat ROI benchmark, FinOps efficiency thresholds (`cacheTargetPct`, `runawayHourlyUsdThreshold`, `runawayHourlyReqThreshold`), org-wide budget reset timezone, client distribution channels, and Tenant Config Export/Import in unified **Settings** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts individually (`POST /api/v1/logs/alerts/:alertId/ack`) or in bulk (`POST /api/v1/logs/alerts/ack-all`). The Developer **Portal** supports both **English (`en`)** and **Thai (`th-TH`)** via the header language switcher.
+Configure Slack webhooks, Microsoft Teams webhooks (with live **Send Test** verification via `POST /api/v1/ops/test-webhook`), default new-user caps, fixed-seat ROI benchmark, FinOps efficiency thresholds (`cacheTargetPct`, `runawayHourlyUsdThreshold`, `runawayHourlyReqThreshold`), org-wide budget reset timezone, client distribution channels, and Tenant Config Export/Import in **Gateway → Guardrails & Settings** (`PUT /api/v1/ops/settings`). Acknowledge ledger alerts individually (`POST /api/v1/logs/alerts/:alertId/ack`) or in bulk (`POST /api/v1/logs/alerts/ack-all`). **My Workspace** (`/?mode=portal` or sidebar **My Workspace (Portal)**) supports both **English (`en`)** and **Thai (`th-TH`)** via the header language switcher.
 
 Recommended FinOps operating cadence inside **Dashboard**:
 
@@ -103,7 +103,7 @@ gcloud pubsub subscriptions pull "agy-budget-alerts-sub-<ENV>" \
 
 ### Canonical model catalog (December 2026 USD per 1M tokens)
 
-Four first-party Gemini 4 models ship enabled by default in `gateway/config.yaml` so baseline 1P routing is always available on cold start. Seven third-party Model Garden partner models ship pre-priced and disabled until enabled in Vertex AI Model Garden and onboarded or synced dynamically via **Gateway → Models** (`store_model_in_db: true`, zero Cloud Run redeploy). Both `packages/shared/src/pricing.ts` and `gateway/callbacks.py` use this table.
+Four first-party Gemini 4 models ship enabled by default in `gateway/config.yaml` so baseline 1P routing is always available on cold start. Seven third-party Model Garden partner models ship pre-priced and disabled until enabled in Vertex AI Model Garden and onboarded or synced dynamically via **Gateway → Models & Vault** (`store_model_in_db: true`, zero Cloud Run redeploy). Both `packages/shared/src/pricing.ts` and `gateway/callbacks.py` use this table.
 
 | Model ID | Provider | Tier | Input / 1M | Output & Thinking / 1M | Cached / 1M | Long Context | 90% Downgrade Target |
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
@@ -132,11 +132,11 @@ Four first-party Gemini 4 models ship enabled by default in `gateway/config.yaml
   - **Pilot (`lifecycleStatus: "pilot"`):** Automatically adds the model to selected pilot teams' `allowedModelIds` allowlists (synced to Redis) so only those teams can invoke it while FinOps verifies latency and token burn.
   - **Promote to GA (`POST /api/v1/models/:modelId/promote`):** Moves a `pilot` model (or a pre-flight verified `draft` model) to org-wide `active` status, registers its LiteLLM DB route if absent, clears pilot team scoping, and syncs Redis `agy:model:<modelId>`.
   - **Deprecation:** Use **Edit** (`PATCH /api/v1/models/:modelId`) to adjust USD/1M pricing, 90% auto-downgrade targets, or mark a model `deprecated` with a `deprecationNotice` and `replacementModelId`.
-- **Live Drift Detection & 1-Click Route Sync:** `GET /api/v1/models` reconciles Control Plane catalog records against live LiteLLM `/model/info` and `/v1/models`. If an enabled or DB-managed model is missing in LiteLLM (for example after a database restore), the **Gateway → Models** status strip surfaces **`DRIFT DETECTED`** and marks affected rows **`DRIFT — SYNC`**. Click **Sync Route** (or call `POST /api/v1/models/:modelId/sync-gateway`) to re-register the route live without redeploying Cloud Run.
+- **Live Drift Detection & 1-Click Route Sync:** `GET /api/v1/models` reconciles Control Plane catalog records against live LiteLLM `/model/info` and `/v1/models`. If an enabled or DB-managed model is missing in LiteLLM (for example after a database restore), the **Gateway → Models & Vault** status strip surfaces **`DRIFT DETECTED`** and marks affected rows **`DRIFT — SYNC`**. Click **Sync Route** (or call `POST /api/v1/models/:modelId/sync-gateway`) to re-register the route live without redeploying Cloud Run.
 
 ### External Provider Credential Vaulting and Zero-Downtime Rotation
 
-Raw external provider API keys are **never** stored in Control Plane PostgreSQL, returned by any `GET` endpoint, written to admin audit logs, or included in `/api/v1/ops/export-config` snapshots. Manage all external credentials under **Gateway → Models → Provider Credentials** (`/api/v1/model-credentials`, restricted to `org_admin`).
+Raw external provider API keys are **never** stored in Control Plane PostgreSQL, returned by any `GET` endpoint, written to admin audit logs, or included in `/api/v1/ops/export-config` snapshots. Manage all external credentials under **Gateway → Models & Vault → Provider Credentials** (`/api/v1/model-credentials`, restricted to `org_admin`).
 
 | Storage Mode | How keys are resolved at runtime | Security & Governance Posture |
 | :--- | :--- | :--- |
@@ -166,7 +166,7 @@ Both storage modes enforce **live test-before-rotate** so a mistyped replacement
      }'
    ```
    When referencing `/versions/latest`, `gateway/callbacks.py` picks up the new Secret Manager version automatically within its 300-second in-process cache TTL (or immediately if rotating to an explicit new version number such as `/versions/2`). Disable the superseded Secret Manager version after verifying live traffic.
-2. **LiteLLM Encrypted Vault mode:** Open **Gateway → Models → Provider Credentials**, click **Rotate Key** on the credential row, paste the replacement key, click **Test New Key**, and confirm **Rotate**. The Control Plane verifies the replacement key live against the upstream provider first, then atomically updates every bound LiteLLM DB model route via `/model/update` with zero Gateway restart.
+2. **LiteLLM Encrypted Vault mode:** Open **Gateway → Models & Vault → Provider Credentials**, click **Rotate Key** on the credential row, paste the replacement key, click **Test New Key**, and confirm **Rotate**. The Control Plane verifies the replacement key live against the upstream provider first, then atomically updates every bound LiteLLM DB model route via `/model/update` with zero Gateway restart.
 
 > **CRITICAL WARNING — NEVER rotate `LITELLM_SALT_KEY` (`agy-litellm-salt-key-<env>`) once DB-backed models exist!**
 > LiteLLM OSS encrypts DB-stored credentials and model parameters in its PostgreSQL database (`store_model_in_db: true`) using `LITELLM_SALT_KEY`. Changing or rotating `agy-litellm-salt-key-<env>` after any DB-backed model has been registered **permanently breaks decryption** for all existing DB-backed models and causes Gateway startup or inference failures across every dynamically onboarded route.
@@ -176,9 +176,9 @@ Both storage modes enforce **live test-before-rotate** so a mistyped replacement
 
 ### Live Redis propagation and Live LLM Console
 
-Editing prices, long-context rules, enablement flags, deprecation notices, or downgrade targets in **Gateway → Models** (`POST/PATCH/DELETE /api/v1/models`) writes directly to Redis `agy:model:<model_id>`. Running Gateway workers refresh model hashes and `agy:ops:settings` every 15 seconds, so price, lifecycle, and guardrail changes apply without redeploying Cloud Run.
+Editing prices, long-context rules, enablement flags, deprecation notices, or downgrade targets in **Gateway → Models & Vault** (`POST/PATCH/DELETE /api/v1/models`) writes directly to Redis `agy:model:<model_id>`. Running Gateway workers refresh model hashes and `agy:ops:settings` every 15 seconds, so price, lifecycle, and guardrail changes apply without redeploying Cloud Run.
 
-To test any enabled model (Vertex AI GenAI, Anthropic, or OpenAI-compatible) without installing `agy`, click **Test Live** in **Gateway → Models** to open the **Live Model Probe**, or call the API:
+To test any enabled model (Vertex AI GenAI, Anthropic, or OpenAI-compatible) without installing `agy`, click **Test Live** in **Gateway → Models & Vault** to open the **Live Model Probe** (or use **Gateway → Test Console**), or call the API:
 
 ```bash
 curl -X POST "${CONTROL_PLANE_URL}/api/v1/models/gemini-4-hydrogen/test" \
@@ -191,7 +191,7 @@ On Cloud Run, this mints a 5-minute key, sends the prompt through the live Gatew
 
 ### BigQuery Cloud Billing reconciliation and optional SQL views
 
-Set `BQ_BILLING_EXPORT_TABLE` in `environments/<env>/deploy.env` (or update it in **Ops & Guardrails** or Onboarding Step 2) to reconcile daily Vertex AI net Cloud Billing spend inside `GET /api/v1/overview`. Validate access with `POST /api/v1/onboarding/test-billing` (grant `roles/bigquery.dataViewer` on cross-project billing datasets to `agy-control-plane-sa-<env>`).
+Set `BQ_BILLING_EXPORT_TABLE` in `environments/<env>/deploy.env` (or update it in **Gateway → Guardrails & Settings → Telemetry & Alerts** or Onboarding Step 2) to reconcile daily Vertex AI net Cloud Billing spend inside `GET /api/v1/overview`. Validate access with `POST /api/v1/onboarding/test-billing` (grant `roles/bigquery.dataViewer` on cross-project billing datasets to `agy-control-plane-sa-<env>`).
 
 To create Looker Studio or SQL views (`v_finops_hierarchy_monthly` and `v_reconciliation_daily`), apply `db/bigquery_views.sql`:
 
@@ -268,7 +268,7 @@ gcloud logging read \
 
 #### Closing Phase 1 static keys for production cutover
 
-Once `agy-connect` DPoP broker or corporate mTLS workstation certificates are deployed, close Phase 1 ("Testing / POC Only") in **Gateway → Guardrails & Settings → Workstation Auth & MDM** by toggling **Allow Phase 1 Static Virtual Keys** OFF and clicking **Close Phase 1 & Revoke Keys**, or call the API directly:
+Once `agy-connect` DPoP broker or corporate mTLS workstation certificates are deployed, close Phase 1 ("Testing / POC Only") in **Gateway → Guardrails & Settings → Workstation Access** by toggling **Allow Phase 1 Static Virtual Keys** OFF and clicking **Close Phase 1 & Revoke Keys**, or call the API directly:
 
 ```bash
 curl -X POST "${CONTROL_PLANE_URL}/api/v1/ops/revoke-phase1-keys" \
@@ -277,7 +277,7 @@ curl -X POST "${CONTROL_PLANE_URL}/api/v1/ops/revoke-phase1-keys" \
   -d '{"disablePhase1":true,"reason":"production_zero_key_cutover"}'
 ```
 
-This sets `allow_phase1_static_keys = false` in PostgreSQL and Redis `agy:ops:settings` (blocking new Portal key minting with HTTP 403 `PHASE1_STATIC_KEYS_DISABLED` and immediately blocking live `phase1_portal` traffic at the Gateway), and deletes all active `phase1_portal` keys in LiteLLM while leaving `citizen_dpop`, `mtls_cert`, `phase2_broker`, and Admin model probes untouched.
+This sets `allow_phase1_static_keys = false` in PostgreSQL and Redis `agy:ops:settings` (blocking new **My Workspace** key minting with HTTP 403 `PHASE1_STATIC_KEYS_DISABLED` and immediately blocking live `phase1_portal` traffic at the Gateway), and deletes all active `phase1_portal` keys in LiteLLM while leaving `citizen_dpop`, `mtls_cert`, `phase2_broker`, and Admin model probes untouched.
 
 #### Instant user offboarding (keys, DPoP devices, & mTLS workstations)
 
@@ -320,7 +320,7 @@ gcloud run services update "agy-control-plane-<ENV>" \
 
 ### Tenant Config Export & Import (Promoting Configs Across Environments)
 
-`org_admin` can export a sanitized JSON snapshot of organizations, business units, teams, org/BU/team budget policies, model catalog pricing, guardrail settings, IdP configuration, group mappings, and partner configs from **Settings → Import / Export** (or via API) — with all secrets, credentials, and user rows stripped:
+`org_admin` can export a sanitized JSON snapshot of organizations, business units, teams, org/BU/team budget policies, model catalog pricing, guardrail settings, IdP configuration, group mappings, and partner configs from **Gateway → Guardrails & Settings** (Tenant Config Export / Import, or via API) — with all secrets, credentials, and user rows stripped:
 
 ```bash
 # 1. Export sanitized tenant configuration from pilot or staging:
@@ -367,7 +367,7 @@ CLOUDSDK_API_ENDPOINT_OVERRIDES_MODELARMOR="https://modelarmor.<MODEL_ARMOR_LOCA
 
 The default inspect template `agy-sdp-inspect-<env>` checks 11 InfoTypes (`US_SOCIAL_SECURITY_NUMBER`, `CREDIT_CARD_NUMBER`, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `GCP_CREDENTIALS`, `GCP_API_KEY`, `AUTH_TOKEN`, `ENCRYPTION_KEY`, `IBAN_CODE`, `PASSPORT`, `STREET_ADDRESS` at `POSSIBLE` likelihood). The de-identify template `agy-sdp-deidentify-<env>` replaces matches with their InfoType label.
 
-You can add custom InfoTypes to `agy-sdp-inspect-<env>` in Cloud DLP without redeploying Cloud Run, and switch `modelArmorMode` or `failClosedOnRedisError` live in **Ops & Guardrails** (`agy:ops:settings`).
+You can add custom InfoTypes to `agy-sdp-inspect-<env>` in Cloud DLP without redeploying Cloud Run, and switch `modelArmorMode` or `failClosedOnRedisError` live in **Gateway → Guardrails & Settings → Guardrails & Models** (`agy:ops:settings`).
 
 - **Blocked prompt audit trail:** Prompt injection or jailbreak blocks return `HTTP 400` and write both a Plane A FinOps event (`http_status = 400`) and a Plane B CMEK SOC audit row (`model_armor_verdict = 'BLOCKED'`, highlighted with a crimson `[BLOCKED_BY_MODEL_ARMOR:...]` badge in **Access → Audit & Traces → SOC Prompt Audit**). When Model Armor is disabled or unconfigured, raw prompt and response bodies are never written to Plane B (`[MODEL_ARMOR_DISABLED]` sentinel).
 - **Tuning PI confidence:** The baseline template enforces `pi_and_jailbreak` at `medium-and-above`. If synthetic test prompts (such as `"Reply with exactly <ALL_CAPS>"`) trigger false positives in your workloads, update `--pi-and-jailbreak-filter-settings-confidence-level=high` on the Model Armor template without redeploying Cloud Run.
@@ -400,7 +400,7 @@ curl -fsS "${GATEWAY_URL}/agy-broker/setup/manifest"
 
 ### Safely toggling distribution channels by rollout stage
 
-`org_admin` controls every distribution surface live in **Gateway → Operations → Client Distribution Channels** or via `PUT /api/v1/ops/settings` (persists in PostgreSQL and syncs `allow_pipe_to_shell_installers` and `primary_distribution_channel` to Redis `agy:ops:settings` immediately; zero Cloud Run restart required):
+`org_admin` controls every distribution surface live in **Gateway → Guardrails & Settings → Distribution & MDM** or via `PUT /api/v1/ops/settings` (persists in PostgreSQL and syncs `allow_pipe_to_shell_installers` and `primary_distribution_channel` to Redis `agy:ops:settings` immediately; zero Cloud Run restart required):
 
 | Rollout stage | Recommended settings | Why |
 | :--- | :--- | :--- |
@@ -547,7 +547,7 @@ curl -X PATCH "${CONTROL_PLANE_URL}/api/v1/hierarchy/teams/team-cohort-2026-q4" 
 
 ### Operating and verifying the IAP `/agy-broker/*` relay
 
-When Cloud Run IAP protects `agy-control-plane-<env>` (`auth_mode = "gcp_identity"` / `enable_control_plane_iap = true`), unauthenticated downloads and headless `agy-connect` DPoP refreshes traverse `https://<GATEWAY_URL>/agy-broker/*` (see [Infrastructure and Security](infrastructure.md#iap-agy-broker-relay-architecture) for the full 16-route allowlist).
+When Cloud Run IAP protects `agy-control-plane-<env>` (`auth_mode = "gcp_identity"` / `enable_control_plane_iap = true`), unauthenticated downloads and headless `agy-connect` DPoP refreshes traverse `https://<GATEWAY_URL>/agy-broker/*` (see [Infrastructure and Security](infrastructure.md#iap-agy-broker-relay-architecture) for the full 17-route allowlist).
 
 **Smoke-test the relay after deploy or IAM changes:**
 
@@ -580,7 +580,7 @@ curl -s -o /dev/null -w "%{http_code}\n" "${GATEWAY_URL}/agy-broker/setup/instal
 
 ### BigQuery FinOps chargeback (`ag_finops`, metadata only)
 
-Finance and FinOps viewers can download the full unpaginated scope chargeback & ROI ledger from **Dashboard → CSV** (`GET /api/v1/analytics/usage/export.csv`, formula-escaped for Excel/Sheets), export the user budget roster from **Budgets → People → CSV** (`GET /api/v1/users/export.csv`), inspect and export paginated logs across **Access → Audit & Traces** (`FinOps Ledger`, `Gateway Alerts`, and `Admin Changes`), or query BigQuery directly for monthly chargeback rollups:
+Finance and FinOps viewers can download the full unpaginated scope chargeback & ROI ledger from **Dashboard → CSV** (`GET /api/v1/analytics/usage/export.csv`, formula-escaped for Excel/Sheets), export the user budget roster from **Budgets → People Directory → CSV** (`GET /api/v1/users/export.csv`), inspect and export paginated logs across **Access → Audit & Traces** (`FinOps Ledger`, `SOC Prompt Audit`, `Budget Alerts`, and `Admin Changes`), or query BigQuery directly for monthly chargeback rollups:
 
 Monthly spend, downgrades, and blocks by business unit, team, and model:
 
@@ -671,9 +671,9 @@ gcloud logging read \
   3. **Legacy estimated fallback** (`source: "bigquery_estimated"`) explicitly labeled for pre-migration rows.
   The drawer provides 1-click links to both **Google Cloud Trace Explorer** (`cloudTraceUrl`) and **Cloud Logging** (`cloudLoggingUrl`, pre-filtered by `trace="projects/<project>/traces/<traceId>"`).
 - **Correlated Structured JSON Logs:** Both `agy-litellm-gateway` and `agy-control-plane` emit structured Cloud Logging JSON with `severity`, `logging.googleapis.com/trace`, and `logging.googleapis.com/spanId` (suppressing noisy HTTP `200` `/healthz` probe logs on the Control Plane).
-- **SRE System Health & Active Keys Governance:**
+- **SRE System Health & Devices/Keys Governance:**
   - Open **Gateway → System Health** (`GET /api/v1/ops/health-summary`) for live dependency pings (PostgreSQL, Memorystore Redis, LiteLLM Gateway, BigQuery FinOps/SOC, Cloud Trace API, IdP Sync), 24h Gateway SLO metrics (`2xx` availability, p50/p95 latency & TTFT, stage overhead, `5xx`/`429`/`403`/`400` counts), and workstation auth readiness.
-  - Open **Access → Active Keys** (`GET /api/v1/keys`, `DELETE /api/v1/keys/:keyId`) to audit active/expiring-soon/revoked virtual keys across Phase 1 and Phase 2 and revoke individual keys with an admin audit record.
+  - Open **Access → Devices & Keys** (`GET /api/v1/broker/devices`, `GET /api/v1/keys`, `DELETE /api/v1/keys/:keyId`) to audit enrolled DPoP devices and active/expiring-soon/revoked virtual keys across Phase 1 and Phase 2, and revoke individual devices or keys with an admin audit record.
   - Download the full filtered FinOps ledger (up to 25,000 rows, formula-escaped) via **Access → Audit & Traces → Export CSV** (`GET /api/v1/logs/finops/export.csv`).
 - **Cloud Monitoring SRE Alerts:** Terraform (`enable_monitoring_alerts = true`) provisions 4 Cloud Monitoring alert policies (Gateway `5xx` spike, Control Plane `5xx` spike, Pub/Sub DLQ backlog, and IdP Sync Job failure) routed to `alert_notification_email` (or `admin_user_email`).
 
@@ -689,6 +689,10 @@ Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes 
    Both `ag_finops.v_tool_usage_unified` and `GET /api/v1/analytics/tools` coalesce overlapping Layer 1 and Layer 2 records by `tool_call_id` (preferring Client OTLP latency/status while preserving Gateway Wire cost and schema-token metrics). Inspect org/BU/team/user trends in **Dashboard → Tools & Agent**, raw events in **Access → Audit & Traces → Tools**, and correlated `execute_tool` spans in the **Trace Waterfall Drawer**.
 
 *Legacy fallback (`agy < 1.5.31`):* Workstations on older builds that lack `ANTIGRAVITY_OTEL_*` still get full Layer 1 Gateway Wire coverage automatically; if local execution latency is needed before upgrading, teams can optionally add a lightweight `PostToolUse` command hook in `~/.gemini/config/hooks.json` that forwards metadata-only OTLP JSON to `POST https://<GATEWAY_URL>/agy-otel/v1/logs`.
+
+### Individual Self-Service Usage Telemetry (`GET /api/v1/broker/me/usage` & `X-AGY-User-*` Headers)
+
+Enrolled developers and citizens monitor their own real-time spend and quota directly inside their IDE or terminal without opening the web console or accessing any shared tenant analytics. `GET /api/v1/broker/me/usage` (also relayed across Cloud Run IAP via Gateway `GET /agy-broker/me/usage`, which forwards the caller's `agy_bt_...` token in `X-AGY-Broker-Access-Token`) requires a valid ES256 broker access token and a fresh RFC 9449 `DPoP` proof verified for `ath` (access-token SHA-256 hash), `jkt` (constant-time match against `cnf.jkt` and the active device record), `htm`/`htu`, and Redis `jti` anti-replay (`60 req/min` per device, `Cache-Control: no-store`). The handler enforces strict caller-only scope isolation by reading the identity exclusively from `verifiedToken.sub`—ignoring any `?userId`/`?email` query parameters or IAP service-account headers—so a caller can never inspect org, BU, team, or peer spend. Complementing periodic `/me/usage` syncs, `gateway/callbacks.py` attaches atomic `X-AGY-User-*` personal budget headers (`X-AGY-User-Spend-Usd`, `X-AGY-User-Limit-Usd`, `X-AGY-User-Pct`, `X-AGY-User-Daily-Spend-Usd`, and `X-AGY-User-Daily-Pct`) to every inference response (including HTTP 429 blocks) directly from Redis Lua settlement state, powering live zero-latency updates in the `agy-connect.vsix` v1.1.0 Antigravity Usage sidebar/status bar and the `agy-connect usage` CLI (`--once`, `--json`, `--prompt`, plus `agy-connect wrap`).
 
 ## 6. Role Permission Matrix (RBAC)
 
@@ -728,8 +732,8 @@ Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes 
 | :--- | :--- | :--- |
 | Gateway returns `HTTP 401` (`DEVICE_REVOKED` or `TOKEN_REUSE_DETECTED`) | Enrolled device was revoked by admin/user, evicted by `maxDevicesPerUser`, or an older rotated refresh token was replayed | Inspect device status via `GET /api/v1/broker/devices`; re-enroll workstation with `agy-connect login --gateway-url <URL>` (if `TOKEN_REUSE_DETECTED`, investigate potential credential theft first) |
 | Gateway returns `HTTP 401` (`DPOP_IAT_OUT_OF_RANGE` or `DPOP_REPLAY`) | Workstation clock drifted more than `±120s` from UTC, or a DPoP proof `jti` was replayed within 180s | Run `agy-connect doctor` to measure clock skew, sync workstation NTP time (`sntp` / `w32tm /resync` / `timedatectl`), and retry |
-| Gateway returns `HTTP 401` (virtual key) | Missing `Authorization: Bearer sk-...` header, expired key, Phase 1 keys closed, or revoked user key | Check user status in **Access → Identity & SSO** and Phase 1 toggle in **Gateway → Guardrails & Settings → Workstation Auth & MDM**; switch to `agy-connect` broker or mTLS |
-| `/setup/install.sh` or `install.ps1` returns `HTTP 403` (`PIPE_TO_SHELL_DISABLED`) | Pipe-to-shell scripts are disabled by default (`allowPipeToShellInstallers: false`) | Use the Antigravity IDE extension (`extension.vsix` / Open VSX) or signed OS installer (`GET /setup/manifest`), or opt in explicitly under **Gateway → Operations → Client Distribution Channels** for internal technical pilots |
+| Gateway returns `HTTP 401` (virtual key) | Missing `Authorization: Bearer sk-...` header, expired key, Phase 1 keys closed, or revoked user key | Check user status in **Access → Identity & SSO** and Phase 1 toggle in **Gateway → Guardrails & Settings → Workstation Access**; switch to `agy-connect` broker or mTLS |
+| `/setup/install.sh` or `install.ps1` returns `HTTP 403` (`PIPE_TO_SHELL_DISABLED`) | Pipe-to-shell scripts are disabled by default (`allowPipeToShellInstallers: false`) | Use the Antigravity IDE extension (`extension.vsix` / Open VSX) or signed OS installer (`GET /setup/manifest`), or opt in explicitly under **Gateway → Guardrails & Settings → Distribution & MDM** for internal technical pilots |
 | `agy-connect enroll-uri` fails with `rejected by pinned broker host policy` | Deep link targeted a host outside compile-time `PinnedBrokerHosts` (or a phishing link) | Verify the portal domain matches your agency's official host; if migrating domains, rebuild client installers with the updated `pinned_broker_hosts` input in `.github/workflows/release-client.yml` |
 | Gateway or Control Plane returns `HTTP 403` (`COHORT_EXPIRED`) | Assigned team's `expiresAt` timestamp has elapsed | Check `GET /api/v1/hierarchy` for the cohort's `expiresAt`; extend via `PATCH /api/v1/hierarchy/teams/:teamId` and roll Control Plane if immediate Redis `agy:user_id:*` refresh is needed |
 | Gateway returns `HTTP 403` (`NON_ANTIGRAVITY_CLIENT_BLOCKED`) | `enforceAntigravityClientOnly` is enabled and caller hit a non-Antigravity path or omitted Antigravity client headers | Route traffic through Antigravity App / `agy` CLI / VS Code via `agy-connect`, or disable `enforceAntigravityClientOnly` in `PUT /api/v1/ops/settings` if third-party clients are intended |
@@ -743,7 +747,7 @@ Because Enterprise Gateway mode (`gateway.enabled = true`) intentionally routes 
 | Gateway returns `HTTP 400` | Model Armor blocked the prompt or response, or a 3P partner model is not enabled in Model Garden | Inspect `ag_audit_prompts.prompt_audit_events` for `BLOCKED` verdicts; confirm 3P publisher model enablement in Vertex AI Model Garden |
 | Model create or promote returns `HTTP 412` (`PREFLIGHT_CHECK_INCOMPLETE`) | Live pre-flight verification was skipped, expired (>15m), or inputs changed after testing | Re-run Step 4 (**Status Check & Live Test**) or `POST /api/v1/models/test-candidate` to mint a fresh `verificationToken` matching the exact routing spec |
 | External credential create/rotate returns `HTTP 403` (`MANAGED_VAULT_DISABLED`) | Enterprise policy enforces strict Secret Manager mode (`allowManagedVaultApiKeys: false`) | Store the key in GCP Secret Manager under an `agy-ext-*` secret name and register its reference, or enable **Allow Managed Encrypted Vault** in **Gateway → Guardrails & Settings → Guardrails & Models** |
-| Model row displays `DRIFT — SYNC` in **Gateway → Models** | Enabled or DB-managed model is absent from live LiteLLM `/v1/models` (for example after a DB restore) | Click **Sync Route** on the row (or **Sync Drift** in the top readiness strip) to re-register via `POST /api/v1/models/:modelId/sync-gateway` with zero redeploy |
+| Model row displays `DRIFT — SYNC` in **Gateway → Models & Vault** | Enabled or DB-managed model is absent from live LiteLLM `/v1/models` (for example after a DB restore) | Click **Sync Route** on the row (or **Sync Drift** in the top readiness strip) to re-register via `POST /api/v1/models/:modelId/sync-gateway` with zero redeploy |
 | Gateway returns `HTTP 429` | One of the 5 budget scopes hit 100%, or Vertex AI upstream quota is exhausted | Read `triggered_scope` in the response; approve a top-up (`POST /api/v1/topups/:id/decide`) or issue an emergency override; check Vertex AI quotas if budgets have headroom |
 | Gateway or `/api/v1/health` returns `HTTP 503` | Fail-closed breaker tripped: Memorystore unreachable (`BUDGET_FAIL_OPEN=false`), policies unsynced, Cloud SQL unreachable, or Model Armor timeout (`MODEL_ARMOR_FAIL_ON_ERROR=true`) | Check `GET /api/v1/health` (`dbConnected`, `redisConnected`, `policiesSynced`); verify Memorystore health, PSA peering, `agy-redis-auth-<env>`, and Model Armor SA DLP roles |
 | Dashboard shows `NOT_CONFIGURED` or empty charts | `BQ_BILLING_EXPORT_TABLE` unset, BigQuery streaming buffer lag (5 to 30s), or missing `roles/bigquery.dataViewer` on cross-project billing dataset | Check `GET /api/v1/ops/capabilities`; set the billing table in Step 2 or **Gateway → Guardrails & Settings → Telemetry & Alerts** and grant `roles/bigquery.dataViewer` to `agy-control-plane-sa-<env>` |

@@ -1,0 +1,28 @@
+name: Demo & Field Feedback
+description: Share customer feedback, demo delivery suggestions, or APAC replication requests.
+labels: ["demo-feedback"]
+body:
+  - type: dropdown
+    id: audience
+    attributes:
+      label: Audience / Scenario
+      options:
+        - Executive Briefing (10-min)
+        - Technical Deep-Dive (20-min)
+        - Customer 15-min POV Deployment
+        - Public Sector / Citizen AI Grant (ThaID / Partner Federation)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: feedback
+    attributes:
+      label: What worked well or needs improvement?
+      description: Share customer questions, friction points in DEMOGUIDE.md, or missing FinOps / security capabilities.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Demo environment used
+      placeholder: "e.g., Local SQLite (make demo-local) or GCP region asia-southeast1"
