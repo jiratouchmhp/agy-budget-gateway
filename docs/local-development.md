@@ -1,50 +1,57 @@
 # Local Development and Contributing
 
-Run the application locally with SQLite or Docker Compose, execute all four test suites (TypeScript, Python, VS Code extension, and Go), and navigate the repository.
+Run the gateway locally with SQLite or Docker Compose, execute all four test suites, and find where each part of the system lives in the repo.
 
 ## Prerequisites
 
-- **Node.js `>= 24`** and **pnpm `>= 10`** (required for the Control Plane API, shared package, React UI, and VS Code extension tests).
-- **Python `>= 3.10`** (required for gateway callback and loopback helper unit tests).
-- **Go `>= 1.24`** (required for building `client/agy-connect` and running `make test-go` / `make test-all`).
-- **Docker and Docker Compose** (optional; needed only for `make docker-up`).
+Install these tools before running local builds or tests:
+
+| Tool | Minimum Version | Needed For |
+| :--- | :--- | :--- |
+| Node.js | `>= 24` | Control Plane API, shared package, React UI, and VS Code extension tests |
+| pnpm | `>= 10` | Workspace installs, builds, and scripts |
+| Python | `>= 3.10` | Gateway callback and loopback helper unit tests |
+| Go | `>= 1.24` | Building `client/agy-connect` and running `make test-go` / `make test-all` |
+| Docker and Docker Compose *(optional)* | Current | Running the full multi-container stack (`make docker-up`) |
 
 ## Option A: Fast Local Demo and Dev (SQLite + Seeded Dataset)
 
-For a 1-command local demo with zero PostgreSQL, Redis, or GCP setup, run:
+Launch a working local environment with no PostgreSQL, Redis, or GCP setup:
 
 ```bash
 make demo-local
 ```
 
-`make demo-local` installs workspace dependencies if `node_modules` is missing, builds `@agy/shared`, and launches both watchers with `AUTH_MODE=dev_open SEED_MODE=demo ENABLE_GATEWAY_SIMULATOR=true`:
+`make demo-local` installs workspace dependencies if `node_modules` is missing, builds `@agy/shared`, and starts both watchers with `AUTH_MODE=dev_open`, `SEED_MODE=demo`, and `ENABLE_GATEWAY_SIMULATOR=true`:
 
-- Control Plane API (Fastify + `tsx watch`): `http://localhost:8080` (`http://localhost:8080/healthz`)
-- Admin Console (Vite + React 19): `http://localhost:5173` (proxies `/api`, `/gateway`, and `/healthz` to `:8080`)
-- **My Workspace** (Portal): `http://localhost:5173/?mode=portal`
+| Endpoint | URL | Notes |
+| :--- | :--- | :--- |
+| Control Plane API | `http://localhost:8080` | Fastify + `tsx watch`; health check at `http://localhost:8080/healthz` |
+| Admin Console | `http://localhost:5173` | Vite + React 19; proxies `/api`, `/gateway`, and `/healthz` to `:8080` |
+| **My Workspace** (Portal) | `http://localhost:5173/?mode=portal` | Developer self-service view |
 
-For day-to-day engineering iteration (or when passing custom environment variables), install dependencies once and start the dev watchers with `make dev`:
+For daily coding—or when passing custom env vars—install dependencies once and start the watchers directly:
 
 ```bash
 make setup
 make dev
 ```
 
-Or run directly with pnpm:
+You can also invoke pnpm directly:
 
 ```bash
 pnpm install && pnpm dev
 ```
 
-In `NODE_ENV=development` with no `DATABASE_URL` or `REDIS_HOST`, the API uses:
+When `NODE_ENV=development` runs without `DATABASE_URL` or `REDIS_HOST`, the API uses local defaults:
 
-- Built-in Node SQLite at `.data/control-plane.db`
-- An in-memory atomic budget engine mirroring `gateway/redis_budget.lua`
-- `AUTH_MODE=dev_open` (no login wall so you can switch roles in the UI)
-- `SEED_MODE=demo` (seeded **Acme Global Financial** organization, BUs, teams, users, spend history, alerts, and traces)
-- `ENABLE_GATEWAY_SIMULATOR=true` (**Gateway → Test Console** and **Dashboard → What-If Simulator** run offline without Vertex AI)
+- Built-in Node SQLite at `.data/control-plane.db`.
+- An in-memory atomic budget engine matching `gateway/redis_budget.lua`.
+- `AUTH_MODE=dev_open`, removing the login wall so you can switch roles in the UI.
+- `SEED_MODE=demo`, seeding the **Acme Global Financial** org, BUs, teams, users, spend history, alerts, and traces.
+- `ENABLE_GATEWAY_SIMULATOR=true`, letting **Gateway → Test Console** and **Dashboard → What-If Simulator** run offline without Vertex AI.
 
-Reset build outputs and the local `.data/` SQLite database:
+Clear build outputs and reset `.data/` SQLite state anytime:
 
 ```bash
 make clean
@@ -52,7 +59,7 @@ make clean
 
 ## Option B: Full Local Stack (`make docker-up`)
 
-To run PostgreSQL, Redis, LiteLLM Gateway, and the production Control Plane container together:
+Run PostgreSQL, Redis, the LiteLLM Gateway, and the production Control Plane container together:
 
 ```bash
 make docker-up
@@ -69,8 +76,8 @@ make docker-up
 
 Open `http://localhost:8080` and sign in with the local bootstrap credentials from `docker-compose.yml`:
 
-- Email: `admin@local.dev`
-- Password: `local-admin-password-change-me` (override via `BOOTSTRAP_ADMIN_PASSWORD`)
+- **Email:** `admin@local.dev`
+- **Password:** `local-admin-password-change-me` (override with `BOOTSTRAP_ADMIN_PASSWORD`)
 
 To test real Vertex AI or Model Armor calls from the Docker Gateway, set `GCP_PROJECT_ID`, `GCP_REGION`, and `MODEL_ARMOR_ENABLED=true`, and mount your ADC credentials file into the `gateway` container.
 
@@ -82,54 +89,55 @@ make docker-down
 
 ## Running Tests and Builds
 
-Run all four test suites (TypeScript Vitest, Python `unittest`, VS Code extension `node --test`, and Go `go test -race`):
+Run all four test suites in one command—TypeScript Vitest, Python `unittest`, VS Code extension `node --test`, and Go `go test -race`:
 
 ```bash
 make test-all
 ```
 
-Individual targets:
+Individual build and test targets:
 
-| Make target | Underlying command | What it runs |
+| Make Target | Underlying Command | What It Runs |
 | :--- | :--- | :--- |
 | `make typecheck` | `pnpm typecheck` | Builds `@agy/shared` and typechecks all TypeScript workspaces |
 | `make build` | `pnpm typecheck && pnpm build` | Typechecks and builds `@agy/shared`, `@agy/api`, and `@agy/web` |
-| `make test-all` | `make test && make test-vsix && make test-go` | Runs all 4 suites: Vitest, Python `unittest`, VSIX `node --test`, and Go `go test -race` |
+| `make test-all` | `make test && make test-vsix && make test-go` | Runs all four suites: Vitest, Python `unittest`, VSIX `node --test`, and Go `go test -race` |
 | `make test` | `pnpm test && pnpm test:py` | Vitest suites (`apps/api/src/tests/` and `apps/api/src/__tests__/`) plus Python tests |
 | `make test-py` | `pnpm test:py` | Python `unittest` suites in `gateway/tests/` and `client/loopback_helper/tests/` |
-| `make test-vsix` | `cd client/agy-connect-vscode && node --test test/extension.test.mjs` | VS Code / Antigravity IDE extension (`agy-connect.vsix` v1.1.0) unit tests |
-| `make test-go` | `cd client/agy-connect && go test -race ./...` | Go `agy-connect` CLI (v1.1.0) DPoP broker, keychain, URI handler, and usage monitor tests |
+| `make test-vsix` | `cd client/agy-connect-vscode && node --test test/extension.test.mjs` | VS Code and Antigravity IDE extension (`agy-connect.vsix`) unit tests |
+| `make test-go` | `cd client/agy-connect && go test -race ./...` | Go `agy-connect` CLI broker, keychain, URI handler, and usage monitor tests |
 
 ## Code Layout for Contributors
 
 | Path | Responsibility |
 | :--- | :--- |
-| `setup.sh` | Day-0 prerequisite check (`--doctor`) and interactive/non-interactive environment wizard |
-| `packages/shared/src/` | Shared TypeScript types (`types.ts`), Zod schemas (`schemas.ts`), canonical pricing/micro-USD math (`pricing.ts`), FinOps engine (`finopsEngine.ts`), and tool analytics (`toolAnalyticsEngine.ts`) |
-| `apps/api/src/routes/` | Fastify HTTP handlers (`analytics.ts`, `auth.ts`, `broker.ts`, `context.ts`, `finops.ts`, `hierarchy.ts`, `identity.ts`, `liveGateway.ts`, `logs.ts`, `models.ts`, `oidcSso.ts`, `onboarding.ts`, `overview.ts`, `partnerAuth.ts`, `portal.ts`, `setup.ts`, `tools.ts`, `topups.ts`) |
-| `apps/api/src/services/` | Core services (`bigqueryTelemetry.ts`, `brokerCrypto.ts`, `budgetEngine.ts`, `cloudTraceClient.ts`, `idpAdapter.ts`, `idpDirectorySync.ts`, `idpLiveTest.ts`, `litellmClient.ts`, `modelArmorSim.ts`, `modelOnboardingService.ts`, `multiIdpUserResolver.ts`, `personalUsageService.ts`, `rateLimiter.ts`, `sessionAuth.ts`, `telemetryAggregator.ts`) |
-| `apps/api/src/db/` | SQLite (`repository.ts`) and PostgreSQL (`pgRepository.ts`) repositories, `bootstrap.ts` (`SEED_MODE=bootstrap`), and `seed.ts` (`SEED_MODE=demo`) |
+| `setup.sh` | Day-0 prerequisite check (`--doctor`) and interactive or non-interactive environment wizard |
+| `packages/shared/src/` | Shared types (`types.ts`), Zod schemas (`schemas.ts`), pricing and micro-USD math (`pricing.ts`), FinOps engine (`finopsEngine.ts`), and tool analytics (`toolAnalyticsEngine.ts`) |
+| `apps/api/src/routes/` | Fastify HTTP routes: `analytics.ts`, `auth.ts`, `broker.ts`, `context.ts`, `finops.ts`, `hierarchy.ts`, `identity.ts`, `liveGateway.ts`, `logs.ts`, `models.ts`, `oidcSso.ts`, `onboarding.ts`, `overview.ts`, `partnerAuth.ts`, `portal.ts`, `setup.ts`, `tools.ts`, `topups.ts` |
+| `apps/api/src/services/` | Core services: `bigqueryTelemetry.ts`, `brokerCrypto.ts`, `budgetEngine.ts`, `cloudTraceClient.ts`, `idpAdapter.ts`, `idpDirectorySync.ts`, `idpLiveTest.ts`, `litellmClient.ts`, `modelArmorSim.ts`, `modelOnboardingService.ts`, `multiIdpUserResolver.ts`, `personalUsageService.ts`, `rateLimiter.ts`, `sessionAuth.ts`, `telemetryAggregator.ts` |
+| `apps/api/src/db/` | SQLite (`repository.ts`) and PostgreSQL (`pgRepository.ts`) stores, `bootstrap.ts` (`SEED_MODE=bootstrap`), and `seed.ts` (`SEED_MODE=demo`) |
 | `apps/api/src/idpSyncJob.ts` | Cloud Run v2 Job entrypoint for scheduled 15-minute IdP directory sync |
 | `apps/api/src/bootstrapResetJob.ts` | Cloud Run v2 Job entrypoint for scoped staging DB and Redis reset |
-| `apps/web/src/pages/` | React 19 UI workspaces (`DashboardPage`, `BudgetsWorkspace`, `GatewayWorkspace`, `AccessWorkspace`, `DeveloperPortalPage`) and supporting views (`OnboardingWizardPage`, `AuthGatePage`, `ModelsPage`, `SimulatorPage`, `SystemHealthPage`, `OpsSettingsPage`, `IdentityPage`, `ActiveKeysPage`, `AuditLogsPage`, `TopUpsPage`) |
-| `gateway/` | LiteLLM `config.yaml`, `callbacks.py` (compat, native Model Armor, hierarchical budget), `custom_auth.py` (DPoP & broker auth), `otel_ingest.py`, `redis_budget.lua`, `entrypoint.sh`, and Python unit tests (`tests/`) |
-| `client/` | Zero-key-exposure Go CLI v1.1.0 (`agy-connect/`), VS Code / Antigravity IDE extension v1.1.0 (`agy-connect-vscode/`), enterprise MDM profiles for Jamf/Intune/Linux (`mdm/`), Phase 1 laptop setup scripts (`setup/`), and legacy Phase 2 Python loopback helper (`loopback_helper/`) |
-| `packaging/` | Native client installer specs and build scripts: macOS `.pkg` (`macos/`), Windows `.msi` (`windows/`), Linux `.deb`/`.rpm` (`linux/`), Homebrew formula (`homebrew/`), and WinGet manifest (`winget/`) |
+| `apps/web/src/pages/` | React 19 workspaces (`DashboardPage`, `BudgetsWorkspace`, `GatewayWorkspace`, `AccessWorkspace`, `DeveloperPortalPage`) and supporting pages (`OnboardingWizardPage`, `AuthGatePage`, `ModelsPage`, `SimulatorPage`, `SystemHealthPage`, `OpsSettingsPage`, `IdentityPage`, `ActiveKeysPage`, `AuditLogsPage`, `TopUpsPage`) |
+| `gateway/` | LiteLLM `config.yaml`, `callbacks.py` (compat, Model Armor, hierarchical budget), `custom_auth.py` (DPoP and broker auth), `otel_ingest.py`, `redis_budget.lua`, `entrypoint.sh`, and Python tests (`tests/`) |
+| `client/` | Go broker CLI (`agy-connect/`), VS Code and Antigravity extension (`agy-connect-vscode/`), MDM profiles for Jamf, Intune, and Linux (`mdm/`), Phase 1 setup scripts (`setup/`), and legacy Phase 2 Python loopback helper (`loopback_helper/`) |
+| `packaging/` | Native installer specs and build scripts: macOS `.pkg` (`macos/`), Windows `.msi` (`windows/`), Linux `.deb`/`.rpm` (`linux/`), Homebrew formula (`homebrew/`), and WinGet manifest (`winget/`) |
 | `config/` | Neutral `starter-bootstrap.json` and four IdP templates under `config/templates/` |
-| `environments/` | Tracked `example.env` and gitignored per-environment `deploy.env` and `bootstrap.json` files |
-| `infra/terraform/` | Modular GCP Terraform (`networking`, `security`, `data`, `observability`, `cloud_run`, `test_vm`) |
+| `environments/` | Tracked `example.env` plus gitignored per-environment `deploy.env` and `bootstrap.json` files |
+| `infra/terraform/` | Modular GCP Terraform: `networking`, `security`, `data`, `observability`, `cloud_run`, and `test_vm` |
 | `infra/scripts/` | `deploy.sh`, `bootstrap_gcp.sh`, and `destroy.sh` |
-| `scripts/verify.sh` | Unified 8-gate live HTTPS verification script |
+| `scripts/verify.sh` | Live 8-gate HTTPS verification script |
 
 ### Contributor guidelines
 
-- Keep model rates, aliases, and long-context rules identical in `packages/shared/src/pricing.ts`, `gateway/callbacks.py`, and `gateway/config.yaml`.
-- Run `make build` and `make test-all` before opening a change.
+- Keep model rates, aliases, and long-context rules identical across `packages/shared/src/pricing.ts`, `gateway/callbacks.py`, and `gateway/config.yaml`.
+- Run `make build` and `make test-all` before opening a pull request.
 - Never commit `environments/<env>/` (other than `environments/example.env`), `infra/terraform/terraform.tfvars`, `*.tfstate*`, `.terraform/`, or real project IDs and secrets.
 
 ## Related Guides
 
-- [Demo Guide](../DEMOGUIDE.md): 2-minute zero-GCP local demo and live walkthrough script.
+- [Demo Guide](../DEMOGUIDE.md): Local preview (`make demo-local`) and live walkthrough script.
 - [Contributing](../CONTRIBUTING.md): PR checklist, four-language test expectations, and engineering conventions.
 - [Getting Started](getting-started.md): Deploying to Google Cloud and running live verification.
 - [Infrastructure and Security](infrastructure.md): GCP resource layout and enforcement internals.
+- [Day-2 Operations](operations.md): Production operations, secret rotation, and troubleshooting.
