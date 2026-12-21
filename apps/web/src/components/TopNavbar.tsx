@@ -9,12 +9,10 @@ import {
   Activity,
   AlertCircle,
   ArrowRight,
-  ArrowLeftRight,
   Bell,
   CheckCircle2,
   Eye,
   EyeOff,
-  HeartPulse,
   HelpCircle,
   KeyRound,
   LogOut,
@@ -28,7 +26,6 @@ import { cn } from '../utils/cn';
 import {
   formatAuthModeLabel,
   formatCurrency,
-  formatIdpProviderLabel,
   formatRelativeTime,
   formatRoleLabel,
 } from '../utils/format';
@@ -46,6 +43,7 @@ export interface TopNavbarProps {
   capabilities?: OpsCapabilities | null;
   whoAmI?: PortalWhoAmIResponse | null;
   onboardingCompleted?: boolean;
+  isExternalIdpConnected?: boolean;
   canAccessOpsConsole?: boolean;
   canViewHealth?: boolean;
   signingOut?: boolean;
@@ -55,7 +53,7 @@ export interface TopNavbarProps {
   onReviewApprovals: () => void;
   onOpenSystemHealth?: () => void;
   onOpenOnboarding?: () => void;
-  onSwitchMode: (mode: AppMode) => void;
+  onSwitchMode?: (mode: AppMode) => void;
   onBrandClick: () => void;
   onSignOut?: () => void;
 }
@@ -98,16 +96,13 @@ export function TopNavbar({
   capabilities,
   whoAmI,
   onboardingCompleted = true,
-  canAccessOpsConsole = true,
-  canViewHealth = true,
+  isExternalIdpConnected = false,
   signingOut = false,
   onOpenMobileMenu,
   onOpenSearch,
   onOpenActivity,
   onReviewApprovals,
-  onOpenSystemHealth,
   onOpenOnboarding,
-  onSwitchMode,
   onBrandClick,
   onSignOut,
 }: TopNavbarProps) {
@@ -202,6 +197,10 @@ export function TopNavbar({
           (rawAuthSource === 'local_session' || rawAuthSource === 'session') &&
           isLocalAuthMode)),
   );
+  const canSignOut = Boolean(
+    (rawAuthSource === 'session' || rawAuthSource === 'local_session') && onSignOut,
+  );
+  const hasAccountActions = canChangePassword || canSignOut;
 
   function openChangePasswordModal() {
     setOpenPopover(null);
@@ -253,14 +252,6 @@ export function TopNavbar({
       setChangingPw(false);
     }
   }
-
-  const authPostureLabel = capabilities?.mtlsEnabled
-    ? capabilities.allowPhase1StaticKeys
-      ? 'mTLS + Pilot Keys'
-      : 'mTLS Hardened'
-    : capabilities?.allowPhase1StaticKeys === false
-      ? 'Phase 1 Closed'
-      : 'Pilot Keys Open';
 
   const togglePopover = (next: Exclude<OpenPopover, null>) => {
     setOpenPopover((prev) => (prev === next ? null : next));
@@ -530,31 +521,26 @@ export function TopNavbar({
               </div>
 
               <div className="mt-2 space-y-1">
-                {mode === 'admin' && canViewHealth && onOpenSystemHealth ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpenPopover(null);
-                      onOpenSystemHealth();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-mid transition-colors hover:bg-well hover:text-ink"
-                  >
-                    <HeartPulse className="size-3.5 text-positive" strokeWidth={1.8} aria-hidden="true" />
-                    <span>System Health &amp; Dependencies</span>
-                  </button>
-                ) : null}
-
                 {canOpenWizard ? (
                   <button
                     type="button"
+                    id="btn-help-setup-wizard"
+                    data-testid="btn-help-setup-wizard"
                     onClick={() => {
                       setOpenPopover(null);
                       onOpenOnboarding?.();
                     }}
                     className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-mid transition-colors hover:bg-well hover:text-ink"
                   >
-                    <Sparkles className="size-3.5 text-plot" strokeWidth={1.8} aria-hidden="true" />
-                    <span>{onboardingCompleted ? 'Open Setup Wizard' : 'Resume Setup Wizard'}</span>
+                    <Sparkles className="size-3.5 shrink-0 text-plot" strokeWidth={1.8} aria-hidden="true" />
+                    <span className="flex-1 truncate">Launch Setup Wizard</span>
+                    {!onboardingCompleted && !isExternalIdpConnected ? (
+                      <span
+                        data-testid="help-setup-incomplete-dot"
+                        title="Setup incomplete"
+                        className="size-2 shrink-0 rounded-full bg-status-alert"
+                      />
+                    ) : null}
                   </button>
                 ) : null}
 
@@ -660,116 +646,45 @@ export function TopNavbar({
               </div>
 
               {/* Preline 3-way Theme Toggle */}
-              <div className="border-b border-line py-2.5">
+              <div className={cn('pt-2.5', hasAccountActions && 'border-b border-line pb-2.5')}>
                 <span className="mb-1.5 block text-[11px] font-medium text-muted">Appearance</span>
                 <ThemeSegmentedToggle showLabels size="sm" className="w-full [&>button]:flex-1" />
               </div>
 
-              {/* Compact Runtime Telemetry Summary */}
-              <div className="space-y-1.5 border-b border-line py-2.5 text-[11.5px]">
-                <div className="flex items-center justify-between text-mid">
-                  <span>Gateway</span>
-                  <span className="font-mono-tabular font-medium text-ink">
-                    {capabilities?.liveGatewayConnected ? 'Live Vertex PAYG' : 'Local Sim'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between text-mid">
-                  <span>Workstation Auth</span>
-                  <span className="font-mono-tabular font-medium text-ink">
-                    {authPostureLabel}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between text-mid">
-                  <span>Telemetry</span>
-                  <span
-                    data-testid="api-health-indicator"
-                    className={cn(
-                      'font-mono-tabular font-medium',
-                      health?.status === 'ok' ? 'text-positive' : 'text-muted',
-                    )}
-                  >
-                    {capabilities?.telemetrySource === 'bigquery'
-                      ? 'BigQuery Live'
-                      : (health?.dbDriver?.toUpperCase() ?? 'SQL')}
-                  </span>
-                </div>
-                {capabilities?.activeIdpProvider ? (
-                  <div className="flex items-center justify-between text-mid">
-                    <span>Identity</span>
-                    <span
-                      data-testid="sidebar-idp-provider-badge"
-                      className="truncate pl-3 font-medium text-ink"
-                    >
-                      {formatIdpProviderLabel(capabilities.activeIdpProvider)}
-                    </span>
-                  </div>
-                ) : null}
-              </div>
-
               {/* Actions */}
-              <div className="mt-2 space-y-1">
-                {canAccessOpsConsole ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpenPopover(null);
-                      onSwitchMode(mode === 'admin' ? 'portal' : 'admin');
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
-                  >
-                    <ArrowLeftRight className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
-                    <span>
-                      {mode === 'admin' ? 'Switch to Developer Portal' : 'Switch to Ops Console'}
-                    </span>
-                  </button>
-                ) : null}
+              {hasAccountActions ? (
+                <div className="mt-2 space-y-1">
+                  {canChangePassword ? (
+                    <button
+                      type="button"
+                      id="btn-account-change-password"
+                      data-testid="btn-account-change-password"
+                      onClick={openChangePasswordModal}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
+                    >
+                      <KeyRound className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
+                      <span>Change Password</span>
+                    </button>
+                  ) : null}
 
-                {canOpenWizard ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpenPopover(null);
-                      onOpenOnboarding?.();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
-                  >
-                    <Sparkles className="size-3.5 text-plot" strokeWidth={1.75} aria-hidden="true" />
-                    <span>
-                      {onboardingCompleted ? 'Re-open Setup Wizard' : 'Resume Setup Wizard'}
-                    </span>
-                  </button>
-                ) : null}
-
-                {canChangePassword ? (
-                  <button
-                    type="button"
-                    id="btn-account-change-password"
-                    data-testid="btn-account-change-password"
-                    onClick={openChangePasswordModal}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-well hover:text-ink"
-                  >
-                    <KeyRound className="size-3.5 text-muted" strokeWidth={1.75} aria-hidden="true" />
-                    <span>Change Password</span>
-                  </button>
-                ) : null}
-
-                {(rawAuthSource === 'session' || rawAuthSource === 'local_session') && onSignOut ? (
-                  <button
-                    type="button"
-                    id="btn-sidebar-signout"
-                    data-testid="btn-sidebar-signout"
-                    disabled={signingOut}
-                    onClick={() => {
-                      setOpenPopover(null);
-                      onSignOut();
-                    }}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-status-blocked-bg/50 hover:text-status-blocked disabled:opacity-50"
-                  >
-                    <LogOut className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-                    <span>{signingOut ? 'Signing out…' : 'Sign Out'}</span>
-                  </button>
-                ) : null}
-              </div>
+                  {canSignOut ? (
+                    <button
+                      type="button"
+                      id="btn-sidebar-signout"
+                      data-testid="btn-sidebar-signout"
+                      disabled={signingOut}
+                      onClick={() => {
+                        setOpenPopover(null);
+                        onSignOut?.();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium text-mid transition-colors hover:bg-status-blocked-bg/50 hover:text-status-blocked disabled:opacity-50"
+                    >
+                      <LogOut className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      <span>{signingOut ? 'Signing out…' : 'Sign Out'}</span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>

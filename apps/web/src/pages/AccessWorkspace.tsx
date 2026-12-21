@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   FinOpsStatusClass,
-  IdpOverallStatus,
   IdpStatusSummary,
   OpsCapabilities,
   UserRole,
@@ -16,7 +15,15 @@ import { IdentityPage } from './IdentityPage';
 import { RolesPermissionsPage } from './RolesPermissionsPage';
 
 export type AccessTab = 'identity' | 'roles' | 'keys' | 'audit';
-type KeysSubView = 'devices' | 'keys';
+export type AuditPlane = 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
+export type KeysSubView = 'devices' | 'keys';
+
+const ACCESS_TAB_TITLES: Record<AccessTab, string> = {
+  identity: 'Identity & SSO',
+  roles: 'Roles & Permissions',
+  keys: 'Devices & Keys',
+  audit: 'Audit & Traces',
+};
 
 function resolveDefaultKeysSubView(capabilities?: OpsCapabilities | null): KeysSubView {
   if (
@@ -41,26 +48,18 @@ function formatHeadlineTooltip(text: string): string {
 
 interface AccessWorkspaceProps {
   initialTab?: AccessTab;
-  initialAuditPlane?: 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
+  onTabChange?: (tab: AccessTab) => void;
+  initialAuditPlane?: AuditPlane;
+  onAuditPlaneChange?: (plane: AuditPlane) => void;
   initialAuditStatusClass?: '' | FinOpsStatusClass;
+  initialKeysView?: KeysSubView;
+  onKeysViewChange?: (view: KeysSubView) => void;
   capabilities?: OpsCapabilities | null;
   userRole?: UserRole | null;
   canViewIdentity: boolean;
   onOpenPeople?: () => void;
   onOpenPeopleWithRole?: (role?: UserRole) => void;
-}
-
-function resolveIdpDotClass(overallStatus: IdpOverallStatus | undefined): string {
-  switch (overallStatus) {
-    case 'connected':
-      return 'bg-positive';
-    case 'action_required':
-      return 'bg-status-alert';
-    case 'not_configured':
-    case 'local_mode':
-    default:
-      return 'bg-muted';
-  }
+  onOpenOnboarding?: () => void;
 }
 
 function buildIdpPillMeta(status: IdpStatusSummary): {
@@ -108,13 +107,18 @@ function buildIdpPillMeta(status: IdpStatusSummary): {
 
 export function AccessWorkspace({
   initialTab = 'identity',
+  onTabChange,
   initialAuditPlane = 'finops',
+  onAuditPlaneChange,
   initialAuditStatusClass = '',
+  initialKeysView,
+  onKeysViewChange,
   capabilities,
   userRole = null,
   canViewIdentity,
   onOpenPeople,
   onOpenPeopleWithRole,
+  onOpenOnboarding,
 }: AccessWorkspaceProps) {
   const canViewRoles = userRole !== 'developer';
   const canViewKeys =
@@ -138,22 +142,47 @@ export function AccessWorkspace({
   );
 
   const [activeTab, setActiveTab] = useState<AccessTab>(() => resolveValidTab(initialTab));
-  const userSelectedKeysSubViewRef = useRef(false);
-  const [keysSubView, setKeysSubView] = useState<KeysSubView>(() =>
-    resolveDefaultKeysSubView(capabilities),
+  const userSelectedKeysSubViewRef = useRef(Boolean(initialKeysView));
+  const prevInitialKeysViewRef = useRef<KeysSubView | undefined>(initialKeysView);
+  const [keysSubView, setKeysSubView] = useState<KeysSubView>(
+    () => initialKeysView ?? resolveDefaultKeysSubView(capabilities),
   );
   const [idpStatus, setIdpStatus] = useState<IdpStatusSummary | null>(null);
   const [openWizardNonce, setOpenWizardNonce] = useState(0);
+
+  const selectTab = useCallback(
+    (next: AccessTab) => {
+      const valid = resolveValidTab(next);
+      setActiveTab(valid);
+      onTabChange?.(valid);
+    },
+    [resolveValidTab, onTabChange],
+  );
 
   useEffect(() => {
     setActiveTab(resolveValidTab(initialTab));
   }, [initialTab, resolveValidTab]);
 
   useEffect(() => {
-    if (!userSelectedKeysSubViewRef.current && capabilities) {
+    const prev = prevInitialKeysViewRef.current;
+    prevInitialKeysViewRef.current = initialKeysView;
+
+    if (initialKeysView) {
+      userSelectedKeysSubViewRef.current = true;
+      setKeysSubView(initialKeysView);
+    } else if (prev !== undefined) {
+      userSelectedKeysSubViewRef.current = false;
+      setKeysSubView(resolveDefaultKeysSubView(capabilities));
+    } else if (!userSelectedKeysSubViewRef.current) {
       setKeysSubView(resolveDefaultKeysSubView(capabilities));
     }
-  }, [capabilities]);
+  }, [initialKeysView, capabilities]);
+
+  function selectKeysSubView(next: KeysSubView) {
+    userSelectedKeysSubViewRef.current = true;
+    setKeysSubView(next);
+    onKeysViewChange?.(next);
+  }
 
   const fetchIdpStatus = useCallback(async () => {
     if (!canViewIdentity) return;
@@ -175,13 +204,12 @@ export function AccessWorkspace({
 
   function handleIdpPillClick() {
     if (!canViewIdentity) return;
-    setActiveTab('identity');
+    selectTab('identity');
     if (idpStatus?.overallStatus === 'not_configured') {
       setOpenWizardNonce((n) => n + 1);
     }
   }
 
-  const showTabBar = canViewIdentity || canViewRoles || canViewKeys;
   const pillMeta = idpStatus ? buildIdpPillMeta(idpStatus) : null;
 
   const handleOpenPeopleWithRole = useCallback(
@@ -197,131 +225,41 @@ export function AccessWorkspace({
 
   return (
     <div className="space-y-5" data-testid="access-workspace">
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="text-[20px] leading-7 font-semibold tracking-[-0.02em] text-ink">
-              {showTabBar ? 'Access' : 'Audit'}
-            </h1>
-          </div>
-
-          {/* Calm IdP Status Pill visible across all 3 Access tabs */}
-          {canViewIdentity && pillMeta ? (
-            <button
-              type="button"
-              id="access-idp-status-pill"
-              data-testid="access-idp-status-pill"
-              onClick={handleIdpPillClick}
-              title={
-                idpStatus?.statusHeadline
-                  ? formatHeadlineTooltip(idpStatus.statusHeadline)
-                  : 'Open Identity & SSO'
-              }
-              className={cn(
-                'inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium shadow-2xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                pillMeta.pillClass,
-              )}
-            >
-              <span
-                aria-hidden="true"
-                className={cn('h-2 w-2 shrink-0 rounded-full', pillMeta.dotClass)}
-              />
-              <span className="max-w-[240px] truncate">{pillMeta.label}</span>
-            </button>
-          ) : null}
+      <header className="flex flex-wrap items-end justify-between gap-3 border-b border-line pb-4">
+        <div className="min-w-0">
+          <p className="text-[11.5px] font-medium text-muted">
+            Access <span aria-hidden="true" className="mx-1 text-line-strong">/</span>
+          </p>
+          <h1 className="mt-0.5 text-[20px] leading-7 font-semibold tracking-[-0.02em] text-ink">
+            {ACCESS_TAB_TITLES[activeTab]}
+          </h1>
         </div>
 
-        {showTabBar ? (
-          <div className="border-b border-line">
-            <div
-              role="tablist"
-              aria-label="Access section"
-              className="-mb-px flex max-w-full items-center gap-5 overflow-x-auto whitespace-nowrap no-scrollbar text-[13px]"
-            >
-              {canViewIdentity ? (
-                <button
-                  type="button"
-                  id="access-tab-identity"
-                  data-testid="access-tab-identity"
-                  role="tab"
-                  aria-selected={activeTab === 'identity'}
-                  onClick={() => setActiveTab('identity')}
-                  className={cn(
-                    'inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-0.5 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                    activeTab === 'identity'
-                      ? 'border-plot font-semibold text-plot'
-                      : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
-                  )}
-                >
-                  {idpStatus ? (
-                    <span
-                      aria-hidden="true"
-                      data-testid="access-tab-identity-dot"
-                      className={cn(
-                        'h-1.5 w-1.5 shrink-0 rounded-full',
-                        resolveIdpDotClass(idpStatus.overallStatus),
-                      )}
-                    />
-                  ) : null}
-                  Identity &amp; SSO
-                </button>
-              ) : null}
-              {canViewRoles ? (
-                <button
-                  type="button"
-                  id="access-tab-roles"
-                  data-testid="access-tab-roles"
-                  role="tab"
-                  aria-selected={activeTab === 'roles'}
-                  onClick={() => setActiveTab('roles')}
-                  className={cn(
-                    'shrink-0 border-b-2 pb-2.5 pt-0.5 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                    activeTab === 'roles'
-                      ? 'border-plot font-semibold text-plot'
-                      : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
-                  )}
-                >
-                  Roles &amp; Permissions
-                </button>
-              ) : null}
-              {canViewKeys ? (
-                <button
-                  type="button"
-                  id="access-tab-keys"
-                  data-testid="access-tab-keys"
-                  role="tab"
-                  aria-selected={activeTab === 'keys'}
-                  onClick={() => setActiveTab('keys')}
-                  className={cn(
-                    'shrink-0 border-b-2 pb-2.5 pt-0.5 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                    activeTab === 'keys'
-                      ? 'border-plot font-semibold text-plot'
-                      : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
-                  )}
-                >
-                  Devices &amp; Keys
-                </button>
-              ) : null}
-              <button
-                type="button"
-                id="access-tab-audit"
-                data-testid="access-tab-audit"
-                role="tab"
-                aria-selected={activeTab === 'audit'}
-                onClick={() => setActiveTab('audit')}
-                className={cn(
-                  'shrink-0 border-b-2 pb-2.5 pt-0.5 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                  activeTab === 'audit'
-                    ? 'border-plot font-semibold text-plot'
-                    : 'border-transparent text-mid hover:border-line-strong hover:text-ink',
-                )}
-              >
-                Audit &amp; Traces
-              </button>
-            </div>
-          </div>
+        {/* Calm IdP Status Pill visible across Access sub-pages */}
+        {canViewIdentity && pillMeta ? (
+          <button
+            type="button"
+            id="access-idp-status-pill"
+            data-testid="access-idp-status-pill"
+            onClick={handleIdpPillClick}
+            title={
+              idpStatus?.statusHeadline
+                ? formatHeadlineTooltip(idpStatus.statusHeadline)
+                : 'Open Identity & SSO'
+            }
+            className={cn(
+              'inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium shadow-2xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
+              pillMeta.pillClass,
+            )}
+          >
+            <span
+              aria-hidden="true"
+              className={cn('h-2 w-2 shrink-0 rounded-full', pillMeta.dotClass)}
+            />
+            <span className="max-w-[240px] truncate">{pillMeta.label}</span>
+          </button>
         ) : null}
-      </div>
+      </header>
 
       {activeTab === 'identity' && canViewIdentity ? (
         <IdentityPage
@@ -330,13 +268,14 @@ export function AccessWorkspace({
           capabilities={capabilities}
           onIdpStatusChange={handleIdpStatusChange}
           openWizardNonce={openWizardNonce}
+          onOpenOnboarding={onOpenOnboarding}
         />
       ) : activeTab === 'roles' && canViewRoles ? (
         <RolesPermissionsPage
           userRole={userRole}
           canManageIdentity={canManageIdentity}
           onOpenPeopleWithRole={onOpenPeople || onOpenPeopleWithRole ? handleOpenPeopleWithRole : undefined}
-          onOpenIdentity={canViewIdentity ? () => setActiveTab('identity') : undefined}
+          onOpenIdentity={canViewIdentity ? () => selectTab('identity') : undefined}
         />
       ) : activeTab === 'keys' && canViewKeys ? (
         <div className="space-y-4">
@@ -352,10 +291,7 @@ export function AccessWorkspace({
                 data-testid="keys-subview-devices"
                 role="tab"
                 aria-selected={keysSubView === 'devices'}
-                onClick={() => {
-                  userSelectedKeysSubViewRef.current = true;
-                  setKeysSubView('devices');
-                }}
+                onClick={() => selectKeysSubView('devices')}
                 className={cn(
                   'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
                   keysSubView === 'devices'
@@ -363,7 +299,7 @@ export function AccessWorkspace({
                     : 'text-mid hover:text-ink',
                 )}
               >
-                Devices (DPoP)
+                Enrolled Devices
               </button>
               <button
                 type="button"
@@ -371,10 +307,7 @@ export function AccessWorkspace({
                 data-testid="keys-subview-keys"
                 role="tab"
                 aria-selected={keysSubView === 'keys'}
-                onClick={() => {
-                  userSelectedKeysSubViewRef.current = true;
-                  setKeysSubView('keys');
-                }}
+                onClick={() => selectKeysSubView('keys')}
                 className={cn(
                   'shrink-0 rounded-md px-3 py-1 font-medium whitespace-nowrap transition-colors',
                   keysSubView === 'keys'
@@ -403,6 +336,7 @@ export function AccessWorkspace({
           capabilities={capabilities}
           userRole={userRole}
           initialPlane={initialAuditPlane}
+          onPlaneChange={onAuditPlaneChange}
           initialStatusClass={initialAuditStatusClass}
         />
       )}

@@ -28,6 +28,7 @@ export interface PolicyTarget {
   monthlySpendUsd: number;
   activeTopupUsd: number;
   parentLimitUsd?: number | null;
+  ancestorAllowedModels?: Array<{ scopeLabel: string; allowedModels: string[] }>;
 }
 
 interface PolicyDrawerProps {
@@ -127,6 +128,44 @@ export function PolicyDrawer({
   }, [models]);
 
   const enabledCatalogModels = useMemo(() => models.filter((m) => m.enabled), [models]);
+
+  const activeAncestorConstraints = useMemo(
+    () =>
+      (target?.ancestorAllowedModels ?? []).filter(
+        (entry) => Array.isArray(entry.allowedModels) && entry.allowedModels.length > 0,
+      ),
+    [target?.ancestorAllowedModels],
+  );
+
+  const ancestorBlockedByMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const model of enabledCatalogModels) {
+      const blockingScopes: string[] = [];
+      for (const ancestor of activeAncestorConstraints) {
+        if (!ancestor.allowedModels.includes(model.modelId)) {
+          blockingScopes.push(ancestor.scopeLabel);
+        }
+      }
+      if (blockingScopes.length > 0) {
+        map.set(model.modelId, blockingScopes);
+      }
+    }
+    return map;
+  }, [enabledCatalogModels, activeAncestorConstraints]);
+
+  const ancestorPermittedModelIds = useMemo(
+    () =>
+      enabledCatalogModels
+        .map((m) => m.modelId)
+        .filter((modelId) => !ancestorBlockedByMap.has(modelId)),
+    [enabledCatalogModels, ancestorBlockedByMap],
+  );
+
+  const effectiveAllowedModelIds = useMemo(() => {
+    if (!restrictModels) return ancestorPermittedModelIds;
+    const localAllowed = new Set(allowedModelIds);
+    return ancestorPermittedModelIds.filter((modelId) => localAllowed.has(modelId));
+  }, [ancestorPermittedModelIds, restrictModels, allowedModelIds]);
 
   function toggleAllowedModel(modelId: string) {
     setAllowedModelIds((prev) =>
@@ -663,7 +702,11 @@ export function PolicyDrawer({
                   onClick={() => {
                     setRestrictModels(true);
                     if (allowedModelIds.length === 0) {
-                      setAllowedModelIds(enabledCatalogModels.map((m) => m.modelId));
+                      setAllowedModelIds(
+                        ancestorPermittedModelIds.length > 0
+                          ? ancestorPermittedModelIds
+                          : enabledCatalogModels.map((m) => m.modelId),
+                      );
                     }
                   }}
                   className={`rounded-md px-2.5 py-0.5 font-medium transition-colors ${
@@ -730,10 +773,18 @@ export function PolicyDrawer({
                 <div className="grid grid-cols-1 gap-1.5 rounded-xl border border-line bg-card p-2.5 sm:grid-cols-2">
                   {enabledCatalogModels.map((m) => {
                     const checked = allowedModelIds.includes(m.modelId);
+                    const blockedByAncestors = ancestorBlockedByMap.get(m.modelId);
                     return (
                       <label
                         key={m.modelId}
-                        className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-surface-hover"
+                        title={
+                          blockedByAncestors
+                            ? `Restricted by parent scope: ${blockedByAncestors.join(', ')}`
+                            : undefined
+                        }
+                        className={`flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors hover:bg-surface-hover ${
+                          blockedByAncestors ? 'opacity-70' : ''
+                        }`}
                       >
                         <input
                           type="checkbox"
@@ -744,13 +795,83 @@ export function PolicyDrawer({
                         <span className="min-w-0 flex-1 truncate font-mono-tabular text-[11.5px] font-medium text-ink">
                           {m.modelId}
                         </span>
-                        <span className="text-[10px] text-muted uppercase">{m.provider}</span>
+                        {blockedByAncestors ? (
+                          <span className="shrink-0 rounded border border-status-alert-border bg-status-alert-bg/60 px-1.5 py-0.5 text-[9.5px] font-medium text-status-alert">
+                            Parent blocked
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-muted uppercase">{m.provider}</span>
+                        )}
                       </label>
                     );
                   })}
                 </div>
               </div>
             )}
+
+            {/* Effective Allowed Models Intersection Summary (Org ∩ BU ∩ Team ∩ User) */}
+            <div
+              data-testid="policy-effective-models-summary"
+              className={`space-y-2 rounded-xl border p-3.5 ${
+                enabledCatalogModels.length > 0 && effectiveAllowedModelIds.length === 0
+                  ? 'border-status-blocked-border bg-status-blocked-bg/40'
+                  : activeAncestorConstraints.length > 0 || restrictModels
+                    ? 'border-accent-border bg-accent-subtle/35'
+                    : 'border-line bg-paper/60'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11.5px] font-semibold text-ink">
+                  Effective Allowed Models (Org ∩ BU ∩ Team ∩ User)
+                </span>
+                <span
+                  className={`rounded-full border px-2 py-0.5 font-mono-tabular text-[10.5px] font-semibold ${
+                    enabledCatalogModels.length > 0 && effectiveAllowedModelIds.length === 0
+                      ? 'border-status-blocked-border bg-status-blocked-bg text-status-blocked'
+                      : 'border-line bg-card text-mid'
+                  }`}
+                >
+                  {effectiveAllowedModelIds.length} of {enabledCatalogModels.length} enabled
+                </span>
+              </div>
+
+              {activeAncestorConstraints.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-mid">
+                  <span className="font-medium text-muted">Parent constraints:</span>
+                  {activeAncestorConstraints.map((ancestor) => (
+                    <span
+                      key={ancestor.scopeLabel}
+                      title={ancestor.allowedModels.join(', ')}
+                      className="inline-flex items-center gap-1 rounded-md border border-status-alert-border bg-status-alert-bg/50 px-1.5 py-0.5 font-mono-tabular text-[10.5px] font-medium text-status-alert"
+                    >
+                      {ancestor.scopeLabel} ({ancestor.allowedModels.length})
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+
+              {enabledCatalogModels.length === 0 ? (
+                <p className="text-[11px] text-muted">
+                  No catalog models are currently enabled org-wide.
+                </p>
+              ) : effectiveAllowedModelIds.length === 0 ? (
+                <p className="text-[11.5px] leading-relaxed text-status-blocked">
+                  Zero models remain in the intersection of parent and local allowlists. Requests at
+                  this scope will fail closed with HTTP 403 until at least one model overlaps.
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {effectiveAllowedModelIds.map((modelId) => (
+                    <span
+                      key={modelId}
+                      className="inline-flex items-center rounded-full border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] font-medium text-ink"
+                    >
+                      {modelId}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
           </section>
 
           {/* Threshold Enforcement Tiers */}

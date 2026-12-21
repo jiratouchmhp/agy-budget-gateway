@@ -12,7 +12,6 @@ import {
   type UserRole,
 } from '@agy/shared';
 import {
-  Command,
   Lock,
   RefreshCw,
   ShieldAlert,
@@ -121,12 +120,19 @@ function clearPendingDeviceApproval(): void {
   }
 }
 
+type AuditPlane = 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
+type ModelsSubView = 'catalog' | 'vault';
+type KeysSubView = 'devices' | 'keys';
+
 function readInitialRoute(): {
   mode: AppMode;
   section: PrimarySection;
   budgetsTab: BudgetsTab;
   gatewayTab: GatewayTab;
   accessTab: AccessTab;
+  auditPlane: AuditPlane;
+  modelsView: ModelsSubView;
+  keysView: KeysSubView | undefined;
   range: UsageTimeRange;
   month: string | null;
   source: TelemetrySourceId;
@@ -146,12 +152,31 @@ function readInitialRoute(): {
   } else if (!modeParam && !params.get('tab') && !params.get('view') && !params.get('auth_error')) {
     deviceApproval = readPendingDeviceApprovalFromStorage();
   }
+  const rawTabParam = (params.get('tab') || '').toLowerCase();
+  const rawViewParam = (params.get('view') || '').toLowerCase();
   const rawTab = (
-    params.get('tab') ||
-    params.get('view') ||
+    rawTabParam ||
+    (rawViewParam !== 'catalog' &&
+    rawViewParam !== 'vault' &&
+    rawViewParam !== 'devices' &&
+    rawViewParam !== 'keys'
+      ? rawViewParam
+      : '') ||
     window.location.hash.replace(/^#\/?/, '')
   ).toLowerCase();
   const rawSub = (params.get('sub') || '').toLowerCase();
+  const rawPlane = (params.get('plane') || '').toLowerCase();
+  const auditPlane: AuditPlane =
+    rawPlane === 'finops' ||
+    rawPlane === 'tools' ||
+    rawPlane === 'soc' ||
+    rawPlane === 'alerts' ||
+    rawPlane === 'admin'
+      ? rawPlane
+      : 'finops';
+  const modelsView: ModelsSubView = rawViewParam === 'vault' ? 'vault' : 'catalog';
+  const keysView: KeysSubView | undefined =
+    rawViewParam === 'devices' || rawViewParam === 'keys' ? rawViewParam : undefined;
   const rawRange = (params.get('range') || '14d').toLowerCase();
   const range: UsageTimeRange =
     rawRange === '1d' ||
@@ -195,43 +220,56 @@ function readInitialRoute(): {
       ? 'portal'
       : 'admin';
 
+  const common = {
+    auditPlane,
+    modelsView,
+    keysView,
+    range,
+    month,
+    source,
+    scopeType,
+    scopeId,
+    budgetsStatus,
+    deviceApproval,
+  };
+
   // Support both clean 4-tab URLs and legacy Overview/Usage/9-tab bookmarks seamlessly
   if (rawTab === 'dashboard' || rawTab === 'overview' || rawTab === 'usage' || rawTab === 'analytics') {
-    return { mode, section: 'dashboard', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+    return { mode, section: 'dashboard', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', ...common };
   }
   if (rawTab === 'budgets' || rawTab === 'hierarchy') {
     const bt: BudgetsTab = rawSub === 'people' || rawSub === 'approvals' ? rawSub : 'structure';
-    return { mode, section: 'budgets', budgetsTab: bt, gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+    return { mode, section: 'budgets', budgetsTab: bt, gatewayTab: 'models', accessTab: 'identity', ...common };
   }
   if (rawTab === 'people') {
-    return { mode, section: 'budgets', budgetsTab: 'people', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+    return { mode, section: 'budgets', budgetsTab: 'people', gatewayTab: 'models', accessTab: 'identity', ...common };
   }
   if (rawTab === 'topups' || rawTab === 'approvals') {
-    return { mode, section: 'budgets', budgetsTab: 'approvals', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+    return { mode, section: 'budgets', budgetsTab: 'approvals', gatewayTab: 'models', accessTab: 'identity', ...common };
   }
   if (rawTab === 'gateway' || rawTab === 'models') {
     const gt: GatewayTab =
       rawSub === 'console' || rawSub === 'health' || rawSub === 'ops' ? rawSub : 'models';
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: gt, accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: gt, accessTab: 'identity', ...common };
   }
   if (rawTab === 'simulator' || rawTab === 'console') {
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'console', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'console', accessTab: 'identity', ...common };
   }
   if (rawTab === 'ops') {
-    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'ops', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+    return { mode, section: 'gateway', budgetsTab: 'structure', gatewayTab: 'ops', accessTab: 'identity', ...common };
   }
   if (rawTab === 'access' || rawTab === 'identity') {
     const at: AccessTab =
       rawSub === 'audit' || rawSub === 'keys' || rawSub === 'roles' ? rawSub : 'identity';
-    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: at, range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: at, ...common };
   }
   if (rawTab === 'roles') {
-    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'roles', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'roles', ...common };
   }
   if (rawTab === 'audit') {
-    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'audit', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+    return { mode, section: 'access', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'audit', ...common };
   }
-  return { mode, section: 'dashboard', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', range, month, source, scopeType, scopeId, budgetsStatus, deviceApproval };
+  return { mode, section: 'dashboard', budgetsTab: 'structure', gatewayTab: 'models', accessTab: 'identity', ...common };
 }
 
 class WorkspaceErrorBoundary extends React.Component<
@@ -278,10 +316,10 @@ export function App() {
   const [peopleRoleFilter, setPeopleRoleFilter] = useState<UserRole | ''>('');
   const [addUserNonce, setAddUserNonce] = useState(0);
   const [gatewayTab, setGatewayTab] = useState<GatewayTab>(initial.gatewayTab);
+  const [modelsSubView, setModelsSubView] = useState<ModelsSubView>(initial.modelsView);
   const [accessTab, setAccessTab] = useState<AccessTab>(initial.accessTab);
-  const [auditInitialPlane, setAuditInitialPlane] = useState<'finops' | 'tools' | 'soc' | 'alerts' | 'admin'>(
-    'finops',
-  );
+  const [keysSubView, setKeysSubView] = useState<KeysSubView | undefined>(initial.keysView);
+  const [auditInitialPlane, setAuditInitialPlane] = useState<AuditPlane>(initial.auditPlane);
   const [auditInitialStatusClass, setAuditInitialStatusClass] = useState<'' | FinOpsStatusClass>(
     '',
   );
@@ -390,7 +428,10 @@ export function App() {
       setBudgetsTab(parsed.budgetsTab);
       setBudgetsStatusFilter(parsed.budgetsStatus);
       setGatewayTab(parsed.gatewayTab);
+      setModelsSubView(parsed.modelsView);
       setAccessTab(parsed.accessTab);
+      setKeysSubView(parsed.keysView);
+      setAuditInitialPlane(parsed.auditPlane);
       setSharedRange(parsed.range);
       setSharedMonth(parsed.month);
       setSharedSource(parsed.source);
@@ -572,6 +613,7 @@ export function App() {
     url.searchParams.set('mode', effectiveMode);
     url.searchParams.set('tab', effectiveMode === 'admin' ? activeSection : 'portal');
     url.searchParams.delete('view');
+    url.searchParams.delete('plane');
     if (effectiveMode === 'admin') {
       if (activeSection === 'dashboard') {
         url.searchParams.set('range', sharedRange);
@@ -605,20 +647,39 @@ export function App() {
       } else if (activeSection === 'gateway') {
         url.searchParams.set('sub', gatewayTab);
         url.searchParams.delete('status');
+        if (gatewayTab === 'models') {
+          url.searchParams.set('view', modelsSubView);
+        }
       } else if (activeSection === 'access') {
         url.searchParams.set('sub', accessTab);
         url.searchParams.delete('status');
+        if (accessTab === 'keys' && keysSubView) {
+          url.searchParams.set('view', keysSubView);
+        } else if (accessTab === 'audit') {
+          url.searchParams.set('plane', auditInitialPlane);
+        }
       } else {
         url.searchParams.delete('sub');
         url.searchParams.delete('status');
       }
+    } else {
+      url.searchParams.delete('sub');
+      url.searchParams.delete('status');
+      url.searchParams.delete('range');
+      url.searchParams.delete('month');
+      url.searchParams.delete('source');
+      url.searchParams.delete('scopeType');
+      url.searchParams.delete('scopeId');
     }
     const nextNavKey = [
       effectiveMode,
       activeSection,
       activeSection === 'budgets' ? budgetsTab : '',
       activeSection === 'gateway' ? gatewayTab : '',
+      activeSection === 'gateway' && gatewayTab === 'models' ? modelsSubView : '',
       activeSection === 'access' ? accessTab : '',
+      activeSection === 'access' && accessTab === 'keys' ? (keysSubView ?? '') : '',
+      activeSection === 'access' && accessTab === 'audit' ? auditInitialPlane : '',
       activeSection === 'dashboard' ? `${dashboardScope?.scopeType ?? ''}:${dashboardScope?.scopeId ?? ''}` : '',
       activeSection === 'budgets' ? budgetsStatusFilter : '',
     ].join('|');
@@ -657,7 +718,10 @@ export function App() {
     budgetsTab,
     budgetsStatusFilter,
     gatewayTab,
+    modelsSubView,
     accessTab,
+    keysSubView,
+    auditInitialPlane,
   ]);
 
   function handleCompleteDeviceApproval() {
@@ -972,6 +1036,7 @@ export function App() {
               whoAmI={whoAmI}
               orgQuota={orgQuota}
               onboardingCompleted={onboardingCompleted}
+              isExternalIdpConnected={isExternalIdpConnected}
               canAccessOpsConsole={canAccessOpsConsole}
               canViewOps={canViewOps}
               canUseConsole={showSimulator}
@@ -1000,19 +1065,13 @@ export function App() {
                 capabilities={capabilities}
                 whoAmI={whoAmI}
                 onboardingCompleted={onboardingCompleted}
-                canAccessOpsConsole={canAccessOpsConsole}
-                canViewHealth={canViewHealth}
+                isExternalIdpConnected={isExternalIdpConnected}
                 signingOut={signingOut}
                 onOpenMobileMenu={() => setMobileSidebarOpen(true)}
                 onOpenSearch={() => setSearchOpen(true)}
                 onOpenActivity={() => setActivityOpen(true)}
                 onReviewApprovals={() => handleSelectBudgetsTab('approvals')}
-                onOpenSystemHealth={() => handleSelectGatewayTab('health')}
                 onOpenOnboarding={handleOpenOnboarding}
-                onSwitchMode={(nextMode) => {
-                  if (nextMode === 'admin' && !canAccessOpsConsole) return;
-                  setMode(nextMode);
-                }}
                 onBrandClick={handleBrandClick}
                 onSignOut={() => void handleSignOut()}
               />
@@ -1125,6 +1184,8 @@ export function App() {
                     <GatewayWorkspace
                       initialTab={gatewayTab}
                       onTabChange={setGatewayTab}
+                      initialModelsView={modelsSubView}
+                      onModelsViewChange={setModelsSubView}
                       capabilities={capabilities}
                       userRole={effectiveRole}
                       isOrgAdmin={isOrgAdmin}
@@ -1152,29 +1213,21 @@ export function App() {
                       onRefreshCapabilities={() => void loadBootContext(false)}
                     />
                   ) : (
-                    <div
-                      onClickCapture={(e) => {
-                        const btn = (e.target as HTMLElement | null)?.closest?.(
-                          '#access-tab-identity, #access-tab-roles, #access-tab-keys, #access-tab-audit',
-                        );
-                        if (!btn) return;
-                        if (btn.id === 'access-tab-identity') setAccessTab('identity');
-                        else if (btn.id === 'access-tab-roles') setAccessTab('roles');
-                        else if (btn.id === 'access-tab-keys') setAccessTab('keys');
-                        else if (btn.id === 'access-tab-audit') setAccessTab('audit');
-                      }}
-                    >
-                      <AccessWorkspace
-                        initialTab={accessTab}
-                        initialAuditPlane={auditInitialPlane}
-                        initialAuditStatusClass={auditInitialStatusClass}
-                        capabilities={capabilities}
-                        userRole={effectiveRole}
-                        canViewIdentity={canViewIdentity}
-                        onOpenPeople={() => handleOpenPeopleWithRole()}
-                        onOpenPeopleWithRole={handleOpenPeopleWithRole}
-                      />
-                    </div>
+                    <AccessWorkspace
+                      initialTab={accessTab}
+                      onTabChange={setAccessTab}
+                      initialAuditPlane={auditInitialPlane}
+                      onAuditPlaneChange={setAuditInitialPlane}
+                      initialAuditStatusClass={auditInitialStatusClass}
+                      initialKeysView={keysSubView}
+                      onKeysViewChange={setKeysSubView}
+                      capabilities={capabilities}
+                      userRole={effectiveRole}
+                      canViewIdentity={canViewIdentity}
+                      onOpenPeople={() => handleOpenPeopleWithRole()}
+                      onOpenPeopleWithRole={handleOpenPeopleWithRole}
+                      onOpenOnboarding={handleOpenOnboarding}
+                    />
                   )}
                 </WorkspaceErrorBoundary>
               </main>
@@ -1182,29 +1235,30 @@ export function App() {
               {/* Preline Admin Subtle Bottom Footer Bar */}
               <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-line bg-card/60 px-4 py-3 text-xs text-muted sm:px-6 lg:px-7">
                 <span>Antigravity Enterprise Budget Gateway · PAYG Governance</span>
-                <div className="flex items-center gap-3">
-                  {effectiveMode === 'admin' && canViewHealth ? (
-                    <button
-                      type="button"
-                      onClick={() => handleSelectGatewayTab('health')}
-                      className="rounded transition-colors hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-                    >
-                      System Health
-                    </button>
-                  ) : null}
-                  {effectiveMode === 'admin' ? (
-                    <button
-                      type="button"
-                      onClick={() => setSearchOpen(true)}
-                      aria-label="Open command search palette"
-                      title="Open command search (⌘K)"
-                      className="inline-flex items-center gap-1 rounded-md border border-line bg-card px-2 py-0.5 font-mono-tabular text-[11px] text-mid transition-colors hover:bg-well hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-                    >
-                      <Command className="size-3" strokeWidth={1.8} aria-hidden="true" />
-                      <span>K</span>
-                    </button>
-                  ) : null}
-                </div>
+                {effectiveMode === 'admin' && canViewHealth ? (
+                  <button
+                    type="button"
+                    id="footer-system-health-link"
+                    data-testid="footer-system-health-link"
+                    onClick={() => handleSelectGatewayTab('health')}
+                    className="inline-flex items-center gap-1.5 rounded transition-colors hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={
+                        health?.status === 'ok'
+                          ? 'size-1.5 rounded-full bg-positive'
+                          : 'size-1.5 rounded-full bg-previous'
+                      }
+                    />
+                    <span>
+                      System Health:{' '}
+                      <span className={health?.status === 'ok' ? 'font-medium text-ink' : undefined}>
+                        {health?.status === 'ok' ? 'Operational' : 'Connecting'}
+                      </span>
+                    </span>
+                  </button>
+                ) : null}
               </footer>
             </div>
 

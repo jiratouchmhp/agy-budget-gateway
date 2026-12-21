@@ -51,6 +51,7 @@ export interface SidebarProps {
   whoAmI?: PortalWhoAmIResponse | null;
   orgQuota?: OrgQuotaSummary | null;
   onboardingCompleted?: boolean;
+  isExternalIdpConnected?: boolean;
   canAccessOpsConsole?: boolean;
   canViewOps?: boolean;
   canUseConsole?: boolean;
@@ -69,8 +70,8 @@ export interface SidebarProps {
 
 /**
  * Preline Admin 260px fixed left sidebar (`lg+`) with off-canvas slide-over drawer (`< lg`),
- * expandable navigation accordions, Preline `APPS` blue-tile section, Analytics monthly
- * budget quota donut ring card, and pinned bottom workspace switcher.
+ * expandable navigation accordions, Analytics monthly budget quota donut ring card,
+ * and pinned bottom workspace switcher.
  */
 export function Sidebar({
   mode,
@@ -83,6 +84,7 @@ export function Sidebar({
   whoAmI,
   orgQuota = null,
   onboardingCompleted = true,
+  isExternalIdpConnected = false,
   canAccessOpsConsole = true,
   canViewOps = true,
   canUseConsole = true,
@@ -248,7 +250,7 @@ export function Sidebar({
           ) : null}
         </div>
 
-        {/* Scrollable Primary Nav + APPS Section */}
+        {/* Scrollable Primary Nav */}
         <nav
           aria-label={mode === 'admin' ? 'Primary navigation' : 'Developer portal navigation'}
           className="flex-1 overflow-y-auto px-3 py-4"
@@ -505,6 +507,28 @@ export function Sidebar({
                   <span className="flex-1 truncate text-left">Audit &amp; Traces</span>
                 </button>
               )}
+
+              {canOpenWizard && !onboardingCompleted && !isExternalIdpConnected ? (
+                <div className="mt-3 border-t border-line pt-3">
+                  <button
+                    type="button"
+                    id={isMobile ? undefined : 'btn-sidebar-setup-wizard'}
+                    data-testid={isMobile ? undefined : 'btn-sidebar-setup-wizard'}
+                    onClick={() => {
+                      closeIfMobile?.();
+                      onOpenOnboarding?.();
+                    }}
+                    className="flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium text-mid transition-colors hover:bg-well/60 hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
+                  >
+                    <Sparkles
+                      className="size-4 shrink-0 text-plot"
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span className="flex-1 truncate text-left">Complete Setup</span>
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : (
             <div className="space-y-1">
@@ -527,65 +551,6 @@ export function Sidebar({
               ) : null}
             </div>
           )}
-
-          {/* Preline APPS Section: PORTAL & SETUP */}
-          <div className="mt-5 border-t border-line pt-4">
-            <p className="px-2.5 pb-2 text-[11px] font-semibold tracking-[0.06em] text-muted uppercase">
-              Portal &amp; Setup
-            </p>
-            <div className="space-y-1">
-              <button
-                type="button"
-                id={isMobile ? undefined : 'mode-switch-portal'}
-                data-testid={isMobile ? undefined : 'mode-switch-portal'}
-                onClick={() => {
-                  onSwitchMode('portal');
-                  closeIfMobile?.();
-                }}
-                className={cn(
-                  'flex h-9 w-full items-center gap-2.5 rounded-lg px-2 text-[13px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40',
-                  mode === 'portal'
-                    ? 'bg-well text-ink'
-                    : 'text-mid hover:bg-well/60 hover:text-ink',
-                )}
-              >
-                <span
-                  aria-hidden="true"
-                  className="grid size-6 shrink-0 place-items-center rounded-md bg-[#155dfc] text-white dark:bg-plot"
-                >
-                  <User className="size-3.5" strokeWidth={2} />
-                </span>
-                <span className="flex-1 truncate text-left">My Workspace (Portal)</span>
-              </button>
-
-              {canOpenWizard ? (
-                <button
-                  type="button"
-                  id={isMobile ? undefined : 'btn-sidebar-setup-wizard'}
-                  data-testid={isMobile ? undefined : 'btn-sidebar-setup-wizard'}
-                  onClick={() => {
-                    closeIfMobile?.();
-                    onOpenOnboarding?.();
-                  }}
-                  className="flex h-9 w-full items-center gap-2.5 rounded-lg px-2 text-[13px] font-medium text-mid transition-colors hover:bg-well/60 hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40"
-                >
-                  <span
-                    aria-hidden="true"
-                    className="grid size-6 shrink-0 place-items-center rounded-md bg-[#155dfc] text-white dark:bg-plot"
-                  >
-                    <Sparkles className="size-3.5" strokeWidth={2} />
-                  </span>
-                  <span className="flex-1 truncate text-left">Setup Wizard</span>
-                  {!onboardingCompleted ? (
-                    <span
-                      title="Setup incomplete"
-                      className="size-2 shrink-0 rounded-full bg-status-alert"
-                    />
-                  ) : null}
-                </button>
-              ) : null}
-            </div>
-          </div>
         </nav>
 
         {/* Preline Analytics Bottom Monthly Quota Donut Card */}
@@ -622,17 +587,19 @@ export function Sidebar({
                 />
               </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  onSelectBudgetsTab('structure');
-                  closeIfMobile?.();
-                }}
-                className="mt-2.5 inline-flex items-center gap-1 text-[11.5px] font-semibold text-plot transition-colors hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 rounded"
-              >
-                <span>{roleCaps.canEditMemberCaps ? 'Manage caps' : 'View budgets'}</span>
-                <ArrowRight className="size-3" strokeWidth={2} aria-hidden="true" />
-              </button>
+              {!(activeSection === 'budgets' && budgetsTab === 'structure') ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectBudgetsTab('structure');
+                    closeIfMobile?.();
+                  }}
+                  className="mt-2.5 inline-flex items-center gap-1 text-[11.5px] font-semibold text-plot transition-colors hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 rounded"
+                >
+                  <span>{roleCaps.canEditMemberCaps ? 'Manage caps' : 'View budgets'}</span>
+                  <ArrowRight className="size-3" strokeWidth={2} aria-hidden="true" />
+                </button>
+              ) : null}
             </div>
           </div>
         ) : null}
@@ -713,6 +680,8 @@ export function Sidebar({
                     type="button"
                     role="menuitemradio"
                     aria-checked={mode === 'portal'}
+                    id={isMobile ? undefined : 'mode-switch-portal'}
+                    data-testid={isMobile ? undefined : 'mode-switch-portal'}
                     onClick={() => {
                       setSwitcherOpen(false);
                       onSwitchMode('portal');

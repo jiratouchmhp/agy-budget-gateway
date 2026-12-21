@@ -58,9 +58,8 @@ import { ErrorBanner, LoadingLedger } from '../components/PageState';
 import { ModelVendorIcon } from '../components/icons/BrandIcons';
 import {
   PrelineEmptyState,
-  ProportionalSegmentBar,
   SignalStrengthBars,
-  type ProportionalSegmentItem,
+  type SignalStrengthLevel,
 } from '../components/preline/PrelinePrimitives';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import {
@@ -82,6 +81,7 @@ import {
 
 type ProviderFilter = 'all' | ModelProvider;
 type ModelsSubTab = 'catalog' | 'credentials';
+export type ModelsExternalSubTab = 'catalog' | 'vault';
 
 const DEFAULT_TEST_PROMPT = 'Reply with OK and your model name in one short sentence.';
 
@@ -96,6 +96,8 @@ const EXTRA_PROVIDER_ORDER: ModelProvider[] = [
 
 interface ModelsPageProps {
   userRole?: UserRole | null;
+  initialSubTab?: ModelsExternalSubTab;
+  onSubTabChange?: (tab: ModelsExternalSubTab) => void;
 }
 
 function resolveEgressBoundary(m: ModelCatalogEntry): ModelEgressBoundary {
@@ -166,13 +168,32 @@ function renderCheckIcon(status: ModelCandidateTestCheck['status']) {
   }
 }
 
-export function ModelsPage({ userRole = null }: ModelsPageProps) {
+export function ModelsPage({
+  userRole = null,
+  initialSubTab,
+  onSubTabChange,
+}: ModelsPageProps) {
   const canManageModels = !userRole || userRole === 'org_admin';
   const canViewReadiness = !userRole || userRole === 'org_admin' || userRole === 'bu_admin';
   const canViewCredentials = !userRole || userRole === 'org_admin';
 
   const { pushToast } = useToast();
-  const [activeSubTab, setActiveSubTab] = useState<ModelsSubTab>('catalog');
+  const [activeSubTab, setActiveSubTab] = useState<ModelsSubTab>(() =>
+    initialSubTab === 'vault' ? 'credentials' : 'catalog',
+  );
+
+  useEffect(() => {
+    if (!initialSubTab) return;
+    setActiveSubTab(initialSubTab === 'vault' ? 'credentials' : 'catalog');
+  }, [initialSubTab]);
+
+  const selectSubTab = useCallback(
+    (next: ModelsSubTab) => {
+      setActiveSubTab(next);
+      onSubTabChange?.(next === 'credentials' ? 'vault' : 'catalog');
+    },
+    [onSubTabChange],
+  );
   const [models, setModels] = useState<ModelCatalogEntry[]>([]);
   const [readiness, setReadiness] = useState<ModelOnboardingReadinessResponse | null>(null);
   const [credentials, setCredentials] = useState<ProviderCredential[]>([]);
@@ -751,7 +772,14 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
     ? readiness.checks.filter((c) => c.status === 'pass').length
     : 0;
 
-  const egressSegments: ProportionalSegmentItem[] = [
+  const egressSegments: Array<{
+    id: string;
+    label: string;
+    count: number;
+    pct: number;
+    colorClass: string;
+    signalLevel: SignalStrengthLevel;
+  }> = [
     {
       id: 'in-perimeter',
       label: 'In-Perimeter Vertex',
@@ -766,7 +794,6 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
       count: externalKeyModelCount,
       pct: models.length > 0 ? Math.round((externalKeyModelCount / models.length) * 100) : 0,
       colorClass: 'bg-amber-500 dark:bg-amber-400',
-      hatched: externalKeyModelCount === 0,
       signalLevel: externalKeyModelCount > 0 ? 'medium' : 'info',
     },
   ];
@@ -804,7 +831,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
             data-testid="models-subtab-catalog"
             role="tab"
             aria-selected={activeSubTab === 'catalog'}
-            onClick={() => setActiveSubTab('catalog')}
+            onClick={() => selectSubTab('catalog')}
             className={cn(
               'inline-flex shrink-0 items-center gap-2 border-b-2 pb-2.5 pt-1 font-medium transition-colors focus:outline-none focus-visible:text-plot',
               activeSubTab === 'catalog'
@@ -831,7 +858,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
             data-testid="models-subtab-credentials"
             role="tab"
             aria-selected={activeSubTab === 'credentials'}
-            onClick={() => setActiveSubTab('credentials')}
+            onClick={() => selectSubTab('credentials')}
             className={cn(
               'inline-flex shrink-0 items-center gap-2 border-b-2 pb-2.5 pt-1 font-medium transition-colors focus:outline-none focus-visible:text-plot',
               activeSubTab === 'credentials'
@@ -1590,7 +1617,45 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                   />
                 </div>
 
-                <ProportionalSegmentBar segments={egressSegments} />
+                <div className="space-y-3">
+                  <div
+                    role="img"
+                    aria-label={`Egress boundary split: ${inPerimeterVertexCount} In-Perimeter Vertex, ${externalKeyModelCount} External Key`}
+                    className="flex h-2 w-full items-center gap-1 overflow-hidden rounded-full bg-well"
+                  >
+                    {egressSegments
+                      .filter((seg) => seg.pct > 0)
+                      .map((seg) => (
+                        <div
+                          key={seg.id}
+                          title={`${seg.label}: ${seg.count} (${seg.pct}%)`}
+                          className={cn(
+                            'h-full min-w-[6px] rounded-full transition-[width] duration-300 ease-out',
+                            seg.colorClass,
+                          )}
+                          style={{ width: `${seg.pct}%` }}
+                        />
+                      ))}
+                  </div>
+
+                  <div className="space-y-2">
+                    {egressSegments.map((seg) => (
+                      <div
+                        key={seg.id}
+                        className="flex min-w-0 items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <SignalStrengthBars level={seg.signalLevel} />
+                          <span className="leading-snug font-medium text-mid">{seg.label}</span>
+                        </div>
+                        <div className="flex shrink-0 items-baseline gap-1 font-mono-tabular">
+                          <span className="text-[15px] font-semibold text-ink">{seg.count}</span>
+                          <span className="text-[11px] text-muted">({seg.pct}%)</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
 
                 <div className="space-y-2 rounded-lg border border-line bg-paper p-3 text-xs">
                   <div className="flex items-center justify-between gap-2">
@@ -1621,7 +1686,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                   id="btn-quick-switch-credentials"
                   data-testid="btn-quick-switch-credentials"
                   aria-label="Manage Provider Credentials Vault"
-                  onClick={() => setActiveSubTab('credentials')}
+                  onClick={() => selectSubTab('credentials')}
                   className="flex w-full items-center justify-between rounded-lg border border-line bg-paper px-3 py-2 text-xs font-medium text-plot transition-colors hover:border-line-strong hover:bg-well"
                 >
                   <span className="inline-flex items-center gap-1.5">

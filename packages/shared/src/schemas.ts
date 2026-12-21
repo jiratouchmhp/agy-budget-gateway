@@ -933,13 +933,22 @@ export const OverviewQuerySchema = z.object({
   source: TelemetrySourceIdSchema.default('all'),
 });
 
+const normalizeOptionalAllFilter = (val: unknown): unknown => {
+  if (typeof val !== 'string') return val;
+  const trimmed = val.trim();
+  if (trimmed === '' || trimmed.toLowerCase() === 'all') {
+    return undefined;
+  }
+  return trimmed;
+};
+
 export const PaginatedUsersQuerySchema = z.object({
   q: z.string().trim().max(120).optional(),
   buId: z.string().trim().max(128).optional(),
   teamId: z.string().trim().max(128).optional(),
   role: UserRoleSchema.optional(),
-  userStatus: UserStatusSchema.optional(),
-  budgetStatus: BudgetStatusSchema.optional(),
+  userStatus: z.preprocess(normalizeOptionalAllFilter, UserStatusSchema.optional()),
+  budgetStatus: z.preprocess(normalizeOptionalAllFilter, BudgetStatusSchema.optional()),
   idpProvider: z
     .union([z.literal(''), IdpProviderSchema])
     .transform((v) => (v === '' ? undefined : v))

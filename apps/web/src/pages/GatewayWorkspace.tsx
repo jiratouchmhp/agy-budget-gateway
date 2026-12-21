@@ -55,6 +55,8 @@ type MdmKitMode = 'broker' | 'mtls' | 'direct_paygo';
 interface GatewayWorkspaceProps {
   initialTab?: GatewayTab;
   onTabChange?: (tab: GatewayTab) => void;
+  initialModelsView?: 'catalog' | 'vault';
+  onModelsViewChange?: (view: 'catalog' | 'vault') => void;
   capabilities?: OpsCapabilities | null;
   userRole?: UserRole | null;
   isOrgAdmin?: boolean;
@@ -121,6 +123,8 @@ function formatPrimaryChannelLabel(channel: PrimaryDistributionChannel): string 
 export function GatewayWorkspace({
   initialTab = 'models',
   onTabChange,
+  initialModelsView,
+  onModelsViewChange,
   capabilities,
   userRole = null,
   isOrgAdmin = false,
@@ -669,98 +673,42 @@ export function GatewayWorkspace({
     { id: 'telemetry', label: 'Telemetry & Alerts' },
   ];
 
+  const activePageTitle =
+    activeTab === 'models'
+      ? roleCaps.canManageModelsAndVault
+        ? 'Models & Vault'
+        : 'Models'
+      : activeTab === 'console'
+        ? 'Test Console'
+        : activeTab === 'health'
+          ? 'System Health'
+          : 'Guardrails & Settings';
+
   return (
     <div className="space-y-5" data-testid="gateway-workspace">
-      {/* Page Header + Preline Admin Account Settings Underline Tabs */}
-      <div className="space-y-3 border-b border-line">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h1 className="text-[20px] leading-7 font-semibold tracking-[-0.02em] text-ink">
-            Gateway
+      {/* Crisp Breadcrumb + Page Title Header (matching Sidebar labels) */}
+      <header className="flex flex-wrap items-end justify-between gap-3 border-b border-line pb-4">
+        <div className="min-w-0">
+          <p className="text-[11.5px] font-medium text-muted">
+            Gateway <span aria-hidden="true" className="mx-1 text-line-strong">/</span>
+          </p>
+          <h1 className="mt-0.5 text-[20px] leading-7 font-semibold tracking-[-0.02em] text-ink">
+            {activePageTitle}
           </h1>
-          <StatusTag
-            label={isLiveGateway ? 'LIVE VERTEX AI GATEWAY' : 'LOCAL DEV GATEWAY'}
-            tone={isLiveGateway ? 'healthy' : 'neutral'}
-            mono
-          />
         </div>
-
-        <div
-          role="tablist"
-          aria-label="Gateway section"
-          className="-mb-px flex max-w-full flex-nowrap items-center gap-6 overflow-x-auto whitespace-nowrap no-scrollbar text-[13px]"
-        >
-          <button
-            type="button"
-            id="gateway-tab-models"
-            role="tab"
-            aria-selected={activeTab === 'models'}
-            onClick={() => selectGatewayTab('models')}
-            className={cn(
-              'shrink-0 whitespace-nowrap border-b-2 pb-2.5 pt-0.5 font-medium transition-colors focus:outline-none focus-visible:text-plot',
-              activeTab === 'models'
-                ? 'border-plot font-semibold text-plot'
-                : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
-            )}
-          >
-            {roleCaps.canManageModelsAndVault ? 'Models & Vault' : 'Models'}
-          </button>
-          {effectiveCanUseConsole ? (
-            <button
-              type="button"
-              id="gateway-tab-console"
-              role="tab"
-              aria-selected={activeTab === 'console'}
-              onClick={() => selectGatewayTab('console')}
-              className={cn(
-                'shrink-0 whitespace-nowrap border-b-2 pb-2.5 pt-0.5 font-medium transition-colors focus:outline-none focus-visible:text-plot',
-                activeTab === 'console'
-                  ? 'border-plot font-semibold text-plot'
-                  : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
-              )}
-            >
-              {isLiveGateway ? 'Test Console' : 'Simulator'}
-            </button>
-          ) : null}
-          {canViewHealth ? (
-            <button
-              type="button"
-              id="gateway-tab-health"
-              data-testid="gateway-tab-health"
-              role="tab"
-              aria-selected={activeTab === 'health'}
-              onClick={() => selectGatewayTab('health')}
-              className={cn(
-                'shrink-0 whitespace-nowrap border-b-2 pb-2.5 pt-0.5 font-medium transition-colors focus:outline-none focus-visible:text-plot',
-                activeTab === 'health'
-                  ? 'border-plot font-semibold text-plot'
-                  : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
-              )}
-            >
-              System Health
-            </button>
-          ) : null}
-          {effectiveCanViewOps ? (
-            <button
-              type="button"
-              id="gateway-tab-ops"
-              role="tab"
-              aria-selected={activeTab === 'ops'}
-              onClick={() => selectGatewayTab('ops')}
-              className={cn(
-                'shrink-0 whitespace-nowrap border-b-2 pb-2.5 pt-0.5 font-medium transition-colors focus:outline-none focus-visible:text-plot',
-                activeTab === 'ops'
-                  ? 'border-plot font-semibold text-plot'
-                  : 'border-transparent text-muted hover:border-line-strong hover:text-ink',
-              )}
-            >
-              Guardrails &amp; Settings
-            </button>
-          ) : null}
-        </div>
-      </div>
+        <StatusTag
+          label={isLiveGateway ? 'LIVE VERTEX AI GATEWAY' : 'LOCAL DEV GATEWAY'}
+          tone={isLiveGateway ? 'healthy' : 'neutral'}
+          mono
+        />
+      </header>
 
       {activeTab === 'models' ? (
-        <ModelsPage userRole={effectiveRole ?? 'developer'} />
+        <ModelsPage
+          userRole={effectiveRole ?? 'developer'}
+          initialSubTab={initialModelsView}
+          onSubTabChange={onModelsViewChange}
+        />
       ) : activeTab === 'console' && effectiveCanUseConsole ? (
         <SimulatorPage
           capabilities={capabilities}

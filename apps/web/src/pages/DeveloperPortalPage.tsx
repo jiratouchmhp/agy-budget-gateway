@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   IssueKeyResponse,
   IssuedKey,
@@ -28,15 +28,18 @@ import {
   ExternalLink,
   KeyRound,
   Laptop,
+  Loader2,
   PlusCircle,
   Puzzle,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
   Terminal,
   TrendingUp,
   UserPlus,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -263,6 +266,215 @@ interface FlattenedUser {
   org: PortalScopeSummary & { orgId: string };
 }
 
+interface AdminPreviewUserPickerProps {
+  selectedUserId: string;
+  selectedDisplayName: string;
+  selectedEmail: string;
+  excludeOrgAdmins: boolean;
+  initialUsers: PaginatedUsersResponse['items'];
+  onSelect: (user: PaginatedUsersResponse['items'][number]) => void;
+}
+
+/**
+ * Calm, scalable async combobox for 1,000+ user orgs in Admin Preview mode.
+ * Queries GET /api/v1/users?q=...&userStatus=active&page=1&pageSize=20 with 250ms debounce.
+ */
+function AdminPreviewUserPicker({
+  selectedUserId,
+  selectedDisplayName,
+  selectedEmail,
+  excludeOrgAdmins,
+  initialUsers,
+  onSelect,
+}: AdminPreviewUserPickerProps) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<PaginatedUsersResponse['items']>(initialUsers);
+  const [total, setTotal] = useState<number>(initialUsers.length);
+  const [searching, setSearching] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open && !query) {
+      setResults(initialUsers);
+    }
+  }, [initialUsers, open, query]);
+
+  useEffect(() => {
+    if (!open) return;
+    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 20);
+    const onMouseDown = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      getPaginatedUsers(
+        {
+          q: query.trim() || undefined,
+          userStatus: 'active',
+          page: 1,
+          pageSize: 20,
+          sortBy: 'spend_desc',
+        },
+        { signal: controller.signal },
+      )
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          const items = excludeOrgAdmins
+            ? res.items.filter((item) => item.role !== 'org_admin')
+            : res.items;
+          setResults(items);
+          setTotal(excludeOrgAdmins ? items.length : res.total);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setResults([]);
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setSearching(false);
+        });
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, query, excludeOrgAdmins]);
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        id="admin-portal-preview-select"
+        data-testid="admin-portal-preview-select"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label="Preview portal as developer"
+        onClick={() => setOpen((v) => !v)}
+        className="flex h-8 w-80 max-w-[82vw] items-center justify-between gap-2 rounded-lg border border-line bg-card px-2.5 text-left text-xs text-ink shadow-2xs transition-colors hover:border-line-strong focus:border-plot focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 sm:w-[340px]"
+      >
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          <Search className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
+          <span className="max-w-[140px] shrink-0 truncate font-medium text-ink">
+            {selectedDisplayName}
+          </span>
+          <span className="hidden min-w-0 flex-1 truncate font-mono-tabular text-[11px] text-muted sm:inline">
+            ({selectedEmail})
+          </span>
+        </span>
+        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" strokeWidth={1.75} aria-hidden="true" />
+      </button>
+
+      {open ? (
+        <div
+          role="dialog"
+          aria-label="Search engineers to preview"
+          data-testid="admin-portal-preview-popover"
+          className="absolute right-0 top-full z-40 mt-1.5 w-[340px] max-w-[92vw] rounded-xl border border-line bg-card p-2.5 shadow-[var(--shadow-popover)]"
+        >
+          <div className="relative">
+            <Search
+              className="pointer-events-none absolute top-2.5 left-2.5 h-3.5 w-3.5 text-muted"
+              strokeWidth={1.75}
+              aria-hidden="true"
+            />
+            <input
+              ref={inputRef}
+              type="text"
+              data-testid="admin-portal-preview-search"
+              aria-label="Search engineers by name or email"
+              placeholder="Search engineers by name or email…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              className="w-full rounded-lg border border-line bg-paper py-1.5 pr-7 pl-8 text-xs text-ink placeholder:text-muted focus:border-plot focus:bg-card focus:outline-none"
+            />
+            {query ? (
+              <button
+                type="button"
+                aria-label="Clear search"
+                onClick={() => setQuery('')}
+                className="absolute top-2 right-2 text-muted hover:text-ink"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+
+          <div role="listbox" aria-label="Active engineers" className="mt-2 max-h-64 overflow-y-auto">
+            {searching ? (
+              <div className="flex items-center justify-center gap-2 py-6 text-xs text-muted">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-plot" aria-hidden="true" />
+                <span>Searching engineers…</span>
+              </div>
+            ) : results.length === 0 ? (
+              <p className="py-6 text-center text-xs text-muted">No matching active engineers</p>
+            ) : (
+              <ul className="space-y-0.5">
+                {results.map((item) => {
+                  const isSelected = item.userId === selectedUserId;
+                  return (
+                    <li key={item.userId}>
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        data-testid={`admin-preview-option-${item.userId}`}
+                        onClick={() => {
+                          onSelect(item);
+                          setOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                          isSelected ? 'bg-accent-subtle text-ink' : 'hover:bg-well/70'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-medium text-ink">
+                            {item.displayName}
+                          </p>
+                          <p className="truncate font-mono-tabular text-[11px] text-muted">
+                            {item.email} · {item.teamName}
+                          </p>
+                        </div>
+                        {isSelected ? (
+                          <Check className="h-3.5 w-3.5 shrink-0 text-plot" strokeWidth={2} />
+                        ) : null}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          {!searching && total > results.length ? (
+            <p className="mt-1.5 border-t border-line px-2 pt-1.5 text-[11px] text-muted">
+              Showing {results.length} of {total.toLocaleString('en-US')} active engineers — type to
+              narrow
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 interface DeveloperPortalPageProps {
   capabilities?: OpsCapabilities | null;
   initialWhoAmI?: PortalWhoAmIResponse | null;
@@ -436,9 +648,18 @@ export function DeveloperPortalPage({
             await loadAdminPreviewFallback(forceSelectUserId);
             return;
           }
-          setAdminPreviewUsers([]);
-          setIsAdminPreview(false);
-          setDemoUsers(items);
+          if (isAdminPrincipal) {
+            const candidates = isBuAdmin
+              ? items.filter((item) => item.role !== 'org_admin')
+              : items;
+            setDemoUsers([]);
+            setAdminPreviewUsers(candidates);
+            setIsAdminPreview(true);
+          } else {
+            setAdminPreviewUsers([]);
+            setIsAdminPreview(false);
+            setDemoUsers(items);
+          }
           setPortalMe(me);
           if (me) setUserKeys(me.keys ?? []);
           setSelectedUserId((prev) => {
@@ -451,10 +672,23 @@ export function DeveloperPortalPage({
           });
         } else {
           try {
-            const me = await getPortalMe(targetUserId);
+            const [me, previewPage] = await Promise.all([
+              getPortalMe(targetUserId),
+              isAdminPrincipal
+                ? getPaginatedUsers({
+                    userStatus: 'active',
+                    page: 1,
+                    pageSize: 20,
+                    sortBy: 'spend_desc',
+                  }).catch(() => null)
+                : Promise.resolve(null),
+            ]);
+            const previewItems = (previewPage?.items ?? []).filter(
+              (item) => !isBuAdmin || item.role !== 'org_admin',
+            );
             setDemoUsers([]);
-            setAdminPreviewUsers([]);
-            setIsAdminPreview(false);
+            setAdminPreviewUsers(previewItems);
+            setIsAdminPreview(isAdminPrincipal);
             setPortalMe(me);
             setUserKeys(me.keys ?? []);
             setSelectedUserId(me.user.userId);
@@ -1047,16 +1281,29 @@ export function DeveloperPortalPage({
       scopeType: 'user',
       scopeId: currentCtx.user.userId,
       scopeName: currentCtx.user.displayName || currentCtx.user.email,
+      monthlySpendUsd: currentCtx.user.monthlySpendUsd,
+      effectiveLimitUsd: currentCtx.user.effectiveLimitUsd,
+      monthlyUncapped: userMonthlyUncapped,
+      activeTopupUsd,
+      status: currentCtx.user.effectiveStatus ?? currentCtx.user.status,
     },
     {
       scopeType: 'team',
       scopeId: currentCtx.team.teamId,
       scopeName: currentCtx.team.name,
+      monthlySpendUsd: currentCtx.team.monthlySpendUsd,
+      effectiveLimitUsd: currentCtx.team.effectiveLimitUsd,
+      monthlyUncapped: teamMonthlyUncapped,
+      status: currentCtx.team.status,
     },
     {
       scopeType: 'bu',
       scopeId: currentCtx.bu.buId,
       scopeName: currentCtx.bu.name,
+      monthlySpendUsd: currentCtx.bu.monthlySpendUsd,
+      effectiveLimitUsd: currentCtx.bu.effectiveLimitUsd,
+      monthlyUncapped: buMonthlyUncapped,
+      status: currentCtx.bu.status,
     },
   ];
 
@@ -1286,9 +1533,9 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
   return (
     <div className="space-y-5" data-testid="developer-portal-page">
       {/* ================================================================= */}
-      {/* 0) CALM ADMIN PORTAL PREVIEW BAR (FOR NON-ENROLLED ADMINS)        */}
+      {/* 0) CALM ADMIN PORTAL PREVIEW BAR (1,000+ USER ASYNC PICKER)       */}
       {/* ================================================================= */}
-      {isAdminPreview && adminPreviewUsers.length > 0 ? (
+      {isAdminPreview && (adminPreviewUsers.length > 0 || Boolean(portalMe)) ? (
         <div
           data-testid="admin-portal-preview-bar"
           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent-border bg-accent-subtle/60 px-4 py-2.5 text-xs shadow-2xs"
@@ -1297,20 +1544,14 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
             <StatusTag label="Admin Preview" tone="cobalt" />
             <span className="text-mid">Viewing Developer Portal as</span>
           </div>
-          <select
-            id="admin-portal-preview-select"
-            data-testid="admin-portal-preview-select"
-            aria-label="Preview portal as developer"
-            value={selectedUserId}
-            onChange={(e) => setSelectedUserId(e.target.value)}
-            className="ledger-input h-8 w-64 py-1 text-xs"
-          >
-            {adminPreviewUsers.map((item) => (
-              <option key={item.userId} value={item.userId}>
-                {item.displayName} ({item.email})
-              </option>
-            ))}
-          </select>
+          <AdminPreviewUserPicker
+            selectedUserId={selectedUserId || currentCtx.user.userId}
+            selectedDisplayName={currentCtx.user.displayName}
+            selectedEmail={currentCtx.user.email}
+            excludeOrgAdmins={whoami?.user?.role === 'bu_admin'}
+            initialUsers={adminPreviewUsers}
+            onSelect={(picked) => setSelectedUserId(picked.userId)}
+          />
         </div>
       ) : null}
 
@@ -1517,11 +1758,19 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
 
           {/* Team Pool */}
           <div className="border-b border-border p-4 md:border-r md:border-b-0">
-            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-              <span className="truncate">
-                {tp.teamPool} ({currentCtx.team.name})
-              </span>
-              <span className="shrink-0 font-mono-tabular text-ink-secondary">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <span className="block text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                  {tp.teamPool}
+                </span>
+                <span
+                  title={currentCtx.team.name}
+                  className="mt-0.5 block truncate text-[11.5px] font-medium text-mid"
+                >
+                  {currentCtx.team.name}
+                </span>
+              </div>
+              <span className="shrink-0 font-mono-tabular text-[11px] font-semibold text-ink-secondary">
                 {teamMonthlyUncapped
                   ? copy.common.uncapped
                   : formatPercent(currentCtx.team.utilizationPct)}
@@ -1547,36 +1796,23 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                 />
               )}
             </div>
-            {!teamMonthlyUncapped ? (
-              <div className="mt-2 flex justify-end">
-                <button
-                  type="button"
-                  data-testid="portal-request-team-topup-btn"
-                  onClick={() =>
-                    setTopUpTarget({
-                      mode: 'request',
-                      scopeType: 'team',
-                      scopeId: currentCtx.team.teamId,
-                      scopeName: currentCtx.team.name,
-                      requesterUserId: currentCtx.user.userId,
-                      availableScopes: availableTopUpScopes,
-                    })
-                  }
-                  className="text-[11px] font-medium text-plot hover:underline"
-                >
-                  {tp.requestScopeLink}
-                </button>
-              </div>
-            ) : null}
           </div>
 
           {/* BU Pool */}
           <div className="p-4">
-            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-              <span className="truncate">
-                {tp.buPool} ({currentCtx.bu.name})
-              </span>
-              <span className="shrink-0 font-mono-tabular text-ink-secondary">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <span className="block text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                  {tp.buPool}
+                </span>
+                <span
+                  title={currentCtx.bu.name}
+                  className="mt-0.5 block truncate text-[11.5px] font-medium text-mid"
+                >
+                  {currentCtx.bu.name}
+                </span>
+              </div>
+              <span className="shrink-0 font-mono-tabular text-[11px] font-semibold text-ink-secondary">
                 {buMonthlyUncapped
                   ? copy.common.uncapped
                   : formatPercent(currentCtx.bu.utilizationPct)}
@@ -1602,27 +1838,6 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                 />
               )}
             </div>
-            {!buMonthlyUncapped ? (
-              <div className="mt-2 flex justify-end">
-                <button
-                  type="button"
-                  data-testid="portal-request-bu-topup-btn"
-                  onClick={() =>
-                    setTopUpTarget({
-                      mode: 'request',
-                      scopeType: 'bu',
-                      scopeId: currentCtx.bu.buId,
-                      scopeName: currentCtx.bu.name,
-                      requesterUserId: currentCtx.user.userId,
-                      availableScopes: availableTopUpScopes,
-                    })
-                  }
-                  className="text-[11px] font-medium text-plot hover:underline"
-                >
-                  {tp.requestScopeLink}
-                </button>
-              </div>
-            ) : null}
           </div>
         </div>
       </section>

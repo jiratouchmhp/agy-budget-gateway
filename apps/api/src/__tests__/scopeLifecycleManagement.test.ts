@@ -8,6 +8,7 @@ import type {
   EcP256PublicJwk,
   HierarchyTreeResponse,
   Organization,
+  PaginatedUsersResponse,
   Team,
   User,
 } from '@agy/shared';
@@ -1383,5 +1384,54 @@ describe('Scope Lifecycle Management, Atomic Reassignment, Bulk Assignment & Per
     expect(delLastAdminRes.statusCode).toBe(409);
     expect(delLastAdminRes.json()).toMatchObject({ code: 'LAST_ORG_ADMIN_PROTECTED' });
     expect(await appCtx.services.repo.getUser(admin.userId)).not.toBeNull();
+  });
+
+  // ---------------------------------------------------------------------------
+  // 7. Users Directory Query Normalization (userStatus=all & budgetStatus=all)
+  // ---------------------------------------------------------------------------
+  it('Users Directory: normalizes userStatus=all and budgetStatus=all (case-insensitive / empty) to unfiltered HTTP 200', async () => {
+    const { built: appCtx, adminCookie } = await createBootstrappedApp();
+
+    await appCtx.services.repo.createUser({
+      email: 'suspended.member@local.dev',
+      displayName: 'Suspended Member',
+      orgId: 'org-enterprise',
+      buId: 'bu-engineering',
+      teamId: 'team-platform',
+      role: 'developer',
+      status: 'suspended',
+      idpProvider: 'standalone_local',
+    });
+
+    const res = await appCtx.app.inject({
+      method: 'GET',
+      url: '/api/v1/users?userStatus=all&budgetStatus=all&pageSize=20',
+      headers: { cookie: adminCookie },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as PaginatedUsersResponse;
+    expect(body.pageSize).toBe(20);
+    expect(body.total).toBeGreaterThanOrEqual(2);
+    expect(body.items.length).toBeGreaterThanOrEqual(2);
+    const emails = body.items.map((item) => item.email);
+    expect(emails).toContain('admin@local.dev');
+    expect(emails).toContain('suspended.member@local.dev');
+
+    // Case-insensitive "ALL" and empty string "" also normalize cleanly to unfiltered 200
+    const resUpperAndEmpty = await appCtx.app.inject({
+      method: 'GET',
+      url: '/api/v1/users?userStatus=ALL&budgetStatus=&pageSize=20',
+      headers: { cookie: adminCookie },
+    });
+    expect(resUpperAndEmpty.statusCode).toBe(200);
+    expect((resUpperAndEmpty.json() as PaginatedUsersResponse).total).toBe(body.total);
+
+    // Invalid status values continue to be rejected with HTTP 400
+    const resInvalid = await appCtx.app.inject({
+      method: 'GET',
+      url: '/api/v1/users?userStatus=invalid_status&pageSize=20',
+      headers: { cookie: adminCookie },
+    });
+    expect(resInvalid.statusCode).toBe(400);
   });
 });

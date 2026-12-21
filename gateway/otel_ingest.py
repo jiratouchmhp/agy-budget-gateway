@@ -1509,6 +1509,12 @@ def build_broker_relay_router(*, proxy: Optional[BrokerRelayProxy] = None) -> AP
             request, method="GET", upstream_path="/api/v1/broker/.well-known/jwks.json"
         )
 
+    @router.get("/.well-known/jwks.json")
+    async def relay_broker_well_known_jwks(request: Request) -> Any:
+        return await active_proxy.forward(
+            request, method="GET", upstream_path="/api/v1/broker/.well-known/jwks.json"
+        )
+
     @router.post("/device/start")
     async def relay_broker_device_start(request: Request) -> Any:
         return await active_proxy.forward(request, method="POST", upstream_path="/api/v1/broker/device/start")
@@ -1560,6 +1566,9 @@ _BLOCKED_PUBLIC_ADMIN_EXACT_PATHS = frozenset({
     "/docs",
     "/redoc",
     "/.well-known/litellm-ui-config",
+    "/register",
+    "/authorize",
+    "/token",
 })
 _BLOCKED_PUBLIC_ADMIN_PREFIXES: Tuple[str, ...] = (
     "/ui/",

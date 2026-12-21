@@ -1155,10 +1155,94 @@ class BrokerRelayRouterTests(unittest.IsolatedAsyncioTestCase):
             paths = {r.path for r in fake_app.routes}
             self.assertIn("/agy-otel/v1/logs", paths)
             self.assertIn("/agy-broker/jwks.json", paths)
+            self.assertIn("/agy-broker/.well-known/jwks.json", paths)
             self.assertIn("/agy-broker/device/complete-bootstrap", paths)
             self.assertIn("/agy-broker/me/usage", paths)
         finally:
             otel_ingest._routes_registered = prev_registered
+
+    async def test_relay_well_known_jwks_forwards_to_upstream_jwks_and_returns_200(self) -> None:
+        jwks_payload = json.dumps({"keys": [{"kty": "EC", "crv": "P-256", "kid": "agy-bk-1"}]})
+
+        def _responder(call: Dict[str, Any]) -> Any:
+            return SimpleNamespace(
+                status_code=200,
+                content=jwks_payload.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": "public, max-age=300",
+                },
+            )
+
+        fake_http = _FakeAsyncHttpClient(_responder)
+        proxy = otel_ingest.BrokerRelayProxy(
+            http_client=fake_http,
+            base_url="https://control-plane.internal",
+            iam_audience="",
+        )
+        router = otel_ingest.build_broker_relay_router(proxy=proxy)
+        route_map = {(r.path, next(iter(r.methods))): r.endpoint for r in router.routes}
+        self.assertIn(("/agy-broker/.well-known/jwks.json", "GET"), route_map)
+
+        handler = route_map[("/agy-broker/.well-known/jwks.json", "GET")]
+        resp = await handler(
+            _FakeRequest(
+                method="GET",
+                url="https://gw.example.com/agy-broker/.well-known/jwks.json",
+                headers={"Accept": "application/json"},
+            )
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.media_type, "application/json")
+        self.assertEqual(json.loads(_resp_bytes(resp).decode("utf-8"))["keys"][0]["kid"], "agy-bk-1")
+        self.assertEqual(len(fake_http.calls), 1)
+        self.assertEqual(fake_http.calls[0]["method"], "GET")
+        self.assertEqual(
+            fake_http.calls[0]["url"],
+            "https://control-plane.internal/api/v1/broker/.well-known/jwks.json",
+        )
+        self.assertEqual(fake_http.calls[0]["headers"].get("X-AGY-Broker-Relay"), "true")
+
+    async def test_admin_ui_lockdown_blocks_unused_oauth_endpoints_and_allows_broker_and_llm_paths(
+        self,
+    ) -> None:
+        downstream_paths: List[str] = []
+
+        async def _downstream_asgi(scope: Any, receive: Any, send: Any) -> None:
+            downstream_paths.append(str(scope.get("path", "")))
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+        asgi_app = otel_ingest._AdminUiLockdownASGI(_downstream_asgi)
+
+        async def _recv() -> Dict[str, Any]:
+            return {"type": "http.request", "body": b""}
+
+        for blocked_path in ("/register", "/authorize", "/token", "/register/", "/TOKEN"):
+            events: List[Dict[str, Any]] = []
+
+            async def _send_blocked(ev: Dict[str, Any], bucket: List[Dict[str, Any]] = events) -> None:
+                bucket.append(ev)
+
+            await asgi_app({"type": "http", "path": blocked_path}, _recv, _send_blocked)
+            self.assertEqual(events[0]["status"], 404, f"Expected 404 for {blocked_path}")
+            self.assertEqual(json.loads(events[1]["body"].decode("utf-8")), {"detail": "Not Found"})
+        self.assertEqual(downstream_paths, [])
+
+        allowed_paths = [
+            "/agy-broker/token",
+            "/agy-broker/.well-known/jwks.json",
+            "/v1/chat/completions",
+        ]
+        for allowed_path in allowed_paths:
+            events = []
+
+            async def _send_allowed(ev: Dict[str, Any], bucket: List[Dict[str, Any]] = events) -> None:
+                bucket.append(ev)
+
+            await asgi_app({"type": "http", "path": allowed_path}, _recv, _send_allowed)
+            self.assertEqual(events[0]["status"], 200, f"Expected 200 pass-through for {allowed_path}")
+        self.assertEqual(downstream_paths, allowed_paths)
 
     async def test_relay_me_usage_forwards_broker_token_dpop_and_iap_signed_jwt(self) -> None:
         def _responder(call: Dict[str, Any]) -> Any:

@@ -69,9 +69,31 @@ import {
   formatTokens,
 } from '../utils/format';
 
-type AuditPlane = 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
+export type AuditPlane = 'finops' | 'tools' | 'soc' | 'alerts' | 'admin';
 type AlertAckFilter = 'all' | 'unacked' | 'acked';
 type AuditTimeWindow = '24h' | '7d' | '30d' | 'all';
+
+function formatFinOpsErrorBadge(errorCode: string): string {
+  const upper = errorCode.trim().toUpperCase();
+  if (
+    upper === 'MODEL_ARMOR_PROMPT_BLOCKED' ||
+    upper === 'MODEL_ARMOR_BLOCKED' ||
+    upper.includes('MODEL_ARMOR')
+  ) {
+    return 'Model Armor blocked';
+  }
+  if (upper === 'BUDGET_EXCEEDED' || upper === 'BUDGET_HARD_STOP') {
+    return 'Budget hard stop';
+  }
+  if (upper === 'MODEL_NOT_ALLOWED') {
+    return 'Model restricted';
+  }
+  if (upper === 'CLIENT_ONLY_REQUIRED') {
+    return 'Client required';
+  }
+  const readable = errorCode.trim().toLowerCase().replace(/_/g, ' ');
+  return readable ? readable.charAt(0).toUpperCase() + readable.slice(1) : errorCode;
+}
 
 const AUDIT_TIME_WINDOWS: Array<{ id: AuditTimeWindow; label: string; hours: number | null }> = [
   { id: '24h', label: '24h', hours: 24 },
@@ -138,6 +160,7 @@ interface AuditLogsPageProps {
   userRole?: UserRole | null;
   initialPlane?: AuditPlane;
   initialStatusClass?: '' | FinOpsStatusClass;
+  onPlaneChange?: (plane: AuditPlane) => void;
 }
 
 export function AuditLogsPage({
@@ -145,9 +168,19 @@ export function AuditLogsPage({
   userRole,
   initialPlane = 'finops',
   initialStatusClass = '',
+  onPlaneChange,
 }: AuditLogsPageProps) {
   const { pushToast } = useToast();
   const [plane, setPlane] = useState<AuditPlane>(initialPlane);
+
+  const selectPlane = useCallback(
+    (nextPlane: AuditPlane) => {
+      setPlane(nextPlane);
+      setPage(1);
+      onPlaneChange?.(nextPlane);
+    },
+    [onPlaneChange],
+  );
   const [finopsEvents, setFinopsEvents] = useState<FinOpsEvent[]>([]);
   const [finopsTotal, setFinopsTotal] = useState(0);
   const [toolEvents, setToolEvents] = useState<ToolUsageEvent[]>([]);
@@ -650,10 +683,7 @@ export function AuditLogsPage({
               data-testid="audit-plane-finops"
               role="tab"
               aria-selected={plane === 'finops'}
-              onClick={() => {
-                setPlane('finops');
-                setPage(1);
-              }}
+              onClick={() => selectPlane('finops')}
               className={`shrink-0 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
                 plane === 'finops'
                   ? 'border-plot font-semibold text-plot'
@@ -668,10 +698,7 @@ export function AuditLogsPage({
               data-testid="audit-plane-tools"
               role="tab"
               aria-selected={plane === 'tools'}
-              onClick={() => {
-                setPlane('tools');
-                setPage(1);
-              }}
+              onClick={() => selectPlane('tools')}
               className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
                 plane === 'tools'
                   ? 'border-plot font-semibold text-plot'
@@ -687,10 +714,7 @@ export function AuditLogsPage({
               data-testid="audit-plane-soc"
               role="tab"
               aria-selected={plane === 'soc'}
-              onClick={() => {
-                setPlane('soc');
-                setPage(1);
-              }}
+              onClick={() => selectPlane('soc')}
               className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
                 plane === 'soc'
                   ? 'border-plot font-semibold text-plot'
@@ -706,10 +730,7 @@ export function AuditLogsPage({
               data-testid="audit-plane-alerts"
               role="tab"
               aria-selected={plane === 'alerts'}
-              onClick={() => {
-                setPlane('alerts');
-                setPage(1);
-              }}
+              onClick={() => selectPlane('alerts')}
               className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
                 plane === 'alerts'
                   ? 'border-plot font-semibold text-plot'
@@ -731,10 +752,7 @@ export function AuditLogsPage({
                 data-testid="audit-plane-admin"
                 role="tab"
                 aria-selected={plane === 'admin'}
-                onClick={() => {
-                  setPlane('admin');
-                  setPage(1);
-                }}
+                onClick={() => selectPlane('admin')}
                 className={`inline-flex shrink-0 items-center gap-1.5 border-b-2 pb-2.5 pt-1 font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plot/40 ${
                   plane === 'admin'
                     ? 'border-plot font-semibold text-plot'
@@ -839,13 +857,13 @@ export function AuditLogsPage({
               type="text"
               placeholder={
                 plane === 'finops'
-                  ? 'Filter user, model, request ID…'
+                  ? 'Filter user, model, ID…'
                   : plane === 'tools'
-                    ? 'Filter tool, MCP server, user, trace…'
+                    ? 'Filter tool, MCP, user…'
                     : plane === 'soc'
-                      ? 'Filter user, finding, prompt…'
+                      ? 'Filter user, finding…'
                       : plane === 'admin'
-                        ? 'Filter actor, action, target…'
+                        ? 'Filter actor, action…'
                         : 'Filter scope, user, model…'
               }
               value={search}
@@ -1231,18 +1249,18 @@ export function AuditLogsPage({
                           <td className="px-2 py-2.5 font-mono-tabular text-[11px] text-muted whitespace-nowrap">
                             {formatDateTime(ev.eventTs)}
                           </td>
-                          <td className="max-w-[165px] px-2 py-2.5">
+                          <td className="max-w-[195px] px-2 py-2.5">
                             <p
                               title={ev.userEmail}
                               className="truncate font-mono-tabular text-[11.5px] font-medium text-ink"
                             >
                               {ev.userEmail}
                             </p>
-                            <p
+                            <div
                               title={userMetaTitle}
-                              className="flex items-center gap-1 overflow-hidden font-mono-tabular text-[10.5px] text-muted"
+                              className="mt-0.5 flex flex-wrap items-center gap-x-1 gap-y-1 font-mono-tabular text-[10.5px] text-muted"
                             >
-                              <span className="truncate">
+                              <span className="max-w-[130px] truncate">
                                 {ev.clientSurface}
                                 {ev.authMethod ? ` · ${ev.authMethod}` : ''}
                               </span>
@@ -1252,11 +1270,14 @@ export function AuditLogsPage({
                                 · {ev.httpStatus}
                               </span>
                               {ev.errorCode ? (
-                                <span className="shrink-0 rounded bg-status-blocked-bg px-1 py-0 text-[9.5px] font-semibold text-status-blocked">
-                                  {ev.errorCode}
+                                <span
+                                  title={ev.errorCode}
+                                  className="inline-flex shrink-0 items-center whitespace-nowrap rounded bg-status-blocked-bg px-1.5 py-0.5 font-sans text-[10px] font-medium leading-none text-status-blocked"
+                                >
+                                  {formatFinOpsErrorBadge(ev.errorCode)}
                                 </span>
                               ) : null}
-                            </p>
+                            </div>
                           </td>
                           <td
                             className="max-w-[110px] px-2 py-2.5 font-mono-tabular text-[11px]"
