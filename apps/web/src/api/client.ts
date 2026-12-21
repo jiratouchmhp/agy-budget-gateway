@@ -19,6 +19,8 @@ import type {
   BulkApplyBudgetInput,
   BulkApplyBudgetResponse,
   BulkApplyDailyCapMode,
+  BulkAssignUsersInput,
+  BulkAssignUsersResponse,
   BusinessUnit,
   ChargebackReportResponse,
   CreateBUInput,
@@ -33,6 +35,7 @@ import type {
   CreateUserInput,
   CrossSourceOffboardPolicy,
   DecideTopUpInput,
+  DeleteScopeResponse,
   DiscoveredIdpGroup,
   DisplayCurrency,
   EmergencyTopUpInput,
@@ -149,6 +152,7 @@ import type {
   UpdateIdpSourceInput,
   UpdateModelCatalogInput,
   UpdateOpsSettingsInput,
+  UpdateOrgInput,
   UpdatePartnerFederationInput,
   UpdateTeamInput,
   UpdateUserInput,
@@ -163,6 +167,9 @@ import type {
 export type {
   AuthPosture,
   BulkApplyDailyCapMode,
+  BulkAssignUsersInput,
+  BulkAssignUsersResponse,
+  DeleteScopeResponse,
   DisplayCurrency,
   EnrollmentDeepLinks,
   IdpRoleManagementMode,
@@ -786,6 +793,20 @@ export async function createOrganization(input: CreateOrgInput): Promise<Organiz
   return res.organization ?? res;
 }
 
+export async function updateOrganization(
+  orgId: string,
+  input: UpdateOrgInput,
+): Promise<Organization> {
+  const res = await requestJson<{ organization?: Organization } & Organization>(
+    `/api/v1/hierarchy/orgs/${encodeURIComponent(orgId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(input),
+    },
+  );
+  return res.organization ?? res;
+}
+
 export async function createBusinessUnit(input: CreateBUInput): Promise<BusinessUnit> {
   const res = await requestJson<{ businessUnit?: BusinessUnit } & BusinessUnit>(
     '/api/v1/hierarchy/bus',
@@ -807,6 +828,19 @@ export async function updateBusinessUnit(
   });
 }
 
+export async function deleteBusinessUnit(
+  buId: string,
+  reassignToBuId?: string,
+): Promise<DeleteScopeResponse> {
+  const qs = toQueryString({ reassignToBuId: reassignToBuId?.trim() || undefined });
+  return requestJson<DeleteScopeResponse>(
+    `/api/v1/hierarchy/bus/${encodeURIComponent(buId)}${qs}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
 export async function createTeam(input: CreateTeamInput): Promise<Team> {
   const res = await requestJson<{ team?: Team } & Team>('/api/v1/hierarchy/teams', {
     method: 'POST',
@@ -822,6 +856,19 @@ export async function updateTeam(teamId: string, input: UpdateTeamInput): Promis
   });
 }
 
+export async function deleteTeam(
+  teamId: string,
+  reassignToTeamId?: string,
+): Promise<DeleteScopeResponse> {
+  const qs = toQueryString({ reassignToTeamId: reassignToTeamId?.trim() || undefined });
+  return requestJson<DeleteScopeResponse>(
+    `/api/v1/hierarchy/teams/${encodeURIComponent(teamId)}${qs}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
 export async function createUser(
   input: CreateUserInput & { password?: string },
 ): Promise<User> {
@@ -835,6 +882,24 @@ export async function createUser(
 export async function updateUser(userId: string, input: UpdateUserInput): Promise<User> {
   return requestJson<User>(`/api/v1/hierarchy/users/${encodeURIComponent(userId)}`, {
     method: 'PATCH',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteUser(userId: string): Promise<DeleteScopeResponse> {
+  return requestJson<DeleteScopeResponse>(
+    `/api/v1/hierarchy/users/${encodeURIComponent(userId)}`,
+    {
+      method: 'DELETE',
+    },
+  );
+}
+
+export async function bulkAssignUsers(
+  input: BulkAssignUsersInput,
+): Promise<BulkAssignUsersResponse> {
+  return requestJson<BulkAssignUsersResponse>('/api/v1/hierarchy/users/bulk-assign', {
+    method: 'POST',
     body: JSON.stringify(input),
   });
 }

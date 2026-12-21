@@ -1118,6 +1118,7 @@ export function App() {
                       pendingTopupsCount={pendingTopupsCount}
                       onPendingCountChange={setPendingTopupsCount}
                       onInspectUsage={handleInspectScopeUsage}
+                      onOrgSummaryChange={setOrgQuota}
                       openAddUserNonce={addUserNonce}
                     />
                   ) : activeSection === 'gateway' ? (

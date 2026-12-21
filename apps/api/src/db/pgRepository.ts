@@ -2106,6 +2106,17 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows[0] ? mapOrgRow(res.rows[0]) : null;
   }
 
+  public async deleteOrganization(orgId: string): Promise<boolean> {
+    return this.withTransaction(async () => {
+      await this.query(
+        "DELETE FROM budget_policies WHERE scope_type = 'org' AND scope_id = $1",
+        [orgId],
+      );
+      const res = await this.query('DELETE FROM organizations WHERE org_id = $1', [orgId]);
+      return (res.rowCount ?? 0) > 0;
+    });
+  }
+
   // Business Units
   public async listBusinessUnits(orgId?: string): Promise<BusinessUnit[]> {
     const res = orgId
@@ -2151,6 +2162,82 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ],
     );
     return res.rows[0] ? mapBuRow(res.rows[0]) : null;
+  }
+
+  public async deleteBusinessUnit(
+    buId: string,
+    options?: { reassignToBuId?: string },
+  ): Promise<{
+    deleted: boolean;
+    reassignedTeams: number;
+    reassignedUsers: number;
+    reassignedMappings: number;
+    affectedUserIds: string[];
+  }> {
+    return this.withTransaction(async () => {
+      const existing = await this.getBusinessUnit(buId);
+      if (!existing) {
+        return {
+          deleted: false,
+          reassignedTeams: 0,
+          reassignedUsers: 0,
+          reassignedMappings: 0,
+          affectedUserIds: [],
+        };
+      }
+      let reassignedTeams = 0;
+      let reassignedUsers = 0;
+      let reassignedMappings = 0;
+      let affectedUserIds: string[] = [];
+
+      const targetBuId = options?.reassignToBuId?.trim();
+      if (targetBuId) {
+        if (targetBuId === buId) {
+          throw new Error('Cannot reassign business unit to itself');
+        }
+        const targetBu = await this.getBusinessUnit(targetBuId);
+        if (!targetBu) {
+          throw new Error(`Target business unit '${targetBuId}' not found`);
+        }
+        const userRows = await this.query(
+          'SELECT user_id::text AS user_id FROM users WHERE bu_id = $1',
+          [buId],
+        );
+        affectedUserIds = userRows.rows.map((r) => String(r.user_id));
+
+        const teamsRes = await this.query(
+          'UPDATE teams SET bu_id = $1, org_id = $2, updated_at = NOW() WHERE bu_id = $3',
+          [targetBu.buId, targetBu.orgId, buId],
+        );
+        reassignedTeams = teamsRes.rowCount ?? 0;
+
+        const usersRes = await this.query(
+          'UPDATE users SET bu_id = $1, org_id = $2, updated_at = NOW() WHERE bu_id = $3',
+          [targetBu.buId, targetBu.orgId, buId],
+        );
+        reassignedUsers = usersRes.rowCount ?? 0;
+
+        const mappingsRes = await this.query(
+          'UPDATE idp_group_mappings SET bu_id = $1, org_id = $2 WHERE bu_id = $3',
+          [targetBu.buId, targetBu.orgId, buId],
+        );
+        reassignedMappings = mappingsRes.rowCount ?? 0;
+      }
+
+      await this.query(
+        "DELETE FROM budget_policies WHERE scope_type = 'bu' AND scope_id = $1",
+        [buId],
+      );
+      const deleteRes = await this.query('DELETE FROM business_units WHERE bu_id = $1', [buId]);
+
+      return {
+        deleted: (deleteRes.rowCount ?? 0) > 0,
+        reassignedTeams,
+        reassignedUsers,
+        reassignedMappings,
+        affectedUserIds,
+      };
+    });
   }
 
   // Teams
@@ -2212,6 +2299,98 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ]);
     }
     return res.rows[0] ? mapTeamRow(res.rows[0]) : null;
+  }
+
+  public async deleteTeam(
+    teamId: string,
+    options?: { reassignToTeamId?: string },
+  ): Promise<{
+    deleted: boolean;
+    reassignedUsers: number;
+    reassignedMappings: number;
+    affectedUserIds: string[];
+  }> {
+    return this.withTransaction(async () => {
+      const existing = await this.getTeam(teamId);
+      if (!existing) {
+        return {
+          deleted: false,
+          reassignedUsers: 0,
+          reassignedMappings: 0,
+          affectedUserIds: [],
+        };
+      }
+      let reassignedUsers = 0;
+      let reassignedMappings = 0;
+      let affectedUserIds: string[] = [];
+
+      const targetTeamId = options?.reassignToTeamId?.trim();
+      if (targetTeamId) {
+        if (targetTeamId === teamId) {
+          throw new Error('Cannot reassign team to itself');
+        }
+        const targetTeam = await this.getTeam(targetTeamId);
+        if (!targetTeam) {
+          throw new Error(`Target team '${targetTeamId}' not found`);
+        }
+        const userRows = await this.query(
+          'SELECT user_id::text AS user_id FROM users WHERE team_id = $1',
+          [teamId],
+        );
+        affectedUserIds = userRows.rows.map((r) => String(r.user_id));
+
+        const usersRes = await this.query(
+          'UPDATE users SET team_id = $1, bu_id = $2, org_id = $3, updated_at = NOW() WHERE team_id = $4',
+          [targetTeam.teamId, targetTeam.buId, targetTeam.orgId, teamId],
+        );
+        reassignedUsers = usersRes.rowCount ?? 0;
+
+        const mappingsRes = await this.query(
+          'UPDATE idp_group_mappings SET team_id = $1, bu_id = $2, org_id = $3 WHERE team_id = $4',
+          [targetTeam.teamId, targetTeam.buId, targetTeam.orgId, teamId],
+        );
+        reassignedMappings = mappingsRes.rowCount ?? 0;
+
+        await this.query(
+          'UPDATE idp_config SET default_team_id = $1, updated_at = NOW() WHERE default_team_id = $2',
+          [targetTeam.teamId, teamId],
+        );
+        await this.query(
+          'UPDATE idp_sources SET default_team_id = $1, updated_at = NOW() WHERE default_team_id = $2',
+          [targetTeam.teamId, teamId],
+        );
+        await this.query(
+          'UPDATE partner_federation_configs SET default_team_id = $1, updated_at = NOW() WHERE default_team_id = $2',
+          [targetTeam.teamId, teamId],
+        );
+      } else {
+        await this.query(
+          'UPDATE idp_config SET default_team_id = NULL, updated_at = NOW() WHERE default_team_id = $1',
+          [teamId],
+        );
+        await this.query(
+          'UPDATE idp_sources SET default_team_id = NULL, updated_at = NOW() WHERE default_team_id = $1',
+          [teamId],
+        );
+        await this.query(
+          'UPDATE partner_federation_configs SET default_team_id = NULL, updated_at = NOW() WHERE default_team_id = $1',
+          [teamId],
+        );
+      }
+
+      await this.query(
+        "DELETE FROM budget_policies WHERE scope_type = 'team' AND scope_id = $1",
+        [teamId],
+      );
+      const deleteRes = await this.query('DELETE FROM teams WHERE team_id = $1', [teamId]);
+
+      return {
+        deleted: (deleteRes.rowCount ?? 0) > 0,
+        reassignedUsers,
+        reassignedMappings,
+        affectedUserIds,
+      };
+    });
   }
 
   // Users
@@ -2414,6 +2593,29 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
     return res.rows[0] ? mapUserRow(res.rows[0]) : null;
   }
 
+  public async deleteUser(userId: string): Promise<boolean> {
+    return this.withTransaction(async () => {
+      // Remove dependent rows while preserving immutable compliance/telemetry ledgers
+      // (finops_events, tool_usage_events, soc_audit_events, admin_audit_events).
+      await this.query('DELETE FROM topup_requests WHERE requester_user_id::text = $1', [
+        userId,
+      ]);
+      await this.query('DELETE FROM partner_sso_codes WHERE user_id::text = $1', [userId]);
+      await this.query('DELETE FROM broker_enrollments WHERE approved_user_id::text = $1', [
+        userId,
+      ]);
+      await this.query('DELETE FROM enrolled_devices WHERE user_id::text = $1', [userId]);
+      await this.query('DELETE FROM issued_keys WHERE user_id::text = $1', [userId]);
+      await this.query('DELETE FROM user_identities WHERE user_id::text = $1', [userId]);
+      await this.query(
+        "DELETE FROM budget_policies WHERE scope_type = 'user' AND scope_id = $1",
+        [userId],
+      );
+      const res = await this.query('DELETE FROM users WHERE user_id::text = $1', [userId]);
+      return (res.rowCount ?? 0) > 0;
+    });
+  }
+
   public async getUserPasswordHashByEmail(email: string): Promise<string | null> {
     const res = await this.query(
       'SELECT password_hash FROM users WHERE LOWER(email) = LOWER($1)',
@@ -2529,6 +2731,14 @@ export class PgControlPlaneRepository implements ControlPlaneRepository {
       ],
     );
     return mapPolicyRow(res.rows[0]);
+  }
+
+  public async deleteBudgetPolicy(scopeType: ScopeType, scopeId: string): Promise<boolean> {
+    const res = await this.query(
+      'DELETE FROM budget_policies WHERE scope_type = $1 AND scope_id = $2',
+      [scopeType, scopeId],
+    );
+    return (res.rowCount ?? 0) > 0;
   }
 
   public async applyTopUpToPolicy(

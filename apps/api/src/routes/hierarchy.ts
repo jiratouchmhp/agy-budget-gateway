@@ -2,11 +2,14 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   AdminSetUserPasswordInputSchema,
   BulkApplyBudgetInputSchema,
+  BulkAssignUsersInputSchema,
   CreateBUInputSchema,
   CreateOrgInputSchema,
   CreateTeamInputSchema,
   CreateUserInputSchema,
   DEFAULT_DOWNGRADE_MAP,
+  DeleteBuInputSchema,
+  DeleteTeamInputSchema,
   ScopeTypeSchema,
   UpdateBUInputSchema,
   UpdateOrgInputSchema,
@@ -17,6 +20,9 @@ import {
   type BudgetPolicy,
   type BudgetStatus,
   type BulkApplyBudgetResponse,
+  type BulkAssignUsersResponse,
+  type BusinessUnit,
+  type DeleteScopeResponse,
   type EnforcementScope,
   type IdpConfig,
   type IdpProvider,
@@ -25,6 +31,8 @@ import {
   type PaginatedUsersResponse,
   type ScopeBudgetMetrics,
   type ScopeType,
+  type Team,
+  type UpdateUserInput,
   type User,
   type UserIdentityLink,
   type UserRole,
@@ -693,6 +701,62 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     return updated;
   });
 
+  app.delete<{ Params: { orgId: string } }>(
+    '/api/v1/hierarchy/orgs/:orgId',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin') {
+        return reply.code(403).send({
+          error: 'Only organization administrators can delete organizations',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+
+      const org = await services.repo.getOrganization(req.params.orgId);
+      if (!org) {
+        return reply.code(404).send({ error: 'Organization not found', code: 'NOT_FOUND' });
+      }
+
+      const orgs = await services.repo.listOrganizations();
+      const activeOrgs = orgs.filter((o) => o.active);
+      if (orgs.length <= 1 || (org.active && activeOrgs.length <= 1)) {
+        return reply.code(409).send({
+          error: 'Cannot delete the last remaining active organization.',
+          code: 'LAST_ORG_PROTECTED',
+        });
+      }
+
+      const bus = await services.repo.listBusinessUnits(org.orgId);
+      if (bus.length > 0) {
+        return reply.code(409).send({
+          error: `Cannot delete organization '${org.name}' while it still contains ${bus.length} business ${bus.length === 1 ? 'unit' : 'units'}. Delete or reassign business units first.`,
+          code: 'ORG_NOT_EMPTY',
+          buCount: bus.length,
+        });
+      }
+
+      const deleted = await services.repo.deleteOrganization(org.orgId);
+      if (!deleted) {
+        return reply.code(404).send({ error: 'Organization not found', code: 'NOT_FOUND' });
+      }
+      await services.budgetEngine.deletePolicyFromRedis('org', org.orgId);
+      await recordAdminAudit(services, req, {
+        action: 'org.delete',
+        targetType: 'org',
+        targetId: org.orgId,
+        summary: `Deleted organization '${org.name}'`,
+        before: org,
+      });
+
+      const response: DeleteScopeResponse = {
+        deleted: true,
+        scopeType: 'org',
+        scopeId: org.orgId,
+      };
+      return reply.code(200).send(response);
+    },
+  );
+
   // Business Unit CRUD
   app.post('/api/v1/hierarchy/bus', async (req, reply) => {
     const input = parseOrReply(CreateBUInputSchema, req.body, reply);
@@ -742,6 +806,137 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
       after: updated,
     });
     return updated;
+  });
+
+  app.delete<{ Params: { buId: string } }>('/api/v1/hierarchy/bus/:buId', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role !== 'org_admin') {
+      return reply.code(403).send({
+        error: 'Only organization administrators can delete business units',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    const rawBody =
+      req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const rawQuery =
+      req.query && typeof req.query === 'object' && !Array.isArray(req.query)
+        ? (req.query as Record<string, unknown>)
+        : {};
+    const rawReassignToBuId =
+      rawBody.reassignToBuId !== undefined ? rawBody.reassignToBuId : rawQuery.reassignToBuId;
+    const input = parseOrReply(
+      DeleteBuInputSchema,
+      rawReassignToBuId !== undefined ? { reassignToBuId: rawReassignToBuId } : {},
+      reply,
+    );
+    if (!input) return;
+    const reassignToBuId = input.reassignToBuId;
+
+    const bu = await services.repo.getBusinessUnit(req.params.buId);
+    if (!bu) {
+      return reply.code(404).send({ error: 'Business unit not found', code: 'NOT_FOUND' });
+    }
+
+    const busInOrg = await services.repo.listBusinessUnits(bu.orgId);
+    const activeBusInOrg = busInOrg.filter((b) => b.active);
+    if (busInOrg.length <= 1 || (bu.active && activeBusInOrg.length <= 1)) {
+      return reply.code(409).send({
+        error: 'Cannot delete the last remaining active business unit in this organization.',
+        code: 'LAST_BU_PROTECTED',
+      });
+    }
+
+    const [teams, users, allMappings] = await Promise.all([
+      services.repo.listTeams(bu.buId),
+      services.repo.listUsers({ buId: bu.buId }),
+      services.repo.listIdpGroupMappings(),
+    ]);
+    const mappings = allMappings.filter((m) => m.buId === bu.buId);
+
+    if ((teams.length > 0 || users.length > 0 || mappings.length > 0) && !reassignToBuId) {
+      return reply.code(409).send({
+        error: `Business unit '${bu.name}' is not empty (${teams.length} teams, ${users.length} users, ${mappings.length} IdP mappings). Specify reassignToBuId to reassign them before deleting.`,
+        code: 'BU_NOT_EMPTY',
+        teamCount: teams.length,
+        userCount: users.length,
+        mappingCount: mappings.length,
+      });
+    }
+
+    let targetBu: BusinessUnit | null = null;
+    if (reassignToBuId) {
+      if (reassignToBuId === bu.buId) {
+        return reply.code(400).send({
+          error: 'Cannot reassign a business unit to itself.',
+          code: 'INVALID_REASSIGN_TARGET',
+        });
+      }
+      targetBu = await services.repo.getBusinessUnit(reassignToBuId);
+      if (!targetBu) {
+        return reply.code(404).send({
+          error: `Target business unit '${reassignToBuId}' not found`,
+          code: 'BU_NOT_FOUND',
+        });
+      }
+      if (targetBu.orgId !== bu.orgId) {
+        return reply.code(400).send({
+          error: 'Target business unit must belong to the same organization.',
+          code: 'INVALID_REASSIGN_TARGET',
+        });
+      }
+      if (!targetBu.active) {
+        return reply.code(400).send({
+          error: `Target business unit '${targetBu.name}' is inactive.`,
+          code: 'INVALID_REASSIGN_TARGET',
+        });
+      }
+    }
+
+    const deleteResult = await services.repo.deleteBusinessUnit(bu.buId, { reassignToBuId });
+    if (!deleteResult.deleted) {
+      return reply.code(404).send({ error: 'Business unit not found', code: 'NOT_FOUND' });
+    }
+
+    if (deleteResult.affectedUserIds.length > 0) {
+      const affectedUsers = (
+        await Promise.all(deleteResult.affectedUserIds.map((uid) => services.repo.getUser(uid)))
+      ).filter((u): u is User => u !== null);
+      await Promise.all(
+        affectedUsers.map((u) => services.budgetEngine.syncUserIdentityToRedis(u)),
+      );
+    }
+    await services.budgetEngine.deletePolicyFromRedis('bu', bu.buId);
+
+    await recordAdminAudit(services, req, {
+      action: 'bu.delete',
+      targetType: 'bu',
+      targetId: bu.buId,
+      summary: reassignToBuId
+        ? `Deleted business unit '${bu.name}' and reassigned ${deleteResult.reassignedTeams} team(s), ${deleteResult.reassignedUsers} user(s), and ${deleteResult.reassignedMappings} mapping(s) to '${targetBu?.name ?? reassignToBuId}'`
+        : `Deleted empty business unit '${bu.name}'`,
+      before: bu,
+      after: {
+        deleted: true,
+        reassignToBuId: reassignToBuId ?? null,
+        reassignToBuName: targetBu?.name ?? null,
+        reassignedTeams: deleteResult.reassignedTeams,
+        reassignedUsers: deleteResult.reassignedUsers,
+        reassignedMappings: deleteResult.reassignedMappings,
+      },
+    });
+
+    const response: DeleteScopeResponse = {
+      deleted: true,
+      scopeType: 'bu',
+      scopeId: bu.buId,
+      reassignedTeams: deleteResult.reassignedTeams,
+      reassignedUsers: deleteResult.reassignedUsers,
+      reassignedMappings: deleteResult.reassignedMappings,
+    };
+    return reply.code(200).send(response);
   });
 
   // Team CRUD
@@ -839,6 +1034,157 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     });
     return refreshed;
   });
+
+  app.delete<{ Params: { teamId: string } }>(
+    '/api/v1/hierarchy/teams/:teamId',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+        return reply.code(403).send({
+          error: 'Only organization or business unit administrators can delete teams',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+
+      const rawBody =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const rawQuery =
+        req.query && typeof req.query === 'object' && !Array.isArray(req.query)
+          ? (req.query as Record<string, unknown>)
+          : {};
+      const rawReassignToTeamId =
+        rawBody.reassignToTeamId !== undefined
+          ? rawBody.reassignToTeamId
+          : rawQuery.reassignToTeamId;
+      const input = parseOrReply(
+        DeleteTeamInputSchema,
+        rawReassignToTeamId !== undefined ? { reassignToTeamId: rawReassignToTeamId } : {},
+        reply,
+      );
+      if (!input) return;
+      const reassignToTeamId = input.reassignToTeamId;
+
+      const team = await services.repo.getTeam(req.params.teamId);
+      if (!team) {
+        return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
+      }
+
+      if (authUser?.role === 'bu_admin' && team.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins can only delete teams within their own business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+
+      const allTeams = await services.repo.listTeams();
+      const teamsInOrg = allTeams.filter((t) => t.orgId === team.orgId);
+      const activeTeamsInOrg = teamsInOrg.filter((t) => t.active);
+      if (teamsInOrg.length <= 1 || (team.active && activeTeamsInOrg.length <= 1)) {
+        return reply.code(409).send({
+          error: 'Cannot delete the last remaining active team in this organization.',
+          code: 'LAST_TEAM_PROTECTED',
+        });
+      }
+      if (authUser?.role === 'bu_admin') {
+        const teamsInBu = teamsInOrg.filter((t) => t.buId === authUser.buId);
+        const activeTeamsInBu = teamsInBu.filter((t) => t.active);
+        if (teamsInBu.length <= 1 || (team.active && activeTeamsInBu.length <= 1)) {
+          return reply.code(409).send({
+            error: 'Cannot delete the last remaining active team in your business unit.',
+            code: 'LAST_TEAM_PROTECTED',
+          });
+        }
+      }
+
+      const [users, allMappings] = await Promise.all([
+        services.repo.listUsers({ teamId: team.teamId }),
+        services.repo.listIdpGroupMappings(),
+      ]);
+      const mappings = allMappings.filter((m) => m.teamId === team.teamId);
+
+      if ((users.length > 0 || mappings.length > 0) && !reassignToTeamId) {
+        return reply.code(409).send({
+          error: `Team '${team.name}' is not empty (${users.length} users, ${mappings.length} IdP mappings). Specify reassignToTeamId to reassign them before deleting.`,
+          code: 'TEAM_NOT_EMPTY',
+          userCount: users.length,
+          mappingCount: mappings.length,
+        });
+      }
+
+      let targetTeam: Team | null = null;
+      if (reassignToTeamId) {
+        if (reassignToTeamId === team.teamId) {
+          return reply.code(400).send({
+            error: 'Cannot reassign a team to itself.',
+            code: 'INVALID_REASSIGN_TARGET',
+          });
+        }
+        targetTeam = await services.repo.getTeam(reassignToTeamId);
+        if (!targetTeam) {
+          return reply.code(404).send({
+            error: `Target team '${reassignToTeamId}' not found`,
+            code: 'TEAM_NOT_FOUND',
+          });
+        }
+        if (authUser?.role === 'bu_admin' && targetTeam.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error:
+              'BU admins can only reassign team members to another team within their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (!targetTeam.active) {
+          return reply.code(400).send({
+            error: `Target team '${targetTeam.name}' is inactive.`,
+            code: 'INVALID_REASSIGN_TARGET',
+          });
+        }
+      }
+
+      const deleteResult = await services.repo.deleteTeam(team.teamId, { reassignToTeamId });
+      if (!deleteResult.deleted) {
+        return reply.code(404).send({ error: 'Team not found', code: 'NOT_FOUND' });
+      }
+
+      if (deleteResult.affectedUserIds.length > 0) {
+        const affectedUsers = (
+          await Promise.all(deleteResult.affectedUserIds.map((uid) => services.repo.getUser(uid)))
+        ).filter((u): u is User => u !== null);
+        await Promise.all(
+          affectedUsers.map((u) => services.budgetEngine.syncUserIdentityToRedis(u)),
+        );
+      }
+      await services.budgetEngine.deletePolicyFromRedis('team', team.teamId);
+
+      await recordAdminAudit(services, req, {
+        action: 'team.delete',
+        targetType: 'team',
+        targetId: team.teamId,
+        summary: reassignToTeamId
+          ? `Deleted team '${team.name}' and reassigned ${deleteResult.reassignedUsers} user(s) and ${deleteResult.reassignedMappings} mapping(s) to '${targetTeam?.name ?? reassignToTeamId}'`
+          : `Deleted empty team '${team.name}'`,
+        before: team,
+        after: {
+          deleted: true,
+          reassignToTeamId: reassignToTeamId ?? null,
+          reassignToTeamName: targetTeam?.name ?? null,
+          reassignedUsers: deleteResult.reassignedUsers,
+          reassignedMappings: deleteResult.reassignedMappings,
+        },
+      });
+
+      const response: DeleteScopeResponse = {
+        deleted: true,
+        scopeType: 'team',
+        scopeId: team.teamId,
+        reassignedUsers: deleteResult.reassignedUsers,
+        reassignedMappings: deleteResult.reassignedMappings,
+      };
+      return reply.code(200).send(response);
+    },
+  );
 
   // User CRUD
   app.post('/api/v1/hierarchy/users', async (req, reply) => {
@@ -1136,6 +1482,346 @@ export function registerHierarchyRoutes(app: FastifyInstance, services: AppServi
     });
 
     return updated;
+  });
+
+  app.delete<{ Params: { userId: string } }>(
+    '/api/v1/hierarchy/users/:userId',
+    async (req, reply) => {
+      const authUser = getAuthenticatedUser(req);
+      if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+        return reply.code(403).send({
+          error: 'Only organization or business unit administrators can delete users',
+          code: 'FORBIDDEN_ROLE',
+        });
+      }
+
+      const existing = await services.repo.getUser(req.params.userId);
+      if (!existing) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+
+      if (authUser?.role === 'bu_admin') {
+        if (existing.buId !== authUser.buId) {
+          return reply.code(403).send({
+            error: 'BU admins can only delete users within their own business unit',
+            code: 'FORBIDDEN_BU_SCOPE',
+          });
+        }
+        if (existing.role === 'org_admin') {
+          return reply.code(403).send({
+            error: 'BU admins cannot delete organization administrators',
+            code: 'FORBIDDEN_ROLE_ESCALATION',
+          });
+        }
+      }
+
+      if (authUser && authUser.userId === existing.userId) {
+        return reply.code(409).send({
+          error: 'Administrators cannot delete their own account.',
+          code: 'SELF_DELETE_FORBIDDEN',
+        });
+      }
+
+      if (
+        await wouldLeaveZeroActiveOrgAdmins(services, existing.userId, existing.role, 'offboarded')
+      ) {
+        return reply.code(409).send({
+          error: 'Cannot delete the last active organization administrator.',
+          code: 'LAST_ORG_ADMIN_PROTECTED',
+        });
+      }
+
+      const revokedDevices = await services.repo.revokeAllDevicesForUser(
+        existing.userId,
+        'user_deleted',
+      );
+      await services.budgetEngine.revokeUserInRedis(
+        existing.userId,
+        revokedDevices.map((d) => d.deviceId),
+      );
+      const revokedKeys = await services.repo.revokeAllUserKeys(existing.userId, 'user_deleted');
+      for (const k of revokedKeys) {
+        try {
+          await services.litellmClient.deleteKey(k.litellmKeyHash);
+        } catch (err) {
+          req.log.warn(
+            {
+              userId: existing.userId,
+              keyId: k.keyId,
+              err: err instanceof Error ? err.message : String(err),
+            },
+            'Non-fatal LiteLLM /key/delete failure during user deletion (Redis revocation already enforced)',
+          );
+        }
+      }
+
+      const deleted = await services.repo.deleteUser(existing.userId);
+      if (!deleted) {
+        return reply.code(404).send({ error: 'User not found', code: 'NOT_FOUND' });
+      }
+      await services.budgetEngine.deleteUserIdentityFromRedis(existing);
+
+      await recordAdminAudit(services, req, {
+        action: 'user.delete',
+        targetType: 'user',
+        targetId: existing.userId,
+        summary: `Deleted user '${existing.email}' (${existing.role}) and revoked ${revokedKeys.length} key(s) & ${revokedDevices.length} device(s)`,
+        before: {
+          email: existing.email,
+          displayName: existing.displayName,
+          role: existing.role,
+          teamId: existing.teamId,
+          buId: existing.buId,
+          status: existing.status,
+          keysRevoked: revokedKeys.length,
+          devicesRevoked: revokedDevices.length,
+        },
+        after: {
+          deleted: true,
+          keysRevoked: revokedKeys.length,
+          devicesRevoked: revokedDevices.length,
+        },
+      });
+
+      const response: DeleteScopeResponse = {
+        deleted: true,
+        scopeType: 'user',
+        scopeId: existing.userId,
+        keysRevoked: revokedKeys.length,
+        devicesRevoked: revokedDevices.length,
+      };
+      return reply.code(200).send(response);
+    },
+  );
+
+  app.post('/api/v1/hierarchy/users/bulk-assign', async (req, reply) => {
+    const authUser = getAuthenticatedUser(req);
+    if (authUser && authUser.role !== 'org_admin' && authUser.role !== 'bu_admin') {
+      return reply.code(403).send({
+        error: 'Only organization or business unit administrators can bulk-assign users',
+        code: 'FORBIDDEN_ROLE',
+      });
+    }
+
+    const input = parseOrReply(BulkAssignUsersInputSchema, req.body, reply);
+    if (!input) return;
+
+    if (authUser?.role === 'bu_admin' && input.targetRole === 'org_admin') {
+      return reply.code(403).send({
+        error: 'BU admins cannot assign the org_admin role',
+        code: 'FORBIDDEN_ROLE_ESCALATION',
+      });
+    }
+
+    let targetTeam: Team | null = null;
+    let targetBu: BusinessUnit | null = null;
+    if (input.targetTeamId) {
+      targetTeam = await services.repo.getTeam(input.targetTeamId);
+      if (!targetTeam) {
+        return reply.code(404).send({
+          error: `Team '${input.targetTeamId}' not found`,
+          code: 'TEAM_NOT_FOUND',
+        });
+      }
+      if (authUser?.role === 'bu_admin' && targetTeam.buId !== authUser.buId) {
+        return reply.code(403).send({
+          error: 'BU admins cannot move users to teams in another business unit',
+          code: 'FORBIDDEN_BU_SCOPE',
+        });
+      }
+      if (!targetTeam.active) {
+        return reply.code(400).send({
+          error: `Target team '${targetTeam.name}' is inactive`,
+          code: 'TEAM_INACTIVE',
+        });
+      }
+      targetBu = await services.repo.getBusinessUnit(targetTeam.buId);
+    }
+
+    const uniqueUserIds = Array.from(new Set(input.userIds));
+    const [loadedUsers, activeUsers] = await Promise.all([
+      Promise.all(uniqueUserIds.map((uid) => services.repo.getUser(uid))),
+      services.repo.listUsers({ status: 'active' }),
+    ]);
+
+    const activeOrgAdminIds = new Set(
+      activeUsers.filter((u) => u.role === 'org_admin').map((u) => u.userId),
+    );
+
+    const eligibleUsers: User[] = [];
+    const skippedReasons: Array<{ userId: string; email?: string; reason: string }> = [];
+
+    for (let i = 0; i < uniqueUserIds.length; i += 1) {
+      const userId = uniqueUserIds[i];
+      const user = loadedUsers[i];
+      if (!user) {
+        skippedReasons.push({ userId, reason: 'not_found' });
+        continue;
+      }
+      if (authUser?.role === 'bu_admin' && user.buId !== authUser.buId) {
+        skippedReasons.push({ userId: user.userId, reason: 'bu_scope_forbidden' });
+        continue;
+      }
+      if (authUser?.role === 'bu_admin' && user.role === 'org_admin') {
+        skippedReasons.push({
+          userId: user.userId,
+          email: user.email,
+          reason: 'org_admin_protected',
+        });
+        continue;
+      }
+      if (
+        authUser &&
+        authUser.userId === user.userId &&
+        (input.targetStatus === 'suspended' || input.targetStatus === 'offboarded')
+      ) {
+        skippedReasons.push({
+          userId: user.userId,
+          email: user.email,
+          reason: 'self_status_change_forbidden',
+        });
+        continue;
+      }
+
+      const nextRole = input.targetRole ?? user.role;
+      const nextStatus = input.targetStatus ?? user.status;
+      const wasActiveOrgAdmin = activeOrgAdminIds.has(user.userId);
+      const willBeActiveOrgAdmin = nextRole === 'org_admin' && nextStatus === 'active';
+
+      if (wasActiveOrgAdmin && !willBeActiveOrgAdmin && activeOrgAdminIds.size <= 1) {
+        skippedReasons.push({
+          userId: user.userId,
+          email: user.email,
+          reason: 'last_org_admin_protected',
+        });
+        continue;
+      }
+
+      const teamChanged = Boolean(
+        targetTeam && (user.teamId !== targetTeam.teamId || user.buId !== targetTeam.buId),
+      );
+      const roleChanged = Boolean(input.targetRole && user.role !== input.targetRole);
+      const statusChanged = Boolean(input.targetStatus && user.status !== input.targetStatus);
+      if (!teamChanged && !roleChanged && !statusChanged) {
+        skippedReasons.push({
+          userId: user.userId,
+          email: user.email,
+          reason: 'unchanged',
+        });
+        continue;
+      }
+
+      if (wasActiveOrgAdmin && !willBeActiveOrgAdmin) {
+        activeOrgAdminIds.delete(user.userId);
+      } else if (!wasActiveOrgAdmin && willBeActiveOrgAdmin) {
+        activeOrgAdminIds.add(user.userId);
+      }
+      eligibleUsers.push(user);
+    }
+
+    if (input.dryRun === true) {
+      const response: BulkAssignUsersResponse = {
+        dryRun: true,
+        requestedCount: uniqueUserIds.length,
+        updatedCount: eligibleUsers.length,
+        skippedCount: skippedReasons.length,
+        skippedReasons,
+        targetTeamId: targetTeam?.teamId ?? null,
+        targetTeamName: targetTeam?.name ?? null,
+        targetBuId: targetTeam?.buId ?? null,
+        targetBuName: targetBu?.name ?? null,
+        targetRole: input.targetRole ?? null,
+        targetStatus: input.targetStatus ?? null,
+      };
+      return reply.code(200).send(response);
+    }
+
+    let updatedCount = 0;
+    for (const user of eligibleUsers) {
+      const patch: UpdateUserInput = {};
+      if (targetTeam) {
+        patch.teamId = targetTeam.teamId;
+        patch.buId = targetTeam.buId;
+      }
+      if (input.targetRole) {
+        patch.role = input.targetRole;
+      }
+      if (input.targetStatus) {
+        patch.status = input.targetStatus;
+        if (input.targetStatus === 'suspended' || input.targetStatus === 'offboarded') {
+          patch.statusSource = 'admin';
+        } else if (input.targetStatus === 'active' && user.status !== 'active') {
+          patch.statusSource = 'idp';
+        }
+      }
+
+      const updated = await services.repo.updateUser(user.userId, patch);
+      if (!updated) {
+        skippedReasons.push({ userId: user.userId, email: user.email, reason: 'not_found' });
+        continue;
+      }
+      updatedCount += 1;
+      await services.budgetEngine.syncUserIdentityToRedis(updated);
+
+      if (input.targetStatus === 'suspended' || input.targetStatus === 'offboarded') {
+        const reason =
+          input.targetStatus === 'offboarded' ? 'user_bulk_offboarded' : 'user_bulk_suspended';
+        const revokedDevices = await services.repo.revokeAllDevicesForUser(
+          updated.userId,
+          reason,
+        );
+        await services.budgetEngine.revokeUserInRedis(
+          updated.userId,
+          revokedDevices.map((d) => d.deviceId),
+        );
+        const revokedKeys = await services.repo.revokeAllUserKeys(updated.userId, reason);
+        for (const k of revokedKeys) {
+          try {
+            await services.litellmClient.deleteKey(k.litellmKeyHash);
+          } catch (err) {
+            req.log.warn(
+              {
+                userId: updated.userId,
+                keyId: k.keyId,
+                err: err instanceof Error ? err.message : String(err),
+              },
+              'Non-fatal LiteLLM /key/delete failure during bulk user status update',
+            );
+          }
+        }
+      }
+    }
+
+    await recordAdminAudit(services, req, {
+      action: 'user.bulk_assign',
+      targetType: targetTeam ? 'team' : 'user_batch',
+      targetId: targetTeam?.teamId ?? `batch:${updatedCount}`,
+      summary: `Bulk-assigned ${updatedCount} user(s) (${skippedReasons.length} skipped)${targetTeam ? ` to team '${targetTeam.name}'` : ''}${input.targetRole ? `, role=${input.targetRole}` : ''}${input.targetStatus ? `, status=${input.targetStatus}` : ''}`,
+      after: {
+        requestedCount: uniqueUserIds.length,
+        updatedCount,
+        skippedCount: skippedReasons.length,
+        targetTeamId: targetTeam?.teamId ?? null,
+        targetBuId: targetTeam?.buId ?? null,
+        targetRole: input.targetRole ?? null,
+        targetStatus: input.targetStatus ?? null,
+      },
+    });
+
+    const response: BulkAssignUsersResponse = {
+      dryRun: false,
+      requestedCount: uniqueUserIds.length,
+      updatedCount,
+      skippedCount: skippedReasons.length,
+      skippedReasons,
+      targetTeamId: targetTeam?.teamId ?? null,
+      targetTeamName: targetTeam?.name ?? null,
+      targetBuId: targetTeam?.buId ?? null,
+      targetBuName: targetBu?.name ?? null,
+      targetRole: input.targetRole ?? null,
+      targetStatus: input.targetStatus ?? null,
+    };
+    return reply.code(200).send(response);
   });
 
   // Bulk apply user monthly/daily budget caps to a team, BU, or explicit user list (3-state dailyCapMode + dryRun)

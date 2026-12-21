@@ -312,6 +312,33 @@ export interface UpdateUserInput {
   identityConflictDetail?: string | null;
 }
 
+export type { DeleteBuInput, DeleteTeamInput, BulkAssignUsersInput } from './schemas.js';
+
+export interface BulkAssignUsersResponse {
+  dryRun: boolean;
+  requestedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  skippedReasons: Array<{ userId: string; email?: string; reason: string }>;
+  targetTeamId?: string | null;
+  targetTeamName?: string | null;
+  targetBuId?: string | null;
+  targetBuName?: string | null;
+  targetRole?: UserRole | null;
+  targetStatus?: UserStatus | null;
+}
+
+export interface DeleteScopeResponse {
+  deleted: true;
+  scopeType: 'org' | 'bu' | 'team' | 'user';
+  scopeId: string;
+  reassignedTeams?: number;
+  reassignedUsers?: number;
+  reassignedMappings?: number;
+  keysRevoked?: number;
+  devicesRevoked?: number;
+}
+
 // ---------------------------------------------------------------------------
 // (b) Hierarchical Budget Policy CRUD
 // ---------------------------------------------------------------------------

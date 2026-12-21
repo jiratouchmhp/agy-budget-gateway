@@ -14,18 +14,21 @@ import {
 } from '@agy/shared';
 import {
   AlertTriangle,
+  Archive,
   Building2,
   ChevronLeft,
   ChevronRight,
   DollarSign,
   Edit3,
   Layers,
+  Loader2,
   PauseCircle,
   PieChart,
   Plus,
   Search,
   ShieldCheck,
   SlidersHorizontal,
+  Trash2,
   UserMinus,
   UserPlus,
   Users,
@@ -34,6 +37,7 @@ import {
 import {
   buildUsersExportCsvUrl,
   bulkApplyCap,
+  bulkAssignUsers,
   getHierarchy,
   getModels,
   getOpsSettings,
@@ -42,6 +46,7 @@ import {
   updateUser,
   type BulkApplyCapResponse,
 } from '../api/client';
+import { AssignMembersDrawer, type AssignMembersTarget } from '../components/AssignMembersDrawer';
 import { BudgetBar } from '../components/BudgetBar';
 import { CreateEntityDrawer, type EntityDrawerState } from '../components/CreateEntityDrawer';
 import { DownloadIcon, RefreshCwIcon } from '../components/icons/ShadcnIcons';
@@ -53,6 +58,7 @@ import {
   QuotaDonutRing,
   SegmentedMicroMeter,
 } from '../components/preline/PrelinePrimitives';
+import { ScopeDeleteModal, type ScopeDeleteTarget } from '../components/ScopeDeleteModal';
 import { SlideOverDrawer } from '../components/SlideOverDrawer';
 import { BudgetStatusTag, StatusTag, UserStatusTag } from '../components/StatusTag';
 import { useToast } from '../components/ToastProvider';
@@ -89,6 +95,13 @@ interface BudgetsWorkspaceProps {
   pendingTopupsCount: number;
   onPendingCountChange?: (count: number) => void;
   onInspectUsage?: (scopeType: ScopeType, scopeId: string) => void;
+  onOrgSummaryChange?: (summary: {
+    spendUsd: number;
+    limitUsd: number;
+    utilizationPct: number;
+    orgName: string;
+    monthlyUncapped?: boolean;
+  }) => void;
   openAddUserNonce?: number;
 }
 
@@ -173,9 +186,12 @@ export function BudgetsWorkspace({
   pendingTopupsCount,
   onPendingCountChange,
   onInspectUsage,
+  onOrgSummaryChange,
   openAddUserNonce = 0,
 }: BudgetsWorkspaceProps) {
   const { pushToast } = useToast();
+  const onOrgSummaryChangeRef = useRef(onOrgSummaryChange);
+  onOrgSummaryChangeRef.current = onOrgSummaryChange;
   const effectiveRole: UserRole | null =
     userRole ?? (capabilities?.authMode === 'dev_open' ? 'org_admin' : null);
   const roleCaps = getRoleCapabilities(effectiveRole);
@@ -225,10 +241,23 @@ export function BudgetsWorkspace({
   >(null);
   const peopleAbortRef = useRef<AbortController | null>(null);
 
-  // Drawers
+  // Structure archived scope visibility & bulk user selection state
+  const [showArchivedScopes, setShowArchivedScopes] = useState(false);
+  const [selectedUserIds, setSelectedUserIds] = useState<Set<string>>(() => new Set());
+  const [bulkMoveTeamId, setBulkMoveTeamId] = useState('');
+  const [bulkSetRole, setBulkSetRole] = useState<UserRole | ''>('');
+  const [bulkUserBusy, setBulkUserBusy] = useState(false);
+  const [bulkConfirmStatus, setBulkConfirmStatus] = useState<'suspended' | 'offboarded' | null>(
+    null,
+  );
+  const [activeOrgAdminCount, setActiveOrgAdminCount] = useState<number | null>(null);
+
+  // Drawers & Modals
   const [policyTarget, setPolicyTarget] = useState<PolicyTarget | null>(null);
   const [entityDrawer, setEntityDrawer] = useState<EntityDrawerState>(null);
   const [topUpTarget, setTopUpTarget] = useState<TopUpDrawerTarget | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ScopeDeleteTarget>(null);
+  const [assignTarget, setAssignTarget] = useState<AssignMembersTarget | null>(null);
 
   // Bulk Apply Cap Drawer (BUD-06: 3-state dailyCapMode + dryRun Preview Impact)
   const [bulkOpen, setBulkOpen] = useState(false);
@@ -288,6 +317,16 @@ export function BudgetsWorkspace({
       ]);
       setTree(h);
       setModels(m);
+      const latestOrg = h.organizations?.[0];
+      if (latestOrg && onOrgSummaryChangeRef.current) {
+        onOrgSummaryChangeRef.current({
+          spendUsd: latestOrg.monthlySpendUsd,
+          limitUsd: latestOrg.effectiveLimitUsd,
+          utilizationPct: latestOrg.utilizationPct,
+          orgName: latestOrg.name,
+          monthlyUncapped: latestOrg.monthlyUncapped,
+        });
+      }
       if (ops?.defaultResetTimezone) setOrgTimezone(ops.defaultResetTimezone);
     } catch (err) {
       setTreeError(err instanceof Error ? err.message : 'Failed to load budget structure');
@@ -342,6 +381,24 @@ export function BudgetsWorkspace({
     pushToast,
   ]);
 
+  const loadActiveOrgAdminCount = useCallback(async () => {
+    if (!isOrgAdmin) {
+      setActiveOrgAdminCount(null);
+      return;
+    }
+    try {
+      const res = await getPaginatedUsers({
+        role: 'org_admin',
+        userStatus: 'active',
+        page: 1,
+        pageSize: 1,
+      });
+      setActiveOrgAdminCount(res.total);
+    } catch {
+      // keep previous count if lookup fails
+    }
+  }, [isOrgAdmin]);
+
   useEffect(() => {
     void loadStructure(false);
   }, [loadStructure]);
@@ -349,14 +406,47 @@ export function BudgetsWorkspace({
   useEffect(() => {
     if (activeTab === 'people') {
       void loadPeople();
+      void loadActiveOrgAdminCount();
     }
     return () => {
       peopleAbortRef.current?.abort();
     };
-  }, [activeTab, loadPeople]);
+  }, [activeTab, loadPeople, loadActiveOrgAdminCount]);
+
+  // Clear People bulk selection cleanly whenever filters or page change
+  useEffect(() => {
+    setSelectedUserIds(new Set());
+    setBulkConfirmStatus(null);
+  }, [
+    debouncedPeopleQ,
+    filterBuId,
+    filterTeamId,
+    roleFilter,
+    accountStatusFilter,
+    budgetFilter,
+    sortBy,
+    page,
+    pageSize,
+  ]);
 
   const primaryOrg = tree?.organizations[0] ?? null;
   const businessUnits = useMemo(() => primaryOrg?.businessUnits ?? [], [primaryOrg]);
+  const activeBusinessUnits = useMemo(
+    () => businessUnits.filter((bu) => bu.active),
+    [businessUnits],
+  );
+  const archivedScopeCount = useMemo(
+    () =>
+      businessUnits.reduce(
+        (acc, bu) => acc + (bu.active ? 0 : 1) + bu.teams.filter((t) => !t.active).length,
+        0,
+      ),
+    [businessUnits],
+  );
+  const visibleBusinessUnits = useMemo(
+    () => (showArchivedScopes ? businessUnits : activeBusinessUnits),
+    [showArchivedScopes, businessUnits, activeBusinessUnits],
+  );
   const manageableBusinessUnits = useMemo(
     () =>
       isBuAdmin && currentBuId
@@ -375,6 +465,61 @@ export function BudgetsWorkspace({
         : allTeams,
     [allTeams, isBuAdmin, currentBuId],
   );
+  const activeTeamsInScope = useMemo(
+    () => manageableTeams.filter((t) => t.active),
+    [manageableTeams],
+  );
+  const manageableActiveBusWithTeams = useMemo(
+    () =>
+      manageableBusinessUnits
+        .filter((bu) => bu.active)
+        .map((bu) => ({
+          buId: bu.buId,
+          name: bu.name,
+          teams: bu.teams.filter((t) => t.active),
+        }))
+        .filter((bu) => bu.teams.length > 0),
+    [manageableBusinessUnits],
+  );
+
+  const canManageUserRow = useCallback(
+    (u: PaginatedUsersResponse['items'][number]) => {
+      const isSelf = Boolean(
+        (currentUserId && u.userId === currentUserId) ||
+          (operatorEmail &&
+            u.email.trim().toLowerCase() === operatorEmail.trim().toLowerCase()),
+      );
+      const inActorScope =
+        isOrgAdmin ||
+        (isBuAdmin && (!currentBuId || u.buId === currentBuId)) ||
+        (isTeamManager && Boolean(userTeamId) && u.teamId === userTeamId);
+      const isProtectedHigherRole = isBuAdmin && u.role === 'org_admin';
+      return roleCaps.canManageUsers && inActorScope && !isSelf && !isProtectedHigherRole;
+    },
+    [
+      currentUserId,
+      operatorEmail,
+      isOrgAdmin,
+      isBuAdmin,
+      currentBuId,
+      isTeamManager,
+      userTeamId,
+      roleCaps.canManageUsers,
+    ],
+  );
+
+  const eligiblePageUserIds = useMemo(
+    () =>
+      (peopleRes?.items ?? [])
+        .filter((u) => canManageUserRow(u))
+        .map((u) => u.userId),
+    [peopleRes, canManageUserRow],
+  );
+  const allEligiblePageSelected =
+    eligiblePageUserIds.length > 0 &&
+    eligiblePageUserIds.every((id) => selectedUserIds.has(id));
+  const someEligiblePageSelected =
+    eligiblePageUserIds.some((id) => selectedUserIds.has(id)) && !allEligiblePageSelected;
   const drawerOrganizations = useMemo(() => {
     const orgs = tree?.organizations ?? [];
     if (!isBuAdmin || !currentBuId) return orgs;
@@ -460,7 +605,7 @@ export function BudgetsWorkspace({
         description: `Revoked ${pluralize(res.revokedKeysCount, 'active key')}.`,
       });
       setConfirmOffboardUser(null);
-      await Promise.all([loadPeople(), loadStructure(true)]);
+      await Promise.all([loadPeople(), loadStructure(true), loadActiveOrgAdminCount()]);
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -477,7 +622,7 @@ export function BudgetsWorkspace({
     try {
       await updateUser(user.userId, { status: 'active' });
       pushToast({ variant: 'success', title: `Reactivated ${user.displayName}` });
-      await Promise.all([loadPeople(), loadStructure(true)]);
+      await Promise.all([loadPeople(), loadStructure(true), loadActiveOrgAdminCount()]);
     } catch (err) {
       pushToast({
         variant: 'error',
@@ -486,6 +631,73 @@ export function BudgetsWorkspace({
       });
     } finally {
       setBusyUserId(null);
+    }
+  }
+
+  function toggleRowSelection(userId: string) {
+    setBulkConfirmStatus(null);
+    setSelectedUserIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(userId)) next.delete(userId);
+      else next.add(userId);
+      return next;
+    });
+  }
+
+  function toggleAllEligibleOnPage() {
+    setBulkConfirmStatus(null);
+    setSelectedUserIds((prev) => {
+      const next = new Set(prev);
+      if (allEligiblePageSelected) {
+        for (const id of eligiblePageUserIds) next.delete(id);
+      } else {
+        for (const id of eligiblePageUserIds) next.add(id);
+      }
+      return next;
+    });
+  }
+
+  async function handleBulkUserMutation(
+    payload:
+      | { targetTeamId: string }
+      | { targetRole: UserRole }
+      | { targetStatus: 'suspended' | 'offboarded' },
+    actionTitle: string,
+  ) {
+    const userIds = Array.from(selectedUserIds);
+    if (userIds.length === 0) return;
+    setBulkUserBusy(true);
+    try {
+      const res = await bulkAssignUsers({ userIds, ...payload });
+      if (res.updatedCount === 0 && res.skippedCount > 0) {
+        pushToast({
+          variant: 'warning',
+          title: 'No engineers updated',
+          description:
+            res.skippedReasons[0]?.reason ??
+            `${pluralize(res.skippedCount, 'engineer')} skipped.`,
+        });
+      } else {
+        pushToast({
+          variant: res.skippedCount > 0 ? 'warning' : 'success',
+          title: `${actionTitle} (${pluralize(res.updatedCount, 'engineer')})`,
+          description:
+            res.skippedCount > 0
+              ? `${pluralize(res.skippedCount, 'engineer')} skipped (${res.skippedReasons[0]?.reason ?? 'restricted'}).`
+              : 'Directory updated and Redis caps synced.',
+        });
+      }
+      setSelectedUserIds(new Set());
+      setBulkConfirmStatus(null);
+      await Promise.all([loadPeople(), loadStructure(true), loadActiveOrgAdminCount()]);
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Bulk action failed',
+        description: err instanceof Error ? err.message : 'Unable to update selected engineers',
+      });
+    } finally {
+      setBulkUserBusy(false);
     }
   }
 
@@ -626,6 +838,23 @@ export function BudgetsWorkspace({
           {/* Contextual Preline Outline & Primary CTAs */}
           {activeTab === 'structure' && primaryOrg ? (
             <div className="flex flex-wrap items-center gap-2">
+              {archivedScopeCount > 0 ? (
+                <button
+                  type="button"
+                  data-testid="btn-toggle-archived-scopes"
+                  aria-pressed={showArchivedScopes}
+                  onClick={() => setShowArchivedScopes((v) => !v)}
+                  className={cn(
+                    'inline-flex h-9 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 text-[12.5px] font-medium transition-colors',
+                    showArchivedScopes
+                      ? 'border-accent-border bg-accent-subtle text-plot'
+                      : 'border-line bg-card text-mid shadow-[var(--shadow-ledger)] hover:bg-well hover:text-ink',
+                  )}
+                >
+                  <Archive className="size-3.5" strokeWidth={1.75} />
+                  Show archived ({archivedScopeCount})
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => void loadStructure(true)}
@@ -669,7 +898,10 @@ export function BudgetsWorkspace({
                     setEntityDrawer({
                       kind: 'team',
                       defaultOrgId: primaryOrg.orgId,
-                      defaultBuId: (isBuAdmin && currentBuId) || manageableBusinessUnits[0]?.buId,
+                      defaultBuId:
+                        (isBuAdmin && currentBuId) ||
+                        manageableBusinessUnits.find((b) => b.active)?.buId ||
+                        manageableBusinessUnits[0]?.buId,
                     })
                   }
                   className="ledger-btn-primary h-9 text-[12.5px]"
@@ -778,11 +1010,11 @@ export function BudgetsWorkspace({
           <div className="space-y-5" data-testid="hierarchy-page">
             {/* Preline Analytics Survey Budget Burn Hero Card */}
             {(() => {
-              const allocatedBuUsd = businessUnits.reduce(
+              const allocatedBuUsd = activeBusinessUnits.reduce(
                 (acc, b) => acc + (b.policy.monthlyUncapped ? 0 : b.effectiveLimitUsd),
                 0,
               );
-              const hasUncappedBu = businessUnits.some((b) => b.policy.monthlyUncapped);
+              const hasUncappedBu = activeBusinessUnits.some((b) => b.policy.monthlyUncapped);
               const overAllocated =
                 !primaryOrg.policy.monthlyUncapped &&
                 primaryOrg.effectiveLimitUsd > 0 &&
@@ -811,6 +1043,11 @@ export function BudgetsWorkspace({
                             {primaryOrg.name}
                           </h2>
                           <BudgetStatusTag status={primaryOrg.status} />
+                          {primaryOrg.costCenter ? (
+                            <span className="rounded-md border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
+                              {primaryOrg.costCenter}
+                            </span>
+                          ) : null}
                           {overAllocated ? (
                             <span className="inline-flex items-center rounded-full border border-status-alert-border bg-status-alert-bg px-2 py-0.5 font-mono-tabular text-[11px] font-semibold text-status-alert">
                               Over-allocated by{' '}
@@ -833,25 +1070,37 @@ export function BudgetsWorkspace({
                     </div>
 
                     {canManageOrgAndBus ? (
-                      <button
-                        type="button"
-                        id="btn-edit-org-cap"
-                        data-testid="btn-edit-org-cap"
-                        onClick={() =>
-                          setPolicyTarget({
-                            scopeType: 'org',
-                            scopeId: primaryOrg.orgId,
-                            scopeName: primaryOrg.name,
-                            policy: primaryOrg.policy,
-                            monthlySpendUsd: primaryOrg.monthlySpendUsd,
-                            activeTopupUsd: primaryOrg.activeTopupUsd,
-                          })
-                        }
-                        className="ledger-btn-secondary h-9 text-[12.5px]"
-                      >
-                        <SlidersHorizontal className="size-3.5" strokeWidth={1.75} />
-                        Edit cap
-                      </button>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          id="btn-edit-org"
+                          data-testid="btn-edit-org"
+                          onClick={() => setEntityDrawer({ kind: 'edit-org', org: primaryOrg })}
+                          className="ledger-btn-secondary h-9 text-[12.5px]"
+                        >
+                          <Edit3 className="size-3.5" strokeWidth={1.75} />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          id="btn-edit-org-cap"
+                          data-testid="btn-edit-org-cap"
+                          onClick={() =>
+                            setPolicyTarget({
+                              scopeType: 'org',
+                              scopeId: primaryOrg.orgId,
+                              scopeName: primaryOrg.name,
+                              policy: primaryOrg.policy,
+                              monthlySpendUsd: primaryOrg.monthlySpendUsd,
+                              activeTopupUsd: primaryOrg.activeTopupUsd,
+                            })
+                          }
+                          className="ledger-btn-secondary h-9 text-[12.5px]"
+                        >
+                          <SlidersHorizontal className="size-3.5" strokeWidth={1.75} />
+                          Edit cap
+                        </button>
+                      </div>
                     ) : null}
                   </div>
 
@@ -969,8 +1218,10 @@ export function BudgetsWorkspace({
 
             {/* Business Units & Teams — Preline CRM Projects Health Scorecards */}
             <div className="space-y-4">
-              {businessUnits.map((bu) => {
-                const teamCapSum = bu.teams.reduce(
+              {visibleBusinessUnits.map((bu) => {
+                const activeBuTeams = bu.teams.filter((t) => t.active);
+                const visibleTeams = showArchivedScopes ? bu.teams : activeBuTeams;
+                const teamCapSum = activeBuTeams.reduce(
                   (acc, t) => acc + (t.policy.monthlyUncapped ? 0 : t.effectiveLimitUsd),
                   0,
                 );
@@ -978,11 +1229,15 @@ export function BudgetsWorkspace({
                   !bu.policy.monthlyUncapped &&
                   bu.effectiveLimitUsd > 0 &&
                   teamCapSum > bu.effectiveLimitUsd;
+                const cannotDeleteBu = bu.active && activeBusinessUnits.length <= 1;
 
                 return (
                   <section
                     key={bu.buId}
-                    className="overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-ledger)]"
+                    className={cn(
+                      'overflow-hidden rounded-xl border border-line bg-card shadow-[var(--shadow-ledger)]',
+                      !bu.active && 'border-dashed opacity-85',
+                    )}
                   >
                     {/* BU Header Scorecard */}
                     <div className="flex flex-wrap items-start justify-between gap-4 px-5 py-4">
@@ -999,6 +1254,7 @@ export function BudgetsWorkspace({
                               {bu.name}
                             </h3>
                             <BudgetStatusTag status={bu.status} />
+                            {!bu.active ? <StatusTag label="Archived" tone="neutral" /> : null}
                             {bu.costCenter ? (
                               <span className="rounded-md border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[11px] font-medium text-mid">
                                 {bu.costCenter}
@@ -1051,6 +1307,29 @@ export function BudgetsWorkspace({
                             >
                               <Edit3 className="size-3.5" strokeWidth={1.75} />
                               Cap
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`btn-delete-bu-${bu.buId}`}
+                              aria-label={`Delete ${bu.name}`}
+                              title={
+                                cannotDeleteBu
+                                  ? 'Cannot delete the last active business unit'
+                                  : `Delete ${bu.name}`
+                              }
+                              disabled={cannotDeleteBu}
+                              onClick={() =>
+                                setDeleteTarget({
+                                  kind: 'bu',
+                                  bu,
+                                  alternateBus: activeBusinessUnits.filter(
+                                    (alt) => alt.buId !== bu.buId,
+                                  ),
+                                })
+                              }
+                              className="grid size-8 place-items-center rounded-lg border border-line bg-card text-muted shadow-[var(--shadow-ledger)] transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              <Trash2 className="size-3.5" strokeWidth={1.75} />
                             </button>
                           </>
                         ) : null}
@@ -1113,7 +1392,7 @@ export function BudgetsWorkspace({
                             </span>
                           ) : (
                             <span className="text-[11px] text-muted">
-                              across {pluralize(bu.teamCount, 'team')}
+                              across {pluralize(activeBuTeams.length, 'active team')}
                             </span>
                           )}
                         </div>
@@ -1122,20 +1401,37 @@ export function BudgetsWorkspace({
 
                     {/* Teams inside BU — Preline CRM Projects Health Scorecards */}
                     <div className="border-t border-line bg-paper/30 p-4 sm:p-5">
-                      {bu.teams.length === 0 ? (
-                        <p className="py-2 text-[13px] text-muted">
-                          No teams in this business unit.
-                        </p>
+                      {visibleTeams.length === 0 ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13px] text-muted">
+                          <span>
+                            {bu.teams.length > 0
+                              ? 'All teams in this business unit are archived.'
+                              : 'No teams in this business unit.'}
+                          </span>
+                          {bu.teams.length > 0 && !showArchivedScopes ? (
+                            <button
+                              type="button"
+                              onClick={() => setShowArchivedScopes(true)}
+                              className="text-xs font-medium text-plot hover:underline"
+                            >
+                              Show archived ({bu.teams.length})
+                            </button>
+                          ) : null}
+                        </div>
                       ) : (
                         <div className="space-y-3">
-                          {bu.teams.map((tm) => {
+                          {visibleTeams.map((tm) => {
                             const isExpiredCohort = Boolean(
                               tm.expiresAt && Date.parse(tm.expiresAt) <= Date.now(),
                             );
+                            const cannotDeleteTeam = tm.active && activeTeamsInScope.length <= 1;
                             return (
                               <article
                                 key={tm.teamId}
-                                className="rounded-xl border border-line bg-card p-4 transition-colors hover:border-line-strong"
+                                className={cn(
+                                  'rounded-xl border border-line bg-card p-4 transition-colors hover:border-line-strong',
+                                  !tm.active && 'border-dashed opacity-85',
+                                )}
                               >
                                 <div className="flex flex-wrap items-start justify-between gap-3">
                                   <div className="flex min-w-0 items-center gap-3">
@@ -1151,6 +1447,9 @@ export function BudgetsWorkspace({
                                           {tm.name}
                                         </span>
                                         <BudgetStatusTag status={tm.status} />
+                                        {!tm.active ? (
+                                          <StatusTag label="Archived" tone="neutral" />
+                                        ) : null}
                                         {tm.expiresAt ? (
                                           <StatusTag
                                             label={
@@ -1194,6 +1493,26 @@ export function BudgetsWorkspace({
                                     ) : null}
                                     {canManageTeamInBu(tm.buId) ? (
                                       <>
+                                        <button
+                                          type="button"
+                                          data-testid={`btn-assign-team-${tm.teamId}`}
+                                          disabled={!tm.active}
+                                          title={
+                                            tm.active
+                                              ? `Assign engineers to ${tm.name}`
+                                              : 'Reactivate team before assigning engineers'
+                                          }
+                                          onClick={() =>
+                                            setAssignTarget({ team: tm, buName: bu.name })
+                                          }
+                                          className="ledger-btn-secondary h-8 whitespace-nowrap px-2.5 text-[12px]"
+                                        >
+                                          <UserPlus
+                                            className="size-3.5 text-plot"
+                                            strokeWidth={1.75}
+                                          />
+                                          Assign
+                                        </button>
                                         <button
                                           type="button"
                                           onClick={() =>
@@ -1244,6 +1563,33 @@ export function BudgetsWorkspace({
                                             strokeWidth={1.75}
                                           />
                                           Top-up
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-testid={`btn-delete-team-${tm.teamId}`}
+                                          aria-label={`Delete ${tm.name}`}
+                                          title={
+                                            cannotDeleteTeam
+                                              ? 'Cannot delete the last active team'
+                                              : `Delete ${tm.name}`
+                                          }
+                                          disabled={cannotDeleteTeam}
+                                          onClick={() =>
+                                            setDeleteTarget({
+                                              kind: 'team',
+                                              team: tm,
+                                              alternateTeams: activeTeamsInScope
+                                                .filter((alt) => alt.teamId !== tm.teamId)
+                                                .map((alt) => ({
+                                                  teamId: alt.teamId,
+                                                  name: alt.name,
+                                                  buName: alt.buName,
+                                                })),
+                                            })
+                                          }
+                                          className="grid size-8 place-items-center rounded-lg border border-line bg-card text-muted shadow-[var(--shadow-ledger)] transition-colors hover:border-status-blocked-border hover:bg-status-blocked-bg hover:text-status-blocked disabled:cursor-not-allowed disabled:opacity-40"
+                                        >
+                                          <Trash2 className="size-3.5" strokeWidth={1.75} />
                                         </button>
                                       </>
                                     ) : isTeamManager && userTeamId === tm.teamId ? (
@@ -1714,8 +2060,10 @@ export function BudgetsWorkspace({
                         defaultBuId:
                           (isBuAdmin && currentBuId) ||
                           filterBuId ||
+                          manageableBusinessUnits.find((b) => b.active)?.buId ||
                           manageableBusinessUnits[0]?.buId,
-                        defaultTeamId: filterTeamId || manageableTeams[0]?.teamId,
+                        defaultTeamId:
+                          filterTeamId || activeTeamsInScope[0]?.teamId || manageableTeams[0]?.teamId,
                       })
                     }
                     className="ledger-btn-primary h-9 px-3 text-[12.5px]"
@@ -1726,6 +2074,161 @@ export function BudgetsWorkspace({
                 ) : null}
               </div>
             </div>
+
+            {/* Single-Row Inline Bulk Action Bar (shown when >= 1 user selected) */}
+            {canManageUsers && selectedUserIds.size > 0 ? (
+              <div
+                data-testid="people-bulk-bar"
+                className="flex flex-wrap items-center justify-between gap-2.5 border-b border-accent-border bg-accent-subtle/50 px-5 py-2.5"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-full border border-accent-border bg-card px-2.5 py-0.5 font-mono-tabular text-[12px] font-semibold text-plot">
+                    {selectedUserIds.size} selected
+                  </span>
+
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Move selected engineers to team"
+                      data-testid="bulk-move-team-select"
+                      value={bulkMoveTeamId}
+                      onChange={(e) => setBulkMoveTeamId(e.target.value)}
+                      disabled={bulkUserBusy}
+                      className="h-8 max-w-[200px] rounded-lg border border-line bg-card px-2 text-[12px] text-ink focus:border-plot focus:outline-none"
+                    >
+                      <option value="">Move to team…</option>
+                      {manageableActiveBusWithTeams.map((bu) => (
+                        <optgroup key={bu.buId} label={bu.name}>
+                          {bu.teams.map((t) => (
+                            <option key={t.teamId} value={t.teamId}>
+                              {t.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      data-testid="bulk-move-team-btn"
+                      disabled={!bulkMoveTeamId || bulkUserBusy}
+                      onClick={() =>
+                        void handleBulkUserMutation(
+                          { targetTeamId: bulkMoveTeamId },
+                          'Moved engineers',
+                        )
+                      }
+                      className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                    >
+                      Move
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      aria-label="Set role for selected engineers"
+                      data-testid="bulk-set-role-select"
+                      value={bulkSetRole}
+                      onChange={(e) => setBulkSetRole(e.target.value as UserRole | '')}
+                      disabled={bulkUserBusy}
+                      className="h-8 rounded-lg border border-line bg-card px-2 text-[12px] text-ink focus:border-plot focus:outline-none"
+                    >
+                      <option value="">Set role…</option>
+                      <option value="developer">Developer</option>
+                      <option value="team_manager">Team Manager</option>
+                      <option value="finops_viewer">FinOps Viewer</option>
+                      <option value="bu_admin">BU Admin</option>
+                      {isOrgAdmin ? <option value="org_admin">Org Admin</option> : null}
+                    </select>
+                    <button
+                      type="button"
+                      data-testid="bulk-set-role-btn"
+                      disabled={!bulkSetRole || bulkUserBusy}
+                      onClick={() =>
+                        bulkSetRole
+                          ? void handleBulkUserMutation(
+                              { targetRole: bulkSetRole },
+                              `Updated role to ${formatRoleLabel(bulkSetRole)}`,
+                            )
+                          : undefined
+                      }
+                      className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                    >
+                      Apply Role
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {bulkConfirmStatus ? (
+                    <div className="flex items-center gap-1.5 rounded-lg border border-status-blocked-border bg-card px-2.5 py-1 text-[12px]">
+                      <span className="font-medium text-ink">
+                        {bulkConfirmStatus === 'suspended' ? 'Suspend' : 'Offboard'}{' '}
+                        {selectedUserIds.size}?
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="bulk-status-confirm-btn"
+                        disabled={bulkUserBusy}
+                        onClick={() =>
+                          void handleBulkUserMutation(
+                            { targetStatus: bulkConfirmStatus },
+                            bulkConfirmStatus === 'suspended'
+                              ? 'Suspended engineers'
+                              : 'Offboarded engineers',
+                          )
+                        }
+                        className="inline-flex h-6 items-center gap-1 rounded-md bg-status-blocked px-2 text-[11.5px] font-semibold text-white hover:opacity-90 disabled:opacity-50"
+                      >
+                        {bulkUserBusy ? (
+                          <Loader2 className="size-3 animate-spin" strokeWidth={2} />
+                        ) : null}
+                        Confirm
+                      </button>
+                      <button
+                        type="button"
+                        disabled={bulkUserBusy}
+                        onClick={() => setBulkConfirmStatus(null)}
+                        className="rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-muted hover:text-ink"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="bulk-suspend-btn"
+                        disabled={bulkUserBusy}
+                        onClick={() => setBulkConfirmStatus('suspended')}
+                        className="ledger-btn-secondary h-8 px-2.5 text-[12px]"
+                      >
+                        Suspend
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="bulk-offboard-btn"
+                        disabled={bulkUserBusy}
+                        onClick={() => setBulkConfirmStatus('offboarded')}
+                        className="ledger-btn-danger h-8 px-2.5 text-[12px]"
+                      >
+                        Offboard
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="bulk-clear-selection-btn"
+                    disabled={bulkUserBusy}
+                    onClick={() => {
+                      setSelectedUserIds(new Set());
+                      setBulkConfirmStatus(null);
+                    }}
+                    className="px-1.5 py-1 text-[12px] font-medium text-muted transition-colors hover:text-ink"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+            ) : null}
 
             {loadingPeople && !peopleRes ? (
               <div className="p-6">
@@ -1758,7 +2261,25 @@ export function BudgetsWorkspace({
                   <table className="w-full border-collapse text-left text-[12.5px]">
                     <thead>
                       <tr>
-                        <th className="ledger-th pl-4 pr-2.5">Person</th>
+                        {canManageUsers ? (
+                          <th className="ledger-th w-10 pl-4 pr-1">
+                            <input
+                              type="checkbox"
+                              aria-label="Select all eligible engineers on this page"
+                              data-testid="people-select-all-checkbox"
+                              checked={allEligiblePageSelected}
+                              disabled={eligiblePageUserIds.length === 0}
+                              ref={(el) => {
+                                if (el) el.indeterminate = someEligiblePageSelected;
+                              }}
+                              onChange={toggleAllEligibleOnPage}
+                              className="size-4 rounded border-line accent-plot disabled:cursor-not-allowed disabled:opacity-40"
+                            />
+                          </th>
+                        ) : null}
+                        <th className={cn('ledger-th pr-2.5', canManageUsers ? 'pl-2' : 'pl-4')}>
+                          Person
+                        </th>
                         <th className="ledger-th px-2.5">Team / Unit</th>
                         <th className="ledger-th px-2.5">Role</th>
                         <th className="ledger-th px-2.5 text-right">MTD Spend</th>
@@ -1801,13 +2322,44 @@ export function BudgetsWorkspace({
                           isTeamManager &&
                           inActorScope;
                         const userIsLocal = isLocalProvider(u.idpProvider);
+                        const isSelected = selectedUserIds.has(u.userId);
+                        const isLastActiveOrgAdmin =
+                          u.role === 'org_admin' &&
+                          u.userStatus === 'active' &&
+                          activeOrgAdminCount !== null &&
+                          activeOrgAdminCount <= 1;
 
                         return (
                           <tr
                             key={u.userId}
-                            className="transition-colors hover:bg-surface-hover"
+                            className={cn(
+                              'transition-colors hover:bg-surface-hover',
+                              isSelected && 'bg-accent-subtle/35',
+                            )}
                           >
-                            <td className="pl-4 pr-2.5 py-3">
+                            {canManageUsers ? (
+                              <td className="w-10 pl-4 pr-1 py-3">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Select ${u.displayName}`}
+                                  data-testid={`people-select-row-${u.userId}`}
+                                  checked={isSelected}
+                                  disabled={!canManageThisUser}
+                                  title={
+                                    isSelf
+                                      ? 'You cannot bulk-modify your own account'
+                                      : isProtectedHigherRole
+                                        ? 'Org Admin accounts require an Org Admin'
+                                        : !inActorScope
+                                          ? 'Outside your Business Unit scope'
+                                          : undefined
+                                  }
+                                  onChange={() => toggleRowSelection(u.userId)}
+                                  className="size-4 rounded border-line accent-plot disabled:cursor-not-allowed disabled:opacity-40"
+                                />
+                              </td>
+                            ) : null}
+                            <td className={cn('pr-2.5 py-3', canManageUsers ? 'pl-2' : 'pl-4')}>
                               <div className="flex min-w-0 items-center gap-2">
                                 <span
                                   aria-hidden="true"
@@ -2015,25 +2567,42 @@ export function BudgetsWorkspace({
                                   </button>
                                 ) : null}
                                 {canManageThisUser ? (
-                                  u.userStatus === 'active' ? (
+                                  <>
+                                    {u.userStatus === 'active' ? (
+                                      <button
+                                        type="button"
+                                        disabled={busyUserId === u.userId}
+                                        onClick={() => setConfirmOffboardUser(u)}
+                                        className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-status-blocked transition-colors hover:bg-status-blocked-bg disabled:opacity-45"
+                                      >
+                                        Offboard
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={busyUserId === u.userId}
+                                        onClick={() => void handleReactivateUser(u)}
+                                        className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-positive transition-colors hover:bg-positive-soft disabled:opacity-45"
+                                      >
+                                        Reactivate
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
-                                      disabled={busyUserId === u.userId}
-                                      onClick={() => setConfirmOffboardUser(u)}
-                                      className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-status-blocked transition-colors hover:bg-status-blocked-bg disabled:opacity-45"
+                                      data-testid={`btn-delete-user-${u.userId}`}
+                                      aria-label="Delete user"
+                                      title={
+                                        isLastActiveOrgAdmin
+                                          ? 'Cannot delete the only active Org Admin'
+                                          : `Permanently delete ${u.displayName}`
+                                      }
+                                      disabled={isLastActiveOrgAdmin || busyUserId === u.userId}
+                                      onClick={() => setDeleteTarget({ kind: 'user', user: u })}
+                                      className="ml-0.5 inline-grid size-7 place-items-center rounded-md text-muted transition-colors hover:bg-status-blocked-bg hover:text-status-blocked disabled:cursor-not-allowed disabled:opacity-35"
                                     >
-                                      Offboard
+                                      <Trash2 className="size-3.5" strokeWidth={1.75} />
                                     </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      disabled={busyUserId === u.userId}
-                                      onClick={() => void handleReactivateUser(u)}
-                                      className="whitespace-nowrap rounded-md px-1.5 py-1 text-[12px] font-medium text-positive transition-colors hover:bg-positive-soft disabled:opacity-45"
-                                    >
-                                      Reactivate
-                                    </button>
-                                  )
+                                  </>
                                 ) : null}
                               </div>
                             </td>
@@ -2156,7 +2725,38 @@ export function BudgetsWorkspace({
         onClose={() => setEntityDrawer(null)}
         onSaved={() => {
           void loadStructure(true);
-          if (activeTab === 'people') void loadPeople();
+          if (activeTab === 'people') {
+            void loadPeople();
+            void loadActiveOrgAdminCount();
+          }
+        }}
+      />
+
+      <ScopeDeleteModal
+        target={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onDeleted={() => {
+          setSelectedUserIds(new Set());
+          void loadStructure(true);
+          if (activeTab === 'people') {
+            void loadPeople();
+            void loadActiveOrgAdminCount();
+          }
+        }}
+      />
+
+      <AssignMembersDrawer
+        target={assignTarget}
+        isOrgAdmin={isOrgAdmin}
+        isBuAdmin={isBuAdmin}
+        currentBuId={currentBuId}
+        onClose={() => setAssignTarget(null)}
+        onAssigned={() => {
+          void loadStructure(true);
+          if (activeTab === 'people') {
+            void loadPeople();
+            void loadActiveOrgAdminCount();
+          }
         }}
       />
 

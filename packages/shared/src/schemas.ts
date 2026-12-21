@@ -803,6 +803,32 @@ export const ChangeOwnPasswordInputSchema = z.object({
 
 export type ChangeOwnPasswordInput = z.infer<typeof ChangeOwnPasswordInputSchema>;
 
+export const DeleteBuInputSchema = z.object({
+  reassignToBuId: z.string().trim().min(1).max(120).optional(),
+});
+
+export type DeleteBuInput = z.infer<typeof DeleteBuInputSchema>;
+
+export const DeleteTeamInputSchema = z.object({
+  reassignToTeamId: z.string().trim().min(1).max(120).optional(),
+});
+
+export type DeleteTeamInput = z.infer<typeof DeleteTeamInputSchema>;
+
+export const BulkAssignUsersInputSchema = z
+  .object({
+    userIds: z.array(z.string().trim().min(1).max(120)).min(1).max(500),
+    targetTeamId: z.string().trim().min(1).max(120).optional(),
+    targetRole: UserRoleSchema.optional(),
+    targetStatus: UserStatusSchema.optional(),
+    dryRun: z.boolean().optional(),
+  })
+  .refine((v) => Boolean(v.targetTeamId || v.targetRole || v.targetStatus), {
+    message: 'Provide at least one of targetTeamId, targetRole, or targetStatus',
+  });
+
+export type BulkAssignUsersInput = z.infer<typeof BulkAssignUsersInputSchema>;
+
 // ---------------------------------------------------------------------------
 // (b) Budget Policy CRUD Schemas
 // ---------------------------------------------------------------------------

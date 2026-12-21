@@ -474,18 +474,38 @@ export interface ControlPlaneRepository {
   getOrganization(orgId: string): Promise<Organization | null>;
   createOrganization(input: CreateOrgInput): Promise<Organization>;
   updateOrganization(orgId: string, input: UpdateOrgInput): Promise<Organization | null>;
+  deleteOrganization(orgId: string): Promise<boolean>;
 
   // Business Units
   listBusinessUnits(orgId?: string): Promise<BusinessUnit[]>;
   getBusinessUnit(buId: string): Promise<BusinessUnit | null>;
   createBusinessUnit(input: CreateBUInput): Promise<BusinessUnit>;
   updateBusinessUnit(buId: string, input: UpdateBUInput): Promise<BusinessUnit | null>;
+  deleteBusinessUnit(
+    buId: string,
+    options?: { reassignToBuId?: string },
+  ): Promise<{
+    deleted: boolean;
+    reassignedTeams: number;
+    reassignedUsers: number;
+    reassignedMappings: number;
+    affectedUserIds: string[];
+  }>;
 
   // Teams
   listTeams(buId?: string): Promise<Team[]>;
   getTeam(teamId: string): Promise<Team | null>;
   createTeam(input: CreateTeamInput): Promise<Team>;
   updateTeam(teamId: string, input: UpdateTeamInput): Promise<Team | null>;
+  deleteTeam(
+    teamId: string,
+    options?: { reassignToTeamId?: string },
+  ): Promise<{
+    deleted: boolean;
+    reassignedUsers: number;
+    reassignedMappings: number;
+    affectedUserIds: string[];
+  }>;
 
   // Users
   listUsers(filter?: {
@@ -505,6 +525,7 @@ export interface ControlPlaneRepository {
     userId: string,
     input: UpdateUserInput & { lastIdpSyncAt?: string },
   ): Promise<User | null>;
+  deleteUser(userId: string): Promise<boolean>;
   getUserPasswordHashByEmail(email: string): Promise<string | null>;
   setUserPasswordHash(userId: string, passwordHash: string | null): Promise<void>;
 
@@ -516,6 +537,7 @@ export interface ControlPlaneRepository {
     scopeId: string,
     input: UpsertBudgetPolicyInput & { policyId?: string },
   ): Promise<BudgetPolicy>;
+  deleteBudgetPolicy(scopeType: ScopeType, scopeId: string): Promise<boolean>;
   applyTopUpToPolicy(
     scopeType: ScopeType,
     scopeId: string,
@@ -2893,6 +2915,18 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return this.getOrganization(orgId);
   }
 
+  public async deleteOrganization(orgId: string): Promise<boolean> {
+    return this.withTransaction(async () => {
+      this.conn()
+        .prepare("DELETE FROM budget_policies WHERE scope_type = 'org' AND scope_id = ?")
+        .run(orgId);
+      const result = this.conn()
+        .prepare('DELETE FROM organizations WHERE org_id = ?')
+        .run(orgId);
+      return Number(result.changes) > 0;
+    });
+  }
+
   // -------------------------------------------------------------------------
   // Business Units
   // -------------------------------------------------------------------------
@@ -2957,6 +2991,80 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         buId,
       );
     return this.getBusinessUnit(buId);
+  }
+
+  public async deleteBusinessUnit(
+    buId: string,
+    options?: { reassignToBuId?: string },
+  ): Promise<{
+    deleted: boolean;
+    reassignedTeams: number;
+    reassignedUsers: number;
+    reassignedMappings: number;
+    affectedUserIds: string[];
+  }> {
+    return this.withTransaction(async () => {
+      const existing = await this.getBusinessUnit(buId);
+      if (!existing) {
+        return {
+          deleted: false,
+          reassignedTeams: 0,
+          reassignedUsers: 0,
+          reassignedMappings: 0,
+          affectedUserIds: [],
+        };
+      }
+      const now = new Date().toISOString();
+      let reassignedTeams = 0;
+      let reassignedUsers = 0;
+      let reassignedMappings = 0;
+      let affectedUserIds: string[] = [];
+
+      const targetBuId = options?.reassignToBuId?.trim();
+      if (targetBuId) {
+        if (targetBuId === buId) {
+          throw new Error('Cannot reassign business unit to itself');
+        }
+        const targetBu = await this.getBusinessUnit(targetBuId);
+        if (!targetBu) {
+          throw new Error(`Target business unit '${targetBuId}' not found`);
+        }
+        const userRows = this.conn()
+          .prepare('SELECT user_id FROM users WHERE bu_id = ?')
+          .all(buId) as SqlRow[];
+        affectedUserIds = userRows.map((r) => toStr(r.user_id));
+
+        const teamsRes = this.conn()
+          .prepare('UPDATE teams SET bu_id = ?, org_id = ?, updated_at = ? WHERE bu_id = ?')
+          .run(targetBu.buId, targetBu.orgId, now, buId);
+        reassignedTeams = Number(teamsRes.changes);
+
+        const usersRes = this.conn()
+          .prepare('UPDATE users SET bu_id = ?, org_id = ?, updated_at = ? WHERE bu_id = ?')
+          .run(targetBu.buId, targetBu.orgId, now, buId);
+        reassignedUsers = Number(usersRes.changes);
+
+        const mappingsRes = this.conn()
+          .prepare('UPDATE idp_group_mappings SET bu_id = ?, org_id = ? WHERE bu_id = ?')
+          .run(targetBu.buId, targetBu.orgId, buId);
+        reassignedMappings = Number(mappingsRes.changes);
+      }
+
+      this.conn()
+        .prepare("DELETE FROM budget_policies WHERE scope_type = 'bu' AND scope_id = ?")
+        .run(buId);
+      const deleteRes = this.conn()
+        .prepare('DELETE FROM business_units WHERE bu_id = ?')
+        .run(buId);
+
+      return {
+        deleted: Number(deleteRes.changes) > 0,
+        reassignedTeams,
+        reassignedUsers,
+        reassignedMappings,
+        affectedUserIds,
+      };
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -3030,6 +3138,107 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
         .run(nextBuId, now, teamId);
     }
     return this.getTeam(teamId);
+  }
+
+  public async deleteTeam(
+    teamId: string,
+    options?: { reassignToTeamId?: string },
+  ): Promise<{
+    deleted: boolean;
+    reassignedUsers: number;
+    reassignedMappings: number;
+    affectedUserIds: string[];
+  }> {
+    return this.withTransaction(async () => {
+      const existing = await this.getTeam(teamId);
+      if (!existing) {
+        return {
+          deleted: false,
+          reassignedUsers: 0,
+          reassignedMappings: 0,
+          affectedUserIds: [],
+        };
+      }
+      const now = new Date().toISOString();
+      let reassignedUsers = 0;
+      let reassignedMappings = 0;
+      let affectedUserIds: string[] = [];
+
+      const targetTeamId = options?.reassignToTeamId?.trim();
+      if (targetTeamId) {
+        if (targetTeamId === teamId) {
+          throw new Error('Cannot reassign team to itself');
+        }
+        const targetTeam = await this.getTeam(targetTeamId);
+        if (!targetTeam) {
+          throw new Error(`Target team '${targetTeamId}' not found`);
+        }
+        const userRows = this.conn()
+          .prepare('SELECT user_id FROM users WHERE team_id = ?')
+          .all(teamId) as SqlRow[];
+        affectedUserIds = userRows.map((r) => toStr(r.user_id));
+
+        const usersRes = this.conn()
+          .prepare(
+            'UPDATE users SET team_id = ?, bu_id = ?, org_id = ?, updated_at = ? WHERE team_id = ?',
+          )
+          .run(targetTeam.teamId, targetTeam.buId, targetTeam.orgId, now, teamId);
+        reassignedUsers = Number(usersRes.changes);
+
+        const mappingsRes = this.conn()
+          .prepare(
+            'UPDATE idp_group_mappings SET team_id = ?, bu_id = ?, org_id = ? WHERE team_id = ?',
+          )
+          .run(targetTeam.teamId, targetTeam.buId, targetTeam.orgId, teamId);
+        reassignedMappings = Number(mappingsRes.changes);
+
+        this.conn()
+          .prepare(
+            'UPDATE idp_config SET default_team_id = ?, updated_at = ? WHERE default_team_id = ?',
+          )
+          .run(targetTeam.teamId, now, teamId);
+        this.conn()
+          .prepare(
+            'UPDATE idp_sources SET default_team_id = ?, updated_at = ? WHERE default_team_id = ?',
+          )
+          .run(targetTeam.teamId, now, teamId);
+        this.conn()
+          .prepare(
+            'UPDATE partner_federation_configs SET default_team_id = ?, updated_at = ? WHERE default_team_id = ?',
+          )
+          .run(targetTeam.teamId, now, teamId);
+      } else {
+        this.conn()
+          .prepare(
+            'UPDATE idp_config SET default_team_id = NULL, updated_at = ? WHERE default_team_id = ?',
+          )
+          .run(now, teamId);
+        this.conn()
+          .prepare(
+            'UPDATE idp_sources SET default_team_id = NULL, updated_at = ? WHERE default_team_id = ?',
+          )
+          .run(now, teamId);
+        this.conn()
+          .prepare(
+            'UPDATE partner_federation_configs SET default_team_id = NULL, updated_at = ? WHERE default_team_id = ?',
+          )
+          .run(now, teamId);
+      }
+
+      this.conn()
+        .prepare("DELETE FROM budget_policies WHERE scope_type = 'team' AND scope_id = ?")
+        .run(teamId);
+      const deleteRes = this.conn()
+        .prepare('DELETE FROM teams WHERE team_id = ?')
+        .run(teamId);
+
+      return {
+        deleted: Number(deleteRes.changes) > 0,
+        reassignedUsers,
+        reassignedMappings,
+        affectedUserIds,
+      };
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -3231,6 +3440,38 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
     return this.getUser(userId);
   }
 
+  public async deleteUser(userId: string): Promise<boolean> {
+    return this.withTransaction(async () => {
+      // Remove dependent rows while preserving immutable compliance/telemetry ledgers
+      // (finops_events, tool_usage_events, soc_audit_events, admin_audit_events).
+      this.conn()
+        .prepare('DELETE FROM topup_requests WHERE requester_user_id = ?')
+        .run(userId);
+      this.conn()
+        .prepare('DELETE FROM partner_sso_codes WHERE user_id = ?')
+        .run(userId);
+      this.conn()
+        .prepare('DELETE FROM broker_enrollments WHERE approved_user_id = ?')
+        .run(userId);
+      this.conn()
+        .prepare('DELETE FROM enrolled_devices WHERE user_id = ?')
+        .run(userId);
+      this.conn()
+        .prepare('DELETE FROM issued_keys WHERE user_id = ?')
+        .run(userId);
+      this.conn()
+        .prepare('DELETE FROM user_identities WHERE user_id = ?')
+        .run(userId);
+      this.conn()
+        .prepare("DELETE FROM budget_policies WHERE scope_type = 'user' AND scope_id = ?")
+        .run(userId);
+      const result = this.conn()
+        .prepare('DELETE FROM users WHERE user_id = ?')
+        .run(userId);
+      return Number(result.changes) > 0;
+    });
+  }
+
   public async getUserPasswordHashByEmail(email: string): Promise<string | null> {
     const row = this.conn()
       .prepare('SELECT password_hash FROM users WHERE LOWER(email) = LOWER(?)')
@@ -3364,6 +3605,13 @@ export class SqliteControlPlaneRepository implements ControlPlaneRepository {
       );
 
     return (await this.getBudgetPolicy(scopeType, scopeId))!;
+  }
+
+  public async deleteBudgetPolicy(scopeType: ScopeType, scopeId: string): Promise<boolean> {
+    const result = this.conn()
+      .prepare('DELETE FROM budget_policies WHERE scope_type = ? AND scope_id = ?')
+      .run(scopeType, scopeId);
+    return Number(result.changes) > 0;
   }
 
   public async applyTopUpToPolicy(

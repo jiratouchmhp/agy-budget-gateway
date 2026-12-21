@@ -558,12 +558,19 @@ export function getRequiredRolesForRoute(method: string, pathname: string): User
     pathname === '/api/v1/ops/import-config' ||
     pathname === '/api/v1/ops/test-webhook' ||
     pathname === '/api/v1/ops/revoke-phase1-keys' ||
+    // Covers POST/PATCH/DELETE on /api/v1/hierarchy/orgs(/:orgId) and /api/v1/hierarchy/bus(/:buId)
     pathname.startsWith('/api/v1/hierarchy/orgs') ||
     pathname.startsWith('/api/v1/hierarchy/bus')
   ) {
     return ['org_admin'];
   }
-  if (m === 'POST' && /^\/api\/v1\/hierarchy\/users\/[^/]+\/password$/.test(pathname)) {
+  if (
+    (m === 'POST' && /^\/api\/v1\/hierarchy\/users\/[^/]+\/password$/.test(pathname)) ||
+    (m === 'POST' && pathname === '/api/v1/hierarchy/users/bulk-assign') ||
+    (m === 'DELETE' &&
+      (pathname.startsWith('/api/v1/hierarchy/teams/') ||
+        pathname.startsWith('/api/v1/hierarchy/users/')))
+  ) {
     return ['org_admin', 'bu_admin'];
   }
   if (
@@ -780,6 +787,19 @@ export async function buildApp(
   });
 
   setAppRateLimiter(app, rateLimiter);
+
+  // Allow empty JSON bodies on DELETE requests (e.g., clients sending
+  // `Content-Type: application/json` without a body) while preserving Fastify's
+  // prototype-poisoning-safe JSON parser for all non-empty and non-DELETE payloads.
+  const defaultJsonParser = app.getDefaultJsonParser('error', 'error');
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+    const raw = typeof body === 'string' ? body : body.toString('utf8');
+    if (req.method.toUpperCase() === 'DELETE' && raw.trim().length === 0) {
+      done(null, undefined);
+      return;
+    }
+    defaultJsonParser(req, raw, done);
+  });
 
   // Browser Security Headers (LIVE-06) & Zero-Dep Gzip/Brotli Compression (LIVE-09)
   app.addHook('onSend', async (req, reply, payload) => {

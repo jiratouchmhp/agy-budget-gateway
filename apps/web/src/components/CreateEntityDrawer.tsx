@@ -32,6 +32,7 @@ import {
   createUser,
   setUserPassword,
   updateBusinessUnit,
+  updateOrganization,
   updateTeam,
   updateUser,
 } from '../api/client';
@@ -42,6 +43,7 @@ import { BudgetStatusTag, StatusTag, UserStatusTag } from './StatusTag';
 import { useToast } from './ToastProvider';
 
 export type EntityDrawerState =
+  | { kind: 'edit-org'; org: OrgNode }
   | { kind: 'bu'; defaultOrgId: string }
   | { kind: 'edit-bu'; bu: BusinessUnitNode }
   | { kind: 'team'; defaultOrgId: string; defaultBuId?: string }
@@ -169,7 +171,12 @@ export function CreateEntityDrawer({
     setResetPasswordError(null);
     setUserHasLocalPassword(false);
 
-    if (state.kind === 'bu') {
+    if (state.kind === 'edit-org') {
+      setOrgId(state.org.orgId);
+      setName(state.org.name);
+      setCostCenter(state.org.costCenter ?? '');
+      setEntityStatus(state.org.active ? 'active' : 'inactive');
+    } else if (state.kind === 'bu') {
       setOrgId(state.defaultOrgId || organizations[0]?.orgId || '');
       setName('');
       setEmail('');
@@ -181,12 +188,16 @@ export function CreateEntityDrawer({
       setName(state.bu.name);
       setCostCenter(state.bu.costCenter ?? '');
       setEmail(state.bu.buAdminEmail ?? '');
-      setEntityStatus('active');
+      setEntityStatus(state.bu.active ? 'active' : 'inactive');
     } else if (state.kind === 'team') {
       const targetOrgId = state.defaultOrgId || organizations[0]?.orgId || '';
       const org = organizations.find((o) => o.orgId === targetOrgId) ?? organizations[0];
+      const defaultBu =
+        org?.businessUnits.find((b) => b.buId === state.defaultBuId) ??
+        org?.businessUnits.find((b) => b.active) ??
+        org?.businessUnits[0];
       setOrgId(org?.orgId ?? '');
-      setBuId(state.defaultBuId || org?.businessUnits[0]?.buId || '');
+      setBuId(defaultBu?.buId ?? '');
       setName('');
       setEmail('');
       setEntityStatus('active');
@@ -203,8 +214,13 @@ export function CreateEntityDrawer({
       const targetOrgId = state.defaultOrgId || organizations[0]?.orgId || '';
       const org = organizations.find((o) => o.orgId === targetOrgId) ?? organizations[0];
       const bu =
-        org?.businessUnits.find((b) => b.buId === state.defaultBuId) ?? org?.businessUnits[0];
-      const team = bu?.teams.find((t) => t.teamId === state.defaultTeamId) ?? bu?.teams[0];
+        org?.businessUnits.find((b) => b.buId === state.defaultBuId) ??
+        org?.businessUnits.find((b) => b.active) ??
+        org?.businessUnits[0];
+      const team =
+        bu?.teams.find((t) => t.teamId === state.defaultTeamId) ??
+        bu?.teams.find((t) => t.active) ??
+        bu?.teams[0];
       setOrgId(org?.orgId ?? '');
       setBuId(bu?.buId ?? '');
       setTeamId(team?.teamId ?? '');
@@ -236,7 +252,8 @@ export function CreateEntityDrawer({
   useEffect(() => {
     if (!state || (state.kind !== 'user' && state.kind !== 'edit-user')) return;
     if (availableTeams.length > 0 && !availableTeams.some((t) => t.teamId === teamId)) {
-      setTeamId(availableTeams[0].teamId);
+      const nextTeam = availableTeams.find((t) => t.active) ?? availableTeams[0];
+      setTeamId(nextTeam.teamId);
     }
   }, [availableTeams, teamId, state]);
 
@@ -247,7 +264,16 @@ export function CreateEntityDrawer({
     setSaving(true);
 
     try {
-      if (state.kind === 'bu') {
+      if (state.kind === 'edit-org') {
+        await updateOrganization(state.org.orgId, {
+          name: name.trim(),
+          costCenter: costCenter.trim() || null,
+        });
+        pushToast({
+          variant: 'success',
+          title: `Organization "${name.trim()}" updated`,
+        });
+      } else if (state.kind === 'bu') {
         await createBusinessUnit({
           orgId,
           buId: slugId.trim() || undefined,
@@ -398,6 +424,7 @@ export function CreateEntityDrawer({
   }
 
   const titleMap = {
+    'edit-org': 'Edit Organization',
     bu: 'New Business Unit',
     'edit-bu': 'Edit Business Unit',
     team: 'New Engineering Team',
@@ -407,6 +434,7 @@ export function CreateEntityDrawer({
   };
 
   const subtitleMap = {
+    'edit-org': 'Update organization display name and finance cost center.',
     bu: 'Create a top-level cost center under your Organization with its own monthly ceiling.',
     'edit-bu': 'Update Business Unit name, finance cost center, owner email, or lifecycle status.',
     team: 'Create a team under a Business Unit with manager approval routing.',
@@ -416,7 +444,10 @@ export function CreateEntityDrawer({
   };
 
   const isEditMode =
-    state?.kind === 'edit-bu' || state?.kind === 'edit-team' || state?.kind === 'edit-user';
+    state?.kind === 'edit-org' ||
+    state?.kind === 'edit-bu' ||
+    state?.kind === 'edit-team' ||
+    state?.kind === 'edit-user';
   const isEditingIdpManagedUser =
     state?.kind === 'edit-user' && !isLocalIdpProvider(state.user.idpProvider);
   const isRoleIdpManaged =
@@ -426,29 +457,35 @@ export function CreateEntityDrawer({
     (isLocalIdpProvider(state.user.idpProvider) || userHasLocalPassword);
 
   const summaryScopeBadge =
-    state?.kind === 'bu' || state?.kind === 'edit-bu'
-      ? 'Business Unit'
-      : state?.kind === 'team' || state?.kind === 'edit-team'
-        ? 'Team'
-        : 'User';
+    state?.kind === 'edit-org'
+      ? 'Organization'
+      : state?.kind === 'bu' || state?.kind === 'edit-bu'
+        ? 'Business Unit'
+        : state?.kind === 'team' || state?.kind === 'edit-team'
+          ? 'Team'
+          : 'User';
 
   const summaryEntityId =
-    state?.kind === 'edit-bu'
-      ? state.bu.buId
-      : state?.kind === 'edit-team'
-        ? state.team.teamId
-        : state?.kind === 'edit-user'
-          ? state.user.userId
-          : null;
+    state?.kind === 'edit-org'
+      ? state.org.orgId
+      : state?.kind === 'edit-bu'
+        ? state.bu.buId
+        : state?.kind === 'edit-team'
+          ? state.team.teamId
+          : state?.kind === 'edit-user'
+            ? state.user.userId
+            : null;
 
   const existingMetrics =
-    state?.kind === 'edit-bu'
-      ? state.bu
-      : state?.kind === 'edit-team'
-        ? state.team
-        : state?.kind === 'edit-user'
-          ? state.user
-          : null;
+    state?.kind === 'edit-org'
+      ? state.org
+      : state?.kind === 'edit-bu'
+        ? state.bu
+        : state?.kind === 'edit-team'
+          ? state.team
+          : state?.kind === 'edit-user'
+            ? state.user
+            : null;
 
   return (
     <SlideOverDrawer
@@ -606,7 +643,7 @@ export function CreateEntityDrawer({
 
           {/* Hierarchy Placement Section */}
           {(!isEditMode && organizations.length > 1) ||
-          (state.kind !== 'bu' && state.kind !== 'edit-bu') ? (
+          (state.kind !== 'edit-org' && state.kind !== 'bu' && state.kind !== 'edit-bu') ? (
             <section className="space-y-4 border-t border-line pt-4">
               <h3 className="text-xs font-semibold tracking-[0.05em] text-muted uppercase">
                 Hierarchy Placement
@@ -656,11 +693,21 @@ export function CreateEntityDrawer({
                     className="ledger-input"
                   >
                     {availableBUs.map((bu) => (
-                      <option key={bu.buId} value={bu.buId}>
-                        {bu.name} ({bu.buId})
+                      <option
+                        key={bu.buId}
+                        value={bu.buId}
+                        disabled={!bu.active && bu.buId !== buId}
+                      >
+                        {bu.name} ({bu.buId}){!bu.active ? ' · Archived' : ''}
                       </option>
                     ))}
                   </select>
+                  {state.kind === 'edit-team' ? (
+                    <p className="ledger-hint">
+                      Moving a team automatically updates its members&apos; Business Unit and syncs
+                      Redis caps.
+                    </p>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -685,8 +732,12 @@ export function CreateEntityDrawer({
                     className="ledger-input"
                   >
                     {availableTeams.map((team) => (
-                      <option key={team.teamId} value={team.teamId}>
-                        {team.name} ({team.teamId})
+                      <option
+                        key={team.teamId}
+                        value={team.teamId}
+                        disabled={!team.active && team.teamId !== teamId}
+                      >
+                        {team.name} ({team.teamId}){!team.active ? ' · Archived' : ''}
                       </option>
                     ))}
                   </select>
@@ -703,11 +754,13 @@ export function CreateEntityDrawer({
 
             <div>
               <label htmlFor="entity-name" className="ledger-label">
-                {state.kind === 'user' || state.kind === 'edit-user'
-                  ? 'Full Display Name'
-                  : state.kind === 'bu' || state.kind === 'edit-bu'
-                    ? 'Business Unit Name'
-                    : 'Team Name'}
+                {state.kind === 'edit-org'
+                  ? 'Organization Name'
+                  : state.kind === 'user' || state.kind === 'edit-user'
+                    ? 'Full Display Name'
+                    : state.kind === 'bu' || state.kind === 'edit-bu'
+                      ? 'Business Unit Name'
+                      : 'Team Name'}
               </label>
               <input
                 id="entity-name"
@@ -716,17 +769,37 @@ export function CreateEntityDrawer({
                 required
                 minLength={2}
                 placeholder={
-                  state.kind === 'bu' || state.kind === 'edit-bu'
-                    ? 'e.g. Cloud Infrastructure'
-                    : state.kind === 'team' || state.kind === 'edit-team'
-                      ? 'e.g. Payments Core'
-                      : 'e.g. Jordan Kim'
+                  state.kind === 'edit-org'
+                    ? 'e.g. Acme Engineering'
+                    : state.kind === 'bu' || state.kind === 'edit-bu'
+                      ? 'e.g. Cloud Infrastructure'
+                      : state.kind === 'team' || state.kind === 'edit-team'
+                        ? 'e.g. Payments Core'
+                        : 'e.g. Jordan Kim'
                 }
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 className="ledger-input"
               />
             </div>
+
+            {state.kind === 'edit-org' ? (
+              <div>
+                <label htmlFor="entity-org-id" className="ledger-label">
+                  Organization ID
+                </label>
+                <input
+                  id="entity-org-id"
+                  data-testid="entity-org-id"
+                  type="text"
+                  value={state.org.orgId}
+                  disabled
+                  readOnly
+                  className="ledger-input font-mono-tabular"
+                />
+                <p className="ledger-hint">Immutable organization identifier.</p>
+              </div>
+            ) : null}
 
             {state.kind === 'bu' || state.kind === 'team' ? (
               <div>
@@ -745,56 +818,62 @@ export function CreateEntityDrawer({
               </div>
             ) : null}
 
-            {state.kind === 'bu' || state.kind === 'edit-bu' ? (
+            {state.kind === 'edit-org' || state.kind === 'bu' || state.kind === 'edit-bu' ? (
               <div>
                 <label htmlFor="entity-cost-center" className="ledger-label">
-                  Finance Cost Center Code
+                  {state.kind === 'edit-org' ? 'Cost Center' : 'Finance Cost Center Code'}
                 </label>
                 <input
                   id="entity-cost-center"
+                  data-testid="entity-cost-center-input"
                   type="text"
                   placeholder="CC-4120"
                   value={costCenter}
                   onChange={(e) => setCostCenter(e.target.value)}
                   className="ledger-input font-mono-tabular"
                 />
+                {state.kind === 'edit-org' ? (
+                  <p className="ledger-hint">Optional finance chargeback cost center code.</p>
+                ) : null}
               </div>
             ) : null}
 
-            <div>
-              <div className="flex items-center justify-between gap-2">
-                <label htmlFor="entity-email" className="ledger-label">
-                  {state.kind === 'bu' || state.kind === 'edit-bu'
-                    ? 'BU Admin Email'
-                    : state.kind === 'team' || state.kind === 'edit-team'
-                      ? 'Team Manager Email'
-                      : 'Corporate Email'}
-                </label>
-                {isEditingIdpManagedUser ? (
-                  <span className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
-                    IdP-managed
-                  </span>
+            {state.kind !== 'edit-org' ? (
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="entity-email" className="ledger-label">
+                    {state.kind === 'bu' || state.kind === 'edit-bu'
+                      ? 'BU Admin Email'
+                      : state.kind === 'team' || state.kind === 'edit-team'
+                        ? 'Team Manager Email'
+                        : 'Corporate Email'}
+                  </label>
+                  {isEditingIdpManagedUser ? (
+                    <span className="rounded border border-line bg-well px-1.5 py-0.5 font-mono-tabular text-[10px] font-medium text-mid">
+                      IdP-managed
+                    </span>
+                  ) : null}
+                </div>
+                <input
+                  id="entity-email"
+                  data-testid="entity-email-input"
+                  type="email"
+                  required={
+                    state.kind === 'team' || state.kind === 'edit-team' || state.kind === 'user'
+                  }
+                  disabled={state.kind === 'edit-user'}
+                  placeholder="name@company.example.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className="ledger-input font-mono-tabular"
+                />
+                {state.kind === 'bu' || state.kind === 'edit-bu' ? (
+                  <p className="ledger-hint">
+                    Optional primary finance owner for this Business Unit.
+                  </p>
                 ) : null}
               </div>
-              <input
-                id="entity-email"
-                data-testid="entity-email-input"
-                type="email"
-                required={
-                  state.kind === 'team' || state.kind === 'edit-team' || state.kind === 'user'
-                }
-                disabled={state.kind === 'edit-user'}
-                placeholder="name@company.example.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="ledger-input font-mono-tabular"
-              />
-              {state.kind === 'bu' || state.kind === 'edit-bu' ? (
-                <p className="ledger-hint">
-                  Optional primary finance owner for this Business Unit.
-                </p>
-              ) : null}
-            </div>
+            ) : null}
 
             {state.kind === 'team' || state.kind === 'edit-team' ? (
               <div>

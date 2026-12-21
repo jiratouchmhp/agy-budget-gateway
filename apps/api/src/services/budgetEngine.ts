@@ -643,6 +643,37 @@ export class BudgetEngine {
     }
   }
 
+  public async deletePolicyFromRedis(scopeType: ScopeType, scopeId: string): Promise<void> {
+    if (!this.redis || !this._redisConnected) return;
+    const keys = [`agy:policy:${scopeType}:${scopeId}`];
+    if (scopeType === 'user') {
+      keys.push(`agy:policy:user_daily:${scopeId}`);
+    }
+    try {
+      if (typeof this.redis.pipeline === 'function') {
+        const pipe = this.redis.pipeline();
+        for (const key of keys) {
+          pipe.del(key);
+        }
+        const results = await pipe.exec();
+        if (results) {
+          for (const [cmdErr] of results) {
+            if (cmdErr) throw cmdErr;
+          }
+        }
+      } else {
+        for (const key of keys) {
+          await this.redis.del(key);
+        }
+      }
+    } catch (err) {
+      console.error(
+        `[BudgetEngine] Failed to delete policy '${scopeType}:${scopeId}' from Redis:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
   private static serializeModelForRedis(model: ModelCatalogEntry): Record<string, string> {
     const deploymentBackend = model.deploymentBackend ?? 'vertex_model_garden_maas';
     const wireProtocol = model.wireProtocol ?? 'genai';
@@ -961,6 +992,42 @@ export class BudgetEngine {
     } catch (err) {
       console.error(
         `[BudgetEngine] Failed to sync user identity '${user.email}' to Redis:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  public async deleteUserIdentityFromRedis(
+    user: Pick<User, 'userId' | 'email'>,
+  ): Promise<void> {
+    if (!this.redis || !this._redisConnected) return;
+    const emailKey = `agy:user_email:${user.email.trim().toLowerCase()}`;
+    const keys = [
+      `agy:user_id:${user.userId}`,
+      emailKey,
+      `agy:policy:user:${user.userId}`,
+      `agy:policy:user_daily:${user.userId}`,
+    ];
+    try {
+      if (typeof this.redis.pipeline === 'function') {
+        const pipe = this.redis.pipeline();
+        for (const key of keys) {
+          pipe.del(key);
+        }
+        const results = await pipe.exec();
+        if (results) {
+          for (const [cmdErr] of results) {
+            if (cmdErr) throw cmdErr;
+          }
+        }
+      } else {
+        for (const key of keys) {
+          await this.redis.del(key);
+        }
+      }
+    } catch (err) {
+      console.error(
+        `[BudgetEngine] Failed to delete user identity '${user.userId}' from Redis:`,
         err instanceof Error ? err.message : String(err),
       );
     }
