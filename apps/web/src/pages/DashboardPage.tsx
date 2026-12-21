@@ -2044,7 +2044,11 @@ export function DashboardPage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {isOrgAdmin && !onboardingCompleted && onOpenOnboarding ? (
+            {isOrgAdmin &&
+            !onboardingCompleted &&
+            capabilities?.authMode !== 'gcp_identity' &&
+            capabilities?.authMode !== 'oidc_sso' &&
+            onOpenOnboarding ? (
               <button
                 type="button"
                 id="dashboard-resume-onboarding"

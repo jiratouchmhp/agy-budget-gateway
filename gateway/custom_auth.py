@@ -74,15 +74,17 @@ except ImportError:  # pragma: no cover - local unit-test fallback outside LiteL
         def __init__(
             self,
             message: str,
-            type: str = "auth_error",
-            param: Optional[str] = None,
+            type: str,
+            param: Optional[str],
             code: int = 401,
+            headers: Optional[Dict[str, str]] = None,
         ) -> None:
             super().__init__(message)
             self.message = message
             self.type = type
             self.param = param
             self.code = code
+            self.headers = headers
 
     class UserAPIKeyAuth:  # type: ignore[no-redef]
         def __init__(
@@ -531,8 +533,24 @@ def _parse_jwks_payload(raw_jwks: Any) -> Dict[str, Any]:
     return keys_by_kid
 
 
+async def _fetch_broker_jwks_http_fallback() -> Optional[str]:
+    """Fail-safe HTTP(S) JWKS fallback to Control Plane if Redis `agy:broker:jwks` is missing."""
+    if not (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "").strip():
+        return None
+    try:
+        import otel_ingest  # type: ignore[import-not-found]
+
+        relay = getattr(otel_ingest, "_default_broker_relay", None)
+        fetcher = getattr(relay, "fetch_broker_jwks_json", None)
+        if callable(fetcher):
+            return await fetcher()
+    except Exception as exc:
+        logger.warning("Broker HTTP JWKS fallback failed: %s", exc)
+    return None
+
+
 async def _load_broker_jwks(*, force_refresh: bool = False) -> Dict[str, Any]:
-    """Fetch and cache Control Plane ES256 public JWKS from Redis (60s TTL) or `BROKER_JWKS_JSON`."""
+    """Fetch and cache Control Plane ES256 public JWKS from Redis (60s TTL), `BROKER_JWKS_JSON`, or HTTP fallback."""
     global _jwks_cache
     now_mono = time.monotonic()
     if (
@@ -554,13 +572,18 @@ async def _load_broker_jwks(*, force_refresh: bool = False) -> Dict[str, Any]:
     if raw_jwks is None or (isinstance(raw_jwks, (str, bytes)) and not raw_jwks.strip()):
         if env_jwks:
             raw_jwks = env_jwks
-        elif redis_err is not None:
-            logger.exception("Redis JWKS lookup failed (%s): %s", BROKER_JWKS_REDIS_KEY, redis_err)
-            raise ProxyException(
-                message="Broker JWKS store is temporarily unavailable (fail-closed).",
-                type="service_unavailable",
-                code=503,
-            ) from redis_err
+        else:
+            http_jwks = await _fetch_broker_jwks_http_fallback()
+            if http_jwks:
+                raw_jwks = http_jwks
+            elif redis_err is not None:
+                logger.exception("Redis JWKS lookup failed (%s): %s", BROKER_JWKS_REDIS_KEY, redis_err)
+                raise ProxyException(
+                    message="Broker JWKS store is temporarily unavailable (fail-closed).",
+                    type="service_unavailable",
+                    param=None,
+                    code=503,
+                ) from redis_err
 
     keys_by_kid: Dict[str, Any] = {}
     if raw_jwks is not None:
@@ -652,6 +675,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Gateway cryptographic runtime unavailable for DPoP authentication.",
             type="service_unavailable",
+            param=None,
             code=503,
         )
 
@@ -662,6 +686,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message=f"Malformed broker access token: {exc}",
             type="auth_error",
+            param="authorization",
             code=401,
         ) from exc
 
@@ -669,6 +694,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Invalid broker access token header (alg/typ).",
             type="auth_error",
+            param="authorization",
             code=401,
         )
     kid = tok_hdr.get("kid")
@@ -676,6 +702,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Broker access token missing signing key identifier (kid).",
             type="auth_error",
+            param="authorization",
             code=401,
         )
 
@@ -684,6 +711,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message=f"Unknown broker signing key '{kid.strip()}'.",
             type="auth_error",
+            param="authorization",
             code=401,
         )
 
@@ -693,6 +721,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Invalid broker access token signature.",
             type="auth_error",
+            param="authorization",
             code=401,
         ) from exc
 
@@ -700,6 +729,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Invalid broker access token issuer.",
             type="auth_error",
+            param="authorization",
             code=401,
         )
     aud = tok_payload.get("aud")
@@ -710,6 +740,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Invalid broker access token audience.",
             type="auth_error",
+            param="authorization",
             code=401,
         )
 
@@ -719,6 +750,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Broker access token missing valid iat/exp timestamps.",
             type="auth_error",
+            param="authorization",
             code=401,
         )
     now = time.time()
@@ -726,12 +758,14 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Broker access token has expired.",
             type="auth_error",
+            param="authorization",
             code=401,
         )
     if float(exp) <= float(iat) or (float(exp) - float(iat)) > MAX_TOKEN_LIFETIME_SEC:
         raise ProxyException(
             message="Broker access token lifetime exceeds maximum allowed duration.",
             type="auth_error",
+            param="authorization",
             code=401,
         )
 
@@ -747,6 +781,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Broker access token is missing required identity or confirmation claims.",
             type="auth_error",
+            param="authorization",
             code=401,
         )
 
@@ -758,6 +793,7 @@ async def _authenticate_dpop_broker_token(
             raise ProxyException(
                 message="COHORT_EXPIRED: Your cohort access period has expired.",
                 type="auth_error",
+                param="authorization",
                 code=403,
             )
 
@@ -767,6 +803,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Missing required DPoP proof header for agy_bt_ broker token.",
             type="auth_error",
+            param="dpop",
             code=401,
         )
 
@@ -776,6 +813,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message=f"Malformed DPoP proof header: {exc}",
             type="auth_error",
+            param="dpop",
             code=401,
         ) from exc
 
@@ -783,12 +821,14 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message='DPoP header typ must be "dpop+jwt".',
             type="auth_error",
+            param="dpop",
             code=401,
         )
     if dpop_hdr.get("alg") != "ES256":
         raise ProxyException(
             message='DPoP header alg must be "ES256".',
             type="auth_error",
+            param="dpop",
             code=401,
         )
 
@@ -799,6 +839,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message=f"Invalid DPoP embedded P-256 public JWK: {exc}",
             type="auth_error",
+            param="dpop",
             code=401,
         ) from exc
 
@@ -806,6 +847,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="DPoP proof JWK thumbprint does not match access token cnf.jkt.",
             type="auth_error",
+            param="dpop",
             code=401,
         )
 
@@ -815,6 +857,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Invalid DPoP proof signature.",
             type="auth_error",
+            param="dpop",
             code=401,
         ) from exc
 
@@ -823,6 +866,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="DPoP proof is missing a valid jti claim.",
             type="auth_error",
+            param="dpop",
             code=401,
         )
     dpop_jti = dpop_jti.strip()
@@ -832,6 +876,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="DPoP proof is missing htm claim.",
             type="auth_error",
+            param="dpop",
             code=401,
         )
     req_method = getattr(request, "method", None)
@@ -840,6 +885,7 @@ async def _authenticate_dpop_broker_token(
             raise ProxyException(
                 message="DPoP htm does not match request HTTP method.",
                 type="auth_error",
+                param="dpop",
                 code=401,
             )
 
@@ -848,6 +894,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="DPoP proof is missing htu claim.",
             type="auth_error",
+            param="dpop",
             code=401,
         )
     parsed_htu = urlparse(dpop_htu)
@@ -855,6 +902,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="DPoP htu must be a valid HTTP(S) URL.",
             type="auth_error",
+            param="dpop",
             code=401,
         )
     htu_path = _normalize_url_path(parsed_htu.path)
@@ -863,6 +911,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="DPoP htu path does not match request path.",
             type="auth_error",
+            param="dpop",
             code=401,
         )
 
@@ -874,6 +923,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="DPoP ath claim is missing or does not match the bearer access token.",
             type="auth_error",
+            param="dpop",
             code=401,
         )
 
@@ -882,6 +932,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message=f"DPoP proof iat is outside the allowed +-{DPOP_CLOCK_SKEW_SEC}s window.",
             type="auth_error",
+            param="dpop",
             code=401,
         )
 
@@ -893,6 +944,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Enterprise identity directory is temporarily unavailable (fail-closed).",
             type="service_unavailable",
+            param=None,
             code=503,
         ) from exc
 
@@ -904,6 +956,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Enterprise identity directory is temporarily unavailable (fail-closed).",
             type="service_unavailable",
+            param=None,
             code=503,
         ) from exc
     if isinstance(revoked_val, bytes):
@@ -912,6 +965,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="DEVICE_REVOKED: This enrolled device has been revoked.",
             type="auth_error",
+            param="authorization",
             code=401,
         )
 
@@ -925,12 +979,14 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Enterprise identity directory is temporarily unavailable (fail-closed).",
             type="service_unavailable",
+            param=None,
             code=503,
         ) from exc
     if not replay_ok:
         raise ProxyException(
             message="DPoP proof replay detected.",
             type="auth_error",
+            param="dpop",
             code=401,
         )
 
@@ -944,6 +1000,7 @@ async def _authenticate_dpop_broker_token(
         raise ProxyException(
             message="Enterprise identity directory is temporarily unavailable (fail-closed).",
             type="service_unavailable",
+            param=None,
             code=503,
         ) from exc
 
@@ -961,6 +1018,7 @@ async def _authenticate_dpop_broker_token(
             raise ProxyException(
                 message=f"Access denied: user '{effective_email}' is '{user_status}'.",
                 type="auth_error",
+                param="authorization",
                 code=403,
             )
         rec_cohort_exp = record.get("cohort_expires_at")
@@ -970,6 +1028,7 @@ async def _authenticate_dpop_broker_token(
                 raise ProxyException(
                     message="COHORT_EXPIRED: Your cohort access period has expired.",
                     type="auth_error",
+                    param="authorization",
                     code=403,
                 )
         tpm_limit = _opt_positive_int(record.get("tpm_limit"))
@@ -995,6 +1054,7 @@ async def _authenticate_dpop_broker_token(
             raise ProxyException(
                 message="NON_ANTIGRAVITY_CLIENT_BLOCKED: Direct API access is restricted to Antigravity clients.",
                 type="auth_error",
+                param="user-agent",
                 code=403,
             )
 
@@ -1064,6 +1124,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         raise ProxyException(
             message="Workstation mTLS proxy authentication is not enabled on this gateway.",
             type="auth_error",
+            param="client_certificate",
             code=401,
         )
 
@@ -1076,6 +1137,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         raise ProxyException(
             message="Untrusted mTLS proxy headers (invalid load balancer edge secret).",
             type="auth_error",
+            param="x-agy-lb-edge-secret",
             code=401,
         )
 
@@ -1083,6 +1145,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         raise ProxyException(
             message="A valid, CA-verified corporate workstation client certificate is required.",
             type="auth_error",
+            param="client_certificate",
             code=401,
         )
 
@@ -1095,6 +1158,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         raise ProxyException(
             message="Workstation certificate does not contain a corporate email SAN or CN.",
             type="auth_error",
+            param="client_certificate",
             code=403,
         )
 
@@ -1105,6 +1169,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         raise ProxyException(
             message="Enterprise identity directory is temporarily unavailable (fail-closed).",
             type="service_unavailable",
+            param=None,
             code=503,
         ) from exc
 
@@ -1112,6 +1177,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         raise ProxyException(
             message=f"Workstation certificate identity '{email}' is not enrolled in Antigravity Control Plane.",
             type="auth_error",
+            param="client_certificate",
             code=403,
         )
 
@@ -1120,6 +1186,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         raise ProxyException(
             message=f"Access denied: workstation identity '{email}' is '{user_status}'.",
             type="auth_error",
+            param="client_certificate",
             code=403,
         )
 
@@ -1136,6 +1203,7 @@ async def user_api_key_auth(request: Any, api_key: Optional[str] = None) -> User
         raise ProxyException(
             message=f"Workstation identity '{email}' is missing team or user hierarchy mapping.",
             type="auth_error",
+            param="client_certificate",
             code=403,
         )
 

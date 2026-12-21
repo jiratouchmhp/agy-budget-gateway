@@ -1853,7 +1853,7 @@ ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer ${activeKeyToken}`,
                               <ol className="list-decimal space-y-1 pl-4 text-[11.5px] leading-relaxed text-mid">
                                 <li>
                                   {tp.vsixStep1} (
-                                  <code className="font-mono-tabular text-ink">⇧⌘X</code> /{' '}
+                                  <code className="font-mono-tabular text-ink">Cmd+Shift+X</code> /{' '}
                                   <code className="font-mono-tabular text-ink">Ctrl+Shift+X</code>).
                                 </li>
                                 <li>

@@ -402,6 +402,79 @@ class DpopCitizenAuthTests(unittest.IsolatedAsyncioTestCase):
             auth = await custom_auth.user_api_key_auth(req, token)
         self.assertEqual(auth.metadata["auth_phase"], "citizen_dpop")
 
+    async def test_broker_jwks_http_fallback_when_redis_jwks_absent(self) -> None:
+        del self.fake_redis.kv["agy:broker:jwks"]
+        token = self._mint_access_token()
+        req = _FakeRequest(headers={"DPoP": self._mint_dpop(token)})
+        expected_jwks = json.dumps({"keys": [self.broker_jwk]})
+
+        class _FakeJwksHttpClient:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, str, dict]] = []
+
+            async def request(self, method: str, url: str, headers: dict | None = None, **_kw):
+                self.calls.append((method, url, dict(headers or {})))
+                return SimpleNamespace(
+                    status_code=200,
+                    content=expected_jwks.encode("utf-8"),
+                    text=expected_jwks,
+                )
+
+        fake_http = _FakeJwksHttpClient()
+        relay = otel_ingest.BrokerRelayProxy(
+            http_client=fake_http,
+            base_url="https://cp.internal.example",
+            iam_audience="",
+        )
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "BROKER_JWKS_JSON": "",
+                    "CONTROL_PLANE_INTERNAL_URL": "https://cp.internal.example",
+                    "CONTROL_PLANE_IAP_SIGNED_JWT": "false",
+                },
+                clear=False,
+            ),
+            mock.patch.object(otel_ingest, "_default_broker_relay", relay),
+        ):
+            auth = await custom_auth.user_api_key_auth(req, token)
+
+        self.assertEqual(auth.metadata["auth_phase"], "citizen_dpop")
+        self.assertEqual(len(fake_http.calls), 1)
+        self.assertEqual(fake_http.calls[0][0], "GET")
+        self.assertTrue(
+            fake_http.calls[0][1].endswith("/api/v1/broker/.well-known/jwks.json")
+        )
+
+    def test_all_proxy_exception_call_sites_pass_required_param(self) -> None:
+        """Guard against LiteLLM ProxyException.__init__ missing required positional `param`."""
+        import ast
+
+        src = (GATEWAY_DIR / "custom_auth.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        call_count = 0
+        missing_param_lines: list[int] = []
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "ProxyException"
+            ):
+                call_count += 1
+                kw_names = {k.arg for k in node.keywords}
+                if "param" not in kw_names and len(node.args) < 3:
+                    missing_param_lines.append(node.lineno)
+        self.assertGreaterEqual(call_count, 40)
+        self.assertEqual(
+            missing_param_lines,
+            [],
+            f"ProxyException call sites missing required `param`: {missing_param_lines}",
+        )
+        # Ensure the local ProxyException stub itself enforces `param` as required
+        with self.assertRaises(TypeError):
+            custom_auth.ProxyException(message="missing param", type="auth_error", code=401)  # type: ignore[call-arg]
+
     async def test_missing_dpop_header_rejected_401(self) -> None:
         token = self._mint_access_token()
         req = _FakeRequest(headers={"Authorization": f"Bearer {token}"})

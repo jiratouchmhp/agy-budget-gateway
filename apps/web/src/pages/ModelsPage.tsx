@@ -1149,7 +1149,7 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                             )}
                           >
                             {/* Col 1: Model & Route */}
-                            <td className="max-w-[235px] px-3.5 py-3">
+                            <td className="min-w-[250px] max-w-[290px] px-3.5 py-3">
                               <div className="flex items-start gap-2.5">
                                 <div className="mt-0.5 shrink-0">
                                   <ModelVendorIcon
@@ -1160,10 +1160,10 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                                   />
                                 </div>
                                 <div className="min-w-0 flex-1">
-                                  <div className="flex flex-wrap items-center gap-1.5">
+                                  <div className="flex flex-nowrap items-center gap-1.5">
                                     <p
                                       title={m.displayName}
-                                      className="truncate font-semibold text-ink"
+                                      className="min-w-0 truncate font-semibold text-ink"
                                     >
                                       {m.displayName}
                                     </p>
@@ -1196,11 +1196,15 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
 
                                     {/* Routing Sync Status Tag */}
                                     {lifecycle !== 'draft' && !m.enabled ? (
-                                      <span title="Model is disabled in the catalog and not routed to developers.">
+                                      <span
+                                        className="shrink-0"
+                                        title="Model is disabled in the catalog and not routed to developers."
+                                      >
                                         <StatusTag label="Disabled" tone="neutral" />
                                       </span>
                                     ) : isRouted ? (
                                       <span
+                                        className="shrink-0"
                                         title={
                                           m.routeSyncStatus === 'synced'
                                             ? 'Registered live in LiteLLM DB (store_model_in_db)'
@@ -1210,11 +1214,17 @@ export function ModelsPage({ userRole = null }: ModelsPageProps) {
                                         <StatusTag label="Routed" tone="healthy" />
                                       </span>
                                     ) : isTrueDrift ? (
-                                      <span title="Enabled in Control Plane, but missing from live LiteLLM /v1/models. Click Sync to re-register without redeploying.">
+                                      <span
+                                        className="shrink-0"
+                                        title="Enabled in Control Plane, but missing from live LiteLLM /v1/models. Click Sync to re-register without redeploying."
+                                      >
                                         <StatusTag label="Drift" tone="alert" />
                                       </span>
                                     ) : needsRouteSync ? (
-                                      <span title="Enabled model not yet synced to LiteLLM /v1/models. Click Sync to publish dynamically.">
+                                      <span
+                                        className="shrink-0"
+                                        title="Enabled model not yet synced to LiteLLM /v1/models. Click Sync to publish dynamically."
+                                      >
                                         <StatusTag label="Pending" tone="alert" />
                                       </span>
                                     ) : null}

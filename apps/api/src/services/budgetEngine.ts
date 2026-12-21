@@ -312,6 +312,7 @@ export class BudgetEngine {
   private readonly localDpopJtis = new Map<string, number>();
   private readonly localRevokedDevices = new Map<string, number>();
   private cachedBrokerJwks: BrokerJwks | null = null;
+  private lastBrokerJwksEnsureAt = 0;
   private lockChain: Promise<void> = Promise.resolve();
   private _redisConnected = false;
   private _policiesSynced = false;
@@ -774,9 +775,35 @@ export class BudgetEngine {
     if (!this.redis) return;
     try {
       await this.redis.set('agy:broker:jwks', JSON.stringify(jwks));
+      this.lastBrokerJwksEnsureAt = Date.now();
     } catch (err) {
       console.error(
         '[BudgetEngine] syncBrokerJwksToRedis failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  /**
+   * Self-healing JWKS publisher: re-writes `agy:broker:jwks` to Redis if at least
+   * `minIntervalMs` has elapsed (or when `agy:broker:jwks` is missing after a Redis reset/flush).
+   */
+  public async ensureBrokerJwksInRedis(
+    jwks: BrokerJwks,
+    minIntervalMs = 30_000,
+  ): Promise<void> {
+    this.cachedBrokerJwks = jwks;
+    if (!this.redis) return;
+    const now = Date.now();
+    if (now - this.lastBrokerJwksEnsureAt < minIntervalMs) {
+      return;
+    }
+    try {
+      await this.redis.set('agy:broker:jwks', JSON.stringify(jwks));
+      this.lastBrokerJwksEnsureAt = now;
+    } catch (err) {
+      console.error(
+        '[BudgetEngine] ensureBrokerJwksInRedis failed:',
         err instanceof Error ? err.message : String(err),
       );
     }

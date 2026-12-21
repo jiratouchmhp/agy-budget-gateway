@@ -1469,7 +1469,7 @@ export function GatewayWorkspace({
                                     <code className="font-mono-tabular text-ink">
                                       antigravity://
                                     </code>{' '}
-                                    deep link with status-bar AI Grant switcher.
+                                    deep link with status-bar connection &amp; usage switcher.
                                   </p>
                                 </div>
 

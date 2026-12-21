@@ -1389,6 +1389,7 @@ export interface IdpSyncPerSourceResult {
 export interface IdpSyncResult {
   provider: IdpProvider;
   syncMode: IdpSyncMode;
+  roleManagementMode?: IdpRoleManagementMode;
   syncedAt: string;
   groupsDiscovered: number;
   usersChecked: number;

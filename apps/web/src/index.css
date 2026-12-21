@@ -77,7 +77,7 @@
   --shadow-popover: var(--elevation-popover);
   --shadow-floating: var(--elevation-floating);
 
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-sans: "Inter", "Noto Sans Thai", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   color-scheme: light;
 }
@@ -227,7 +227,7 @@ html.dark {
   --color-chart-cache: var(--previous);
 
   /* Typography */
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-sans: "Inter", "Noto Sans Thai", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
   /* Crisp Preline v5 Shadows */
@@ -341,7 +341,7 @@ html.dark {
   .preline-kpi-tab {
     position: relative;
     border-top: 4px solid transparent;
-    padding: 0.875rem 1.25rem;
+    padding: 0.875rem 0.9375rem;
     text-align: left;
     transition: background-color 140ms ease, border-color 140ms ease;
   }

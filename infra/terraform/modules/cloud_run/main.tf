@@ -640,6 +640,10 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = var.gcp_directory_customer_id
       }
       env {
+        name  = "DISABLE_IN_PROCESS_IDP_SYNC"
+        value = "true"
+      }
+      env {
         name  = "OIDC_ENFORCE"
         value = var.oidc_enforce ? "true" : "false"
       }
@@ -1447,6 +1451,18 @@ resource "google_cloud_run_v2_job" "bootstrap_reset" {
             value_source {
               secret_key_ref {
                 secret  = var.control_plane_secret_ids["agy-self-serve-invite-code"]
+                version = "latest"
+              }
+            }
+          }
+        }
+        dynamic "env" {
+          for_each = local.effective_broker_signing_key_secret_id != "" ? [1] : []
+          content {
+            name = "BROKER_SIGNING_PRIVATE_KEY_PEM"
+            value_source {
+              secret_key_ref {
+                secret  = local.effective_broker_signing_key_secret_id
                 version = "latest"
               }
             }

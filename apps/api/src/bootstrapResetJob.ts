@@ -6,9 +6,10 @@ import { isPostgresUrl, loadConfig, type AppConfig } from './config.js';
 import { bootstrapProductionData, type BootstrapProductionResult } from './db/bootstrap.js';
 import { PgControlPlaneRepository } from './db/pgRepository.js';
 import { SqliteControlPlaneRepository, type ControlPlaneRepository } from './db/repository.js';
+import { BrokerCryptoService } from './services/brokerCrypto.js';
 import { BudgetEngine, buildRedisOptions } from './services/budgetEngine.js';
 
-const SCOPED_REDIS_PREFIXES = [
+export const SCOPED_REDIS_PREFIXES = [
   'agy:policy:',
   'agy:spend:',
   'agy:inflight:',
@@ -16,11 +17,22 @@ const SCOPED_REDIS_PREFIXES = [
   'agy:model:',
   'agy:ops:',
   'agy:alerts:',
+  'agy:user_email:',
+  'agy:user_id:',
+  'agy:revoked:',
+  'agy:broker:',
+  'agy:dpop:',
+  'agy:ma:',
 ] as const;
+
+export interface BootstrapResetJobOptions {
+  redisClient?: Redis;
+}
 
 export interface BootstrapResetJobResult extends BootstrapProductionResult {
   redisKeysDeleted: number;
   policiesSyncedToRedis: boolean;
+  brokerJwksSyncedToRedis: boolean;
   organizationName: string | null;
   businessUnitNames: string[];
   teamCount: number;
@@ -31,20 +43,29 @@ export interface BootstrapResetJobResult extends BootstrapProductionResult {
 }
 
 /**
- * Deletes ONLY `agy:policy:*`, `agy:spend:*`, `agy:inflight:*`, and `agy:alerted:*`
- * keys via incremental `SCAN` — never runs `FLUSHALL` or `FLUSHDB`.
+ * Deletes ONLY the 13 scoped `agy:*` key prefixes (`agy:policy:*`, `agy:spend:*`,
+ * `agy:inflight:*`, `agy:alerted:*`, `agy:model:*`, `agy:ops:*`, `agy:alerts:*`,
+ * `agy:user_email:*`, `agy:user_id:*`, `agy:revoked:*`, `agy:broker:*`, `agy:dpop:*`,
+ * and `agy:ma:*`) via incremental `SCAN` — never runs `FLUSHALL` or `FLUSHDB`.
  */
-async function flushScopedAgyRedisKeys(config: AppConfig): Promise<number> {
-  if (!config.redisUrl) {
+export async function flushScopedAgyRedisKeys(
+  config: AppConfig,
+  injectedRedis?: Redis,
+): Promise<number> {
+  if (!injectedRedis && !config.redisUrl) {
     return 0;
   }
-  const client = new Redis(config.redisUrl, buildRedisOptions(config));
-  client.on('error', () => {
-    // Handled via awaited command errors below
-  });
+  const client = injectedRedis ?? new Redis(config.redisUrl, buildRedisOptions(config));
+  if (!injectedRedis) {
+    client.on('error', () => {
+      // Handled via awaited command errors below
+    });
+  }
   let deleted = 0;
   try {
-    await client.connect();
+    if (!injectedRedis) {
+      await client.connect();
+    }
     let cursor = '0';
     do {
       const [nextCursor, keys] = await client.scan(cursor, 'MATCH', 'agy:*', 'COUNT', 200);
@@ -58,9 +79,11 @@ async function flushScopedAgyRedisKeys(config: AppConfig): Promise<number> {
     } while (cursor !== '0');
     return deleted;
   } finally {
-    await client.quit().catch(() => {
-      client.disconnect();
-    });
+    if (!injectedRedis) {
+      await client.quit().catch(() => {
+        client.disconnect();
+      });
+    }
   }
 }
 
@@ -103,15 +126,18 @@ function assertBootstrapResetConfirmed(config: AppConfig): void {
 
 /**
  * Standalone Cloud Run Job entrypoint that cleanly resets legacy `agy_control_plane`
- * operational tables (preserving append-only `admin_audit_events`), flushes scoped `agy:*`
- * Redis budget keys, runs `bootstrapProductionData`, records an explicit
- * `system.bootstrap_reset` admin audit entry, and syncs all starter policies to Memorystore Redis.
+ * operational tables (preserving append-only `admin_audit_events`), flushes all 13 scoped `agy:*`
+ * Redis prefixes (policies, spend, inflight, alert dedup, models, ops, recent alerts, user
+ * identities, device revocations, broker JWKS, DPoP replay JTIs, and Model Armor cache), runs
+ * `bootstrapProductionData`, records an explicit `system.bootstrap_reset` admin audit entry,
+ * and syncs all starter policies and bootstrapped user identities to Memorystore Redis.
  *
  * Strictly scoped to `agy_control_plane` tables and `agy:*` Redis keys — NEVER touches
  * LiteLLM schema tables or non-`agy-*` resources.
  */
 export async function runBootstrapResetJob(
   configOverrides: Partial<AppConfig> = {},
+  options: BootstrapResetJobOptions = {},
 ): Promise<BootstrapResetJobResult> {
   const config = loadConfig({ ...configOverrides, seedMode: 'bootstrap' });
   assertBootstrapResetConfirmed(config);
@@ -120,12 +146,12 @@ export async function runBootstrapResetJob(
     ? new PgControlPlaneRepository(config.databaseUrl)
     : new SqliteControlPlaneRepository(config.sqlitePath);
 
-  const budgetEngine = new BudgetEngine(repo, config);
+  const budgetEngine = new BudgetEngine(repo, config, options.redisClient);
   try {
     const result = await repo.withBootstrapLock(async () => {
       await repo.init();
       await repo.resetAllControlPlaneTables();
-      const redisKeysDeleted = await flushScopedAgyRedisKeys(config);
+      const redisKeysDeleted = await flushScopedAgyRedisKeys(config, options.redisClient);
       const bootstrapResult = await bootstrapProductionData(repo, config);
       const [orgs, bus, teams, users, idpConfig] = await Promise.all([
         repo.listOrganizations(),
@@ -172,11 +198,20 @@ export async function runBootstrapResetJob(
 
     await budgetEngine.init();
     await budgetEngine.syncAllPoliciesToRedis();
+    await budgetEngine.syncAllUserIdentitiesToRedis();
+
+    let brokerJwksSyncedToRedis = false;
+    if (config.brokerSigningPrivateKeyPem.trim()) {
+      const brokerCrypto = new BrokerCryptoService(config);
+      await budgetEngine.syncBrokerJwksToRedis(brokerCrypto.getPublicJwks());
+      brokerJwksSyncedToRedis = true;
+    }
 
     return {
       ...result.bootstrapResult,
       redisKeysDeleted: result.redisKeysDeleted,
       policiesSyncedToRedis: budgetEngine.policiesSynced,
+      brokerJwksSyncedToRedis,
       organizationName: result.organizationName,
       businessUnitNames: result.businessUnitNames,
       teamCount: result.teamCount,

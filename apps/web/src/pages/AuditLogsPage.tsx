@@ -817,7 +817,7 @@ export function AuditLogsPage({
             </div>
           ) : null}
 
-          <div className="relative w-full sm:w-56">
+          <div className="relative w-full sm:w-44 xl:w-48">
             <Search
               className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-muted"
               aria-hidden="true"
@@ -867,7 +867,7 @@ export function AuditLogsPage({
                   setActionFilter(e.target.value as '' | BudgetDecision);
                   setPage(1);
                 }}
-                className="ledger-input h-9 w-36 py-1 text-xs"
+                className="ledger-input h-9 w-32 py-1 text-xs"
               >
                 <option value="">All Decisions</option>
                 <option value="ALLOW">ALLOW</option>
@@ -883,7 +883,7 @@ export function AuditLogsPage({
                   setStatusClassFilter(e.target.value as '' | FinOpsStatusClass);
                   setPage(1);
                 }}
-                className="ledger-input h-9 w-40 py-1 text-xs"
+                className="ledger-input h-9 w-36 py-1 text-xs"
               >
                 <option value="">All HTTP Status</option>
                 <option value="2xx">2xx OK</option>
@@ -982,7 +982,7 @@ export function AuditLogsPage({
               data-testid="audit-export-csv-btn"
               disabled={finopsEvents.length === 0}
               onClick={handleExportFinOpsCsv}
-              className="ledger-btn-secondary h-9 py-1"
+              className="ledger-btn-secondary h-9 px-3 py-1"
             >
               <Download className="h-3.5 w-3.5" />
               Export CSV
@@ -1030,7 +1030,7 @@ export function AuditLogsPage({
             type="button"
             id="audit-refresh-btn"
             onClick={() => void loadLogs(false)}
-            className="ledger-btn-secondary h-9 py-1"
+            className="ledger-btn-secondary h-9 px-3 py-1"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             Refresh

@@ -275,7 +275,7 @@ const EN_COPY = {
       'Your original local Antigravity config file is backed up automatically before connecting. Disconnecting stops the local security helper and restores your previous personal configuration cleanly.',
     revertIdeTitle: 'In Antigravity IDE Extension (No Terminal)',
     revertIdeDesc:
-      'Click AI Grant in Antigravity IDE’s bottom status bar → Disconnect & Restore Original Config.',
+      'Click Antigravity Connect in Antigravity IDE’s bottom status bar → Disconnect & Restore Original Config.',
     revertDesktopTitle: 'Desktop Helper / CLI Clean Revert',
     revertDesktopDesc: 'Uninstall via OS Apps / Programs, or run:',
     tokenBreakdownTitle: 'My Usage Breakdown (MTD)',
@@ -626,7 +626,7 @@ const TH_COPY: PortalCopy = {
       'ระบบได้สำรองไฟล์ตั้งค่าเดิมของคุณไว้โดยอัตโนมัติก่อนการเชื่อมต่อ การยกเลิกจะหยุดตัวช่วยความปลอดภัยบนเครื่องและคืนค่าการตั้งค่าเดิมให้สะอาดครบถ้วน',
     revertIdeTitle: 'ในส่วนขยาย Antigravity IDE (ไม่ต้องใช้เทอร์มินัล)',
     revertIdeDesc:
-      'คลิก AI Grant ที่แถบสถานะด้านล่างของ Antigravity IDE → Disconnect & Restore Original Config',
+      'คลิก Antigravity Connect ที่แถบสถานะด้านล่างของ Antigravity IDE → Disconnect & Restore Original Config',
     revertDesktopTitle: 'ยกเลิกผ่านแอปเดสก์ท็อปหรือคำสั่ง CLI',
     revertDesktopDesc: 'ถอนการติดตั้งผ่านเมนู Apps / Programs ของระบบ หรือรันคำสั่ง:',
     tokenBreakdownTitle: 'รายละเอียดการใช้โทเค็น (เดือนนี้)',

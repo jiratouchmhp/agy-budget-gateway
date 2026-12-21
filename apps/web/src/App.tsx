@@ -453,10 +453,17 @@ export function App() {
     onboardingWizardOpen;
 
   const effectiveMode: AppMode = canAccessOpsConsole ? mode : 'portal';
+  const isExternalIdpConnected =
+    capabilities?.authMode === 'gcp_identity' ||
+    capabilities?.authMode === 'oidc_sso' ||
+    (Boolean(capabilities?.activeIdpProvider) &&
+      capabilities?.activeIdpProvider !== 'standalone_local' &&
+      capabilities?.activeIdpProvider !== 'self_serve');
   const showQuickStartStrip =
     effectiveMode === 'admin' &&
     isOrgAdmin &&
     Boolean(capabilities) &&
+    !isExternalIdpConnected &&
     !capabilities?.onboardingCompleted &&
     !onboardingCompleted &&
     !quickStartDismissed;

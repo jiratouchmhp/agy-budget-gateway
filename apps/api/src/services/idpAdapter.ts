@@ -1835,6 +1835,8 @@ export class IdpAdapter {
     const result: DetailedIdpSyncResult = {
       provider: activeProvider,
       syncMode: liveResult.syncMode,
+      roleManagementMode:
+        effectiveSource.roleManagementMode ?? baseIdpConfig.roleManagementMode ?? 'platform_managed',
       syncedAt,
       groupsDiscovered: liveResult.groupsDiscovered,
       usersChecked: users.length + (dryRun ? plannedCreates : usersCreated),
@@ -2097,6 +2099,8 @@ export class IdpAdapter {
     return {
       provider: primarySource.provider,
       syncMode: aggregateSyncMode,
+      roleManagementMode:
+        primarySource.roleManagementMode ?? baseIdpConfig.roleManagementMode ?? 'platform_managed',
       syncedAt,
       groupsDiscovered,
       usersChecked: finalUsers.length + (dryRun ? plannedCreates : 0),

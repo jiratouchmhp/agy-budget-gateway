@@ -16,8 +16,13 @@ import {
   type User,
   type UserRole,
 } from '@agy/shared';
+import {
+  SCOPED_REDIS_PREFIXES,
+  runBootstrapResetJob,
+} from '../bootstrapResetJob.js';
 import { buildApp, type BuiltApp } from '../server.js';
-import { computeJwkThumbprint } from '../services/brokerCrypto.js';
+import { BrokerCryptoService, computeJwkThumbprint } from '../services/brokerCrypto.js';
+import { BudgetEngine } from '../services/budgetEngine.js';
 import { runScheduledIdpSyncTick } from '../services/idpAutoSyncScheduler.js';
 import { IdpDirectorySyncService } from '../services/idpDirectorySync.js';
 import type { FetchImpl } from '../services/litellmClient.js';
@@ -1923,6 +1928,379 @@ describe('Auth, Non-IdP Passwords, Hybrid Transition, IdP Users-Only Offboarding
         payload: writeReq.payload,
       });
       expect(res.statusCode, `finops_viewer ${writeReq.method} ${writeReq.url}`).toBe(403);
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Test 7 — Bootstrap Reset Job Scoped Redis Flush (All 13 Prefixes) & Sync
+  // ---------------------------------------------------------------------------
+  it('Test 7: runBootstrapResetJob flushes all 13 scoped agy:* prefixes via SCAN, preserves unrelated keys, and syncs policies + user identities to Redis', async () => {
+    expect(SCOPED_REDIS_PREFIXES).toEqual([
+      'agy:policy:',
+      'agy:spend:',
+      'agy:inflight:',
+      'agy:alerted:',
+      'agy:model:',
+      'agy:ops:',
+      'agy:alerts:',
+      'agy:user_email:',
+      'agy:user_id:',
+      'agy:revoked:',
+      'agy:broker:',
+      'agy:dpop:',
+      'agy:ma:',
+    ]);
+
+    const kv = new Map<string, string>([
+      ['agy:spend:user_monthly:stale-user:2026-12', '5000000'],
+      ['agy:inflight:user_monthly:stale-user:2026-12', '250000'],
+      ['agy:alerted:user_monthly:stale-user:2026-12:80', '1'],
+      ['agy:alerts:recent', '[{"id":"stale-alert"}]'],
+      ['agy:user_email:stale.user@legacy.example', '{"user_id":"stale-user","status":"active"}'],
+      ['agy:user_id:stale-user', '{"user_id":"stale-user","status":"active"}'],
+      ['agy:revoked:device:stale-device', '1'],
+      ['agy:broker:jwks', '{"keys":[{"kid":"stale-kid"}]}'],
+      ['agy:dpop:jti:stale-jti-hash', '1'],
+      ['agy:ma:v1:stale-prompt-hash', '{"action":"allow"}'],
+      // Unrelated keys that MUST NOT be deleted
+      ['litellm:cache:completion:abc', '{"cached":true}'],
+      ['unrelated:session:xyz', 'keep-me'],
+      ['agy:external_unscoped:keep', 'keep-unscoped-agy-key'],
+    ]);
+    const hashes = new Map<string, Record<string, string>>([
+      ['agy:policy:user:stale-user', { limit_micro_usd: '1000000' }],
+      ['agy:model:stale-legacy-model', { enabled: 'true' }],
+      ['agy:ops:settings', { model_armor_mode: 'audit' }],
+    ]);
+
+    const scanCalls: Array<unknown[]> = [];
+    const deletedKeys: string[] = [];
+    let flushAllCalled = false;
+    let flushDbCalled = false;
+    let scanSnapshot: string[] = [];
+
+    const mockRedis = {
+      scan: async (cursor: string, ...args: unknown[]) => {
+        scanCalls.push([cursor, ...args]);
+        if (cursor === '0') {
+          const allKeys = Array.from(new Set([...kv.keys(), ...hashes.keys()]));
+          const matchIdx = args.indexOf('MATCH');
+          const pattern = matchIdx >= 0 ? String(args[matchIdx + 1] ?? '*') : '*';
+          const prefix = pattern.endsWith('*') ? pattern.slice(0, -1) : pattern;
+          scanSnapshot = allKeys.filter((k) =>
+            pattern.endsWith('*') ? k.startsWith(prefix) : k === pattern,
+          );
+        }
+        const offset = Number(cursor);
+        const pageSize = 5; // Force multi-page incremental SCAN
+        const batch = scanSnapshot.slice(offset, offset + pageSize);
+        const nextOffset = offset + pageSize;
+        const nextCursor = nextOffset < scanSnapshot.length ? String(nextOffset) : '0';
+        return [nextCursor, batch] as [string, string[]];
+      },
+      del: async (...keys: string[]) => {
+        let count = 0;
+        for (const key of keys) {
+          const existed = kv.delete(key) || hashes.delete(key);
+          if (existed) {
+            deletedKeys.push(key);
+            count += 1;
+          }
+        }
+        return count;
+      },
+      flushall: async () => {
+        flushAllCalled = true;
+        throw new Error('FLUSHALL must never be called');
+      },
+      flushdb: async () => {
+        flushDbCalled = true;
+        throw new Error('FLUSHDB must never be called');
+      },
+      hset: async (key: string, fields: Record<string, string>) => {
+        const existing = hashes.get(key) ?? {};
+        hashes.set(key, { ...existing, ...fields });
+        return Object.keys(fields).length;
+      },
+      hgetall: async (key: string) => ({ ...(hashes.get(key) ?? {}) }),
+      set: async (key: string, val: string) => {
+        kv.set(key, val);
+        return 'OK';
+      },
+      get: async (key: string) => kv.get(key) ?? null,
+      ping: async () => 'PONG',
+      quit: async () => 'OK',
+      disconnect: () => {},
+      pipeline: () => {
+        const ops: Array<() => void> = [];
+        const pipe = {
+          hset: (key: string, fields: Record<string, string>) => {
+            ops.push(() => {
+              const existing = hashes.get(key) ?? {};
+              hashes.set(key, { ...existing, ...fields });
+            });
+            return pipe;
+          },
+          set: (key: string, val: string) => {
+            ops.push(() => {
+              kv.set(key, val);
+            });
+            return pipe;
+          },
+          del: (key: string) => {
+            ops.push(() => {
+              kv.delete(key);
+              hashes.delete(key);
+            });
+            return pipe;
+          },
+          exec: async () => {
+            for (const fn of ops) fn();
+            return ops.map(() => [null, 'OK']);
+          },
+        };
+        return pipe;
+      },
+    } as unknown as Redis;
+
+    const syncPoliciesSpy = vi.spyOn(BudgetEngine.prototype, 'syncAllPoliciesToRedis');
+    const syncIdentitiesSpy = vi.spyOn(BudgetEngine.prototype, 'syncAllUserIdentitiesToRedis');
+
+    const resetRes = await runBootstrapResetJob(
+      {
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: ':memory:',
+        redisUrl: '',
+        litellmInternalUrl: '',
+        authMode: 'local_pilot',
+        bootstrapAdminEmail: 'platform.admin@enterprise.io',
+        bootstrapAdminPassword: 'BootstrapResetPassword-2026!',
+        sessionSecret: TEST_SESSION_SECRET,
+      },
+      { redisClient: mockRedis },
+    );
+
+    // 1. Strictly incremental SCAN — never FLUSHALL/FLUSHDB — and all 13 stale keys deleted
+    expect(flushAllCalled).toBe(false);
+    expect(flushDbCalled).toBe(false);
+    expect(scanCalls.length).toBeGreaterThan(1);
+    expect(scanCalls[0]).toEqual(['0', 'MATCH', 'agy:*', 'COUNT', 200]);
+    expect(resetRes.redisKeysDeleted).toBe(13);
+
+    // Every stale key across all 13 prefixes was flushed during reset
+    expect(deletedKeys).toHaveLength(13);
+    expect(deletedKeys).toEqual(
+      expect.arrayContaining([
+        'agy:policy:user:stale-user',
+        'agy:spend:user_monthly:stale-user:2026-12',
+        'agy:inflight:user_monthly:stale-user:2026-12',
+        'agy:alerted:user_monthly:stale-user:2026-12:80',
+        'agy:model:stale-legacy-model',
+        'agy:ops:settings',
+        'agy:alerts:recent',
+        'agy:user_email:stale.user@legacy.example',
+        'agy:user_id:stale-user',
+        'agy:revoked:device:stale-device',
+        'agy:broker:jwks',
+        'agy:dpop:jti:stale-jti-hash',
+        'agy:ma:v1:stale-prompt-hash',
+      ]),
+    );
+    expect(hashes.has('agy:policy:user:stale-user')).toBe(false);
+    expect(kv.has('agy:spend:user_monthly:stale-user:2026-12')).toBe(false);
+    expect(kv.has('agy:inflight:user_monthly:stale-user:2026-12')).toBe(false);
+    expect(kv.has('agy:alerted:user_monthly:stale-user:2026-12:80')).toBe(false);
+    expect(hashes.has('agy:model:stale-legacy-model')).toBe(false);
+    expect(kv.has('agy:alerts:recent')).toBe(false);
+    expect(kv.has('agy:user_email:stale.user@legacy.example')).toBe(false);
+    expect(kv.has('agy:user_id:stale-user')).toBe(false);
+    expect(kv.has('agy:revoked:device:stale-device')).toBe(false);
+    expect(kv.has('agy:broker:jwks')).toBe(false);
+    expect(kv.has('agy:dpop:jti:stale-jti-hash')).toBe(false);
+    expect(kv.has('agy:ma:v1:stale-prompt-hash')).toBe(false);
+
+    // Unrelated and non-scoped Redis keys were strictly preserved
+    expect(kv.get('litellm:cache:completion:abc')).toBe('{"cached":true}');
+    expect(kv.get('unrelated:session:xyz')).toBe('keep-me');
+    expect(kv.get('agy:external_unscoped:keep')).toBe('keep-unscoped-agy-key');
+
+    // 2. Both starter budget policies AND bootstrapped user identities were synced to Redis
+    expect(syncPoliciesSpy).toHaveBeenCalledTimes(1);
+    expect(syncIdentitiesSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(syncIdentitiesSpy.mock.invocationCallOrder.at(-1)!).toBeGreaterThan(
+      syncPoliciesSpy.mock.invocationCallOrder[0]!,
+    );
+    expect(resetRes.policiesSyncedToRedis).toBe(true);
+    expect(hashes.has('agy:policy:org:org-enterprise')).toBe(true);
+    expect(hashes.has('agy:policy:bu:bu-engineering')).toBe(true);
+    expect(hashes.has('agy:policy:team:team-platform')).toBe(true);
+
+    const syncedEmailRaw = kv.get('agy:user_email:platform.admin@enterprise.io');
+    expect(syncedEmailRaw).toBeDefined();
+    const syncedIdentity = JSON.parse(syncedEmailRaw!) as {
+      org_id: string;
+      bu_id: string;
+      team_id: string;
+      user_id: string;
+      user_email: string;
+      status: string;
+      role: string;
+      team_active: boolean;
+    };
+    expect(syncedIdentity.user_email).toBe('platform.admin@enterprise.io');
+    expect(syncedIdentity.org_id).toBe('org-enterprise');
+    expect(syncedIdentity.status).toBe('active');
+    expect(syncedIdentity.role).toBe('org_admin');
+    expect(syncedIdentity.team_active).toBe(true);
+    expect(kv.get(`agy:user_id:${syncedIdentity.user_id}`)).toBe(syncedEmailRaw);
+    expect(resetRes.brokerJwksSyncedToRedis).toBe(false);
+  });
+
+  it('Test 8: runBootstrapResetJob re-publishes fresh ES256 agy:broker:jwks when BROKER_SIGNING_PRIVATE_KEY_PEM is configured, and /jwks.json + /identity/sync uphold contracts', async () => {
+    const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const signingPem = privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+    const expectedCrypto = new BrokerCryptoService({
+      brokerSigningPrivateKeyPem: signingPem,
+      citizenIdPepper: '',
+      nodeEnv: 'test',
+    });
+    const expectedJwks = expectedCrypto.getPublicJwks();
+
+    const kv = new Map<string, string>([
+      ['agy:broker:jwks', '{"keys":[{"kid":"stale-kid-before-reset"}]}'],
+    ]);
+    const hashes = new Map<string, Record<string, string>>();
+    const mockRedis = {
+      scan: async (cursor: string) => {
+        if (cursor !== '0') return ['0', []] as [string, string[]];
+        const allKeys = Array.from(new Set([...kv.keys(), ...hashes.keys()])).filter((k) =>
+          k.startsWith('agy:'),
+        );
+        return ['0', allKeys] as [string, string[]];
+      },
+      del: async (...keys: string[]) => {
+        let count = 0;
+        for (const key of keys) {
+          if (kv.delete(key) || hashes.delete(key)) count += 1;
+        }
+        return count;
+      },
+      hset: async (key: string, fields: Record<string, string>) => {
+        hashes.set(key, { ...(hashes.get(key) ?? {}), ...fields });
+        return Object.keys(fields).length;
+      },
+      hgetall: async (key: string) => ({ ...(hashes.get(key) ?? {}) }),
+      set: async (key: string, val: string) => {
+        kv.set(key, val);
+        return 'OK';
+      },
+      get: async (key: string) => kv.get(key) ?? null,
+      ping: async () => 'PONG',
+      quit: async () => 'OK',
+      disconnect: () => {},
+      pipeline: () => {
+        const ops: Array<() => void> = [];
+        const pipe = {
+          hset: (key: string, fields: Record<string, string>) => {
+            ops.push(() => hashes.set(key, { ...(hashes.get(key) ?? {}), ...fields }));
+            return pipe;
+          },
+          set: (key: string, val: string) => {
+            ops.push(() => kv.set(key, val));
+            return pipe;
+          },
+          del: (key: string) => {
+            ops.push(() => {
+              kv.delete(key);
+              hashes.delete(key);
+            });
+            return pipe;
+          },
+          exec: async () => {
+            for (const fn of ops) fn();
+            return ops.map(() => [null, 'OK']);
+          },
+        };
+        return pipe;
+      },
+    } as unknown as Redis;
+
+    const resetRes = await runBootstrapResetJob(
+      {
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: ':memory:',
+        redisUrl: '',
+        litellmInternalUrl: '',
+        authMode: 'local_pilot',
+        bootstrapAdminEmail: 'platform.admin@enterprise.io',
+        bootstrapAdminPassword: 'BootstrapResetPassword-2026!',
+        brokerSigningPrivateKeyPem: signingPem,
+        sessionSecret: TEST_SESSION_SECRET,
+      },
+      { redisClient: mockRedis },
+    );
+
+    expect(resetRes.redisKeysDeleted).toBe(1);
+    expect(resetRes.brokerJwksSyncedToRedis).toBe(true);
+    expect(kv.get('agy:broker:jwks')).toBe(JSON.stringify(expectedJwks));
+
+    // Also verify Control Plane self-heals agy:broker:jwks on GET /api/v1/broker/.well-known/jwks.json
+    // and returns roleManagementMode on POST /api/v1/identity/sync?dryRun=true
+    const built = await buildApp(
+      {
+        nodeEnv: 'test',
+        logLevel: 'silent',
+        databaseUrl: '',
+        sqlitePath: ':memory:',
+        redisUrl: '',
+        litellmInternalUrl: '',
+        authMode: 'local_pilot',
+        seedMode: 'bootstrap',
+        bootstrapAdminEmail: 'platform.admin@enterprise.io',
+        bootstrapAdminPassword: 'BootstrapResetPassword-2026!',
+        brokerSigningPrivateKeyPem: signingPem,
+        sessionSecret: TEST_SESSION_SECRET,
+      },
+      { redisClient: mockRedis },
+    );
+
+    try {
+      // Simulate external Redis deletion of agy:broker:jwks after startup
+      kv.delete('agy:broker:jwks');
+      expect(kv.has('agy:broker:jwks')).toBe(false);
+      (
+        built.services.budgetEngine as unknown as { lastBrokerJwksEnsureAt: number }
+      ).lastBrokerJwksEnsureAt = 0;
+      const jwksRes = await built.app.inject({
+        method: 'GET',
+        url: '/api/v1/broker/.well-known/jwks.json',
+      });
+      expect(jwksRes.statusCode).toBe(200);
+      expect(jwksRes.json()).toEqual(expectedJwks);
+      expect(kv.get('agy:broker:jwks')).toBe(JSON.stringify(expectedJwks));
+
+      // Verify POST /api/v1/identity/sync?dryRun=true returns top-level roleManagementMode
+      const adminLogin = await loginForCookie(
+        built,
+        'platform.admin@enterprise.io',
+        'BootstrapResetPassword-2026!',
+      );
+      expect(adminLogin.statusCode).toBe(200);
+      const dryRunRes = await built.app.inject({
+        method: 'POST',
+        url: '/api/v1/identity/sync?dryRun=true',
+        headers: { cookie: adminLogin.cookie },
+        payload: {},
+      });
+      expect(dryRunRes.statusCode).toBe(200);
+      const dryRunBody = dryRunRes.json() as IdpSyncResult;
+      expect(dryRunBody.roleManagementMode).toBe('platform_managed');
+    } finally {
+      await built.app.close();
     }
   });
 });

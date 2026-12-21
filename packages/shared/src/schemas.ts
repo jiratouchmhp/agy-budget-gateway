@@ -1866,6 +1866,7 @@ export const IdpSyncPerSourceResultSchema = z.object({
 export const IdpSyncResultSchema = z.object({
   provider: IdpProviderSchema,
   syncMode: IdpSyncModeSchema,
+  roleManagementMode: IdpRoleManagementModeSchema.optional(),
   syncedAt: z.string(),
   groupsDiscovered: z.number().int().min(0),
   usersChecked: z.number().int().min(0),

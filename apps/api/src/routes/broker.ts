@@ -387,6 +387,7 @@ async function enrollDeviceAndMintTokens(params: {
   });
 
   await services.budgetEngine.syncUserIdentityToRedis(user);
+  await services.budgetEngine.ensureBrokerJwksInRedis(services.brokerCrypto.getPublicJwks());
 
   const ttlSeconds = Math.min(3600, Math.max(300, opsSettings.brokerAccessTokenTtlSeconds ?? 900));
   const [accessToken, allowedModels] = await Promise.all([
@@ -420,8 +421,10 @@ async function enrollDeviceAndMintTokens(params: {
 export function registerBrokerRoutes(app: FastifyInstance, services: AppServices): void {
   // 1. Public ES256 JWKS endpoint for Gateway & verifiers
   app.get('/api/v1/broker/.well-known/jwks.json', async (_req, reply) => {
+    const jwks = services.brokerCrypto.getPublicJwks();
+    await services.budgetEngine.ensureBrokerJwksInRedis(jwks, 5_000);
     reply.header('Cache-Control', 'public, max-age=300');
-    return services.brokerCrypto.getPublicJwks();
+    return jwks;
   });
 
   // 2. Start PKCE + DPoP Device Enrollment (public)
@@ -1085,6 +1088,8 @@ export function registerBrokerRoutes(app: FastifyInstance, services: AppServices
         });
       }
     }
+
+    await services.budgetEngine.ensureBrokerJwksInRedis(services.brokerCrypto.getPublicJwks());
 
     const ttlSeconds = Math.min(3600, Math.max(300, opsSettings.brokerAccessTokenTtlSeconds ?? 900));
     const [accessToken, allowedModels] = await Promise.all([

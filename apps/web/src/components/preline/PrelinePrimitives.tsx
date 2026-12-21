@@ -99,8 +99,8 @@ export function AttachedKpiTabStrip({
               isActive ? 'border-t-plot' : 'border-t-transparent'
             }`}
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5 text-[13px] font-medium text-muted">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-muted">
                 {item.icon ? (
                   <span className="shrink-0 text-muted transition-colors group-hover:text-ink">
                     {item.icon}
@@ -109,7 +109,7 @@ export function AttachedKpiTabStrip({
                 <span className="truncate">{item.label}</span>
               </div>
               {item.badge ? (
-                <span className="shrink-0 rounded-full border border-line bg-well px-2 py-0.5 text-[10.5px] font-medium text-mid">
+                <span className="shrink-0 whitespace-nowrap rounded-full border border-line bg-well px-1.5 py-0.5 text-[10px] font-medium text-mid">
                   {item.badge}
                 </span>
               ) : null}

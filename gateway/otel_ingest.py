@@ -1137,6 +1137,59 @@ class BrokerRelayProxy:
         self._id_token_cache[cache_key] = (now_mono, signed_jwt)
         return signed_jwt
 
+    async def fetch_broker_jwks_json(self) -> Optional[str]:
+        """Fetch Control Plane ES256 public JWKS over HTTP(S) as a fail-safe fallback when Redis lacks `agy:broker:jwks`."""
+        base_url = (
+            self._base_url
+            if self._base_url is not None
+            else (os.getenv("CONTROL_PLANE_INTERNAL_URL") or "")
+        ).strip().rstrip("/")
+        if not base_url:
+            return None
+
+        iam_audience = (
+            self._iam_audience
+            if self._iam_audience is not None
+            else (os.getenv("CONTROL_PLANE_IAM_AUDIENCE") or "")
+        ).strip()
+        use_iap_signed_jwt = (
+            (os.getenv("CONTROL_PLANE_IAP_SIGNED_JWT") or "").strip().lower() == "true"
+            or iam_audience.endswith("/*")
+        )
+
+        headers: Dict[str, str] = {
+            "Accept": "application/json",
+            "X-AGY-Broker-Relay": "true",
+        }
+        try:
+            if use_iap_signed_jwt:
+                signed_jwt = await self.get_signed_iap_jwt(base_url)
+                headers["Authorization"] = f"Bearer {signed_jwt}"
+            elif iam_audience:
+                id_token = await self.get_id_token(iam_audience)
+                headers["Authorization"] = f"Bearer {id_token}"
+
+            client = self._get_http_client()
+            target_url = f"{base_url}/api/v1/broker/.well-known/jwks.json"
+            resp = await client.request("GET", target_url, headers=headers)
+            status_code = int(getattr(resp, "status_code", 0) or 0)
+            if status_code != 200:
+                logger.warning(
+                    "HTTP JWKS fallback from %s returned HTTP %s",
+                    target_url,
+                    status_code,
+                )
+                return None
+            raw_content = getattr(resp, "content", None)
+            if isinstance(raw_content, (bytes, bytearray)):
+                text = raw_content.decode("utf-8", errors="replace").strip()
+            else:
+                text = str(getattr(resp, "text", "") or "").strip()
+            return text or None
+        except Exception as exc:
+            logger.warning("HTTP JWKS fallback fetch failed: %s", exc)
+            return None
+
     async def forward(
         self,
         request: Any,
