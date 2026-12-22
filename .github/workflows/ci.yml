@@ -51,7 +51,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends liblua5.2-0
 
       - name: Install Python test dependencies
-        run: python3 -m pip install --upgrade pip pyyaml -r client/loopback_helper/requirements.txt
+        run: python3 -m pip install --upgrade pip pyyaml cryptography -r client/loopback_helper/requirements.txt
 
       - name: Run Gateway callback & budget tests
         run: python3 -m unittest discover -s gateway/tests -v

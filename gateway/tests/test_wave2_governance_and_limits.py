@@ -60,8 +60,13 @@ if "litellm" not in sys.modules:
     sys.modules["litellm.integrations"] = integrations_pkg
     sys.modules["litellm.integrations.custom_logger"] = custom_logger_mod
 
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, utils as asym_utils
+try:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, utils as asym_utils
+
+    HAS_CRYPTOGRAPHY = True
+except ImportError:  # pragma: no cover
+    HAS_CRYPTOGRAPHY = False
 from fastapi import HTTPException
 
 import callbacks
@@ -908,6 +913,7 @@ class HourlyRunawayBurstAlertTests(unittest.IsolatedAsyncioTestCase):
 # ---------------------------------------------------------------------------
 # 4. CI/CD Workload Identity Token Auth & Broker Relay
 # ---------------------------------------------------------------------------
+@unittest.skipUnless(HAS_CRYPTOGRAPHY, "cryptography package not installed")
 class CiCdWorkloadAuthAndRelayTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.priv1, self.jwk1 = _generate_es256_keypair("kid-w2-v1")
